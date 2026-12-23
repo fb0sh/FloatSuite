@@ -1225,6 +1225,7 @@ dependencies = [
  "crossbeam-channel",
  "dirs",
  "floatsuite-core",
+ "floatsuite-plugin",
  "floatsuite-proxy",
  "floatsuite-terminal",
  "objc2 0.6.5",

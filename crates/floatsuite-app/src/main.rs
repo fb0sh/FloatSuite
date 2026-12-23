@@ -6,8 +6,13 @@ fn main() -> Result<(), cpui::Error> {
         .app_id("com.floatsuite.ide")
         .size(1280, 800)
         .min_size(860, 540)
-        .integrated_title_bar(true)
         .themes(build_theme(ThemeMode::Light), build_theme(ThemeMode::Dark))
         .keymap(build_keymap());
+
+    #[cfg(target_os = "macos")]
+    let options = options.integrated_title_bar(true);
+    #[cfg(not(target_os = "macos"))]
+    let options = options.decorations(false);
+
     cpui::run(options, FloatSuiteApp::new())
 }

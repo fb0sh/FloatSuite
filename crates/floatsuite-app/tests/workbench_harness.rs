@@ -1559,3 +1559,47 @@ fn history_and_repeater_right_click_plugin_actions_execute_and_apply_effects() {
     assert!(rep.head_text.contains("X-Plugin-Sha:"));
     assert!(rep.dirty);
 }
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn frameless_window_controls_drive_minimize_maximize_restore_and_close() {
+    // 1) Welcome shell (no workspace) renders frameless window controls at top-right.
+    let mut welcome = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(None),
+    );
+    assert!(welcome.find(Role::Button, "最小化窗口").is_some());
+    assert!(welcome.find(Role::Button, "最大化窗口").is_some());
+    assert!(welcome.find(Role::Button, "关闭窗口").is_some());
+
+    let out = welcome.click(Role::Button, "最小化窗口");
+    assert!(out.minimize_window);
+
+    let out = welcome.click(Role::Button, "最大化窗口");
+    assert_eq!(out.window_maximized, Some(true));
+
+    welcome.ctx.set_window_maximized(true);
+    welcome.frame();
+    assert!(welcome.find(Role::Button, "还原窗口").is_some());
+    let out = welcome.click(Role::Button, "还原窗口");
+    assert_eq!(out.window_maximized, Some(false));
+
+    let out = welcome.click(Role::Button, "关闭窗口");
+    assert!(out.request_close);
+
+    // 2) Open workspace tab bar also renders frameless window controls at top-right.
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let mut ws = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    assert!(ws.find(Role::Button, "最小化窗口").is_some());
+    assert!(ws.find(Role::Button, "最大化窗口").is_some());
+    assert!(ws.find(Role::Button, "关闭窗口").is_some());
+
+    let out = ws.click(Role::Button, "最大化窗口");
+    assert_eq!(out.window_maximized, Some(true));
+
+    let out = ws.click(Role::Button, "关闭窗口");
+    assert!(out.request_close);
+}

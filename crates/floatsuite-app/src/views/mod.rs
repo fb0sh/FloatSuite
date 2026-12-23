@@ -172,7 +172,12 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let sidebar_target = if app.sidebar_visible { 1.0 } else { 0.0 };
     let sidebar_progress = ui.spring("sidebar_slide", sidebar_target).clamp(0.0, 1.0);
 
-    ui.column().fill().bg(outer_bg).children(|ui| {
+    let linux_border = cfg!(target_os = "linux") && !ui.window_maximized();
+    ui.column()
+        .fill()
+        .bg(outer_bg)
+        .when(linux_border, |c| c.border(1.0, card_border(is_dark)))
+        .children(|ui| {
         ui.row()
             .w_fill()
             .h_fill()
@@ -430,6 +435,7 @@ fn show_welcome_shell(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui
                             }
                         });
                         ui.spacer();
+                        show_window_controls(ui);
                     });
 
                 ui.column().fill().center().p(24).children(|ui| {
@@ -727,6 +733,8 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                     action = Some(TabBarAction::ToggleBottomTerminal);
                 }
             });
+
+            show_window_controls(ui);
         });
 
     if let Some(act) = action {
@@ -741,6 +749,89 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
             TabBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
         }
     }
+}
+
+/// Renders Winc-style frameless window controls (`—`, `□`/`❐`, `×`) at the top-right of the
+/// main card on Windows and Linux. On macOS, native traffic lights sit on the left instead.
+#[cfg(target_os = "macos")]
+fn show_window_controls(_ui: &mut Ui<'_>) {}
+
+#[cfg(not(target_os = "macos"))]
+fn show_window_controls(ui: &mut Ui<'_>) {
+    let base = ui.theme();
+    let focused = ui.window_focused();
+    let base_ink = chrome_icon(base.is_dark());
+    let icon_ink = if focused {
+        base_ink
+    } else {
+        base_ink.mix(base.background, 0.35)
+    };
+    let maximized = ui.window_maximized();
+
+    let mut control_theme = base;
+    control_theme.foreground = icon_ink;
+
+    ui.row().pl(4).gap(2).items_center().children(|ui| {
+        ui.with_theme(control_theme, |ui| {
+            let min_btn = ui
+                .button("最小化")
+                .icon(IconName::Minus)
+                .icon_only()
+                .small()
+                .ghost()
+                .tab_stop(false)
+                .aria_label("最小化窗口")
+                .tooltip("最小化");
+            if min_btn.clicked() {
+                ui.minimize_window();
+            }
+
+            let (max_icon, max_label, max_aria) = if maximized {
+                (IconName::WindowRestore, "还原", "还原窗口")
+            } else {
+                (IconName::WindowMaximize, "最大化", "最大化窗口")
+            };
+            let max_btn = ui
+                .button(max_label)
+                .icon(max_icon)
+                .icon_only()
+                .small()
+                .ghost()
+                .tab_stop(false)
+                .maximize_button()
+                .aria_label(max_aria)
+                .tooltip(max_label);
+            if max_btn.clicked() {
+                ui.set_window_maximized(!maximized);
+            }
+        });
+
+        let close_hovered = ui.local("window_close_hovered", || false);
+        let mut close_theme = base;
+        close_theme.muted = base.danger;
+        close_theme.foreground = if close_hovered {
+            base.danger_foreground
+        } else {
+            icon_ink
+        };
+        let close_resp = ui.with_theme(close_theme, |ui| {
+            ui.button("关闭")
+                .icon(IconName::Close)
+                .icon_only()
+                .small()
+                .ghost()
+                .tab_stop(false)
+                .aria_label("关闭窗口")
+                .tooltip("关闭")
+                .response()
+        });
+        ui.local_mut("window_close_hovered", || false, |h| {
+            *h = close_resp.hovered();
+        });
+        if close_resp.clicked() {
+            ui.request_close();
+        }
+    });
 }
 
 fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
