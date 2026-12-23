@@ -1,0 +1,1090 @@
+//! Raw HTTP/1.1 wire framing codec shared by Proxy and Repeater.
+//!
+//! Uses `httparse` purely to inspect framing headers while keeping `raw_head`
+//! bytes verbatim (preserving original header casing, order, and spacing).
+
+use std::io::{Cursor, Read};
+
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use thiserror::Error;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+
+/// Default body capture limit (10 MiB) to prevent unbounded memory/database growth.
+pub const MAX_CAPTURE_BODY_BYTES: usize = 10 * 1024 * 1024;
+
+/// Default inline editable UTF-8 body threshold (512 KiB) for UI text editors.
+pub const MAX_INLINE_EDIT_BYTES: usize = 512 * 1024;
+
+const MAX_HEADER_BYTES: usize = 128 * 1024;
+const MAX_HEADERS: usize = 1024;
+const INITIAL_HEADERS: usize = 64;
+const MAX_INTERIM_RESPONSES: usize = 8;
+const MAX_DECOMPRESS_BYTES: usize = 32 * 1024 * 1024;
+const DRAIN_BUF_SIZE: usize = 16 * 1024;
+
+/// Structured HTTP request body separating UTF-8 text from arbitrary binary bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestBody {
+    Utf8(String),
+    RawBytes(Vec<u8>),
+}
+
+/// Target upstream endpoint metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetEndpoint {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+}
+
+/// Parsed HTTP/1.1 request preserving exact `raw_head` bytes (without trailing blank line).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawHttpRequest {
+    pub raw_head: Vec<u8>,
+    pub body: Vec<u8>,
+    pub method: String,
+    pub target: String,
+    pub version: String,
+    pub host_header: Option<String>,
+    pub content_length: Option<usize>,
+    pub is_chunked: bool,
+    pub keep_alive: bool,
+}
+
+/// Parsed HTTP/1.1 response preserving exact `raw_head` bytes (without trailing blank line).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawHttpResponse {
+    pub raw_head: Vec<u8>,
+    pub body: Vec<u8>,
+    pub status_code: u16,
+    pub reason: String,
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub is_chunked: bool,
+    pub keep_alive: bool,
+    pub is_upgrade_101: bool,
+    pub truncated: bool,
+}
+
+/// Errors produced while reading or decoding raw HTTP/1.1 wire messages.
+#[derive(Debug, Error)]
+pub enum WireError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("unexpected EOF while reading HTTP message")]
+    UnexpectedEof,
+    #[error("HTTP header block exceeds maximum allowed size ({0} bytes)")]
+    HeaderTooLarge(usize),
+    #[error("missing HTTP header terminator")]
+    MissingHeaderTerminator,
+    #[error("invalid HTTP request: {0}")]
+    InvalidRequest(String),
+    #[error("invalid HTTP response: {0}")]
+    InvalidResponse(String),
+    #[error("invalid Content-Length header: {0}")]
+    InvalidContentLength(String),
+    #[error("invalid chunked transfer encoding: {0}")]
+    InvalidChunkedEncoding(String),
+}
+
+struct FramingHeaders {
+    host_header: Option<String>,
+    content_length: Option<usize>,
+    content_type: Option<String>,
+    content_encoding: Option<String>,
+    is_chunked: bool,
+    has_conn_close: bool,
+    has_conn_keep_alive: bool,
+}
+
+impl FramingHeaders {
+    fn from_httparse(headers: &[httparse::Header<'_>]) -> Result<Self, WireError> {
+        let mut host_header = None;
+        let mut content_length: Option<usize> = None;
+        let mut content_type = None;
+        let mut content_encoding = None;
+        let mut is_chunked = false;
+        let mut has_conn_close = false;
+        let mut has_conn_keep_alive = false;
+
+        for h in headers {
+            let val_str = std::str::from_utf8(h.value).ok().map(str::trim);
+
+            if h.name.eq_ignore_ascii_case("host") {
+                if host_header.is_none()
+                    && let Some(v) = val_str
+                {
+                    host_header = Some(v.to_string());
+                }
+            } else if h.name.eq_ignore_ascii_case("content-length") {
+                let raw_val = val_str.ok_or_else(|| {
+                    WireError::InvalidContentLength("non-UTF-8 Content-Length value".to_string())
+                })?;
+                let parsed = raw_val
+                    .parse::<usize>()
+                    .map_err(|e| WireError::InvalidContentLength(format!("{raw_val:?}: {e}")))?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(WireError::InvalidContentLength(format!(
+                            "conflicting Content-Length values: {prev} vs {parsed}"
+                        )));
+                    }
+                } else {
+                    content_length = Some(parsed);
+                }
+            } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+                if let Some(v) = val_str
+                    && has_token_ci(v, "chunked")
+                {
+                    is_chunked = true;
+                }
+            } else if h.name.eq_ignore_ascii_case("connection") {
+                if let Some(v) = val_str {
+                    if has_token_ci(v, "close") {
+                        has_conn_close = true;
+                    }
+                    if has_token_ci(v, "keep-alive") {
+                        has_conn_keep_alive = true;
+                    }
+                }
+            } else if h.name.eq_ignore_ascii_case("content-type") {
+                if content_type.is_none()
+                    && let Some(v) = val_str
+                {
+                    content_type = Some(v.to_string());
+                }
+            } else if h.name.eq_ignore_ascii_case("content-encoding")
+                && let Some(v) = val_str
+                && !v.is_empty()
+            {
+                content_encoding = match content_encoding {
+                    Some(prev) => Some(format!("{prev}, {v}")),
+                    None => Some(v.to_string()),
+                };
+            }
+        }
+
+        Ok(Self {
+            host_header,
+            content_length,
+            content_type,
+            content_encoding,
+            is_chunked,
+            has_conn_close,
+            has_conn_keep_alive,
+        })
+    }
+
+    fn compute_keep_alive(&self, minor_version: u8) -> bool {
+        if minor_version >= 1 {
+            !self.has_conn_close
+        } else {
+            self.has_conn_keep_alive && !self.has_conn_close
+        }
+    }
+}
+
+fn has_token_ci(header_value: &str, token: &str) -> bool {
+    header_value
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+}
+
+fn find_header_end(buf: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut i = start;
+    while i < buf.len() {
+        if buf[i..].starts_with(b"\r\n\r\n") {
+            return Some((i, i + 4));
+        }
+        if buf[i..].starts_with(b"\n\n") {
+            let head_end = if i > 0 && buf[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            return Some((head_end, i + 2));
+        }
+        i += 1;
+    }
+    None
+}
+
+async fn read_head_bytes<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u8>>, WireError> {
+    let mut buf = Vec::new();
+    let max_total = MAX_HEADER_BYTES + 4;
+
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(WireError::UnexpectedEof);
+        }
+
+        let prev_len = buf.len();
+        let remaining = max_total.saturating_sub(prev_len);
+        let to_take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..to_take]);
+
+        let search_from = prev_len.saturating_sub(3);
+        if let Some((head_end, consume_end)) = find_header_end(&buf, search_from) {
+            if head_end > MAX_HEADER_BYTES {
+                return Err(WireError::HeaderTooLarge(MAX_HEADER_BYTES));
+            }
+            let consume_from_chunk = consume_end - prev_len;
+            reader.consume(consume_from_chunk);
+            buf.truncate(head_end);
+            return Ok(Some(buf));
+        }
+
+        reader.consume(to_take);
+        if buf.len() >= max_total {
+            return Err(WireError::HeaderTooLarge(MAX_HEADER_BYTES));
+        }
+    }
+}
+
+/// Builds a CRLF-terminated copy of `raw_head` strictly for `httparse`, leaving `raw_head` untouched.
+fn normalize_head_for_parse(raw_head: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw_head.len() + 8);
+    let mut prev = 0u8;
+    for &b in raw_head {
+        if b == b'\n' && prev != b'\r' {
+            out.push(b'\r');
+        }
+        out.push(b);
+        prev = b;
+    }
+    out.extend_from_slice(b"\r\n\r\n");
+    out
+}
+
+async fn read_line_crlf<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, WireError> {
+    let mut line = Vec::new();
+    let n = reader.read_until(b'\n', &mut line).await?;
+    if n == 0 {
+        return Err(WireError::UnexpectedEof);
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(line)
+}
+
+async fn read_exact_capped<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+    out: &mut Vec<u8>,
+    max_body: usize,
+) -> Result<bool, WireError> {
+    let mut remaining = len;
+    let mut truncated = false;
+    let mut drain = [0u8; DRAIN_BUF_SIZE];
+
+    while remaining > 0 {
+        let keep_room = max_body.saturating_sub(out.len());
+        if keep_room > 0 {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                return Err(WireError::UnexpectedEof);
+            }
+            let take = chunk.len().min(remaining).min(keep_room);
+            out.extend_from_slice(&chunk[..take]);
+            reader.consume(take);
+            remaining -= take;
+        } else {
+            truncated = true;
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                return Err(WireError::UnexpectedEof);
+            }
+            let take = chunk.len().min(remaining).min(drain.len());
+            drain[..take].copy_from_slice(&chunk[..take]);
+            reader.consume(take);
+            remaining -= take;
+        }
+    }
+    Ok(truncated)
+}
+
+fn parse_chunk_size(line: &[u8]) -> Result<usize, WireError> {
+    let s = std::str::from_utf8(line)
+        .map_err(|_| WireError::InvalidChunkedEncoding("non-UTF-8 chunk size line".into()))?;
+    let size_part = s.split(';').next().unwrap_or("").trim();
+    if size_part.is_empty() {
+        return Err(WireError::InvalidChunkedEncoding("empty chunk size".into()));
+    }
+    usize::from_str_radix(size_part, 16)
+        .map_err(|e| WireError::InvalidChunkedEncoding(format!("{size_part:?}: {e}")))
+}
+
+async fn consume_chunk_terminator<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<(), WireError> {
+    let line = read_line_crlf(reader).await?;
+    if !line.is_empty() {
+        return Err(WireError::InvalidChunkedEncoding(
+            "expected CRLF after chunk payload".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn read_chunked_body<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_body: usize,
+) -> Result<(Vec<u8>, bool), WireError> {
+    let mut body = Vec::new();
+    let mut truncated = false;
+
+    loop {
+        let size_line = read_line_crlf(reader).await?;
+        let chunk_size = parse_chunk_size(&size_line)?;
+        if chunk_size == 0 {
+            // Drain optional trailer header lines until terminating blank line.
+            loop {
+                let trailer = read_line_crlf(reader).await?;
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            return Ok((body, truncated));
+        }
+
+        let chunk_truncated = read_exact_capped(reader, chunk_size, &mut body, max_body).await?;
+        truncated |= chunk_truncated;
+        consume_chunk_terminator(reader).await?;
+    }
+}
+
+async fn read_until_eof_capped<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_body: usize,
+) -> Result<(Vec<u8>, bool), WireError> {
+    let mut body = Vec::new();
+    let mut truncated = false;
+
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        let keep_room = max_body.saturating_sub(body.len());
+        if keep_room == 0 {
+            truncated = true;
+            break;
+        }
+        let take = chunk.len().min(keep_room);
+        body.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
+    }
+
+    Ok((body, truncated))
+}
+
+/// Reads a single raw HTTP/1.1 request from `reader`.
+///
+/// Returns `Ok(None)` on clean EOF before any header bytes are read.
+/// The boolean in the returned tuple indicates whether the request body exceeded `max_body`.
+pub async fn read_raw_request<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_body: usize,
+) -> Result<Option<(RawHttpRequest, bool)>, WireError> {
+    let Some(raw_head) = read_head_bytes(reader).await? else {
+        return Ok(None);
+    };
+
+    let parse_buf = normalize_head_for_parse(&raw_head);
+    let mut header_cap = INITIAL_HEADERS;
+    let (method, target, minor_version, framing) = loop {
+        let mut headers = vec![httparse::EMPTY_HEADER; header_cap];
+        let mut req = httparse::Request::new(&mut headers);
+        match req.parse(&parse_buf) {
+            Ok(httparse::Status::Complete(_)) => {
+                let method = req
+                    .method
+                    .ok_or_else(|| WireError::InvalidRequest("missing method".into()))?
+                    .to_string();
+                let target = req
+                    .path
+                    .ok_or_else(|| WireError::InvalidRequest("missing request target".into()))?
+                    .to_string();
+                let minor = req.version.unwrap_or(1);
+                let framing = FramingHeaders::from_httparse(req.headers)?;
+                break (method, target, minor, framing);
+            }
+            Ok(httparse::Status::Partial) => {
+                return Err(WireError::InvalidRequest("incomplete request head".into()));
+            }
+            Err(httparse::Error::TooManyHeaders) if header_cap < MAX_HEADERS => {
+                header_cap = (header_cap * 2).min(MAX_HEADERS);
+            }
+            Err(e) => return Err(WireError::InvalidRequest(e.to_string())),
+        }
+    };
+
+    let (body, truncated) = if framing.is_chunked {
+        read_chunked_body(reader, max_body).await?
+    } else if let Some(len) = framing.content_length {
+        let mut body = Vec::with_capacity(len.min(max_body));
+        let truncated = read_exact_capped(reader, len, &mut body, max_body).await?;
+        (body, truncated)
+    } else {
+        (Vec::new(), false)
+    };
+
+    let keep_alive = framing.compute_keep_alive(minor_version);
+    Ok(Some((
+        RawHttpRequest {
+            raw_head,
+            body,
+            method,
+            target,
+            version: format!("HTTP/1.{minor_version}"),
+            host_header: framing.host_header,
+            content_length: framing.content_length,
+            is_chunked: framing.is_chunked,
+            keep_alive,
+        },
+        truncated,
+    )))
+}
+
+/// Reads a single raw HTTP/1.1 response from `reader`, skipping interim `1xx` (except `101`).
+///
+/// Honors zero-body rules for `HEAD`, `204`, `304`, and `101 Switching Protocols`.
+pub async fn read_raw_response<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    request_method: &str,
+    max_body: usize,
+) -> Result<RawHttpResponse, WireError> {
+    let is_head = request_method.eq_ignore_ascii_case("HEAD");
+
+    for _ in 0..=MAX_INTERIM_RESPONSES {
+        let raw_head = read_head_bytes(reader)
+            .await?
+            .ok_or(WireError::UnexpectedEof)?;
+
+        let parse_buf = normalize_head_for_parse(&raw_head);
+        let mut header_cap = INITIAL_HEADERS;
+        let (status_code, reason, minor_version, framing) = loop {
+            let mut headers = vec![httparse::EMPTY_HEADER; header_cap];
+            let mut resp = httparse::Response::new(&mut headers);
+            match resp.parse(&parse_buf) {
+                Ok(httparse::Status::Complete(_)) => {
+                    let code = resp
+                        .code
+                        .ok_or_else(|| WireError::InvalidResponse("missing status code".into()))?;
+                    let reason = resp.reason.unwrap_or("").to_string();
+                    let minor = resp.version.unwrap_or(1);
+                    let framing = FramingHeaders::from_httparse(resp.headers)?;
+                    break (code, reason, minor, framing);
+                }
+                Ok(httparse::Status::Partial) => {
+                    return Err(WireError::InvalidResponse("incomplete response head".into()));
+                }
+                Err(httparse::Error::TooManyHeaders) if header_cap < MAX_HEADERS => {
+                    header_cap = (header_cap * 2).min(MAX_HEADERS);
+                }
+                Err(e) => return Err(WireError::InvalidResponse(e.to_string())),
+            }
+        };
+
+        if status_code == 101 {
+            return Ok(RawHttpResponse {
+                raw_head,
+                body: Vec::new(),
+                status_code,
+                reason,
+                content_type: framing.content_type,
+                content_encoding: framing.content_encoding,
+                is_chunked: false,
+                keep_alive: false,
+                is_upgrade_101: true,
+                truncated: false,
+            });
+        }
+
+        if (100..200).contains(&status_code) {
+            continue;
+        }
+
+        let no_body = is_head || status_code == 204 || status_code == 304;
+        let (body, truncated) = if no_body {
+            (Vec::new(), false)
+        } else if framing.is_chunked {
+            read_chunked_body(reader, max_body).await?
+        } else if let Some(len) = framing.content_length {
+            let mut body = Vec::with_capacity(len.min(max_body));
+            let truncated = read_exact_capped(reader, len, &mut body, max_body).await?;
+            (body, truncated)
+        } else {
+            read_until_eof_capped(reader, max_body).await?
+        };
+
+        let keep_alive =
+            (no_body || framing.is_chunked || framing.content_length.is_some())
+                && framing.compute_keep_alive(minor_version);
+
+        return Ok(RawHttpResponse {
+            raw_head,
+            body,
+            status_code,
+            reason,
+            content_type: framing.content_type,
+            content_encoding: framing.content_encoding,
+            is_chunked: framing.is_chunked,
+            keep_alive,
+            is_upgrade_101: false,
+            truncated,
+        });
+    }
+
+    Err(WireError::InvalidResponse(
+        "too many interim 1xx responses".into(),
+    ))
+}
+
+/// Splits a raw HTTP message into exact head bytes (without trailing blank line) and body bytes.
+pub fn parse_raw_head_bytes(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>), WireError> {
+    let Some((head_end, body_start)) = find_header_end(raw, 0) else {
+        return Err(WireError::MissingHeaderTerminator);
+    };
+    Ok((raw[..head_end].to_vec(), raw[body_start..].to_vec()))
+}
+
+/// Normalizes header line endings to CRLF and updates `Content-Length` without reordering or
+/// changing header name casing.
+///
+/// When `strip_chunked` is `true`, removes the `chunked` token from `Transfer-Encoding` (dropping
+/// the header entirely if it contained only `chunked`).
+pub fn apply_auto_content_length(head: &str, body: &[u8], strip_chunked: bool) -> String {
+    let trimmed = head.trim_end_matches(['\r', '\n']);
+    let mut lines: Vec<String> = Vec::new();
+    let mut updated_cl = false;
+    let mut stripped_chunked = false;
+
+    for raw_line in trimmed.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((name, value)) = line.split_once(':') {
+            let name_trimmed = name.trim();
+            if strip_chunked && name_trimmed.eq_ignore_ascii_case("transfer-encoding") {
+                let remaining: Vec<&str> = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .filter(|t| {
+                        if t.eq_ignore_ascii_case("chunked") {
+                            stripped_chunked = true;
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                if remaining.is_empty() {
+                    continue;
+                }
+                lines.push(format!("{name}: {}", remaining.join(", ")));
+                continue;
+            }
+
+            if name_trimmed.eq_ignore_ascii_case("content-length") {
+                if !updated_cl {
+                    lines.push(format!("{name}: {}", body.len()));
+                    updated_cl = true;
+                }
+                continue;
+            }
+        }
+        lines.push(line.to_string());
+    }
+
+    if !updated_cl && (!body.is_empty() || stripped_chunked) {
+        lines.push(format!("Content-Length: {}", body.len()));
+    }
+
+    lines.join("\r\n")
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body slice into raw payload bytes.
+pub fn dechunk_bytes(chunked: &[u8]) -> Result<Vec<u8>, WireError> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+
+    loop {
+        let line_end = chunked[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or_else(|| {
+                WireError::InvalidChunkedEncoding("unexpected EOF reading chunk size".into())
+            })?;
+        let raw_line = &chunked[pos..pos + line_end];
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        pos += line_end + 1;
+
+        let chunk_size = parse_chunk_size(line)?;
+        if chunk_size == 0 {
+            return Ok(out);
+        }
+
+        let end = pos
+            .checked_add(chunk_size)
+            .filter(|&e| e <= chunked.len())
+            .ok_or_else(|| {
+                WireError::InvalidChunkedEncoding("unexpected EOF in chunk payload".into())
+            })?;
+        out.extend_from_slice(&chunked[pos..end]);
+        pos = end;
+
+        if chunked[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if chunked[pos..].starts_with(b"\n") {
+            pos += 1;
+        } else {
+            return Err(WireError::InvalidChunkedEncoding(
+                "missing CRLF after chunk payload".into(),
+            ));
+        }
+    }
+}
+
+fn read_capped<R: Read>(mut reader: R) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut limited = (&mut reader).take(MAX_DECOMPRESS_BYTES as u64 + 1);
+    limited.read_to_end(&mut out).ok()?;
+    if out.len() > MAX_DECOMPRESS_BYTES {
+        return None;
+    }
+    Some(out)
+}
+
+/// Decompresses `body` according to `Content-Encoding` (`gzip`, `x-gzip`, `deflate`, `br`).
+///
+/// Returns `None` if no decompression applies or if decompression fails.
+pub fn decompress_body(body: &[u8], content_encoding: Option<&str>) -> Option<Vec<u8>> {
+    let encoding_header = content_encoding?.trim();
+    if encoding_header.is_empty() {
+        return None;
+    }
+
+    let encodings: Vec<String> = encoding_header
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "identity")
+        .collect();
+    if encodings.is_empty() {
+        return None;
+    }
+
+    let mut current = body.to_vec();
+    for enc in encodings.into_iter().rev() {
+        current = match enc.as_str() {
+            "gzip" | "x-gzip" => read_capped(GzDecoder::new(Cursor::new(&current)))?,
+            "deflate" => read_capped(ZlibDecoder::new(Cursor::new(&current)))
+                .or_else(|| read_capped(DeflateDecoder::new(Cursor::new(&current))))?,
+            "br" => read_capped(brotli::Decompressor::new(Cursor::new(&current), 4096))?,
+            _ => return None,
+        };
+    }
+
+    Some(current)
+}
+
+/// Formats an HTTP head and body for human inspection (decompressing and pretty-printing JSON).
+pub fn format_pretty_message(
+    raw_head: &[u8],
+    body: &[u8],
+    content_type: Option<&str>,
+    content_encoding: Option<&str>,
+) -> String {
+    let head_str = String::from_utf8_lossy(raw_head)
+        .replace("\r\n", "\n")
+        .trim_end_matches('\n')
+        .to_string();
+
+    let decompressed = decompress_body(body, content_encoding);
+    let effective = decompressed.as_deref().unwrap_or(body);
+    if effective.is_empty() {
+        return head_str;
+    }
+
+    let formatted_body = if let Ok(text) = std::str::from_utf8(effective) {
+        let trimmed = text.trim_start();
+        let looks_json = content_type
+            .map(|ct| ct.to_ascii_lowercase().contains("json"))
+            .unwrap_or(false)
+            || trimmed.starts_with('{')
+            || trimmed.starts_with('[');
+        if looks_json
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
+            && let Ok(pretty) = serde_json::to_string_pretty(&val)
+        {
+            pretty
+        } else {
+            text.to_string()
+        }
+    } else {
+        format!("[binary body: {} bytes]", effective.len())
+    };
+
+    format!("{head_str}\n\n{formatted_body}")
+}
+
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn format_target_url(target: &TargetEndpoint, req_target: &str) -> String {
+    if req_target.starts_with("http://") || req_target.starts_with("https://") {
+        return req_target.to_string();
+    }
+
+    let is_default_port = (target.scheme.eq_ignore_ascii_case("http") && target.port == 80)
+        || (target.scheme.eq_ignore_ascii_case("https") && target.port == 443);
+    let host = if target.host.contains(':') && !target.host.starts_with('[') {
+        format!("[{}]", target.host)
+    } else {
+        target.host.clone()
+    };
+    let authority = if is_default_port {
+        host
+    } else {
+        format!("{host}:{}", target.port)
+    };
+    let path = if req_target.is_empty() {
+        "/"
+    } else if req_target.starts_with('/') {
+        req_target
+    } else {
+        return format!("{}://{authority}/{req_target}", target.scheme);
+    };
+    format!("{}://{authority}{path}", target.scheme)
+}
+
+/// Converts a raw HTTP request and target endpoint into a shell-escaped `curl` command.
+pub fn to_curl_command(target: &TargetEndpoint, req: &RawHttpRequest) -> String {
+    let mut parts = Vec::new();
+    parts.push("curl".to_string());
+
+    if !req.method.eq_ignore_ascii_case("GET") {
+        parts.push(format!("-X {}", req.method));
+    }
+
+    let url = format_target_url(target, &req.target);
+    parts.push(shell_quote(&url));
+
+    let head_lossy = String::from_utf8_lossy(&req.raw_head);
+    for raw_line in head_lossy.split('\n').skip(1) {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name_trimmed = name.trim();
+        if !req.body.is_empty()
+            && (name_trimmed.eq_ignore_ascii_case("content-length")
+                || name_trimmed.eq_ignore_ascii_case("transfer-encoding"))
+        {
+            continue;
+        }
+        parts.push(format!("-H {}", shell_quote(&format!("{name_trimmed}: {}", value.trim()))));
+    }
+
+    if !req.body.is_empty() {
+        if let Ok(text) = std::str::from_utf8(&req.body)
+            && !text.contains('\0')
+        {
+            parts.push(format!("--data-raw {}", shell_quote(text)));
+        } else {
+            let mut hex = String::with_capacity(req.body.len() * 4 + 3);
+            hex.push_str("$'");
+            for &b in &req.body {
+                use std::fmt::Write;
+                let _ = write!(hex, "\\x{b:02x}");
+            }
+            hex.push('\'');
+            parts.push(format!("--data-binary {hex}"));
+        }
+    }
+
+    parts.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    /// Yields at most 1 byte per poll to test incremental header/body boundary framing.
+    struct OneByteReader<'a>(&'a [u8]);
+
+    impl AsyncRead for OneByteReader<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if let Some((&first, rest)) = self.0.split_first() {
+                buf.put_slice(&[first]);
+                self.0 = rest;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn preserves_header_casing_order_and_handles_head_204_followed_by_chunked() {
+        let raw_req = b"POST /v1/Items?a=1 HTTP/1.1\r\nX-Custom-AbC: Val1\r\nHost: api.test\r\nContent-Length: 5\r\n\r\nhello";
+        let mut req_reader = Cursor::new(raw_req.as_slice());
+        let (req, truncated) = read_raw_request(&mut req_reader, MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("request parse should succeed")
+            .expect("request should not be EOF");
+
+        assert!(!truncated);
+        assert_eq!(
+            req.raw_head,
+            b"POST /v1/Items?a=1 HTTP/1.1\r\nX-Custom-AbC: Val1\r\nHost: api.test\r\nContent-Length: 5"
+        );
+        assert_eq!(req.body, b"hello");
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.target, "/v1/Items?a=1");
+        assert_eq!(req.version, "HTTP/1.1");
+        assert_eq!(req.host_header.as_deref(), Some("api.test"));
+        assert_eq!(req.content_length, Some(5));
+        assert!(!req.is_chunked);
+        assert!(req.keep_alive);
+
+        // Two back-to-back responses: 204 followed by chunked 200.
+        let stream_204 = concat!(
+            "HTTP/1.1 204 No Content\r\nX-A: 1\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        );
+        let mut resp_reader = Cursor::new(stream_204.as_bytes());
+        let r1 = read_raw_response(&mut resp_reader, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("204 response should parse");
+        assert_eq!(r1.status_code, 204);
+        assert!(r1.body.is_empty());
+        assert!(r1.keep_alive);
+        assert!(!r1.is_upgrade_101);
+
+        let r2 = read_raw_response(&mut resp_reader, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("chunked response should parse");
+        assert_eq!(r2.status_code, 200);
+        assert!(r2.is_chunked);
+        assert_eq!(r2.body, b"hello");
+
+        // HEAD response with Content-Length: 999 followed by chunked 200.
+        let stream_head = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        );
+        let mut head_reader = Cursor::new(stream_head.as_bytes());
+        let h1 = read_raw_response(&mut head_reader, "HEAD", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("HEAD response should parse");
+        assert_eq!(h1.status_code, 200);
+        assert!(h1.body.is_empty());
+
+        let h2 = read_raw_response(&mut head_reader, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("response after HEAD should parse");
+        assert_eq!(h2.status_code, 200);
+        assert_eq!(h2.body, b"hello");
+
+        // Byte-by-byte stream delivery splits CRLFCRLF across reads.
+        let mut slow = tokio::io::BufReader::new(OneByteReader(raw_req));
+        let (slow_req, _) = read_raw_request(&mut slow, MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("1-byte stream parse")
+            .expect("not EOF");
+        assert_eq!(slow_req.raw_head, req.raw_head);
+        assert_eq!(slow_req.body, b"hello");
+    }
+
+    #[test]
+    fn auto_content_length_updates_without_reordering_or_lowercasing_headers() {
+        let head = "X-Foo: bar\nContent-Length: 1\nHost: a.test";
+        let updated = apply_auto_content_length(head, b"hello", false);
+        assert_eq!(updated, "X-Foo: bar\r\nContent-Length: 5\r\nHost: a.test");
+
+        let chunked_head = "POST /up HTTP/1.1\nX-AbC: 1\nTransfer-Encoding: chunked\nHost: a.test";
+        let stripped = apply_auto_content_length(chunked_head, b"hello", true);
+        assert_eq!(
+            stripped,
+            "POST /up HTTP/1.1\r\nX-AbC: 1\r\nHost: a.test\r\nContent-Length: 5"
+        );
+    }
+
+    #[test]
+    fn decompress_and_pretty_prints_gzip_json_and_builds_curl() {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(br#"{"a":1}"#).expect("gzip write");
+        let gz = encoder.finish().expect("gzip finish");
+
+        let raw_head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip";
+        let pretty = format_pretty_message(raw_head, &gz, Some("application/json"), Some("gzip"));
+        assert!(pretty.contains("HTTP/1.1 200 OK"));
+        assert!(pretty.contains("{\n  \"a\": 1\n}"));
+
+        let target = TargetEndpoint {
+            scheme: "https".to_string(),
+            host: "api.example.com".to_string(),
+            port: 443,
+        };
+        let req = RawHttpRequest {
+            raw_head:
+                b"POST /v1/login HTTP/1.1\r\nHost: api.example.com\r\nX-Token: a'b\r\nContent-Length: 7"
+                    .to_vec(),
+            body: br#"{"a":1}"#.to_vec(),
+            method: "POST".to_string(),
+            target: "/v1/login".to_string(),
+            version: "HTTP/1.1".to_string(),
+            host_header: Some("api.example.com".to_string()),
+            content_length: Some(7),
+            is_chunked: false,
+            keep_alive: true,
+        };
+        let curl = to_curl_command(&target, &req);
+        assert!(curl.starts_with("curl "));
+        assert!(curl.contains("-X POST"));
+        assert!(curl.contains("'https://api.example.com/v1/login'"));
+        assert!(curl.contains("-H 'X-Token: a'\\''b'"));
+        assert!(curl.contains("--data-raw '{\"a\":1}'"));
+    }
+
+    #[tokio::test]
+    async fn handles_100_continue_101_upgrade_304_clean_eof_and_truncation() {
+        let mut empty = Cursor::new(b"".as_slice());
+        assert!(
+            read_raw_request(&mut empty, MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("clean EOF")
+                .is_none()
+        );
+
+        let interim = concat!(
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok",
+        );
+        let r = read_raw_response(&mut Cursor::new(interim.as_bytes()), "POST", 1024)
+            .await
+            .expect("100 continue followed by 201");
+        assert_eq!(r.status_code, 201);
+        assert_eq!(r.reason, "Created");
+        assert_eq!(r.body, b"ok");
+
+        let upgrade =
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        let u = read_raw_response(&mut Cursor::new(upgrade.as_bytes()), "GET", 1024)
+            .await
+            .expect("101 upgrade");
+        assert_eq!(u.status_code, 101);
+        assert!(u.is_upgrade_101);
+        assert!(!u.keep_alive);
+        assert!(u.body.is_empty());
+
+        let r304 = concat!(
+            "HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi",
+        );
+        let mut r304_reader = Cursor::new(r304.as_bytes());
+        let first = read_raw_response(&mut r304_reader, "GET", 1024)
+            .await
+            .expect("304");
+        assert!(first.body.is_empty());
+        let second = read_raw_response(&mut r304_reader, "GET", 1024)
+            .await
+            .expect("after 304");
+        assert_eq!(second.body, b"hi");
+
+        // Truncation drains remaining framed bytes on keep-alive connection.
+        let truncated_stream = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        );
+        let mut tr_reader = Cursor::new(truncated_stream.as_bytes());
+        let t1 = read_raw_response(&mut tr_reader, "GET", 4)
+            .await
+            .expect("truncated response");
+        assert!(t1.truncated);
+        assert_eq!(t1.body, b"0123");
+        let t2 = read_raw_response(&mut tr_reader, "GET", 1024)
+            .await
+            .expect("next response after truncation");
+        assert_eq!(t2.body, b"ok");
+    }
+
+    #[test]
+    fn parses_raw_head_bytes_and_dechunks_with_extensions_and_trailers() {
+        let (head, body) =
+            parse_raw_head_bytes(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\nbody\r\n\r\nmore")
+                .expect("split CRLF");
+        assert_eq!(head, b"GET / HTTP/1.1\r\nHost: a.test");
+        assert_eq!(body, b"body\r\n\r\nmore");
+
+        let (head_lf, body_lf) =
+            parse_raw_head_bytes(b"GET / HTTP/1.1\nHost: a.test\n\nxy").expect("split LF");
+        assert_eq!(head_lf, b"GET / HTTP/1.1\nHost: a.test");
+        assert_eq!(body_lf, b"xy");
+
+        assert!(parse_raw_head_bytes(b"GET / HTTP/1.1\r\nHost: a.test").is_err());
+
+        let chunked = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: yes\r\n\r\n";
+        assert_eq!(dechunk_bytes(chunked).expect("dechunk"), b"hello world");
+    }
+
+    #[test]
+    fn decompresses_deflate_and_brotli_and_handles_invalid_safely() {
+        use flate2::write::{DeflateEncoder, ZlibEncoder};
+
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib.write_all(b"zlib-ok").expect("zlib write");
+        let zlib_bytes = zlib.finish().expect("zlib finish");
+        assert_eq!(
+            decompress_body(&zlib_bytes, Some("deflate")).as_deref(),
+            Some(b"zlib-ok".as_slice())
+        );
+
+        let mut raw_deflate = DeflateEncoder::new(Vec::new(), Compression::default());
+        raw_deflate.write_all(b"raw-ok").expect("deflate write");
+        let deflate_bytes = raw_deflate.finish().expect("deflate finish");
+        assert_eq!(
+            decompress_body(&deflate_bytes, Some("deflate")).as_deref(),
+            Some(b"raw-ok".as_slice())
+        );
+
+        let mut br_out = Vec::new();
+        {
+            let mut br = brotli::CompressorWriter::new(&mut br_out, 4096, 4, 22);
+            br.write_all(b"brotli-ok").expect("br write");
+        }
+        assert_eq!(
+            decompress_body(&br_out, Some("br")).as_deref(),
+            Some(b"brotli-ok".as_slice())
+        );
+
+        assert_eq!(decompress_body(b"not-gzip", Some("gzip")), None);
+        assert_eq!(decompress_body(b"plain", Some("identity")), None);
+        assert_eq!(decompress_body(b"plain", None), None);
+    }
+}

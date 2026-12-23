@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/floatsuite-core",
+    "crates/floatsuite-proxy",
+    "crates/floatsuite-terminal",
+    "crates/floatsuite-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+
+[workspace.dependencies]
+brotli = "8"
+flate2 = "1.1"
+httparse = "1.10"
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.55", default-features = false }
+
+[profile.dev.package."*"]
+opt-level = 2

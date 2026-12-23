@@ -1,6 +1,6 @@
 # FloatSuite
 
-Rust 桌面 GUI 项目，采用 `cpui`（`0.4.3`）构建轻量级多悬浮窗桌面工具套件。
+Rust 桌面 GUI 项目，采用 `cpui`（`0.4.3`）构建 Winc 风格轻量级 HTTP/HTTPS 抓包调试 IDE（Proxy · History · Repeater · Terminal）。
 
 ## 上下文指针（按需读取）
 
