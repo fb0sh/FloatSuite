@@ -16,6 +16,7 @@ pub const MAX_CAPTURE_BODY_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_INLINE_EDIT_BYTES: usize = 512 * 1024;
 
 const MAX_HEADER_BYTES: usize = 128 * 1024;
+const MAX_CHUNK_SIZE_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADERS: usize = 1024;
 const INITIAL_HEADERS: usize = 64;
 const MAX_INTERIM_RESPONSES: usize = 8;
@@ -92,6 +93,7 @@ struct FramingHeaders {
     content_length: Option<usize>,
     content_type: Option<String>,
     content_encoding: Option<String>,
+    has_transfer_encoding: bool,
     is_chunked: bool,
     has_conn_close: bool,
     has_conn_keep_alive: bool,
@@ -103,7 +105,8 @@ impl FramingHeaders {
         let mut content_length: Option<usize> = None;
         let mut content_type = None;
         let mut content_encoding = None;
-        let mut is_chunked = false;
+        let mut has_transfer_encoding = false;
+        let mut last_transfer_coding: Option<String> = None;
         let mut has_conn_close = false;
         let mut has_conn_keep_alive = false;
 
@@ -120,6 +123,11 @@ impl FramingHeaders {
                 let raw_val = val_str.ok_or_else(|| {
                     WireError::InvalidContentLength("non-UTF-8 Content-Length value".to_string())
                 })?;
+                if raw_val.is_empty() || !raw_val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(WireError::InvalidContentLength(format!(
+                        "{raw_val:?}: must contain only ASCII digits"
+                    )));
+                }
                 let parsed = raw_val
                     .parse::<usize>()
                     .map_err(|e| WireError::InvalidContentLength(format!("{raw_val:?}: {e}")))?;
@@ -133,10 +141,15 @@ impl FramingHeaders {
                     content_length = Some(parsed);
                 }
             } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
-                if let Some(v) = val_str
-                    && has_token_ci(v, "chunked")
-                {
-                    is_chunked = true;
+                has_transfer_encoding = true;
+                let v = val_str.ok_or_else(|| {
+                    WireError::InvalidChunkedEncoding("non-UTF-8 Transfer-Encoding header".into())
+                })?;
+                for part in v.split(',') {
+                    let token = part.trim();
+                    if !token.is_empty() {
+                        last_transfer_coding = Some(token.to_ascii_lowercase());
+                    }
                 }
             } else if h.name.eq_ignore_ascii_case("connection") {
                 if let Some(v) = val_str {
@@ -164,11 +177,13 @@ impl FramingHeaders {
             }
         }
 
+        let is_chunked = last_transfer_coding.as_deref() == Some("chunked");
         Ok(Self {
             host_header,
             content_length,
             content_type,
             content_encoding,
+            has_transfer_encoding,
             is_chunked,
             has_conn_close,
             has_conn_keep_alive,
@@ -260,19 +275,46 @@ fn normalize_head_for_parse(raw_head: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn read_line_crlf<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, WireError> {
+async fn read_line_crlf_capped<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+    too_large: fn(usize) -> WireError,
+) -> Result<Vec<u8>, WireError> {
     let mut line = Vec::new();
-    let n = reader.read_until(b'\n', &mut line).await?;
-    if n == 0 {
-        return Err(WireError::UnexpectedEof);
+    let max_with_cr = max_len.saturating_add(1);
+
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Err(WireError::UnexpectedEof);
+        }
+
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let effective_len = if pos > 0 && chunk[pos - 1] == b'\r' {
+                line.len().saturating_add(pos - 1)
+            } else if pos == 0 && line.last() == Some(&b'\r') {
+                line.len().saturating_sub(1)
+            } else {
+                line.len().saturating_add(pos)
+            };
+            if effective_len > max_len {
+                return Err(too_large(max_len));
+            }
+            line.extend_from_slice(&chunk[..pos]);
+            reader.consume(pos + 1);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(line);
+        }
+
+        if line.len().saturating_add(chunk.len()) > max_with_cr {
+            return Err(too_large(max_len));
+        }
+        line.extend_from_slice(chunk);
+        let consumed = chunk.len();
+        reader.consume(consumed);
     }
-    if line.last() == Some(&b'\n') {
-        line.pop();
-    }
-    if line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    Ok(line)
 }
 
 async fn read_exact_capped<R: AsyncBufRead + Unpin>(
@@ -315,15 +357,25 @@ fn parse_chunk_size(line: &[u8]) -> Result<usize, WireError> {
     let s = std::str::from_utf8(line)
         .map_err(|_| WireError::InvalidChunkedEncoding("non-UTF-8 chunk size line".into()))?;
     let size_part = s.split(';').next().unwrap_or("").trim();
-    if size_part.is_empty() {
-        return Err(WireError::InvalidChunkedEncoding("empty chunk size".into()));
+    if size_part.is_empty() || !size_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(WireError::InvalidChunkedEncoding(format!(
+            "invalid chunk size {size_part:?}"
+        )));
     }
     usize::from_str_radix(size_part, 16)
         .map_err(|e| WireError::InvalidChunkedEncoding(format!("{size_part:?}: {e}")))
 }
 
+fn chunk_size_line_too_large(max_len: usize) -> WireError {
+    WireError::InvalidChunkedEncoding(format!("chunk size line exceeds {max_len} bytes"))
+}
+
+fn chunk_terminator_invalid(_max_len: usize) -> WireError {
+    WireError::InvalidChunkedEncoding("expected CRLF after chunk payload".into())
+}
+
 async fn consume_chunk_terminator<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<(), WireError> {
-    let line = read_line_crlf(reader).await?;
+    let line = read_line_crlf_capped(reader, 0, chunk_terminator_invalid).await?;
     if !line.is_empty() {
         return Err(WireError::InvalidChunkedEncoding(
             "expected CRLF after chunk payload".into(),
@@ -340,14 +392,30 @@ async fn read_chunked_body<R: AsyncBufRead + Unpin>(
     let mut truncated = false;
 
     loop {
-        let size_line = read_line_crlf(reader).await?;
+        let size_line =
+            read_line_crlf_capped(reader, MAX_CHUNK_SIZE_LINE_BYTES, chunk_size_line_too_large)
+                .await?;
         let chunk_size = parse_chunk_size(&size_line)?;
         if chunk_size == 0 {
             // Drain optional trailer header lines until terminating blank line.
+            let mut trailer_bytes = 0usize;
             loop {
-                let trailer = read_line_crlf(reader).await?;
+                let remaining = MAX_HEADER_BYTES.saturating_sub(trailer_bytes);
+                let trailer =
+                    read_line_crlf_capped(reader, remaining, WireError::HeaderTooLarge)
+                        .await
+                        .map_err(|e| match e {
+                            WireError::HeaderTooLarge(_) => {
+                                WireError::HeaderTooLarge(MAX_HEADER_BYTES)
+                            }
+                            other => other,
+                        })?;
                 if trailer.is_empty() {
                     break;
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
+                if trailer_bytes > MAX_HEADER_BYTES {
+                    return Err(WireError::HeaderTooLarge(MAX_HEADER_BYTES));
                 }
             }
             return Ok((body, truncated));
@@ -425,6 +493,12 @@ pub async fn read_raw_request<R: AsyncBufRead + Unpin>(
         }
     };
 
+    if framing.has_transfer_encoding && !framing.is_chunked {
+        return Err(WireError::InvalidChunkedEncoding(
+            "unsupported non-chunked final Transfer-Encoding on request".into(),
+        ));
+    }
+
     let (body, truncated) = if framing.is_chunked {
         read_chunked_body(reader, max_body).await?
     } else if let Some(len) = framing.content_length {
@@ -435,7 +509,8 @@ pub async fn read_raw_request<R: AsyncBufRead + Unpin>(
         (Vec::new(), false)
     };
 
-    let keep_alive = framing.compute_keep_alive(minor_version);
+    let has_te_and_cl = framing.has_transfer_encoding && framing.content_length.is_some();
+    let keep_alive = !has_te_and_cl && framing.compute_keep_alive(minor_version);
     Ok(Some((
         RawHttpRequest {
             raw_head,
@@ -516,6 +591,9 @@ pub async fn read_raw_response<R: AsyncBufRead + Unpin>(
             (Vec::new(), false)
         } else if framing.is_chunked {
             read_chunked_body(reader, max_body).await?
+        } else if framing.has_transfer_encoding {
+            // RFC 9112 §6.3: non-chunked final Transfer-Encoding on response is close-delimited.
+            read_until_eof_capped(reader, max_body).await?
         } else if let Some(len) = framing.content_length {
             let mut body = Vec::with_capacity(len.min(max_body));
             let truncated = read_exact_capped(reader, len, &mut body, max_body).await?;
@@ -524,9 +602,12 @@ pub async fn read_raw_response<R: AsyncBufRead + Unpin>(
             read_until_eof_capped(reader, max_body).await?
         };
 
+        let has_te_and_cl = framing.has_transfer_encoding && framing.content_length.is_some();
+        let body_framed = no_body
+            || framing.is_chunked
+            || (!framing.has_transfer_encoding && framing.content_length.is_some());
         let keep_alive =
-            (no_body || framing.is_chunked || framing.content_length.is_some())
-                && framing.compute_keep_alive(minor_version);
+            body_framed && !has_te_and_cl && framing.compute_keep_alive(minor_version);
 
         return Ok(RawHttpResponse {
             raw_head,
@@ -627,7 +708,27 @@ pub fn dechunk_bytes(chunked: &[u8]) -> Result<Vec<u8>, WireError> {
 
         let chunk_size = parse_chunk_size(line)?;
         if chunk_size == 0 {
-            return Ok(out);
+            let mut trailer_bytes = 0usize;
+            loop {
+                let line_end = chunked[pos..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .ok_or_else(|| {
+                        WireError::InvalidChunkedEncoding(
+                            "unexpected EOF reading chunk trailer".into(),
+                        )
+                    })?;
+                let raw_trailer = &chunked[pos..pos + line_end];
+                let trailer = raw_trailer.strip_suffix(b"\r").unwrap_or(raw_trailer);
+                pos += line_end + 1;
+                if trailer.is_empty() {
+                    return Ok(out);
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
+                if trailer_bytes > MAX_HEADER_BYTES {
+                    return Err(WireError::HeaderTooLarge(MAX_HEADER_BYTES));
+                }
+            }
         }
 
         let end = pos
@@ -780,7 +881,17 @@ pub fn to_curl_command(target: &TargetEndpoint, req: &RawHttpRequest) -> String 
     parts.push("curl".to_string());
 
     if !req.method.eq_ignore_ascii_case("GET") {
-        parts.push(format!("-X {}", req.method));
+        let method_token = if !req.method.is_empty()
+            && req
+                .method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            req.method.clone()
+        } else {
+            shell_quote(&req.method)
+        };
+        parts.push(format!("-X {method_token}"));
     }
 
     let url = format_target_url(target, &req.target);
@@ -1086,5 +1197,146 @@ mod tests {
         assert_eq!(decompress_body(b"not-gzip", Some("gzip")), None);
         assert_eq!(decompress_body(b"plain", Some("identity")), None);
         assert_eq!(decompress_body(b"plain", None), None);
+    }
+
+    #[tokio::test]
+    async fn chunked_line_limits_midline_eof_and_dechunk_trailers_are_enforced() {
+        // Mid-line EOF on chunk size line must return UnexpectedEof (not Ok).
+        let mut mid_eof = Cursor::new(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5".as_slice());
+        let err = read_raw_response(&mut mid_eof, "GET", 1024)
+            .await
+            .expect_err("mid-line EOF must fail");
+        assert!(matches!(err, WireError::UnexpectedEof));
+
+        // Oversized chunk-size line must fail cleanly.
+        let mut huge_size_line = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;".to_vec();
+        huge_size_line.extend(std::iter::repeat_n(b'a', MAX_CHUNK_SIZE_LINE_BYTES));
+        huge_size_line.extend_from_slice(b"\r\nhello\r\n0\r\n\r\n");
+        let err = read_raw_response(&mut Cursor::new(huge_size_line), "GET", 1024)
+            .await
+            .expect_err("oversized chunk-size line must fail");
+        assert!(matches!(err, WireError::InvalidChunkedEncoding(_)));
+
+        // Oversized total trailer block in read_chunked_body must fail with HeaderTooLarge.
+        let mut huge_trailers = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec();
+        let line = format!("X-Pad: {}\r\n", "a".repeat(1024));
+        for _ in 0..((MAX_HEADER_BYTES / line.len()) + 2) {
+            huge_trailers.extend_from_slice(line.as_bytes());
+        }
+        huge_trailers.extend_from_slice(b"\r\n");
+        let err = read_raw_response(&mut Cursor::new(huge_trailers), "GET", 1024)
+            .await
+            .expect_err("oversized trailers must fail");
+        assert!(matches!(err, WireError::HeaderTooLarge(_)));
+
+        // dechunk_bytes must reject truncated or unterminated trailer sections after 0 chunk.
+        assert!(matches!(
+            dechunk_bytes(b"5\r\nhello\r\n0\r\n"),
+            Err(WireError::InvalidChunkedEncoding(_))
+        ));
+        assert!(matches!(
+            dechunk_bytes(b"0\r\nX-Trailer: 1\r\n"),
+            Err(WireError::InvalidChunkedEncoding(_))
+        ));
+        assert!(matches!(
+            dechunk_bytes(b"0\r\nX-Trailer: 1"),
+            Err(WireError::InvalidChunkedEncoding(_))
+        ));
+        assert_eq!(
+            dechunk_bytes(b"0\r\nX-Trailer: 1\r\n\r\n").expect("valid trailer terminator"),
+            b""
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_framing_rejects_plus_lengths_non_final_chunked_and_closes_te_cl() {
+        // Leading '+' in Content-Length must be rejected.
+        let plus_cl = b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: +5\r\n\r\nhello";
+        let err = read_raw_request(&mut Cursor::new(plus_cl.as_slice()), 1024)
+            .await
+            .expect_err("leading '+' in Content-Length must fail");
+        assert!(matches!(err, WireError::InvalidContentLength(_)));
+
+        // Leading '+' in chunk size must be rejected in both dechunk_bytes and async reader.
+        assert!(matches!(
+            dechunk_bytes(b"+5\r\nhello\r\n0\r\n\r\n"),
+            Err(WireError::InvalidChunkedEncoding(_))
+        ));
+        let plus_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n";
+        assert!(matches!(
+            read_raw_response(&mut Cursor::new(plus_chunk.as_slice()), "GET", 1024).await,
+            Err(WireError::InvalidChunkedEncoding(_))
+        ));
+
+        // Non-final chunked Transfer-Encoding on request must be rejected.
+        let non_final_req =
+            b"POST / HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n";
+        assert!(matches!(
+            read_raw_request(&mut Cursor::new(non_final_req.as_slice()), 1024).await,
+            Err(WireError::InvalidChunkedEncoding(_))
+        ));
+
+        // Stacked Transfer-Encoding headers with chunked NOT last must also fail on request.
+        let stacked_non_final_req = b"POST / HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n";
+        assert!(matches!(
+            read_raw_request(&mut Cursor::new(stacked_non_final_req.as_slice()), 1024).await,
+            Err(WireError::InvalidChunkedEncoding(_))
+        ));
+
+        // Non-final chunked on response reads close-delimited and disables keep-alive.
+        let non_final_resp =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\nraw-bytes";
+        let resp = read_raw_response(&mut Cursor::new(non_final_resp.as_slice()), "GET", 1024)
+            .await
+            .expect("non-final TE response falls back to close-delimited");
+        assert!(!resp.is_chunked);
+        assert!(!resp.keep_alive);
+        assert_eq!(resp.body, b"raw-bytes");
+
+        // Both Transfer-Encoding: chunked and Content-Length must force keep_alive = false.
+        let te_cl_req = b"POST / HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let (req, _) = read_raw_request(&mut Cursor::new(te_cl_req.as_slice()), 1024)
+            .await
+            .expect("TE+CL request parses")
+            .expect("not EOF");
+        assert!(req.is_chunked);
+        assert!(!req.keep_alive);
+        assert_eq!(req.body, b"hello");
+
+        let te_cl_resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let resp = read_raw_response(&mut Cursor::new(te_cl_resp.as_slice()), "GET", 1024)
+            .await
+            .expect("TE+CL response parses");
+        assert!(resp.is_chunked);
+        assert!(!resp.keep_alive);
+        assert_eq!(resp.body, b"hello");
+    }
+
+    #[test]
+    fn to_curl_command_escapes_unusual_http_method() {
+        let target = TargetEndpoint {
+            scheme: "https".to_string(),
+            host: "example.com".to_string(),
+            port: 443,
+        };
+        let req = RawHttpRequest {
+            raw_head: b"GET / HTTP/1.1\r\nHost: example.com".to_vec(),
+            body: Vec::new(),
+            method: "POST; echo 'pwn'".to_string(),
+            target: "/".to_string(),
+            version: "HTTP/1.1".to_string(),
+            host_header: Some("example.com".to_string()),
+            content_length: None,
+            is_chunked: false,
+            keep_alive: true,
+        };
+        let curl = to_curl_command(&target, &req);
+        assert!(curl.contains("-X 'POST; echo '\\''pwn'\\'''"));
+
+        let safe_hyphen = RawHttpRequest {
+            method: "M-SEARCH".to_string(),
+            ..req
+        };
+        assert!(to_curl_command(&target, &safe_hyphen).contains("-X M-SEARCH "));
     }
 }
