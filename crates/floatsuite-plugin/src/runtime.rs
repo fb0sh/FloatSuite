@@ -1,0 +1,83 @@
+//! Clean runtime trait seam separating plugin orchestration from the underlying engine
+//! (QuickJS-NG in v1; future WASM runtime can implement the same trait).
+
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+use crate::types::{
+    ActionContext, ActionEffects, PluginManifest, PluginOrigin, RequestHookInput, RequestPatch,
+    ResponseHookInput, ResponsePatch,
+};
+
+/// Errors returned while loading, compiling, or executing plugins.
+#[derive(Debug, Error)]
+pub enum PluginError {
+    #[error("I/O error reading plugin {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("plugin compile/eval error: {0}")]
+    Compile(String),
+    #[error("invalid plugin manifest: {0}")]
+    InvalidManifest(String),
+    #[error("plugin execution timed out after {0}ms")]
+    Timeout(u64),
+    #[error("plugin execution error: {0}")]
+    Runtime(String),
+    #[error("plugin not found: {0}")]
+    NotFound(String),
+}
+
+/// Validated plugin source ready to be instantiated inside each worker thread's VM.
+#[derive(Debug, Clone)]
+pub struct CompiledPlugin {
+    pub manifest: PluginManifest,
+    pub origin: PluginOrigin,
+    pub path: PathBuf,
+    pub source: String,
+    pub has_request_hook: bool,
+    pub has_response_hook: bool,
+    pub has_action_hook: bool,
+}
+
+/// Callback sink invoked when a plugin calls `fs.log.{info,warn,error}`.
+pub type LogSink = std::sync::Arc<dyn Fn(&str, crate::types::PluginLogLevel, String) + Send + Sync>;
+
+/// Abstract plugin runtime interface implemented by the QuickJS worker pool (and future WASM).
+pub trait PluginRuntime: Send + Sync {
+    /// Parses & validates a single plugin source file, extracting its manifest and exported hooks.
+    fn inspect_plugin(
+        &self,
+        path: PathBuf,
+        origin: PluginOrigin,
+        source: String,
+    ) -> Result<CompiledPlugin, PluginError>;
+
+    /// Executes `onRequest(req)` on the given plugin.
+    fn invoke_request(
+        &self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        input: &RequestHookInput,
+    ) -> Result<RequestPatch, PluginError>;
+
+    /// Executes `onResponse(req, resp)` on the given plugin.
+    fn invoke_response(
+        &self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        input: &ResponseHookInput,
+    ) -> Result<ResponsePatch, PluginError>;
+
+    /// Executes `onAction(actionId, ctx)` on the given plugin.
+    fn invoke_action(
+        &self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        action_id: &str,
+        ctx: &ActionContext,
+    ) -> Result<ActionEffects, PluginError>;
+}

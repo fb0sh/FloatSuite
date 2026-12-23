@@ -1,0 +1,30 @@
+//! Embedded high-performance QuickJS-NG plugin engine for FloatSuite.
+//!
+//! Supports zero-runtime single-file `.js` (ESM) plugins with:
+//! - Rust pre-compiled `scopes` / `methods` / `contentTypes` / `maxBodyBytes` fast-path filtering
+//! - Lazy HTTP body getters (zero copy/decode when untouched)
+//! - Multi-core QuickJS worker pool with memory/stack limits and timeout circuit breakers
+//! - Rust-native `fs.crypto`, `fs.encoding`, `fs.compress`, and `fs.log` acceleration APIs
+
+pub mod host_api;
+pub mod manager;
+pub mod pool;
+pub mod quickjs;
+pub mod runtime;
+pub mod scope;
+pub mod templates;
+pub mod types;
+
+pub use manager::{PluginManager, apply_header_edit};
+pub use pool::QuickJsWorkerPool;
+pub use runtime::{CompiledPlugin, LogSink, PluginError, PluginRuntime};
+pub use scope::ScopeMatcher;
+pub use templates::{BUILTIN_TEMPLATES, PluginTemplate};
+pub use types::{
+    ActionContext, ActionEffects, ActionFileData, ActionRequestData, ActionResponseData,
+    ActionTarget, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY, HARD_MAX_BODY_BYTES, HeaderEdit,
+    NewRepeaterSpec, PluginActionSpec, PluginInfo, PluginLogEntry, PluginLogLevel, PluginManifest,
+    PluginOrigin, PluginStatus, ReloadReport, RepeaterMutation, RequestHookInput, RequestHookMeta,
+    RequestMutation, RequestPatch, ResponseHookInput, ResponseHookMeta, ResponsePatch,
+    SaveFileSpec, combine_path_and_query, format_request_url, resolve_updated_target,
+};

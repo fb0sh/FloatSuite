@@ -1,0 +1,351 @@
+//! Rust-side pre-compiled fast-path matcher for plugin `scopes`, `methods`, `contentTypes`,
+//! and `maxBodyBytes`. Unmatched traffic never touches QuickJS.
+
+use crate::types::{
+    HARD_MAX_BODY_BYTES, PluginManifest, RequestHookMeta, ResponseHookMeta,
+};
+
+#[derive(Debug, Clone)]
+enum HostPattern {
+    Any,
+    Exact(String),
+    /// Matches `example.com` and any `*.example.com` (stored without leading `*.`).
+    Suffix(String),
+}
+
+impl HostPattern {
+    fn matches(&self, host_lower: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(target) => host_lower == target,
+            Self::Suffix(suffix) => {
+                host_lower == suffix
+                    || (host_lower.len() > suffix.len()
+                        && host_lower.ends_with(suffix.as_str())
+                        && host_lower.as_bytes()[host_lower.len() - suffix.len() - 1] == b'.')
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ScopeRule {
+    host: HostPattern,
+    port: Option<u16>,
+    path_glob: Option<String>,
+}
+
+impl ScopeRule {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed == "*" {
+            return Some(Self {
+                host: HostPattern::Any,
+                port: None,
+                path_glob: None,
+            });
+        }
+        // Strip optional http:// or https:// prefix if a user writes a URL-like scope.
+        let without_scheme = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or(trimmed);
+
+        let (authority, path_glob) = match without_scheme.find('/') {
+            Some(idx) => {
+                let (auth, path) = without_scheme.split_at(idx);
+                (auth, Some(path.to_string()))
+            }
+            None => (without_scheme, None),
+        };
+
+        let (host_part, port) = if let Some(rest) = authority.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((ipv6, tail)) => {
+                    let port = tail
+                        .strip_prefix(':')
+                        .and_then(|p| p.parse::<u16>().ok());
+                    (ipv6, port)
+                }
+                None => (authority, None),
+            }
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            if let Ok(parsed) = p.parse::<u16>() {
+                (h, Some(parsed))
+            } else {
+                (authority, None)
+            }
+        } else {
+            (authority, None)
+        };
+
+        let host_lower = host_part.to_ascii_lowercase();
+        let host = if host_lower.is_empty() || host_lower == "*" {
+            HostPattern::Any
+        } else if let Some(suffix) = host_lower.strip_prefix("*.") {
+            HostPattern::Suffix(suffix.to_string())
+        } else {
+            HostPattern::Exact(host_lower)
+        };
+
+        Some(Self {
+            host,
+            port,
+            path_glob,
+        })
+    }
+
+    fn matches(&self, host_lower: &str, port: u16, path: &str) -> bool {
+        if !self.host.matches(host_lower) {
+            return false;
+        }
+        if let Some(expected_port) = self.port
+            && expected_port != port
+        {
+            return false;
+        }
+        if let Some(glob) = &self.path_glob
+            && !glob_match(glob, path)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Pre-compiled scope/method/content-type/size matcher built once at plugin load time.
+#[derive(Debug, Clone)]
+pub struct ScopeMatcher {
+    rules: Vec<ScopeRule>,
+    methods: Vec<String>,
+    content_types: Vec<String>,
+    max_body_bytes: usize,
+}
+
+impl ScopeMatcher {
+    pub fn from_manifest(manifest: &PluginManifest) -> Self {
+        let rules = manifest
+            .scopes
+            .iter()
+            .filter_map(|s| ScopeRule::parse(s))
+            .collect();
+        let methods = manifest
+            .methods
+            .iter()
+            .map(|m| m.trim().to_ascii_uppercase())
+            .filter(|m| !m.is_empty())
+            .collect();
+        let content_types = manifest
+            .content_types
+            .iter()
+            .map(|ct| ct.trim().to_ascii_lowercase())
+            .filter(|ct| !ct.is_empty())
+            .collect();
+        let max_body_bytes = manifest.max_body_bytes.min(HARD_MAX_BODY_BYTES);
+        Self {
+            rules,
+            methods,
+            content_types,
+            max_body_bytes,
+        }
+    }
+
+    /// Empty scopes never intercept Proxy traffic (safe default per spec §4.1).
+    pub fn has_any_scope(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
+    pub fn max_body_bytes(&self) -> usize {
+        self.max_body_bytes
+    }
+
+    pub fn matches_request(&self, meta: &RequestHookMeta) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        if meta.body_len > self.max_body_bytes {
+            return false;
+        }
+        if !self.methods.is_empty()
+            && !self
+                .methods
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&meta.method))
+        {
+            return false;
+        }
+        if !self.content_types.is_empty() && !self.matches_content_type(meta.content_type.as_deref())
+        {
+            return false;
+        }
+        let host_lower = meta.host.to_ascii_lowercase();
+        self.rules
+            .iter()
+            .any(|rule| rule.matches(&host_lower, meta.port, &meta.path))
+    }
+
+    pub fn matches_response(&self, meta: &ResponseHookMeta) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        if let Some(len) = meta.content_length
+            && len > self.max_body_bytes
+        {
+            return false;
+        }
+        if !self.methods.is_empty()
+            && !self
+                .methods
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&meta.method))
+        {
+            return false;
+        }
+        if !self.content_types.is_empty() && !self.matches_content_type(meta.content_type.as_deref())
+        {
+            return false;
+        }
+        let host_lower = meta.host.to_ascii_lowercase();
+        self.rules
+            .iter()
+            .any(|rule| rule.matches(&host_lower, meta.port, &meta.path))
+    }
+
+    fn matches_content_type(&self, ct: Option<&str>) -> bool {
+        let Some(raw) = ct else {
+            return false;
+        };
+        let mime = raw
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        self.content_types
+            .iter()
+            .any(|prefix| mime.starts_with(prefix.as_str()))
+    }
+}
+
+/// Simple `*` wildcard glob matcher on byte slices (O(N) worst-case via two-pointer backtracking).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::DEFAULT_PRIORITY;
+
+    fn manifest_with(
+        scopes: &[&str],
+        methods: &[&str],
+        content_types: &[&str],
+        max_body_bytes: usize,
+    ) -> PluginManifest {
+        PluginManifest {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            version: "0.1.0".to_string(),
+            description: String::new(),
+            priority: DEFAULT_PRIORITY,
+            scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+            methods: methods.iter().map(|s| (*s).to_string()).collect(),
+            content_types: content_types.iter().map(|s| (*s).to_string()).collect(),
+            max_body_bytes,
+            actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn matches_wildcard_host_port_path_method_content_type_and_max_body() {
+        let empty = ScopeMatcher::from_manifest(&manifest_with(&[], &[], &[], 1024));
+        assert!(!empty.has_any_scope());
+
+        let m = ScopeMatcher::from_manifest(&manifest_with(
+            &["*.example.com", "api.local:8443/v1/*"],
+            &["post", "PUT"],
+            &["application/json"],
+            512,
+        ));
+        assert!(m.has_any_scope());
+
+        let ok_req = RequestHookMeta {
+            scheme: "https".to_string(),
+            host: "sub.example.com".to_string(),
+            port: 443,
+            method: "POST".to_string(),
+            path: "/anything".to_string(),
+            query: String::new(),
+            content_type: Some("application/json; charset=utf-8".to_string()),
+            body_len: 128,
+        };
+        assert!(m.matches_request(&ok_req));
+
+        // Exact suffix match without subdomain also matches *.example.com
+        let mut root_req = ok_req.clone();
+        root_req.host = "example.com".to_string();
+        assert!(m.matches_request(&root_req));
+
+        // Prefix trap must NOT match
+        let mut fake_req = ok_req.clone();
+        fake_req.host = "badexample.com".to_string();
+        assert!(!m.matches_request(&fake_req));
+
+        // Host + port + path glob
+        let mut local_req = ok_req.clone();
+        local_req.host = "api.local".to_string();
+        local_req.port = 8443;
+        local_req.path = "/v1/orders/42".to_string();
+        assert!(m.matches_request(&local_req));
+
+        local_req.port = 443;
+        assert!(!m.matches_request(&local_req));
+
+        local_req.port = 8443;
+        local_req.path = "/v2/orders".to_string();
+        assert!(!m.matches_request(&local_req));
+
+        // Method / content-type / body size filters
+        let mut bad_method = ok_req.clone();
+        bad_method.method = "GET".to_string();
+        assert!(!m.matches_request(&bad_method));
+
+        let mut bad_ct = ok_req.clone();
+        bad_ct.content_type = Some("text/plain".to_string());
+        assert!(!m.matches_request(&bad_ct));
+
+        let mut too_big = ok_req;
+        too_big.body_len = 513;
+        assert!(!m.matches_request(&too_big));
+    }
+}
