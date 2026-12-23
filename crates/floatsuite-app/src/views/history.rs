@@ -1,15 +1,516 @@
-//! History view stub (full interactive implementation completed in Task 8).
+//! History view: filter toolbar, virtualized traffic table, context menu, and split inspector.
 
-use cpui::Ui;
+use std::time::Duration;
 
-use crate::state::FloatSuiteApp;
+use cpui::{Align, IconName, TableColumn, Theme, Ui};
 
-/// Renders the History tab placeholder view.
+use crate::state::{
+    FloatSuiteApp, PayloadViewMode, build_history_curl, format_history_url,
+};
+
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+
+const METHOD_OPTIONS: [(&str, &str); 8] = [
+    ("ALL", "全部方法"),
+    ("GET", "GET"),
+    ("POST", "POST"),
+    ("PUT", "PUT"),
+    ("DELETE", "DELETE"),
+    ("PATCH", "PATCH"),
+    ("HEAD", "HEAD"),
+    ("OPTIONS", "OPTIONS"),
+];
+
+const STATUS_OPTIONS: [(&str, &str); 5] = [
+    ("ALL", "全部状态"),
+    ("2xx", "2xx"),
+    ("3xx", "3xx"),
+    ("4xx", "4xx"),
+    ("5xx", "5xx"),
+];
+
+enum HistoryAction {
+    RefreshNow,
+    SelectRow(i64),
+    SendToRepeater(i64),
+    CopyCurl(i64),
+    CopyUrlById(i64),
+    CopyUrl(String),
+    DeleteRow(i64),
+    OpenClearDialog,
+    ClearAllConfirmed,
+    CopyInspectorReq,
+    CopyInspectorResp,
+}
+
+/// Renders the History tab view.
 pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
-    ui.column().fill().p(16).gap(10).children(|ui| {
-        ui.heading("History");
-        ui.text(format_args!("共 {} 条记录", app.history.total_count))
-            .text_sm()
-            .muted();
+    let t = ui.theme();
+    let mut action: Option<HistoryAction> = None;
+    let mut req_view_changed = false;
+    let mut resp_view_changed = false;
+
+    // Fire debounced search query once its virtual deadline elapses.
+    if let Some(due) = app.history.search_due_at {
+        let now = ui.elapsed();
+        if now >= due {
+            app.history.search_due_at = None;
+            action = Some(HistoryAction::RefreshNow);
+        } else {
+            ui.request_repaint_after(due - now);
+        }
+    }
+
+    let columns = [
+        TableColumn::new("#").w(54).align(Align::End),
+        TableColumn::new("Host").w(180),
+        TableColumn::new("Method").w(76),
+        TableColumn::new("Path").w_fill(),
+        TableColumn::new("Status").w(68).align(Align::End),
+        TableColumn::new("Length").w(82).align(Align::End),
+        TableColumn::new("MIME").w(130),
+        TableColumn::new("Time").w(74).align(Align::End),
+    ];
+
+    ui.column().fill().bg(t.background).children(|ui| {
+        // Filter toolbar
+        ui.flow()
+            .w_fill()
+            .px(12)
+            .py(8)
+            .gap(8)
+            .items_center()
+            .bg(t.surface)
+            .children(|ui| {
+                let search = ui
+                    .text_input(&mut app.history.filter.search)
+                    .placeholder("搜索 Host / Path / Method...")
+                    .icon(IconName::Search)
+                    .small()
+                    .w(220)
+                    .aria_label("搜索历史")
+                    .response();
+                if search.submitted() {
+                    app.history.search_due_at = None;
+                    action = Some(HistoryAction::RefreshNow);
+                } else if search.changed() {
+                    app.history.search_due_at = Some(ui.elapsed() + SEARCH_DEBOUNCE);
+                    ui.request_repaint_after(SEARCH_DEBOUNCE);
+                }
+
+                if ui
+                    .checkbox(&mut app.history.filter.search_payload, "搜索报文内容")
+                    .changed()
+                {
+                    action = Some(HistoryAction::RefreshNow);
+                }
+
+                let mut method_val = app.history.method_filter.as_str();
+                if ui
+                    .select(&mut method_val, &METHOD_OPTIONS)
+                    .small()
+                    .w(104)
+                    .aria_label("Method 筛选")
+                    .changed()
+                {
+                    app.history.method_filter = method_val.to_owned();
+                    action = Some(HistoryAction::RefreshNow);
+                }
+
+                let mut status_val = app.history.status_filter.as_str();
+                if ui
+                    .select(&mut status_val, &STATUS_OPTIONS)
+                    .small()
+                    .w(100)
+                    .aria_label("Status 筛选")
+                    .changed()
+                {
+                    app.history.status_filter = status_val.to_owned();
+                    action = Some(HistoryAction::RefreshNow);
+                }
+
+                if ui
+                    .switch(&mut app.history.filter.hide_static, "隐藏静态资源")
+                    .changed()
+                {
+                    action = Some(HistoryAction::RefreshNow);
+                }
+
+                ui.spacer();
+
+                if ui
+                    .button("清空历史")
+                    .icon(IconName::Trash)
+                    .small()
+                    .danger()
+                    .disabled(app.history.total_count == 0 && app.history.rows.is_empty())
+                    .clicked()
+                {
+                    action = Some(HistoryAction::OpenClearDialog);
+                }
+            });
+
+        ui.separator();
+
+        if let Some(err) = &app.history.last_error {
+            ui.row().w_fill().px(12).py(6).children(|ui| {
+                ui.alert(format_args!("{err}")).danger();
+            });
+        }
+
+        // Split pane: virtualized table on top, dual Request/Response inspector below
+        let mut split_h = app.history.split_size;
+        ui.resizable(&mut split_h)
+            .vertical()
+            .size_second()
+            .min(150)
+            .max(520)
+            .min_rest(140)
+            .first(|ui| {
+                let row_count = app.history.rows.len();
+                let mut selected_row = app
+                    .history
+                    .selected_id
+                    .and_then(|id| app.history.rows.iter().position(|r| r.id == id));
+
+                let rows_ref = &app.history.rows;
+                let table_resp = ui
+                    .table(&columns, row_count)
+                    .row_height(26)
+                    .h_fill()
+                    .selected(&mut selected_row)
+                    .show(|row, i| {
+                        let item = &rows_ref[i];
+                        let row_id = item.id;
+                        let resp = row.response();
+                        row.text(format_args!("{}", item.id)).tabular_nums(true).muted();
+                        row.text(format_args!("{}", item.host)).truncate();
+                        row.text(format_args!("{}", item.method)).mono();
+                        row.cell(|ui| {
+                            ui.text(format_args!("{}", item.path)).mono().truncate();
+                            render_row_context_menu(ui, &resp, row_id, &mut action);
+                        });
+                        row.text(format_args!("{}", item.status_code))
+                            .tabular_nums(true)
+                            .text_color(status_color(item.status_code, &t));
+                        row.text(format_args!("{}", item.response_len))
+                            .tabular_nums(true)
+                            .muted();
+                        row.text(format_args!("{}", item.mime_type)).truncate().muted();
+                        row.text(format_args!("{}ms", item.duration_ms))
+                            .tabular_nums(true)
+                            .muted();
+                    });
+
+                if table_resp.changed()
+                    && let Some(idx) = selected_row
+                    && let Some(summary) = app.history.rows.get(idx)
+                {
+                    action = Some(HistoryAction::SelectRow(summary.id));
+                }
+
+                if row_count == 0 {
+                    ui.row().w_fill().p(16).center().children(|ui| {
+                        ui.text("暂无匹配的抓包记录").text_sm().muted();
+                    });
+                }
+            })
+            .second(|ui| {
+                show_inspector(app, ui, &mut action, &mut req_view_changed, &mut resp_view_changed);
+            });
+        app.history.split_size = split_h;
     });
+
+    // Clear history confirmation modal
+    let confirmed_clear = ui
+        .alert_dialog("clear_history", "清空历史记录？")
+        .description("此操作将永久删除当前工作区中的所有抓包记录，且无法撤销。")
+        .cancel("取消")
+        .confirm("确认清空")
+        .danger()
+        .confirmed();
+    if confirmed_clear {
+        action = Some(HistoryAction::ClearAllConfirmed);
+    }
+
+    if req_view_changed || resp_view_changed {
+        app.sync_history_inspector();
+    }
+
+    if let Some(act) = action {
+        match act {
+            HistoryAction::RefreshNow => app.refresh_history_query(),
+            HistoryAction::SelectRow(id) => app.select_history_row(id),
+            HistoryAction::SendToRepeater(id) => app.send_history_to_repeater(id),
+            HistoryAction::CopyCurl(id) => {
+                if let Some(detail) = app
+                    .history
+                    .selected_detail
+                    .as_ref()
+                    .filter(|d| d.summary.id == id)
+                {
+                    let curl = build_history_curl(detail);
+                    app.clipboard.write_text(ui, &curl);
+                    app.status_message = Some("已复制为 curl 命令".to_owned());
+                } else {
+                    app.status_message = Some("请先点击选中该行以加载报文后再复制 curl".to_owned());
+                }
+            }
+            HistoryAction::CopyUrlById(id) => {
+                if let Some(summary) = app.history.rows.iter().find(|r| r.id == id) {
+                    let url = format_history_url(summary);
+                    app.clipboard.write_text(ui, &url);
+                    app.status_message = Some("已复制 URL".to_owned());
+                }
+            }
+            HistoryAction::CopyUrl(url) => {
+                app.clipboard.write_text(ui, &url);
+                app.status_message = Some("已复制 URL".to_owned());
+            }
+            HistoryAction::DeleteRow(id) => app.delete_history_row(id),
+            HistoryAction::OpenClearDialog => ui.open_dialog("clear_history"),
+            HistoryAction::ClearAllConfirmed => app.clear_all_history(),
+            HistoryAction::CopyInspectorReq => {
+                app.clipboard
+                    .write_text(ui, &app.history.req_inspector_text);
+                app.status_message = Some("已复制 Request 报文".to_owned());
+            }
+            HistoryAction::CopyInspectorResp => {
+                app.clipboard
+                    .write_text(ui, &app.history.resp_inspector_text);
+                app.status_message = Some("已复制 Response 报文".to_owned());
+            }
+        }
+    }
+}
+
+fn render_row_context_menu(
+    ui: &mut Ui<'_>,
+    resp: &cpui::Response,
+    row_id: i64,
+    action: &mut Option<HistoryAction>,
+) {
+    ui.context_menu(resp).children(|ui| {
+        if ui
+            .menu_item("发送到 Repeater")
+            .icon(IconName::Send)
+            .clicked()
+        {
+            *action = Some(HistoryAction::SendToRepeater(row_id));
+        }
+        if ui
+            .menu_item("复制为 curl")
+            .icon(IconName::Copy)
+            .clicked()
+        {
+            *action = Some(HistoryAction::CopyCurl(row_id));
+        }
+        if ui.menu_item("复制 URL").icon(IconName::Link).clicked() {
+            *action = Some(HistoryAction::CopyUrlById(row_id));
+        }
+        ui.menu_separator();
+        if ui
+            .menu_item("删除")
+            .icon(IconName::Trash)
+            .danger()
+            .clicked()
+        {
+            *action = Some(HistoryAction::DeleteRow(row_id));
+        }
+    });
+}
+
+fn show_inspector(
+    app: &mut FloatSuiteApp,
+    ui: &mut Ui<'_>,
+    action: &mut Option<HistoryAction>,
+    req_view_changed: &mut bool,
+    resp_view_changed: &mut bool,
+) {
+    let t = ui.theme();
+    let Some(detail) = app.history.selected_detail.as_ref() else {
+        ui.column().fill().center().bg(t.surface).children(|ui| {
+            if app.history.selected_id.is_some() {
+                ui.text("正在加载报文...").text_sm().muted();
+            } else {
+                ui.empty("选择一条流量记录以检视 Request / Response");
+            }
+        });
+        return;
+    };
+
+    let selected_id = detail.summary.id;
+    let url = format_history_url(&detail.summary);
+    let status_code = detail.summary.status_code;
+    let duration_ms = detail.summary.duration_ms;
+    let req_bytes = detail.request_raw.len();
+    let resp_bytes = detail.response_raw.len();
+    let method = detail.summary.method.clone();
+
+    ui.column().fill().bg(t.surface).children(|ui| {
+        // Inspector top action bar
+        ui.row()
+            .w_fill()
+            .h(34)
+            .px(10)
+            .gap(8)
+            .items_center()
+            .bg(t.muted)
+            .children(|ui| {
+                ui.badge(format_args!("#{selected_id}"));
+                ui.text(format_args!("{method} {url}"))
+                    .text_sm()
+                    .mono()
+                    .truncate();
+                ui.badge(format_args!("{status_code}"));
+                ui.text(format_args!("{duration_ms}ms"))
+                    .text_sm()
+                    .muted()
+                    .tabular_nums(true);
+                ui.spacer();
+                if ui
+                    .button("发送到 Repeater")
+                    .icon(IconName::Send)
+                    .small()
+                    .primary()
+                    .clicked()
+                {
+                    *action = Some(HistoryAction::SendToRepeater(selected_id));
+                }
+                if ui
+                    .button("复制为 curl")
+                    .icon(IconName::Copy)
+                    .small()
+                    .outline()
+                    .clicked()
+                {
+                    *action = Some(HistoryAction::CopyCurl(selected_id));
+                }
+                if ui
+                    .button("复制 URL")
+                    .small()
+                    .outline()
+                    .clicked()
+                {
+                    *action = Some(HistoryAction::CopyUrl(url));
+                }
+                if ui
+                    .button("删除")
+                    .small()
+                    .danger()
+                    .clicked()
+                {
+                    *action = Some(HistoryAction::DeleteRow(selected_id));
+                }
+            });
+
+        ui.separator();
+
+        // Dual side-by-side Request / Response editors
+        ui.row().w_fill().h_fill().gap(1).bg(t.border).children(|ui| {
+            // Left: Request
+            ui.column().w_fill().h_fill().bg(t.background).p(8).gap(6).children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text("Request").text_sm();
+                    ui.text(format_args!("{req_bytes} B"))
+                        .text_sm()
+                        .muted()
+                        .tabular_nums(true);
+                    ui.spacer();
+                    if ui
+                        .segmented(&mut app.history.req_view)
+                        .small()
+                        .aria_label("Request 视图模式")
+                        .children(|g| {
+                            g.item(PayloadViewMode::Raw, "Raw");
+                            g.item(PayloadViewMode::Pretty, "Pretty");
+                        })
+                    {
+                        *req_view_changed = true;
+                    }
+                    if ui
+                        .button("复制")
+                        .icon(IconName::Copy)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .aria_label("复制 Request")
+                        .tooltip("复制 Request")
+                        .clicked()
+                    {
+                        *action = Some(HistoryAction::CopyInspectorReq);
+                    }
+                });
+                if let Some(notice) = &app.history.req_inspector_notice {
+                    ui.alert(format_args!("{notice}")).warning();
+                }
+                ui.textarea(&mut app.history.req_inspector_text)
+                    .mono()
+                    .no_wrap()
+                    .read_only()
+                    .w_fill()
+                    .h_fill()
+                    .aria_label("Request 报文");
+            });
+
+            // Right: Response
+            ui.column().w_fill().h_fill().bg(t.background).p(8).gap(6).children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text("Response").text_sm();
+                    ui.text(format_args!("{resp_bytes} B"))
+                        .text_sm()
+                        .muted()
+                        .tabular_nums(true);
+                    ui.spacer();
+                    if ui
+                        .segmented(&mut app.history.resp_view)
+                        .small()
+                        .aria_label("Response 视图模式")
+                        .children(|g| {
+                            g.item(PayloadViewMode::Raw, "Raw");
+                            g.item(PayloadViewMode::Pretty, "Pretty");
+                        })
+                    {
+                        *resp_view_changed = true;
+                    }
+                    if ui
+                        .button("复制")
+                        .icon(IconName::Copy)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .aria_label("复制 Response")
+                        .tooltip("复制 Response")
+                        .clicked()
+                    {
+                        *action = Some(HistoryAction::CopyInspectorResp);
+                    }
+                });
+                if let Some(notice) = &app.history.resp_inspector_notice {
+                    ui.alert(format_args!("{notice}")).warning();
+                }
+                ui.textarea(&mut app.history.resp_inspector_text)
+                    .mono()
+                    .no_wrap()
+                    .read_only()
+                    .w_fill()
+                    .h_fill()
+                    .aria_label("Response 报文");
+            });
+        });
+    });
+}
+
+fn status_color(code: u16, t: &Theme) -> cpui::Color {
+    if (200..300).contains(&code) {
+        t.success
+    } else if (300..400).contains(&code) {
+        t.accent
+    } else if (400..500).contains(&code) {
+        t.warning
+    } else if code >= 500 {
+        t.danger
+    } else {
+        t.muted_foreground
+    }
 }

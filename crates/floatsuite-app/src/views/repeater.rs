@@ -1,18 +1,343 @@
-//! Repeater view stub (full interactive implementation completed in Task 8).
+//! Repeater view: target controls, send/cancel/save, session history stepper, and split editor.
 
-use cpui::Ui;
+use cpui::{IconName, Ui};
+use floatsuite_core::http_file::serialize_http_file;
 
-use crate::state::FloatSuiteApp;
+use crate::state::{FloatSuiteApp, PayloadViewMode};
 
-/// Renders the Repeater tab placeholder view.
-pub fn show_repeater_view(app: &mut FloatSuiteApp, rep_id: u64, title: &str, ui: &mut Ui<'_>) {
-    ui.column().fill().p(16).gap(10).children(|ui| {
-        ui.heading(format_args!("Repeater: {title}"));
-        if let Some(rep) = app.repeaters.get(&rep_id) {
-            ui.text(format_args!("{}://{}:{}", rep.scheme, rep.host, rep.port))
-                .text_sm()
-                .mono()
-                .muted();
+const SCHEME_OPTIONS: [(&str, &str); 2] = [("https", "https"), ("http", "http")];
+
+enum RepeaterAction {
+    Send,
+    Cancel,
+    Save,
+    StepPrev,
+    StepNext,
+}
+
+/// Renders a single `.http` Repeater tab view.
+pub fn show_repeater_view(
+    app: &mut FloatSuiteApp,
+    tab_id: u64,
+    rep_id: u64,
+    title: &str,
+    ui: &mut Ui<'_>,
+) {
+    let t = ui.theme();
+    let mut action: Option<RepeaterAction> = None;
+    let mut dirty_update: Option<bool> = None;
+
+    let Some(rep) = app.repeaters.get_mut(&rep_id) else {
+        ui.column().fill().center().children(|ui| {
+            ui.empty(format_args!("未找到 Repeater 标签页: {title}"));
+        });
+        return;
+    };
+
+    let sending = rep.sending;
+    let parse_failed = rep.parse_failed;
+    let inline_editable = rep.is_inline_editable();
+    let hist_len = rep.history.len();
+    let hist_idx = rep.history_index;
+    let active_item = hist_idx.and_then(|idx| rep.history.get(idx)).cloned();
+    let can_prev = hist_idx.is_some_and(|i| i > 0);
+    let can_next = hist_idx.is_some_and(|i| i + 1 < hist_len);
+    let mut edited = false;
+    let mut view_changed = false;
+
+    ui.column().fill().bg(t.background).children(|ui| {
+        // Target & action toolbar
+        ui.flow()
+            .w_fill()
+            .px(12)
+            .py(8)
+            .gap(8)
+            .items_center()
+            .bg(t.surface)
+            .children(|ui| {
+                let mut scheme_val = if rep.scheme.eq_ignore_ascii_case("http") {
+                    "http"
+                } else {
+                    "https"
+                };
+                if ui
+                    .select(&mut scheme_val, &SCHEME_OPTIONS)
+                    .small()
+                    .w(86)
+                    .aria_label("目标 Scheme")
+                    .changed()
+                {
+                    rep.scheme = scheme_val.to_owned();
+                    edited = true;
+                }
+
+                if ui
+                    .text_input(&mut rep.host)
+                    .placeholder("api.example.com")
+                    .mono()
+                    .small()
+                    .w(190)
+                    .aria_label("目标 Host")
+                    .changed()
+                {
+                    edited = true;
+                }
+
+                if ui
+                    .text_input(&mut rep.port)
+                    .placeholder("443")
+                    .mono()
+                    .small()
+                    .w(66)
+                    .aria_label("目标 Port")
+                    .changed()
+                {
+                    edited = true;
+                }
+
+                if sending {
+                    if ui
+                        .button("取消")
+                        .icon(IconName::Close)
+                        .small()
+                        .danger()
+                        .clicked()
+                    {
+                        action = Some(RepeaterAction::Cancel);
+                    }
+                } else if ui
+                    .button("发送")
+                    .icon(IconName::Send)
+                    .small()
+                    .primary()
+                    .disabled(parse_failed)
+                    .clicked()
+                {
+                    action = Some(RepeaterAction::Send);
+                }
+
+                if ui
+                    .button("保存")
+                    .icon(IconName::Save)
+                    .small()
+                    .outline()
+                    .disabled(parse_failed)
+                    .clicked()
+                {
+                    action = Some(RepeaterAction::Save);
+                }
+
+                if ui
+                    .switch(&mut rep.auto_content_length, "Auto Content-Length")
+                    .aria_label("Repeater Auto Content-Length")
+                    .changed()
+                {
+                    edited = true;
+                }
+
+                ui.spacer();
+
+                // Session history stepper (< n / total >)
+                ui.row().gap(4).items_center().children(|ui| {
+                    if ui
+                        .button("上一条响应")
+                        .icon(IconName::ChevronLeft)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .disabled(!can_prev)
+                        .aria_label("上一条响应")
+                        .tooltip("上一条响应")
+                        .clicked()
+                    {
+                        action = Some(RepeaterAction::StepPrev);
+                    }
+                    if let Some(idx) = hist_idx {
+                        ui.text(format_args!("{} / {hist_len}", idx + 1))
+                            .text_sm()
+                            .muted()
+                            .tabular_nums(true);
+                    } else {
+                        ui.text("0 / 0").text_sm().muted().tabular_nums(true);
+                    }
+                    if ui
+                        .button("下一条响应")
+                        .icon(IconName::ChevronRight)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .disabled(!can_next)
+                        .aria_label("下一条响应")
+                        .tooltip("下一条响应")
+                        .clicked()
+                    {
+                        action = Some(RepeaterAction::StepNext);
+                    }
+                });
+
+                if let Some(item) = &active_item
+                    && item.status_code > 0
+                {
+                    ui.badge(format_args!("{}", item.status_code));
+                    ui.badge(format_args!("{}ms", item.duration_ms));
+                    ui.badge(format_args!("{} B", item.response_len));
+                }
+            });
+
+        ui.separator();
+
+        if parse_failed && let Some(err) = &rep.error {
+            ui.row().w_fill().px(12).py(6).children(|ui| {
+                ui.alert(format_args!("{err}")).danger();
+            });
         }
+
+        // Resizable 50/50 split: Request editor (left) | Response viewer (right)
+        let mut split_w = rep.split_size;
+        ui.resizable(&mut split_w)
+            .min(220)
+            .max(960)
+            .min_rest(220)
+            .first(|ui| {
+                ui.column().fill().p(8).gap(6).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text("Request").text_sm();
+                        if rep.dirty {
+                            ui.badge("未保存");
+                        }
+                        if let Some(path) = &rep.path {
+                            ui.spacer();
+                            ui.text(format_args!("{}", path.display()))
+                                .text_sm()
+                                .muted()
+                                .truncate();
+                        }
+                    });
+
+                    if inline_editable {
+                        let resp = ui
+                            .textarea(&mut rep.raw_editor)
+                            .mono()
+                            .no_wrap()
+                            .w_fill()
+                            .h_fill()
+                            .aria_label("Repeater 请求报文");
+                        if resp.changed() {
+                            edited = true;
+                        }
+                    } else {
+                        let notice = rep
+                            .body_preview_notice
+                            .clone()
+                            .unwrap_or_else(|| "不可变原始 Body — 仅允许编辑请求头".to_owned());
+                        let alert_title = match &rep.body {
+                            floatsuite_core::http_wire::RequestBody::RawBytes(_) => "不可变二进制 Body",
+                            floatsuite_core::http_wire::RequestBody::Utf8(_) => "不可变超大 Body",
+                        };
+                        ui.alert(format_args!("{notice}")).title(alert_title).warning();
+                        ui.text("请求头（可编辑）").text_sm().muted();
+                        let resp = ui
+                            .textarea(&mut rep.head_text)
+                            .mono()
+                            .no_wrap()
+                            .w_fill()
+                            .h_fill()
+                            .aria_label("Repeater 请求头");
+                        if resp.changed() {
+                            edited = true;
+                        }
+                        ui.text("原始 Body 预览（只读）").text_sm().muted();
+                        ui.textarea(&mut rep.body_preview_text)
+                            .mono()
+                            .no_wrap()
+                            .read_only()
+                            .w_fill()
+                            .h(140)
+                            .aria_label("Repeater 只读原始 Body 预览");
+                    }
+                });
+            })
+            .second(|ui| {
+                ui.column().fill().p(8).gap(6).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text("Response").text_sm();
+                        ui.spacer();
+                        if ui
+                            .segmented(&mut rep.view_mode)
+                            .small()
+                            .aria_label("Repeater 响应视图模式")
+                            .children(|g| {
+                                g.item(PayloadViewMode::Raw, "Raw");
+                                g.item(PayloadViewMode::Pretty, "Pretty");
+                                g.item(PayloadViewMode::Headers, "Headers");
+                            })
+                        {
+                            view_changed = true;
+                        }
+                    });
+
+                    if sending {
+                        ui.row().w_fill().gap(8).items_center().p(12).children(|ui| {
+                            ui.spinner();
+                            ui.text("正在发送请求...").text_sm().muted();
+                        });
+                    } else if let Some(err) = &rep.error
+                        && !parse_failed
+                    {
+                        ui.alert(format_args!("请求失败: {err}")).danger();
+                    }
+
+                    if active_item.as_ref().is_some_and(|i| i.raw_response.is_some()) {
+                        if let Some(notice) = &rep.resp_view_notice {
+                            ui.alert(format_args!("{notice}"))
+                                .title("响应体安全预览")
+                                .warning();
+                        }
+                        ui.textarea(&mut rep.resp_view_text)
+                            .mono()
+                            .no_wrap()
+                            .read_only()
+                            .w_fill()
+                            .h_fill()
+                            .aria_label("Repeater 响应报文");
+                    } else if !sending && rep.error.is_none() {
+                        ui.column().fill().center().children(|ui| {
+                            ui.empty("点击「发送」或按 Mod+Enter 重放请求");
+                        });
+                    }
+                });
+            });
+        rep.split_size = split_w;
     });
+
+    if edited && !rep.parse_failed {
+        let now_dirty = serialize_http_file(&rep.to_doc()) != rep.saved_snapshot;
+        rep.dirty = now_dirty;
+        dirty_update = Some(now_dirty);
+    }
+    if view_changed {
+        rep.sync_response_view();
+    }
+    if let Some(act) = &action {
+        match act {
+            RepeaterAction::StepPrev => rep.step_history(-1),
+            RepeaterAction::StepNext => rep.step_history(1),
+            RepeaterAction::Send | RepeaterAction::Cancel | RepeaterAction::Save => {}
+        }
+    }
+
+    if let Some(dirty) = dirty_update {
+        app.set_tab_dirty(tab_id, dirty);
+    }
+    if let Some(act) = action {
+        match act {
+            RepeaterAction::Send => app.send_repeater_tab(rep_id),
+            RepeaterAction::Cancel => app.cancel_repeater_tab(rep_id),
+            RepeaterAction::Save => {
+                app.active_tab_id = Some(tab_id);
+                app.save_active_tab();
+            }
+            RepeaterAction::StepPrev | RepeaterAction::StepNext => {}
+        }
+    }
 }

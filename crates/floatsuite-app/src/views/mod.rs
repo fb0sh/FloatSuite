@@ -403,7 +403,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             proxy::show_proxy_view(app, ui);
         }
         TabKind::Repeater(rep_id) => {
-            repeater::show_repeater_view(app, rep_id, &title, ui);
+            repeater::show_repeater_view(app, tab_id, rep_id, &title, ui);
         }
         TabKind::File(file_id) => {
             let mut dirty_update: Option<bool> = None;

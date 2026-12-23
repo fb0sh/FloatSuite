@@ -4,14 +4,19 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cpui::{App, AppControl, BaseColor, Color, Theme, Ui};
 use floatsuite_core::http_file::{HttpFileDoc, parse_http_file, serialize_http_file};
-use floatsuite_core::http_wire::{RawHttpResponse, RequestBody, TargetEndpoint};
+use floatsuite_core::http_wire::{
+    MAX_INLINE_EDIT_BYTES, RawHttpRequest, RawHttpResponse, RequestBody, TargetEndpoint,
+    decompress_body_prefix, format_pretty_message, parse_request_head, split_head_and_body,
+    to_curl_command,
+};
+use floatsuite_core::repeater::SendOptions;
 use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistorySummary};
 use floatsuite_core::workspace::{FileTreeNode, RecentWorkspaces, Workspace};
-use floatsuite_proxy::{InterceptedRequest, ProxyConfig, ProxyEvent};
+use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent};
 use floatsuite_terminal::TerminalSession;
 
 use crate::actions::Cmd;
@@ -107,15 +112,25 @@ pub struct RepeaterTabState {
     pub split_size: f32,
     pub error: Option<String>,
     pub parse_failed: bool,
+    pub body_preview_text: String,
+    pub body_preview_notice: Option<String>,
+    pub resp_view_text: String,
+    pub resp_view_notice: Option<String>,
 }
 
 impl RepeaterTabState {
     /// Builds a Repeater tab state from a parsed [`HttpFileDoc`].
     pub fn from_doc(path: Option<PathBuf>, doc: HttpFileDoc) -> Self {
+        let inline_editable = doc.is_inline_editable();
         let raw_editor = match &doc.body {
-            RequestBody::Utf8(body) if body.is_empty() => doc.head_text.clone(),
-            RequestBody::Utf8(body) => format!("{}\n\n{body}", doc.head_text),
-            RequestBody::RawBytes(_) => doc.head_text.clone(),
+            RequestBody::Utf8(body) if inline_editable && body.is_empty() => doc.head_text.clone(),
+            RequestBody::Utf8(body) if inline_editable => format!("{}\n\n{body}", doc.head_text),
+            _ => doc.head_text.clone(),
+        };
+        let (body_preview_text, body_preview_notice) = if inline_editable {
+            (String::new(), None)
+        } else {
+            format_body_protection_preview(&doc.body)
         };
         let saved_snapshot = serialize_http_file(&doc);
         Self {
@@ -134,9 +149,13 @@ impl RepeaterTabState {
             view_mode: PayloadViewMode::Pretty,
             history: Vec::new(),
             history_index: None,
-            split_size: 420.0,
+            split_size: 460.0,
             error: None,
             parse_failed: false,
+            body_preview_text,
+            body_preview_notice,
+            resp_view_text: String::new(),
+            resp_view_notice: None,
         }
     }
 
@@ -158,9 +177,52 @@ impl RepeaterTabState {
             view_mode: PayloadViewMode::Pretty,
             history: Vec::new(),
             history_index: None,
-            split_size: 420.0,
+            split_size: 460.0,
             error: Some(error_msg),
             parse_failed: true,
+            body_preview_text: String::new(),
+            body_preview_notice: None,
+            resp_view_text: String::new(),
+            resp_view_notice: None,
+        }
+    }
+
+    /// Returns `true` iff the request body is UTF-8 and within `MAX_INLINE_EDIT_BYTES`.
+    pub fn is_inline_editable(&self) -> bool {
+        is_inline_editable_body(&self.body)
+    }
+
+    /// Recomputes cached response preview text from the active history entry and `view_mode`.
+    pub fn sync_response_view(&mut self) {
+        let Some(item) = self.history_index.and_then(|idx| self.history.get(idx)) else {
+            self.resp_view_text.clear();
+            self.resp_view_notice = None;
+            return;
+        };
+        let Some(resp) = &item.raw_response else {
+            self.resp_view_text.clear();
+            self.resp_view_notice = None;
+            return;
+        };
+        let (text, notice) = format_raw_response_preview(resp, self.view_mode);
+        self.resp_view_text = text;
+        self.resp_view_notice = notice;
+    }
+
+    /// Moves the session history cursor by `delta` and refreshes the cached response view.
+    pub fn step_history(&mut self, delta: isize) {
+        if self.history.is_empty() {
+            self.history_index = None;
+            self.sync_response_view();
+            return;
+        }
+        let cur = self.history_index.unwrap_or(self.history.len() - 1) as isize;
+        let max_idx = (self.history.len() - 1) as isize;
+        let next = (cur + delta).clamp(0, max_idx) as usize;
+        if self.history_index != Some(next) {
+            self.history_index = Some(next);
+            self.error = self.history[next].error.clone();
+            self.sync_response_view();
         }
     }
 
@@ -185,14 +247,9 @@ impl RepeaterTabState {
             port,
         };
         let (head_text, body) = match &self.body {
-            RequestBody::Utf8(s) if s.len() <= floatsuite_core::http_wire::MAX_INLINE_EDIT_BYTES => {
-                if let Some((h, b)) = self.raw_editor.split_once("\r\n\r\n") {
-                    (h.to_owned(), RequestBody::Utf8(b.to_owned()))
-                } else if let Some((h, b)) = self.raw_editor.split_once("\n\n") {
-                    (h.to_owned(), RequestBody::Utf8(b.to_owned()))
-                } else {
-                    (self.raw_editor.clone(), RequestBody::Utf8(String::new()))
-                }
+            RequestBody::Utf8(s) if s.len() <= MAX_INLINE_EDIT_BYTES => {
+                let (h, b) = split_head_and_body_str(&self.raw_editor);
+                (h, RequestBody::Utf8(b))
             }
             RequestBody::RawBytes(bytes) => {
                 (self.head_text.clone(), RequestBody::RawBytes(bytes.clone()))
@@ -233,9 +290,29 @@ pub struct ProxyState {
     pub editor_head: String,
     pub editor_body: RequestBody,
     pub editor_unified: String,
+    pub editor_body_preview: String,
+    pub editor_body_notice: Option<String>,
+    pub editor_split_size: f32,
     pub editor_dirty: bool,
     pub last_error: Option<String>,
     pub summary_expanded: bool,
+}
+
+impl ProxyState {
+    /// Returns `true` iff the intercepted request body is inline editable as UTF-8.
+    pub fn is_inline_editable(&self) -> bool {
+        is_inline_editable_body(&self.editor_body)
+    }
+
+    fn clear_editor(&mut self) {
+        self.editor_req_id = None;
+        self.editor_head.clear();
+        self.editor_body = RequestBody::Utf8(String::new());
+        self.editor_unified.clear();
+        self.editor_body_preview.clear();
+        self.editor_body_notice = None;
+        self.editor_dirty = false;
+    }
 }
 
 impl Default for ProxyState {
@@ -252,6 +329,9 @@ impl Default for ProxyState {
             editor_head: String::new(),
             editor_body: RequestBody::Utf8(String::new()),
             editor_unified: String::new(),
+            editor_body_preview: String::new(),
+            editor_body_notice: None,
+            editor_split_size: 200.0,
             editor_dirty: false,
             last_error: None,
             summary_expanded: true,
@@ -271,6 +351,12 @@ pub struct HistoryState {
     pub selected_detail: Option<HistoryDetail>,
     pub req_view: PayloadViewMode,
     pub resp_view: PayloadViewMode,
+    pub req_inspector_text: String,
+    pub req_inspector_notice: Option<String>,
+    pub resp_inspector_text: String,
+    pub resp_inspector_notice: Option<String>,
+    pub search_due_at: Option<Duration>,
+    pub pending_send_repeater_id: Option<i64>,
     pub split_size: f32,
     pub last_error: Option<String>,
 }
@@ -287,7 +373,13 @@ impl Default for HistoryState {
             selected_detail: None,
             req_view: PayloadViewMode::Pretty,
             resp_view: PayloadViewMode::Pretty,
-            split_size: 240.0,
+            req_inspector_text: String::new(),
+            req_inspector_notice: None,
+            resp_inspector_text: String::new(),
+            resp_inspector_notice: None,
+            search_due_at: None,
+            pending_send_repeater_id: None,
+            split_size: 260.0,
             last_error: None,
         }
     }
@@ -452,7 +544,7 @@ impl FloatSuiteApp {
         self.proxy.intercept_enabled = ws.config.intercept_on_start;
         self.proxy.strict_upstream_tls = ws.config.strict_upstream_tls;
         self.proxy.queue.clear();
-        self.proxy.editor_req_id = None;
+        self.proxy.clear_editor();
         self.proxy.last_error = None;
 
         self.history = HistoryState::default();
@@ -836,8 +928,7 @@ impl FloatSuiteApp {
             self.proxy.running = false;
             self.proxy.bound_addr = None;
             self.proxy.queue.clear();
-            self.proxy.editor_req_id = None;
-            self.proxy.editor_dirty = false;
+            self.proxy.clear_editor();
             return;
         }
         let cfg = ProxyConfig {
@@ -856,6 +947,360 @@ impl FloatSuiteApp {
     pub fn toggle_intercept(&mut self) {
         self.proxy.intercept_enabled = !self.proxy.intercept_enabled;
         self.backend.set_intercept_enabled(self.proxy.intercept_enabled);
+        if !self.proxy.intercept_enabled {
+            self.proxy.queue.clear();
+            self.proxy.clear_editor();
+        }
+    }
+
+    /// Synchronizes the Proxy intercept editor buffers with the front item in `proxy.queue`.
+    pub fn sync_proxy_editor(&mut self) {
+        let Some(front) = self.proxy.queue.first() else {
+            self.proxy.clear_editor();
+            return;
+        };
+        if self.proxy.editor_req_id == Some(front.id) {
+            return;
+        }
+        let req_id = front.id;
+        let head_text = front.head_text.clone();
+        let body = front.body.clone();
+        let inline_editable = is_inline_editable_body(&body);
+        let unified = match &body {
+            RequestBody::Utf8(s) if inline_editable && s.is_empty() => head_text.clone(),
+            RequestBody::Utf8(s) if inline_editable => format!("{head_text}\n\n{s}"),
+            _ => head_text.clone(),
+        };
+        let (preview, notice) = if inline_editable {
+            (String::new(), None)
+        } else {
+            format_body_protection_preview(&body)
+        };
+        self.proxy.editor_req_id = Some(req_id);
+        self.proxy.editor_head = head_text;
+        self.proxy.editor_body = body;
+        self.proxy.editor_unified = unified;
+        self.proxy.editor_body_preview = preview;
+        self.proxy.editor_body_notice = notice;
+        self.proxy.editor_dirty = false;
+    }
+
+    fn current_intercept_head_and_body(&self) -> Option<(TargetEndpoint, String, RequestBody)> {
+        let front = self.proxy.queue.first()?;
+        if !self.proxy.editor_dirty {
+            return Some((front.target.clone(), front.head_text.clone(), front.body.clone()));
+        }
+        if self.proxy.is_inline_editable() {
+            let (head, body_text) = split_head_and_body_str(&self.proxy.editor_unified);
+            Some((front.target.clone(), head, RequestBody::Utf8(body_text)))
+        } else {
+            Some((
+                front.target.clone(),
+                self.proxy.editor_head.clone(),
+                self.proxy.editor_body.clone(),
+            ))
+        }
+    }
+
+    /// Forwards the front queued intercepted request (preserving binary bodies intact).
+    pub fn forward_front_intercept(&mut self) {
+        let Some(front_id) = self.proxy.queue.first().map(|r| r.id) else {
+            return;
+        };
+        let decision = if !self.proxy.editor_dirty {
+            InterceptDecision::ForwardOriginal
+        } else if let Some((_, head_text, body)) = self.current_intercept_head_and_body() {
+            InterceptDecision::ForwardModified {
+                head_text,
+                body,
+                auto_content_length: self.proxy.auto_content_length,
+            }
+        } else {
+            InterceptDecision::ForwardOriginal
+        };
+        if self.backend.intercept_decide(front_id, decision) {
+            self.proxy.queue.retain(|r| r.id != front_id);
+            self.proxy.clear_editor();
+            self.sync_proxy_editor();
+            self.status_message = Some("已放行拦截请求".to_owned());
+        } else {
+            self.status_message = Some("放行失败：未找到待处理请求".to_owned());
+        }
+    }
+
+    /// Drops the front queued intercepted request and aborts its connection.
+    pub fn drop_front_intercept(&mut self) {
+        let Some(front_id) = self.proxy.queue.first().map(|r| r.id) else {
+            return;
+        };
+        if self.backend.intercept_decide(front_id, InterceptDecision::Drop) {
+            self.proxy.queue.retain(|r| r.id != front_id);
+            self.proxy.clear_editor();
+            self.sync_proxy_editor();
+            self.status_message = Some("已丢弃拦截请求".to_owned());
+        } else {
+            self.status_message = Some("丢弃失败：未找到待处理请求".to_owned());
+        }
+    }
+
+    /// Forwards all queued intercepted requests in FIFO order.
+    pub fn forward_all_intercept(&mut self) {
+        if self.proxy.queue.is_empty() {
+            return;
+        }
+        self.backend.intercept_forward_all();
+        self.proxy.queue.clear();
+        self.proxy.clear_editor();
+        self.status_message = Some("已放行全部拦截请求".to_owned());
+    }
+
+    /// Sends the front intercepted request (reflecting unsaved header/body edits) to a new Repeater `.http` file.
+    pub fn send_intercept_to_repeater(&mut self) {
+        let Some((target, head_text, body)) = self.current_intercept_head_and_body() else {
+            return;
+        };
+        let doc = HttpFileDoc {
+            target,
+            auto_content_length: self.proxy.auto_content_length,
+            head_text,
+            body,
+        };
+        self.create_and_open_repeater_doc(doc);
+    }
+
+    /// Refreshes the History query from current filter controls (`method_filter`, `status_filter`, etc.).
+    pub fn refresh_history_query(&mut self) {
+        self.history.search_due_at = None;
+        self.history.filter.method = if self.history.method_filter == "ALL" {
+            None
+        } else {
+            Some(self.history.method_filter.clone())
+        };
+        self.history.filter.status_class = match self.history.status_filter.as_str() {
+            "2xx" => Some(2),
+            "3xx" => Some(3),
+            "4xx" => Some(4),
+            "5xx" => Some(5),
+            _ => None,
+        };
+        self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
+    }
+
+    /// Selects a History row and lazily loads its raw request/response payload.
+    pub fn select_history_row(&mut self, id: i64) {
+        let changed = self.history.selected_id != Some(id);
+        self.history.selected_id = Some(id);
+        if changed {
+            self.history.selected_detail = None;
+            self.history.req_inspector_text.clear();
+            self.history.req_inspector_notice = None;
+            self.history.resp_inspector_text.clear();
+            self.history.resp_inspector_notice = None;
+        }
+        self.backend.load_history_detail(id);
+    }
+
+    /// Recomputes cached inspector strings for the currently selected History detail.
+    pub fn sync_history_inspector(&mut self) {
+        let Some(detail) = &self.history.selected_detail else {
+            self.history.req_inspector_text.clear();
+            self.history.req_inspector_notice = None;
+            self.history.resp_inspector_text.clear();
+            self.history.resp_inspector_notice = None;
+            return;
+        };
+        let req_ct = extract_header_value_from_raw(&detail.request_raw, "content-type");
+        let req_ce = extract_header_value_from_raw(&detail.request_raw, "content-encoding");
+        let (req_text, req_notice) = format_http_message_preview(
+            &detail.request_raw,
+            req_ct.as_deref(),
+            req_ce.as_deref(),
+            self.history.req_view,
+        );
+        self.history.req_inspector_text = req_text;
+        self.history.req_inspector_notice = req_notice;
+
+        let resp_ct = if detail.summary.mime_type.is_empty() {
+            extract_header_value_from_raw(&detail.response_raw, "content-type")
+        } else {
+            Some(detail.summary.mime_type.clone())
+        };
+        let resp_ce = detail
+            .response_content_encoding
+            .clone()
+            .or_else(|| extract_header_value_from_raw(&detail.response_raw, "content-encoding"));
+        let (resp_text, resp_notice) = format_http_message_preview(
+            &detail.response_raw,
+            resp_ct.as_deref(),
+            resp_ce.as_deref(),
+            self.history.resp_view,
+        );
+        self.history.resp_inspector_text = resp_text;
+        self.history.resp_inspector_notice = resp_notice;
+    }
+
+    /// Creates a new `.http` file in `<workspace>/repeater/` from a History row and focuses it.
+    pub fn send_history_to_repeater(&mut self, id: i64) {
+        if let Some(detail) = self
+            .history
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.summary.id == id)
+            .cloned()
+        {
+            self.create_repeater_from_history_detail(&detail);
+            return;
+        }
+        self.history.pending_send_repeater_id = Some(id);
+        self.backend.load_history_detail(id);
+    }
+
+    /// Converts a loaded [`HistoryDetail`] into a `.http` Repeater tab on disk and activates it.
+    pub fn create_repeater_from_history_detail(&mut self, detail: &HistoryDetail) {
+        let (head_bytes, body_bytes) = split_head_and_body(&detail.request_raw)
+            .unwrap_or((detail.request_raw.as_slice(), &[]));
+        let head_text = String::from_utf8_lossy(head_bytes)
+            .replace("\r\n", "\n")
+            .trim_end_matches('\n')
+            .to_owned();
+        let body = match std::str::from_utf8(body_bytes) {
+            Ok(s) if !body_bytes.contains(&0) => RequestBody::Utf8(s.to_owned()),
+            _ => RequestBody::RawBytes(body_bytes.to_vec()),
+        };
+        let target = TargetEndpoint {
+            scheme: detail.summary.scheme.clone(),
+            host: detail.summary.host.clone(),
+            port: detail.summary.port,
+        };
+        let doc = HttpFileDoc {
+            target,
+            auto_content_length: true,
+            head_text,
+            body,
+        };
+        self.create_and_open_repeater_doc(doc);
+    }
+
+    fn create_and_open_repeater_doc(&mut self, doc: HttpFileDoc) {
+        let method = extract_request_method(&doc.head_text);
+        let path = extract_request_path(&doc.head_text);
+        let slug = format!("{method}-{path}");
+        if let Some(ws) = &self.workspace {
+            match ws.create_repeater_file(&slug, &doc) {
+                Ok(created_path) => {
+                    let repeater_dir = ws.root.join("repeater");
+                    self.refresh_file_tree();
+                    self.tree_expanded.insert(repeater_dir);
+                    self.open_repeater_file(created_path);
+                    self.status_message = Some("已发送到 Repeater".to_owned());
+                    return;
+                }
+                Err(err) => {
+                    self.status_message = Some(format!("创建 Repeater 文件失败: {err}"));
+                }
+            }
+        }
+        let id = self.alloc_tab_id();
+        self.repeaters
+            .insert(id, RepeaterTabState::from_doc(None, doc));
+        self.tabs.push(TabEntry {
+            id,
+            kind: TabKind::Repeater(id),
+            title: format!("{method}.http"),
+            dirty: true,
+        });
+        self.active_tab_id = Some(id);
+    }
+
+    /// Deletes a single History row and updates local state immediately.
+    pub fn delete_history_row(&mut self, id: i64) {
+        self.backend.delete_history(id);
+        self.history.rows.retain(|r| r.id != id);
+        self.history.total_count = self.history.total_count.saturating_sub(1);
+        if self.history.selected_id == Some(id) {
+            self.history.selected_id = None;
+            self.history.selected_detail = None;
+            self.sync_history_inspector();
+        }
+        self.status_message = Some(format!("已删除记录 #{id}"));
+    }
+
+    /// Clears all persisted History records asynchronously.
+    pub fn clear_all_history(&mut self) {
+        self.backend.clear_history();
+        self.history.rows.clear();
+        self.history.selected_id = None;
+        self.history.selected_detail = None;
+        self.history.total_count = 0;
+        self.sync_history_inspector();
+        self.status_message = Some("正在清空历史记录...".to_owned());
+    }
+
+    /// Dispatches the currently active Repeater tab request.
+    pub fn send_active_repeater(&mut self) {
+        let Some(active_id) = self.active_tab_id else {
+            return;
+        };
+        let Some(TabKind::Repeater(rep_id)) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == active_id)
+            .map(|t| t.kind)
+        else {
+            return;
+        };
+        self.send_repeater_tab(rep_id);
+    }
+
+    /// Dispatches the HTTP/HTTPS request for Repeater tab `rep_id`.
+    pub fn send_repeater_tab(&mut self, rep_id: u64) {
+        let strict_tls = self.proxy.strict_upstream_tls;
+        let (target, raw_wire, method) = {
+            let Some(rep) = self.repeaters.get_mut(&rep_id) else {
+                return;
+            };
+            if rep.parse_failed {
+                rep.error = Some("当前 .http 文件解析失败，请先修复后再发送".to_owned());
+                return;
+            }
+            if rep.host.trim().is_empty() {
+                rep.error = Some("目标 Host 不能为空".to_owned());
+                return;
+            }
+            let doc = rep.to_doc();
+            if doc.target.scheme != "http" && doc.target.scheme != "https" {
+                rep.error = Some(format!("不支持的协议: {}", doc.target.scheme));
+                return;
+            }
+            let method = extract_request_method(&doc.head_text);
+            let raw_wire = doc.to_wire_bytes();
+            rep.error = None;
+            (doc.target, raw_wire, method)
+        };
+        let send_id = self.backend.send_repeater(
+            rep_id,
+            target,
+            raw_wire,
+            method,
+            SendOptions {
+                timeout: Duration::from_secs(30),
+                strict_tls,
+            },
+        );
+        if let Some(rep) = self.repeaters.get_mut(&rep_id) {
+            rep.sending = true;
+            rep.active_send_id = send_id;
+        }
+    }
+
+    /// Cancels an in-flight request for Repeater tab `rep_id`.
+    pub fn cancel_repeater_tab(&mut self, rep_id: u64) {
+        self.backend.cancel_repeater(rep_id);
+        if let Some(rep) = self.repeaters.get_mut(&rep_id) {
+            rep.sending = false;
+            rep.active_send_id = 0;
+            rep.error = Some("请求已取消".to_owned());
+        }
     }
 
     /// Saves workspace config settings (`listen_addr`, `strict_upstream_tls`).
@@ -880,10 +1325,7 @@ impl FloatSuiteApp {
                     self.close_tab(id);
                 }
             }
-            Cmd::SendRepeater => {
-                // Full Repeater send UX is completed in Task 8.
-                self.status_message = Some("请在 Repeater 视图中发送请求".to_owned());
-            }
+            Cmd::SendRepeater => self.send_active_repeater(),
             Cmd::ToggleIntercept => self.toggle_intercept(),
             Cmd::OpenFolder => {
                 ui.show_file_dialog(
@@ -921,7 +1363,14 @@ impl FloatSuiteApp {
                 }
                 BackendEvent::HistoryDetailLoaded { id, detail } => {
                     if self.history.selected_id == Some(id) {
-                        self.history.selected_detail = detail;
+                        self.history.selected_detail = detail.clone();
+                        self.sync_history_inspector();
+                    }
+                    if self.history.pending_send_repeater_id == Some(id) {
+                        self.history.pending_send_repeater_id = None;
+                        if let Some(loaded) = detail {
+                            self.create_repeater_from_history_detail(&loaded);
+                        }
                     }
                 }
                 BackendEvent::HistoryCleared => {
@@ -929,6 +1378,7 @@ impl FloatSuiteApp {
                     self.history.selected_id = None;
                     self.history.selected_detail = None;
                     self.history.total_count = 0;
+                    self.sync_history_inspector();
                 }
                 BackendEvent::HistoryError(err) => {
                     self.history.last_error = Some(err);
@@ -967,6 +1417,7 @@ impl FloatSuiteApp {
                                 rep.history_index = Some(rep.history.len() - 1);
                             }
                         }
+                        rep.sync_response_view();
                     }
                 }
                 BackendEvent::TerminalOutput => {
@@ -993,7 +1444,7 @@ impl FloatSuiteApp {
                 self.proxy.running = false;
                 self.proxy.bound_addr = None;
                 self.proxy.queue.clear();
-                self.proxy.editor_req_id = None;
+                self.proxy.clear_editor();
                 self.status_message = Some("代理已停止".to_owned());
             }
             ProxyEvent::Error(err) => {
@@ -1011,12 +1462,13 @@ impl FloatSuiteApp {
             }
             ProxyEvent::InterceptQueued(req) => {
                 self.proxy.queue.push(req);
+                self.sync_proxy_editor();
             }
             ProxyEvent::InterceptResolved(id) => {
                 self.proxy.queue.retain(|r| r.id != id);
                 if self.proxy.editor_req_id == Some(id) {
-                    self.proxy.editor_req_id = None;
-                    self.proxy.editor_dirty = false;
+                    self.proxy.clear_editor();
+                    self.sync_proxy_editor();
                 }
             }
         }
@@ -1058,6 +1510,312 @@ pub fn file_label(path: &Path) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+const HEX_PREVIEW_MAX_BYTES: usize = 1024;
+const TEXT_PREVIEW_MAX_BYTES: usize = 16 * 1024;
+
+/// Returns `true` iff a request body is UTF-8 and fits inside [`MAX_INLINE_EDIT_BYTES`].
+pub fn is_inline_editable_body(body: &RequestBody) -> bool {
+    matches!(body, RequestBody::Utf8(s) if s.len() <= MAX_INLINE_EDIT_BYTES)
+}
+
+/// Splits a UTF-8 HTTP request editor string using earliest CRLFCRLF or LFLF boundary.
+pub fn split_head_and_body_str(text: &str) -> (String, String) {
+    if let Some((head, body)) = split_head_and_body(text.as_bytes()) {
+        let h = std::str::from_utf8(head).unwrap_or(text);
+        let b = std::str::from_utf8(body).unwrap_or("");
+        (h.to_owned(), b.to_owned())
+    } else {
+        (text.to_owned(), String::new())
+    }
+}
+
+/// Extracts the HTTP method token from the first line of `head_text`.
+pub fn extract_request_method(head_text: &str) -> String {
+    head_text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("GET")
+        .to_owned()
+}
+
+/// Extracts the request target path (without query string) from the first line of `head_text`.
+pub fn extract_request_path(head_text: &str) -> String {
+    head_text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .map(|target| {
+            let trimmed = target
+                .split_once("://")
+                .and_then(|(_, rest)| rest.find('/').map(|idx| &rest[idx..]))
+                .unwrap_or(target);
+            trimmed.split(['?', '#']).next().unwrap_or(trimmed)
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/")
+        .to_owned()
+}
+
+/// Formats up to `max_bytes` bytes as a classic offset + hex + ASCII preview.
+pub fn format_hex_preview(bytes: &[u8], max_bytes: usize) -> String {
+    use std::fmt::Write as _;
+
+    let shown = &bytes[..bytes.len().min(max_bytes)];
+    let mut out = String::new();
+    for (row_idx, chunk) in shown.chunks(16).enumerate() {
+        let _ = write!(out, "{:04x}  ", row_idx * 16);
+        for i in 0..16 {
+            if let Some(b) = chunk.get(i) {
+                let _ = write!(out, "{b:02x} ");
+            } else {
+                out.push_str("   ");
+            }
+            if i == 7 {
+                out.push(' ');
+            }
+        }
+        out.push(' ');
+        for &b in chunk {
+            let ch = if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '.'
+            };
+            out.push(ch);
+        }
+        out.push('\n');
+    }
+    if bytes.len() > max_bytes {
+        let _ = writeln!(out, "... ({} more bytes omitted)", bytes.len() - max_bytes);
+    }
+    out
+}
+
+/// Produces a safe read-only preview + warning notice for binary or oversized request bodies.
+pub fn format_body_protection_preview(body: &RequestBody) -> (String, Option<String>) {
+    match body {
+        RequestBody::RawBytes(bytes) => {
+            let notice = format!(
+                "不可变二进制 Body（共 {} 字节）— 仅允许编辑请求头，原始字节将无损保留",
+                bytes.len()
+            );
+            (format_hex_preview(bytes, HEX_PREVIEW_MAX_BYTES), Some(notice))
+        }
+        RequestBody::Utf8(s) => {
+            let notice = format!(
+                "不可变超大 Body（共 {} 字节，超过 512 KiB 上限）— 仅允许编辑请求头，原始内容将无损保留",
+                s.len()
+            );
+            let mut end = s.len().min(TEXT_PREVIEW_MAX_BYTES);
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            let preview = if s.len() > end {
+                format!("{}\n... (已截断预览，共 {} 字节)", &s[..end], s.len())
+            } else {
+                s.clone()
+            };
+            (preview, Some(notice))
+        }
+    }
+}
+
+fn extract_header_value_from_raw(raw: &[u8], header_name: &str) -> Option<String> {
+    let (head, _) = split_head_and_body(raw).unwrap_or((raw, &[]));
+    let head_str = std::str::from_utf8(head).ok()?;
+    for raw_line in head_str.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case(header_name)
+        {
+            return Some(val.trim().to_owned());
+        }
+    }
+    None
+}
+
+/// Formats a [`RawHttpResponse`] safely for Repeater's `Raw`/`Pretty`/`Headers` views.
+pub fn format_raw_response_preview(
+    resp: &RawHttpResponse,
+    mode: PayloadViewMode,
+) -> (String, Option<String>) {
+    format_head_and_body_preview(
+        &resp.raw_head,
+        &resp.body,
+        resp.content_type.as_deref(),
+        resp.content_encoding.as_deref(),
+        mode,
+    )
+}
+
+/// Formats a raw HTTP request or response safely for History inspector views.
+pub fn format_http_message_preview(
+    raw: &[u8],
+    content_type: Option<&str>,
+    content_encoding: Option<&str>,
+    mode: PayloadViewMode,
+) -> (String, Option<String>) {
+    let (head, body) = split_head_and_body(raw).unwrap_or((raw, &[]));
+    format_head_and_body_preview(head, body, content_type, content_encoding, mode)
+}
+
+fn format_head_and_body_preview(
+    raw_head: &[u8],
+    body: &[u8],
+    content_type: Option<&str>,
+    content_encoding: Option<&str>,
+    mode: PayloadViewMode,
+) -> (String, Option<String>) {
+    let head_str = String::from_utf8_lossy(raw_head)
+        .replace("\r\n", "\n")
+        .trim_end_matches('\n')
+        .to_owned();
+
+    if matches!(mode, PayloadViewMode::Headers) || body.is_empty() {
+        return (head_str, None);
+    }
+
+    if body.len() > MAX_INLINE_EDIT_BYTES {
+        let notice = format!(
+            "报文体过大（共 {} 字节，超过 512 KiB），已启用只读截断预览",
+            body.len()
+        );
+        let prefix = if matches!(mode, PayloadViewMode::Pretty) {
+            decompress_body_prefix(body, content_encoding, TEXT_PREVIEW_MAX_BYTES)
+        } else {
+            None
+        };
+        let slice = prefix
+            .as_deref()
+            .unwrap_or(&body[..body.len().min(TEXT_PREVIEW_MAX_BYTES)]);
+        let rendered = match std::str::from_utf8(slice) {
+            Ok(text) if !slice.contains(&0) => format!("{text}\n... (已截断)"),
+            _ => format_hex_preview(slice, HEX_PREVIEW_MAX_BYTES),
+        };
+        return (format!("{head_str}\n\n{rendered}"), Some(notice));
+    }
+
+    let is_binary = std::str::from_utf8(body).is_err() || body.contains(&0);
+    if matches!(mode, PayloadViewMode::Raw) {
+        if is_binary {
+            let notice = format!(
+                "二进制报文体（共 {} 字节），已切换为十六进制安全预览",
+                body.len()
+            );
+            return (
+                format!("{head_str}\n\n{}", format_hex_preview(body, HEX_PREVIEW_MAX_BYTES)),
+                Some(notice),
+            );
+        }
+        let body_str = String::from_utf8_lossy(body);
+        return (format!("{head_str}\n\n{body_str}"), None);
+    }
+
+    // Pretty mode with decompression size cap guard.
+    if let Some(decompressed) =
+        decompress_body_prefix(body, content_encoding, MAX_INLINE_EDIT_BYTES + 1)
+    {
+        if decompressed.len() > MAX_INLINE_EDIT_BYTES {
+            let notice = "解压后报文体超过 512 KiB，已启用截断预览".to_owned();
+            let slice = &decompressed[..TEXT_PREVIEW_MAX_BYTES.min(decompressed.len())];
+            let rendered = match std::str::from_utf8(slice) {
+                Ok(text) if !slice.contains(&0) => format!("{text}\n... (已截断)"),
+                _ => format_hex_preview(slice, HEX_PREVIEW_MAX_BYTES),
+            };
+            return (format!("{head_str}\n\n{rendered}"), Some(notice));
+        }
+        if std::str::from_utf8(&decompressed).is_err() || decompressed.contains(&0) {
+            let notice = format!(
+                "二进制报文体（解压后 {} 字节），已切换为十六进制安全预览",
+                decompressed.len()
+            );
+            return (
+                format!(
+                    "{head_str}\n\n{}",
+                    format_hex_preview(&decompressed, HEX_PREVIEW_MAX_BYTES)
+                ),
+                Some(notice),
+            );
+        }
+        return (
+            format_pretty_message(raw_head, body, content_type, content_encoding),
+            None,
+        );
+    }
+
+    if is_binary {
+        let notice = format!(
+            "二进制报文体（共 {} 字节），已切换为十六进制安全预览",
+            body.len()
+        );
+        return (
+            format!("{head_str}\n\n{}", format_hex_preview(body, HEX_PREVIEW_MAX_BYTES)),
+            Some(notice),
+        );
+    }
+    (
+        format_pretty_message(raw_head, body, content_type, content_encoding),
+        None,
+    )
+}
+
+/// Builds the full URL string for a History summary row.
+pub fn format_history_url(summary: &HistorySummary) -> String {
+    let default_port = (summary.scheme.eq_ignore_ascii_case("http") && summary.port == 80)
+        || (summary.scheme.eq_ignore_ascii_case("https") && summary.port == 443);
+    let host = if summary.host.contains(':') && !summary.host.starts_with('[') {
+        format!("[{}]", summary.host)
+    } else {
+        summary.host.clone()
+    };
+    let authority = if default_port {
+        host
+    } else {
+        format!("{host}:{}", summary.port)
+    };
+    let path = if summary.path.starts_with('/') {
+        summary.path.as_str()
+    } else {
+        "/"
+    };
+    format!("{}://{authority}{path}", summary.scheme)
+}
+
+/// Converts a loaded [`HistoryDetail`] into a shell-escaped `curl` command.
+pub fn build_history_curl(detail: &HistoryDetail) -> String {
+    let (head_bytes, body_bytes) =
+        split_head_and_body(&detail.request_raw).unwrap_or((detail.request_raw.as_slice(), &[]));
+    let parsed = parse_request_head(head_bytes).ok();
+    let target = TargetEndpoint {
+        scheme: detail.summary.scheme.clone(),
+        host: detail.summary.host.clone(),
+        port: detail.summary.port,
+    };
+    let req = RawHttpRequest {
+        raw_head: head_bytes.to_vec(),
+        body: body_bytes.to_vec(),
+        method: parsed
+            .as_ref()
+            .map(|p| p.method.clone())
+            .unwrap_or_else(|| detail.summary.method.clone()),
+        target: parsed
+            .as_ref()
+            .map(|p| p.target.clone())
+            .unwrap_or_else(|| detail.summary.path.clone()),
+        version: parsed
+            .as_ref()
+            .map(|p| format!("HTTP/1.{}", p.minor_version))
+            .unwrap_or_else(|| "HTTP/1.1".to_owned()),
+        host_header: parsed.as_ref().and_then(|p| p.framing.host_header.clone()),
+        content_length: Some(body_bytes.len()),
+        is_chunked: parsed.as_ref().is_some_and(|p| p.framing.is_chunked),
+        keep_alive: parsed.as_ref().is_some_and(|p| p.keep_alive),
+    };
+    to_curl_command(&target, &req)
 }
 
 #[cfg(test)]

@@ -1,19 +1,357 @@
-//! Proxy view stub (full interactive implementation completed in Task 8).
+//! Proxy view: listener controls, Intercept switch & queue, safe raw/split editor, and idle guide.
 
-use cpui::Ui;
+use cpui::{FileDialog, IconName, Ui};
 
-use crate::state::FloatSuiteApp;
+use crate::state::{CaExportFormat, FloatSuiteApp};
 
-/// Renders the Proxy tab placeholder view.
+/// Renders the Proxy tab view.
 pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
-    ui.column().fill().p(16).gap(10).children(|ui| {
-        ui.heading("Proxy");
-        ui.text(format_args!(
-            "监听地址: {} | 拦截队列: {}",
-            app.proxy.listen_addr_input,
-            app.proxy.queue.len()
-        ))
-        .text_sm()
-        .muted();
+    let t = ui.theme();
+    let mut toggle_proxy = false;
+    let mut toggle_intercept = false;
+    let mut forward_one = false;
+    let mut drop_one = false;
+    let mut forward_all = false;
+    let mut send_to_repeater = false;
+    let mut export_ca = false;
+    let mut copy_proxy_cmd = false;
+    let mut config_changed = false;
+
+    let running = app.proxy.running;
+    let queue_len = app.proxy.queue.len();
+    let queue_empty = queue_len == 0;
+    let mut intercept_on = app.proxy.intercept_enabled;
+    let addr_display = app
+        .proxy
+        .bound_addr
+        .clone()
+        .unwrap_or_else(|| app.proxy.listen_addr_input.clone());
+    let ca_path_display = app.backend.ca_cert_path().display().to_string();
+
+    ui.column().fill().bg(t.background).children(|ui| {
+        // Toolbar row 1: listener controls & switches
+        ui.flow()
+            .w_fill()
+            .px(12)
+            .py(8)
+            .gap(8)
+            .items_center()
+            .bg(t.surface)
+            .children(|ui| {
+                let addr_input = ui
+                    .text_input(&mut app.proxy.listen_addr_input)
+                    .placeholder("127.0.0.1:8080")
+                    .mono()
+                    .small()
+                    .w(156)
+                    .aria_label("监听地址")
+                    .response();
+                if addr_input.submitted() || addr_input.lost_focus() {
+                    config_changed = true;
+                }
+
+                let toggle_label = if running { "停止代理" } else { "启动代理" };
+                let toggle_btn = if running {
+                    ui.button(toggle_label).icon(IconName::Pause).small().outline()
+                } else {
+                    ui.button(toggle_label).icon(IconName::Play).small().primary()
+                };
+                if toggle_btn.clicked() {
+                    toggle_proxy = true;
+                }
+
+                if ui
+                    .switch(&mut intercept_on, "Intercept")
+                    .aria_label("Proxy Intercept 开关")
+                    .changed()
+                {
+                    toggle_intercept = true;
+                }
+                ui.badge(if app.proxy.intercept_enabled { "ON" } else { "OFF" });
+
+                ui.switch(&mut app.proxy.auto_content_length, "Auto Content-Length")
+                    .aria_label("Proxy Auto Content-Length");
+
+                ui.badge(format_args!("队列: {queue_len}"));
+
+                ui.spacer();
+
+                if ui
+                    .button("导出 CA 证书")
+                    .icon(IconName::Shield)
+                    .small()
+                    .outline()
+                    .aria_label("Proxy 导出 CA 证书")
+                    .clicked()
+                {
+                    export_ca = true;
+                }
+            });
+
+        ui.separator();
+
+        // Toolbar row 2: intercept queue actions
+        ui.row()
+            .w_fill()
+            .h(38)
+            .px(12)
+            .gap(8)
+            .items_center()
+            .bg(t.surface)
+            .children(|ui| {
+                if ui
+                    .button("Forward")
+                    .icon(IconName::ArrowRight)
+                    .small()
+                    .primary()
+                    .disabled(queue_empty)
+                    .clicked()
+                {
+                    forward_one = true;
+                }
+                if ui
+                    .button("Drop")
+                    .icon(IconName::Close)
+                    .small()
+                    .danger()
+                    .disabled(queue_empty)
+                    .clicked()
+                {
+                    drop_one = true;
+                }
+                if ui
+                    .button("Forward All")
+                    .small()
+                    .outline()
+                    .disabled(queue_empty)
+                    .clicked()
+                {
+                    forward_all = true;
+                }
+                if ui
+                    .button("发送到 Repeater")
+                    .icon(IconName::Send)
+                    .small()
+                    .outline()
+                    .disabled(queue_empty)
+                    .clicked()
+                {
+                    send_to_repeater = true;
+                }
+
+                ui.spacer();
+
+                if app.proxy.editor_dirty && !queue_empty {
+                    ui.badge("已修改");
+                }
+            });
+
+        ui.separator();
+
+        if let Some(err) = &app.proxy.last_error {
+            ui.row().w_fill().px(12).py(6).children(|ui| {
+                ui.alert(format_args!("{err}")).danger();
+            });
+        }
+
+        // Body: active intercepted request editor OR idle setup guide
+        if let Some(front) = app.proxy.queue.first() {
+            let mut target_text = format!(
+                "{}://{}:{}",
+                front.target.scheme, front.target.host, front.target.port
+            );
+            let was_chunked = front.was_chunked;
+            let req_id = front.id;
+            let inline_editable = app.proxy.is_inline_editable();
+
+            ui.row()
+                .w_fill()
+                .px(12)
+                .py(6)
+                .gap(8)
+                .items_center()
+                .bg(t.muted)
+                .children(|ui| {
+                    ui.text(format_args!("目标 #{req_id} (只读)"))
+                        .text_sm()
+                        .muted();
+                    ui.text_input(&mut target_text)
+                        .read_only()
+                        .mono()
+                        .small()
+                        .w(320)
+                        .aria_label("拦截目标地址");
+                    if was_chunked {
+                        ui.badge("chunked");
+                    }
+                    ui.spacer();
+                    ui.text("如需修改目标地址，请点击发送到 Repeater")
+                        .text_sm()
+                        .muted()
+                        .truncate();
+                });
+
+            ui.separator();
+
+            if inline_editable {
+                ui.column().w_fill().h_fill().p(8).children(|ui| {
+                    let resp = ui
+                        .textarea(&mut app.proxy.editor_unified)
+                        .mono()
+                        .no_wrap()
+                        .w_fill()
+                        .h_fill()
+                        .aria_label("拦截请求报文");
+                    if resp.changed() {
+                        app.proxy.editor_dirty = true;
+                    }
+                });
+            } else {
+                let notice = app
+                    .proxy
+                    .editor_body_notice
+                    .clone()
+                    .unwrap_or_else(|| "不可变原始 Body — 仅允许编辑请求头".to_owned());
+                let alert_title = match &app.proxy.editor_body {
+                    floatsuite_core::http_wire::RequestBody::RawBytes(_) => "不可变二进制 Body",
+                    floatsuite_core::http_wire::RequestBody::Utf8(_) => "不可变超大 Body",
+                };
+                ui.column().w_fill().h_fill().p(8).gap(8).children(|ui| {
+                    ui.alert(format_args!("{notice}")).title(alert_title).warning();
+                    let mut split = app.proxy.editor_split_size;
+                    ui.resizable(&mut split)
+                        .vertical()
+                        .min(100)
+                        .max(520)
+                        .min_rest(100)
+                        .first(|ui| {
+                            ui.column().fill().gap(4).children(|ui| {
+                                ui.text("请求头（可编辑）").text_sm().muted();
+                                let resp = ui
+                                    .textarea(&mut app.proxy.editor_head)
+                                    .mono()
+                                    .no_wrap()
+                                    .w_fill()
+                                    .h_fill()
+                                    .aria_label("拦截请求头");
+                                if resp.changed() {
+                                    app.proxy.editor_dirty = true;
+                                }
+                            });
+                        })
+                        .second(|ui| {
+                            ui.column().fill().gap(4).children(|ui| {
+                                ui.text("原始 Body 预览（只读）").text_sm().muted();
+                                ui.textarea(&mut app.proxy.editor_body_preview)
+                                    .mono()
+                                    .no_wrap()
+                                    .read_only()
+                                    .w_fill()
+                                    .h_fill()
+                                    .aria_label("只读原始 Body 预览");
+                            });
+                        });
+                    app.proxy.editor_split_size = split;
+                });
+            }
+        } else {
+            let proxy_cmd = format!(
+                "export HTTPS_PROXY=http://{addr_display} HTTP_PROXY=http://{addr_display}"
+            );
+            let mut cmd_preview = proxy_cmd.clone();
+            ui.scroll().w_fill().h_fill().p(24).children(|ui| {
+                ui.column().w_fill().center().children(|ui| {
+                    ui.column()
+                        .w(560)
+                        .max_w(560)
+                        .p(24)
+                        .gap(12)
+                        .bg(t.surface)
+                        .bordered()
+                        .rounded_lg()
+                        .children(|ui| {
+                            ui.row().gap(8).items_center().children(|ui| {
+                                ui.heading("Proxy 监听状态");
+                                ui.badge(if running { "运行中" } else { "已停止" });
+                            });
+                            ui.text(if running {
+                                if app.proxy.intercept_enabled {
+                                    "代理正在监听且已开启拦截，符合条件的新请求将进入队列。"
+                                } else {
+                                    "代理正在监听并自动转发流量，抓包记录实时写入 History。"
+                                }
+                            } else {
+                                "点击「启动代理」开始捕获 HTTP/HTTPS 流量。"
+                            })
+                            .text_sm()
+                            .muted();
+
+                            ui.separator();
+                            ui.text("快速配置终端代理").text_sm();
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text_input(&mut cmd_preview)
+                                    .read_only()
+                                    .mono()
+                                    .small()
+                                    .w_fill()
+                                    .aria_label("HTTPS_PROXY 命令");
+                                if ui
+                                    .button("复制 HTTPS_PROXY 命令")
+                                    .icon(IconName::Copy)
+                                    .small()
+                                    .outline()
+                                    .clicked()
+                                {
+                                    copy_proxy_cmd = true;
+                                }
+                            });
+
+                            ui.text(format_args!("Root CA 证书路径: {ca_path_display}"))
+                                .text_sm()
+                                .mono()
+                                .muted();
+                        });
+                });
+            });
+        }
     });
+
+    if config_changed {
+        app.persist_workspace_config();
+    }
+    if toggle_proxy {
+        app.toggle_proxy();
+    }
+    if toggle_intercept {
+        app.toggle_intercept();
+    }
+    if forward_one {
+        app.forward_front_intercept();
+    }
+    if drop_one {
+        app.drop_front_intercept();
+    }
+    if forward_all {
+        app.forward_all_intercept();
+    }
+    if send_to_repeater {
+        app.send_intercept_to_repeater();
+    }
+    if export_ca {
+        app.pending_ca_export_format = Some(CaExportFormat::Pem);
+        ui.show_file_dialog(
+            "export_ca",
+            FileDialog::save_file()
+                .title("导出 Root CA 证书 (PEM)")
+                .file_name("floatsuite-ca.crt")
+                .filter("PEM Certificate", &["crt", "pem"]),
+        );
+    }
+    if copy_proxy_cmd {
+        let cmd = format!(
+            "export HTTPS_PROXY=http://{addr_display} HTTP_PROXY=http://{addr_display}"
+        );
+        app.clipboard.write_text(ui, &cmd);
+        app.status_message = Some("已复制 HTTPS_PROXY 命令".to_owned());
+    }
 }
