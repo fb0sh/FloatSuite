@@ -1357,3 +1357,205 @@ fn capture_visual_screenshots() {
     h.frame();
     save_harness_png(&h, &out_dir.join("repeater_dark.png"));
 }
+
+#[test]
+fn plugins_tab_creates_template_toggles_and_reloads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::default().size(1280.0, 820.0),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.plugins.last_reload_summary.is_some()
+    });
+    h.frame();
+
+    // Open Plugins tab via sidebar Modules view
+    h.click(Role::Button, "功能模块模式");
+    h.frame();
+    h.click(Role::Button, "Plugins 模块");
+    h.frame();
+    assert!(
+        h.app
+            .tabs
+            .iter()
+            .any(|t| t.kind == floatsuite_app::state::TabKind::Plugins)
+    );
+
+    // Create built-in template from empty-state CTA
+    h.click(
+        Role::Button,
+        "创建：API 自动签名助手 (onRequest + 右键)",
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "api-signer")
+    });
+    assert!(dir.path().join(".floatsuite/plugins/api-signer.js").is_file());
+
+    // Switch back to Plugins tab and disable api-signer via its Switch
+    h.click(Role::Button, "Plugins");
+    h.frame();
+    h.click(Role::Switch, "启用插件 api-signer");
+    h.frame();
+    let signer = h
+        .app
+        .plugins
+        .list
+        .iter()
+        .find(|p| p.manifest.id == "api-signer")
+        .expect("api-signer present");
+    assert!(!signer.enabled);
+    let cfg_toml =
+        std::fs::read_to_string(dir.path().join(".floatsuite/config.toml")).expect("read config");
+    assert!(cfg_toml.contains("api-signer"));
+
+    // Write a broken syntax plugin and click reload -> error surfaced without breaking valid plugin
+    std::fs::write(
+        dir.path().join(".floatsuite/plugins/broken.js"),
+        "export const manifest = {{{ INVALID",
+    )
+    .expect("write broken plugin");
+    h.click(Role::Button, "重新加载");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "broken")
+    });
+    h.frame();
+    assert!(h.app.plugins.list.iter().any(|p| {
+        p.manifest.id == "broken"
+            && matches!(p.status, floatsuite_plugin::PluginStatus::Error(_))
+    }));
+    assert!(h.app.plugins.list.iter().any(|p| {
+        p.manifest.id == "api-signer"
+            && matches!(p.status, floatsuite_plugin::PluginStatus::Loaded)
+    }));
+}
+
+#[test]
+fn history_and_repeater_right_click_plugin_actions_execute_and_apply_effects() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join(".floatsuite/plugins")).expect("plugins dir");
+    std::fs::write(
+        dir.path().join(".floatsuite/plugins/demo-actions.js"),
+        r#"
+        export const manifest = {
+            id: "demo-actions",
+            name: "Demo Actions",
+            actions: [
+                { id: "decode_open", title: "Base64 解码打开", targets: ["history"] },
+                { id: "sign_here", title: "一键加签", targets: ["repeater"] },
+            ],
+        };
+        export function onAction(actionId, ctx) {
+            if (actionId === "decode_open") {
+                const decoded = fs.encoding.utf8Decode(fs.encoding.base64Decode(ctx.request.body.trim()));
+                return {
+                    openRepeater: {
+                        scheme: ctx.request.scheme,
+                        host: ctx.request.host,
+                        port: ctx.request.port,
+                        method: ctx.request.method,
+                        path: ctx.request.path,
+                        headers: ctx.request.headers,
+                        body: decoded,
+                        name: "from-plugin",
+                    },
+                    notify: "decoded-ok",
+                };
+            }
+            if (actionId === "sign_here") {
+                const sig = fs.crypto.sha256(ctx.request.body);
+                return {
+                    replaceRepeater: {
+                        headers: { "X-Plugin-Sha": sig },
+                    },
+                    notify: "signed-ok",
+                };
+            }
+        }
+        "#,
+    )
+    .expect("write plugin");
+
+    let mut h = Harness::with(
+        Setup::default().size(1280.0, 820.0),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "demo-actions")
+    });
+
+    let store = h.app.backend.history_store().expect("store");
+    let row_id = store
+        .insert(NewHistoryEntry {
+            timestamp_ms: 1_700_000_050_000,
+            scheme: "https".to_owned(),
+            host: "api.example.com".to_owned(),
+            port: 443,
+            method: "POST".to_owned(),
+            path: "/v1/secret".to_owned(),
+            query: String::new(),
+            status_code: 200,
+            mime_type: "text/plain".to_owned(),
+            duration_ms: 12,
+            tls: true,
+            edited: false,
+            truncated: false,
+            tags: vec!["aws-key".to_owned()],
+            note: "tagged by scanner".to_owned(),
+            request_raw: b"POST /v1/secret HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 20\r\n\r\nSGVsbG8gUGx1Z2luIQ=="
+                .to_vec(),
+            response_raw: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            response_content_encoding: None,
+        })
+        .expect("insert history row")
+        .id;
+
+    h.app.refresh_history_query();
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.history.rows.len() == 1
+    });
+    h.frame();
+
+    // Right-click the History row and invoke the plugin action
+    h.secondary_click(Role::Label, "/v1/secret");
+    h.frame();
+    h.click(Role::MenuItem, "Base64 解码打开");
+
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        !h.app.repeaters.is_empty()
+    });
+    h.frame();
+    assert_eq!(h.app.status_message.as_deref(), Some("decoded-ok"));
+    assert_eq!(row_id, h.app.history.rows[0].id);
+
+    let rep_id = h.app.active_tab_id.expect("active repeater tab");
+    {
+        let rep = h.app.repeaters.get(&rep_id).expect("repeater exists");
+        assert!(rep.raw_editor.contains("Hello Plugin!"));
+    }
+
+    // Invoke Repeater plugin action from toolbar dropdown
+    h.click(Role::Button, "Repeater 插件动作");
+    h.frame();
+    h.click(Role::MenuItem, "一键加签");
+
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app.status_message.as_deref() == Some("signed-ok")
+    });
+    h.frame();
+    let rep = h.app.repeaters.get(&rep_id).expect("repeater exists");
+    assert!(rep.head_text.contains("X-Plugin-Sha:"));
+    assert!(rep.dirty);
+}

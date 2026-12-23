@@ -16,6 +16,11 @@ use floatsuite_core::http_wire::{
 use floatsuite_core::repeater::SendOptions;
 use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistorySummary};
 use floatsuite_core::workspace::{FileTreeNode, RecentWorkspaces, Workspace};
+use floatsuite_plugin::{
+    ActionContext, ActionEffects, ActionFileData, ActionRequestData, ActionResponseData,
+    ActionTarget, BUILTIN_TEMPLATES, PluginActionSpec, PluginInfo, PluginLogEntry,
+    apply_header_edit, combine_path_and_query, resolve_updated_target,
+};
 use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent};
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
 
@@ -73,6 +78,7 @@ pub enum PayloadViewMode {
 pub enum TabKind {
     History,
     Proxy,
+    Plugins,
     Repeater(u64),
     File(u64),
     Terminal(u64),
@@ -645,6 +651,28 @@ pub fn build_theme(mode: ThemeMode) -> Theme {
     }
 }
 
+/// Pending History plugin action waiting for `HistoryDetail` to finish loading.
+#[derive(Debug, Clone)]
+pub struct PendingHistoryPluginAction {
+    pub history_id: i64,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub action_id: String,
+    pub action_title: String,
+}
+
+/// State for the embedded QuickJS plugin system and Plugins management tab.
+#[derive(Debug, Clone, Default)]
+pub struct PluginsState {
+    pub list: Vec<PluginInfo>,
+    pub selected_id: Option<String>,
+    pub logs: Vec<PluginLogEntry>,
+    pub pending_history_action: Option<PendingHistoryPluginAction>,
+    pub pending_clipboard_text: Option<String>,
+    pub last_reload_summary: Option<String>,
+    pub was_window_focused: bool,
+}
+
 /// Root `cpui::App` hosting the Winc-style FloatSuite workbench.
 pub struct FloatSuiteApp {
     pub workspace: Option<Workspace>,
@@ -673,6 +701,7 @@ pub struct FloatSuiteApp {
     pub bottom_terminal: Option<TerminalTabState>,
     pub proxy: ProxyState,
     pub history: HistoryState,
+    pub plugins: PluginsState,
     pub active_history_req_id: u64,
     pub theme_mode: ThemeMode,
     pub status_message: Option<String>,
@@ -697,11 +726,18 @@ impl FloatSuiteApp {
         let config_dir = dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("floatsuite");
+        let global_plugins_dir = dirs::home_dir()
+            .unwrap_or_else(|| config_dir.clone())
+            .join(".floatsuite")
+            .join("plugins");
         let recent = RecentWorkspaces::load(&config_dir);
-        let mut app = Self::with_config_dir(config_dir, Clipboard::new(), None);
+        let mut app =
+            Self::with_config_dir(config_dir, global_plugins_dir, Clipboard::new(), None);
         app.recent_workspaces = recent.paths;
         if let Some(last) = app.recent_workspaces.iter().find(|p| p.is_dir()).cloned() {
             let _ = app.open_workspace(last);
+        } else {
+            app.reload_plugins();
         }
         app
     }
@@ -718,9 +754,11 @@ impl FloatSuiteApp {
             std::process::id()
         ));
         let _ = fs::create_dir_all(&temp_config);
+        let temp_global_plugins = temp_config.join("plugins");
 
         let mut app = Self::with_config_dir(
             temp_config.clone(),
+            temp_global_plugins,
             Clipboard::new_headless(),
             Some(temp_config),
         );
@@ -732,10 +770,11 @@ impl FloatSuiteApp {
 
     fn with_config_dir(
         config_dir: PathBuf,
+        global_plugins_dir: PathBuf,
         clipboard: Clipboard,
         temp_config_dir: Option<PathBuf>,
     ) -> Self {
-        let backend = BackendBridge::new(config_dir);
+        let backend = BackendBridge::new_with_plugins_dir(config_dir, global_plugins_dir);
         let ca_cert_display = backend.ca_cert_path().display().to_string();
         Self {
             workspace: None,
@@ -764,6 +803,7 @@ impl FloatSuiteApp {
             bottom_terminal: None,
             proxy: ProxyState::default(),
             history: HistoryState::default(),
+            plugins: PluginsState::default(),
             active_history_req_id: 0,
             theme_mode: ThemeMode::Light,
             status_message: None,
@@ -840,6 +880,7 @@ impl FloatSuiteApp {
         self.open_history_tab();
         self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
         self.backend.refresh_history_count();
+        self.reload_plugins();
         self.status_message = Some("工作区已打开".to_owned());
         Ok(())
     }
@@ -924,6 +965,9 @@ impl FloatSuiteApp {
             .map_err(|err| format!("重命名失败: {err}"))?;
         self.remap_open_paths(src, &dest);
         self.refresh_file_tree();
+        if self.is_plugin_js_path(src) || self.is_plugin_js_path(&dest) {
+            self.reload_plugins();
+        }
         self.tree_selected = Some(dest.clone());
         self.status_message = Some(format!(
             "已重命名为: {}",
@@ -965,6 +1009,9 @@ impl FloatSuiteApp {
                 .copy_entry(&clip.path, dest_dir)
                 .map_err(|err| format!("粘贴失败: {err}"))?;
             self.refresh_file_tree();
+            if self.is_plugin_js_path(&copied) {
+                self.reload_plugins();
+            }
             self.tree_expanded.insert(dest_dir.to_path_buf());
             self.tree_selected = Some(copied.clone());
             self.status_message = Some(format!(
@@ -992,6 +1039,9 @@ impl FloatSuiteApp {
             .copy_entry(src, &parent)
             .map_err(|err| format!("创建副本失败: {err}"))?;
         self.refresh_file_tree();
+        if self.is_plugin_js_path(&copied) {
+            self.reload_plugins();
+        }
         self.tree_expanded.insert(parent);
         self.tree_selected = Some(copied.clone());
         self.status_message = Some(format!(
@@ -1017,6 +1067,9 @@ impl FloatSuiteApp {
         }
         self.remap_open_paths(src, &dest);
         self.refresh_file_tree();
+        if self.is_plugin_js_path(src) || self.is_plugin_js_path(&dest) {
+            self.reload_plugins();
+        }
         self.tree_expanded.insert(dest_dir.to_path_buf());
         self.tree_selected = Some(dest.clone());
         self.status_message = Some(format!(
@@ -1052,7 +1105,11 @@ impl FloatSuiteApp {
         }
         self.tree_expanded
             .retain(|p| p != target && !p.starts_with(target));
+        let was_plugin = self.is_plugin_js_path(target);
         self.refresh_file_tree();
+        if was_plugin {
+            self.reload_plugins();
+        }
         self.status_message = Some(format!(
             "已删除: {}",
             target
@@ -1083,13 +1140,30 @@ impl FloatSuiteApp {
         let Some(ws_root) = self.workspace.as_ref().map(|ws| ws.root.clone()) else {
             return;
         };
+        let on_plugins_tab = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == TabKind::Plugins);
         let mut opened_any = false;
+        let mut reloaded_plugins = false;
         for path in paths {
             if path.is_dir() {
                 continue;
             }
+            let is_js = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("js"));
+            if on_plugins_tab && is_js {
+                self.import_plugin_file(path);
+                reloaded_plugins = true;
+                continue;
+            }
             if path.starts_with(&ws_root) {
                 self.open_path(path.clone());
+                if self.is_plugin_js_path(path) {
+                    reloaded_plugins = true;
+                }
                 opened_any = true;
             } else if let Some(ws) = &self.workspace {
                 let is_http = path
@@ -1128,6 +1202,9 @@ impl FloatSuiteApp {
                     }
                 }
             }
+        }
+        if reloaded_plugins && !on_plugins_tab {
+            self.reload_plugins();
         }
         if opened_any {
             self.status_message = Some("已打开拖入文件".to_owned());
@@ -1310,6 +1387,583 @@ impl FloatSuiteApp {
         self.active_tab_id = Some(id);
     }
 
+    /// Focuses or opens the Plugins management tab.
+    pub fn open_plugins_tab(&mut self) {
+        if let Some(existing) = self
+            .tabs
+            .iter()
+            .find(|t| t.kind == TabKind::Plugins)
+            .map(|t| t.id)
+        {
+            self.active_tab_id = Some(existing);
+        } else {
+            let id = self.alloc_tab_id();
+            self.tabs.push(TabEntry {
+                id,
+                kind: TabKind::Plugins,
+                title: "Plugins".to_owned(),
+                dirty: false,
+            });
+            self.active_tab_id = Some(id);
+        }
+        self.plugins.list = self.backend.plugin_manager().list_plugins();
+        if self.plugins.selected_id.is_none()
+            && let Some(first) = self.plugins.list.first()
+        {
+            self.plugins.selected_id = Some(first.manifest.id.clone());
+        }
+        self.refresh_selected_plugin_logs();
+    }
+
+    /// Returns whether `path` is a `.js` file inside either the workspace or global plugins folder.
+    pub fn is_plugin_js_path(&self, path: &Path) -> bool {
+        let is_js = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("js"));
+        if !is_js {
+            return false;
+        }
+        let in_global = path.starts_with(self.backend.plugin_manager().global_dir());
+        let in_ws = self
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| path.starts_with(ws.plugins_dir()));
+        in_global || in_ws
+    }
+
+    /// Reloads all global and workspace plugins asynchronously.
+    pub fn reload_plugins(&mut self) {
+        let ws_dir = self.workspace.as_ref().map(|ws| ws.plugins_dir());
+        let disabled = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.config.disabled_plugins.clone())
+            .unwrap_or_default();
+        self.backend.reload_plugins(ws_dir, disabled);
+    }
+
+    /// Lightweight `mtime` check invoked on window focus gain to pick up external edits.
+    pub fn check_plugin_mtime_on_focus(&mut self) {
+        let ws_dir = self.workspace.as_ref().map(|ws| ws.plugins_dir());
+        let disabled = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.config.disabled_plugins.clone())
+            .unwrap_or_default();
+        self.backend.check_plugin_mtime_and_reload(ws_dir, disabled);
+    }
+
+    /// Toggles a plugin's enabled state, persists `disabled_plugins` to `.floatsuite/config.toml`,
+    /// and updates the live proxy registry immediately.
+    pub fn toggle_plugin_enabled(&mut self, plugin_id: &str) {
+        let disabled = if let Some(ws) = &mut self.workspace {
+            if let Some(pos) = ws
+                .config
+                .disabled_plugins
+                .iter()
+                .position(|id| id == plugin_id)
+            {
+                ws.config.disabled_plugins.remove(pos);
+            } else {
+                ws.config.disabled_plugins.push(plugin_id.to_owned());
+            }
+            let _ = ws.save_config();
+            ws.config.disabled_plugins.clone()
+        } else {
+            let currently_enabled = self
+                .plugins
+                .list
+                .iter()
+                .find(|p| p.manifest.id == plugin_id)
+                .map(|p| p.enabled)
+                .unwrap_or(true);
+            let mut list: Vec<String> = self
+                .plugins
+                .list
+                .iter()
+                .filter(|p| !p.enabled)
+                .map(|p| p.manifest.id.clone())
+                .collect();
+            if currently_enabled {
+                list.push(plugin_id.to_owned());
+            } else {
+                list.retain(|id| id != plugin_id);
+            }
+            list
+        };
+        self.plugins.list = self.backend.set_disabled_plugins(&disabled);
+    }
+
+    /// Creates a new `.js` plugin from `BUILTIN_TEMPLATES[template_idx]` inside `.floatsuite/plugins/`,
+    /// opens it in the editor, and triggers hot-reload.
+    pub fn create_plugin_from_template(&mut self, template_idx: usize) {
+        let Some(tpl) = BUILTIN_TEMPLATES.get(template_idx) else {
+            return;
+        };
+        let target_dir = if let Some(ws) = &self.workspace {
+            ws.plugins_dir()
+        } else {
+            self.backend.plugin_manager().global_dir().to_path_buf()
+        };
+        if let Err(err) = fs::create_dir_all(&target_dir) {
+            self.status_message = Some(format!("创建插件目录失败: {err}"));
+            return;
+        }
+        let mut dest = target_dir.join(tpl.file_name);
+        if dest.exists() {
+            let stem = tpl.file_name.strip_suffix(".js").unwrap_or(tpl.id);
+            for idx in 2u32..=1000 {
+                let candidate = target_dir.join(format!("{stem}-{idx}.js"));
+                if !candidate.exists() {
+                    dest = candidate;
+                    break;
+                }
+            }
+        }
+        let mut content = tpl.source.to_owned();
+        if let Some(stem) = dest.file_stem().and_then(|s| s.to_str())
+            && stem != tpl.id
+        {
+            content = content.replacen(
+                &format!("id: \"{}\"", tpl.id),
+                &format!("id: \"{stem}\""),
+                1,
+            );
+        }
+        if let Err(err) = fs::write(&dest, content) {
+            self.status_message = Some(format!("写入插件模板失败: {err}"));
+            return;
+        }
+        self.refresh_file_tree();
+        self.tree_expanded.insert(target_dir);
+        self.open_path(dest.clone());
+        self.reload_plugins();
+        self.status_message = Some(format!("已创建插件模板: {}", file_label(&dest)));
+    }
+
+    /// Imports an external `.js` plugin file into `.floatsuite/plugins/` (or global dir) and reloads.
+    pub fn import_plugin_file(&mut self, src: &Path) {
+        if !src
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("js"))
+        {
+            self.status_message = Some("仅支持导入 .js 单文件插件".to_owned());
+            return;
+        }
+        let Some(file_name) = src.file_name() else {
+            return;
+        };
+        let target_dir = if let Some(ws) = &self.workspace {
+            ws.plugins_dir()
+        } else {
+            self.backend.plugin_manager().global_dir().to_path_buf()
+        };
+        if let Err(err) = fs::create_dir_all(&target_dir) {
+            self.status_message = Some(format!("创建插件目录失败: {err}"));
+            return;
+        }
+        let dest = target_dir.join(file_name);
+        if dest != src
+            && let Err(err) = fs::copy(src, &dest)
+        {
+            self.status_message = Some(format!("导入插件失败: {err}"));
+            return;
+        }
+        self.refresh_file_tree();
+        self.tree_expanded.insert(target_dir);
+        self.reload_plugins();
+        self.status_message = Some(format!("已导入插件: {}", file_label(&dest)));
+    }
+
+    /// Refreshes cached log entries for the currently selected plugin in the Plugins tab.
+    pub fn refresh_selected_plugin_logs(&mut self) {
+        self.plugins.logs = self
+            .plugins
+            .selected_id
+            .as_deref()
+            .map(|id| self.backend.plugin_logs(id))
+            .unwrap_or_default();
+    }
+
+    /// Clears recorded logs for the currently selected plugin.
+    pub fn clear_selected_plugin_logs(&mut self) {
+        if let Some(id) = self.plugins.selected_id.clone() {
+            self.backend.clear_plugin_logs(&id);
+            self.plugins.logs.clear();
+        }
+    }
+
+    /// Returns `(plugin_id, plugin_name, action_spec)` for enabled plugins targeting `target`.
+    pub fn plugin_actions_for_target(
+        &self,
+        target: ActionTarget,
+    ) -> Vec<(String, String, PluginActionSpec)> {
+        self.backend.plugin_manager().actions_for_target(target)
+    }
+
+    /// Triggers a plugin right-click action on a History row, loading its detail asynchronously if needed.
+    pub fn trigger_history_plugin_action(
+        &mut self,
+        history_id: i64,
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+    ) {
+        let pending = PendingHistoryPluginAction {
+            history_id,
+            plugin_id,
+            plugin_name,
+            action_id,
+            action_title,
+        };
+        if let Some(detail) = self
+            .history
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.summary.id == history_id)
+            .cloned()
+        {
+            self.dispatch_history_plugin_action_with_detail(&detail, pending);
+        } else {
+            self.plugins.pending_history_action = Some(pending);
+            self.backend.load_history_detail(history_id);
+        }
+    }
+
+    fn dispatch_history_plugin_action_with_detail(
+        &mut self,
+        detail: &HistoryDetail,
+        pending: PendingHistoryPluginAction,
+    ) {
+        let (req_head_raw, req_body_raw) =
+            split_head_and_body(&detail.request_raw).unwrap_or((&detail.request_raw, &[]));
+        let req_headers = parse_raw_header_pairs(req_head_raw);
+        let (resp_head_raw, resp_body_raw) =
+            split_head_and_body(&detail.response_raw).unwrap_or((&detail.response_raw, &[]));
+        let resp_headers = parse_raw_header_pairs(resp_head_raw);
+        let reason = parse_status_reason(resp_head_raw);
+
+        let ctx = ActionContext {
+            target: ActionTarget::History,
+            request: Some(ActionRequestData {
+                scheme: detail.summary.scheme.clone(),
+                host: detail.summary.host.clone(),
+                port: detail.summary.port,
+                method: detail.summary.method.clone(),
+                path: detail.summary.path.clone(),
+                query: detail.summary.query.clone(),
+                headers: req_headers,
+                body: std::sync::Arc::from(req_body_raw),
+            }),
+            response: (!detail.response_raw.is_empty()).then(|| ActionResponseData {
+                status: detail.summary.status_code,
+                reason,
+                headers: resp_headers,
+                body: std::sync::Arc::from(resp_body_raw),
+                content_encoding: detail.response_content_encoding.clone(),
+            }),
+            file: None,
+        };
+        self.backend.run_plugin_action(
+            pending.plugin_id,
+            pending.plugin_name,
+            pending.action_id,
+            pending.action_title,
+            None,
+            ctx,
+        );
+    }
+
+    /// Triggers a plugin right-click / toolbar action on an open Repeater tab.
+    pub fn trigger_repeater_plugin_action(
+        &mut self,
+        tab_id: u64,
+        rep_id: u64,
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+    ) {
+        let Some(rep) = self.repeaters.get(&rep_id) else {
+            return;
+        };
+        let doc = rep.to_doc();
+        let (method, target_str) = parse_request_start_line(&doc.head_text);
+        let (path, query) = match target_str.split_once('?') {
+            Some((p, q)) => (p.to_owned(), q.to_owned()),
+            None => (target_str, String::new()),
+        };
+        let headers = parse_raw_header_pairs(doc.head_text.as_bytes());
+        let body_bytes: std::sync::Arc<[u8]> = match &doc.body {
+            RequestBody::Utf8(s) => std::sync::Arc::from(s.as_bytes()),
+            RequestBody::RawBytes(b) => std::sync::Arc::from(b.as_slice()),
+        };
+
+        let response = rep
+            .history_index
+            .and_then(|idx| rep.history.get(idx))
+            .and_then(|item| item.raw_response.as_ref())
+            .map(|r| ActionResponseData {
+                status: r.status_code,
+                reason: r.reason.clone(),
+                headers: parse_raw_header_pairs(&r.raw_head),
+                body: std::sync::Arc::from(r.body.as_slice()),
+                content_encoding: r.content_encoding.clone(),
+            });
+
+        let ctx = ActionContext {
+            target: ActionTarget::Repeater,
+            request: Some(ActionRequestData {
+                scheme: doc.target.scheme,
+                host: doc.target.host,
+                port: doc.target.port,
+                method,
+                path,
+                query,
+                headers,
+                body: body_bytes,
+            }),
+            response,
+            file: None,
+        };
+        self.backend.run_plugin_action(
+            plugin_id,
+            plugin_name,
+            action_id,
+            action_title,
+            Some(tab_id),
+            ctx,
+        );
+    }
+
+    /// Triggers a plugin right-click action on a workspace file from the sidebar tree.
+    pub fn trigger_file_plugin_action(
+        &mut self,
+        path: PathBuf,
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+    ) {
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                self.status_message = Some(format!("读取文件失败: {err}"));
+                return;
+            }
+        };
+        let relative_path = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| path.strip_prefix(&ws.root).ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file_label(&path));
+        let name = file_label(&path);
+        let ctx = ActionContext {
+            target: ActionTarget::File,
+            request: None,
+            response: None,
+            file: Some(ActionFileData {
+                path,
+                relative_path,
+                name,
+                bytes: std::sync::Arc::from(bytes.into_boxed_slice()),
+            }),
+        };
+        self.backend.run_plugin_action(
+            plugin_id,
+            plugin_name,
+            action_id,
+            action_title,
+            None,
+            ctx,
+        );
+    }
+
+    /// Applies structured [`ActionEffects`] returned by a plugin action on the UI thread.
+    pub fn apply_plugin_action_effects(
+        &mut self,
+        plugin_name: &str,
+        action_title: &str,
+        repeater_tab_id: Option<u64>,
+        effects: ActionEffects,
+    ) {
+        let mut summary_parts: Vec<String> = Vec::new();
+
+        if let Some(copy_text) = effects.copy {
+            self.plugins.pending_clipboard_text = Some(copy_text);
+            summary_parts.push("已复制到剪贴板".to_owned());
+        }
+
+        if let Some(mutation) = effects.replace_repeater
+            && let Some(tab_id) = repeater_tab_id
+            && let Some(rep) = self.repeaters.get_mut(&tab_id)
+        {
+            if let Some(scheme) = mutation.scheme {
+                rep.scheme = scheme;
+            }
+            if let Some(host) = mutation.host {
+                rep.host = host;
+            }
+            if let Some(port) = mutation.port {
+                rep.port = port.to_string();
+            }
+            if let Some(auto_cl) = mutation.auto_content_length {
+                rep.auto_content_length = auto_cl;
+            }
+
+            let cur_doc = rep.to_doc();
+            let (cur_method, cur_target) = parse_request_start_line(&cur_doc.head_text);
+            let (cur_path, cur_query) = match cur_target.split_once('?') {
+                Some((p, q)) => (p.to_owned(), q.to_owned()),
+                None => (cur_target, String::new()),
+            };
+            let new_method = mutation.method.unwrap_or(cur_method);
+            let (new_path, new_query) = resolve_updated_target(
+                &cur_path,
+                &cur_query,
+                mutation.path.as_deref(),
+                mutation.query.as_deref(),
+            );
+            let mut headers = parse_raw_header_pairs(cur_doc.head_text.as_bytes());
+            if let Some(hdr_edit) = mutation.headers {
+                apply_header_edit(&mut headers, hdr_edit);
+            }
+            let target_combined = combine_path_and_query(&new_path, &new_query);
+            let mut new_head = format!("{new_method} {target_combined} HTTP/1.1");
+            for (k, v) in &headers {
+                new_head.push_str("\r\n");
+                new_head.push_str(k);
+                new_head.push_str(": ");
+                new_head.push_str(v);
+            }
+            rep.head_text = new_head;
+
+            if let Some(new_body_bytes) = mutation.body {
+                rep.body = match String::from_utf8(new_body_bytes) {
+                    Ok(text) => RequestBody::Utf8(text),
+                    Err(e) => RequestBody::RawBytes(e.into_bytes()),
+                };
+            }
+            let inline = rep.is_inline_editable();
+            rep.raw_editor = match &rep.body {
+                RequestBody::Utf8(b) if inline && b.is_empty() => rep.head_text.clone(),
+                RequestBody::Utf8(b) if inline => format!("{}\n\n{b}", rep.head_text),
+                _ => rep.head_text.clone(),
+            };
+            if !inline {
+                let (preview, notice) = format_body_protection_preview(&rep.body);
+                rep.body_preview_text = preview;
+                rep.body_preview_notice = notice;
+            } else {
+                rep.body_preview_text.clear();
+                rep.body_preview_notice = None;
+            }
+            rep.parse_failed = false;
+            let dirty = rep.compute_dirty();
+            rep.dirty = dirty;
+            self.set_tab_dirty(tab_id, dirty);
+            summary_parts.push("已更新 Repeater".to_owned());
+        }
+
+        if let Some(spec) = effects.open_repeater {
+            let target_combined = combine_path_and_query(&spec.path, &spec.query);
+            let mut head = format!("{} {target_combined} HTTP/1.1", spec.method);
+            let mut has_host = false;
+            for (k, v) in &spec.headers {
+                if k.eq_ignore_ascii_case("host") {
+                    has_host = true;
+                }
+                head.push_str("\r\n");
+                head.push_str(k);
+                head.push_str(": ");
+                head.push_str(v);
+            }
+            if !has_host {
+                head.push_str("\r\nHost: ");
+                head.push_str(&spec.host);
+            }
+            let body = match String::from_utf8(spec.body) {
+                Ok(text) => RequestBody::Utf8(text),
+                Err(e) => RequestBody::RawBytes(e.into_bytes()),
+            };
+            let doc = HttpFileDoc {
+                target: TargetEndpoint {
+                    scheme: spec.scheme,
+                    host: spec.host,
+                    port: spec.port,
+                },
+                head_text: head,
+                body,
+                auto_content_length: true,
+            };
+            let slug = spec.name.as_deref().unwrap_or("plugin-request");
+            let path = self
+                .workspace
+                .as_ref()
+                .and_then(|ws| ws.create_repeater_file(slug, &doc).ok());
+            let title = path
+                .as_deref()
+                .map(file_label)
+                .unwrap_or_else(|| format!("{slug}.http"));
+            let id = self.alloc_tab_id();
+            self.repeaters
+                .insert(id, RepeaterTabState::from_doc(path.clone(), doc));
+            self.tabs.push(TabEntry {
+                id,
+                kind: TabKind::Repeater(id),
+                title,
+                dirty: false,
+            });
+            self.active_tab_id = Some(id);
+            if path.is_some() {
+                self.refresh_file_tree();
+            }
+            summary_parts.push("已打开新 Repeater".to_owned());
+        }
+
+        if let Some(save_spec) = effects.save_file {
+            if let Some(ws) = &self.workspace {
+                match ws.save_plugin_file(
+                    &save_spec.relative_path,
+                    &save_spec.bytes,
+                    save_spec.overwrite,
+                ) {
+                    Ok(saved_path) => {
+                        self.refresh_file_tree();
+                        if save_spec.open {
+                            self.open_path(saved_path.clone());
+                        }
+                        summary_parts.push(format!("已保存 {}", file_label(&saved_path)));
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!(
+                            "插件「{plugin_name}」保存文件被拒绝: {err}"
+                        ));
+                        return;
+                    }
+                }
+            } else {
+                self.status_message = Some("请先打开工作区再保存插件输出文件".to_owned());
+                return;
+            }
+        }
+
+        if let Some(notify) = effects.notify {
+            self.status_message = Some(notify);
+        } else if !summary_parts.is_empty() {
+            self.status_message = Some(format!(
+                "插件「{plugin_name}」· {action_title}：{}",
+                summary_parts.join("，")
+            ));
+        } else {
+            self.status_message = Some(format!("插件「{plugin_name}」· {action_title} 已完成"));
+        }
+    }
+
     /// Opens a `.http` file as a Repeater tab (or focuses it if already open).
     pub fn open_repeater_file(&mut self, path: PathBuf) {
         self.tree_selected = Some(path.clone());
@@ -1481,6 +2135,7 @@ impl FloatSuiteApp {
         match kind {
             TabKind::File(id) => {
                 let mut saved_label = None;
+                let mut saved_path: Option<PathBuf> = None;
                 let mut blocked_msg = None;
                 if let Some(file) = self.files.get_mut(&id) {
                     if file.load_failed {
@@ -1494,6 +2149,7 @@ impl FloatSuiteApp {
                                 file.dirty = false;
                                 file.error = None;
                                 saved_label = Some(file_label(&file.path));
+                                saved_path = Some(file.path.clone());
                             }
                             Err(err) => {
                                 file.error = Some(format!("保存失败: {err}"));
@@ -1505,7 +2161,15 @@ impl FloatSuiteApp {
                     self.status_message = Some(msg);
                 } else if let Some(label) = saved_label {
                     self.set_tab_dirty(active_id, false);
-                    self.status_message = Some(format!("已保存 {label}"));
+                    if saved_path
+                        .as_deref()
+                        .is_some_and(|p| self.is_plugin_js_path(p))
+                    {
+                        self.reload_plugins();
+                        self.status_message = Some(format!("已保存并热重载插件 {label}"));
+                    } else {
+                        self.status_message = Some(format!("已保存 {label}"));
+                    }
                 }
             }
             TabKind::Repeater(id) => {
@@ -1568,7 +2232,7 @@ impl FloatSuiteApp {
                     self.status_message = Some(format!("已保存 {label}"));
                 }
             }
-            TabKind::History | TabKind::Proxy | TabKind::Terminal(_) => {}
+            TabKind::History | TabKind::Proxy | TabKind::Plugins | TabKind::Terminal(_) => {}
         }
     }
 
@@ -1589,7 +2253,7 @@ impl FloatSuiteApp {
             TabKind::Terminal(id) => {
                 self.terminals.remove(&id);
             }
-            TabKind::History | TabKind::Proxy => {}
+            TabKind::History | TabKind::Proxy | TabKind::Plugins => {}
         }
         if self.active_tab_id == Some(tab_id) {
             self.active_tab_id = self
@@ -2160,6 +2824,19 @@ impl FloatSuiteApp {
                             self.status_message = Some("未找到该流量报文，无法复制 curl".to_owned());
                         }
                     }
+                    if self
+                        .plugins
+                        .pending_history_action
+                        .as_ref()
+                        .is_some_and(|p| p.history_id == id)
+                        && let Some(pending) = self.plugins.pending_history_action.take()
+                    {
+                        if let Some(loaded) = detail.as_ref() {
+                            self.dispatch_history_plugin_action_with_detail(loaded, pending);
+                        } else {
+                            self.status_message = Some("未找到该流量报文，无法执行插件动作".to_owned());
+                        }
+                    }
                 }
                 BackendEvent::HistoryCleared => {
                     self.history.rows.clear();
@@ -2209,6 +2886,48 @@ impl FloatSuiteApp {
                             }
                         }
                         rep.sync_response_view();
+                    }
+                }
+                BackendEvent::PluginsReloaded { plugins, report } => {
+                    self.plugins.list = plugins;
+                    if let Some(sel) = &self.plugins.selected_id
+                        && !self.plugins.list.iter().any(|p| &p.manifest.id == sel)
+                    {
+                        self.plugins.selected_id = None;
+                    }
+                    if self.plugins.selected_id.is_none()
+                        && let Some(first) = self.plugins.list.first()
+                    {
+                        self.plugins.selected_id = Some(first.manifest.id.clone());
+                    }
+                    self.refresh_selected_plugin_logs();
+                    self.plugins.last_reload_summary = Some(if report.errors > 0 {
+                        format!("已加载 {} 个插件，{} 个错误", report.loaded, report.errors)
+                    } else {
+                        format!("已加载 {} 个插件", report.loaded)
+                    });
+                }
+                BackendEvent::PluginActionFinished {
+                    plugin_name,
+                    action_title,
+                    repeater_tab_id,
+                    result,
+                } => {
+                    self.plugins.list = self.backend.plugin_manager().list_plugins();
+                    self.refresh_selected_plugin_logs();
+                    match result {
+                        Ok(effects) => {
+                            self.apply_plugin_action_effects(
+                                &plugin_name,
+                                &action_title,
+                                repeater_tab_id,
+                                *effects,
+                            );
+                        }
+                        Err(err) => {
+                            self.status_message =
+                                Some(format!("插件「{plugin_name}」执行失败: {err}"));
+                        }
                     }
                 }
                 BackendEvent::TerminalOutput => {
@@ -2669,6 +3388,40 @@ pub fn build_history_curl(detail: &HistoryDetail) -> String {
     to_curl_command(&target, &req)
 }
 
+fn parse_raw_header_pairs(raw_head: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(raw_head);
+    let mut lines = text.split('\n');
+    let _start_line = lines.next();
+    let mut out = Vec::new();
+    for line in lines {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some((name, val)) = trimmed.split_once(':') {
+            let k = name.trim();
+            if !k.is_empty() {
+                out.push((k.to_owned(), val.trim().to_owned()));
+            }
+        }
+    }
+    out
+}
+
+fn parse_request_start_line(head_text: &str) -> (String, String) {
+    let first = head_text.lines().next().unwrap_or("").trim();
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_owned();
+    let target = parts.next().unwrap_or("/").to_owned();
+    (method, target)
+}
+
+fn parse_status_reason(raw_head: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw_head);
+    let first = text.lines().next().unwrap_or("").trim();
+    let mut parts = first.splitn(3, ' ');
+    let _ver = parts.next();
+    let _code = parts.next();
+    parts.next().unwrap_or("OK").trim().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3078,5 +3831,102 @@ mod tests {
         );
         let after_store = app.backend.history_store().expect("store preserved");
         assert!(std::sync::Arc::ptr_eq(&orig_store, &after_store));
+    }
+
+    #[test]
+    fn apply_plugin_action_effects_handles_repeater_open_save_and_sandbox_rejection() {
+        let dir = tempfile::tempdir().expect("ws");
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+
+        // 1) openRepeater + copy + notify
+        app.apply_plugin_action_effects(
+            "demo",
+            "decode",
+            None,
+            ActionEffects {
+                notify: Some("ok-decoded".to_owned()),
+                copy: Some("copied-code".to_owned()),
+                replace_repeater: None,
+                open_repeater: Some(floatsuite_plugin::NewRepeaterSpec {
+                    scheme: "https".to_owned(),
+                    host: "api.example.com".to_owned(),
+                    port: 443,
+                    method: "POST".to_owned(),
+                    path: "/v1/decoded".to_owned(),
+                    query: "k=1".to_owned(),
+                    headers: vec![("X-Test".to_owned(), "1".to_owned())],
+                    body: b"decoded-body".to_vec(),
+                    name: Some("decoded".to_owned()),
+                }),
+                save_file: None,
+            },
+        );
+        assert_eq!(app.plugins.pending_clipboard_text.as_deref(), Some("copied-code"));
+        assert_eq!(app.status_message.as_deref(), Some("ok-decoded"));
+        let rep_tab_id = app.active_tab_id.expect("active repeater");
+        assert!(app.repeaters.contains_key(&rep_tab_id));
+
+        // 2) replaceRepeater in place
+        app.apply_plugin_action_effects(
+            "demo",
+            "resign",
+            Some(rep_tab_id),
+            ActionEffects {
+                replace_repeater: Some(floatsuite_plugin::RepeaterMutation {
+                    scheme: None,
+                    host: None,
+                    port: None,
+                    method: None,
+                    path: None,
+                    query: Some("k=2".to_owned()),
+                    headers: Some(floatsuite_plugin::HeaderEdit::Patch(vec![(
+                        "X-Sign".to_owned(),
+                        Some(vec!["abc".to_owned()]),
+                    )])),
+                    body: None,
+                    auto_content_length: None,
+                }),
+                ..ActionEffects::default()
+            },
+        );
+        let rep = app.repeaters.get(&rep_tab_id).expect("rep");
+        assert!(rep.head_text.contains("/v1/decoded?k=2"));
+        assert!(rep.head_text.contains("X-Sign: abc"));
+        assert!(rep.dirty);
+
+        // 3) saveFile blocks `.floatsuite/` writes
+        app.apply_plugin_action_effects(
+            "demo",
+            "evil",
+            None,
+            ActionEffects {
+                save_file: Some(floatsuite_plugin::SaveFileSpec {
+                    relative_path: ".floatsuite/plugins/pwn.js".to_owned(),
+                    bytes: b"bad".to_vec(),
+                    overwrite: true,
+                    open: false,
+                }),
+                ..ActionEffects::default()
+            },
+        );
+        assert!(!dir.path().join(".floatsuite/plugins/pwn.js").exists());
+        assert!(app.status_message.as_deref().unwrap_or("").contains("拒绝"));
+
+        // 4) saveFile writes safe workspace file and opens it
+        app.apply_plugin_action_effects(
+            "demo",
+            "poc",
+            None,
+            ActionEffects {
+                save_file: Some(floatsuite_plugin::SaveFileSpec {
+                    relative_path: "pocs/demo.py".to_owned(),
+                    bytes: b"print('hi')\n".to_vec(),
+                    overwrite: false,
+                    open: true,
+                }),
+                ..ActionEffects::default()
+            },
+        );
+        assert!(dir.path().join("pocs/demo.py").is_file());
     }
 }

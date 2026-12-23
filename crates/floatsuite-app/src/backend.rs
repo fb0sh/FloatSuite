@@ -14,8 +14,15 @@ use floatsuite_core::http_wire::TargetEndpoint;
 use floatsuite_core::repeater::{RepeaterOutcome, SendOptions, send_raw_request};
 use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistoryStore, HistorySummary};
 use floatsuite_core::workspace::Workspace;
+use floatsuite_plugin::{
+    ActionContext, ActionEffects, HeaderEdit, PluginInfo, PluginLogEntry, PluginManager,
+    ReloadReport, RequestHookInput, RequestHookMeta, RequestPatch, ResponseHookInput,
+    ResponseHookMeta,
+};
 use floatsuite_proxy::{
-    InterceptController, InterceptDecision, ProxyConfig, ProxyEvent, ProxyHandle, start_proxy,
+    InterceptController, InterceptDecision, ProxyConfig, ProxyEvent, ProxyHandle, ProxyPluginHook,
+    ProxyRequestDecision, ProxyRequestHookInput, ProxyRequestMeta, ProxyRequestMutation,
+    ProxyResponseDecision, ProxyResponseHookInput, ProxyResponseMeta, start_proxy,
 };
 use floatsuite_terminal::{TerminalConfig, TerminalSession};
 use tokio::runtime::{Builder, Runtime};
@@ -41,8 +48,120 @@ pub enum BackendEvent {
         send_id: u64,
         result: Result<RepeaterOutcome, String>,
     },
+    PluginsReloaded {
+        plugins: Vec<PluginInfo>,
+        report: ReloadReport,
+    },
+    PluginActionFinished {
+        plugin_name: String,
+        action_title: String,
+        repeater_tab_id: Option<u64>,
+        result: Result<Box<ActionEffects>, String>,
+    },
     TerminalOutput,
     Error(String),
+}
+
+/// Adapts [`PluginManager`] into `floatsuite-proxy`'s [`ProxyPluginHook`] trait with zero
+/// coupling between `floatsuite-proxy` and QuickJS.
+struct ProxyPluginAdapter(Arc<PluginManager>);
+
+impl ProxyPluginHook for ProxyPluginAdapter {
+    fn has_request_hooks(&self) -> bool {
+        self.0.has_request_hooks()
+    }
+
+    fn has_response_hooks(&self) -> bool {
+        self.0.has_response_hooks()
+    }
+
+    fn matches_request(&self, meta: &ProxyRequestMeta) -> bool {
+        self.0.matches_request(&to_plugin_req_meta(meta))
+    }
+
+    fn matches_response(&self, meta: &ProxyResponseMeta) -> bool {
+        self.0.matches_response(&to_plugin_resp_meta(meta))
+    }
+
+    fn on_request(&self, input: ProxyRequestHookInput) -> ProxyRequestDecision {
+        let plugin_input = RequestHookInput {
+            meta: to_plugin_req_meta(&input.meta),
+            headers: input.headers,
+            body: input.body,
+        };
+        match self.0.run_request_hooks(plugin_input) {
+            RequestPatch::Pass => ProxyRequestDecision::Pass,
+            RequestPatch::Drop => ProxyRequestDecision::Drop,
+            RequestPatch::Modify(m) => {
+                let headers = match m.headers {
+                    Some(HeaderEdit::FullReplace(list)) => list,
+                    _ => Vec::new(),
+                };
+                ProxyRequestDecision::Modify(ProxyRequestMutation {
+                    method: m.method.unwrap_or(input.meta.method),
+                    path: m.path.unwrap_or(input.meta.path),
+                    query: m.query.unwrap_or(input.meta.query),
+                    headers,
+                    body: m.body.unwrap_or_default(),
+                    auto_content_length: m.auto_content_length,
+                })
+            }
+        }
+    }
+
+    fn on_response(&self, input: ProxyResponseHookInput) -> ProxyResponseDecision {
+        let plugin_input = ResponseHookInput {
+            req_meta: to_plugin_req_meta(&input.req_meta),
+            req_headers: input.req_headers,
+            req_body: input.req_body,
+            status: input.status,
+            reason: input.reason,
+            resp_headers: input.resp_headers,
+            resp_body: input.resp_body,
+            content_encoding: input.content_encoding,
+        };
+        let patch = self.0.run_response_hooks(plugin_input);
+        let headers = match patch.headers {
+            Some(HeaderEdit::FullReplace(list)) => Some(list),
+            _ => None,
+        };
+        ProxyResponseDecision {
+            status: patch.status,
+            reason: patch.reason,
+            headers,
+            body: patch.body,
+            auto_content_length: patch.auto_content_length,
+            tags: patch.tags,
+            note: patch.note,
+        }
+    }
+}
+
+fn to_plugin_req_meta(meta: &ProxyRequestMeta) -> RequestHookMeta {
+    RequestHookMeta {
+        scheme: meta.scheme.clone(),
+        host: meta.host.clone(),
+        port: meta.port,
+        method: meta.method.clone(),
+        path: meta.path.clone(),
+        query: meta.query.clone(),
+        content_type: meta.content_type.clone(),
+        body_len: meta.body_len,
+    }
+}
+
+fn to_plugin_resp_meta(meta: &ProxyResponseMeta) -> ResponseHookMeta {
+    ResponseHookMeta {
+        scheme: meta.scheme.clone(),
+        host: meta.host.clone(),
+        port: meta.port,
+        method: meta.method.clone(),
+        path: meta.path.clone(),
+        query: meta.query.clone(),
+        status: meta.status,
+        content_type: meta.content_type.clone(),
+        content_length: meta.content_length,
+    }
 }
 
 enum RawBackendEvent {
@@ -84,11 +203,19 @@ pub struct BackendBridge {
     history_req_id: u64,
     repeater_cancels: HashMap<u64, (u64, watch::Sender<bool>)>,
     next_repeater_send_id: u64,
+    plugin_manager: Arc<PluginManager>,
 }
 
 impl BackendBridge {
     /// Creates a new backend bridge backed by `config_dir` (for global Root CA & `recent.json`).
     pub fn new(config_dir: PathBuf) -> Self {
+        let global_plugins_dir = config_dir.join("plugins");
+        Self::new_with_plugins_dir(config_dir, global_plugins_dir)
+    }
+
+    /// Creates a new backend bridge with an explicit global plugins directory
+    /// (`~/.floatsuite/plugins` in production, isolated temp dir in tests).
+    pub fn new_with_plugins_dir(config_dir: PathBuf, global_plugins_dir: PathBuf) -> Self {
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("floatsuite-bg")
@@ -97,6 +224,7 @@ impl BackendBridge {
             .expect("failed to build tokio runtime");
         let (event_tx, event_rx) = unbounded();
         let (proxy_ctl_tx, proxy_ctl_rx) = unbounded();
+        let plugin_manager = Arc::new(PluginManager::new(global_plugins_dir));
         Self {
             runtime,
             config_dir,
@@ -116,7 +244,94 @@ impl BackendBridge {
             history_req_id: 0,
             repeater_cancels: HashMap::new(),
             next_repeater_send_id: 1,
+            plugin_manager,
         }
+    }
+
+    /// Returns the shared [`PluginManager`].
+    pub fn plugin_manager(&self) -> &Arc<PluginManager> {
+        &self.plugin_manager
+    }
+
+    /// Reloads global and workspace plugins asynchronously on the background blocking pool.
+    pub fn reload_plugins(&self, workspace_dir: Option<PathBuf>, disabled_ids: Vec<String>) {
+        let mgr = Arc::clone(&self.plugin_manager);
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let report = mgr.reload(workspace_dir.as_deref(), &disabled_ids);
+            let plugins = mgr.list_plugins();
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::PluginsReloaded {
+                plugins,
+                report,
+            }));
+            wake();
+        });
+    }
+
+    /// Updates plugin enabled/disabled state in-place without recompiling files from disk.
+    pub fn set_disabled_plugins(&self, disabled_ids: &[String]) -> Vec<PluginInfo> {
+        self.plugin_manager.set_disabled(disabled_ids);
+        self.plugin_manager.list_plugins()
+    }
+
+    /// Performs a lightweight `mtime` scan on the background pool and reloads plugins only if changed.
+    pub fn check_plugin_mtime_and_reload(
+        &self,
+        workspace_dir: Option<PathBuf>,
+        disabled_ids: Vec<String>,
+    ) {
+        let mgr = Arc::clone(&self.plugin_manager);
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            if mgr.check_mtime_changed(workspace_dir.as_deref()) {
+                let report = mgr.reload(workspace_dir.as_deref(), &disabled_ids);
+                let plugins = mgr.list_plugins();
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::PluginsReloaded {
+                    plugins,
+                    report,
+                }));
+                wake();
+            }
+        });
+    }
+
+    /// Runs a plugin right-click `onAction` asynchronously on the background blocking pool.
+    pub fn run_plugin_action(
+        &self,
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+        repeater_tab_id: Option<u64>,
+        ctx: ActionContext,
+    ) {
+        let mgr = Arc::clone(&self.plugin_manager);
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let result = mgr.run_action(&plugin_id, &action_id, ctx).map(Box::new);
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::PluginActionFinished {
+                    plugin_name,
+                    action_title,
+                    repeater_tab_id,
+                    result,
+                },
+            ));
+            wake();
+        });
+    }
+
+    /// Returns recent log entries recorded for `plugin_id`.
+    pub fn plugin_logs(&self, plugin_id: &str) -> Vec<PluginLogEntry> {
+        self.plugin_manager.logs_for_plugin(plugin_id)
+    }
+
+    /// Clears recorded logs for `plugin_id`.
+    pub fn clear_plugin_logs(&self, plugin_id: &str) {
+        self.plugin_manager.clear_logs(plugin_id);
     }
 
     /// Installs the `cpui::Waker` used by background workers to schedule UI wakeups.
@@ -223,12 +438,17 @@ impl BackendBridge {
     }
 
     /// Starts the HTTP/HTTPS MITM proxy on the background Tokio runtime.
-    pub fn start_proxy(&mut self, cfg: ProxyConfig) -> Result<(), String> {
+    pub fn start_proxy(&mut self, mut cfg: ProxyConfig) -> Result<(), String> {
         let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
             return Err("请先打开项目文件夹".to_owned());
         };
         let ca = self.ensure_ca()?;
         self.stop_proxy();
+        if cfg.plugin_hook.is_none() {
+            cfg.plugin_hook = Some(Arc::new(ProxyPluginAdapter(Arc::clone(
+                &self.plugin_manager,
+            ))));
+        }
 
         self.proxy_gen = self.proxy_gen.saturating_add(1);
         let generation = self.proxy_gen;

@@ -9,6 +9,7 @@ cpui.workspace = true
 crossbeam-channel.workspace = true
 dirs.workspace = true
 floatsuite-core = { path = "../floatsuite-core" }
+floatsuite-plugin = { path = "../floatsuite-plugin" }
 floatsuite-proxy = { path = "../floatsuite-proxy" }
 floatsuite-terminal = { path = "../floatsuite-terminal" }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }

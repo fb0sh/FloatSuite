@@ -1,6 +1,7 @@
 //! Repeater view: target controls, send/cancel/save, session history stepper, and split editor.
 
 use cpui::{IconName, Ui};
+use floatsuite_plugin::ActionTarget;
 
 use crate::state::{FloatSuiteApp, PayloadViewMode};
 use crate::views::status_tone;
@@ -13,6 +14,12 @@ enum RepeaterAction {
     Save,
     StepPrev,
     StepNext,
+    RunPluginAction {
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+    },
 }
 
 /// Renders a single `.http` Repeater tab view.
@@ -26,6 +33,7 @@ pub fn show_repeater_view(
     let t = ui.theme();
     let mut action: Option<RepeaterAction> = None;
     let mut dirty_update: Option<bool> = None;
+    let repeater_plugin_actions = app.plugin_actions_for_target(ActionTarget::Repeater);
 
     let Some(rep) = app.repeaters.get_mut(&rep_id) else {
         ui.column().fill().center().children(|ui| {
@@ -147,6 +155,32 @@ pub fn show_repeater_view(
                     edited = true;
                 }
 
+                if !repeater_plugin_actions.is_empty() {
+                    let plugin_btn = ui
+                        .button("插件")
+                        .icon(IconName::Plug)
+                        .small()
+                        .ghost()
+                        .aria_label("Repeater 插件动作")
+                        .response();
+                    ui.dropdown_menu(&plugin_btn).children(|ui| {
+                        for (plugin_id, plugin_name, spec) in &repeater_plugin_actions {
+                            if ui
+                                .menu_item(format_args!("{}", spec.title))
+                                .icon(IconName::Plug)
+                                .clicked()
+                            {
+                                action = Some(RepeaterAction::RunPluginAction {
+                                    plugin_id: plugin_id.clone(),
+                                    plugin_name: plugin_name.clone(),
+                                    action_id: spec.id.clone(),
+                                    action_title: spec.title.clone(),
+                                });
+                            }
+                        }
+                    });
+                }
+
                 ui.spacer();
 
                 // Session history stepper (< n / total >)
@@ -242,9 +276,28 @@ pub fn show_repeater_view(
                             .no_wrap()
                             .w_fill()
                             .h_fill()
-                            .aria_label("Repeater 请求报文");
+                            .aria_label("Repeater 请求报文")
+                            .response();
                         if resp.changed() {
                             edited = true;
+                        }
+                        if !repeater_plugin_actions.is_empty() {
+                            ui.context_menu(&resp).children(|ui| {
+                                for (plugin_id, plugin_name, spec) in &repeater_plugin_actions {
+                                    if ui
+                                        .menu_item(format_args!("{}", spec.title))
+                                        .icon(IconName::Plug)
+                                        .clicked()
+                                    {
+                                        action = Some(RepeaterAction::RunPluginAction {
+                                            plugin_id: plugin_id.clone(),
+                                            plugin_name: plugin_name.clone(),
+                                            action_id: spec.id.clone(),
+                                            action_title: spec.title.clone(),
+                                        });
+                                    }
+                                }
+                            });
                         }
                     } else {
                         let alert_title = match &rep.body {
@@ -347,7 +400,10 @@ pub fn show_repeater_view(
         match act {
             RepeaterAction::StepPrev => rep.step_history(-1),
             RepeaterAction::StepNext => rep.step_history(1),
-            RepeaterAction::Send | RepeaterAction::Cancel | RepeaterAction::Save => {}
+            RepeaterAction::Send
+            | RepeaterAction::Cancel
+            | RepeaterAction::Save
+            | RepeaterAction::RunPluginAction { .. } => {}
         }
     }
 
@@ -362,6 +418,19 @@ pub fn show_repeater_view(
                 app.active_tab_id = Some(tab_id);
                 app.save_active_tab();
             }
+            RepeaterAction::RunPluginAction {
+                plugin_id,
+                plugin_name,
+                action_id,
+                action_title,
+            } => app.trigger_repeater_plugin_action(
+                tab_id,
+                rep_id,
+                plugin_id,
+                plugin_name,
+                action_id,
+                action_title,
+            ),
             RepeaterAction::StepPrev | RepeaterAction::StepNext => {}
         }
     }

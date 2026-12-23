@@ -2,6 +2,7 @@
 
 pub mod file_editor;
 pub mod history;
+pub mod plugins;
 pub mod proxy;
 pub mod repeater;
 pub mod sidebar;
@@ -139,6 +140,7 @@ enum TabBarAction {
     NewTerminal,
     OpenHistory,
     OpenProxy,
+    OpenPlugins,
     ToggleBottomTerminal,
 }
 
@@ -148,6 +150,14 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.clipboard.write_text(ui, &curl);
         app.status_message = Some("已复制为 curl 命令".to_owned());
     }
+    if let Some(plugin_clip) = app.plugins.pending_clipboard_text.take() {
+        app.clipboard.write_text(ui, &plugin_clip);
+    }
+    let window_focused = ui.window_focused();
+    if window_focused && !app.plugins.was_window_focused {
+        app.check_plugin_mtime_on_focus();
+    }
+    app.plugins.was_window_focused = window_focused;
     dispatch_actions(app, ui);
     handle_file_dialogs(app, ui);
     let dropped_external: Vec<PathBuf> = ui.dropped_files().to_vec();
@@ -262,6 +272,13 @@ fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             Ok(()) => format!("已导出 CA 证书: {}", dest.display()),
             Err(err) => err,
         });
+    }
+
+    let chosen_plugin = ui
+        .file_dialog_result("import_plugin")
+        .and_then(|paths| paths.first().cloned());
+    if let Some(src) = chosen_plugin {
+        app.import_plugin_file(&src);
     }
 }
 
@@ -584,6 +601,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                         let tab_icon = match kind {
                             TabKind::History => IconName::History,
                             TabKind::Proxy => IconName::Zap,
+                            TabKind::Plugins => IconName::Plug,
                             TabKind::Repeater(_) => IconName::Send,
                             TabKind::File(_) => IconName::FileText,
                             TabKind::Terminal(_) => IconName::Terminal,
@@ -683,6 +701,9 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                             if ui.menu_item("打开 Proxy").icon(IconName::Zap).clicked() {
                                 action = Some(TabBarAction::OpenProxy);
                             }
+                            if ui.menu_item("打开 Plugins").icon(IconName::Plug).clicked() {
+                                action = Some(TabBarAction::OpenPlugins);
+                            }
                         });
                     });
                 });
@@ -716,6 +737,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
             TabBarAction::NewTerminal => app.open_terminal_tab(),
             TabBarAction::OpenHistory => app.open_history_tab(),
             TabBarAction::OpenProxy => app.open_proxy_tab(),
+            TabBarAction::OpenPlugins => app.open_plugins_tab(),
             TabBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
         }
     }
@@ -803,6 +825,9 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
         TabKind::Proxy => {
             proxy::show_proxy_view(app, ui);
+        }
+        TabKind::Plugins => {
+            plugins::show_plugins_view(app, ui);
         }
         TabKind::Repeater(rep_id) => {
             repeater::show_repeater_view(app, tab_id, rep_id, &title, ui);

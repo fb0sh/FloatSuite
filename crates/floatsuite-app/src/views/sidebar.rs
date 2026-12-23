@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use cpui::{ButtonVariant, FileDialog, IconName, Rect, Ui};
 use floatsuite_core::workspace::FileTreeNode;
+use floatsuite_plugin::{ActionTarget, PluginActionSpec};
 
 use crate::state::{CaExportFormat, FloatSuiteApp, SidebarModal, SidebarMode, TabKind};
 use crate::views::{TopBarChrome, card_border, path_name_cow, sidebar_bg, with_chrome_icons};
@@ -35,6 +36,14 @@ enum SidebarAction {
     OpenPath(PathBuf),
     OpenProxy,
     OpenHistory,
+    OpenPlugins,
+    RunFilePluginAction {
+        path: PathBuf,
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+    },
     ToggleProxy,
     ToggleIntercept,
 }
@@ -58,10 +67,11 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         _ => None,
     };
 
-    let ws_root = app.workspace.as_ref().map(|ws| ws.root.clone());
+            let ws_root = app.workspace.as_ref().map(|ws| ws.root.clone());
     let ws_floatsuite_dir = app.workspace.as_ref().map(|ws| ws.floatsuite_dir());
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
     let has_clipboard = app.file_clipboard.is_some();
+    let file_plugin_actions = app.plugin_actions_for_target(ActionTarget::File);
 
     // Floating drag preview pill following cursor while dragging any sidebar entry.
     if let Some(DraggedTreePath(dragged)) = ui.drag_payload::<DraggedTreePath>().cloned() {
@@ -362,6 +372,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             floatsuite_dir: ws_floatsuite_dir.as_deref(),
                             history_db: ws_history_db.as_deref(),
                             has_clipboard,
+                            file_plugin_actions: &file_plugin_actions,
                         };
                         ui.column().w_fill().gap(4).children(|ui| {
                             if !app.floatsuite_tree.is_empty() {
@@ -395,12 +406,18 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     SidebarMode::Modules => {
                         let queue_len = app.proxy.queue.len();
                         let history_count = app.history.total_count;
+                        let plugins_count = app.plugins.list.len();
                         let proxy_variant = if active_tab_kind == Some(TabKind::Proxy) {
                             ButtonVariant::Secondary
                         } else {
                             ButtonVariant::Ghost
                         };
                         let history_variant = if active_tab_kind == Some(TabKind::History) {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        };
+                        let plugins_variant = if active_tab_kind == Some(TabKind::Plugins) {
                             ButtonVariant::Secondary
                         } else {
                             ButtonVariant::Ghost
@@ -438,6 +455,18 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 .clicked()
                             {
                                 action = Some(SidebarAction::OpenHistory);
+                            }
+
+                            if ui
+                                .button(format_args!("Plugins ({plugins_count})"))
+                                .icon(IconName::Plug)
+                                .variant(plugins_variant)
+                                .small()
+                                .w_fill()
+                                .aria_label("Plugins 模块")
+                                .clicked()
+                            {
+                                action = Some(SidebarAction::OpenPlugins);
                             }
 
                             ui.separator();
@@ -673,6 +702,20 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             SidebarAction::OpenPath(path) => app.open_path(path),
             SidebarAction::OpenProxy => app.open_proxy_tab(),
             SidebarAction::OpenHistory => app.open_history_tab(),
+            SidebarAction::OpenPlugins => app.open_plugins_tab(),
+            SidebarAction::RunFilePluginAction {
+                path,
+                plugin_id,
+                plugin_name,
+                action_id,
+                action_title,
+            } => app.trigger_file_plugin_action(
+                path,
+                plugin_id,
+                plugin_name,
+                action_id,
+                action_title,
+            ),
             SidebarAction::ToggleProxy => app.toggle_proxy(),
             SidebarAction::ToggleIntercept => app.toggle_intercept(),
         }
@@ -798,6 +841,7 @@ struct TreeRenderCtx<'a> {
     floatsuite_dir: Option<&'a Path>,
     history_db: Option<&'a Path>,
     has_clipboard: bool,
+    file_plugin_actions: &'a [(String, String, PluginActionSpec)],
 }
 
 impl TreeRenderCtx<'_> {
@@ -1060,6 +1104,25 @@ fn render_file_context_menu(
                 text: rel_text,
                 relative: true,
             });
+        }
+
+        if !ctx.file_plugin_actions.is_empty() {
+            ui.menu_separator();
+            for (plugin_id, plugin_name, spec) in ctx.file_plugin_actions {
+                if ui
+                    .menu_item(format_args!("{}", spec.title))
+                    .icon(IconName::Plug)
+                    .clicked()
+                {
+                    *action = Some(SidebarAction::RunFilePluginAction {
+                        path: file_buf.clone(),
+                        plugin_id: plugin_id.clone(),
+                        plugin_name: plugin_name.clone(),
+                        action_id: spec.id.clone(),
+                        action_title: spec.title.clone(),
+                    });
+                }
+            }
         }
 
         if !protected {

@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use cpui::{Align, IconName, TableColumn, Theme, Ui};
+use cpui::{Align, IconName, TableColumn, Theme, Tone, Ui};
+use floatsuite_plugin::{ActionTarget, PluginActionSpec};
 
 use crate::state::{FloatSuiteApp, PayloadViewMode, format_history_url};
 use crate::views::status_tone;
@@ -41,6 +42,13 @@ enum HistoryAction {
     ClearAllConfirmed,
     CopyInspectorReq,
     CopyInspectorResp,
+    RunPluginAction {
+        row_id: i64,
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+    },
 }
 
 /// Renders the History tab view.
@@ -49,6 +57,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut action: Option<HistoryAction> = None;
     let mut req_view_changed = false;
     let mut resp_view_changed = false;
+    let history_plugin_actions = app.plugin_actions_for_target(ActionTarget::History);
 
     // Fire debounced search query once its virtual deadline elapses.
     if let Some(due) = app.history.search_due_at {
@@ -216,8 +225,19 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             row.text(format_args!("{}", item.host)).truncate();
                             row.text(format_args!("{}", item.method)).mono();
                             row.cell(|ui| {
-                                ui.text(format_args!("{}", item.path)).mono().truncate();
-                                render_row_context_menu(ui, &resp, row_id, &mut action);
+                                ui.row().w_fill().gap(4).items_center().children(|ui| {
+                                    ui.text(format_args!("{}", item.path)).mono().truncate();
+                                    for tag in &item.tags {
+                                        ui.badge(format_args!("{tag}")).tone(Tone::Warning);
+                                    }
+                                });
+                                render_row_context_menu(
+                                    ui,
+                                    &resp,
+                                    row_id,
+                                    &history_plugin_actions,
+                                    &mut action,
+                                );
                             });
                             row.text(format_args!("{}", item.status_code))
                                 .tabular_nums(true)
@@ -295,6 +315,21 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .write_text(ui, &app.history.resp_inspector_text);
                 app.status_message = Some("已复制 Response 报文".to_owned());
             }
+            HistoryAction::RunPluginAction {
+                row_id,
+                plugin_id,
+                plugin_name,
+                action_id,
+                action_title,
+            } => {
+                app.trigger_history_plugin_action(
+                    row_id,
+                    plugin_id,
+                    plugin_name,
+                    action_id,
+                    action_title,
+                );
+            }
         }
     }
 }
@@ -303,6 +338,7 @@ fn render_row_context_menu(
     ui: &mut Ui<'_>,
     resp: &cpui::Response,
     row_id: i64,
+    plugin_actions: &[(String, String, PluginActionSpec)],
     action: &mut Option<HistoryAction>,
 ) {
     ui.context_menu(resp).children(|ui| {
@@ -322,6 +358,24 @@ fn render_row_context_menu(
         }
         if ui.menu_item("复制 URL").icon(IconName::Link).clicked() {
             *action = Some(HistoryAction::CopyUrlById(row_id));
+        }
+        if !plugin_actions.is_empty() {
+            ui.menu_separator();
+            for (plugin_id, plugin_name, spec) in plugin_actions {
+                if ui
+                    .menu_item(format_args!("{}", spec.title))
+                    .icon(IconName::Plug)
+                    .clicked()
+                {
+                    *action = Some(HistoryAction::RunPluginAction {
+                        row_id,
+                        plugin_id: plugin_id.clone(),
+                        plugin_name: plugin_name.clone(),
+                        action_id: spec.id.clone(),
+                        action_title: spec.title.clone(),
+                    });
+                }
+            }
         }
         ui.menu_separator();
         if ui
@@ -357,6 +411,8 @@ fn show_inspector(
     let selected_id = detail.summary.id;
     let status_code = detail.summary.status_code;
     let duration_ms = detail.summary.duration_ms;
+    let tags = detail.summary.tags.clone();
+    let note = detail.summary.note.clone();
     let req_bytes = detail.request_raw.len();
     let resp_bytes = detail.response_raw.len();
 
@@ -431,6 +487,25 @@ fn show_inspector(
             });
 
         ui.separator();
+
+        if !tags.is_empty() || !note.is_empty() {
+            ui.row()
+                .w_fill()
+                .px(10)
+                .py(4)
+                .gap(6)
+                .items_center()
+                .bg(t.surface)
+                .children(|ui| {
+                    for tag in &tags {
+                        ui.badge(format_args!("{tag}")).tone(Tone::Warning);
+                    }
+                    if !note.is_empty() {
+                        ui.text(format_args!("{note}")).text_size(11.5).muted().truncate();
+                    }
+                });
+            ui.separator();
+        }
 
         // Dual side-by-side Request / Response editors
         ui.row().w_fill().h_fill().gap(1).bg(t.border).children(|ui| {
