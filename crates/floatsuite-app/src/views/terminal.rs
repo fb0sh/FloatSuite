@@ -10,10 +10,10 @@ use crate::backend::BackendBridge;
 use crate::clipboard::Clipboard;
 use crate::state::TerminalTabState;
 
-const TERMINAL_FONT_SIZE: f32 = 13.0;
-const PADDING_X: f32 = 8.0;
+const TERMINAL_FONT_SIZE: f32 = 12.5;
+const PADDING_X: f32 = 10.0;
 const PADDING_Y: f32 = 6.0;
-const FALLBACK_CHAR_W: f32 = 7.8;
+const FALLBACK_CHAR_W: f32 = 7.5;
 const SCROLL_PIXELS_PER_LINE: f32 = 20.0;
 const MAX_COALESCED_SPACES: usize = 4;
 
@@ -57,14 +57,14 @@ pub fn show_terminal_pane(
     let t = ui.theme();
     let is_dark = t.is_dark();
     let default_bg = if is_dark {
-        Color::hex(0x0f172a)
+        Color::hex(0x1b1f27)
     } else {
         Color::hex(0xffffff)
     };
     let default_fg = if is_dark {
         Color::hex(0xe2e8f0)
     } else {
-        Color::hex(0x0f172a)
+        Color::hex(0x1e293b)
     };
 
     let scrollback_offset = term.scrollback_offset;
@@ -517,14 +517,14 @@ pub(crate) fn count_batched_paint_commands(
     is_dark: bool,
 ) -> (usize, usize) {
     let default_bg = if is_dark {
-        Color::hex(0x0f172a)
+        Color::hex(0x1b1f27)
     } else {
         Color::hex(0xffffff)
     };
     let default_fg = if is_dark {
         Color::hex(0xe2e8f0)
     } else {
-        Color::hex(0x0f172a)
+        Color::hex(0x1e293b)
     };
     let snap_cols = usize::from(snapshot.cols);
     let mut bg_count = 0usize;

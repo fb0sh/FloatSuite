@@ -73,21 +73,21 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     ];
 
     ui.column().fill().bg(t.background).children(|ui| {
-        // Filter toolbar
+        // Slim Winc-style filter toolbar on pure card background
         ui.flow()
             .w_fill()
-            .px(12)
-            .py(8)
-            .gap(8)
+            .px(10)
+            .py(6)
+            .gap(6)
             .items_center()
-            .bg(t.surface)
+            .bg(t.background)
             .children(|ui| {
                 let search = ui
                     .text_input(&mut app.history.filter.search)
                     .placeholder("搜索 Host / Path / Method / 状态码...")
                     .icon(IconName::Search)
                     .small()
-                    .w(236)
+                    .w(220)
                     .aria_label("搜索历史")
                     .response();
                 if search.submitted() {
@@ -153,7 +153,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .button("清空历史")
                     .icon(IconName::Trash)
                     .small()
-                    .danger()
+                    .ghost()
                     .disabled(app.history.total_count == 0 && app.history.rows.is_empty())
                     .clicked()
                 {
@@ -205,7 +205,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     let rows_ref = &app.history.rows;
                     let table_resp = ui
                         .table(&columns, row_count)
-                        .row_height(26)
+                        .row_height(24)
                         .h_fill()
                         .selected(&mut selected_row)
                         .show(|row, i| {
@@ -361,16 +361,19 @@ fn show_inspector(
     let resp_bytes = detail.response_raw.len();
 
     ui.column().fill().bg(t.surface).children(|ui| {
-        // Inspector top action bar
+        // Inspector top action bar (quiet Winc surface strip)
         ui.row()
             .w_fill()
-            .h(34)
+            .h(32)
             .px(10)
-            .gap(8)
+            .gap(6)
             .items_center()
-            .bg(t.muted)
+            .bg(t.surface)
             .children(|ui| {
-                ui.badge(format_args!("#{selected_id}"));
+                ui.text(format_args!("#{selected_id}"))
+                    .text_size(11.5)
+                    .muted()
+                    .tabular_nums(true);
                 ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
                     let method = app
                         .history
@@ -387,14 +390,14 @@ fn show_inspector(
                 ui.badge(format_args!("{status_code}"))
                     .tone(status_tone(status_code));
                 ui.text(format_args!("{duration_ms}ms"))
-                    .text_sm()
+                    .text_size(11.5)
                     .muted()
                     .tabular_nums(true);
                 if ui
                     .button("发送到 Repeater")
                     .icon(IconName::Send)
                     .small()
-                    .primary()
+                    .outline()
                     .clicked()
                 {
                     *action = Some(HistoryAction::SendToRepeater(selected_id));
@@ -403,7 +406,7 @@ fn show_inspector(
                     .button("复制为 curl")
                     .icon(IconName::Copy)
                     .small()
-                    .outline()
+                    .ghost()
                     .clicked()
                 {
                     *action = Some(HistoryAction::CopyCurl(selected_id));
@@ -411,15 +414,16 @@ fn show_inspector(
                 if ui
                     .button("复制 URL")
                     .small()
-                    .outline()
+                    .ghost()
                     .clicked()
                 {
                     *action = Some(HistoryAction::CopySelectedUrl);
                 }
                 if ui
                     .button("删除")
+                    .icon(IconName::Trash)
                     .small()
-                    .danger()
+                    .ghost()
                     .clicked()
                 {
                     *action = Some(HistoryAction::DeleteRow(selected_id));

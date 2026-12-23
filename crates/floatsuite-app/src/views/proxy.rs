@@ -28,21 +28,21 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .map(|ws| ws.config.listen_addr.as_str());
 
     ui.column().fill().bg(t.background).children(|ui| {
-        // Toolbar row 1: listener controls & switches
+        // Toolbar row 1: slim Winc listener controls & switches
         ui.flow()
             .w_fill()
-            .px(12)
-            .py(8)
-            .gap(8)
+            .px(10)
+            .py(6)
+            .gap(6)
             .items_center()
-            .bg(t.surface)
+            .bg(t.background)
             .children(|ui| {
                 let addr_input = ui
                     .text_input(&mut app.proxy.listen_addr_input)
                     .placeholder("127.0.0.1:8080")
                     .mono()
                     .small()
-                    .w(156)
+                    .w(148)
                     .aria_label("监听地址")
                     .response();
                 if (addr_input.submitted() || addr_input.lost_focus())
@@ -91,7 +91,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .button("导出 CA 证书")
                     .icon(IconName::Shield)
                     .small()
-                    .outline()
+                    .ghost()
                     .aria_label("Proxy 导出 CA 证书")
                     .clicked()
                 {
@@ -101,12 +101,12 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
         ui.separator();
 
-        // Toolbar row 2: intercept queue actions
+        // Toolbar row 2: compact intercept queue actions
         ui.row()
             .w_fill()
-            .h(38)
-            .px(12)
-            .gap(8)
+            .h(32)
+            .px(10)
+            .gap(6)
             .items_center()
             .bg(t.surface)
             .children(|ui| {
@@ -124,7 +124,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .button("Drop")
                     .icon(IconName::Close)
                     .small()
-                    .danger()
+                    .outline()
                     .disabled(queue_empty)
                     .clicked()
                 {
@@ -133,7 +133,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 if ui
                     .button("Forward All")
                     .small()
-                    .outline()
+                    .ghost()
                     .disabled(queue_empty)
                     .clicked()
                 {
@@ -143,7 +143,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .button("发送到 Repeater")
                     .icon(IconName::Send)
                     .small()
-                    .outline()
+                    .ghost()
                     .disabled(queue_empty)
                     .clicked()
                 {
@@ -263,19 +263,15 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 });
             }
         } else {
-            ui.scroll().w_fill().h_fill().p(24).children(|ui| {
+            ui.scroll().w_fill().h_fill().p(28).children(|ui| {
                 ui.column().w_fill().center().children(|ui| {
                     ui.column()
                         .w_fill()
-                        .max_w(580)
-                        .p(24)
+                        .max_w(480)
                         .gap(12)
-                        .bg(t.surface)
-                        .bordered()
-                        .rounded_lg()
                         .children(|ui| {
                             ui.row().gap(8).items_center().children(|ui| {
-                                ui.heading("Proxy 监听状态");
+                                ui.text("Proxy 监听状态");
                                 ui.badge(if running { "运行中" } else { "已停止" }).tone(
                                     if running {
                                         Tone::Success
@@ -297,8 +293,8 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             .muted();
 
                             ui.separator();
-                            ui.text("快速配置终端代理").text_sm();
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text("快速配置终端代理").text_size(11.5).muted();
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
                                 ui.text_input(&mut app.proxy.proxy_cmd_display)
                                     .read_only()
                                     .mono()
@@ -309,7 +305,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     .button("复制 HTTPS_PROXY 命令")
                                     .icon(IconName::Copy)
                                     .small()
-                                    .outline()
+                                    .ghost()
                                     .clicked()
                                 {
                                     copy_proxy_cmd = true;
@@ -320,7 +316,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 "Root CA 证书路径: {}",
                                 app.ca_cert_display
                             ))
-                            .text_sm()
+                            .text_size(11.5)
                             .mono()
                             .muted()
                             .truncate();

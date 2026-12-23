@@ -1,4 +1,4 @@
-//! Workbench shell, tab bar, welcome screen, status bar, and child views.
+//! Workbench shell, Winc-style floating cards, tab bar, shortcut welcome launcher, and status bar.
 
 pub mod file_editor;
 pub mod history;
@@ -9,10 +9,28 @@ pub mod terminal;
 
 use std::path::PathBuf;
 
-use cpui::{Align, FileDialog, IconName, Side, Tone, Ui};
+use cpui::{Align, Color, FileDialog, IconName, Side, Tone, Ui};
 
 use crate::actions::Cmd;
 use crate::state::{CaExportFormat, FloatSuiteApp, TabKind, ThemeMode, build_theme};
+
+/// Outer cool-neutral window frame color matching Winc's floating-card shell.
+pub(crate) fn shell_bg(is_dark: bool) -> Color {
+    if is_dark {
+        Color::hex(0x13161b)
+    } else {
+        Color::hex(0xeceef2)
+    }
+}
+
+/// Delicate floating-card border color matching Winc.
+pub(crate) fn card_border(is_dark: bool) -> Color {
+    if is_dark {
+        Color::hex(0x2a303d)
+    } else {
+        Color::hex(0xe1e4eb)
+    }
+}
 
 /// Maps an HTTP status code to a semantic `cpui::Tone` for badges.
 pub(crate) fn status_tone(code: u16) -> Tone {
@@ -47,7 +65,7 @@ enum TabBarAction {
     ToggleBottomTerminal,
 }
 
-/// Renders the entire Winc-style FloatSuite workbench (or welcome screen).
+/// Renders the entire Winc-style FloatSuite workbench (floating sidebar + main card + shell footer).
 pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     if let Some(curl) = app.history.pending_curl_clipboard.take() {
         app.clipboard.write_text(ui, &curl);
@@ -57,17 +75,24 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     handle_file_dialogs(app, ui);
 
     let t = ui.theme();
-    ui.column().fill().bg(t.background).children(|ui| {
-        if app.workspace.is_none() {
-            show_welcome(app, ui);
-        } else {
-            ui.row().w_fill().h_fill().children(|ui| {
-                if app.sidebar_visible {
+    let is_dark = t.is_dark();
+    let outer_bg = shell_bg(is_dark);
+
+    ui.column().fill().bg(outer_bg).children(|ui| {
+        ui.row()
+            .w_fill()
+            .h_fill()
+            .pt(6)
+            .px(6)
+            .children(|ui| {
+                if app.workspace.is_none() {
+                    show_welcome_shell(app, ui);
+                } else if app.sidebar_visible {
                     let mut sidebar_w = app.sidebar_width;
                     ui.resizable(&mut sidebar_w)
                         .min(180)
-                        .max(420)
-                        .min_rest(320)
+                        .max(380)
+                        .min_rest(360)
                         .first(|ui| {
                             sidebar::show_sidebar(app, ui);
                         })
@@ -79,7 +104,7 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     show_right_pane(app, ui);
                 }
             });
-        }
+
         show_status_bar(app, ui);
     });
 }
@@ -133,77 +158,190 @@ fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn show_welcome(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+/// Winc-style empty workspace view: floating sidebar card + floating white card with centered
+/// minimalist keyboard-shortcut launcher (no bulky welcome modal box).
+fn show_welcome_shell(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
+    let is_dark = t.is_dark();
+    let border = card_border(is_dark);
+    let insets = ui.title_bar_insets();
+    let left_inset = (insets.left - 6.0).max(0.0);
     let mut open_recent: Option<PathBuf> = None;
+    let mut trigger_open_folder = false;
 
-    ui.column().w_fill().h_fill().center().p(32).gap(16).children(|ui| {
-        ui.column()
-            .w(420)
-            .p(28)
-            .gap(16)
-            .bg(t.surface)
-            .bordered()
-            .rounded_lg()
-            .children(|ui| {
-                ui.row().gap(10).items_center().children(|ui| {
+    ui.row().fill().gap(6).children(|ui| {
+        // Left floating white sidebar card
+        if app.sidebar_visible {
+            ui.column()
+                .w(app.sidebar_width.clamp(180.0, 320.0))
+                .h_fill()
+                .bg(t.background)
+                .border(1.0, border)
+                .rounded(10)
+                .overflow_hidden()
+                .children(|ui| {
                     ui.row()
-                        .size(34, 34)
-                        .center()
-                        .rounded_md()
-                        .bg(t.accent)
+                        .w_fill()
+                        .h(38)
+                        .px(10)
+                        .gap(6)
+                        .items_center()
+                        .drag_window()
                         .children(|ui| {
-                            ui.text("FS").text_color(t.accent_foreground);
+                            if left_inset > 0.0 {
+                                ui.row().w(left_inset).h(1).children(|_| {});
+                            }
+                            if ui
+                                .button("折叠侧栏")
+                                .icon(IconName::Sidebar)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("折叠侧栏")
+                                .tooltip("折叠侧栏 (Mod+B)")
+                                .clicked()
+                            {
+                                app.sidebar_visible = false;
+                            }
+                            ui.spacer();
                         });
-                    ui.column().gap(2).children(|ui| {
-                        ui.title("FloatSuite");
-                        ui.text("轻量级 HTTP/HTTPS 调试工作台").text_sm().muted();
-                    });
-                });
 
-                ui.text("打开本地文件夹作为项目工作区，抓包历史与 Repeater 请求 (.http) 将自动保存在该目录中。")
-                    .text_sm()
-                    .muted();
-
-                if ui
-                    .button("打开文件夹")
-                    .primary()
-                    .icon(IconName::FolderOpen)
-                    .w_fill()
-                    .clicked()
-                {
-                    ui.show_file_dialog(
-                        "open_folder",
-                        FileDialog::open_folder().title("打开项目文件夹"),
-                    );
-                }
-
-                if !app.recent_workspaces.is_empty() {
-                    ui.separator();
-                    ui.text("最近项目").text_sm().muted();
-                    ui.scroll().w_fill().max_h(180).children(|ui| {
-                        ui.column().w_fill().gap(4).children(|ui| {
-                            for path in &app.recent_workspaces {
-                                let label = path_name_cow(path);
-                                ui.key(path, |ui| {
-                                    let btn = ui
-                                        .button(format_args!("{label}"))
-                                        .ghost()
-                                        .icon(IconName::Folder)
-                                        .w_fill()
-                                        .aria_label(format_args!("打开最近项目 {label}"))
-                                        .tooltip(format_args!("{}", path.display()));
-                                    if btn.clicked() {
-                                        open_recent = Some(path.clone());
-                                    }
+                    ui.row()
+                        .w_fill()
+                        .h(30)
+                        .px(10)
+                        .gap(6)
+                        .items_center()
+                        .children(|ui| {
+                            ui.row()
+                                .size(18, 18)
+                                .center()
+                                .rounded(5)
+                                .bg(t.accent)
+                                .children(|ui| {
+                                    ui.text("FS")
+                                        .text_size(10)
+                                        .text_color(t.accent_foreground);
                                 });
+                            ui.text("FloatSuite").text_sm();
+                        });
+
+                    ui.scroll().w_fill().h_fill().px(8).py(6).children(|ui| {
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            if app.recent_workspaces.is_empty() {
+                                ui.column().w_fill().p(8).gap(4).children(|ui| {
+                                    ui.text("未打开文件夹").text_sm().muted();
+                                    ui.text("打开本地目录开始抓包与重放")
+                                        .text_size(11.5)
+                                        .muted();
+                                });
+                            } else {
+                                ui.row().w_fill().px(6).py(4).children(|ui| {
+                                    ui.text("最近项目").text_size(11.5).muted();
+                                });
+                                for path in &app.recent_workspaces {
+                                    let label = path_name_cow(path);
+                                    ui.key(path, |ui| {
+                                        if ui
+                                            .button(format_args!("{label}"))
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Folder)
+                                            .w_fill()
+                                            .aria_label(format_args!("打开最近项目 {label}"))
+                                            .tooltip(format_args!("{}", path.display()))
+                                            .clicked()
+                                        {
+                                            open_recent = Some(path.clone());
+                                        }
+                                    });
+                                }
                             }
                         });
                     });
-                }
+                });
+        }
+
+        // Right floating white main card with Winc centered shortcut list
+        ui.column()
+            .fill()
+            .bg(t.background)
+            .border(1.0, border)
+            .rounded(10)
+            .overflow_hidden()
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .h(38)
+                    .px(10)
+                    .gap(6)
+                    .items_center()
+                    .drag_window()
+                    .children(|ui| {
+                        if !app.sidebar_visible {
+                            if left_inset > 0.0 {
+                                ui.row().w(left_inset).h(1).children(|_| {});
+                            }
+                            if ui
+                                .button("展开侧栏")
+                                .icon(IconName::SidebarCollapsed)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("展开侧栏")
+                                .clicked()
+                            {
+                                app.sidebar_visible = true;
+                            }
+                        }
+                        if ui
+                            .button("打开工作区")
+                            .icon(IconName::Plus)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .aria_label("打开工作区")
+                            .tooltip("打开项目文件夹 (Mod+O)")
+                            .clicked()
+                        {
+                            trigger_open_folder = true;
+                        }
+                        ui.spacer();
+                    });
+
+                ui.column().fill().center().p(24).children(|ui| {
+                    ui.column().w(288).gap(6).children(|ui| {
+                        // Primary interactive shortcut row: "打开文件夹"
+                        ui.row().w_fill().items_center().children(|ui| {
+                            if ui
+                                .button("打开文件夹")
+                                .ghost()
+                                .icon(IconName::FolderOpen)
+                                .small()
+                                .clicked()
+                            {
+                                trigger_open_folder = true;
+                            }
+                            ui.spacer();
+                            ui.kbd(shortcut_label("O"));
+                        });
+
+                        show_shortcut_hint_row(ui, IconName::Send, "新建 Repeater 请求", shortcut_label("N"));
+                        show_shortcut_hint_row(ui, IconName::Zap, "切换 Proxy 拦截", shortcut_label("⇧I"));
+                        show_shortcut_hint_row(ui, IconName::Terminal, "新建终端", shortcut_label("⇧T"));
+                        show_shortcut_hint_row(ui, IconName::Sidebar, "显示或隐藏侧栏", shortcut_label("B"));
+                        show_shortcut_hint_row(ui, IconName::PanelBottom, "底部终端抽屉", shortcut_label("`"));
+                    });
+                });
             });
     });
 
+    if trigger_open_folder {
+        ui.show_file_dialog(
+            "open_folder",
+            FileDialog::open_folder().title("打开项目文件夹"),
+        );
+    }
     if let Some(path) = open_recent
         && let Err(err) = app.open_workspace(path)
     {
@@ -211,30 +349,66 @@ fn show_welcome(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
+fn shortcut_label(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+fn show_shortcut_hint_row(ui: &mut Ui<'_>, icon: IconName, label: &str, kbd: String) {
+    let t = ui.theme();
+    ui.row()
+        .w_fill()
+        .h(26)
+        .pl(6)
+        .pr(0)
+        .gap(7)
+        .items_center()
+        .children(|ui| {
+            ui.icon(icon).size(14).text_color(t.muted_foreground);
+            ui.text(label).text_sm().muted();
+            ui.spacer();
+            ui.kbd(format_args!("{kbd}"));
+        });
+}
+
 fn show_right_pane(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
-    ui.column().fill().bg(t.background).children(|ui| {
-        show_tab_bar(app, ui);
-        ui.separator();
-        if app.bottom_terminal_open {
-            let mut term_h = app.bottom_terminal_height;
-            ui.resizable(&mut term_h)
-                .vertical()
-                .size_second()
-                .min(120)
-                .max(420)
-                .min_rest(160)
-                .first(|ui| {
-                    show_active_tab(app, ui);
-                })
-                .second(|ui| {
-                    show_bottom_terminal_drawer(app, ui);
-                });
-            app.bottom_terminal_height = term_h;
-        } else {
-            show_active_tab(app, ui);
-        }
-    });
+    let border = card_border(t.is_dark());
+    let has_tabs = !app.tabs.is_empty();
+
+    ui.column()
+        .fill()
+        .bg(t.background)
+        .border(1.0, border)
+        .rounded(10)
+        .overflow_hidden()
+        .children(|ui| {
+            show_tab_bar(app, ui);
+            if has_tabs {
+                ui.separator();
+            }
+            if app.bottom_terminal_open {
+                let mut term_h = app.bottom_terminal_height;
+                ui.resizable(&mut term_h)
+                    .vertical()
+                    .size_second()
+                    .min(120)
+                    .max(420)
+                    .min_rest(160)
+                    .first(|ui| {
+                        show_active_tab(app, ui);
+                    })
+                    .second(|ui| {
+                        show_bottom_terminal_drawer(app, ui);
+                    });
+                app.bottom_terminal_height = term_h;
+            } else {
+                show_active_tab(app, ui);
+            }
+        });
 }
 
 fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
@@ -243,17 +417,23 @@ fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let queue_len = app.proxy.queue.len();
     let sidebar_visible = app.sidebar_visible;
     let bottom_open = app.bottom_terminal_open;
+    let insets = ui.title_bar_insets();
+    let left_inset = (insets.left - 6.0).max(0.0);
     let mut action: Option<TabBarAction> = None;
 
     ui.row()
         .w_fill()
-        .h(36)
-        .px(6)
+        .h(38)
+        .px(8)
         .gap(4)
         .items_center()
-        .bg(t.muted)
+        .bg(t.background)
+        .drag_window()
         .children(|ui| {
             if !sidebar_visible {
+                if left_inset > 0.0 {
+                    ui.row().w(left_inset).h(1).children(|_| {});
+                }
                 let expand = ui
                     .button("展开侧栏")
                     .icon(IconName::SidebarCollapsed)
@@ -267,8 +447,9 @@ fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 }
             }
 
+            // Tabs + adjacent '+' button (exact Winc layout: tabs sit compactly on the left)
             ui.scroll().w_fill().h(32).flex_row().children(|ui| {
-                ui.row().h_fill().gap(2).items_center().children(|ui| {
+                ui.row().h_fill().gap(3).items_center().children(|ui| {
                     for tab in &app.tabs {
                         let tab_id = tab.id;
                         let is_active = active_id == Some(tab_id);
@@ -276,14 +457,9 @@ fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         let kind = tab.kind;
                         let title = &tab.title;
                         let tab_bg = if is_active {
-                            t.background
+                            t.muted
                         } else {
-                            t.muted.alpha(0.0)
-                        };
-                        let tab_border = if is_active {
-                            t.border
-                        } else {
-                            t.muted.alpha(0.0)
+                            t.background.alpha(0.0)
                         };
                         let tab_icon = match kind {
                             TabKind::History => IconName::History,
@@ -295,14 +471,13 @@ fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         let closable = !matches!(kind, TabKind::History | TabKind::Proxy);
                         ui.key(tab_id, |ui| {
                             ui.row()
-                                .h(28)
-                                .pl(4)
+                                .h(26)
+                                .pl(3)
                                 .pr(if closable { 2 } else { 4 })
-                                .gap(2)
+                                .gap(1)
                                 .items_center()
-                                .rounded_sm()
+                                .rounded(6)
                                 .bg(tab_bg)
-                                .border(1.0, tab_border)
                                 .when(!is_active, |r| r.muted())
                                 .children(|ui| {
                                     let btn = if matches!(kind, TabKind::Proxy) && queue_len > 0 {
@@ -340,44 +515,44 @@ fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 });
                         });
                     }
-                });
-            });
 
-            let add_btn = ui
-                .button("新建标签页")
-                .icon(IconName::Plus)
-                .icon_only()
-                .small()
-                .ghost()
-                .aria_label("新建标签页")
-                .tooltip("新建标签页")
-                .response();
-            ui.dropdown_menu(&add_btn).children(|ui| {
-                if ui
-                    .menu_item("新建 Repeater 请求")
-                    .icon(IconName::Send)
-                    .clicked()
-                {
-                    action = Some(TabBarAction::NewRepeater);
-                }
-                if ui
-                    .menu_item("新建终端")
-                    .icon(IconName::Terminal)
-                    .clicked()
-                {
-                    action = Some(TabBarAction::NewTerminal);
-                }
-                ui.menu_separator();
-                if ui
-                    .menu_item("打开 History")
-                    .icon(IconName::History)
-                    .clicked()
-                {
-                    action = Some(TabBarAction::OpenHistory);
-                }
-                if ui.menu_item("打开 Proxy").icon(IconName::Zap).clicked() {
-                    action = Some(TabBarAction::OpenProxy);
-                }
+                    let add_btn = ui
+                        .button("新建标签页")
+                        .icon(IconName::Plus)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .aria_label("新建标签页")
+                        .tooltip("新建标签页")
+                        .response();
+                    ui.dropdown_menu(&add_btn).children(|ui| {
+                        if ui
+                            .menu_item("新建 Repeater 请求")
+                            .icon(IconName::Send)
+                            .clicked()
+                        {
+                            action = Some(TabBarAction::NewRepeater);
+                        }
+                        if ui
+                            .menu_item("新建终端")
+                            .icon(IconName::Terminal)
+                            .clicked()
+                        {
+                            action = Some(TabBarAction::NewTerminal);
+                        }
+                        ui.menu_separator();
+                        if ui
+                            .menu_item("打开 History")
+                            .icon(IconName::History)
+                            .clicked()
+                        {
+                            action = Some(TabBarAction::OpenHistory);
+                        }
+                        if ui.menu_item("打开 Proxy").icon(IconName::Zap).clicked() {
+                            action = Some(TabBarAction::OpenProxy);
+                        }
+                    });
+                });
             });
 
             let term_icon = if bottom_open {
@@ -418,9 +593,72 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .map(|t| (t.id, t.kind, t.title.clone()));
 
     let Some((tab_id, kind, title)) = active else {
-        ui.column().fill().center().children(|ui| {
-            ui.empty("未打开标签页");
+        let mut launch: Option<TabBarAction> = None;
+        ui.column().fill().center().p(24).children(|ui| {
+            ui.column().w(288).gap(6).children(|ui| {
+                ui.row().w_fill().items_center().children(|ui| {
+                    if ui
+                        .button("新建 Repeater 请求")
+                        .ghost()
+                        .icon(IconName::Send)
+                        .small()
+                        .clicked()
+                    {
+                        launch = Some(TabBarAction::NewRepeater);
+                    }
+                    ui.spacer();
+                    ui.kbd(shortcut_label("N"));
+                });
+                ui.row().w_fill().items_center().children(|ui| {
+                    if ui
+                        .button("打开 History")
+                        .ghost()
+                        .icon(IconName::History)
+                        .small()
+                        .clicked()
+                    {
+                        launch = Some(TabBarAction::OpenHistory);
+                    }
+                    ui.spacer();
+                    ui.text("History").text_size(11).muted();
+                });
+                ui.row().w_fill().items_center().children(|ui| {
+                    if ui
+                        .button("打开 Proxy")
+                        .ghost()
+                        .icon(IconName::Zap)
+                        .small()
+                        .clicked()
+                    {
+                        launch = Some(TabBarAction::OpenProxy);
+                    }
+                    ui.spacer();
+                    ui.kbd(shortcut_label("⇧I"));
+                });
+                ui.row().w_fill().items_center().children(|ui| {
+                    if ui
+                        .button("新建终端")
+                        .ghost()
+                        .icon(IconName::Terminal)
+                        .small()
+                        .clicked()
+                    {
+                        launch = Some(TabBarAction::NewTerminal);
+                    }
+                    ui.spacer();
+                    ui.kbd(shortcut_label("⇧T"));
+                });
+            });
         });
+        if let Some(act) = launch {
+            match act {
+                TabBarAction::NewRepeater => app.new_repeater_tab(),
+                TabBarAction::OpenHistory => app.open_history_tab(),
+                TabBarAction::OpenProxy => app.open_proxy_tab(),
+                TabBarAction::NewTerminal => app.open_terminal_tab(),
+                _ => {}
+            }
+        }
         return;
     };
 
@@ -469,14 +707,14 @@ fn show_bottom_terminal_drawer(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut close_drawer = false;
     let mut want_respawn = false;
 
-    ui.column().fill().bg(t.surface).children(|ui| {
+    ui.column().fill().bg(t.background).children(|ui| {
         ui.row()
             .w_fill()
-            .h(28)
+            .h(26)
             .px(10)
             .gap(8)
             .items_center()
-            .bg(t.muted)
+            .bg(t.surface)
             .children(|ui| {
                 let cwd_display = app
                     .bottom_terminal
@@ -485,7 +723,7 @@ fn show_bottom_terminal_drawer(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .unwrap_or("");
                 ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
                     ui.text(format_args!(">_ Terminal ({cwd_display})"))
-                        .text_sm()
+                        .text_size(11.5)
                         .muted()
                         .truncate();
                 });
@@ -522,6 +760,7 @@ fn show_bottom_terminal_drawer(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
 fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
+    let outer_bg = shell_bg(t.is_dark());
     let mut open_proxy_tab = false;
     let mut toggle_intercept = false;
     let mut export_ca_pem = false;
@@ -529,14 +768,14 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut toggle_bottom = false;
     let mut config_changed = false;
 
-    ui.separator();
+    // Seamless Winc footer sitting directly on the outer shell tray (no harsh divider line)
     ui.row()
         .w_fill()
         .h(26)
-        .px(10)
-        .gap(10)
+        .px(12)
+        .gap(8)
         .items_center()
-        .bg(t.muted)
+        .bg(outer_bg)
         .children(|ui| {
             let addr_label = app
                 .proxy
@@ -546,11 +785,11 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             let dot_color = if app.proxy.running {
                 t.success
             } else {
-                t.muted_foreground
+                t.muted_foreground.alpha(0.6)
             };
-            ui.row().gap(4).items_center().children(|ui| {
-                ui.canvas(8, 8).pointer_events_none().paint(|p| {
-                    p.rounded(cpui::Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, dot_color);
+            ui.row().gap(5).items_center().children(|ui| {
+                ui.canvas(6, 6).pointer_events_none().paint(|p| {
+                    p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, dot_color);
                 });
                 let pill = ui
                     .button(format_args!("Proxy {addr_label}"))
@@ -568,9 +807,9 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 "Intercept: OFF"
             };
             ui.row()
-                .rounded_sm()
+                .rounded(5)
                 .when(app.proxy.intercept_enabled, |r| {
-                    r.bg(t.warning.alpha(0.16)).text_color(t.warning)
+                    r.bg(t.warning.alpha(0.14)).text_color(t.warning)
                 })
                 .children(|ui| {
                     let intercept_btn = ui
@@ -585,7 +824,10 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
             ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
                 if let Some(msg) = &app.status_message {
-                    ui.text(format_args!("{msg}")).text_sm().muted().truncate();
+                    ui.text(format_args!("{msg}"))
+                        .text_size(11.5)
+                        .muted()
+                        .truncate();
                 }
             });
 
@@ -600,7 +842,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             }
 
             ui.text(format_args!("{} 条", app.history.total_count))
-                .text_sm()
+                .text_size(11.5)
                 .muted()
                 .tabular_nums(true);
 

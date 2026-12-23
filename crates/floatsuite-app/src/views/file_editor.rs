@@ -18,11 +18,11 @@ pub fn show_file_editor(
     ui.column().fill().bg(t.background).children(|ui| {
         ui.row()
             .w_fill()
-            .h(38)
+            .h(34)
             .px(12)
             .gap(8)
             .items_center()
-            .bg(t.surface)
+            .bg(t.background)
             .children(|ui| {
                 ui.text(format_args!("{}", file.path.display()))
                     .text_sm()
@@ -36,7 +36,7 @@ pub fn show_file_editor(
                     .button("保存")
                     .icon(IconName::Save)
                     .small()
-                    .outline()
+                    .ghost()
                     .disabled(file.load_failed || !dirty)
                     .clicked()
                 {

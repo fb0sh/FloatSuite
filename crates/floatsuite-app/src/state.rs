@@ -595,16 +595,36 @@ impl Default for HistoryState {
 /// Builds the Winc-inspired light or dark theme for FloatSuite.
 pub fn build_theme(mode: ThemeMode) -> Theme {
     match mode {
-        ThemeMode::Light => Theme::light()
-            .with_base_color(BaseColor::Slate)
-            .with_accent(Color::hex(0x2563eb))
-            .with_font_size(14.0)
-            .with_radius(6.0),
-        ThemeMode::Dark => Theme::dark()
-            .with_base_color(BaseColor::Slate)
-            .with_accent(Color::hex(0x3b82f6))
-            .with_font_size(14.0)
-            .with_radius(6.0),
+        ThemeMode::Light => {
+            let mut t = Theme::light()
+                .with_base_color(BaseColor::Slate)
+                .with_accent(Color::hex(0x2563eb))
+                .with_font_size(12.5)
+                .with_radius(6.0)
+                .compact();
+            t.background = Color::hex(0xffffff);
+            t.surface = Color::hex(0xf8f9fb);
+            t.muted = Color::hex(0xf1f3f6);
+            t.border = Color::hex(0xe4e7ee);
+            t.border_strong = Color::hex(0xd1d6e0);
+            t.secondary = Color::hex(0xf1f3f6);
+            t
+        }
+        ThemeMode::Dark => {
+            let mut t = Theme::dark()
+                .with_base_color(BaseColor::Slate)
+                .with_accent(Color::hex(0x3b82f6))
+                .with_font_size(12.5)
+                .with_radius(6.0)
+                .compact();
+            t.background = Color::hex(0x1b1f27);
+            t.surface = Color::hex(0x20252f);
+            t.muted = Color::hex(0x272d38);
+            t.border = Color::hex(0x2d3442);
+            t.border_strong = Color::hex(0x3c4557);
+            t.secondary = Color::hex(0x272d38);
+            t
+        }
     }
 }
 
@@ -702,7 +722,7 @@ impl FloatSuiteApp {
             tree_expanded: BTreeSet::new(),
             recent_workspaces: Vec::new(),
             sidebar_visible: true,
-            sidebar_width: 240.0,
+            sidebar_width: 232.0,
             sidebar_mode: SidebarMode::Files,
             tabs: Vec::new(),
             active_tab_id: None,

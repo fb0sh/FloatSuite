@@ -1055,6 +1055,17 @@ fn capture_visual_screenshots() {
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
+    // 0) Welcome / empty workspace screenshot (Light) matching Winc shortcut launcher
+    {
+        let h_welcome = Harness::with(
+            Setup::new()
+                .size(1280, 800)
+                .theme(build_theme(ThemeMode::Light)),
+            FloatSuiteApp::new_headless_for_test(None),
+        );
+        save_harness_png(&h_welcome, &out_dir.join("welcome_light.png"));
+    }
+
     // 1) Empty History screenshot (Light)
     save_harness_png(&h, &out_dir.join("history_empty_light.png"));
 

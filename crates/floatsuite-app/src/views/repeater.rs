@@ -54,14 +54,14 @@ pub fn show_repeater_view(
     let mut view_changed = false;
 
     ui.column().fill().bg(t.background).children(|ui| {
-        // Target & action toolbar
+        // Slim Winc-style target & action toolbar
         ui.flow()
             .w_fill()
-            .px(12)
-            .py(8)
-            .gap(8)
+            .px(10)
+            .py(6)
+            .gap(6)
             .items_center()
-            .bg(t.surface)
+            .bg(t.background)
             .children(|ui| {
                 let mut scheme_val = if rep.scheme.eq_ignore_ascii_case("http") {
                     "http"
@@ -71,7 +71,7 @@ pub fn show_repeater_view(
                 if ui
                     .select(&mut scheme_val, &SCHEME_OPTIONS)
                     .small()
-                    .w(86)
+                    .w(78)
                     .aria_label("目标 Scheme")
                     .changed()
                 {
@@ -85,7 +85,7 @@ pub fn show_repeater_view(
                     .placeholder("api.example.com")
                     .mono()
                     .small()
-                    .w(190)
+                    .w(180)
                     .aria_label("目标 Host")
                     .changed()
                 {
@@ -99,7 +99,7 @@ pub fn show_repeater_view(
                     .placeholder(port_placeholder)
                     .mono()
                     .small()
-                    .w(66)
+                    .w(60)
                     .aria_label("目标 Port")
                     .changed()
                 {
@@ -112,7 +112,7 @@ pub fn show_repeater_view(
                         .button("取消")
                         .icon(IconName::Close)
                         .small()
-                        .danger()
+                        .outline()
                         .clicked()
                     {
                         action = Some(RepeaterAction::Cancel);
@@ -132,7 +132,7 @@ pub fn show_repeater_view(
                     .button("保存")
                     .icon(IconName::Save)
                     .small()
-                    .outline()
+                    .ghost()
                     .disabled(parse_failed)
                     .clicked()
                 {
