@@ -613,31 +613,33 @@ pub fn build_theme(mode: ThemeMode) -> Theme {
         ThemeMode::Light => {
             let mut t = Theme::light()
                 .with_base_color(BaseColor::Slate)
-                .with_accent(Color::hex(0x2563eb))
+                .with_accent(Color::hex(0x3b63f6))
                 .with_font_size(12.5)
                 .with_radius(6.0)
                 .compact();
             t.background = Color::hex(0xffffff);
+            t.foreground = Color::hex(0x1f2329);
             t.surface = Color::hex(0xf8f9fb);
-            t.muted = Color::hex(0xf1f3f6);
+            t.muted = Color::hex(0xeff1f5);
+            t.muted_foreground = Color::hex(0x646d7a);
             t.border = Color::hex(0xe4e7ee);
             t.border_strong = Color::hex(0xd1d6e0);
-            t.secondary = Color::hex(0xf1f3f6);
+            t.secondary = Color::hex(0xeff1f5);
             t
         }
         ThemeMode::Dark => {
             let mut t = Theme::dark()
                 .with_base_color(BaseColor::Slate)
-                .with_accent(Color::hex(0x3b82f6))
+                .with_accent(Color::hex(0x4c74ff))
                 .with_font_size(12.5)
                 .with_radius(6.0)
                 .compact();
-            t.background = Color::hex(0x1b1f27);
-            t.surface = Color::hex(0x20252f);
-            t.muted = Color::hex(0x272d38);
-            t.border = Color::hex(0x2d3442);
+            t.background = Color::hex(0x181c23);
+            t.surface = Color::hex(0x1e232d);
+            t.muted = Color::hex(0x252c38);
+            t.border = Color::hex(0x2c3342);
             t.border_strong = Color::hex(0x3c4557);
-            t.secondary = Color::hex(0x272d38);
+            t.secondary = Color::hex(0x252c38);
             t
         }
     }

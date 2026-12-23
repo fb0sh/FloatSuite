@@ -1100,6 +1100,7 @@ dependencies = [
  "floatsuite-core",
  "floatsuite-proxy",
  "floatsuite-terminal",
+ "objc2 0.6.5",
  "tempfile",
  "tokio",
 ]

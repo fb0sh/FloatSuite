@@ -14,12 +14,21 @@ use cpui::{Align, Color, FileDialog, IconName, Side, Tone, Ui};
 use crate::actions::Cmd;
 use crate::state::{CaExportFormat, FloatSuiteApp, TabKind, ThemeMode, build_theme};
 
-/// Outer cool-neutral window frame color matching Winc's floating-card shell.
+/// Outer cool-neutral window frame color matching Winc's floating-card shell (`#E8EBF0`).
 pub(crate) fn shell_bg(is_dark: bool) -> Color {
     if is_dark {
         Color::hex(0x13161b)
     } else {
-        Color::hex(0xeceef2)
+        Color::hex(0xe8ebf0)
+    }
+}
+
+/// Subtle off-white fill for the left floating sidebar card (matching Winc `#FBFBFC`).
+pub(crate) fn sidebar_bg(is_dark: bool) -> Color {
+    if is_dark {
+        Color::hex(0x1b1f27)
+    } else {
+        Color::hex(0xfbfbfc)
     }
 }
 
@@ -28,7 +37,75 @@ pub(crate) fn card_border(is_dark: bool) -> Color {
     if is_dark {
         Color::hex(0x2a303d)
     } else {
-        Color::hex(0xe1e4eb)
+        Color::hex(0xe2e5ec)
+    }
+}
+
+/// Calm slate-gray ink for toolbar/sidebar chrome icons (matching Winc `#5C6470`).
+pub(crate) fn chrome_icon(is_dark: bool) -> Color {
+    if is_dark {
+        Color::hex(0x94a3b8)
+    } else {
+        Color::hex(0x5c6470)
+    }
+}
+
+/// Runs `f` with `theme.foreground` softened to Winc's calm slate chrome ink (`#5C6470` light),
+/// so ghost icon buttons (`[◧]`, `[📁]`, `[+📄]`, `···`, `+`, `[⬓]`) match Winc's stroke weight.
+pub(crate) fn with_chrome_icons<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    let mut icon_theme = ui.theme();
+    icon_theme.foreground = chrome_icon(icon_theme.is_dark());
+    ui.with_theme(icon_theme, f)
+}
+
+/// Soft cool-tinted active tab pill fill (matching Winc `#EAEFF8`).
+pub(crate) fn active_tab_bg(is_dark: bool) -> Color {
+    if is_dark {
+        Color::hex(0x272f3e)
+    } else {
+        Color::hex(0xeaeff8)
+    }
+}
+
+/// Computed top-bar metrics aligned to macOS traffic lights when present.
+#[derive(Debug, Clone, Copy)]
+pub struct TopBarChrome {
+    pub height: f32,
+    pub left_pad: f32,
+}
+
+fn chrome_from_traffic_lights(m: crate::macos_titlebar::TrafficLightMetrics) -> TopBarChrome {
+    const SHELL_PAD: f32 = 5.0;
+    const CARD_BORDER: f32 = 1.0;
+    const CARD_ORIGIN: f32 = SHELL_PAD + CARD_BORDER;
+    let height = ((m.center_y - CARD_ORIGIN) * 2.0).clamp(34.0, 44.0);
+    // Align `[◧]` glyph at x ≈ 96pt (17pt past green dot right edge), matching Winc.
+    let left_pad = (m.right_x - CARD_ORIGIN + 12.0).max(10.0);
+    TopBarChrome { height, left_pad }
+}
+
+fn compute_top_bar_chrome(ui: &Ui<'_>) -> TopBarChrome {
+    const SHELL_PAD: f32 = 5.0;
+    const CARD_BORDER: f32 = 1.0;
+    const CARD_ORIGIN: f32 = SHELL_PAD + CARD_BORDER;
+
+    if let Some(m) = crate::macos_titlebar::sync_macos_titlebar(ui) {
+        chrome_from_traffic_lights(m)
+    } else {
+        let insets = ui.title_bar_insets();
+        if insets.left > 0.0 {
+            let approx_green_right = (insets.left + 56.0) * 0.5;
+            let left_pad = (approx_green_right - CARD_ORIGIN + 12.0).max(10.0);
+            TopBarChrome {
+                height: 37.0,
+                left_pad,
+            }
+        } else {
+            TopBarChrome {
+                height: 36.0,
+                left_pad: 10.0,
+            }
+        }
     }
 }
 
@@ -78,9 +155,10 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.handle_external_dropped_files(&dropped_external);
     }
 
-    let t = ui.theme();
-    let is_dark = t.is_dark();
+    let base_theme = ui.theme();
+    let is_dark = base_theme.is_dark();
     let outer_bg = shell_bg(is_dark);
+    let chrome = compute_top_bar_chrome(ui);
     let sidebar_target = if app.sidebar_visible { 1.0 } else { 0.0 };
     let sidebar_progress = ui.spring("sidebar_slide", sidebar_target).clamp(0.0, 1.0);
 
@@ -88,39 +166,49 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         ui.row()
             .w_fill()
             .h_fill()
-            .pt(6)
-            .px(6)
+            .pt(5)
+            .px(5)
             .children(|ui| {
                 if app.workspace.is_none() {
-                    show_welcome_shell(app, ui);
+                    show_welcome_shell(app, chrome, ui);
                 } else if app.sidebar_visible && sidebar_progress >= 0.999 {
+                    // Make the idle splitter bar blend seamlessly into the outer shell tray
+                    // (glowing accent only on hover/drag), matching Winc's clean card gap.
+                    let mut shell_theme = base_theme;
+                    shell_theme.border = outer_bg;
                     let mut sidebar_w = app.sidebar_width;
-                    ui.resizable(&mut sidebar_w)
-                        .min(180)
-                        .max(380)
-                        .min_rest(360)
-                        .first(|ui| {
-                            sidebar::show_sidebar(app, ui);
-                        })
-                        .second(|ui| {
-                            show_right_pane(app, ui);
-                        });
+                    ui.with_theme(shell_theme, |ui| {
+                        ui.resizable(&mut sidebar_w)
+                            .min(180)
+                            .max(380)
+                            .min_rest(360)
+                            .first(|ui| {
+                                ui.with_theme(base_theme, |ui| {
+                                    sidebar::show_sidebar(app, chrome, ui);
+                                });
+                            })
+                            .second(|ui| {
+                                ui.with_theme(base_theme, |ui| {
+                                    show_right_pane(app, chrome, ui);
+                                });
+                            });
+                    });
                     app.sidebar_width = sidebar_w;
                 } else if sidebar_progress > 0.01 {
                     let anim_w = (app.sidebar_width * sidebar_progress).max(1.0);
-                    ui.row().fill().gap(6).children(|ui| {
+                    ui.row().fill().gap(5).children(|ui| {
                         ui.column()
                             .w(anim_w)
                             .h_fill()
                             .opacity(sidebar_progress)
                             .overflow_hidden()
                             .children(|ui| {
-                                sidebar::show_sidebar(app, ui);
+                                sidebar::show_sidebar(app, chrome, ui);
                             });
-                        show_right_pane(app, ui);
+                        show_right_pane(app, chrome, ui);
                     });
                 } else {
-                    show_right_pane(app, ui);
+                    show_right_pane(app, chrome, ui);
                 }
             });
 
@@ -179,61 +267,61 @@ fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
 /// Winc-style empty workspace view: floating sidebar card + floating white card with centered
 /// minimalist keyboard-shortcut launcher (no bulky welcome modal box).
-fn show_welcome_shell(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+fn show_welcome_shell(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let is_dark = t.is_dark();
     let border = card_border(is_dark);
-    let insets = ui.title_bar_insets();
-    let left_inset = (insets.left - 6.0).max(0.0);
+    let sb_bg = sidebar_bg(is_dark);
     let mut open_recent: Option<PathBuf> = None;
     let mut trigger_open_folder = false;
 
-    ui.row().fill().gap(6).children(|ui| {
-        // Left floating white sidebar card
+    ui.row().fill().gap(5).children(|ui| {
+        // Left floating off-white sidebar card
         if app.sidebar_visible {
             ui.column()
                 .w(app.sidebar_width.clamp(180.0, 320.0))
                 .h_fill()
-                .bg(t.background)
+                .bg(sb_bg)
                 .border(1.0, border)
                 .rounded(10)
                 .overflow_hidden()
                 .children(|ui| {
                     ui.row()
                         .w_fill()
-                        .h(38)
-                        .px(10)
-                        .gap(6)
+                        .h(chrome.height)
+                        .pl(chrome.left_pad)
+                        .pr(8)
+                        .gap(4)
                         .items_center()
                         .drag_window()
                         .children(|ui| {
-                            if left_inset > 0.0 {
-                                ui.row().w(left_inset).h(1).children(|_| {});
-                            }
-                            if ui
-                                .button("折叠侧栏")
-                                .icon(IconName::Sidebar)
-                                .icon_only()
-                                .small()
-                                .ghost()
-                                .aria_label("折叠侧栏")
-                                .tooltip("折叠侧栏 (Mod+B)")
-                                .clicked()
-                            {
-                                app.sidebar_visible = false;
-                            }
+                            with_chrome_icons(ui, |ui| {
+                                if ui
+                                    .button("折叠侧栏")
+                                    .icon(IconName::Sidebar)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label("折叠侧栏")
+                                    .tooltip("折叠侧栏 (Mod+B)")
+                                    .clicked()
+                                {
+                                    app.sidebar_visible = false;
+                                }
+                            });
                             ui.spacer();
                         });
 
                     ui.row()
                         .w_fill()
-                        .h(30)
-                        .px(10)
+                        .h(28)
+                        .pl(14)
+                        .pr(8)
                         .gap(6)
                         .items_center()
                         .children(|ui| {
                             ui.row()
-                                .size(18, 18)
+                                .size(19, 19)
                                 .center()
                                 .rounded(5)
                                 .bg(t.accent)
@@ -291,40 +379,39 @@ fn show_welcome_shell(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .children(|ui| {
                 ui.row()
                     .w_fill()
-                    .h(38)
-                    .px(10)
-                    .gap(6)
+                    .h(chrome.height)
+                    .pl(if app.sidebar_visible { 10.0 } else { chrome.left_pad })
+                    .pr(8)
+                    .gap(4)
                     .items_center()
                     .drag_window()
                     .children(|ui| {
-                        if !app.sidebar_visible {
-                            if left_inset > 0.0 {
-                                ui.row().w(left_inset).h(1).children(|_| {});
-                            }
-                            if ui
-                                .button("展开侧栏")
-                                .icon(IconName::SidebarCollapsed)
-                                .icon_only()
-                                .small()
-                                .ghost()
-                                .aria_label("展开侧栏")
-                                .clicked()
+                        with_chrome_icons(ui, |ui| {
+                            if !app.sidebar_visible
+                                && ui
+                                    .button("展开侧栏")
+                                    .icon(IconName::SidebarCollapsed)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label("展开侧栏")
+                                    .clicked()
                             {
                                 app.sidebar_visible = true;
                             }
-                        }
-                        if ui
-                            .button("打开工作区")
-                            .icon(IconName::Plus)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .aria_label("打开工作区")
-                            .tooltip("打开项目文件夹 (Mod+O)")
-                            .clicked()
-                        {
-                            trigger_open_folder = true;
-                        }
+                            if ui
+                                .button("打开工作区")
+                                .icon(IconName::Plus)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("打开工作区")
+                                .tooltip("打开项目文件夹 (Mod+O)")
+                                .clicked()
+                            {
+                                trigger_open_folder = true;
+                            }
+                        });
                         ui.spacer();
                     });
 
@@ -332,15 +419,17 @@ fn show_welcome_shell(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     ui.column().w(288).gap(6).children(|ui| {
                         // Primary interactive shortcut row: "打开文件夹"
                         ui.row().w_fill().items_center().children(|ui| {
-                            if ui
-                                .button("打开文件夹")
-                                .ghost()
-                                .icon(IconName::FolderOpen)
-                                .small()
-                                .clicked()
-                            {
-                                trigger_open_folder = true;
-                            }
+                            with_chrome_icons(ui, |ui| {
+                                if ui
+                                    .button("打开文件夹")
+                                    .ghost()
+                                    .icon(IconName::FolderOpen)
+                                    .small()
+                                    .clicked()
+                                {
+                                    trigger_open_folder = true;
+                                }
+                            });
                             ui.spacer();
                             ui.kbd(shortcut_label("O"));
                         });
@@ -393,7 +482,7 @@ fn show_shortcut_hint_row(ui: &mut Ui<'_>, icon: IconName, label: &str, kbd: Str
         });
 }
 
-fn show_right_pane(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let border = card_border(t.is_dark());
     let has_tabs = !app.tabs.is_empty();
@@ -407,7 +496,7 @@ fn show_right_pane(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .rounded(10)
         .overflow_hidden()
         .children_with_response(|ui| {
-            show_tab_bar(app, ui);
+            show_tab_bar(app, chrome, ui);
             if has_tabs {
                 ui.separator();
             }
@@ -442,44 +531,44 @@ fn show_right_pane(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) {
     let t = ui.theme();
+    let is_dark = t.is_dark();
+    let tab_active_fill = active_tab_bg(is_dark);
     let active_id = app.active_tab_id;
     let queue_len = app.proxy.queue.len();
     let sidebar_visible = app.sidebar_visible;
     let bottom_open = app.bottom_terminal_open;
-    let insets = ui.title_bar_insets();
-    let left_inset = (insets.left - 6.0).max(0.0);
     let mut action: Option<TabBarAction> = None;
 
     ui.row()
         .w_fill()
-        .h(38)
-        .px(8)
+        .h(chrome.height)
+        .pl(if sidebar_visible { 8.0 } else { chrome.left_pad })
+        .pr(8)
         .gap(4)
         .items_center()
         .bg(t.background)
         .drag_window()
         .children(|ui| {
             if !sidebar_visible {
-                if left_inset > 0.0 {
-                    ui.row().w(left_inset).h(1).children(|_| {});
-                }
-                let expand = ui
-                    .button("展开侧栏")
-                    .icon(IconName::SidebarCollapsed)
-                    .icon_only()
-                    .small()
-                    .ghost()
-                    .aria_label("展开侧栏")
-                    .tooltip("展开侧栏 (Mod+B)");
-                if expand.clicked() {
-                    app.sidebar_visible = true;
-                }
+                with_chrome_icons(ui, |ui| {
+                    let expand = ui
+                        .button("展开侧栏")
+                        .icon(IconName::SidebarCollapsed)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .aria_label("展开侧栏")
+                        .tooltip("展开侧栏 (Mod+B)");
+                    if expand.clicked() {
+                        app.sidebar_visible = true;
+                    }
+                });
             }
 
             // Tabs + adjacent '+' button (exact Winc layout: tabs sit compactly on the left)
-            ui.scroll().w_fill().h(32).flex_row().children(|ui| {
+            ui.scroll().w_fill().h(30).flex_row().children(|ui| {
                 ui.row().h_fill().gap(3).items_center().children(|ui| {
                     for tab in &app.tabs {
                         let tab_id = tab.id;
@@ -488,7 +577,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         let kind = tab.kind;
                         let title = &tab.title;
                         let tab_bg = if is_active {
-                            t.muted
+                            tab_active_fill
                         } else {
                             t.background.alpha(0.0)
                         };
@@ -507,81 +596,94 @@ fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 .pr(if closable { 2 } else { 4 })
                                 .gap(1)
                                 .items_center()
-                                .rounded(6)
+                                .rounded(7)
                                 .bg(tab_bg)
-                                .when(!is_active, |r| r.muted())
                                 .children(|ui| {
-                                    let btn = if matches!(kind, TabKind::Proxy) && queue_len > 0 {
-                                        ui.button(format_args!("{title} •{queue_len}"))
-                                            .icon(tab_icon)
-                                            .small()
-                                            .ghost()
-                                    } else if is_dirty {
-                                        ui.button(format_args!("{title} •"))
-                                            .icon(tab_icon)
-                                            .small()
-                                            .ghost()
-                                    } else {
-                                        ui.button(format_args!("{title}"))
-                                            .icon(tab_icon)
-                                            .small()
-                                            .ghost()
+                                    let render_tab_btn = |ui: &mut Ui<'_>| {
+                                        if matches!(kind, TabKind::Proxy) && queue_len > 0 {
+                                            ui.button(format_args!("{title} •{queue_len}"))
+                                                .icon(tab_icon)
+                                                .small()
+                                                .ghost()
+                                                .clicked()
+                                        } else if is_dirty {
+                                            ui.button(format_args!("{title} •"))
+                                                .icon(tab_icon)
+                                                .small()
+                                                .ghost()
+                                                .clicked()
+                                        } else {
+                                            ui.button(format_args!("{title}"))
+                                                .icon(tab_icon)
+                                                .small()
+                                                .ghost()
+                                                .clicked()
+                                        }
                                     };
-                                    if btn.clicked() {
+                                    let clicked = if is_active {
+                                        render_tab_btn(ui)
+                                    } else {
+                                        with_chrome_icons(ui, render_tab_btn)
+                                    };
+                                    if clicked {
                                         action = Some(TabBarAction::Activate(tab_id));
                                     }
                                     if closable {
-                                        let close_btn = ui
-                                            .button(format_args!("关闭 {title}"))
-                                            .icon(IconName::Close)
-                                            .icon_only()
-                                            .small()
-                                            .ghost()
-                                            .aria_label(format_args!("关闭标签页 {title}"))
-                                            .tooltip(format_args!("关闭 {title}"));
-                                        if close_btn.clicked() {
-                                            action = Some(TabBarAction::Close(tab_id));
-                                        }
+                                        with_chrome_icons(ui, |ui| {
+                                            let close_btn = ui
+                                                .button(format_args!("关闭 {title}"))
+                                                .icon(IconName::Close)
+                                                .icon_only()
+                                                .small()
+                                                .ghost()
+                                                .aria_label(format_args!("关闭标签页 {title}"))
+                                                .tooltip(format_args!("关闭 {title}"));
+                                            if close_btn.clicked() {
+                                                action = Some(TabBarAction::Close(tab_id));
+                                            }
+                                        });
                                     }
                                 });
                         });
                     }
 
-                    let add_btn = ui
-                        .button("新建标签页")
-                        .icon(IconName::Plus)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .aria_label("新建标签页")
-                        .tooltip("新建标签页")
-                        .response();
-                    ui.dropdown_menu(&add_btn).children(|ui| {
-                        if ui
-                            .menu_item("新建 Repeater 请求")
-                            .icon(IconName::Send)
-                            .clicked()
-                        {
-                            action = Some(TabBarAction::NewRepeater);
-                        }
-                        if ui
-                            .menu_item("新建终端")
-                            .icon(IconName::Terminal)
-                            .clicked()
-                        {
-                            action = Some(TabBarAction::NewTerminal);
-                        }
-                        ui.menu_separator();
-                        if ui
-                            .menu_item("打开 History")
-                            .icon(IconName::History)
-                            .clicked()
-                        {
-                            action = Some(TabBarAction::OpenHistory);
-                        }
-                        if ui.menu_item("打开 Proxy").icon(IconName::Zap).clicked() {
-                            action = Some(TabBarAction::OpenProxy);
-                        }
+                    with_chrome_icons(ui, |ui| {
+                        let add_btn = ui
+                            .button("新建标签页")
+                            .icon(IconName::Plus)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .aria_label("新建标签页")
+                            .tooltip("新建标签页")
+                            .response();
+                        ui.dropdown_menu(&add_btn).children(|ui| {
+                            if ui
+                                .menu_item("新建 Repeater 请求")
+                                .icon(IconName::Send)
+                                .clicked()
+                            {
+                                action = Some(TabBarAction::NewRepeater);
+                            }
+                            if ui
+                                .menu_item("新建终端")
+                                .icon(IconName::Terminal)
+                                .clicked()
+                            {
+                                action = Some(TabBarAction::NewTerminal);
+                            }
+                            ui.menu_separator();
+                            if ui
+                                .menu_item("打开 History")
+                                .icon(IconName::History)
+                                .clicked()
+                            {
+                                action = Some(TabBarAction::OpenHistory);
+                            }
+                            if ui.menu_item("打开 Proxy").icon(IconName::Zap).clicked() {
+                                action = Some(TabBarAction::OpenProxy);
+                            }
+                        });
                     });
                 });
             });
@@ -591,17 +693,19 @@ fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             } else {
                 IconName::PanelBottomCollapsed
             };
-            let term_toggle = ui
-                .button("切换底部终端")
-                .icon(term_icon)
-                .icon_only()
-                .small()
-                .ghost()
-                .aria_label("切换底部终端")
-                .tooltip("切换底部终端 (Mod+`)");
-            if term_toggle.clicked() {
-                action = Some(TabBarAction::ToggleBottomTerminal);
-            }
+            with_chrome_icons(ui, |ui| {
+                let term_toggle = ui
+                    .button("切换底部终端")
+                    .icon(term_icon)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .aria_label("切换底部终端")
+                    .tooltip("切换底部终端 (Mod+`)");
+                if term_toggle.clicked() {
+                    action = Some(TabBarAction::ToggleBottomTerminal);
+                }
+            });
         });
 
     if let Some(act) = action {
@@ -818,40 +922,42 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             } else {
                 t.muted_foreground.alpha(0.6)
             };
-            ui.row().gap(5).items_center().children(|ui| {
-                ui.canvas(6, 6).pointer_events_none().paint(|p| {
-                    p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, dot_color);
-                });
-                let pill = ui
-                    .button(format_args!("Proxy {addr_label}"))
-                    .ghost()
-                    .small()
-                    .aria_label("打开 Proxy 状态");
-                if pill.clicked() {
-                    open_proxy_tab = true;
-                }
-            });
-
-            let intercept_text = if app.proxy.intercept_enabled {
-                "Intercept: ON"
-            } else {
-                "Intercept: OFF"
-            };
-            ui.row()
-                .rounded(5)
-                .when(app.proxy.intercept_enabled, |r| {
-                    r.bg(t.warning.alpha(0.14)).text_color(t.warning)
-                })
-                .children(|ui| {
-                    let intercept_btn = ui
-                        .button(intercept_text)
+            with_chrome_icons(ui, |ui| {
+                ui.row().gap(5).items_center().children(|ui| {
+                    ui.canvas(6, 6).pointer_events_none().paint(|p| {
+                        p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, dot_color);
+                    });
+                    let pill = ui
+                        .button(format_args!("Proxy {addr_label}"))
                         .ghost()
                         .small()
-                        .aria_label("切换拦截状态");
-                    if intercept_btn.clicked() {
-                        toggle_intercept = true;
+                        .aria_label("打开 Proxy 状态");
+                    if pill.clicked() {
+                        open_proxy_tab = true;
                     }
                 });
+
+                let intercept_text = if app.proxy.intercept_enabled {
+                    "Intercept: ON"
+                } else {
+                    "Intercept: OFF"
+                };
+                ui.row()
+                    .rounded(5)
+                    .when(app.proxy.intercept_enabled, |r| {
+                        r.bg(t.warning.alpha(0.14)).text_color(t.warning)
+                    })
+                    .children(|ui| {
+                        let intercept_btn = ui
+                            .button(intercept_text)
+                            .ghost()
+                            .small()
+                            .aria_label("切换拦截状态");
+                        if intercept_btn.clicked() {
+                            toggle_intercept = true;
+                        }
+                    });
+            });
 
             ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
                 if let Some(msg) = &app.status_message {
@@ -862,90 +968,98 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 }
             });
 
-            let ca_btn = ui
-                .button("CA 证书")
-                .icon(IconName::Shield)
-                .ghost()
-                .small()
-                .aria_label("导出 CA 证书");
-            if ca_btn.clicked() {
-                export_ca_pem = true;
-            }
+            with_chrome_icons(ui, |ui| {
+                let ca_btn = ui
+                    .button("CA 证书")
+                    .icon(IconName::Shield)
+                    .ghost()
+                    .small()
+                    .aria_label("导出 CA 证书");
+                if ca_btn.clicked() {
+                    export_ca_pem = true;
+                }
 
-            ui.text(format_args!("{} 条", app.history.total_count))
-                .text_size(11.5)
-                .muted()
-                .tabular_nums(true);
+                ui.text(format_args!("{} 条", app.history.total_count))
+                    .text_size(11.5)
+                    .muted()
+                    .tabular_nums(true);
 
-            let (theme_icon, theme_tip) = match app.theme_mode {
-                ThemeMode::Light => (IconName::Moon, "切换为深色主题"),
-                ThemeMode::Dark => (IconName::Sun, "切换为浅色主题"),
-            };
-            let theme_btn = ui
-                .button("切换主题")
-                .icon(theme_icon)
-                .icon_only()
-                .small()
-                .ghost()
-                .aria_label("切换主题")
-                .tooltip(theme_tip);
-            if theme_btn.clicked() {
-                toggle_theme = true;
-            }
+                let (theme_icon, theme_tip) = match app.theme_mode {
+                    ThemeMode::Light => (IconName::Moon, "切换为深色主题"),
+                    ThemeMode::Dark => (IconName::Sun, "切换为浅色主题"),
+                };
+                let theme_btn = ui
+                    .button("切换主题")
+                    .icon(theme_icon)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .aria_label("切换主题")
+                    .tooltip(theme_tip);
+                if theme_btn.clicked() {
+                    toggle_theme = true;
+                }
 
-            let term_btn = ui
-                .button("底部终端")
-                .icon(IconName::Terminal)
-                .icon_only()
-                .small()
-                .ghost()
-                .aria_label("底部终端")
-                .tooltip("切换底部终端 (Mod+`)");
-            if term_btn.clicked() {
-                toggle_bottom = true;
-            }
+                let term_btn = ui
+                    .button("底部终端")
+                    .icon(IconName::Terminal)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .aria_label("底部终端")
+                    .tooltip("切换底部终端 (Mod+`)");
+                if term_btn.clicked() {
+                    toggle_bottom = true;
+                }
 
-            let settings_btn = ui
-                .button("设置")
-                .icon(IconName::Settings)
-                .icon_only()
-                .small()
-                .ghost()
-                .aria_label("设置")
-                .tooltip("代理设置")
-                .response();
-            ui.popover(&settings_btn)
-                .side(Side::Top)
-                .align(Align::End)
-                .children(|ui| {
-                    ui.column().w(260).p(12).gap(10).children(|ui| {
-                        ui.text("代理设置").text_sm();
-                        ui.field("默认监听地址").children(|ui| {
-                            let saved_addr = app
-                                .workspace
-                                .as_ref()
-                                .map(|ws| ws.config.listen_addr.as_str());
-                            let input = ui
-                                .text_input(&mut app.proxy.listen_addr_input)
-                                .placeholder("127.0.0.1:8080")
-                                .mono()
-                                .small()
-                                .response();
-                            if (input.submitted() || input.lost_focus())
-                                && saved_addr
-                                    .is_some_and(|saved| saved != app.proxy.listen_addr_input.trim())
-                            {
-                                config_changed = true;
-                            }
+                let settings_btn = ui
+                    .button("设置")
+                    .icon(IconName::Settings)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .aria_label("设置")
+                    .tooltip("代理设置")
+                    .response();
+                ui.popover(&settings_btn)
+                    .side(Side::Top)
+                    .align(Align::End)
+                    .children(|ui| {
+                        ui.with_theme(t, |ui| {
+                            ui.column().w(260).p(12).gap(10).children(|ui| {
+                                ui.text("代理设置").text_sm();
+                                ui.field("默认监听地址").children(|ui| {
+                                    let saved_addr = app
+                                        .workspace
+                                        .as_ref()
+                                        .map(|ws| ws.config.listen_addr.as_str());
+                                    let input = ui
+                                        .text_input(&mut app.proxy.listen_addr_input)
+                                        .placeholder("127.0.0.1:8080")
+                                        .mono()
+                                        .small()
+                                        .response();
+                                    if (input.submitted() || input.lost_focus())
+                                        && saved_addr.is_some_and(|saved| {
+                                            saved != app.proxy.listen_addr_input.trim()
+                                        })
+                                    {
+                                        config_changed = true;
+                                    }
+                                });
+                                if ui
+                                    .switch(
+                                        &mut app.proxy.strict_upstream_tls,
+                                        "严格校验上游 TLS 证书",
+                                    )
+                                    .changed()
+                                {
+                                    config_changed = true;
+                                }
+                            });
                         });
-                        if ui
-                            .switch(&mut app.proxy.strict_upstream_tls, "严格校验上游 TLS 证书")
-                            .changed()
-                        {
-                            config_changed = true;
-                        }
                     });
-                });
+            });
         });
 
     if open_proxy_tab {
@@ -985,5 +1099,22 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
     if config_changed {
         app.persist_workspace_config();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chrome_from_traffic_lights;
+    use crate::macos_titlebar::TrafficLightMetrics;
+
+    #[test]
+    fn macos_chrome_aligns_top_bar_center_and_sidebar_icon_to_winc() {
+        let chrome = chrome_from_traffic_lights(TrafficLightMetrics {
+            right_x: 79.0,
+            center_y: 24.5,
+        });
+        assert!((chrome.height - 37.0).abs() < 0.01);
+        // CARD_ORIGIN (6.0) + left_pad (85.0) + button icon inset (5.0) = 96.0pt (matches Winc)
+        assert!((chrome.left_pad - 85.0).abs() < 0.01);
     }
 }

@@ -8,7 +8,7 @@ use cpui::{ButtonVariant, FileDialog, IconName, Rect, Ui};
 use floatsuite_core::workspace::FileTreeNode;
 
 use crate::state::{CaExportFormat, FloatSuiteApp, SidebarModal, SidebarMode, TabKind};
-use crate::views::{card_border, path_name_cow};
+use crate::views::{TopBarChrome, card_border, path_name_cow, sidebar_bg, with_chrome_icons};
 
 /// Drag-and-drop payload representing a workspace file or directory being dragged from the sidebar.
 #[derive(Debug, Clone)]
@@ -40,11 +40,11 @@ enum SidebarAction {
 }
 
 /// Renders the left collapsible floating Winc sidebar card.
-pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) {
     let t = ui.theme();
-    let border = card_border(t.is_dark());
-    let insets = ui.title_bar_insets();
-    let left_inset = (insets.left - 6.0).max(0.0);
+    let is_dark = t.is_dark();
+    let border = card_border(is_dark);
+    let sb_bg = sidebar_bg(is_dark);
     let mut action: Option<SidebarAction> = None;
 
     let active_tab_kind = app
@@ -91,88 +91,92 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
     ui.column()
         .fill()
-        .bg(t.background)
+        .bg(sb_bg)
         .border(1.0, border)
         .rounded(10)
         .overflow_hidden()
         .children(|ui| {
-            // Top bar: macOS traffic lights inset + collapse icon + Winc pill mode switcher
+            // Top bar: macOS traffic lights aligned + collapse icon + Winc pill mode switcher
             ui.row()
                 .w_fill()
-                .h(38)
-                .px(10)
+                .h(chrome.height)
+                .pl(chrome.left_pad)
+                .pr(8)
                 .gap(4)
                 .items_center()
                 .drag_window()
                 .children(|ui| {
-                    if left_inset > 0.0 {
-                        ui.row().w(left_inset).h(1).children(|_| {});
-                    }
-                    let collapse = ui
-                        .button("折叠侧栏")
-                        .icon(IconName::Sidebar)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .aria_label("折叠侧栏")
-                        .tooltip("折叠侧栏 (Mod+B)");
-                    if collapse.clicked() {
-                        action = Some(SidebarAction::Collapse);
-                    }
+                    with_chrome_icons(ui, |ui| {
+                        let collapse = ui
+                            .button("折叠侧栏")
+                            .icon(IconName::Sidebar)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .aria_label("折叠侧栏")
+                            .tooltip("折叠侧栏 (Mod+B)");
+                        if collapse.clicked() {
+                            action = Some(SidebarAction::Collapse);
+                        }
+                    });
 
                     ui.spacer();
 
                     // Winc-style pill segmented bar (`[Files | Modules]`)
-                    ui.row()
-                        .p(2)
-                        .gap(2)
-                        .items_center()
-                        .rounded(7)
-                        .bg(t.muted)
-                        .children(|ui| {
-                            let files_active = app.sidebar_mode == SidebarMode::Files;
-                            ui.row()
-                                .rounded(5)
-                                .when(files_active, |r| {
-                                    r.bg(t.background).border(1.0, border)
-                                })
-                                .children(|ui| {
-                                    let files_btn = ui
-                                        .button("文件树模式")
-                                        .icon(IconName::Files)
-                                        .icon_only()
-                                        .small()
-                                        .ghost()
-                                        .aria_label("文件树模式")
-                                        .tooltip("文件树模式");
-                                    if files_btn.clicked() {
-                                        action = Some(SidebarAction::SetMode(SidebarMode::Files));
-                                    }
-                                });
+                    with_chrome_icons(ui, |ui| {
+                        ui.row()
+                            .p(2)
+                            .gap(2)
+                            .items_center()
+                            .rounded(7)
+                            .bg(t.muted)
+                            .children(|ui| {
+                                let files_active = app.sidebar_mode == SidebarMode::Files;
+                                ui.row()
+                                    .rounded(5)
+                                    .when(files_active, |r| {
+                                        r.bg(t.background).border(1.0, border)
+                                    })
+                                    .children(|ui| {
+                                        let files_btn = ui
+                                            .button("文件树模式")
+                                            .icon(IconName::Files)
+                                            .icon_only()
+                                            .small()
+                                            .ghost()
+                                            .aria_label("文件树模式")
+                                            .tooltip("文件树模式");
+                                        if files_btn.clicked() {
+                                            action =
+                                                Some(SidebarAction::SetMode(SidebarMode::Files));
+                                        }
+                                    });
 
-                            let modules_active = app.sidebar_mode == SidebarMode::Modules;
-                            ui.row()
-                                .rounded(5)
-                                .when(modules_active, |r| {
-                                    r.bg(t.background).border(1.0, border)
-                                })
-                                .children(|ui| {
-                                    let modules_btn = ui
-                                        .button("功能模块模式")
-                                        .icon(IconName::Modules)
-                                        .icon_only()
-                                        .small()
-                                        .ghost()
-                                        .aria_label("功能模块模式")
-                                        .tooltip("功能模块模式");
-                                    if modules_btn.clicked() {
-                                        action = Some(SidebarAction::SetMode(SidebarMode::Modules));
-                                    }
-                                });
-                        });
+                                let modules_active = app.sidebar_mode == SidebarMode::Modules;
+                                ui.row()
+                                    .rounded(5)
+                                    .when(modules_active, |r| {
+                                        r.bg(t.background).border(1.0, border)
+                                    })
+                                    .children(|ui| {
+                                        let modules_btn = ui
+                                            .button("功能模块模式")
+                                            .icon(IconName::Modules)
+                                            .icon_only()
+                                            .small()
+                                            .ghost()
+                                            .aria_label("功能模块模式")
+                                            .tooltip("功能模块模式");
+                                        if modules_btn.clicked() {
+                                            action =
+                                                Some(SidebarAction::SetMode(SidebarMode::Modules));
+                                        }
+                                    });
+                            });
+                    });
                 });
 
-            // Project header row (Winc-aligned): [FS] Project ▾  +📄  +📁  ···
+            // Project header row (Winc-aligned): [FS] aligns directly under red traffic light (pl=14)
             let ws_name = app
                 .workspace
                 .as_ref()
@@ -181,13 +185,14 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             let (_, header_resp) = ui
                 .row()
                 .w_fill()
-                .h(30)
-                .px(10)
-                .gap(4)
+                .h(28)
+                .pl(14)
+                .pr(8)
+                .gap(5)
                 .items_center()
                 .children_with_response(|ui| {
                     ui.row()
-                        .size(18, 18)
+                        .size(19, 19)
                         .center()
                         .rounded(5)
                         .bg(t.accent)
@@ -238,94 +243,102 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             });
                         });
 
-                    let new_btn = ui
-                        .button("新建 Repeater 请求")
-                        .icon(IconName::FilePlus)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .aria_label("新建 Repeater 请求")
-                        .tooltip("新建 Repeater 请求 (Mod+N)");
-                    if new_btn.clicked() {
-                        action = Some(SidebarAction::NewRepeater);
-                    }
-
-                    if let Some(root) = ws_root.as_ref() {
-                        let new_dir_btn = ui
-                            .button("新建文件夹")
-                            .icon(IconName::FolderPlus)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .aria_label("新建文件夹")
-                            .tooltip("在工作区根目录新建文件夹");
-                        if new_dir_btn.clicked() {
-                            action = Some(SidebarAction::PromptNewFolder {
-                                parent_dir: root.clone(),
-                            });
-                        }
-                    }
-
-                    let more_btn = ui
-                        .button("工作区操作")
-                        .icon(IconName::More)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .aria_label("工作区操作")
-                        .tooltip("更多工作区操作")
-                        .response();
-                    ui.dropdown_menu(&more_btn).children(|ui| {
-                        if let Some(root) = ws_root.as_ref() {
-                            if ui.menu_item("在根目录新建文件").icon(IconName::FilePlus).clicked() {
-                                action = Some(SidebarAction::PromptNewFile {
-                                    parent_dir: root.clone(),
-                                    is_http: false,
-                                });
+                    with_chrome_icons(ui, |ui| {
+                        ui.row().gap(2).items_center().children(|ui| {
+                            let new_btn = ui
+                                .button("新建 Repeater 请求")
+                                .icon(IconName::FilePlus)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("新建 Repeater 请求")
+                                .tooltip("新建 Repeater 请求 (Mod+N)");
+                            if new_btn.clicked() {
+                                action = Some(SidebarAction::NewRepeater);
                             }
-                            if ui
-                                .menu_item("在根目录新建文件夹")
-                                .icon(IconName::FolderPlus)
-                                .clicked()
-                            {
-                                action = Some(SidebarAction::PromptNewFolder {
-                                    parent_dir: root.clone(),
-                                });
+
+                            if let Some(root) = ws_root.as_ref() {
+                                let new_dir_btn = ui
+                                    .button("新建文件夹")
+                                    .icon(IconName::FolderPlus)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label("新建文件夹")
+                                    .tooltip("在工作区根目录新建文件夹");
+                                if new_dir_btn.clicked() {
+                                    action = Some(SidebarAction::PromptNewFolder {
+                                        parent_dir: root.clone(),
+                                    });
+                                }
                             }
-                            if has_clipboard
-                                && ui
-                                    .menu_item("粘贴到根目录")
-                                    .icon(IconName::Clipboard)
+
+                            let more_btn = ui
+                                .button("工作区操作")
+                                .icon(IconName::More)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("工作区操作")
+                                .tooltip("更多工作区操作")
+                                .response();
+                            ui.dropdown_menu(&more_btn).children(|ui| {
+                                if let Some(root) = ws_root.as_ref() {
+                                    if ui
+                                        .menu_item("在根目录新建文件")
+                                        .icon(IconName::FilePlus)
+                                        .clicked()
+                                    {
+                                        action = Some(SidebarAction::PromptNewFile {
+                                            parent_dir: root.clone(),
+                                            is_http: false,
+                                        });
+                                    }
+                                    if ui
+                                        .menu_item("在根目录新建文件夹")
+                                        .icon(IconName::FolderPlus)
+                                        .clicked()
+                                    {
+                                        action = Some(SidebarAction::PromptNewFolder {
+                                            parent_dir: root.clone(),
+                                        });
+                                    }
+                                    if has_clipboard
+                                        && ui
+                                            .menu_item("粘贴到根目录")
+                                            .icon(IconName::Clipboard)
+                                            .clicked()
+                                    {
+                                        action = Some(SidebarAction::PasteInto {
+                                            dest_dir: root.clone(),
+                                        });
+                                    }
+                                    ui.menu_separator();
+                                }
+                                if ui
+                                    .menu_item("刷新文件树")
+                                    .icon(IconName::Refresh)
                                     .clicked()
-                            {
-                                action = Some(SidebarAction::PasteInto {
-                                    dest_dir: root.clone(),
-                                });
-                            }
-                            ui.menu_separator();
-                        }
-                        if ui
-                            .menu_item("刷新文件树")
-                            .icon(IconName::Refresh)
-                            .clicked()
-                        {
-                            action = Some(SidebarAction::RefreshTree);
-                        }
-                        ui.menu_separator();
-                        if ui
-                            .menu_item("导出 CA 证书 (PEM)")
-                            .icon(IconName::Shield)
-                            .clicked()
-                        {
-                            action = Some(SidebarAction::ExportCa(CaExportFormat::Pem));
-                        }
-                        if ui
-                            .menu_item("导出 CA 证书 (DER)")
-                            .icon(IconName::ShieldCheck)
-                            .clicked()
-                        {
-                            action = Some(SidebarAction::ExportCa(CaExportFormat::Der));
-                        }
+                                {
+                                    action = Some(SidebarAction::RefreshTree);
+                                }
+                                ui.menu_separator();
+                                if ui
+                                    .menu_item("导出 CA 证书 (PEM)")
+                                    .icon(IconName::Shield)
+                                    .clicked()
+                                {
+                                    action = Some(SidebarAction::ExportCa(CaExportFormat::Pem));
+                                }
+                                if ui
+                                    .menu_item("导出 CA 证书 (DER)")
+                                    .icon(IconName::ShieldCheck)
+                                    .clicked()
+                                {
+                                    action = Some(SidebarAction::ExportCa(CaExportFormat::Der));
+                                }
+                            });
+                        });
                     });
                 });
 
