@@ -628,12 +628,16 @@ pub async fn read_raw_response<R: AsyncBufRead + Unpin>(
     ))
 }
 
+/// Splits a raw HTTP message into borrowed head (without trailing blank line) and body slices.
+pub fn split_head_and_body(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (head_end, body_start) = find_header_end(raw, 0)?;
+    Some((&raw[..head_end], &raw[body_start..]))
+}
+
 /// Splits a raw HTTP message into exact head bytes (without trailing blank line) and body bytes.
 pub fn parse_raw_head_bytes(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>), WireError> {
-    let Some((head_end, body_start)) = find_header_end(raw, 0) else {
-        return Err(WireError::MissingHeaderTerminator);
-    };
-    Ok((raw[..head_end].to_vec(), raw[body_start..].to_vec()))
+    let (head, body) = split_head_and_body(raw).ok_or(WireError::MissingHeaderTerminator)?;
+    Ok((head.to_vec(), body.to_vec()))
 }
 
 /// Normalizes header line endings to CRLF and updates `Content-Length` without reordering or
@@ -762,23 +766,83 @@ fn read_capped<R: Read>(mut reader: R) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decompresses `body` according to `Content-Encoding` (`gzip`, `x-gzip`, `deflate`, `br`).
-///
-/// Returns `None` if no decompression applies or if decompression fails.
-pub fn decompress_body(body: &[u8], content_encoding: Option<&str>) -> Option<Vec<u8>> {
+fn read_prefix<R: Read>(mut reader: R, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    while out.len() < max_bytes {
+        let want = buf.len().min(max_bytes - out.len());
+        let n = reader.read(&mut buf[..want]).ok()?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Some(out)
+}
+
+fn build_decoder_chain<'a>(
+    body: &'a [u8],
+    encodings: &[String],
+    use_raw_deflate: bool,
+) -> Option<Box<dyn Read + 'a>> {
+    let mut reader: Box<dyn Read + 'a> = Box::new(Cursor::new(body));
+    for enc in encodings.iter().rev() {
+        reader = match enc.as_str() {
+            "gzip" | "x-gzip" => Box::new(GzDecoder::new(reader)),
+            "deflate" if use_raw_deflate => Box::new(DeflateDecoder::new(reader)),
+            "deflate" => Box::new(ZlibDecoder::new(reader)),
+            "br" => Box::new(brotli::Decompressor::new(reader, 4096)),
+            _ => return None,
+        };
+    }
+    Some(reader)
+}
+
+fn parse_content_encodings(content_encoding: Option<&str>) -> Option<Vec<String>> {
     let encoding_header = content_encoding?.trim();
     if encoding_header.is_empty() {
         return None;
     }
-
     let encodings: Vec<String> = encoding_header
         .split(',')
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && s != "identity")
         .collect();
     if encodings.is_empty() {
-        return None;
+        None
+    } else {
+        Some(encodings)
     }
+}
+
+/// Decompresses up to the first `max_bytes` bytes of `body` according to `Content-Encoding`
+/// (`gzip`, `x-gzip`, `deflate`, `br`), stopping cleanly at `max_bytes` instead of failing or
+/// allocating beyond the limit.
+///
+/// Returns `None` if no decompression applies, an encoding is unsupported, or decoding fails.
+pub fn decompress_body_prefix(
+    body: &[u8],
+    content_encoding: Option<&str>,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let encodings = parse_content_encodings(content_encoding)?;
+    let has_deflate = encodings.iter().any(|e| e == "deflate");
+
+    let primary = build_decoder_chain(body, &encodings, false)
+        .and_then(|reader| read_prefix(reader, max_bytes));
+    if primary.is_some() || !has_deflate {
+        return primary;
+    }
+
+    build_decoder_chain(body, &encodings, true)
+        .and_then(|reader| read_prefix(reader, max_bytes))
+}
+
+/// Decompresses `body` according to `Content-Encoding` (`gzip`, `x-gzip`, `deflate`, `br`).
+///
+/// Returns `None` if no decompression applies or if decompression fails.
+pub fn decompress_body(body: &[u8], content_encoding: Option<&str>) -> Option<Vec<u8>> {
+    let encodings = parse_content_encodings(content_encoding)?;
 
     let mut current = body.to_vec();
     for enc in encodings.into_iter().rev() {
@@ -1338,5 +1402,55 @@ mod tests {
             ..req
         };
         assert!(to_curl_command(&target, &safe_hyphen).contains("-X M-SEARCH "));
+    }
+
+    #[test]
+    fn split_head_and_body_returns_borrowed_slices() {
+        let crlf = b"HTTP/1.1 200 OK\r\nHost: a.test\r\n\r\nbody-data";
+        let (head, body) = split_head_and_body(crlf).expect("CRLF split");
+        assert_eq!(head, b"HTTP/1.1 200 OK\r\nHost: a.test");
+        assert_eq!(body, b"body-data");
+        assert_eq!(head.as_ptr(), crlf.as_ptr());
+        assert_eq!(body.as_ptr(), unsafe { crlf.as_ptr().add(33) });
+
+        let lf = b"GET / HTTP/1.1\nHost: a.test\n\nhello";
+        let (head, body) = split_head_and_body(lf).expect("LF split");
+        assert_eq!(head, b"GET / HTTP/1.1\nHost: a.test");
+        assert_eq!(body, b"hello");
+
+        let cr_lf_lf = b"GET / HTTP/1.1\r\n\n";
+        let (head, body) = split_head_and_body(cr_lf_lf).expect("CRLF+LF split");
+        assert_eq!(head, b"GET / HTTP/1.1");
+        assert!(body.is_empty());
+
+        assert!(split_head_and_body(b"GET / HTTP/1.1\r\nHost: a.test").is_none());
+    }
+
+    #[test]
+    fn decompress_body_prefix_stops_cleanly_at_limit() {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(b"0123456789abcdef_trailing_data")
+            .expect("gzip write");
+        let gz = encoder.finish().expect("gzip finish");
+
+        let prefix = decompress_body_prefix(&gz, Some("gzip"), 16).expect("gzip prefix");
+        assert_eq!(prefix, b"0123456789abcdef");
+
+        let empty = decompress_body_prefix(&gz, Some("gzip"), 0).expect("zero prefix");
+        assert!(empty.is_empty());
+
+        assert!(decompress_body_prefix(&gz, Some("zstd"), 16).is_none());
+        assert!(decompress_body_prefix(b"not-gzip", Some("gzip"), 16).is_none());
+
+        // Raw deflate fallback works with prefix streaming too.
+        let mut raw_deflate = flate2::write::DeflateEncoder::new(Vec::new(), Compression::default());
+        raw_deflate
+            .write_all(b"deflate_prefix_and_more")
+            .expect("deflate write");
+        let deflated = raw_deflate.finish().expect("deflate finish");
+        let def_prefix =
+            decompress_body_prefix(&deflated, Some("deflate"), 14).expect("deflate prefix");
+        assert_eq!(def_prefix, b"deflate_prefix");
     }
 }

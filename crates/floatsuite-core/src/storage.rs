@@ -10,7 +10,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use thiserror::Error;
 
-use crate::http_wire::{MAX_CAPTURE_BODY_BYTES, decompress_body, parse_raw_head_bytes};
+use crate::http_wire::{MAX_CAPTURE_BODY_BYTES, decompress_body_prefix, split_head_and_body};
 
 /// Maximum decompressed payload size indexed for full-text substring search (2 MiB).
 pub const MAX_SEARCH_DECOMPRESS_BYTES: usize = 2 * 1024 * 1024;
@@ -448,13 +448,6 @@ fn is_static_asset_path(path: &str) -> bool {
         .any(|ext| clean.ends_with(ext))
 }
 
-fn split_head_and_body(raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    match parse_raw_head_bytes(raw) {
-        Ok((head, body)) => (head, body),
-        Err(_) => (Vec::new(), raw.to_vec()),
-    }
-}
-
 fn extract_header_value(head: &[u8], header_name: &str) -> Option<String> {
     let head_str = std::str::from_utf8(head).ok()?;
     for line in head_str.lines() {
@@ -477,11 +470,11 @@ fn append_capped_text(out: &mut String, bytes: &[u8]) {
 }
 
 fn build_request_search_text(request_raw: &[u8]) -> String {
-    let (head, body) = split_head_and_body(request_raw);
-    let mut out = String::from_utf8_lossy(&head).into_owned();
-    let content_type = extract_header_value(&head, "content-type");
+    let (head, body) = split_head_and_body(request_raw).unwrap_or((&[], request_raw));
+    let mut out = String::from_utf8_lossy(head).into_owned();
+    let content_type = extract_header_value(head, "content-type");
     if !body.is_empty() && content_type.as_deref().is_none_or(is_text_like_mime) {
-        append_capped_text(&mut out, &body);
+        append_capped_text(&mut out, body);
     }
     out.to_lowercase()
 }
@@ -491,17 +484,17 @@ fn build_response_search_text(
     mime_type: &str,
     content_encoding: Option<&str>,
 ) -> String {
-    let (head, body) = split_head_and_body(response_raw);
-    let mut out = String::from_utf8_lossy(&head).into_owned();
+    let (head, body) = split_head_and_body(response_raw).unwrap_or((&[], response_raw));
+    let mut out = String::from_utf8_lossy(head).into_owned();
     if !body.is_empty() && is_text_like_mime(mime_type) {
         if has_non_identity_encoding(content_encoding) {
-            if body.len() <= MAX_SEARCH_DECOMPRESS_BYTES
-                && let Some(decompressed) = decompress_body(&body, content_encoding)
+            if let Some(decompressed) =
+                decompress_body_prefix(body, content_encoding, MAX_SEARCH_DECOMPRESS_BYTES)
             {
                 append_capped_text(&mut out, &decompressed);
             }
         } else {
-            append_capped_text(&mut out, &body);
+            append_capped_text(&mut out, body);
         }
     }
     out.to_lowercase()
@@ -825,6 +818,54 @@ mod tests {
             )
             .expect("query suffix");
         assert!(suffix_hits.is_empty());
+
+        // Gzip expanding past 32 MiB (decompress_body's full cap) still indexes its first 2 MiB.
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder
+            .write_all(br#"{"head":"prefix_33mib_ok","pad":""#)
+            .expect("gz head");
+        let chunk = vec![b'z'; 64 * 1024];
+        for _ in 0..((33 * 1024 * 1024) / chunk.len()) {
+            encoder.write_all(&chunk).expect("gz chunk");
+        }
+        encoder
+            .write_all(br#"","tail":"suffix_33mib_skipped"}"#)
+            .expect("gz tail");
+        let bomb_gz = encoder.finish().expect("gz finish");
+
+        let mut bomb_raw =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n\r\n"
+                .to_vec();
+        bomb_raw.extend_from_slice(&bomb_gz);
+        let mut bomb_entry = sample_entry("GET", "/v1/huge-gz", 200);
+        bomb_entry.response_raw = bomb_raw;
+        bomb_entry.response_content_encoding = Some("gzip".to_string());
+        let bomb_summary = store.insert(bomb_entry).expect("insert huge gz");
+
+        let bomb_prefix_hits = store
+            .query_summaries(
+                &HistoryFilter {
+                    search: "prefix_33mib_ok".to_string(),
+                    search_payload: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("query huge gz prefix");
+        assert_eq!(bomb_prefix_hits.len(), 1);
+        assert_eq!(bomb_prefix_hits[0].id, bomb_summary.id);
+
+        let bomb_suffix_hits = store
+            .query_summaries(
+                &HistoryFilter {
+                    search: "suffix_33mib_skipped".to_string(),
+                    search_payload: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("query huge gz suffix");
+        assert!(bomb_suffix_hits.is_empty());
     }
 
     #[test]
