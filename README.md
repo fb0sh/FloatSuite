@@ -12,8 +12,11 @@
   - 极简浅色默认主题（支持一键切换深色），低饱和可折叠左侧栏（文件树 / 功能模块切换 + 项目选择器 + 底部 Proxy 状态卡）。
   - 右侧统一多 Tab 区域：`History`、`Proxy`、多个 `Repeater`（`.http`）、普通文本文件与 `Terminal` 均作为一等 Tab 打开；同时支持可拖拽缩放的底部终端抽屉与极简状态栏。
 - **基于文件夹的项目模型**
-  - 打开任意本地目录即进入工作区：抓包历史存入 `<workspace>/.floatsuite/history.db`（SQLite WAL 模式），重开项目完整保留。
-  - Repeater 请求直接以纯文本 `.http` 文件存放在 `<workspace>/repeater/`，可在左侧文件树点击打开、Git 版本控制或直接在终端脚本中读写；遇到非 UTF-8 二进制请求体时自动通过 `# @body-encoding base64` 无损保存。
+  - 打开任意本地目录即进入工作区，**FloatSuite 产生的全部数据都集中落在目标文件夹的 `.floatsuite/` 目录内**（不污染你的项目根目录）：
+    - `<workspace>/.floatsuite/history.db`：SQLite WAL 抓包历史库，重开项目完整保留。
+    - `<workspace>/.floatsuite/repeater/*.http`：纯文本 Repeater 请求文件（遇到非 UTF-8 二进制 Body 自动以 `# @body-encoding base64` 无损保存）。
+    - `<workspace>/.floatsuite/config.toml`：工作区代理与配置。
+  - 左侧目录树上部默认展开 `.floatsuite`（点击 `history.db` 打开 History、点击 `.http` 打开 Repeater），下方以细横线分隔展示项目自身的文件夹与文件（Winc 风格）。
 - **HTTP/1.1 + HTTPS MITM Proxy**
   - 全局共享本地 Root CA（首次运行自动生成，支持一键导出 PEM/DER 证书），按域名/IP 动态签发带 X.509 AKI 的叶证书并 LRU 缓存。
   - 实时 **Intercept（拦截）** FIFO 队列：支持查看/修改原始请求后 `Forward`、`Drop`、`Forward All`、`发送到 Repeater` 与 `Auto Content-Length` 开关；关闭 Intercept 时自动放行队列中全部请求。

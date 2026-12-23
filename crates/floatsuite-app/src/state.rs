@@ -631,6 +631,7 @@ pub fn build_theme(mode: ThemeMode) -> Theme {
 /// Root `cpui::App` hosting the Winc-style FloatSuite workbench.
 pub struct FloatSuiteApp {
     pub workspace: Option<Workspace>,
+    pub floatsuite_tree: Vec<FileTreeNode>,
     pub file_tree: Vec<FileTreeNode>,
     pub http_files_cache: Vec<PathBuf>,
     pub tree_selected: Option<PathBuf>,
@@ -716,6 +717,7 @@ impl FloatSuiteApp {
         let ca_cert_display = backend.ca_cert_path().display().to_string();
         Self {
             workspace: None,
+            floatsuite_tree: Vec::new(),
             file_tree: Vec::new(),
             http_files_cache: Vec::new(),
             tree_selected: None,
@@ -759,7 +761,12 @@ impl FloatSuiteApp {
             .scan_tree()
             .map_err(|err| format!("扫描文件树失败: {err}"))?;
         self.backend.open_workspace_store(&ws)?;
+        let fs_tree = ws
+            .scan_floatsuite_tree()
+            .map_err(|err| format!("扫描 .floatsuite 目录失败: {err}"))?;
         let mut expanded = BTreeSet::new();
+        expanded.insert(ws.floatsuite_dir());
+        expanded.insert(ws.repeater_dir());
         for node in &tree {
             if node.is_dir && node.name.eq_ignore_ascii_case("repeater") {
                 expanded.insert(node.path.clone());
@@ -792,6 +799,7 @@ impl FloatSuiteApp {
         self.bottom_terminal_open = false;
 
         self.workspace = Some(ws);
+        self.floatsuite_tree = fs_tree;
         self.file_tree = tree;
         self.rebuild_http_files_cache();
         self.tree_selected = None;
@@ -806,14 +814,18 @@ impl FloatSuiteApp {
 
     fn rebuild_http_files_cache(&mut self) {
         self.http_files_cache.clear();
+        collect_http_files_into(&self.floatsuite_tree, &mut self.http_files_cache);
         collect_http_files_into(&self.file_tree, &mut self.http_files_cache);
     }
 
-    /// Rescans the workspace directory tree on demand.
+    /// Rescans both `.floatsuite` and the workspace directory tree on demand.
     pub fn refresh_file_tree(&mut self) {
         let Some(ws) = &self.workspace else {
             return;
         };
+        if let Ok(fs_tree) = ws.scan_floatsuite_tree() {
+            self.floatsuite_tree = fs_tree;
+        }
         match ws.scan_tree() {
             Ok(tree) => {
                 self.file_tree = tree;
@@ -873,7 +885,18 @@ impl FloatSuiteApp {
     }
 
     /// Opens a workspace file: `.http` files open as Repeater tabs, all others as File tabs.
+    /// Opens a path from the sidebar tree (`.floatsuite/history.db` -> History, `.http` -> Repeater,
+    /// other files -> plain File editor).
     pub fn open_path(&mut self, path: PathBuf) {
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| ws.history_db_path() == path)
+        {
+            self.tree_selected = Some(path);
+            self.open_history_tab();
+            return;
+        }
         let is_http = path
             .extension()
             .and_then(|e| e.to_str())
@@ -967,8 +990,10 @@ impl FloatSuiteApp {
         if let Some(ws) = &self.workspace
             && let Ok(path) = ws.create_repeater_file("request", &doc)
         {
-            let repeater_dir = ws.root.join("repeater");
+            let fs_dir = ws.floatsuite_dir();
+            let repeater_dir = ws.repeater_dir();
             self.refresh_file_tree();
+            self.tree_expanded.insert(fs_dir);
             self.tree_expanded.insert(repeater_dir);
             self.open_repeater_file(path);
             return;
@@ -1554,8 +1579,10 @@ impl FloatSuiteApp {
         if let Some(ws) = &self.workspace {
             match ws.create_repeater_file(&slug, &doc) {
                 Ok(created_path) => {
-                    let repeater_dir = ws.root.join("repeater");
+                    let fs_dir = ws.floatsuite_dir();
+                    let repeater_dir = ws.repeater_dir();
                     self.refresh_file_tree();
+                    self.tree_expanded.insert(fs_dir);
                     self.tree_expanded.insert(repeater_dir);
                     self.open_repeater_file(created_path);
                     self.status_message = Some("已发送到 Repeater".to_owned());

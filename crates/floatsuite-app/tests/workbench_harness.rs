@@ -19,7 +19,7 @@ fn welcome_screen_shows_when_no_workspace_open() {
 #[test]
 fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
     let dir = tempfile::tempdir().expect("create temp workspace");
-    let repeater_dir = dir.path().join("repeater");
+    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
     fs::create_dir_all(&repeater_dir).expect("create repeater dir");
     let http_path = repeater_dir.join("login.http");
     fs::write(
@@ -296,7 +296,7 @@ fn history_filter_inspect_and_send_to_repeater_creates_http_file() {
 
     // Send to Repeater -> creates .http file in <workspace>/repeater/ and switches tab
     h.click(Role::Button, "发送到 Repeater");
-    let repeater_dir = dir.path().join("repeater");
+    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
     let created: Vec<_> = fs::read_dir(&repeater_dir)
         .expect("repeater dir exists")
         .filter_map(Result::ok)
@@ -524,7 +524,7 @@ fn repeater_sends_request_to_local_mock_server_and_steps_session_history() {
     });
 
     let dir = tempfile::tempdir().expect("create temp workspace");
-    let repeater_dir = dir.path().join("repeater");
+    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
     fs::create_dir_all(&repeater_dir).expect("create repeater dir");
     let http_path = repeater_dir.join("test.http");
     fs::write(
@@ -620,7 +620,7 @@ fn unreadable_file_shows_banner_and_repeater_rejects_invalid_port_in_ui() {
     let original = vec![0xFF, 0xFE, 0x00, 0x80];
     fs::write(&bin_path, &original).expect("write binary file");
 
-    let repeater_dir = dir.path().join("repeater");
+    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
     fs::create_dir_all(&repeater_dir).expect("create repeater dir");
     let http_path = repeater_dir.join("bad-port.http");
     fs::write(
@@ -1019,6 +1019,50 @@ fn save_harness_png(h: &Harness<FloatSuiteApp>, path: &std::path::Path) {
 }
 
 #[test]
+fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_db() {
+    use floatsuite_app::{ThemeMode, build_theme};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join("src")).expect("create src");
+    fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+    fs::write(dir.path().join("README.md"), "# Demo\n").expect("write readme");
+
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1280, 800)
+            .theme(build_theme(ThemeMode::Light)),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // `.floatsuite` and `.floatsuite/repeater` are expanded by default at the top of the sidebar.
+    assert!(h.find(Role::TreeItem, ".floatsuite").is_some());
+    assert!(h.find(Role::TreeItem, "repeater").is_some());
+    assert!(h.find(Role::TreeItem, "history.db").is_some());
+    assert!(h.find(Role::TreeItem, "config.toml").is_some());
+    // Project files appear below the horizontal divider, with zero top-level `repeater/` pollution.
+    assert!(h.find(Role::TreeItem, "README.md").is_some());
+    assert!(!dir.path().join("repeater").exists());
+
+    // Creating a new Repeater request writes into `.floatsuite/repeater/` and switches active tab.
+    h.click(Role::Button, "新建 Repeater 请求");
+    assert!(!dir.path().join("repeater").exists());
+    let created_count = fs::read_dir(dir.path().join(".floatsuite/repeater"))
+        .expect("read .floatsuite/repeater")
+        .count();
+    assert_eq!(created_count, 1);
+
+    // Clicking `history.db` inside `.floatsuite` switches cleanly to the History tab instead of a binary editor.
+    h.click(Role::TreeItem, "history.db");
+    let active_kind = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind);
+    assert_eq!(active_kind, Some(floatsuite_app::TabKind::History));
+    assert!(h.app.files.is_empty());
+}
+
+#[test]
 #[ignore]
 fn capture_visual_screenshots() {
     use floatsuite_app::{RepeaterHistoryItem, ThemeMode, build_theme};
@@ -1031,7 +1075,7 @@ fn capture_visual_screenshots() {
     fs::create_dir_all(&out_dir).expect("create capture dir");
 
     let dir = tempfile::tempdir().expect("temp workspace");
-    let repeater_dir = dir.path().join("repeater");
+    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
     fs::create_dir_all(&repeater_dir).expect("create repeater dir");
     fs::write(
         repeater_dir.join("login.http"),

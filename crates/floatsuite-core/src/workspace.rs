@@ -82,14 +82,14 @@ pub enum WorkspaceError {
 
 impl Workspace {
     /// Opens an existing folder as a FloatSuite workspace, creating `.floatsuite/config.toml`
-    /// if it does not yet exist.
+    /// and `.floatsuite/repeater/` if they do not yet exist.
     pub fn open(root: PathBuf) -> Result<Self, WorkspaceError> {
         if !root.is_dir() {
             return Err(WorkspaceError::NotADirectory(root));
         }
 
         let meta_dir = root.join(WORKSPACE_META_DIR);
-        fs::create_dir_all(&meta_dir)?;
+        fs::create_dir_all(meta_dir.join(REPEATER_DIR))?;
 
         let config_path = meta_dir.join(CONFIG_FILENAME);
         let config = if config_path.is_file() {
@@ -111,18 +111,45 @@ impl Workspace {
         Ok(Self { root, name, config })
     }
 
+    /// Returns the path to `<root>/.floatsuite`.
+    pub fn floatsuite_dir(&self) -> PathBuf {
+        self.root.join(WORKSPACE_META_DIR)
+    }
+
+    /// Returns the path to `<root>/.floatsuite/repeater`.
+    pub fn repeater_dir(&self) -> PathBuf {
+        self.floatsuite_dir().join(REPEATER_DIR)
+    }
+
     /// Returns the path to `<root>/.floatsuite/history.db`.
     pub fn history_db_path(&self) -> PathBuf {
-        self.root.join(WORKSPACE_META_DIR).join(HISTORY_DB_FILENAME)
+        self.floatsuite_dir().join(HISTORY_DB_FILENAME)
     }
 
     /// Persists `self.config` to `<root>/.floatsuite/config.toml` atomically.
     pub fn save_config(&self) -> Result<(), WorkspaceError> {
-        let meta_dir = self.root.join(WORKSPACE_META_DIR);
+        let meta_dir = self.floatsuite_dir();
         fs::create_dir_all(&meta_dir)?;
         let serialized = toml::to_string_pretty(&self.config)?;
         atomic_write(&meta_dir.join(CONFIG_FILENAME), serialized.as_bytes())?;
         Ok(())
+    }
+
+    /// Recursively scans `<root>/.floatsuite` as a single root node for the top sidebar section,
+    /// hiding transient SQLite WAL/SHM/journal and atomic-write temp files.
+    pub fn scan_floatsuite_tree(&self) -> Result<Vec<FileTreeNode>, WorkspaceError> {
+        let meta_dir = self.floatsuite_dir();
+        if !meta_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let children = scan_floatsuite_dir_recursive(&meta_dir)?;
+        Ok(vec![FileTreeNode {
+            name: WORKSPACE_META_DIR.to_string(),
+            path: meta_dir,
+            is_dir: true,
+            is_http_file: false,
+            children,
+        }])
     }
 
     /// Recursively scans the workspace directory tree, excluding build/VCS/internal folders.
@@ -130,13 +157,13 @@ impl Workspace {
         scan_dir_recursive(&self.root)
     }
 
-    /// Writes `doc` to a unique sequential `.http` file under `<root>/repeater/`.
+    /// Writes `doc` to a unique sequential `.http` file under `<root>/.floatsuite/repeater/`.
     pub fn create_repeater_file(
         &self,
         suggested_slug: &str,
         doc: &HttpFileDoc,
     ) -> Result<PathBuf, WorkspaceError> {
-        let repeater_dir = self.root.join(REPEATER_DIR);
+        let repeater_dir = self.repeater_dir();
         fs::create_dir_all(&repeater_dir)?;
 
         let slug = sanitize_slug(suggested_slug);
@@ -214,6 +241,60 @@ fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
     a.bytes()
         .map(|c| c.to_ascii_lowercase())
         .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+fn is_transient_meta_file(name: &str) -> bool {
+    name.ends_with("-wal")
+        || name.ends_with("-shm")
+        || name.ends_with("-journal")
+        || name.contains(".tmp.")
+}
+
+fn scan_floatsuite_dir_recursive(dir: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
+    let mut nodes = Vec::new();
+
+    for entry in fs::read_dir(dir)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_transient_meta_file(&name) {
+            continue;
+        }
+
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = file_type.is_dir();
+        let is_http_file = !is_dir
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("http"));
+        let children = if is_dir {
+            scan_floatsuite_dir_recursive(&path).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        nodes.push(FileTreeNode {
+            name,
+            path,
+            is_dir,
+            is_http_file,
+            children,
+        });
+    }
+
+    nodes.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| cmp_ascii_ci(&a.name, &b.name))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    Ok(nodes)
 }
 
 fn scan_dir_recursive(dir: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
@@ -362,8 +443,14 @@ mod tests {
             .create_repeater_file("POST-v1-login", &doc)
             .expect("create second repeater file");
         assert_ne!(p1, p2);
-        assert_eq!(p1.parent(), Some(dir.path().join("repeater").as_path()));
-        assert_eq!(p2.parent(), Some(dir.path().join("repeater").as_path()));
+        assert_eq!(
+            p1.parent(),
+            Some(dir.path().join(".floatsuite/repeater").as_path())
+        );
+        assert_eq!(
+            p2.parent(),
+            Some(dir.path().join(".floatsuite/repeater").as_path())
+        );
         assert!(p1.file_name().unwrap().to_string_lossy().ends_with("POST-v1-login.http"));
         assert!(p2.file_name().unwrap().to_string_lossy().ends_with("POST-v1-login.http"));
 
@@ -371,11 +458,25 @@ mod tests {
             .expect("parse generated .http");
         assert_eq!(reloaded, doc);
 
-        // Tree sorts directories before files.
+        // Project root stays clean (no top-level `repeater/` created outside `.floatsuite`).
         let updated_tree = ws.scan_tree().expect("rescan tree");
-        assert!(updated_tree[0].is_dir);
-        assert_eq!(updated_tree[0].name, "repeater");
-        assert_eq!(updated_tree[0].children.len(), 2);
+        let project_names: Vec<&str> = updated_tree.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(project_names, vec!["notes.md", "probe.HTTP"]);
+
+        // `.floatsuite` tree exposes `repeater/` (with both `.http` files) and `config.toml`,
+        // skipping SQLite WAL/SHM transient files.
+        std::fs::write(dir.path().join(".floatsuite/history.db-wal"), "").expect("wal");
+        std::fs::write(dir.path().join(".floatsuite/history.db-shm"), "").expect("shm");
+        let fs_tree = ws.scan_floatsuite_tree().expect("scan floatsuite tree");
+        assert_eq!(fs_tree.len(), 1);
+        assert_eq!(fs_tree[0].name, ".floatsuite");
+        let meta_names: Vec<&str> = fs_tree[0]
+            .children
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(meta_names, vec!["repeater", "config.toml"]);
+        assert_eq!(fs_tree[0].children[0].children.len(), 2);
 
         // RecentWorkspaces round-trip and deduplication.
         let cfg_dir = tempfile::tempdir().expect("cfg tempdir");
@@ -401,11 +502,15 @@ mod tests {
         let reopened = Workspace::open(dir.path().to_path_buf()).expect("reopen");
         assert_eq!(reopened.config, ws.config);
 
-        let meta_entries: Vec<String> = std::fs::read_dir(dir.path().join(WORKSPACE_META_DIR))
+        let mut meta_entries: Vec<String> = std::fs::read_dir(dir.path().join(WORKSPACE_META_DIR))
             .expect("read .floatsuite")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(meta_entries, vec![CONFIG_FILENAME.to_string()]);
+        meta_entries.sort();
+        assert_eq!(
+            meta_entries,
+            vec![CONFIG_FILENAME.to_string(), REPEATER_DIR.to_string()]
+        );
 
         let cfg_dir = tempfile::tempdir().expect("cfg tempdir");
         RecentWorkspaces::record_and_save(cfg_dir.path(), dir.path().to_path_buf())

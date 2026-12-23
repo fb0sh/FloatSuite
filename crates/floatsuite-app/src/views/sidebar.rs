@@ -241,18 +241,48 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             ui.scroll().w_fill().h_fill().px(6).py(4).children(|ui| {
                 match app.sidebar_mode {
                     SidebarMode::Files => {
-                        if app.file_tree.is_empty() {
-                            ui.column().w_fill().p(12).children(|ui| {
-                                ui.text("目录为空").text_sm().muted();
-                            });
-                        } else {
-                            let nodes = &app.file_tree;
-                            ui.tree(&mut app.tree_selected)
-                                .expanded(&mut app.tree_expanded)
-                                .children(|tree| {
-                                    render_tree_nodes(tree, nodes, &mut action);
+                        let history_db_path = app
+                            .workspace
+                            .as_ref()
+                            .map(|ws| ws.history_db_path());
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            if !app.floatsuite_tree.is_empty() {
+                                let fs_nodes = &app.floatsuite_tree;
+                                ui.key("floatsuite_meta_tree", |ui| {
+                                    ui.tree(&mut app.tree_selected)
+                                        .expanded(&mut app.tree_expanded)
+                                        .children(|tree| {
+                                            render_tree_nodes(
+                                                tree,
+                                                fs_nodes,
+                                                history_db_path.as_deref(),
+                                                &mut action,
+                                            );
+                                        });
                                 });
-                        }
+                                ui.separator();
+                            }
+
+                            if app.file_tree.is_empty() {
+                                ui.column().w_fill().px(8).py(6).children(|ui| {
+                                    ui.text("项目目录为空").text_sm().muted();
+                                });
+                            } else {
+                                let nodes = &app.file_tree;
+                                ui.key("project_files_tree", |ui| {
+                                    ui.tree(&mut app.tree_selected)
+                                        .expanded(&mut app.tree_expanded)
+                                        .children(|tree| {
+                                            render_tree_nodes(
+                                                tree,
+                                                nodes,
+                                                history_db_path.as_deref(),
+                                                &mut action,
+                                            );
+                                        });
+                                });
+                            }
+                        });
                     }
                     SidebarMode::Modules => {
                         let queue_len = app.proxy.queue.len();
@@ -475,6 +505,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 fn render_tree_nodes(
     tree: &mut cpui::TreeUi<'_, '_, PathBuf>,
     nodes: &[FileTreeNode],
+    history_db_path: Option<&std::path::Path>,
     action: &mut Option<SidebarAction>,
 ) {
     for node in nodes {
@@ -482,10 +513,12 @@ fn render_tree_nodes(
             tree.item(node.path.clone(), format_args!("{}", node.name))
                 .icon(IconName::Folder)
                 .children(|child_tree| {
-                    render_tree_nodes(child_tree, &node.children, action);
+                    render_tree_nodes(child_tree, &node.children, history_db_path, action);
                 });
         } else {
-            let icon = if node.is_http_file {
+            let icon = if history_db_path == Some(node.path.as_path()) {
+                IconName::History
+            } else if node.is_http_file {
                 IconName::Send
             } else {
                 IconName::FileText
