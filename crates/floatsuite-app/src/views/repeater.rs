@@ -3,6 +3,7 @@
 use cpui::{IconName, Ui};
 use floatsuite_plugin::ActionTarget;
 
+use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{FloatSuiteApp, PayloadViewMode};
 use crate::views::status_tone;
 
@@ -376,8 +377,9 @@ pub fn show_repeater_view(
                             .h_fill()
                             .aria_label("Repeater 响应报文");
                     } else if !sending && !(rep.error_is_send && rep.error.is_some()) {
+                        let send_key = cmd_shortcut_label(ui, Cmd::SendRepeater);
                         ui.column().fill().center().children(|ui| {
-                            ui.empty("点击「发送」或按 Mod+Enter 重放请求");
+                            ui.empty(format_args!("点击「发送」或按 {send_key} 重放请求"));
                         });
                     }
                 });

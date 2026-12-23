@@ -24,7 +24,7 @@ use floatsuite_plugin::{
 use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent};
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
 
-use crate::actions::Cmd;
+use crate::actions::{Cmd, KeymapPreset, build_keymap_for};
 use crate::backend::{BackendBridge, BackendEvent};
 use crate::clipboard::Clipboard;
 use crate::views;
@@ -705,6 +705,9 @@ pub struct FloatSuiteApp {
     pub plugins: PluginsState,
     pub active_history_req_id: u64,
     pub theme_mode: ThemeMode,
+    pub keymap_preset: KeymapPreset,
+    keymap_needs_sync: bool,
+    pub terminal_focused: bool,
     pub status_message: Option<String>,
     pub pending_ca_export_format: Option<CaExportFormat>,
     pub ca_cert_display: String,
@@ -807,6 +810,9 @@ impl FloatSuiteApp {
             plugins: PluginsState::default(),
             active_history_req_id: 0,
             theme_mode: ThemeMode::Light,
+            keymap_preset: KeymapPreset::default(),
+            keymap_needs_sync: true,
+            terminal_focused: false,
             status_message: None,
             pending_ca_export_format: None,
             ca_cert_display,
@@ -852,6 +858,11 @@ impl FloatSuiteApp {
         self.backend
             .set_intercept_enabled(self.proxy.intercept_enabled);
         self.proxy.strict_upstream_tls = ws.config.strict_upstream_tls;
+        let loaded_preset = KeymapPreset::from_key(&ws.config.keymap_preset);
+        if self.keymap_preset != loaded_preset {
+            self.keymap_preset = loaded_preset;
+            self.keymap_needs_sync = true;
+        }
         self.proxy.queue.clear();
         self.proxy.clear_editor();
         self.proxy.last_error = None;
@@ -2730,16 +2741,64 @@ impl FloatSuiteApp {
     }
 
     /// Saves workspace config settings (`listen_addr`, `strict_upstream_tls`) only when changed.
+    /// Switches the active Winc-aligned keymap preset and persists it to workspace config.
+    pub fn set_keymap_preset(&mut self, preset: KeymapPreset) {
+        if self.keymap_preset == preset {
+            return;
+        }
+        self.keymap_preset = preset;
+        self.keymap_needs_sync = true;
+        self.persist_workspace_config();
+        self.status_message = Some(format!("已切换键位方案: {}", preset.title()));
+    }
+
+    /// Switches to the next tab in tab-bar order (wrapping around, matching Winc `NextTab`).
+    pub fn activate_next_tab(&mut self) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        let next_idx = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+            .map_or(0, |i| (i + 1) % self.tabs.len());
+        let id = self.tabs[next_idx].id;
+        self.activate_tab(id);
+    }
+
+    /// Switches to the previous tab in tab-bar order (wrapping around, matching Winc `PreviousTab`).
+    pub fn activate_prev_tab(&mut self) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        let prev_idx = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id))
+            .map_or(0, |i| if i == 0 { self.tabs.len() - 1 } else { i - 1 });
+        let id = self.tabs[prev_idx].id;
+        self.activate_tab(id);
+    }
+
+    /// Focuses the 0-based `index`-th tab if it exists (matching Winc `FocusTab1..9`).
+    pub fn focus_tab_number(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get(index) {
+            let id = tab.id;
+            self.activate_tab(id);
+        }
+    }
+
     pub fn persist_workspace_config(&mut self) {
         if let Some(ws) = &mut self.workspace {
             let trimmed = self.proxy.listen_addr_input.trim();
+            let preset_key = self.keymap_preset.as_key();
             if ws.config.listen_addr == trimmed
                 && ws.config.strict_upstream_tls == self.proxy.strict_upstream_tls
+                && ws.config.keymap_preset == preset_key
             {
                 return;
             }
             ws.config.listen_addr = trimmed.to_owned();
             ws.config.strict_upstream_tls = self.proxy.strict_upstream_tls;
+            ws.config.keymap_preset = preset_key.to_owned();
             if let Err(err) = ws.save_config() {
                 self.status_message = Some(format!("保存配置失败: {err}"));
             }
@@ -2748,8 +2807,20 @@ impl FloatSuiteApp {
 
     /// Handles global `Cmd` actions dispatched by shortcuts, menus, or buttons.
     pub fn handle_command(&mut self, cmd: Cmd, ui: &mut Ui<'_>) {
+        if let Some(idx) = cmd.focus_tab_index() {
+            self.focus_tab_number(idx);
+            return;
+        }
         match cmd {
             Cmd::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
+            Cmd::ShowSidebarFiles => {
+                self.sidebar_visible = true;
+                self.sidebar_mode = SidebarMode::Files;
+            }
+            Cmd::ShowSidebarModules => {
+                self.sidebar_visible = true;
+                self.sidebar_mode = SidebarMode::Modules;
+            }
             Cmd::ToggleBottomTerminal => self.toggle_bottom_terminal(),
             Cmd::SaveActiveTab => self.save_active_tab(),
             Cmd::CloseActiveTab => {
@@ -2757,6 +2828,17 @@ impl FloatSuiteApp {
                     self.close_tab(id);
                 }
             }
+            Cmd::NextTab => self.activate_next_tab(),
+            Cmd::PrevTab => self.activate_prev_tab(),
+            Cmd::FocusTab1
+            | Cmd::FocusTab2
+            | Cmd::FocusTab3
+            | Cmd::FocusTab4
+            | Cmd::FocusTab5
+            | Cmd::FocusTab6
+            | Cmd::FocusTab7
+            | Cmd::FocusTab8
+            | Cmd::FocusTab9 => {}
             Cmd::SendRepeater => self.send_active_repeater(),
             Cmd::ToggleIntercept => self.toggle_intercept(),
             Cmd::OpenFolder => {
@@ -3012,8 +3094,9 @@ impl App for FloatSuiteApp {
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.backend.set_waker(ui.waker());
-        if ui.keymap().keys(Cmd::ToggleSidebar).next().is_none() {
-            ui.set_keymap(crate::actions::build_keymap());
+        if self.keymap_needs_sync || ui.keymap().keys(Cmd::ToggleSidebar).next().is_none() {
+            ui.set_keymap(build_keymap_for(self.keymap_preset));
+            self.keymap_needs_sync = false;
         }
         views::show_workbench(self, ui);
     }

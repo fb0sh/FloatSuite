@@ -6,6 +6,7 @@ use floatsuite_terminal::{TerminalCell, TerminalColor};
 #[cfg(test)]
 use floatsuite_terminal::TerminalSnapshot;
 
+use crate::actions::Cmd;
 use crate::backend::BackendBridge;
 use crate::clipboard::Clipboard;
 use crate::state::TerminalTabState;
@@ -17,33 +18,42 @@ const FALLBACK_CHAR_W: f32 = 7.5;
 const SCROLL_PIXELS_PER_LINE: f32 = 20.0;
 const MAX_COALESCED_SPACES: usize = 4;
 
-/// Renders a terminal pane backed by `term.session`, returning `true` if the user requested restart.
+/// Interaction events reported by a rendered terminal pane.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TerminalPaneEvents {
+    pub respawn: bool,
+    pub close: bool,
+    pub new_terminal: bool,
+    pub focused: bool,
+}
+
+/// Renders a terminal pane backed by `term.session`.
 pub fn show_terminal_pane(
     term: &mut TerminalTabState,
     _backend: &BackendBridge,
     clipboard: &Clipboard,
     ui: &mut Ui<'_>,
-) -> bool {
-    let mut want_respawn = false;
+) -> TerminalPaneEvents {
+    let mut events = TerminalPaneEvents::default();
 
     if let Some(err) = term.error.as_deref() {
         ui.column().fill().center().gap(10).p(16).children(|ui| {
             ui.text(format_args!("{err}")).text_sm();
             if ui.button("重试").outline().small().clicked() {
-                want_respawn = true;
+                events.respawn = true;
             }
         });
-        return want_respawn;
+        return events;
     }
 
     let Some(session) = term.session.as_ref() else {
         ui.column().fill().center().gap(10).children(|ui| {
             ui.text("终端会话未启动").text_sm().muted();
             if ui.button("启动终端").outline().small().clicked() {
-                want_respawn = true;
+                events.respawn = true;
             }
         });
-        return want_respawn;
+        return events;
     };
 
     // Skip rebuilding `TerminalSnapshot` when the PTY revision has not advanced.
@@ -215,14 +225,14 @@ pub fn show_terminal_pane(
                         .outline()
                         .clicked()
                     {
-                        want_respawn = true;
+                        events.respawn = true;
                     }
                 });
         }
     });
 
     let Some(res) = canvas_res else {
-        return want_respawn;
+        return events;
     };
 
     // Resize PTY only when layout grid dimensions change.
@@ -259,7 +269,8 @@ pub fn show_terminal_pane(
     let mut copy_screen = false;
     let mut paste_clip = false;
 
-    // Handle keyboard / IME / copy-paste shortcuts when focused.
+    // Handle keyboard / IME / Winc-aligned terminal shortcuts when focused.
+    events.focused = res.focused();
     if res.focused() {
         let mut to_send: Vec<u8> = Vec::new();
         let mut ime_pasted = false;
@@ -293,30 +304,53 @@ pub fn show_terminal_pane(
             }
         }
 
+        let keymap = ui.keymap();
         for shortcut in &ui.input().shortcuts {
+            let claimed_by_workbench = Cmd::DISPATCH_ALL.iter().any(|&cmd| {
+                cmd.active_in_terminal() && keymap.keys(cmd).any(|bound| bound == *shortcut)
+            });
+            if claimed_by_workbench {
+                continue;
+            }
+
+            let m = shortcut.mods;
+            // Winc COMMON terminal shortcuts: Ctrl+Insert copy, Shift+Insert paste.
+            if matches!(shortcut.key, KeyCode::Named(Key::Insert)) {
+                if m.ctrl && !m.shift && !m.alt && !m.cmd {
+                    copy_screen = true;
+                    continue;
+                }
+                if m.shift && !m.ctrl && !m.alt && !m.cmd && !ime_pasted {
+                    paste_clip = true;
+                    continue;
+                }
+            }
+
             if let KeyCode::Char(ch) = shortcut.key {
                 let lower = ch.to_ascii_lowercase();
-                let is_copy_paste_mod = (shortcut.mods.ctrl
-                    && shortcut.mods.shift
-                    && !shortcut.mods.alt
-                    && !shortcut.mods.cmd)
-                    || (shortcut.mods.cmd
-                        && !shortcut.mods.ctrl
-                        && !shortcut.mods.alt
-                        && !shortcut.mods.shift);
-                if is_copy_paste_mod {
+                let is_mac_cmd = cfg!(target_os = "macos") && m.cmd && !m.ctrl && !m.alt && !m.shift;
+                let is_pc_ctrl_shift =
+                    !cfg!(target_os = "macos") && m.ctrl && m.shift && !m.alt && !m.cmd;
+                let is_plain_ctrl = m.ctrl && !m.shift && !m.alt && !m.cmd;
+
+                if is_mac_cmd || is_pc_ctrl_shift {
                     match lower {
                         'c' => copy_screen = true,
                         'v' if !ime_pasted => paste_clip = true,
+                        'k' => to_send.push(0x0c),
+                        'w' => events.close = true,
+                        't' => events.new_terminal = true,
                         _ => {}
                     }
-                } else if shortcut.mods.ctrl
-                    && !shortcut.mods.shift
-                    && !shortcut.mods.alt
-                    && !shortcut.mods.cmd
-                {
+                } else if is_plain_ctrl {
+                    // On Windows, Winc binds Ctrl+V to TerminalPaste (Linux leaves Ctrl+V to PTY).
+                    if cfg!(target_os = "windows") && lower == 'v' && !ime_pasted {
+                        paste_clip = true;
+                        continue;
+                    }
                     match lower {
                         'a' => to_send.push(0x01),
+                        'b' => to_send.push(0x02),
                         'c' => to_send.push(0x03),
                         'd' => to_send.push(0x04),
                         'e' => to_send.push(0x05),
@@ -324,6 +358,7 @@ pub fn show_terminal_pane(
                         'l' => to_send.push(0x0c),
                         'r' => to_send.push(0x12),
                         'u' => to_send.push(0x15),
+                        'w' => to_send.push(0x17),
                         'z' => to_send.push(0x1a),
                         _ => {}
                     }
@@ -351,7 +386,7 @@ pub fn show_terminal_pane(
         }
         ui.menu_separator();
         if ui.menu_item("重启终端").clicked() {
-            want_respawn = true;
+            events.respawn = true;
         }
     });
 
@@ -374,7 +409,7 @@ pub fn show_terminal_pane(
         reset_scrollback(term);
     }
 
-    want_respawn
+    events
 }
 
 fn reset_scrollback(term: &mut TerminalTabState) {

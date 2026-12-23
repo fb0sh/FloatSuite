@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use cpui::{Key, Shortcut};
 use cpui_test::{Harness, Role, Setup};
-use floatsuite_app::{FloatSuiteApp, TabKind};
+use floatsuite_app::{FloatSuiteApp, KeymapPreset, SidebarMode, TabKind};
 use floatsuite_core::storage::NewHistoryEntry;
 
 #[test]
@@ -61,8 +61,8 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
     assert!(h.find(Role::Document, "终端画布").is_none());
     h.click(Role::Button, "切换底部终端");
     assert!(h.find(Role::Document, "终端画布").is_some());
-    // Toggle off via mod-` shortcut
-    h.shortcut(Shortcut::parse("mod-`").expect("parse mod-`"));
+    // Toggle off via Winc Ctrl+` shortcut
+    h.shortcut(Shortcut::parse("ctrl-`").expect("parse ctrl-`"));
     assert!(h.find(Role::Document, "终端画布").is_none());
 
     // 4) Switch Sidebar to Modules mode -> Proxy/History entries visible
@@ -1602,4 +1602,142 @@ fn frameless_window_controls_drive_minimize_maximize_restore_and_close() {
 
     let out = ws.click(Role::Button, "关闭窗口");
     assert!(out.request_close);
+}
+
+#[test]
+fn sidebar_collapse_and_expand_animate_smoothly_on_welcome_and_workspace() {
+    // 1) Welcome shell (no workspace) animates sidebar collapse & expand when motion is enabled.
+    let mut welcome = Harness::with(
+        Setup::new().size(1280, 800).motion(true),
+        FloatSuiteApp::new_headless_for_test(None),
+    );
+    let open_x = welcome.get(Role::Button, "折叠侧栏").rect().x;
+
+    // Trigger collapse via shortcut; mid-animation the sidebar is still sliding out.
+    welcome.shortcut(Shortcut::parse("mod-b").expect("parse mod-b"));
+    assert!(!welcome.app.sidebar_visible);
+    welcome.advance(Duration::from_millis(80));
+    let mid = welcome.find(Role::Button, "折叠侧栏");
+    assert!(
+        mid.is_some_and(|el| el.rect().x < open_x),
+        "welcome sidebar should slide left mid-animation rather than snap immediately"
+    );
+
+    // After full 200ms duration, sidebar finishes sliding out and disappears.
+    welcome.advance(Duration::from_millis(200));
+    assert!(welcome.find(Role::Button, "折叠侧栏").is_none());
+    assert!(welcome.find(Role::Button, "展开侧栏").is_some());
+
+    // Expand back and verify smooth slide-in.
+    welcome.click(Role::Button, "展开侧栏");
+    assert!(welcome.app.sidebar_visible);
+    welcome.advance(Duration::from_millis(80));
+    let expanding = welcome.find(Role::Button, "折叠侧栏");
+    assert!(
+        expanding.is_some_and(|el| el.rect().x < open_x),
+        "welcome sidebar should slide in progressively"
+    );
+    welcome.advance(Duration::from_millis(200));
+    let settled_x = welcome.get(Role::Button, "折叠侧栏").rect().x;
+    assert!((settled_x - open_x).abs() < 1.5);
+
+    // 2) Open workspace also slides sidebar smoothly to the left (without squishing).
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let mut ws = Harness::with(
+        Setup::new().size(1280, 800).motion(true),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    let ws_open_x = ws.get(Role::Button, "折叠侧栏").rect().x;
+    ws.click(Role::Button, "折叠侧栏");
+    assert!(!ws.app.sidebar_visible);
+    ws.advance(Duration::from_millis(80));
+    let ws_mid = ws.find(Role::Button, "折叠侧栏");
+    assert!(
+        ws_mid.is_some_and(|el| el.rect().x < ws_open_x),
+        "workspace sidebar should slide left during 200ms collapse"
+    );
+    ws.advance(Duration::from_millis(200));
+    assert!(ws.find(Role::Button, "折叠侧栏").is_none());
+}
+
+#[test]
+fn winc_keymap_presets_tab_switching_and_terminal_focus_arbitration() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let config_path = dir.path().join(".floatsuite/config.toml");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    assert_eq!(h.app.keymap_preset, KeymapPreset::VsCode);
+
+    // Default VS Code preset: open extra tabs and switch via Ctrl+Tab / Ctrl+Shift+Tab / Alt+1..9.
+    h.app.open_proxy_tab();
+    h.app.new_repeater_tab();
+    h.frame();
+    assert_eq!(h.app.tabs.len(), 3);
+    let first_id = h.app.tabs[0].id;
+    let second_id = h.app.tabs[1].id;
+    let third_id = h.app.tabs[2].id;
+    assert_eq!(h.app.active_tab_id, Some(third_id));
+
+    // Ctrl+Tab wraps to first tab, Ctrl+Shift+Tab returns to third tab.
+    h.shortcut(Shortcut::parse("ctrl-tab").expect("parse ctrl-tab"));
+    assert_eq!(h.app.active_tab_id, Some(first_id));
+    h.shortcut(Shortcut::parse("ctrl-shift-tab").expect("parse ctrl-shift-tab"));
+    assert_eq!(h.app.active_tab_id, Some(third_id));
+
+    // FocusTab2 (`alt-2` on PC, `ctrl-2` on macOS) activates second tab.
+    let focus_2 = if cfg!(target_os = "macos") {
+        "ctrl-2"
+    } else {
+        "alt-2"
+    };
+    h.shortcut(Shortcut::parse(focus_2).expect("parse focus_2"));
+    assert_eq!(h.app.active_tab_id, Some(second_id));
+
+    // Mod+Shift+G switches sidebar to Modules; Mod+Shift+E switches back to Files.
+    h.shortcut(Shortcut::parse("mod-shift-g").expect("parse mod-shift-g"));
+    assert_eq!(h.app.sidebar_mode, SidebarMode::Modules);
+    h.shortcut(Shortcut::parse("mod-shift-e").expect("parse mod-shift-e"));
+    assert_eq!(h.app.sidebar_mode, SidebarMode::Files);
+
+    // Mod+J toggles bottom terminal drawer (matching Winc ToggleTerminalPanel).
+    h.shortcut(Shortcut::parse("mod-j").expect("parse mod-j"));
+    assert!(h.app.bottom_terminal_open);
+
+    // Terminal focus arbitration on Windows/Linux: Ctrl+W yields to shell (does not close active
+    // Repeater tab), while Ctrl+Shift+W closes the bottom terminal drawer.
+    h.app.activate_tab(third_id);
+    h.frame();
+    h.click(Role::Document, "终端画布");
+    assert!(h.app.terminal_focused);
+    #[cfg(not(target_os = "macos"))]
+    {
+        h.shortcut(Shortcut::parse("ctrl-w").expect("parse ctrl-w"));
+        assert_eq!(h.app.tabs.len(), 3, "Ctrl+W in focused terminal must not close active tab");
+        h.shortcut(Shortcut::parse("ctrl-shift-w").expect("parse ctrl-shift-w"));
+        assert!(
+            !h.app.bottom_terminal_open,
+            "Ctrl+Shift+W in focused terminal must close bottom drawer"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        h.shortcut(Shortcut::parse("ctrl-`").expect("parse ctrl-`"));
+        assert!(!h.app.bottom_terminal_open);
+    }
+
+    // Switch keymap preset to IntelliJ IDEA (Winc default) and verify persistence + new bindings.
+    h.app.set_keymap_preset(KeymapPreset::Idea);
+    h.frame();
+    let cfg = fs::read_to_string(&config_path).expect("read config.toml");
+    assert!(cfg.contains("keymap_preset = \"idea\""));
+
+    // In IDEA preset, Mod+Shift+F12 toggles sidebar and Alt+F12 toggles bottom terminal.
+    assert!(h.app.sidebar_visible);
+    h.shortcut(Shortcut::parse("mod-shift-f12").expect("parse mod-shift-f12"));
+    assert!(!h.app.sidebar_visible);
+    h.shortcut(Shortcut::parse("alt-f12").expect("parse alt-f12"));
+    assert!(h.app.bottom_terminal_open);
 }

@@ -7,7 +7,9 @@ pub mod macos_titlebar;
 pub mod state;
 pub mod views;
 
-pub use actions::{Cmd, build_keymap};
+pub use actions::{
+    Cmd, KeymapPreset, build_keymap, build_keymap_for, cmd_shortcut_label, format_shortcut,
+};
 pub use backend::{BackendBridge, BackendEvent};
 pub use clipboard::Clipboard;
 pub use state::{

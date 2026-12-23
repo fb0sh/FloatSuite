@@ -21,6 +21,10 @@ const MAX_RECENT_WORKSPACES: usize = 20;
 const MAX_SLUG_LEN: usize = 64;
 const SKIPPED_DIRS: &[&str] = &[".git", ".floatsuite", "target", "node_modules"];
 
+fn default_keymap_preset() -> String {
+    "vscode".to_string()
+}
+
 /// Workspace-level configuration persisted in `<root>/.floatsuite/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,6 +34,8 @@ pub struct WorkspaceConfig {
     pub strict_upstream_tls: bool,
     pub open_tabs: Vec<String>,
     pub disabled_plugins: Vec<String>,
+    #[serde(default = "default_keymap_preset")]
+    pub keymap_preset: String,
 }
 
 impl Default for WorkspaceConfig {
@@ -40,6 +46,7 @@ impl Default for WorkspaceConfig {
             strict_upstream_tls: false,
             open_tabs: Vec::new(),
             disabled_plugins: Vec::new(),
+            keymap_preset: default_keymap_preset(),
         }
     }
 }

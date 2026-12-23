@@ -8,6 +8,7 @@ use cpui::{ButtonVariant, FileDialog, IconName, Rect, Ui};
 use floatsuite_core::workspace::FileTreeNode;
 use floatsuite_plugin::{ActionTarget, PluginActionSpec};
 
+use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{CaExportFormat, FloatSuiteApp, SidebarModal, SidebarMode, TabKind};
 use crate::views::{TopBarChrome, card_border, path_name_cow, sidebar_bg, with_chrome_icons};
 
@@ -116,6 +117,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 .items_center()
                 .drag_window()
                 .children(|ui| {
+                    let toggle_key = cmd_shortcut_label(ui, Cmd::ToggleSidebar);
                     with_chrome_icons(ui, |ui| {
                         let collapse = ui
                             .button("折叠侧栏")
@@ -124,7 +126,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             .small()
                             .ghost()
                             .aria_label("折叠侧栏")
-                            .tooltip("折叠侧栏 (Mod+B)");
+                            .tooltip(format_args!("折叠侧栏 ({toggle_key})"));
                         if collapse.clicked() {
                             action = Some(SidebarAction::Collapse);
                         }
@@ -253,6 +255,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             });
                         });
 
+                    let new_rep_key = cmd_shortcut_label(ui, Cmd::NewRepeater);
                     with_chrome_icons(ui, |ui| {
                         ui.row().gap(2).items_center().children(|ui| {
                             let new_btn = ui
@@ -262,7 +265,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 .small()
                                 .ghost()
                                 .aria_label("新建 Repeater 请求")
-                                .tooltip("新建 Repeater 请求 (Mod+N)");
+                                .tooltip(format_args!("新建 Repeater 请求 ({new_rep_key})"));
                             if new_btn.clicked() {
                                 action = Some(SidebarAction::NewRepeater);
                             }

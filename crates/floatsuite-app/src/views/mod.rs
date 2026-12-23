@@ -10,10 +10,13 @@ pub mod terminal;
 
 use std::path::PathBuf;
 
-use cpui::{Align, Color, FileDialog, IconName, Side, Tone, Ui};
+use cpui::{Align, Color, FileDialog, IconName, Motion, Side, Tone, Ui};
 
-use crate::actions::Cmd;
+use crate::actions::{Cmd, KeymapPreset, build_keymap_for, cmd_shortcut_label};
 use crate::state::{CaExportFormat, FloatSuiteApp, TabKind, ThemeMode, build_theme};
+
+/// Sidebar expand/collapse slide duration matching Winc (`SIDEBAR_ANIMATION = 200ms`).
+const SIDEBAR_MOTION_SECS: f32 = 0.20;
 
 /// Outer cool-neutral window frame color matching Winc's floating-card shell (`#E8EBF0`).
 pub(crate) fn shell_bg(is_dark: bool) -> Color {
@@ -159,6 +162,7 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
     app.plugins.was_window_focused = window_focused;
     dispatch_actions(app, ui);
+    app.terminal_focused = false;
     handle_file_dialogs(app, ui);
     let dropped_external: Vec<PathBuf> = ui.dropped_files().to_vec();
     if !dropped_external.is_empty() {
@@ -170,7 +174,13 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let outer_bg = shell_bg(is_dark);
     let chrome = compute_top_bar_chrome(ui);
     let sidebar_target = if app.sidebar_visible { 1.0 } else { 0.0 };
-    let sidebar_progress = ui.spring("sidebar_slide", sidebar_target).clamp(0.0, 1.0);
+    let sidebar_progress = ui
+        .animate_with(
+            "sidebar_slide",
+            sidebar_target,
+            Motion::new(SIDEBAR_MOTION_SECS).ease_out(),
+        )
+        .clamp(0.0, 1.0);
 
     let linux_border = cfg!(target_os = "linux") && !ui.window_maximized();
     ui.column()
@@ -178,73 +188,79 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .bg(outer_bg)
         .when(linux_border, |c| c.border(1.0, card_border(is_dark)))
         .children(|ui| {
-        ui.row()
-            .w_fill()
-            .h_fill()
-            .pt(5)
-            .px(5)
-            .children(|ui| {
-                if app.workspace.is_none() {
-                    show_welcome_shell(app, chrome, ui);
-                } else if app.sidebar_visible && sidebar_progress >= 0.999 {
-                    // Make the idle splitter bar blend seamlessly into the outer shell tray
-                    // (glowing accent only on hover/drag), matching Winc's clean card gap.
-                    let mut shell_theme = base_theme;
-                    shell_theme.border = outer_bg;
-                    let mut sidebar_w = app.sidebar_width;
-                    ui.with_theme(shell_theme, |ui| {
-                        ui.resizable(&mut sidebar_w)
-                            .min(180)
-                            .max(380)
-                            .min_rest(360)
-                            .first(|ui| {
-                                ui.with_theme(base_theme, |ui| {
-                                    sidebar::show_sidebar(app, chrome, ui);
+            ui.row()
+                .w_fill()
+                .h_fill()
+                .pt(5)
+                .px(5)
+                .children(|ui| {
+                    if app.workspace.is_none() {
+                        show_welcome_shell(app, chrome, sidebar_progress, ui);
+                    } else if app.sidebar_visible && sidebar_progress >= 0.999 {
+                        // Make the idle splitter bar blend seamlessly into the outer shell tray
+                        // (glowing accent only on hover/drag), matching Winc's clean card gap.
+                        let mut shell_theme = base_theme;
+                        shell_theme.border = outer_bg;
+                        let mut sidebar_w = app.sidebar_width;
+                        ui.with_theme(shell_theme, |ui| {
+                            ui.resizable(&mut sidebar_w)
+                                .min(180)
+                                .max(380)
+                                .min_rest(360)
+                                .first(|ui| {
+                                    ui.with_theme(base_theme, |ui| {
+                                        sidebar::show_sidebar(app, chrome, ui);
+                                    });
+                                })
+                                .second(|ui| {
+                                    ui.with_theme(base_theme, |ui| {
+                                        show_right_pane(app, chrome, ui);
+                                    });
                                 });
-                            })
-                            .second(|ui| {
-                                ui.with_theme(base_theme, |ui| {
-                                    show_right_pane(app, chrome, ui);
+                        });
+                        app.sidebar_width = sidebar_w;
+                    } else if sidebar_progress > 0.001 {
+                        // Winc-style horizontal slide: full-width sidebar card translates out
+                        // to the left (`side_x = visible_w - full_w`) inside a clipping slot,
+                        // avoiding any text reflow or squishing during collapse/expand.
+                        let full_w = app.sidebar_width.clamp(180.0, 380.0).round();
+                        let visible_w = (full_w * sidebar_progress).round().max(1.0);
+                        let slide_x = visible_w - full_w;
+                        let card_gap = (5.0 * sidebar_progress).round();
+                        let card_alpha = (sidebar_progress * 1.15).clamp(0.0, 1.0);
+                        ui.row().fill().gap(card_gap).children(|ui| {
+                            ui.row()
+                                .w(visible_w)
+                                .h_fill()
+                                .overflow_hidden()
+                                .translate(slide_x, 0.0)
+                                .opacity(card_alpha)
+                                .children(|ui| {
+                                    ui.column().w(full_w).h_fill().children(|ui| {
+                                        sidebar::show_sidebar(app, chrome, ui);
+                                    });
                                 });
-                            });
-                    });
-                    app.sidebar_width = sidebar_w;
-                } else if sidebar_progress > 0.01 {
-                    let anim_w = (app.sidebar_width * sidebar_progress).max(1.0);
-                    ui.row().fill().gap(5).children(|ui| {
-                        ui.column()
-                            .w(anim_w)
-                            .h_fill()
-                            .opacity(sidebar_progress)
-                            .overflow_hidden()
-                            .children(|ui| {
-                                sidebar::show_sidebar(app, chrome, ui);
-                            });
+                            show_right_pane(app, chrome, ui);
+                        });
+                    } else {
                         show_right_pane(app, chrome, ui);
-                    });
-                } else {
-                    show_right_pane(app, chrome, ui);
-                }
-            });
+                    }
+                });
 
-        show_status_bar(app, ui);
-    });
+            show_status_bar(app, ui);
+        });
 }
 
 fn dispatch_actions(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
-    let commands = [
-        Cmd::ToggleSidebar,
-        Cmd::ToggleBottomTerminal,
-        Cmd::SaveActiveTab,
-        Cmd::CloseActiveTab,
-        Cmd::SendRepeater,
-        Cmd::ToggleIntercept,
-        Cmd::OpenFolder,
-        Cmd::NewRepeater,
-        Cmd::NewTerminal,
-        Cmd::ExportCa,
-    ];
-    for cmd in commands {
+    // Match Winc's terminal focus arbitration: on Windows/Linux, plain Ctrl+<letter> commands
+    // not marked `active_in_terminal` yield to the focused PTY shell so Ctrl+W/Ctrl+S/Ctrl+N
+    // do not hijack shell editing; macOS Cmd shortcuts never collide with PTY control bytes.
+    let yield_non_terminal_cmds = app.terminal_focused && !cfg!(target_os = "macos");
+    for cmd in Cmd::DISPATCH_ALL {
+        let enabled = !yield_non_terminal_cmds || cmd.active_in_terminal();
+        ui.set_action_enabled(cmd, enabled);
+    }
+    for cmd in Cmd::DISPATCH_ALL {
         if ui.action(cmd) {
             app.handle_command(cmd, ui);
         }
@@ -287,107 +303,132 @@ fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
-/// Winc-style empty workspace view: floating sidebar card + floating white card with centered
-/// minimalist keyboard-shortcut launcher (no bulky welcome modal box).
-fn show_welcome_shell(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) {
+/// Winc-style empty workspace view: floating sidebar card (with Winc left-slide motion) +
+/// floating white card with centered minimalist keyboard-shortcut launcher.
+fn show_welcome_shell(
+    app: &mut FloatSuiteApp,
+    chrome: TopBarChrome,
+    sidebar_progress: f32,
+    ui: &mut Ui<'_>,
+) {
     let t = ui.theme();
     let is_dark = t.is_dark();
     let border = card_border(is_dark);
     let sb_bg = sidebar_bg(is_dark);
     let mut open_recent: Option<PathBuf> = None;
     let mut trigger_open_folder = false;
+    let toggle_sb_key = cmd_shortcut_label(ui, Cmd::ToggleSidebar);
+    let open_folder_key = cmd_shortcut_label(ui, Cmd::OpenFolder);
+    let new_rep_key = cmd_shortcut_label(ui, Cmd::NewRepeater);
+    let intercept_key = cmd_shortcut_label(ui, Cmd::ToggleIntercept);
+    let new_term_key = cmd_shortcut_label(ui, Cmd::NewTerminal);
+    let bottom_term_key = cmd_shortcut_label(ui, Cmd::ToggleBottomTerminal);
 
-    ui.row().fill().gap(5).children(|ui| {
-        // Left floating off-white sidebar card
-        if app.sidebar_visible {
-            ui.column()
-                .w(app.sidebar_width.clamp(180.0, 320.0))
+    let full_w = app.sidebar_width.clamp(180.0, 320.0).round();
+    let card_gap = (5.0 * sidebar_progress).round();
+
+    ui.row().fill().gap(card_gap).children(|ui| {
+        // Left floating off-white sidebar card with Winc-style horizontal slide
+        if sidebar_progress > 0.001 {
+            let visible_w = (full_w * sidebar_progress).round().max(1.0);
+            let slide_x = visible_w - full_w;
+            let card_alpha = (sidebar_progress * 1.15).clamp(0.0, 1.0);
+            ui.row()
+                .w(visible_w)
                 .h_fill()
-                .bg(sb_bg)
-                .border(1.0, border)
-                .rounded(10)
                 .overflow_hidden()
+                .translate(slide_x, 0.0)
+                .opacity(card_alpha)
                 .children(|ui| {
-                    ui.row()
-                        .w_fill()
-                        .h(chrome.height)
-                        .pl(chrome.left_pad)
-                        .pr(8)
-                        .gap(4)
-                        .items_center()
-                        .drag_window()
-                        .children(|ui| {
-                            with_chrome_icons(ui, |ui| {
-                                if ui
-                                    .button("折叠侧栏")
-                                    .icon(IconName::Sidebar)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .aria_label("折叠侧栏")
-                                    .tooltip("折叠侧栏 (Mod+B)")
-                                    .clicked()
-                                {
-                                    app.sidebar_visible = false;
-                                }
-                            });
-                            ui.spacer();
-                        });
-
-                    ui.row()
-                        .w_fill()
-                        .h(28)
-                        .pl(14)
-                        .pr(8)
-                        .gap(6)
-                        .items_center()
+                    ui.column()
+                        .w(full_w)
+                        .h_fill()
+                        .bg(sb_bg)
+                        .border(1.0, border)
+                        .rounded(10)
+                        .overflow_hidden()
                         .children(|ui| {
                             ui.row()
-                                .size(19, 19)
-                                .center()
-                                .rounded(5)
-                                .bg(t.accent)
+                                .w_fill()
+                                .h(chrome.height)
+                                .pl(chrome.left_pad)
+                                .pr(8)
+                                .gap(4)
+                                .items_center()
+                                .drag_window()
                                 .children(|ui| {
-                                    ui.text("FS")
-                                        .text_size(10)
-                                        .text_color(t.accent_foreground);
-                                });
-                            ui.text("FloatSuite").text_sm();
-                        });
-
-                    ui.scroll().w_fill().h_fill().px(8).py(6).children(|ui| {
-                        ui.column().w_fill().gap(2).children(|ui| {
-                            if app.recent_workspaces.is_empty() {
-                                ui.column().w_fill().p(8).gap(4).children(|ui| {
-                                    ui.text("未打开文件夹").text_sm().muted();
-                                    ui.text("打开本地目录开始抓包与重放")
-                                        .text_size(11.5)
-                                        .muted();
-                                });
-                            } else {
-                                ui.row().w_fill().px(6).py(4).children(|ui| {
-                                    ui.text("最近项目").text_size(11.5).muted();
-                                });
-                                for path in &app.recent_workspaces {
-                                    let label = path_name_cow(path);
-                                    ui.key(path, |ui| {
+                                    with_chrome_icons(ui, |ui| {
                                         if ui
-                                            .button(format_args!("{label}"))
-                                            .ghost()
+                                            .button("折叠侧栏")
+                                            .icon(IconName::Sidebar)
+                                            .icon_only()
                                             .small()
-                                            .icon(IconName::Folder)
-                                            .w_fill()
-                                            .aria_label(format_args!("打开最近项目 {label}"))
-                                            .tooltip(format_args!("{}", path.display()))
+                                            .ghost()
+                                            .aria_label("折叠侧栏")
+                                            .tooltip(format_args!("折叠侧栏 ({toggle_sb_key})"))
                                             .clicked()
                                         {
-                                            open_recent = Some(path.clone());
+                                            app.sidebar_visible = false;
                                         }
                                     });
-                                }
-                            }
+                                    ui.spacer();
+                                });
+
+                            ui.row()
+                                .w_fill()
+                                .h(28)
+                                .pl(14)
+                                .pr(8)
+                                .gap(6)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.row()
+                                        .size(19, 19)
+                                        .center()
+                                        .rounded(5)
+                                        .bg(t.accent)
+                                        .children(|ui| {
+                                            ui.text("FS")
+                                                .text_size(10)
+                                                .text_color(t.accent_foreground);
+                                        });
+                                    ui.text("FloatSuite").text_sm();
+                                });
+
+                            ui.scroll().w_fill().h_fill().px(8).py(6).children(|ui| {
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    if app.recent_workspaces.is_empty() {
+                                        ui.column().w_fill().p(8).gap(4).children(|ui| {
+                                            ui.text("未打开文件夹").text_sm().muted();
+                                            ui.text("打开本地目录开始抓包与重放")
+                                                .text_size(11.5)
+                                                .muted();
+                                        });
+                                    } else {
+                                        ui.row().w_fill().px(6).py(4).children(|ui| {
+                                            ui.text("最近项目").text_size(11.5).muted();
+                                        });
+                                        for path in &app.recent_workspaces {
+                                            let label = path_name_cow(path);
+                                            ui.key(path, |ui| {
+                                                if ui
+                                                    .button(format_args!("{label}"))
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(IconName::Folder)
+                                                    .w_fill()
+                                                    .aria_label(format_args!("打开最近项目 {label}"))
+                                                    .tooltip(format_args!("{}", path.display()))
+                                                    .clicked()
+                                                {
+                                                    open_recent = Some(path.clone());
+                                                }
+                                            });
+                                        }
+                                    }
+                                });
+                            });
                         });
-                    });
                 });
         }
 
@@ -417,6 +458,7 @@ fn show_welcome_shell(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui
                                     .small()
                                     .ghost()
                                     .aria_label("展开侧栏")
+                                    .tooltip(format_args!("展开侧栏 ({toggle_sb_key})"))
                                     .clicked()
                             {
                                 app.sidebar_visible = true;
@@ -428,7 +470,7 @@ fn show_welcome_shell(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui
                                 .small()
                                 .ghost()
                                 .aria_label("打开工作区")
-                                .tooltip("打开项目文件夹 (Mod+O)")
+                                .tooltip(format_args!("打开项目文件夹 ({open_folder_key})"))
                                 .clicked()
                             {
                                 trigger_open_folder = true;
@@ -454,14 +496,14 @@ fn show_welcome_shell(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui
                                 }
                             });
                             ui.spacer();
-                            ui.kbd(shortcut_label("O"));
+                            ui.kbd(format_args!("{open_folder_key}"));
                         });
 
-                        show_shortcut_hint_row(ui, IconName::Send, "新建 Repeater 请求", shortcut_label("N"));
-                        show_shortcut_hint_row(ui, IconName::Zap, "切换 Proxy 拦截", shortcut_label("⇧I"));
-                        show_shortcut_hint_row(ui, IconName::Terminal, "新建终端", shortcut_label("⇧T"));
-                        show_shortcut_hint_row(ui, IconName::Sidebar, "显示或隐藏侧栏", shortcut_label("B"));
-                        show_shortcut_hint_row(ui, IconName::PanelBottom, "底部终端抽屉", shortcut_label("`"));
+                        show_shortcut_hint_row(ui, IconName::Send, "新建 Repeater 请求", &new_rep_key);
+                        show_shortcut_hint_row(ui, IconName::Zap, "切换 Proxy 拦截", &intercept_key);
+                        show_shortcut_hint_row(ui, IconName::Terminal, "新建终端", &new_term_key);
+                        show_shortcut_hint_row(ui, IconName::Sidebar, "显示或隐藏侧栏", &toggle_sb_key);
+                        show_shortcut_hint_row(ui, IconName::PanelBottom, "底部终端抽屉", &bottom_term_key);
                     });
                 });
             });
@@ -480,15 +522,7 @@ fn show_welcome_shell(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui
     }
 }
 
-fn shortcut_label(key: &str) -> String {
-    if cfg!(target_os = "macos") {
-        format!("⌘{key}")
-    } else {
-        format!("Ctrl+{key}")
-    }
-}
-
-fn show_shortcut_hint_row(ui: &mut Ui<'_>, icon: IconName, label: &str, kbd: String) {
+fn show_shortcut_hint_row(ui: &mut Ui<'_>, icon: IconName, label: &str, kbd: &str) {
     let t = ui.theme();
     ui.row()
         .w_fill()
@@ -574,6 +608,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
         .bg(t.background)
         .drag_window()
         .children(|ui| {
+            let toggle_sb_key = cmd_shortcut_label(ui, Cmd::ToggleSidebar);
             if !sidebar_visible {
                 with_chrome_icons(ui, |ui| {
                     let expand = ui
@@ -583,7 +618,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                         .small()
                         .ghost()
                         .aria_label("展开侧栏")
-                        .tooltip("展开侧栏 (Mod+B)");
+                        .tooltip(format_args!("展开侧栏 ({toggle_sb_key})"));
                     if expand.clicked() {
                         app.sidebar_visible = true;
                     }
@@ -720,6 +755,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
             } else {
                 IconName::PanelBottomCollapsed
             };
+            let bottom_term_key = cmd_shortcut_label(ui, Cmd::ToggleBottomTerminal);
             with_chrome_icons(ui, |ui| {
                 let term_toggle = ui
                     .button("切换底部终端")
@@ -728,7 +764,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                     .small()
                     .ghost()
                     .aria_label("切换底部终端")
-                    .tooltip("切换底部终端 (Mod+`)");
+                    .tooltip(format_args!("切换底部终端 ({bottom_term_key})"));
                 if term_toggle.clicked() {
                     action = Some(TabBarAction::ToggleBottomTerminal);
                 }
@@ -842,6 +878,9 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
     let Some((tab_id, kind, title)) = active else {
         let mut launch: Option<TabBarAction> = None;
+        let new_rep_key = cmd_shortcut_label(ui, Cmd::NewRepeater);
+        let intercept_key = cmd_shortcut_label(ui, Cmd::ToggleIntercept);
+        let new_term_key = cmd_shortcut_label(ui, Cmd::NewTerminal);
         ui.column().fill().center().p(24).children(|ui| {
             ui.column().w(288).gap(6).children(|ui| {
                 ui.row().w_fill().items_center().children(|ui| {
@@ -855,7 +894,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         launch = Some(TabBarAction::NewRepeater);
                     }
                     ui.spacer();
-                    ui.kbd(shortcut_label("N"));
+                    ui.kbd(format_args!("{new_rep_key}"));
                 });
                 ui.row().w_fill().items_center().children(|ui| {
                     if ui
@@ -881,7 +920,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         launch = Some(TabBarAction::OpenProxy);
                     }
                     ui.spacer();
-                    ui.kbd(shortcut_label("⇧I"));
+                    ui.kbd(format_args!("{intercept_key}"));
                 });
                 ui.row().w_fill().items_center().children(|ui| {
                     if ui
@@ -894,7 +933,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         launch = Some(TabBarAction::NewTerminal);
                     }
                     ui.spacer();
-                    ui.kbd(shortcut_label("⇧T"));
+                    ui.kbd(format_args!("{new_term_key}"));
                 });
             });
         });
@@ -940,14 +979,22 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             }
         }
         TabKind::Terminal(term_id) => {
-            let mut want_respawn = false;
+            let mut term_ev = terminal::TerminalPaneEvents::default();
             if let Some(term) = app.terminals.get_mut(&term_id) {
-                want_respawn =
-                    terminal::show_terminal_pane(term, &app.backend, &app.clipboard, ui);
+                term_ev = terminal::show_terminal_pane(term, &app.backend, &app.clipboard, ui);
             }
-            if want_respawn && let Some(mut term) = app.terminals.remove(&term_id) {
+            if term_ev.focused {
+                app.terminal_focused = true;
+            }
+            if term_ev.respawn && let Some(mut term) = app.terminals.remove(&term_id) {
                 app.respawn_terminal(&mut term);
                 app.terminals.insert(term_id, term);
+            }
+            if term_ev.new_terminal {
+                app.open_terminal_tab();
+            }
+            if term_ev.close {
+                app.close_tab(tab_id);
             }
         }
     }
@@ -956,7 +1003,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 fn show_bottom_terminal_drawer(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let mut close_drawer = false;
-    let mut want_respawn = false;
+    let mut term_ev = terminal::TerminalPaneEvents::default();
 
     ui.column().fill().bg(t.background).children(|ui| {
         ui.row()
@@ -992,7 +1039,7 @@ fn show_bottom_terminal_drawer(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             });
         ui.separator();
         if let Some(term) = app.bottom_terminal.as_mut() {
-            want_respawn = terminal::show_terminal_pane(term, &app.backend, &app.clipboard, ui);
+            term_ev = terminal::show_terminal_pane(term, &app.backend, &app.clipboard, ui);
         } else {
             ui.column().fill().center().children(|ui| {
                 ui.text("终端未启动").text_sm().muted();
@@ -1000,11 +1047,17 @@ fn show_bottom_terminal_drawer(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
     });
 
-    if want_respawn && let Some(mut term) = app.bottom_terminal.take() {
+    if term_ev.focused {
+        app.terminal_focused = true;
+    }
+    if term_ev.respawn && let Some(mut term) = app.bottom_terminal.take() {
         app.respawn_terminal(&mut term);
         app.bottom_terminal = Some(term);
     }
-    if close_drawer {
+    if term_ev.new_terminal {
+        app.open_terminal_tab();
+    }
+    if close_drawer || term_ev.close {
         app.bottom_terminal_open = false;
     }
 }
@@ -1018,6 +1071,8 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut toggle_theme = false;
     let mut toggle_bottom = false;
     let mut config_changed = false;
+    let mut new_preset: Option<KeymapPreset> = None;
+    let bottom_term_key = cmd_shortcut_label(ui, Cmd::ToggleBottomTerminal);
 
     // Seamless Winc footer sitting directly on the outer shell tray (no harsh divider line)
     ui.row()
@@ -1123,7 +1178,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .small()
                     .ghost()
                     .aria_label("底部终端")
-                    .tooltip("切换底部终端 (Mod+`)");
+                    .tooltip(format_args!("切换底部终端 ({bottom_term_key})"));
                 if term_btn.clicked() {
                     toggle_bottom = true;
                 }
@@ -1135,14 +1190,26 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .small()
                     .ghost()
                     .aria_label("设置")
-                    .tooltip("代理设置")
+                    .tooltip("工作台与代理设置")
                     .response();
                 ui.popover(&settings_btn)
                     .side(Side::Top)
                     .align(Align::End)
                     .children(|ui| {
                         ui.with_theme(t, |ui| {
-                            ui.column().w(260).p(12).gap(10).children(|ui| {
+                            ui.column().w(272).p(12).gap(10).children(|ui| {
+                                ui.text("工作台设置").text_sm();
+                                ui.field("键位方案").children(|ui| {
+                                    let mut preset = app.keymap_preset;
+                                    if ui
+                                        .select(&mut preset, &KeymapPreset::OPTIONS)
+                                        .small()
+                                        .changed()
+                                    {
+                                        new_preset = Some(preset);
+                                    }
+                                });
+                                ui.separator();
                                 ui.text("代理设置").text_sm();
                                 ui.field("默认监听地址").children(|ui| {
                                     let saved_addr = app
@@ -1212,6 +1279,10 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
     if toggle_bottom {
         app.toggle_bottom_terminal();
+    }
+    if let Some(preset) = new_preset {
+        app.set_keymap_preset(preset);
+        ui.set_keymap(build_keymap_for(preset));
     }
     if config_changed {
         app.persist_workspace_config();
