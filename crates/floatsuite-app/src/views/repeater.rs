@@ -3,6 +3,7 @@
 use cpui::{IconName, Ui};
 
 use crate::state::{FloatSuiteApp, PayloadViewMode};
+use crate::views::status_tone;
 
 const SCHEME_OPTIONS: [(&str, &str); 2] = [("https", "https"), ("http", "http")];
 
@@ -49,6 +50,7 @@ pub fn show_repeater_view(
     let can_prev = hist_idx.is_some_and(|i| i > 0);
     let can_next = hist_idx.is_some_and(|i| i + 1 < hist_len);
     let mut edited = false;
+    let mut target_edited = false;
     let mut view_changed = false;
 
     ui.column().fill().bg(t.background).children(|ui| {
@@ -75,6 +77,7 @@ pub fn show_repeater_view(
                 {
                     rep.scheme = scheme_val.to_owned();
                     edited = true;
+                    target_edited = true;
                 }
 
                 if ui
@@ -87,6 +90,7 @@ pub fn show_repeater_view(
                     .changed()
                 {
                     edited = true;
+                    target_edited = true;
                 }
 
                 let port_placeholder = if scheme_val == "http" { "80" } else { "443" };
@@ -100,6 +104,7 @@ pub fn show_repeater_view(
                     .changed()
                 {
                     edited = true;
+                    target_edited = true;
                 }
 
                 if sending {
@@ -185,7 +190,8 @@ pub fn show_repeater_view(
                 if let Some((status_code, duration_ms, response_len, _)) = active_meta
                     && status_code > 0
                 {
-                    ui.badge(format_args!("{status_code}"));
+                    ui.badge(format_args!("{status_code}"))
+                        .tone(status_tone(status_code));
                     ui.badge(format_args!("{duration_ms}ms"));
                     ui.badge(format_args!("{response_len} B"));
                 }
@@ -193,7 +199,9 @@ pub fn show_repeater_view(
 
         ui.separator();
 
-        if parse_failed && let Some(err) = &rep.error {
+        if (parse_failed || !rep.error_is_send)
+            && let Some(err) = &rep.error
+        {
             ui.row().w_fill().px(12).py(6).children(|ui| {
                 ui.alert(format_args!("{err}")).danger();
             });
@@ -210,14 +218,20 @@ pub fn show_repeater_view(
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text("Request").text_sm();
                         if rep.dirty {
-                            ui.badge("未保存");
+                            ui.badge("未保存").warning();
                         }
                         if let Some(path) = &rep.path {
-                            ui.spacer();
-                            ui.text(format_args!("{}", path.display()))
-                                .text_sm()
-                                .muted()
-                                .truncate();
+                            ui.row()
+                                .w_fill()
+                                .min_w(0)
+                                .overflow_hidden()
+                                .justify_end()
+                                .children(|ui| {
+                                    ui.text(format_args!("{}", path.display()))
+                                        .text_sm()
+                                        .muted()
+                                        .truncate();
+                                });
                         }
                     });
 
@@ -233,14 +247,14 @@ pub fn show_repeater_view(
                             edited = true;
                         }
                     } else {
-                        let notice = rep
-                            .body_preview_notice
-                            .clone()
-                            .unwrap_or_else(|| "不可变原始 Body — 仅允许编辑请求头".to_owned());
                         let alert_title = match &rep.body {
                             floatsuite_core::http_wire::RequestBody::RawBytes(_) => "不可变二进制 Body",
                             floatsuite_core::http_wire::RequestBody::Utf8(_) => "不可变超大 Body",
                         };
+                        let notice = rep
+                            .body_preview_notice
+                            .as_deref()
+                            .unwrap_or("不可变原始 Body — 仅允许编辑请求头");
                         ui.alert(format_args!("{notice}")).title(alert_title).warning();
                         ui.text("请求头（可编辑）").text_sm().muted();
                         let resp = ui
@@ -288,7 +302,8 @@ pub fn show_repeater_view(
                             ui.spinner();
                             ui.text("正在发送请求...").text_sm().muted();
                         });
-                    } else if let Some(err) = &rep.error
+                    } else if rep.error_is_send
+                        && let Some(err) = &rep.error
                         && !parse_failed
                     {
                         ui.alert(format_args!("请求失败: {err}")).danger();
@@ -307,7 +322,7 @@ pub fn show_repeater_view(
                             .w_fill()
                             .h_fill()
                             .aria_label("Repeater 响应报文");
-                    } else if !sending && rep.error.is_none() {
+                    } else if !sending && !(rep.error_is_send && rep.error.is_some()) {
                         ui.column().fill().center().children(|ui| {
                             ui.empty("点击「发送」或按 Mod+Enter 重放请求");
                         });
@@ -317,6 +332,9 @@ pub fn show_repeater_view(
         rep.split_size = split_w;
     });
 
+    if target_edited && !rep.parse_failed && !rep.error_is_send && rep.validated_target().is_ok() {
+        rep.error = None;
+    }
     if edited && !rep.parse_failed {
         let now_dirty = rep.compute_dirty();
         rep.dirty = now_dirty;

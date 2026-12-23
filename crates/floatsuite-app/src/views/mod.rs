@@ -9,10 +9,33 @@ pub mod terminal;
 
 use std::path::PathBuf;
 
-use cpui::{Align, FileDialog, IconName, Side, Ui};
+use cpui::{Align, FileDialog, IconName, Side, Tone, Ui};
 
 use crate::actions::Cmd;
-use crate::state::{CaExportFormat, FloatSuiteApp, TabKind, ThemeMode, build_theme, file_label};
+use crate::state::{CaExportFormat, FloatSuiteApp, TabKind, ThemeMode, build_theme};
+
+/// Maps an HTTP status code to a semantic `cpui::Tone` for badges.
+pub(crate) fn status_tone(code: u16) -> Tone {
+    if (200..300).contains(&code) {
+        Tone::Success
+    } else if (300..400).contains(&code) {
+        Tone::Accent
+    } else if (400..500).contains(&code) {
+        Tone::Warning
+    } else if code >= 500 {
+        Tone::Danger
+    } else {
+        Tone::Neutral
+    }
+}
+
+/// Returns a display file name without allocating when the path's file name is valid UTF-8.
+pub(crate) fn path_name_cow(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
+    path.file_name()
+        .map(|n| n.to_string_lossy())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string_lossy())
+}
 
 enum TabBarAction {
     Activate(u64),
@@ -26,6 +49,10 @@ enum TabBarAction {
 
 /// Renders the entire Winc-style FloatSuite workbench (or welcome screen).
 pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    if let Some(curl) = app.history.pending_curl_clipboard.take() {
+        app.clipboard.write_text(ui, &curl);
+        app.status_message = Some("已复制为 curl 命令".to_owned());
+    }
     dispatch_actions(app, ui);
     handle_file_dialogs(app, ui);
 
@@ -157,7 +184,7 @@ fn show_welcome(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     ui.scroll().w_fill().max_h(180).children(|ui| {
                         ui.column().w_fill().gap(4).children(|ui| {
                             for path in &app.recent_workspaces {
-                                let label = file_label(path);
+                                let label = path_name_cow(path);
                                 ui.key(path, |ui| {
                                     let btn = ui
                                         .button(format_args!("{label}"))
@@ -251,12 +278,12 @@ fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         let tab_bg = if is_active {
                             t.background
                         } else {
-                            t.muted
+                            t.muted.alpha(0.0)
                         };
                         let tab_border = if is_active {
                             t.border
                         } else {
-                            t.muted
+                            t.muted.alpha(0.0)
                         };
                         let tab_icon = match kind {
                             TabKind::History => IconName::History,
@@ -269,12 +296,14 @@ fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         ui.key(tab_id, |ui| {
                             ui.row()
                                 .h(28)
-                                .px(8)
-                                .gap(4)
+                                .pl(4)
+                                .pr(if closable { 2 } else { 4 })
+                                .gap(2)
                                 .items_center()
                                 .rounded_sm()
                                 .bg(tab_bg)
                                 .border(1.0, tab_border)
+                                .when(!is_active, |r| r.muted())
                                 .children(|ui| {
                                     let btn = if matches!(kind, TabKind::Proxy) && queue_len > 0 {
                                         ui.button(format_args!("{title} •{queue_len}"))
@@ -371,7 +400,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
     if let Some(act) = action {
         match act {
-            TabBarAction::Activate(id) => app.active_tab_id = Some(id),
+            TabBarAction::Activate(id) => app.activate_tab(id),
             TabBarAction::Close(id) => app.close_tab(id),
             TabBarAction::NewRepeater => app.new_repeater_tab(),
             TabBarAction::NewTerminal => app.open_terminal_tab(),
@@ -439,11 +468,6 @@ fn show_bottom_terminal_drawer(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let mut close_drawer = false;
     let mut want_respawn = false;
-    let cwd_display = app
-        .bottom_terminal
-        .as_ref()
-        .map(|term| term.cwd.display().to_string())
-        .unwrap_or_default();
 
     ui.column().fill().bg(t.surface).children(|ui| {
         ui.row()
@@ -454,10 +478,17 @@ fn show_bottom_terminal_drawer(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .items_center()
             .bg(t.muted)
             .children(|ui| {
-                ui.text(format_args!(">_ Terminal ({cwd_display})"))
-                    .text_sm()
-                    .muted();
-                ui.spacer();
+                let cwd_display = app
+                    .bottom_terminal
+                    .as_ref()
+                    .map(|term| term.cwd_display.as_str())
+                    .unwrap_or("");
+                ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
+                    ui.text(format_args!(">_ Terminal ({cwd_display})"))
+                        .text_sm()
+                        .muted()
+                        .truncate();
+                });
                 let close_btn = ui
                     .button("关闭底部终端")
                     .icon(IconName::Close)
@@ -536,20 +567,27 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             } else {
                 "Intercept: OFF"
             };
-            let intercept_btn = ui
-                .button(intercept_text)
-                .ghost()
-                .small()
-                .aria_label("切换拦截状态");
-            if intercept_btn.clicked() {
-                toggle_intercept = true;
-            }
+            ui.row()
+                .rounded_sm()
+                .when(app.proxy.intercept_enabled, |r| {
+                    r.bg(t.warning.alpha(0.16)).text_color(t.warning)
+                })
+                .children(|ui| {
+                    let intercept_btn = ui
+                        .button(intercept_text)
+                        .ghost()
+                        .small()
+                        .aria_label("切换拦截状态");
+                    if intercept_btn.clicked() {
+                        toggle_intercept = true;
+                    }
+                });
 
-            if let Some(msg) = &app.status_message {
-                ui.text(format_args!("{msg}")).text_sm().muted().truncate();
-            }
-
-            ui.spacer();
+            ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
+                if let Some(msg) = &app.status_message {
+                    ui.text(format_args!("{msg}")).text_sm().muted().truncate();
+                }
+            });
 
             let ca_btn = ui
                 .button("CA 证书")
@@ -610,13 +648,20 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     ui.column().w(260).p(12).gap(10).children(|ui| {
                         ui.text("代理设置").text_sm();
                         ui.field("默认监听地址").children(|ui| {
+                            let saved_addr = app
+                                .workspace
+                                .as_ref()
+                                .map(|ws| ws.config.listen_addr.as_str());
                             let input = ui
                                 .text_input(&mut app.proxy.listen_addr_input)
                                 .placeholder("127.0.0.1:8080")
                                 .mono()
                                 .small()
                                 .response();
-                            if input.submitted() || input.lost_focus() {
+                            if (input.submitted() || input.lost_focus())
+                                && saved_addr
+                                    .is_some_and(|saved| saved != app.proxy.listen_addr_input.trim())
+                            {
                                 config_changed = true;
                             }
                         });
@@ -651,7 +696,16 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             ThemeMode::Light => ThemeMode::Dark,
             ThemeMode::Dark => ThemeMode::Light,
         };
-        ui.set_theme(build_theme(app.theme_mode));
+        let motion = ui.theme().motion;
+        let mut light = build_theme(ThemeMode::Light);
+        let mut dark = build_theme(ThemeMode::Dark);
+        light.motion = motion;
+        dark.motion = motion;
+        ui.set_themes(light, dark);
+        ui.set_appearance(match app.theme_mode {
+            ThemeMode::Light => cpui::Appearance::Light,
+            ThemeMode::Dark => cpui::Appearance::Dark,
+        });
     }
     if toggle_bottom {
         app.toggle_bottom_terminal();

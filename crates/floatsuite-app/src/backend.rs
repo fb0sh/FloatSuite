@@ -181,14 +181,17 @@ impl BackendBridge {
     }
 
     /// Opens the workspace's SQLite WAL `HistoryStore`.
+    ///
+    /// Opens the new database before tearing down the previous workspace so a failure
+    /// preserves the currently active workspace store and proxy state.
     pub fn open_workspace_store(
         &mut self,
         workspace: &Workspace,
     ) -> Result<Arc<HistoryStore>, String> {
-        self.close_workspace();
         let store = HistoryStore::open(&workspace.history_db_path())
             .map(Arc::new)
             .map_err(|err| format!("打开历史数据库失败: {err}"))?;
+        self.close_workspace();
         self.history_store = Some(Arc::clone(&store));
         Ok(store)
     }

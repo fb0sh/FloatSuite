@@ -3,10 +3,11 @@
 
 use std::path::PathBuf;
 
-use cpui::{FileDialog, IconName, Rect, Ui};
+use cpui::{ButtonVariant, FileDialog, IconName, Rect, Ui};
 use floatsuite_core::workspace::FileTreeNode;
 
-use crate::state::{CaExportFormat, FloatSuiteApp, SidebarMode, file_label};
+use crate::state::{CaExportFormat, FloatSuiteApp, SidebarMode, TabKind};
+use crate::views::path_name_cow;
 
 enum SidebarAction {
     Collapse,
@@ -27,6 +28,16 @@ enum SidebarAction {
 pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let mut action: Option<SidebarAction> = None;
+    let active_tab_kind = app
+        .active_tab_id
+        .and_then(|id| app.tabs.iter().find(|tab| tab.id == id))
+        .map(|tab| tab.kind);
+    let active_repeater_path = match active_tab_kind {
+        Some(TabKind::Repeater(rep_id)) => {
+            app.repeaters.get(&rep_id).and_then(|r| r.path.as_deref())
+        }
+        _ => None,
+    };
 
     ui.column().fill().bg(t.surface).children(|ui| {
         // Top bar: collapse + Files/Modules switcher
@@ -51,24 +62,34 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
                 ui.spacer();
 
+                let files_variant = if app.sidebar_mode == SidebarMode::Files {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                };
                 let files_btn = ui
                     .button("文件树模式")
                     .icon(IconName::Files)
                     .icon_only()
                     .small()
-                    .ghost()
+                    .variant(files_variant)
                     .aria_label("文件树模式")
                     .tooltip("文件树模式");
                 if files_btn.clicked() {
                     action = Some(SidebarAction::SetMode(SidebarMode::Files));
                 }
 
+                let modules_variant = if app.sidebar_mode == SidebarMode::Modules {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                };
                 let modules_btn = ui
                     .button("功能模块模式")
                     .icon(IconName::Modules)
                     .icon_only()
                     .small()
-                    .ghost()
+                    .variant(modules_variant)
                     .aria_label("功能模块模式")
                     .tooltip("功能模块模式");
                 if modules_btn.clicked() {
@@ -100,39 +121,45 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         ui.text("FS").text_sm().text_color(t.accent_foreground);
                     });
 
-                let proj_btn = ui
-                    .button(format_args!("{ws_name}"))
-                    .icon_end(IconName::ChevronDown)
-                    .ghost()
-                    .small()
-                    .aria_label("切换项目文件夹")
-                    .response();
-                ui.dropdown_menu(&proj_btn).children(|ui| {
-                    for path in &app.recent_workspaces {
-                        let label = file_label(path);
-                        ui.key(path, |ui| {
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .items_center()
+                    .children(|ui| {
+                        let proj_btn = ui
+                            .button(format_args!("{ws_name}"))
+                            .icon_end(IconName::ChevronDown)
+                            .ghost()
+                            .small()
+                            .aria_label("切换项目文件夹")
+                            .tooltip(format_args!("{ws_name}"))
+                            .response();
+                        ui.dropdown_menu(&proj_btn).children(|ui| {
+                            for path in &app.recent_workspaces {
+                                let label = path_name_cow(path);
+                                ui.key(path, |ui| {
+                                    if ui
+                                        .menu_item(format_args!("{label}"))
+                                        .icon(IconName::Folder)
+                                        .clicked()
+                                    {
+                                        action = Some(SidebarAction::OpenWorkspace(path.clone()));
+                                    }
+                                });
+                            }
+                            if !app.recent_workspaces.is_empty() {
+                                ui.menu_separator();
+                            }
                             if ui
-                                .menu_item(format_args!("{label}"))
-                                .icon(IconName::Folder)
+                                .menu_item("打开文件夹...")
+                                .icon(IconName::FolderOpen)
                                 .clicked()
                             {
-                                action = Some(SidebarAction::OpenWorkspace(path.clone()));
+                                action = Some(SidebarAction::OpenFolderDialog);
                             }
                         });
-                    }
-                    if !app.recent_workspaces.is_empty() {
-                        ui.menu_separator();
-                    }
-                    if ui
-                        .menu_item("打开文件夹...")
-                        .icon(IconName::FolderOpen)
-                        .clicked()
-                    {
-                        action = Some(SidebarAction::OpenFolderDialog);
-                    }
-                });
-
-                ui.spacer();
+                    });
 
                 let new_btn = ui
                     .button("新建 Repeater 请求")
@@ -201,30 +228,41 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 SidebarMode::Modules => {
                     let queue_len = app.proxy.queue.len();
                     let history_count = app.history.total_count;
-                    let mut http_files = Vec::new();
-                    collect_http_files(&app.file_tree, &mut http_files);
+                    let proxy_variant = if active_tab_kind == Some(TabKind::Proxy) {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    };
+                    let history_variant = if active_tab_kind == Some(TabKind::History) {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    };
 
                     ui.column().w_fill().gap(4).children(|ui| {
-                        let proxy_label = if queue_len > 0 {
-                            format!("Proxy •{queue_len}")
+                        let proxy_clicked = if queue_len > 0 {
+                            ui.button(format_args!("Proxy •{queue_len}"))
+                                .icon(IconName::Zap)
+                                .variant(proxy_variant)
+                                .w_fill()
+                                .aria_label("Proxy 模块")
+                                .clicked()
                         } else {
-                            "Proxy".to_owned()
+                            ui.button("Proxy")
+                                .icon(IconName::Zap)
+                                .variant(proxy_variant)
+                                .w_fill()
+                                .aria_label("Proxy 模块")
+                                .clicked()
                         };
-                        if ui
-                            .button(format_args!("{proxy_label}"))
-                            .icon(IconName::Zap)
-                            .ghost()
-                            .w_fill()
-                            .aria_label("Proxy 模块")
-                            .clicked()
-                        {
+                        if proxy_clicked {
                             action = Some(SidebarAction::OpenProxy);
                         }
 
                         if ui
                             .button(format_args!("History ({history_count})"))
                             .icon(IconName::History)
-                            .ghost()
+                            .variant(history_variant)
                             .w_fill()
                             .aria_label("History 模块")
                             .clicked()
@@ -233,21 +271,49 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         }
 
                         ui.separator();
-                        ui.text("Repeater 请求").text_sm().muted();
-                        for path in &http_files {
-                            let label = file_label(path);
-                            ui.key(path, |ui| {
+                        ui.row().w_fill().px(4).items_center().children(|ui| {
+                            ui.text("Repeater 请求").text_sm().muted();
+                            ui.spacer();
+                            ui.text(format_args!("{}", app.http_files_cache.len()))
+                                .text_sm()
+                                .muted()
+                                .tabular_nums(true);
+                        });
+                        if app.http_files_cache.is_empty() {
+                            ui.column().w_fill().px(6).py(6).gap(6).children(|ui| {
+                                ui.text("暂无 .http 请求文件").text_sm().muted();
                                 if ui
-                                    .button(format_args!("{label}"))
-                                    .icon(IconName::Send)
-                                    .ghost()
+                                    .button("新建 Repeater")
+                                    .icon(IconName::Plus)
+                                    .small()
+                                    .outline()
                                     .w_fill()
-                                    .aria_label(format_args!("打开 Repeater {label}"))
                                     .clicked()
                                 {
-                                    action = Some(SidebarAction::OpenPath(path.clone()));
+                                    action = Some(SidebarAction::NewRepeater);
                                 }
                             });
+                        } else {
+                            for path in &app.http_files_cache {
+                                let label = path_name_cow(path);
+                                let item_variant = if active_repeater_path == Some(path.as_path()) {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Ghost
+                                };
+                                ui.key(path, |ui| {
+                                    if ui
+                                        .button(format_args!("{label}"))
+                                        .icon(IconName::Send)
+                                        .variant(item_variant)
+                                        .w_fill()
+                                        .aria_label(format_args!("打开 Repeater {label}"))
+                                        .clicked()
+                                    {
+                                        action = Some(SidebarAction::OpenPath(path.clone()));
+                                    }
+                                });
+                            }
                         }
 
                         ui.separator();
@@ -269,12 +335,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
         // Bottom collapsible Proxy summary card
         ui.column().w_fill().px(8).py(6).gap(6).children(|ui| {
-            let addr = app
-                .proxy
-                .bound_addr
-                .as_deref()
-                .unwrap_or(app.proxy.listen_addr_input.as_str())
-                .to_owned();
             let running = app.proxy.running;
             let mut intercept_on = app.proxy.intercept_enabled;
             let dot_color = if running {
@@ -282,6 +342,11 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             } else {
                 t.muted_foreground
             };
+            let addr_str = app
+                .proxy
+                .bound_addr
+                .as_deref()
+                .unwrap_or(app.proxy.listen_addr_input.as_str());
 
             ui.collapsible("Proxy")
                 .open(&mut app.proxy.summary_expanded)
@@ -291,7 +356,10 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             ui.canvas(8, 8).pointer_events_none().paint(|p| {
                                 p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, dot_color);
                             });
-                            ui.text(format_args!("{addr}")).text_sm().mono().truncate();
+                            ui.text(format_args!("{addr_str}"))
+                                .text_sm()
+                                .mono()
+                                .truncate();
                         });
                         ui.row().w_fill().gap(6).items_center().children(|ui| {
                             let label = if running { "停止" } else { "启动" };
@@ -390,19 +458,11 @@ fn render_tree_nodes(
                 .item(node.path.clone(), format_args!("{}", node.name))
                 .icon(icon)
                 .show();
-            if resp.clicked() || resp.changed() || resp.submitted() {
+            // Open only on explicit click or Enter/double-click (`submitted`), so
+            // arrow-key navigation browses selection without opening every file.
+            if resp.clicked() || resp.submitted() {
                 *action = Some(SidebarAction::OpenPath(node.path.clone()));
             }
-        }
-    }
-}
-
-fn collect_http_files(nodes: &[FileTreeNode], out: &mut Vec<PathBuf>) {
-    for node in nodes {
-        if node.is_dir {
-            collect_http_files(&node.children, out);
-        } else if node.is_http_file {
-            out.push(node.path.clone());
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
@@ -30,7 +31,9 @@ pub enum InterceptDecision {
     ///
     /// When `auto_content_length` is `true`, `Transfer-Encoding: chunked` is stripped and
     /// `Content-Length` is recalculated from `body` before writing to upstream.
-    /// When `false`, `head_text` and `body` are written directly (raw wire mode).
+    /// When `false`, `head_text` and `body` are written in raw wire mode, except that if
+    /// `head_text` still specifies `Transfer-Encoding: chunked`, `body` is cleanly chunk-encoded
+    /// so valid HTTP/1.1 framing is preserved on the wire.
     ForwardModified {
         head_text: String,
         body: RequestBody,
@@ -47,17 +50,22 @@ struct InterceptState {
     pending: HashMap<u64, oneshot::Sender<InterceptDecision>>,
 }
 
-/// Cloneable thread-safe controller for enabling/disabling interception and resolving queued items.
-#[derive(Clone)]
-pub struct InterceptController {
-    state: Arc<Mutex<InterceptState>>,
+struct InterceptInner {
+    enabled: AtomicBool,
+    state: Mutex<InterceptState>,
     events: Sender<ProxyEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// Cloneable thread-safe controller for enabling/disabling interception and resolving queued items.
+#[derive(Clone)]
+pub struct InterceptController {
+    inner: Arc<InterceptInner>,
+}
+
 impl fmt::Debug for InterceptController {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         f.debug_struct("InterceptController")
             .field("enabled", &state.enabled)
             .field("pending_len", &state.pending.len())
@@ -65,17 +73,30 @@ impl fmt::Debug for InterceptController {
     }
 }
 
+fn remove_from_order(order: &mut VecDeque<u64>, id: u64) {
+    if order.front() == Some(&id) {
+        order.pop_front();
+    } else if order.back() == Some(&id) {
+        order.pop_back();
+    } else if let Some(pos) = order.iter().position(|&queued_id| queued_id == id) {
+        order.remove(pos);
+    }
+}
+
 impl InterceptController {
     pub(crate) fn new(events: Sender<ProxyEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
-            state: Arc::new(Mutex::new(InterceptState {
-                enabled: false,
-                next_id: 1,
-                order: VecDeque::new(),
-                pending: HashMap::new(),
-            })),
-            events,
-            wake,
+            inner: Arc::new(InterceptInner {
+                enabled: AtomicBool::new(false),
+                state: Mutex::new(InterceptState {
+                    enabled: false,
+                    next_id: 1,
+                    order: VecDeque::new(),
+                    pending: HashMap::new(),
+                }),
+                events,
+                wake,
+            }),
         }
     }
 
@@ -84,62 +105,70 @@ impl InterceptController {
     /// When set to `false`, all currently queued requests are immediately flushed in FIFO order
     /// with [`InterceptDecision::ForwardOriginal`] and emit [`ProxyEvent::InterceptResolved`].
     pub fn set_enabled(&self, enabled: bool) {
-        let flushed_any = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let flushed = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             state.enabled = enabled;
+            self.inner.enabled.store(enabled, Ordering::Release);
             if enabled {
-                false
+                Vec::new()
             } else {
-                self.flush_locked(&mut state)
+                self.drain_all_locked(&mut state)
             }
         };
 
-        if flushed_any {
-            (self.wake)();
+        if !flushed.is_empty() {
+            for tx in flushed {
+                let _ = tx.send(InterceptDecision::ForwardOriginal);
+            }
+            (self.inner.wake)();
         }
     }
 
     /// Returns whether new eligible requests are currently queued for interception.
     pub fn is_enabled(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.enabled
+        self.inner.enabled.load(Ordering::Acquire)
     }
 
     /// Resolves queued request `id` with `decision`.
     ///
     /// Returns `true` if `id` was pending and successfully delivered to the waiting proxy task.
     pub fn decide(&self, id: u64, decision: InterceptDecision) -> bool {
-        let sent = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(tx) = state.pending.remove(&id) else {
                 return false;
             };
-            state.order.retain(|&queued_id| queued_id != id);
-            let sent = tx.send(decision).is_ok();
-            // Send event while holding state lock to guarantee InterceptQueued precedes InterceptResolved.
-            let _ = self.events.send(ProxyEvent::InterceptResolved(id));
-            sent
+            remove_from_order(&mut state.order, id);
+            // Send event while holding state lock (requires unbounded channel) to guarantee
+            // InterceptQueued precedes InterceptResolved, and InterceptResolved precedes any
+            // HistoryAdded emitted after `tx.send` resumes the proxy task.
+            let _ = self.inner.events.send(ProxyEvent::InterceptResolved(id));
+            tx
         };
 
-        (self.wake)();
+        let sent = tx.send(decision).is_ok();
+        (self.inner.wake)();
         sent
     }
 
     /// Forwards all currently queued requests in FIFO order without changing the enabled state.
     pub fn forward_all(&self) {
-        let flushed_any = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.flush_locked(&mut state)
+        let flushed = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.drain_all_locked(&mut state)
         };
 
-        if flushed_any {
-            (self.wake)();
+        if !flushed.is_empty() {
+            for tx in flushed {
+                let _ = tx.send(InterceptDecision::ForwardOriginal);
+            }
+            (self.inner.wake)();
         }
     }
 
     /// Returns queued request IDs in FIFO order.
     pub fn pending_ids(&self) -> Vec<u64> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state.order.iter().copied().collect()
     }
 
@@ -152,7 +181,7 @@ impl InterceptController {
         was_chunked: bool,
     ) -> Option<PendingIntercept> {
         let (id, rx) = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if !state.enabled {
                 return None;
             }
@@ -170,12 +199,13 @@ impl InterceptController {
                 original_wire,
                 was_chunked,
             };
-            // Send event while holding state lock to guarantee InterceptQueued precedes InterceptResolved.
-            let _ = self.events.send(ProxyEvent::InterceptQueued(req));
+            // Send event while holding state lock (requires unbounded channel) to guarantee
+            // InterceptQueued precedes InterceptResolved.
+            let _ = self.inner.events.send(ProxyEvent::InterceptQueued(req));
             (id, rx)
         };
 
-        (self.wake)();
+        (self.inner.wake)();
         Some(PendingIntercept {
             id,
             rx: Some(rx),
@@ -184,24 +214,32 @@ impl InterceptController {
         })
     }
 
-    fn flush_locked(&self, state: &mut InterceptState) -> bool {
-        let mut flushed_any = false;
+    fn drain_all_locked(
+        &self,
+        state: &mut InterceptState,
+    ) -> Vec<oneshot::Sender<InterceptDecision>> {
+        let mut senders = Vec::with_capacity(state.order.len());
         while let Some(id) = state.order.pop_front() {
             if let Some(tx) = state.pending.remove(&id) {
-                let _ = tx.send(InterceptDecision::ForwardOriginal);
-                let _ = self.events.send(ProxyEvent::InterceptResolved(id));
-                flushed_any = true;
+                let _ = self.inner.events.send(ProxyEvent::InterceptResolved(id));
+                senders.push(tx);
             }
         }
-        flushed_any
+        if !state.pending.is_empty() {
+            for (id, tx) in state.pending.drain() {
+                let _ = self.inner.events.send(ProxyEvent::InterceptResolved(id));
+                senders.push(tx);
+            }
+        }
+        senders
     }
 
     fn remove_cancelled(&self, id: u64) {
         let removed = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.pending.remove(&id).is_some() {
-                state.order.retain(|&queued_id| queued_id != id);
-                let _ = self.events.send(ProxyEvent::InterceptResolved(id));
+                remove_from_order(&mut state.order, id);
+                let _ = self.inner.events.send(ProxyEvent::InterceptResolved(id));
                 true
             } else {
                 false
@@ -209,7 +247,7 @@ impl InterceptController {
         };
 
         if removed {
-            (self.wake)();
+            (self.inner.wake)();
         }
     }
 }
@@ -322,5 +360,66 @@ mod tests {
         let events: Vec<ProxyEvent> = rx.try_iter().collect();
         assert!(events.contains(&ProxyEvent::InterceptResolved(p3_id)));
         assert!(wakes.load(Ordering::Relaxed) >= 4);
+    }
+
+    #[tokio::test]
+    async fn out_of_order_decide_and_event_ordering_stay_consistent() {
+        let (tx, rx) = unbounded();
+        let ctrl = InterceptController::new(tx, Arc::new(|| {}));
+        ctrl.set_enabled(true);
+
+        let p1 = ctrl
+            .enqueue(
+                test_target(),
+                "GET /1 HTTP/1.1".into(),
+                RequestBody::Utf8(String::new()),
+                Vec::new(),
+                false,
+            )
+            .expect("p1");
+        let p2 = ctrl
+            .enqueue(
+                test_target(),
+                "GET /2 HTTP/1.1".into(),
+                RequestBody::Utf8(String::new()),
+                Vec::new(),
+                false,
+            )
+            .expect("p2");
+        let p3 = ctrl
+            .enqueue(
+                test_target(),
+                "GET /3 HTTP/1.1".into(),
+                RequestBody::Utf8(String::new()),
+                Vec::new(),
+                false,
+            )
+            .expect("p3");
+        let (id1, id2, id3) = (p1.id, p2.id, p3.id);
+
+        // Remove middle, then back, then front.
+        assert!(ctrl.decide(id2, InterceptDecision::Drop));
+        assert_eq!(ctrl.pending_ids(), vec![id1, id3]);
+        assert!(ctrl.decide(id3, InterceptDecision::ForwardOriginal));
+        assert_eq!(ctrl.pending_ids(), vec![id1]);
+        assert!(ctrl.decide(id1, InterceptDecision::ForwardOriginal));
+        assert!(ctrl.pending_ids().is_empty());
+
+        assert_eq!(p2.wait().await, InterceptDecision::Drop);
+        assert_eq!(p3.wait().await, InterceptDecision::ForwardOriginal);
+        assert_eq!(p1.wait().await, InterceptDecision::ForwardOriginal);
+
+        let events: Vec<ProxyEvent> = rx.try_iter().collect();
+        for id in [id1, id2, id3] {
+            let q_pos = events
+                .iter()
+                .position(|e| matches!(e, ProxyEvent::InterceptQueued(r) if r.id == id))
+                .expect("queued event");
+            let r_pos = events
+                .iter()
+                .position(|e| *e == ProxyEvent::InterceptResolved(id))
+                .expect("resolved event");
+            assert!(q_pos < r_pos, "queued must precede resolved for id {id}");
+        }
     }
 }

@@ -4,9 +4,8 @@ use std::time::Duration;
 
 use cpui::{Align, IconName, TableColumn, Theme, Ui};
 
-use crate::state::{
-    FloatSuiteApp, PayloadViewMode, build_history_curl, format_history_url,
-};
+use crate::state::{FloatSuiteApp, PayloadViewMode, format_history_url};
+use crate::views::status_tone;
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 
@@ -31,11 +30,12 @@ const STATUS_OPTIONS: [(&str, &str); 5] = [
 
 enum HistoryAction {
     RefreshNow,
+    ResetFilters,
     SelectRow(i64),
     SendToRepeater(i64),
     CopyCurl(i64),
     CopyUrlById(i64),
-    CopyUrl(String),
+    CopySelectedUrl,
     DeleteRow(i64),
     OpenClearDialog,
     ClearAllConfirmed,
@@ -84,10 +84,10 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .children(|ui| {
                 let search = ui
                     .text_input(&mut app.history.filter.search)
-                    .placeholder("搜索 Host / Path / Method...")
+                    .placeholder("搜索 Host / Path / Method / 状态码...")
                     .icon(IconName::Search)
                     .small()
-                    .w(220)
+                    .w(236)
                     .aria_label("搜索历史")
                     .response();
                 if search.submitted() {
@@ -138,6 +138,17 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
                 ui.spacer();
 
+                if app.history.rows.len() != app.history.total_count {
+                    ui.text(format_args!(
+                        "显示 {} / {} 条",
+                        app.history.rows.len(),
+                        app.history.total_count
+                    ))
+                    .text_sm()
+                    .muted()
+                    .tabular_nums(true);
+                }
+
                 if ui
                     .button("清空历史")
                     .icon(IconName::Trash)
@@ -168,51 +179,64 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .min_rest(140)
             .first(|ui| {
                 let row_count = app.history.rows.len();
-                let mut selected_row = app
-                    .history
-                    .selected_id
-                    .and_then(|id| app.history.rows.iter().position(|r| r.id == id));
-
-                let rows_ref = &app.history.rows;
-                let table_resp = ui
-                    .table(&columns, row_count)
-                    .row_height(26)
-                    .h_fill()
-                    .selected(&mut selected_row)
-                    .show(|row, i| {
-                        let item = &rows_ref[i];
-                        let row_id = item.id;
-                        let resp = row.response();
-                        row.text(format_args!("{}", item.id)).tabular_nums(true).muted();
-                        row.text(format_args!("{}", item.host)).truncate();
-                        row.text(format_args!("{}", item.method)).mono();
-                        row.cell(|ui| {
-                            ui.text(format_args!("{}", item.path)).mono().truncate();
-                            render_row_context_menu(ui, &resp, row_id, &mut action);
-                        });
-                        row.text(format_args!("{}", item.status_code))
-                            .tabular_nums(true)
-                            .text_color(status_color(item.status_code, &t));
-                        row.text(format_args!("{}", item.response_len))
-                            .tabular_nums(true)
-                            .muted();
-                        row.text(format_args!("{}", item.mime_type)).truncate().muted();
-                        row.text(format_args!("{}ms", item.duration_ms))
-                            .tabular_nums(true)
-                            .muted();
-                    });
-
-                if table_resp.changed()
-                    && let Some(idx) = selected_row
-                    && let Some(summary) = app.history.rows.get(idx)
-                {
-                    action = Some(HistoryAction::SelectRow(summary.id));
-                }
-
                 if row_count == 0 {
-                    ui.row().w_fill().p(16).center().children(|ui| {
-                        ui.text("暂无匹配的抓包记录").text_sm().muted();
-                    });
+                    ui.column()
+                        .fill()
+                        .center()
+                        .bg(t.background)
+                        .gap(10)
+                        .p(16)
+                        .children(|ui| {
+                            if app.history.total_count == 0 {
+                                ui.empty("暂无抓包记录，启动 Proxy 捕获流量后将显示在这里");
+                            } else {
+                                ui.empty("暂无匹配的抓包记录");
+                                if ui.button("重置筛选").small().outline().clicked() {
+                                    action = Some(HistoryAction::ResetFilters);
+                                }
+                            }
+                        });
+                } else {
+                    let mut selected_row = app
+                        .history
+                        .selected_id
+                        .and_then(|id| app.history.rows.iter().position(|r| r.id == id));
+
+                    let rows_ref = &app.history.rows;
+                    let table_resp = ui
+                        .table(&columns, row_count)
+                        .row_height(26)
+                        .h_fill()
+                        .selected(&mut selected_row)
+                        .show(|row, i| {
+                            let item = &rows_ref[i];
+                            let row_id = item.id;
+                            let resp = row.response();
+                            row.text(format_args!("{}", item.id)).tabular_nums(true).muted();
+                            row.text(format_args!("{}", item.host)).truncate();
+                            row.text(format_args!("{}", item.method)).mono();
+                            row.cell(|ui| {
+                                ui.text(format_args!("{}", item.path)).mono().truncate();
+                                render_row_context_menu(ui, &resp, row_id, &mut action);
+                            });
+                            row.text(format_args!("{}", item.status_code))
+                                .tabular_nums(true)
+                                .text_color(status_color(item.status_code, &t));
+                            row.text(format_args!("{}", item.response_len))
+                                .tabular_nums(true)
+                                .muted();
+                            row.text(format_args!("{}", item.mime_type)).truncate().muted();
+                            row.text(format_args!("{}ms", item.duration_ms))
+                                .tabular_nums(true)
+                                .muted();
+                        });
+
+                    if table_resp.changed()
+                        && let Some(idx) = selected_row
+                        && let Some(summary) = app.history.rows.get(idx)
+                    {
+                        action = Some(HistoryAction::SelectRow(summary.id));
+                    }
                 }
             })
             .second(|ui| {
@@ -240,22 +264,10 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     if let Some(act) = action {
         match act {
             HistoryAction::RefreshNow => app.refresh_history_query(),
+            HistoryAction::ResetFilters => app.reset_history_filters(),
             HistoryAction::SelectRow(id) => app.select_history_row(id),
             HistoryAction::SendToRepeater(id) => app.send_history_to_repeater(id),
-            HistoryAction::CopyCurl(id) => {
-                if let Some(detail) = app
-                    .history
-                    .selected_detail
-                    .as_ref()
-                    .filter(|d| d.summary.id == id)
-                {
-                    let curl = build_history_curl(detail);
-                    app.clipboard.write_text(ui, &curl);
-                    app.status_message = Some("已复制为 curl 命令".to_owned());
-                } else {
-                    app.status_message = Some("请先点击选中该行以加载报文后再复制 curl".to_owned());
-                }
-            }
+            HistoryAction::CopyCurl(id) => app.copy_history_curl(id, ui),
             HistoryAction::CopyUrlById(id) => {
                 if let Some(summary) = app.history.rows.iter().find(|r| r.id == id) {
                     let url = format_history_url(summary);
@@ -263,9 +275,12 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     app.status_message = Some("已复制 URL".to_owned());
                 }
             }
-            HistoryAction::CopyUrl(url) => {
-                app.clipboard.write_text(ui, &url);
-                app.status_message = Some("已复制 URL".to_owned());
+            HistoryAction::CopySelectedUrl => {
+                if !app.history.selected_url_display.is_empty() {
+                    app.clipboard
+                        .write_text(ui, &app.history.selected_url_display);
+                    app.status_message = Some("已复制 URL".to_owned());
+                }
             }
             HistoryAction::DeleteRow(id) => app.delete_history_row(id),
             HistoryAction::OpenClearDialog => ui.open_dialog("clear_history"),
@@ -340,12 +355,10 @@ fn show_inspector(
     };
 
     let selected_id = detail.summary.id;
-    let url = format_history_url(&detail.summary);
     let status_code = detail.summary.status_code;
     let duration_ms = detail.summary.duration_ms;
     let req_bytes = detail.request_raw.len();
     let resp_bytes = detail.response_raw.len();
-    let method = detail.summary.method.clone();
 
     ui.column().fill().bg(t.surface).children(|ui| {
         // Inspector top action bar
@@ -358,16 +371,25 @@ fn show_inspector(
             .bg(t.muted)
             .children(|ui| {
                 ui.badge(format_args!("#{selected_id}"));
-                ui.text(format_args!("{method} {url}"))
-                    .text_sm()
-                    .mono()
-                    .truncate();
-                ui.badge(format_args!("{status_code}"));
+                ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
+                    let method = app
+                        .history
+                        .selected_detail
+                        .as_ref()
+                        .map(|d| d.summary.method.as_str())
+                        .unwrap_or("");
+                    let url = app.history.selected_url_display.as_str();
+                    ui.text(format_args!("{method} {url}"))
+                        .text_sm()
+                        .mono()
+                        .truncate();
+                });
+                ui.badge(format_args!("{status_code}"))
+                    .tone(status_tone(status_code));
                 ui.text(format_args!("{duration_ms}ms"))
                     .text_sm()
                     .muted()
                     .tabular_nums(true);
-                ui.spacer();
                 if ui
                     .button("发送到 Repeater")
                     .icon(IconName::Send)
@@ -392,7 +414,7 @@ fn show_inspector(
                     .outline()
                     .clicked()
                 {
-                    *action = Some(HistoryAction::CopyUrl(url));
+                    *action = Some(HistoryAction::CopySelectedUrl);
                 }
                 if ui
                     .button("删除")

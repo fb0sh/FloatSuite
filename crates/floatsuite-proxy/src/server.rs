@@ -1,10 +1,10 @@
 //! Async HTTP/HTTPS MITM proxy server with streaming oversized bypass and tunnel fallbacks.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::Sender;
@@ -32,7 +32,20 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::intercept::{InterceptController, InterceptDecision};
 
-const STREAM_BUF_BYTES: usize = 64 * 1024;
+const IO_BUF_BYTES: usize = 32 * 1024;
+const INITIAL_BODY_CAP_BYTES: usize = 64 * 1024;
+
+static STRICT_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+static RELAXED_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+
+fn cached_upstream_tls_config(strict: bool) -> Arc<ClientConfig> {
+    let slot = if strict {
+        &STRICT_TLS_CONFIG
+    } else {
+        &RELAXED_TLS_CONFIG
+    };
+    Arc::clone(slot.get_or_init(|| build_tls_client_config(strict)))
+}
 
 /// Events emitted by the running proxy server to the UI/backend bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,10 +179,19 @@ struct RequestHead {
 }
 
 struct StreamedResponse {
-    raw_head: Vec<u8>,
     parsed: ParsedResponseHead,
-    captured_body: Vec<u8>,
+    raw_message: Vec<u8>,
     truncated: bool,
+}
+
+enum ResponseFailure {
+    /// Upstream closed or errored before delivering a single response byte.
+    BeforeAnyBytes(ConnError),
+    /// Upstream sent at least one byte (or malformed HTTP) or client write failed.
+    AfterUpstreamBytes {
+        err: ConnError,
+        client_head_sent: bool,
+    },
 }
 
 enum ClientBody {
@@ -223,6 +245,14 @@ impl ConnError {
 }
 
 /// Starts the async HTTP/HTTPS MITM proxy on `cfg.listen_addr`.
+///
+/// # Channel Requirements
+///
+/// `events` **must** be an unbounded [`crossbeam_channel::Sender`] (for example from
+/// `crossbeam_channel::unbounded()`). [`InterceptController`] emits
+/// [`ProxyEvent::InterceptQueued`] and [`ProxyEvent::InterceptResolved`] while holding its
+/// internal lock to guarantee strict event ordering; passing a bounded channel could block
+/// proxy worker tasks or deadlock if the consumer thread also invokes controller methods.
 pub async fn start_proxy(
     cfg: ProxyConfig,
     ca: Arc<CaAuthority>,
@@ -237,7 +267,7 @@ pub async fn start_proxy(
             source,
         })?;
     let listen_addr = listener.local_addr().map_err(ProxyError::LocalAddr)?;
-    let upstream_tls = build_tls_client_config(cfg.strict_upstream_tls);
+    let upstream_tls = cached_upstream_tls_config(cfg.strict_upstream_tls);
     let intercept = InterceptController::new(events.clone(), Arc::clone(&wake));
 
     let ctx = Arc::new(ProxyContext {
@@ -306,7 +336,7 @@ async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
 
 async fn handle_connection(stream: TcpStream, ctx: Arc<ProxyContext>) -> Result<(), ConnError> {
     let _ = stream.set_nodelay(true);
-    let mut client = BufReader::new(stream);
+    let mut client = BufReader::with_capacity(IO_BUF_BYTES, stream);
 
     let first_head = match read_request_head(&mut client).await {
         Ok(Some(head)) => head,
@@ -354,7 +384,7 @@ async fn handle_connection(stream: TcpStream, ctx: Arc<ProxyContext>) -> Result<
             .accept(client)
             .await
             .map_err(|e| ConnError::Ca(format!("client TLS accept failed for {host}: {e}")))?;
-        let mut tls_client = BufReader::new(tls_stream);
+        let mut tls_client = BufReader::with_capacity(IO_BUF_BYTES, tls_stream);
         let tunnel_target = TargetEndpoint {
             scheme: "https".to_string(),
             host,
@@ -400,8 +430,8 @@ where
                 }
             };
 
-        let forward_head = rewrite_request_head(
-            &req_head.raw_head,
+        let forward_head = rewrite_request_head_owned(
+            req_head.raw_head,
             if !is_tls && is_absolute_http_target(&req_head.parsed.target) {
                 Some(origin_target.as_str())
             } else {
@@ -456,7 +486,14 @@ where
                 .await
                 {
                     Ok(resp) => resp,
-                    Err((err, head_sent)) => {
+                    Err(failure) => {
+                        let (err, head_sent) = match failure {
+                            ResponseFailure::BeforeAnyBytes(err) => (err, false),
+                            ResponseFailure::AfterUpstreamBytes {
+                                err,
+                                client_head_sent,
+                            } => (err, client_head_sent),
+                        };
                         if !head_sent {
                             let _ =
                                 write_simple_response(client.get_mut(), "502 Bad Gateway").await;
@@ -530,36 +567,55 @@ where
                             normalize_head_crlf(&head_text)
                         };
                         let final_head = final_head_str.into_bytes();
-                        let mut wire =
-                            Vec::with_capacity(final_head.len() + 4 + body_bytes.len());
-                        wire.extend_from_slice(&final_head);
-                        wire.extend_from_slice(b"\r\n\r\n");
-                        wire.extend_from_slice(body_bytes);
+                        let parsed_final = parse_request_head(&final_head);
+                        let wire_is_chunked =
+                            !auto_content_length
+                                && parsed_final.as_ref().is_ok_and(|h| h.framing.is_chunked);
 
-                        let (method, eff_target, keep_alive) = parse_request_head(&final_head)
+                        let (wire, history_raw) = if wire_is_chunked {
+                            let trailers = if was_chunked && body_bytes == body.as_slice() {
+                                raw_trailers.as_slice()
+                            } else {
+                                &[]
+                            };
+                            let wire =
+                                build_request_wire(&final_head, body_bytes, true, trailers);
+                            let history = build_capped_raw_message(&final_head, body_bytes);
+                            (wire, Some(history))
+                        } else {
+                            let wire = build_request_wire(&final_head, body_bytes, false, &[]);
+                            (wire, None)
+                        };
+
+                        let (method, eff_target, keep_alive) = parsed_final
                             .map(|h| (h.method, h.target, h.keep_alive))
                             .unwrap_or_else(|_| {
                                 (req_head.parsed.method.clone(), origin_target.clone(), false)
                             });
-                        (wire, None, method, eff_target, keep_alive, true)
+                        (wire, history_raw, method, eff_target, keep_alive, true)
                     }
                     Some(InterceptDecision::ForwardOriginal) | None => {
-                        let wire = build_request_wire(
-                            &forward_head,
-                            &body,
-                            was_chunked,
-                            &raw_trailers,
-                        );
-                        let history_raw = if was_chunked {
-                            Some(build_capped_raw_message(&forward_head, &body))
+                        let (wire, history_raw) = if was_chunked {
+                            let wire = build_request_wire(
+                                &forward_head,
+                                &body,
+                                true,
+                                &raw_trailers,
+                            );
+                            let history = build_capped_raw_message(&forward_head, &body);
+                            (wire, Some(history))
                         } else {
-                            None
+                            let mut wire = forward_head;
+                            wire.reserve(4 + body.len());
+                            wire.extend_from_slice(b"\r\n\r\n");
+                            wire.extend_from_slice(&body);
+                            (wire, None)
                         };
                         (
                             wire,
                             history_raw,
-                            req_head.parsed.method.clone(),
-                            origin_target.clone(),
+                            req_head.parsed.method,
+                            origin_target,
                             req_head.parsed.keep_alive,
                             false,
                         )
@@ -580,14 +636,12 @@ where
                     }
                 };
 
+                let idempotent_retry = is_idempotent_retry_method(&method);
                 let mut started = Instant::now();
                 let resp = loop {
-                    let write_res = async {
-                        upstream.reader.get_mut().write_all(&wire_to_send).await?;
-                        upstream.reader.get_mut().flush().await
-                    }
-                    .await;
-                    let (err, head_sent) = match write_res {
+                    let write_res =
+                        write_all_and_flush(upstream.reader.get_mut(), &wire_to_send).await;
+                    let (err, head_sent, can_retry) = match write_res {
                         Ok(()) => match forward_and_capture_response(
                             &mut upstream.reader,
                             client.get_mut(),
@@ -596,12 +650,28 @@ where
                         .await
                         {
                             Ok(resp) => break resp,
-                            Err(pair) => pair,
+                            Err(ResponseFailure::BeforeAnyBytes(err)) => {
+                                // Bytes were already flushed to upstream: only safe/idempotent
+                                // methods may auto-retry when upstream disconnects before any
+                                // response bytes arrive. Never retry non-I/O WireError parse bugs.
+                                let retry =
+                                    reused && idempotent_retry && is_retryable_conn_error(&err);
+                                (err, false, retry)
+                            }
+                            Err(ResponseFailure::AfterUpstreamBytes {
+                                err,
+                                client_head_sent,
+                            }) => (err, client_head_sent, false),
                         },
-                        Err(io_err) => (ConnError::Io(io_err), false),
+                        Err((io_err, wrote_any)) => {
+                            let retry = reused
+                                && is_retryable_io_error(&io_err)
+                                && (!wrote_any || idempotent_retry);
+                            (ConnError::Io(io_err), false, retry)
+                        }
                     };
 
-                    if reused && !head_sent {
+                    if can_retry {
                         drop(upstream);
                         reused = false;
                         upstream = match connect_upstream(&target, &ctx.upstream_tls).await {
@@ -621,7 +691,13 @@ where
                     }
                     return Err(err);
                 };
-                let req_raw_history = separate_history_raw.unwrap_or(wire_to_send);
+                let mut req_raw_history = separate_history_raw.unwrap_or(wire_to_send);
+                let req_truncated = if req_raw_history.len() > MAX_CAPTURE_BODY_BYTES {
+                    req_raw_history.truncate(MAX_CAPTURE_BODY_BYTES);
+                    true
+                } else {
+                    false
+                };
                 (
                     upstream,
                     method,
@@ -629,7 +705,7 @@ where
                     keep_alive,
                     req_raw_history,
                     edited,
-                    false,
+                    req_truncated,
                     started,
                     resp,
                 )
@@ -637,7 +713,6 @@ where
         };
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        let resp_raw = build_capped_raw_message(&resp.raw_head, &resp.captured_body);
         let (path, query) = split_path_and_query(&effective_target);
         let mime_type = resp
             .parsed
@@ -653,7 +728,7 @@ where
             scheme: target.scheme.clone(),
             host: target.host.clone(),
             port: target.port,
-            method: effective_method.clone(),
+            method: effective_method,
             path,
             query,
             status_code: resp.parsed.status_code,
@@ -663,8 +738,8 @@ where
             edited: req_edited,
             truncated: req_truncated || resp.truncated,
             request_raw: req_raw_history,
-            response_raw: resp_raw,
-            response_content_encoding: resp.parsed.framing.content_encoding.clone(),
+            response_raw: resp.raw_message,
+            response_content_encoding: resp.parsed.framing.content_encoding,
         };
 
         ctx.record_history(entry).await;
@@ -682,65 +757,165 @@ where
     }
 }
 
+fn is_idempotent_retry_method(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET")
+        || method.eq_ignore_ascii_case("HEAD")
+        || method.eq_ignore_ascii_case("OPTIONS")
+        || method.eq_ignore_ascii_case("TRACE")
+}
+
+fn is_retryable_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn is_retryable_conn_error(err: &ConnError) -> bool {
+    match err {
+        ConnError::Io(e) => is_retryable_io_error(e),
+        ConnError::Wire(WireError::UnexpectedEof) => true,
+        ConnError::Wire(WireError::Io(e)) => is_retryable_io_error(e),
+        _ => false,
+    }
+}
+
+async fn write_all_and_flush<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut buf: &[u8],
+) -> Result<(), (io::Error, bool)> {
+    let mut wrote_any = false;
+    while !buf.is_empty() {
+        match writer.write(buf).await {
+            Ok(0) => {
+                return Err((
+                    io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write whole request to upstream",
+                    ),
+                    wrote_any,
+                ));
+            }
+            Ok(n) => {
+                wrote_any = true;
+                buf = &buf[n..];
+            }
+            Err(e) => return Err((e, wrote_any)),
+        }
+    }
+    writer.flush().await.map_err(|e| (e, wrote_any))
+}
+
 async fn forward_and_capture_response<R, W>(
-    upstream: &mut R,
+    upstream: &mut BufReader<R>,
     client: &mut W,
     request_method: &str,
-) -> Result<StreamedResponse, (ConnError, bool)>
+) -> Result<StreamedResponse, ResponseFailure>
 where
-    R: AsyncBufRead + Unpin,
+    R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let (raw_head, parsed) = read_final_response_head(upstream, request_method)
-        .await
-        .map_err(|err| (err, false))?;
-
-    client
-        .write_all(&raw_head)
-        .await
-        .map_err(|e| (ConnError::Io(e), true))?;
-    client
-        .write_all(b"\r\n\r\n")
-        .await
-        .map_err(|e| (ConnError::Io(e), true))?;
+    let (mut raw_message, parsed) = read_final_response_head(upstream, request_method).await?;
+    raw_message.extend_from_slice(b"\r\n\r\n");
 
     if parsed.is_upgrade_101 || parsed.no_body {
-        client
-            .flush()
-            .await
-            .map_err(|e| (ConnError::Io(e), true))?;
+        client.write_all(&raw_message).await.map_err(|e| {
+            ResponseFailure::AfterUpstreamBytes {
+                err: ConnError::Io(e),
+                client_head_sent: true,
+            }
+        })?;
+        client.flush().await.map_err(|e| {
+            ResponseFailure::AfterUpstreamBytes {
+                err: ConnError::Io(e),
+                client_head_sent: true,
+            }
+        })?;
         return Ok(StreamedResponse {
-            raw_head,
             parsed,
-            captured_body: Vec::new(),
+            raw_message,
             truncated: false,
         });
     }
 
-    let mut captured_body = Vec::new();
     let mut truncated = false;
 
-    let stream_res = if parsed.framing.is_chunked {
-        stream_chunked_body(upstream, client, &mut captured_body, &mut truncated).await
-    } else if parsed.framing.has_transfer_encoding {
-        // RFC 9112 §6.3: non-chunked final Transfer-Encoding on response is close-delimited.
-        stream_until_eof(upstream, client, &mut captured_body, &mut truncated).await
-    } else if let Some(len) = parsed.framing.content_length {
-        stream_exact_bytes(upstream, client, len, &mut captured_body, &mut truncated).await
+    if parsed.framing.is_chunked {
+        client.write_all(&raw_message).await.map_err(|e| {
+            ResponseFailure::AfterUpstreamBytes {
+                err: ConnError::Io(e),
+                client_head_sent: true,
+            }
+        })?;
+        stream_chunked_body(upstream, client, &mut raw_message, &mut truncated)
+            .await
+            .map_err(|err| ResponseFailure::AfterUpstreamBytes {
+                err,
+                client_head_sent: true,
+            })?;
+    } else if !parsed.framing.has_transfer_encoding
+        && let Some(len) = parsed.framing.content_length
+    {
+        raw_message.reserve(len.min(INITIAL_BODY_CAP_BYTES));
+        let mut remaining = len;
+        let buffered_take = upstream.buffer().len().min(remaining);
+        let capture_room = MAX_CAPTURE_BODY_BYTES.saturating_sub(raw_message.len());
+        if buffered_take > 0 && buffered_take <= capture_room {
+            // Coalesce head + CRLFCRLF + already-buffered body bytes into a single write.
+            raw_message.extend_from_slice(&upstream.buffer()[..buffered_take]);
+            upstream.consume(buffered_take);
+            remaining -= buffered_take;
+        }
+        client.write_all(&raw_message).await.map_err(|e| {
+            ResponseFailure::AfterUpstreamBytes {
+                err: ConnError::Io(e),
+                client_head_sent: true,
+            }
+        })?;
+        if remaining > 0 {
+            stream_exact_bytes(upstream, client, remaining, &mut raw_message, &mut truncated)
+                .await
+                .map_err(|err| ResponseFailure::AfterUpstreamBytes {
+                    err,
+                    client_head_sent: true,
+                })?;
+        }
     } else {
-        stream_until_eof(upstream, client, &mut captured_body, &mut truncated).await
-    };
-    stream_res.map_err(|err| (err, true))?;
+        // RFC 9112 §6.3: non-chunked final Transfer-Encoding or absent CL/TE is close-delimited.
+        let buffered_take = upstream.buffer().len();
+        let capture_room = MAX_CAPTURE_BODY_BYTES.saturating_sub(raw_message.len());
+        if buffered_take > 0 && buffered_take <= capture_room {
+            raw_message.extend_from_slice(&upstream.buffer()[..buffered_take]);
+            upstream.consume(buffered_take);
+        }
+        client.write_all(&raw_message).await.map_err(|e| {
+            ResponseFailure::AfterUpstreamBytes {
+                err: ConnError::Io(e),
+                client_head_sent: true,
+            }
+        })?;
+        stream_until_eof(upstream, client, &mut raw_message, &mut truncated)
+            .await
+            .map_err(|err| ResponseFailure::AfterUpstreamBytes {
+                err,
+                client_head_sent: true,
+            })?;
+    }
 
     client
         .flush()
         .await
-        .map_err(|e| (ConnError::Io(e), true))?;
+        .map_err(|e| ResponseFailure::AfterUpstreamBytes {
+            err: ConnError::Io(e),
+            client_head_sent: true,
+        })?;
 
     Ok(StreamedResponse {
-        raw_head,
         parsed,
-        captured_body,
+        raw_message,
         truncated,
     })
 }
@@ -748,17 +923,42 @@ where
 async fn read_final_response_head<R: AsyncBufRead + Unpin>(
     upstream: &mut R,
     request_method: &str,
-) -> Result<(Vec<u8>, ParsedResponseHead), ConnError> {
+) -> Result<(Vec<u8>, ParsedResponseHead), ResponseFailure> {
+    match upstream.fill_buf().await {
+        Ok([]) => {
+            return Err(ResponseFailure::BeforeAnyBytes(ConnError::Wire(
+                WireError::UnexpectedEof,
+            )));
+        }
+        Err(e) => return Err(ResponseFailure::BeforeAnyBytes(ConnError::Io(e))),
+        Ok(_) => {}
+    }
+
     for _ in 0..=MAX_INTERIM_RESPONSES {
         let raw_head = read_head_bytes(upstream)
-            .await?
-            .ok_or(WireError::UnexpectedEof)?;
-        let parsed = parse_response_head(&raw_head, request_method)?;
+            .await
+            .map_err(|err| ResponseFailure::AfterUpstreamBytes {
+                err: err.into(),
+                client_head_sent: false,
+            })?
+            .ok_or_else(|| ResponseFailure::AfterUpstreamBytes {
+                err: WireError::UnexpectedEof.into(),
+                client_head_sent: false,
+            })?;
+        let parsed = parse_response_head(&raw_head, request_method).map_err(|err| {
+            ResponseFailure::AfterUpstreamBytes {
+                err: err.into(),
+                client_head_sent: false,
+            }
+        })?;
         if parsed.is_upgrade_101 || !(100..200).contains(&parsed.status_code) {
             return Ok((raw_head, parsed));
         }
     }
-    Err(WireError::InvalidResponse("too many interim 1xx responses".into()).into())
+    Err(ResponseFailure::AfterUpstreamBytes {
+        err: WireError::InvalidResponse("too many interim 1xx responses".into()).into(),
+        client_head_sent: false,
+    })
 }
 
 async fn read_and_maybe_stream_request_body<S>(
@@ -795,9 +995,8 @@ where
         let (mut upstream, _) =
             take_or_connect_upstream(upstream_slot, target, &ctx.upstream_tls).await?;
         let started = Instant::now();
-        upstream.reader.get_mut().write_all(forward_head).await?;
-        upstream.reader.get_mut().write_all(b"\r\n\r\n").await?;
-        let mut captured_prefix = Vec::with_capacity(MAX_CAPTURE_BODY_BYTES);
+        write_head_block(upstream.reader.get_mut(), forward_head).await?;
+        let mut captured_prefix = Vec::with_capacity(INITIAL_BODY_CAP_BYTES);
         let mut truncated = false;
         stream_exact_bytes(
             client,
@@ -815,13 +1014,20 @@ where
         });
     }
 
-    let mut body = Vec::with_capacity(content_length);
+    let mut body = Vec::with_capacity(content_length.min(INITIAL_BODY_CAP_BYTES));
     read_exact_into(client, content_length, &mut body).await?;
     Ok(ClientBody::Buffered {
         body,
         was_chunked: false,
         raw_trailers: Vec::new(),
     })
+}
+
+async fn write_head_block<W: AsyncWrite + Unpin>(writer: &mut W, head: &[u8]) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(head.len() + 4);
+    buf.extend_from_slice(head);
+    buf.extend_from_slice(b"\r\n\r\n");
+    writer.write_all(&buf).await
 }
 
 async fn read_chunked_or_stream<S>(
@@ -859,39 +1065,39 @@ where
             let (mut upstream, _) =
                 take_or_connect_upstream(upstream_slot, target, upstream_tls).await?;
             let started = Instant::now();
-            upstream.reader.get_mut().write_all(forward_head).await?;
-            upstream.reader.get_mut().write_all(b"\r\n\r\n").await?;
+            let writer = upstream.reader.get_mut();
 
             if !body.is_empty() {
-                let prefix_header = format!("{:x}\r\n", body.len());
-                upstream
-                    .reader
-                    .get_mut()
-                    .write_all(prefix_header.as_bytes())
-                    .await?;
-                upstream.reader.get_mut().write_all(&body).await?;
-                upstream.reader.get_mut().write_all(b"\r\n").await?;
+                let mut lead = Vec::with_capacity(forward_head.len() + 24);
+                lead.extend_from_slice(forward_head);
+                lead.extend_from_slice(b"\r\n\r\n");
+                let _ = io::Write::write_fmt(&mut lead, format_args!("{:x}\r\n", body.len()));
+                writer.write_all(&lead).await?;
+                writer.write_all(&body).await?;
+
+                let mut next_hdr = Vec::with_capacity(size_line.len() + 4);
+                next_hdr.extend_from_slice(b"\r\n");
+                next_hdr.extend_from_slice(&size_line);
+                next_hdr.extend_from_slice(b"\r\n");
+                writer.write_all(&next_hdr).await?;
+            } else {
+                let mut lead = Vec::with_capacity(forward_head.len() + size_line.len() + 6);
+                lead.extend_from_slice(forward_head);
+                lead.extend_from_slice(b"\r\n\r\n");
+                lead.extend_from_slice(&size_line);
+                lead.extend_from_slice(b"\r\n");
+                writer.write_all(&lead).await?;
             }
 
             let mut truncated = true;
             // Stream the chunk that pushed us over MAX_CAPTURE_BODY_BYTES.
-            upstream.reader.get_mut().write_all(&size_line).await?;
-            upstream.reader.get_mut().write_all(b"\r\n").await?;
-            stream_exact_bytes(
-                client,
-                upstream.reader.get_mut(),
-                chunk_size,
-                &mut body,
-                &mut truncated,
-            )
-            .await?;
+            stream_exact_bytes(client, writer, chunk_size, &mut body, &mut truncated).await?;
             consume_chunk_terminator(client).await?;
-            upstream.reader.get_mut().write_all(b"\r\n").await?;
+            writer.write_all(b"\r\n").await?;
 
             // Stream remaining chunks and trailers verbatim.
-            stream_chunked_body(client, upstream.reader.get_mut(), &mut body, &mut truncated)
-                .await?;
-            upstream.reader.get_mut().flush().await?;
+            stream_chunked_body(client, writer, &mut body, &mut truncated).await?;
+            writer.flush().await?;
             return Ok(ClientBody::OversizedStreamed {
                 captured_prefix: body,
                 upstream,
@@ -915,12 +1121,12 @@ where
     W: AsyncWrite + Unpin,
 {
     loop {
-        let size_line =
+        let mut size_line =
             read_line_crlf_capped(reader, MAX_CHUNK_SIZE_LINE_BYTES, chunk_size_line_too_large)
                 .await?;
         let chunk_size = parse_chunk_size(&size_line)?;
+        size_line.extend_from_slice(b"\r\n");
         writer.write_all(&size_line).await?;
-        writer.write_all(b"\r\n").await?;
 
         if chunk_size == 0 {
             stream_trailers(reader, writer).await?;
@@ -955,18 +1161,15 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut scratch = vec![0u8; STREAM_BUF_BYTES];
     while remaining > 0 {
         let chunk = reader.fill_buf().await?;
         if chunk.is_empty() {
             return Err(WireError::UnexpectedEof.into());
         }
-        let take = chunk.len().min(remaining).min(scratch.len());
-        scratch[..take].copy_from_slice(&chunk[..take]);
+        let take = chunk.len().min(remaining);
+        record_capture_slice(captured, truncated, &chunk[..take]);
+        writer.write_all(&chunk[..take]).await?;
         reader.consume(take);
-
-        record_capture_slice(captured, truncated, &scratch[..take]);
-        writer.write_all(&scratch[..take]).await?;
         remaining -= take;
     }
     Ok(())
@@ -982,18 +1185,15 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut scratch = vec![0u8; STREAM_BUF_BYTES];
     loop {
         let chunk = reader.fill_buf().await?;
         if chunk.is_empty() {
             break;
         }
-        let take = chunk.len().min(scratch.len());
-        scratch[..take].copy_from_slice(&chunk[..take]);
+        let take = chunk.len();
+        record_capture_slice(captured, truncated, chunk);
+        writer.write_all(chunk).await?;
         reader.consume(take);
-
-        record_capture_slice(captured, truncated, &scratch[..take]);
-        writer.write_all(&scratch[..take]).await?;
     }
     Ok(())
 }
@@ -1050,18 +1250,19 @@ where
     let mut trailer_bytes = 0usize;
     loop {
         let remaining = MAX_HEADER_BYTES.saturating_sub(trailer_bytes);
-        let trailer = read_line_crlf_capped(reader, remaining, WireError::HeaderTooLarge)
+        let mut trailer = read_line_crlf_capped(reader, remaining, WireError::HeaderTooLarge)
             .await
             .map_err(|e| match e {
                 WireError::HeaderTooLarge(_) => WireError::HeaderTooLarge(MAX_HEADER_BYTES),
                 other => other,
             })?;
+        let is_end = trailer.is_empty();
+        trailer.extend_from_slice(b"\r\n");
         writer.write_all(&trailer).await?;
-        writer.write_all(b"\r\n").await?;
-        if trailer.is_empty() {
+        if is_end {
             break;
         }
-        trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
+        trailer_bytes = trailer_bytes.saturating_add(trailer.len());
         if trailer_bytes > MAX_HEADER_BYTES {
             return Err(WireError::HeaderTooLarge(MAX_HEADER_BYTES).into());
         }
@@ -1086,22 +1287,47 @@ fn build_request_wire(
     was_chunked: bool,
     raw_trailers: &[u8],
 ) -> Vec<u8> {
+    if !was_chunked {
+        let mut wire = Vec::with_capacity(forward_head.len() + 4 + body.len());
+        wire.extend_from_slice(forward_head);
+        wire.extend_from_slice(b"\r\n\r\n");
+        wire.extend_from_slice(body);
+        return wire;
+    }
+
     let mut wire = Vec::with_capacity(forward_head.len() + body.len() + raw_trailers.len() + 32);
     wire.extend_from_slice(forward_head);
     wire.extend_from_slice(b"\r\n\r\n");
-    if was_chunked {
-        if !body.is_empty() {
-            wire.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
-            wire.extend_from_slice(body);
-            wire.extend_from_slice(b"\r\n");
-        }
-        wire.extend_from_slice(b"0\r\n");
-        wire.extend_from_slice(raw_trailers);
-        wire.extend_from_slice(b"\r\n");
-    } else {
+    if !body.is_empty() {
+        let _ = io::Write::write_fmt(&mut wire, format_args!("{:x}\r\n", body.len()));
         wire.extend_from_slice(body);
+        wire.extend_from_slice(b"\r\n");
     }
+    wire.extend_from_slice(b"0\r\n");
+    wire.extend_from_slice(raw_trailers);
+    wire.extend_from_slice(b"\r\n");
     wire
+}
+
+fn is_upstream_idle_dead(conn: &UpstreamConn) -> bool {
+    if !conn.reader.buffer().is_empty() {
+        return true;
+    }
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut probe = [0u8; 1];
+    let mut read_buf = ReadBuf::new(&mut probe);
+    match conn.reader.get_ref() {
+        ProxyStream::Plain(tcp) => matches!(tcp.poll_peek(&mut cx, &mut read_buf), Poll::Ready(_)),
+        ProxyStream::Tls(tls) => {
+            let (tcp, _) = tls.get_ref();
+            // 0 bytes = TCP FIN, Err = TCP RST/error. Non-zero TLS bytes may be a TLS 1.3
+            // post-handshake NewSessionTicket, so keep the socket alive in that case.
+            matches!(
+                tcp.poll_peek(&mut cx, &mut read_buf),
+                Poll::Ready(Ok(0) | Err(_))
+            )
+        }
+    }
 }
 
 async fn take_or_connect_upstream(
@@ -1111,6 +1337,7 @@ async fn take_or_connect_upstream(
 ) -> Result<(UpstreamConn, bool), ConnError> {
     if let Some(conn) = slot.take()
         && conn.target == *target
+        && !is_upstream_idle_dead(&conn)
     {
         return Ok((conn, true));
     }
@@ -1143,7 +1370,7 @@ async fn connect_upstream(
 
     Ok(UpstreamConn {
         target: target.clone(),
-        reader: BufReader::new(stream),
+        reader: BufReader::with_capacity(IO_BUF_BYTES, stream),
     })
 }
 
@@ -1175,12 +1402,19 @@ fn parse_connect_authority(target: &str) -> Result<(String, u16), String> {
 }
 
 fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), String> {
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return Err("empty authority".into());
+    }
     if let Some(after_bracket) = authority.strip_prefix('[') {
         let Some((host, rest)) = after_bracket.split_once(']') else {
             return Err(format!("unclosed IPv6 bracket in {authority:?}"));
         };
         if host.is_empty() {
             return Err(format!("empty IPv6 host in {authority:?}"));
+        }
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err(format!("invalid IPv6 literal in {authority:?}"));
         }
         let port = if rest.is_empty() {
             default_port
@@ -1192,18 +1426,40 @@ fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
         return Ok((host.to_string(), port));
     }
 
+    if authority.contains('[') || authority.contains(']') {
+        return Err(format!("unexpected bracket in authority {authority:?}"));
+    }
+
     if let Some((host, port_str)) = authority.rsplit_once(':') {
         if host.is_empty() {
             return Err(format!("empty host in {authority:?}"));
         }
+        if host.contains(':') {
+            return Err(format!(
+                "unbracketed IPv6 literal or extra ':' in {authority:?}"
+            ));
+        }
+        if !is_valid_non_ipv6_host(host) {
+            return Err(format!("invalid host in {authority:?}"));
+        }
         let port = parse_port(port_str, authority)?;
         Ok((host.to_string(), port))
     } else {
+        if !is_valid_non_ipv6_host(authority) {
+            return Err(format!("invalid host in {authority:?}"));
+        }
         Ok((authority.to_string(), default_port))
     }
 }
 
+fn is_valid_non_ipv6_host(host: &str) -> bool {
+    !host.is_empty() && !host.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
 fn parse_port(port_str: &str, authority: &str) -> Result<u16, String> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid port in {authority:?}"));
+    }
     let port: u16 = port_str
         .parse()
         .map_err(|_| format!("invalid port in {authority:?}"))?;
@@ -1289,10 +1545,18 @@ fn resolve_target(
 
 /// Rewrites only the request-line target (when `new_target` is `Some`) and strips hop-by-hop
 /// `Proxy-Connection` headers while preserving all remaining header bytes verbatim.
-fn rewrite_request_head(raw_head: &[u8], new_target: Option<&str>) -> Vec<u8> {
-    let mut kept_lines: Vec<Vec<u8>> = Vec::new();
+///
+/// Takes ownership of `raw_head` so the common HTTPS/origin-form case with already-CRLF line
+/// endings and no `Proxy-Connection` header performs zero allocations and zero copies.
+fn rewrite_request_head_owned(raw_head: Vec<u8>, new_target: Option<&str>) -> Vec<u8> {
+    if new_target.is_none() && !needs_head_rewrite(&raw_head) {
+        return raw_head;
+    }
+
+    let mut out = Vec::with_capacity(raw_head.len() + 16);
     let mut pos = 0usize;
     let mut line_index = 0usize;
+    let mut wrote_any = false;
 
     while pos <= raw_head.len() {
         let rel_nl = raw_head[pos..].iter().position(|&b| b == b'\n');
@@ -1306,46 +1570,68 @@ fn rewrite_request_head(raw_head: &[u8], new_target: Option<&str>) -> Vec<u8> {
 
         if line_index == 0 {
             if let Some(origin_target) = new_target {
-                kept_lines.push(rewrite_request_line(line, origin_target));
+                write_rewritten_request_line(&mut out, line, origin_target);
             } else {
-                kept_lines.push(line.to_vec());
+                out.extend_from_slice(line);
             }
+            wrote_any = true;
         } else if !is_proxy_connection_header(line) {
-            kept_lines.push(line.to_vec());
+            if wrote_any {
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(line);
+            wrote_any = true;
         }
 
         line_index += 1;
         pos = next_pos;
     }
 
-    let mut out = Vec::with_capacity(raw_head.len());
-    for (idx, line) in kept_lines.iter().enumerate() {
-        if idx > 0 {
-            out.extend_from_slice(b"\r\n");
-        }
-        out.extend_from_slice(line);
-    }
     out
 }
 
-fn rewrite_request_line(line: &[u8], new_target: &str) -> Vec<u8> {
+fn needs_head_rewrite(raw_head: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut line_index = 0usize;
+    while pos <= raw_head.len() {
+        let rel_nl = raw_head[pos..].iter().position(|&b| b == b'\n');
+        let (line_end, next_pos) = match rel_nl {
+            Some(off) => {
+                let end = pos + off;
+                if end == pos || raw_head[end - 1] != b'\r' {
+                    return true;
+                }
+                (end - 1, end + 1)
+            }
+            None => (raw_head.len(), raw_head.len() + 1),
+        };
+        if line_index > 0 && is_proxy_connection_header(&raw_head[pos..line_end]) {
+            return true;
+        }
+        line_index += 1;
+        pos = next_pos;
+    }
+    false
+}
+
+fn write_rewritten_request_line(out: &mut Vec<u8>, line: &[u8], new_target: &str) {
     let Some(sp1) = line.iter().position(|&b| b == b' ') else {
-        return line.to_vec();
+        out.extend_from_slice(line);
+        return;
     };
     let rest = &line[sp1 + 1..];
     let Some(sp2) = rest.iter().rposition(|&b| b == b' ') else {
-        return line.to_vec();
+        out.extend_from_slice(line);
+        return;
     };
     let method = &line[..sp1];
     let version = &rest[sp2 + 1..];
 
-    let mut out = Vec::with_capacity(method.len() + 1 + new_target.len() + 1 + version.len());
     out.extend_from_slice(method);
     out.push(b' ');
     out.extend_from_slice(new_target.as_bytes());
     out.push(b' ');
     out.extend_from_slice(version);
-    out
 }
 
 fn is_proxy_connection_header(line: &[u8]) -> bool {
@@ -1380,4 +1666,126 @@ fn now_unix_ms() -> i64 {
             .as_millis(),
     )
     .unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_host_port_handles_ipv6_and_rejects_malformed_authorities() {
+        assert_eq!(parse_host_port("[::1]", 80).unwrap(), ("::1".into(), 80));
+        assert_eq!(
+            parse_host_port("[::1]:8080", 80).unwrap(),
+            ("::1".into(), 8080)
+        );
+        assert_eq!(
+            parse_host_port(" [2001:db8::1]:443 ", 80).unwrap(),
+            ("2001:db8::1".into(), 443)
+        );
+        assert_eq!(
+            parse_host_port("127.0.0.1:8080", 80).unwrap(),
+            ("127.0.0.1".into(), 8080)
+        );
+        assert_eq!(
+            parse_host_port("example.com", 443).unwrap(),
+            ("example.com".into(), 443)
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "[::1",
+            "[]",
+            "[]:80",
+            "[not-an-ip]:80",
+            "[example.com]",
+            "[::1]extra",
+            "[::1]:",
+            "[::1]:0",
+            "[::1]:+80",
+            "::1",
+            "::1:8080",
+            "2001:db8::1",
+            "example.com:80:90",
+            "example.com:+80",
+            "example.com:0",
+            "example.com]",
+            "foo bar:80",
+            ":8080",
+        ] {
+            assert!(
+                parse_host_port(invalid, 80).is_err(),
+                "expected authority {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_absolute_http_target_supports_ipv6() {
+        let (target, origin) =
+            parse_absolute_http_target("http://[::1]:8080/items?a=1#frag").unwrap();
+        assert_eq!(
+            target,
+            TargetEndpoint {
+                scheme: "http".into(),
+                host: "::1".into(),
+                port: 8080,
+            }
+        );
+        assert_eq!(origin, "/items?a=1");
+
+        let (target, origin) =
+            parse_absolute_http_target("https://user:pass@[2001:db8::1]/api").unwrap();
+        assert_eq!(
+            target,
+            TargetEndpoint {
+                scheme: "https".into(),
+                host: "2001:db8::1".into(),
+                port: 443,
+            }
+        );
+        assert_eq!(origin, "/api");
+
+        assert!(parse_absolute_http_target("http://::1/bad").is_err());
+    }
+
+    #[test]
+    fn rewrite_request_head_owned_zero_copy_fast_path_and_strip() {
+        let clean = b"GET /api HTTP/1.1\r\nHost: example.com\r\nAccept: */*".to_vec();
+        let orig_ptr = clean.as_ptr();
+        let out = rewrite_request_head_owned(clean, None);
+        assert_eq!(out.as_ptr(), orig_ptr, "clean head must avoid reallocation");
+
+        let dirty = b"GET http://example.com/api HTTP/1.1\r\nProxy-Connection: keep-alive\r\nX-Keep: 1\nHost: example.com".to_vec();
+        let rewritten = rewrite_request_head_owned(dirty, Some("/api"));
+        assert_eq!(
+            rewritten,
+            b"GET /api HTTP/1.1\r\nX-Keep: 1\r\nHost: example.com"
+        );
+    }
+
+    #[test]
+    fn cached_upstream_tls_config_reuses_arc() {
+        let a = cached_upstream_tls_config(false);
+        let b = cached_upstream_tls_config(false);
+        let c = cached_upstream_tls_config(true);
+        let d = cached_upstream_tls_config(true);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&c, &d));
+        assert!(!Arc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn idempotent_retry_method_classification() {
+        for m in ["GET", "get", "HEAD", "OPTIONS", "TRACE"] {
+            assert!(is_idempotent_retry_method(m), "{m} should be retryable");
+        }
+        for m in ["POST", "PUT", "PATCH", "DELETE", "CONNECT", "CUSTOM"] {
+            assert!(
+                !is_idempotent_retry_method(m),
+                "{m} must not be blindly retried after flush"
+            );
+        }
+    }
 }

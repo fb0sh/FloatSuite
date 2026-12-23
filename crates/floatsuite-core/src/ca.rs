@@ -5,7 +5,7 @@ use std::io::Write;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use lru::LruCache;
 use rcgen::string::Ia5String;
@@ -32,6 +32,11 @@ pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
     // Project ruling selects `ring` to avoid pulling `aws-lc-rs` native build toolchains.
     #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
+}
+
+pub(crate) fn shared_ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(ring_provider())))
 }
 
 /// Idempotently installs the `ring` crypto provider as the `rustls` process default.
@@ -110,7 +115,10 @@ impl CaAuthority {
                 let key_pem = key_pair.serialize_pem();
 
                 fs::write(&cert_path, cert_pem.as_bytes())?;
-                write_private_key(&key_path, key_pem.as_bytes())?;
+                if let Err(err) = write_private_key(&key_path, key_pem.as_bytes()) {
+                    let _ = fs::remove_file(&cert_path);
+                    return Err(err);
+                }
 
                 let issuer = Issuer::new(params, key_pair);
                 (cert_pem, cert_der, issuer)
@@ -168,6 +176,7 @@ impl CaAuthority {
         params.subject_alt_names = vec![san];
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.use_authority_key_identifier_extension = true;
         let now = OffsetDateTime::now_utc();
         params.not_before = now - Duration::days(1);
         params.not_after = now + Duration::days(365);
@@ -178,7 +187,7 @@ impl CaAuthority {
             .map_err(|e| CaError::Pem(e.to_string()))?;
 
         let mut server_config =
-            rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+            rustls::ServerConfig::builder_with_provider(shared_ring_provider())
                 .with_safe_default_protocol_versions()?
                 .with_no_client_auth()
                 .with_single_cert(vec![leaf_cert_der], leaf_key_der)?;
@@ -196,19 +205,34 @@ impl CaAuthority {
 
 fn normalize_host_and_san(host: &str) -> Result<(String, SanType), CaError> {
     let trimmed = host.trim();
-    let unbracketed = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    if unbracketed.is_empty() {
+    if trimmed.is_empty() {
         return Err(CaError::InvalidHost(host.to_string()));
     }
 
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+    if trimmed.starts_with('[') || trimmed.ends_with(']') {
+        let inner = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or_else(|| CaError::InvalidHost(host.to_string()))?;
+        let ip = inner
+            .parse::<IpAddr>()
+            .map_err(|_| CaError::InvalidHost(host.to_string()))?;
         return Ok((ip.to_string(), SanType::IpAddress(ip)));
     }
 
-    let lowered = unbracketed.to_ascii_lowercase();
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok((ip.to_string(), SanType::IpAddress(ip)));
+    }
+
+    if trimmed.bytes().any(|b| {
+        b == b':'
+            || b.is_ascii_whitespace()
+            || matches!(b, b'/' | b'\\' | b'[' | b']' | b'@' | b'?' | b'#')
+    }) {
+        return Err(CaError::InvalidHost(host.to_string()));
+    }
+
+    let lowered = trimmed.to_ascii_lowercase();
     let dns = Ia5String::try_from(lowered.clone())
         .map_err(|_| CaError::InvalidHost(host.to_string()))?;
     Ok((lowered, SanType::DnsName(dns)))
@@ -284,5 +308,86 @@ mod tests {
             .server_config_for_host("[::1]")
             .expect("ipv6 leaf config");
         assert_eq!(ipv6_cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+
+    #[test]
+    fn leaf_cert_includes_authority_key_identifier_extension() {
+        // DER encoding of OID 2.5.29.35 (id-ce-authorityKeyIdentifier).
+        const AKI_OID_DER: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x23];
+
+        let ca_dir = tempfile::tempdir().expect("ca tempdir");
+        let ca_fresh = CaAuthority::load_or_generate(ca_dir.path()).expect("generate ca");
+        let ca_reloaded = CaAuthority::load_or_generate(ca_dir.path()).expect("reload ca");
+
+        for (label, ca) in [("fresh", &ca_fresh), ("reloaded", &ca_reloaded)] {
+            let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
+            let (_, san) = normalize_host_and_san("aki.example.test").expect("san");
+            let mut params = CertificateParams::default();
+            params.is_ca = IsCa::NoCa;
+            params.subject_alt_names = vec![san];
+            params.use_authority_key_identifier_extension = true;
+            let leaf = params.signed_by(&leaf_key, &ca.issuer).expect("sign leaf");
+            assert!(
+                leaf.der().windows(AKI_OID_DER.len()).any(|w| w == AKI_OID_DER),
+                "{label} CA leaf cert missing Authority Key Identifier OID"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_bracketed_non_ips_and_ports_in_dns_sans() {
+        for bad in [
+            "",
+            "   ",
+            "[example.com]",
+            "[not-an-ip]",
+            "[::1",
+            "::1]",
+            "[]",
+            "example.com:443",
+            "example.com:8080",
+            "foo bar.com",
+            "example.com/path",
+            "user@example.com",
+            "example.com#frag",
+        ] {
+            assert!(
+                matches!(normalize_host_and_san(bad), Err(CaError::InvalidHost(_))),
+                "expected InvalidHost for {bad:?}"
+            );
+        }
+
+        // Valid forms still succeed.
+        assert!(matches!(
+            normalize_host_and_san("[::1]"),
+            Ok((ref k, SanType::IpAddress(_))) if k == "::1"
+        ));
+        assert!(matches!(
+            normalize_host_and_san("127.0.0.1"),
+            Ok((ref k, SanType::IpAddress(_))) if k == "127.0.0.1"
+        ));
+        assert!(matches!(
+            normalize_host_and_san("API.Example.COM"),
+            Ok((ref k, SanType::DnsName(_))) if k == "api.example.com"
+        ));
+    }
+
+    #[test]
+    fn cleans_up_orphaned_cert_when_private_key_write_fails() {
+        let ca_dir = tempfile::tempdir().expect("ca tempdir");
+        let cert_path = ca_dir.path().join(CA_CERT_FILENAME);
+        let key_path = ca_dir.path().join(CA_KEY_FILENAME);
+
+        // Make key_path a directory so `key_path.is_file()` is false and opening it for write fails.
+        std::fs::create_dir(&key_path).expect("create blocking key dir");
+
+        let err = CaAuthority::load_or_generate(ca_dir.path())
+            .err()
+            .expect("expected I/O error writing key over directory");
+        assert!(matches!(err, CaError::Io(_)), "expected Io error, got {err:?}");
+        assert!(
+            !cert_path.exists(),
+            "orphaned {CA_CERT_FILENAME} must be removed when key write fails"
+        );
     }
 }

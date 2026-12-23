@@ -1,12 +1,15 @@
 //! Plain-text `.http` file parser and serializer with lossless binary body support.
 
+use std::fmt::Write as _;
+use std::net::IpAddr;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use thiserror::Error;
 
 use crate::http_wire::{
-    MAX_INLINE_EDIT_BYTES, RequestBody, TargetEndpoint, WireError, apply_auto_content_length,
-    normalize_head_crlf, parse_raw_head_bytes,
+    MAX_INLINE_EDIT_BYTES, RequestBody, TargetEndpoint, apply_auto_content_length,
+    normalize_head_crlf, split_head_and_body,
 };
 
 /// Structured document stored in a workspace `.http` file.
@@ -67,14 +70,6 @@ impl HttpFileDoc {
     }
 }
 
-fn format_host_for_url(host: &str) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    }
-}
-
 fn parse_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
     let trimmed = authority.trim();
     if trimmed.is_empty() {
@@ -83,7 +78,7 @@ fn parse_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> 
 
     if let Some(after_open) = trimmed.strip_prefix('[') {
         let (host, rest) = after_open.split_once(']')?;
-        if host.is_empty() {
+        if host.is_empty() || host.parse::<IpAddr>().is_err() {
             return None;
         }
         let port = if rest.is_empty() {
@@ -97,6 +92,10 @@ fn parse_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> 
             p
         };
         return Some((host.to_string(), port));
+    }
+
+    if trimmed.contains(['[', ']']) {
+        return None;
     }
 
     if let Some((host, port_str)) = trimmed.rsplit_once(':') {
@@ -126,7 +125,9 @@ fn parse_target_directive(value: &str) -> Result<TargetEndpoint, HttpFileError> 
     };
 
     let authority = rest.strip_suffix('/').unwrap_or(rest);
-    if authority.contains('/') || authority.contains('?') || authority.contains('@') {
+    if authority.contains(['/', '?', '#', '@', '\\'])
+        || authority.bytes().any(|b| b.is_ascii_whitespace())
+    {
         return Err(HttpFileError::InvalidTarget(trimmed.to_string()));
     }
 
@@ -142,9 +143,16 @@ fn target_from_host_header(head_text: &str) -> Option<TargetEndpoint> {
             continue;
         };
         if name.trim().eq_ignore_ascii_case("host") {
-            let (host, port) = parse_host_port(value, 443)?;
+            let trimmed_val = value.trim();
+            if trimmed_val.contains(['/', '?', '#', '@', '\\'])
+                || trimmed_val.bytes().any(|b| b.is_ascii_whitespace())
+            {
+                return None;
+            }
+            let (host, port) = parse_host_port(trimmed_val, 443)?;
+            let scheme = if port == 80 { "http" } else { "https" };
             return Some(TargetEndpoint {
-                scheme: "https".to_string(),
+                scheme: scheme.to_string(),
                 host,
                 port,
             });
@@ -218,67 +226,79 @@ pub fn parse_http_file(content: &str) -> Result<HttpFileDoc, HttpFileError> {
         return Err(HttpFileError::EmptyRequest);
     }
 
-    let (head_text, raw_body) = match parse_raw_head_bytes(rest.as_bytes()) {
-        Ok((head_bytes, body_bytes)) => (
-            String::from_utf8(head_bytes).map_err(|_| HttpFileError::InvalidHeadEncoding)?,
-            String::from_utf8(body_bytes).map_err(|_| HttpFileError::InvalidHeadEncoding)?,
+    let (head_slice, raw_body_slice) = match split_head_and_body(rest.as_bytes()) {
+        Some((head_bytes, body_bytes)) => (
+            std::str::from_utf8(head_bytes).map_err(|_| HttpFileError::InvalidHeadEncoding)?,
+            std::str::from_utf8(body_bytes).map_err(|_| HttpFileError::InvalidHeadEncoding)?,
         ),
-        Err(WireError::MissingHeaderTerminator) => {
-            (rest.trim_end_matches(['\r', '\n']).to_string(), String::new())
-        }
-        Err(_) => return Err(HttpFileError::EmptyRequest),
+        None => (rest.trim_end_matches(['\r', '\n']), ""),
     };
 
-    if head_text.trim().is_empty() {
+    if head_slice.trim().is_empty() {
         return Err(HttpFileError::EmptyRequest);
     }
 
     let resolved_target = target
-        .or_else(|| target_from_host_header(&head_text))
+        .or_else(|| target_from_host_header(head_slice))
         .ok_or(HttpFileError::MissingTarget)?;
 
     let body = if body_encoding_base64 {
-        let compact: String = raw_body
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
-        RequestBody::RawBytes(BASE64_STANDARD.decode(compact)?)
+        if raw_body_slice.bytes().any(|b| b.is_ascii_whitespace()) {
+            let compact: Vec<u8> = raw_body_slice
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
+            RequestBody::RawBytes(BASE64_STANDARD.decode(compact)?)
+        } else {
+            RequestBody::RawBytes(BASE64_STANDARD.decode(raw_body_slice.as_bytes())?)
+        }
     } else {
-        RequestBody::Utf8(raw_body)
+        RequestBody::Utf8(raw_body_slice.to_string())
     };
 
     Ok(HttpFileDoc {
         target: resolved_target,
         auto_content_length,
-        head_text,
+        head_text: head_slice.to_string(),
         body,
     })
 }
 
 /// Serializes an `HttpFileDoc` into a UTF-8 `.http` file representation.
 pub fn serialize_http_file(doc: &HttpFileDoc) -> String {
-    let host_fmt = format_host_for_url(&doc.target.host);
-    let mut out = String::new();
-    out.push_str(&format!(
-        "# @target {}://{}:{}\n",
-        doc.target.scheme, host_fmt, doc.target.port
-    ));
-    out.push_str(&format!(
-        "# @auto-content-length {}\n",
-        doc.auto_content_length
-    ));
-
-    let body_text = match &doc.body {
-        RequestBody::Utf8(s) => s.clone(),
-        RequestBody::RawBytes(bytes) => {
-            out.push_str("# @body-encoding base64\n");
-            BASE64_STANDARD.encode(bytes)
-        }
+    let head_trimmed = doc.head_text.trim_end_matches(['\r', '\n']);
+    let body_est = match &doc.body {
+        RequestBody::Utf8(s) => s.len(),
+        RequestBody::RawBytes(b) => b.len().div_ceil(3) * 4 + 26,
     };
+    let mut out = String::with_capacity(96 + head_trimmed.len() + body_est);
 
-    out.push_str(doc.head_text.trim_end_matches(['\r', '\n']));
+    let needs_brackets = doc.target.host.contains(':') && !doc.target.host.starts_with('[');
+    if needs_brackets {
+        let _ = writeln!(
+            out,
+            "# @target {}://[{}]:{}",
+            doc.target.scheme, doc.target.host, doc.target.port
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "# @target {}://{}:{}",
+            doc.target.scheme, doc.target.host, doc.target.port
+        );
+    }
+    let _ = writeln!(out, "# @auto-content-length {}", doc.auto_content_length);
+
+    if matches!(doc.body, RequestBody::RawBytes(_)) {
+        out.push_str("# @body-encoding base64\n");
+    }
+
+    out.push_str(head_trimmed);
     out.push_str("\n\n");
-    out.push_str(&body_text);
+    match &doc.body {
+        RequestBody::Utf8(s) => out.push_str(s),
+        RequestBody::RawBytes(bytes) => BASE64_STANDARD.encode_string(bytes, &mut out),
+    }
     out
 }
 
@@ -397,5 +417,53 @@ mod tests {
                 .to_vec();
         expected_manual.extend_from_slice(&raw_chunked);
         assert_eq!(manual_doc.to_wire_bytes(), expected_manual);
+    }
+
+    #[test]
+    fn target_directive_rejects_fragments_and_host_port_80_uses_http_scheme() {
+        for bad in [
+            "# @target https://example.com#frag\nGET / HTTP/1.1\nHost: example.com\n\n",
+            "# @target https://example.com:443#section\nGET / HTTP/1.1\nHost: example.com\n\n",
+            "# @target https://example.com extra\nGET / HTTP/1.1\nHost: example.com\n\n",
+            "# @target https://[not-an-ip]:443\nGET / HTTP/1.1\nHost: example.com\n\n",
+        ] {
+            assert!(
+                matches!(parse_http_file(bad), Err(HttpFileError::InvalidTarget(_))),
+                "expected InvalidTarget for {bad:?}"
+            );
+        }
+
+        let port80 = parse_http_file("GET / HTTP/1.1\r\nHost: foo.test:80\r\n\r\n")
+            .expect("host:80 fallback");
+        assert_eq!(
+            port80.target,
+            TargetEndpoint {
+                scheme: "http".to_string(),
+                host: "foo.test".to_string(),
+                port: 80,
+            }
+        );
+
+        let ipv6_port80 = parse_http_file("GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n")
+            .expect("ipv6:80 fallback");
+        assert_eq!(
+            ipv6_port80.target,
+            TargetEndpoint {
+                scheme: "http".to_string(),
+                host: "::1".to_string(),
+                port: 80,
+            }
+        );
+
+        let default_host = parse_http_file("GET / HTTP/1.1\r\nHost: secure.test\r\n\r\n")
+            .expect("default host fallback");
+        assert_eq!(
+            default_host.target,
+            TargetEndpoint {
+                scheme: "https".to_string(),
+                host: "secure.test".to_string(),
+                port: 443,
+            }
+        );
     }
 }

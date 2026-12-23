@@ -52,7 +52,10 @@ impl Clipboard {
     }
 
     #[cfg(target_os = "linux")]
-    fn with_arboard<R>(&self, f: impl FnOnce(&mut arboard::Clipboard) -> R) -> Option<R> {
+    fn with_arboard<R>(
+        &self,
+        f: impl FnOnce(&mut arboard::Clipboard) -> Result<R, arboard::Error>,
+    ) -> Option<R> {
         if self.headless {
             return None;
         }
@@ -63,13 +66,21 @@ impl Clipboard {
         if slot.is_none() {
             *slot = arboard::Clipboard::new().ok();
         }
-        slot.as_mut().map(f)
+        match slot.as_mut().map(f) {
+            Some(Ok(val)) => Some(val),
+            Some(Err(_)) => {
+                // Drop broken display handle so X11/Wayland connection resets recover cleanly.
+                *slot = None;
+                None
+            }
+            None => None,
+        }
     }
 
     /// Reads plain text from the clipboard (call strictly inside user-action handlers).
     pub fn read_text(&self, ui: &Ui<'_>) -> Option<String> {
         #[cfg(target_os = "linux")]
-        if let Some(Ok(text)) = self.with_arboard(arboard::Clipboard::get_text) {
+        if let Some(text) = self.with_arboard(arboard::Clipboard::get_text) {
             return Some(text);
         }
 
@@ -80,7 +91,10 @@ impl Clipboard {
     /// Writes plain text to the clipboard (call strictly inside user-action handlers).
     pub fn write_text(&self, ui: &mut Ui<'_>, text: &str) {
         #[cfg(target_os = "linux")]
-        if let Some(Ok(())) = self.with_arboard(|cb| cb.set_text(text.to_owned())) {
+        if self
+            .with_arboard(|cb| cb.set_text(text.to_owned()))
+            .is_some()
+        {
             return;
         }
 
@@ -98,7 +112,7 @@ mod tests {
         let cb = Clipboard::new_headless();
         #[cfg(target_os = "linux")]
         {
-            assert!(cb.with_arboard(|_| ()).is_none());
+            assert!(cb.with_arboard(|_| Ok(())).is_none());
             assert!(
                 cb.arboard
                     .lock()
@@ -107,5 +121,19 @@ mod tests {
             );
         }
         assert!(format!("{cb:?}").contains("headless: true"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arboard_error_clears_cached_handle() {
+        let cb = Clipboard::new();
+        let res: Option<()> = cb.with_arboard(|_| Err(arboard::Error::ClipboardNotSupported));
+        assert!(res.is_none());
+        assert!(
+            cb.arboard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        );
     }
 }

@@ -1260,3 +1260,580 @@ async fn retries_once_on_stale_idle_upstream_keep_alive_connection() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_idle_upstream_closed_before_post_reconnects_cleanly() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let mock_port = listener.local_addr().expect("addr").port();
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_srv = Arc::clone(&post_hits);
+
+        let server = tokio::spawn(async move {
+            // Connection #1: reply keep-alive, then immediately close while idle.
+            {
+                let (sock, _) = listener.accept().await.expect("accept #1");
+                let mut reader = BufReader::new(sock);
+                let (req, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                    .await
+                    .expect("read req1")
+                    .expect("some req1");
+                assert_eq!(req.target, "/warm");
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nwarm")
+                    .await
+                    .expect("write resp1");
+                reader.get_mut().flush().await.expect("flush resp1");
+                let mut sock = reader.into_inner();
+                let _ = sock.shutdown().await;
+            }
+
+            // Connection #2: proxy detects dead idle socket before writing and sends POST cleanly.
+            {
+                let (sock, _) = listener.accept().await.expect("accept #2");
+                let mut reader = BufReader::new(sock);
+                let (req, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                    .await
+                    .expect("read post")
+                    .expect("some post");
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.body, b"data=1");
+                post_hits_srv.fetch_add(1, Ordering::Relaxed);
+                reader
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 201 Created\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncreated",
+                    )
+                    .await
+                    .expect("write 201");
+                reader.get_mut().flush().await.expect("flush 201");
+            }
+        });
+
+        let env = setup_proxy().await;
+        let sock = TcpStream::connect(env.proxy.listen_addr)
+            .await
+            .expect("connect proxy");
+        let mut client = BufReader::new(sock);
+
+        let r1 = format!(
+            "GET http://127.0.0.1:{mock_port}/warm HTTP/1.1\r\nHost: 127.0.0.1:{mock_port}\r\n\r\n"
+        );
+        client.get_mut().write_all(r1.as_bytes()).await.expect("write r1");
+        client.get_mut().flush().await.expect("flush r1");
+        let resp1 = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("read resp1");
+        assert_eq!(resp1.status_code, 200);
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let r2 = format!(
+            "POST http://127.0.0.1:{mock_port}/create HTTP/1.1\r\n\
+             Host: 127.0.0.1:{mock_port}\r\n\
+             Content-Length: 6\r\n\
+             Connection: close\r\n\r\n\
+             data=1"
+        );
+        client.get_mut().write_all(r2.as_bytes()).await.expect("write r2");
+        client.get_mut().flush().await.expect("flush r2");
+        let resp2 = read_raw_response(&mut client, "POST", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("read resp2");
+        assert_eq!(resp2.status_code, 201);
+        assert_eq!(resp2.body, b"created");
+
+        server.await.expect("server join");
+        assert_eq!(post_hits.load(Ordering::Relaxed), 1);
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_idempotent_post_is_not_replayed_after_upstream_drops_mid_response() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let mock_port = listener.local_addr().expect("addr").port();
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_srv = Arc::clone(&post_hits);
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept #1");
+            let mut reader = BufReader::new(sock);
+
+            // Request 1: warm up keep-alive connection and keep socket open.
+            let (req1, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("read req1")
+                .expect("some req1");
+            assert_eq!(req1.target, "/warm");
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .expect("write resp1");
+            reader.get_mut().flush().await.expect("flush resp1");
+
+            // Request 2: receive POST completely, then drop socket before writing any response.
+            let (req2, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("read req2")
+                .expect("some req2");
+            assert_eq!(req2.method, "POST");
+            assert_eq!(req2.body, b"amount=100");
+            post_hits_srv.fetch_add(1, Ordering::Relaxed);
+            drop(reader);
+
+            // Wait briefly to catch any illegal replay attempt on a second connection.
+            if let Ok(Ok((sock2, _))) =
+                tokio::time::timeout(Duration::from_millis(150), listener.accept()).await
+            {
+                let mut r2 = BufReader::new(sock2);
+                if let Ok(Some((replayed, _))) =
+                    read_raw_request(&mut r2, MAX_CAPTURE_BODY_BYTES).await
+                    && replayed.method == "POST"
+                {
+                    post_hits_srv.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        let env = setup_proxy().await;
+        let sock = TcpStream::connect(env.proxy.listen_addr)
+            .await
+            .expect("connect proxy");
+        let mut client = BufReader::new(sock);
+
+        let r1 = format!(
+            "GET http://127.0.0.1:{mock_port}/warm HTTP/1.1\r\nHost: 127.0.0.1:{mock_port}\r\n\r\n"
+        );
+        client.get_mut().write_all(r1.as_bytes()).await.expect("write r1");
+        client.get_mut().flush().await.expect("flush r1");
+        let resp1 = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("read resp1");
+        assert_eq!(resp1.status_code, 200);
+
+        let r2 = format!(
+            "POST http://127.0.0.1:{mock_port}/charge HTTP/1.1\r\n\
+             Host: 127.0.0.1:{mock_port}\r\n\
+             Content-Length: 10\r\n\
+             Connection: close\r\n\r\n\
+             amount=100"
+        );
+        client.get_mut().write_all(r2.as_bytes()).await.expect("write r2");
+        client.get_mut().flush().await.expect("flush r2");
+        let resp2 = read_raw_response(&mut client, "POST", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("read 502 resp2");
+        assert_eq!(resp2.status_code, 502);
+
+        server.await.expect("server join");
+        assert_eq!(
+            post_hits.load(Ordering::Relaxed),
+            1,
+            "non-idempotent POST must never be replayed after upstream received it"
+        );
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_io_wire_parse_error_on_reused_connection_is_not_retried() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let mock_port = listener.local_addr().expect("addr").port();
+        let corrupt_hits = Arc::new(AtomicUsize::new(0));
+        let corrupt_hits_srv = Arc::clone(&corrupt_hits);
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept #1");
+            let mut reader = BufReader::new(sock);
+
+            let (req1, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("read req1")
+                .expect("some req1");
+            assert_eq!(req1.target, "/warm");
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .expect("write resp1");
+            reader.get_mut().flush().await.expect("flush resp1");
+
+            let (req2, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("read req2")
+                .expect("some req2");
+            assert_eq!(req2.target, "/corrupt");
+            corrupt_hits_srv.fetch_add(1, Ordering::Relaxed);
+            reader
+                .get_mut()
+                .write_all(b"NOT_HTTP_GARBAGE\r\n\r\n")
+                .await
+                .expect("write garbage");
+            reader.get_mut().flush().await.expect("flush garbage");
+
+            if let Ok(Ok((sock2, _))) =
+                tokio::time::timeout(Duration::from_millis(150), listener.accept()).await
+            {
+                let mut r2 = BufReader::new(sock2);
+                if let Ok(Some(_)) = read_raw_request(&mut r2, MAX_CAPTURE_BODY_BYTES).await {
+                    corrupt_hits_srv.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+
+        let env = setup_proxy().await;
+        let sock = TcpStream::connect(env.proxy.listen_addr)
+            .await
+            .expect("connect proxy");
+        let mut client = BufReader::new(sock);
+
+        let r1 = format!(
+            "GET http://127.0.0.1:{mock_port}/warm HTTP/1.1\r\nHost: 127.0.0.1:{mock_port}\r\n\r\n"
+        );
+        client.get_mut().write_all(r1.as_bytes()).await.expect("write r1");
+        client.get_mut().flush().await.expect("flush r1");
+        let resp1 = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("read resp1");
+        assert_eq!(resp1.status_code, 200);
+
+        let r2 = format!(
+            "GET http://127.0.0.1:{mock_port}/corrupt HTTP/1.1\r\nHost: 127.0.0.1:{mock_port}\r\nConnection: close\r\n\r\n"
+        );
+        client.get_mut().write_all(r2.as_bytes()).await.expect("write r2");
+        client.get_mut().flush().await.expect("flush r2");
+        let resp2 = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("read 502 resp2");
+        assert_eq!(resp2.status_code, 502);
+
+        server.await.expect("server join");
+        assert_eq!(
+            corrupt_hits.load(Ordering::Relaxed),
+            1,
+            "WireError parse failure must never be retried"
+        );
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idempotent_get_retries_when_reused_upstream_drops_before_any_response_bytes() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let mock_port = listener.local_addr().expect("addr").port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+
+        let server = tokio::spawn(async move {
+            // Connection #1: serves /warm, stays open so pre-check sees it alive, then drops
+            // immediately upon reading /race-drop without sending any response bytes.
+            {
+                let (sock, _) = listener.accept().await.expect("accept #1");
+                accepted_srv.fetch_add(1, Ordering::Relaxed);
+                let mut reader = BufReader::new(sock);
+                let (req1, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                    .await
+                    .expect("read req1")
+                    .expect("some req1");
+                assert_eq!(req1.target, "/warm");
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nwarm")
+                    .await
+                    .expect("write warm");
+                reader.get_mut().flush().await.expect("flush warm");
+
+                let (req2, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                    .await
+                    .expect("read req2")
+                    .expect("some req2");
+                assert_eq!(req2.target, "/race-drop");
+                drop(reader);
+            }
+
+            // Connection #2: receives the retried GET /race-drop.
+            {
+                let (sock, _) = listener.accept().await.expect("accept #2");
+                accepted_srv.fetch_add(1, Ordering::Relaxed);
+                let mut reader = BufReader::new(sock);
+                let (req, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                    .await
+                    .expect("read retried req")
+                    .expect("some retried req");
+                assert_eq!(req.target, "/race-drop");
+                reader
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nrecovered",
+                    )
+                    .await
+                    .expect("write recovered");
+                reader.get_mut().flush().await.expect("flush recovered");
+            }
+        });
+
+        let env = setup_proxy().await;
+        let sock = TcpStream::connect(env.proxy.listen_addr)
+            .await
+            .expect("connect proxy");
+        let mut client = BufReader::new(sock);
+
+        let r1 = format!(
+            "GET http://127.0.0.1:{mock_port}/warm HTTP/1.1\r\nHost: 127.0.0.1:{mock_port}\r\n\r\n"
+        );
+        client.get_mut().write_all(r1.as_bytes()).await.expect("write r1");
+        client.get_mut().flush().await.expect("flush r1");
+        let resp1 = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("read resp1");
+        assert_eq!(resp1.body, b"warm");
+
+        let r2 = format!(
+            "GET http://127.0.0.1:{mock_port}/race-drop HTTP/1.1\r\nHost: 127.0.0.1:{mock_port}\r\nConnection: close\r\n\r\n"
+        );
+        client.get_mut().write_all(r2.as_bytes()).await.expect("write r2");
+        client.get_mut().flush().await.expect("flush r2");
+        let resp2 = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("read resp2");
+        assert_eq!(resp2.status_code, 200);
+        assert_eq!(resp2.body, b"recovered");
+
+        server.await.expect("server join");
+        assert_eq!(accepted.load(Ordering::Relaxed), 2);
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edited_chunked_request_with_auto_cl_off_rechunks_cleanly() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let mock_port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().await.expect("accept");
+                let mut reader = BufReader::new(sock);
+                let (req, truncated) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                    .await
+                    .expect("upstream must parse valid chunked wire framing")
+                    .expect("some req");
+                assert!(!truncated);
+                assert!(req.is_chunked, "Transfer-Encoding: chunked must be preserved");
+                bodies.push((req.target, req.body));
+                reader
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await
+                    .expect("write resp");
+                reader.get_mut().flush().await.expect("flush resp");
+            }
+            bodies
+        });
+
+        let env = setup_proxy().await;
+        let mut log = EventLog::new(env.events);
+        env.proxy.intercept.set_enabled(true);
+        let proxy_addr = env.proxy.listen_addr;
+
+        // Case 1: edited non-empty body with Transfer-Encoding: chunked & auto_content_length=false.
+        let c1 = tokio::spawn(async move {
+            let mut sock = TcpStream::connect(proxy_addr).await.expect("connect");
+            let req = format!(
+                "POST http://127.0.0.1:{mock_port}/chunked-nonempty HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{mock_port}\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Connection: close\r\n\r\n\
+                 4\r\norig\r\n0\r\n\r\n"
+            );
+            sock.write_all(req.as_bytes()).await.expect("write req1");
+            sock.flush().await.expect("flush req1");
+            let mut resp = Vec::new();
+            sock.read_to_end(&mut resp).await.expect("read resp1");
+            resp
+        });
+
+        let ev1 = log
+            .wait_for(|ev| matches!(ev, ProxyEvent::InterceptQueued(_)))
+            .await;
+        let req1 = match ev1 {
+            ProxyEvent::InterceptQueued(req) => req,
+            _ => unreachable!(),
+        };
+        assert!(req1.was_chunked);
+        assert!(env.proxy.intercept.decide(
+            req1.id,
+            InterceptDecision::ForwardModified {
+                head_text: format!("{}\nX-Edited: chunked", req1.head_text),
+                body: RequestBody::Utf8("edited-chunk-payload".to_owned()),
+                auto_content_length: false,
+            },
+        ));
+        let r1 = c1.await.expect("c1 join");
+        assert!(String::from_utf8_lossy(&r1).contains("200 OK"));
+
+        // Case 2: edited empty body with Transfer-Encoding: chunked & auto_content_length=false.
+        let c2 = tokio::spawn(async move {
+            let mut sock = TcpStream::connect(proxy_addr).await.expect("connect");
+            let req = format!(
+                "POST http://127.0.0.1:{mock_port}/chunked-empty HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{mock_port}\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Connection: close\r\n\r\n\
+                 4\r\norig\r\n0\r\n\r\n"
+            );
+            sock.write_all(req.as_bytes()).await.expect("write req2");
+            sock.flush().await.expect("flush req2");
+            let mut resp = Vec::new();
+            sock.read_to_end(&mut resp).await.expect("read resp2");
+            resp
+        });
+
+        log.wait_count(2, |ev| matches!(ev, ProxyEvent::InterceptQueued(_)))
+            .await;
+        let req2 = log
+            .seen
+            .iter()
+            .filter_map(|ev| match ev {
+                ProxyEvent::InterceptQueued(r) if r.id != req1.id => Some(r.clone()),
+                _ => None,
+            })
+            .next()
+            .expect("req2");
+        assert!(env.proxy.intercept.decide(
+            req2.id,
+            InterceptDecision::ForwardModified {
+                head_text: req2.head_text,
+                body: RequestBody::Utf8(String::new()),
+                auto_content_length: false,
+            },
+        ));
+        let r2 = c2.await.expect("c2 join");
+        assert!(String::from_utf8_lossy(&r2).contains("200 OK"));
+
+        let received = server.await.expect("server join");
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].0, "/chunked-nonempty");
+        assert_eq!(received[0].1, b"edited-chunk-payload");
+        assert_eq!(received[1].0, "/chunked-empty");
+        assert!(received[1].1.is_empty());
+
+        log.wait_count(2, |ev| matches!(ev, ProxyEvent::HistoryAdded(_)))
+            .await;
+        let summaries = env
+            .store
+            .query_summaries(&HistoryFilter::default(), None)
+            .expect("query");
+        let s1 = summaries
+            .iter()
+            .find(|s| s.path == "/chunked-nonempty")
+            .expect("s1");
+        assert!(s1.edited);
+        let d1 = env
+            .store
+            .get_detail(s1.id)
+            .expect("detail")
+            .expect("exists");
+        let (_, stored_body) = split_head_and_body(&d1.request_raw).expect("split req");
+        assert_eq!(stored_body, b"edited-chunk-payload");
+
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_keep_alive_throughput_and_latency() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        const ITERATIONS: usize = 200;
+        let payload = vec![b'A'; 4096];
+        let server_payload = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let mock_port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            let _ = sock.set_nodelay(true);
+            let mut reader = BufReader::new(sock);
+            let mut resp_wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                server_payload.len()
+            )
+            .into_bytes();
+            resp_wire.extend_from_slice(&server_payload);
+
+            for _ in 0..ITERATIONS {
+                let (req, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                    .await
+                    .expect("read req")
+                    .expect("some req");
+                assert_eq!(req.method, "GET");
+                reader
+                    .get_mut()
+                    .write_all(&resp_wire)
+                    .await
+                    .expect("write resp");
+                reader.get_mut().flush().await.expect("flush resp");
+            }
+        });
+
+        let env = setup_proxy().await;
+        let sock = TcpStream::connect(env.proxy.listen_addr)
+            .await
+            .expect("connect proxy");
+        let _ = sock.set_nodelay(true);
+        let mut client = BufReader::new(sock);
+
+        let req_wire = format!(
+            "GET http://127.0.0.1:{mock_port}/bench HTTP/1.1\r\n\
+             Host: 127.0.0.1:{mock_port}\r\n\r\n"
+        );
+
+        let started = std::time::Instant::now();
+        for _ in 0..ITERATIONS {
+            client
+                .get_mut()
+                .write_all(req_wire.as_bytes())
+                .await
+                .expect("write req");
+            client.get_mut().flush().await.expect("flush req");
+            let resp = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("read resp");
+            assert_eq!(resp.status_code, 200);
+            assert_eq!(resp.body.len(), payload.len());
+        }
+        let elapsed = started.elapsed();
+
+        server.await.expect("server join");
+        let avg_ms = elapsed.as_secs_f64() * 1000.0 / ITERATIONS as f64;
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "{ITERATIONS} keep-alive round-trips took too long: {elapsed:?} (avg {avg_ms:.2} ms/req)"
+        );
+
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("test timed out");
+}

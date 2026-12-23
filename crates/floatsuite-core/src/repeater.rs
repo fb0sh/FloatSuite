@@ -4,7 +4,8 @@
 //! ordering, spacing, and arbitrary body bytes) over TCP or TLS and parses the
 //! response with [`crate::http_wire::read_raw_response`].
 
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -17,7 +18,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 
-use crate::ca::{ensure_crypto_provider, ring_provider};
+use crate::ca::{ensure_crypto_provider, shared_ring_provider};
 use crate::http_wire::{
     MAX_CAPTURE_BODY_BYTES, RawHttpResponse, TargetEndpoint, WireError, read_raw_response,
 };
@@ -59,7 +60,7 @@ pub enum RepeaterError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("TLS handshake or transport error: {0}")]
-    Tls(std::io::Error),
+    Tls(#[source] std::io::Error),
     #[error("HTTP wire error: {0}")]
     Wire(#[from] WireError),
     #[error("request timed out after {0:?}")]
@@ -108,14 +109,9 @@ impl ServerCertVerifier for AcceptAnyServerCertVerifier {
     }
 }
 
-/// Builds a `rustls::ClientConfig` using the workspace `ring` provider and `http/1.1` ALPN.
-///
-/// When `strict_tls` is `true`, validates server certificates against `webpki_roots`.
-/// When `strict_tls` is `false`, accepts self-signed, expired, or hostname-mismatched
-/// certificates for local/debugging targets while still verifying TLS handshake signatures.
-pub fn build_tls_client_config(strict_tls: bool) -> Arc<ClientConfig> {
+fn create_tls_client_config(strict_tls: bool) -> Arc<ClientConfig> {
     ensure_crypto_provider();
-    let provider = Arc::new(ring_provider());
+    let provider = shared_ring_provider();
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .expect("ring provider supports safe default TLS versions");
@@ -138,12 +134,31 @@ pub fn build_tls_client_config(strict_tls: bool) -> Arc<ClientConfig> {
     Arc::new(config)
 }
 
+/// Returns a cached `rustls::ClientConfig` using the workspace `ring` provider and `http/1.1` ALPN.
+///
+/// When `strict_tls` is `true`, validates server certificates against `webpki_roots`.
+/// When `strict_tls` is `false`, accepts self-signed, expired, or hostname-mismatched
+/// certificates for local/debugging targets while still verifying TLS handshake signatures.
+pub fn build_tls_client_config(strict_tls: bool) -> Arc<ClientConfig> {
+    static STRICT_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    static RELAXED_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+
+    let cell = if strict_tls {
+        &STRICT_TLS_CONFIG
+    } else {
+        &RELAXED_TLS_CONFIG
+    };
+    Arc::clone(cell.get_or_init(|| create_tls_client_config(strict_tls)))
+}
+
 fn strip_ipv6_brackets(host: &str) -> &str {
     let trimmed = host.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && inner.parse::<IpAddr>().is_ok()
+    {
+        return inner;
+    }
     trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed)
 }
 
 async fn exchange_raw<S>(
@@ -270,6 +285,22 @@ mod tests {
         out
     }
 
+    async fn read_until_head_end<R: AsyncRead + Unpin>(stream: &mut R) -> Vec<u8> {
+        let mut received = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut buf).await.expect("read request chunk");
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+            if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        received
+    }
+
     #[tokio::test]
     async fn sends_exact_raw_bytes_preserving_header_casing_over_http() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
@@ -281,9 +312,7 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept http");
-            let mut buf = [0u8; 4096];
-            let n = socket.read(&mut buf).await.expect("read request");
-            let received = buf[..n].to_vec();
+            let received = read_until_head_end(&mut socket).await;
 
             let mut resp = concat!(
                 "HTTP/1.1 200 OK\r\n",
@@ -358,9 +387,8 @@ mod tests {
             // First connection: strict_tls = false (expected to succeed).
             let (tcp1, _) = listener.accept().await.expect("accept tls 1");
             let mut tls1 = acceptor.accept(tcp1).await.expect("tls handshake 1");
-            let mut buf = [0u8; 2048];
-            let n = tls1.read(&mut buf).await.expect("read tls request");
-            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let received = read_until_head_end(&mut tls1).await;
+            let req_text = String::from_utf8_lossy(&received).into_owned();
             assert!(req_text.contains("X-Tls-Check: ok"));
             tls1.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntls-ok!",
@@ -572,5 +600,18 @@ mod tests {
         let strict = build_tls_client_config(true);
         assert_eq!(relaxed.alpn_protocols, vec![b"http/1.1".to_vec()]);
         assert_eq!(strict.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert!(Arc::ptr_eq(&relaxed, &build_tls_client_config(false)));
+        assert!(Arc::ptr_eq(&strict, &build_tls_client_config(true)));
+        assert!(!Arc::ptr_eq(&relaxed, &strict));
+    }
+
+    #[test]
+    fn repeater_error_tls_exposes_underlying_source() {
+        use std::error::Error as _;
+
+        let io_err = std::io::Error::new(std::io::ErrorKind::InvalidData, "bad cert");
+        let err = RepeaterError::Tls(io_err);
+        let source = err.source().expect("RepeaterError::Tls must expose #[source]");
+        assert_eq!(source.to_string(), "bad cert");
     }
 }

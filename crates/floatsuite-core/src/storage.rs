@@ -1,5 +1,6 @@
 //! SQLite WAL history store with lazy raw-payload loading and decompressed text search.
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -16,9 +17,27 @@ use crate::http_wire::{MAX_CAPTURE_BODY_BYTES, decompress_body_prefix, split_hea
 pub const MAX_SEARCH_DECOMPRESS_BYTES: usize = 2 * 1024 * 1024;
 
 const BUSY_TIMEOUT_SECS: u64 = 5;
+const STATEMENT_CACHE_CAPACITY: usize = 64;
 
 const SUMMARY_COLUMNS: &str = "id, timestamp_ms, scheme, host, port, method, path, query, status_code, \
      response_len, mime_type, duration_ms, tls, edited, truncated";
+
+const INSERT_SQL: &str = "INSERT INTO history (
+    timestamp_ms, scheme, host, port, method, path, query, status_code,
+    response_len, mime_type, duration_ms, tls, edited, truncated,
+    request_raw, response_raw, response_content_encoding,
+    request_search_text, response_search_text
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+    ?9, ?10, ?11, ?12, ?13, ?14,
+    ?15, ?16, ?17,
+    ?18, ?19
+)";
+
+const DETAIL_SQL: &str = "SELECT id, timestamp_ms, scheme, host, port, method, path, query, status_code, \
+     response_len, mime_type, duration_ms, tls, edited, truncated, \
+     request_raw, response_raw, response_content_encoding \
+     FROM history WHERE id = ?1";
 
 const STATIC_ASSET_EXTENSIONS: &[&str] = &[
     ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".woff",
@@ -28,6 +47,8 @@ const STATIC_ASSET_EXTENSIONS: &[&str] = &[
 const INIT_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16384;
 
 CREATE TABLE IF NOT EXISTS history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -52,10 +73,15 @@ CREATE TABLE IF NOT EXISTS history (
     response_search_text TEXT NOT NULL
 );
 
+DROP INDEX IF EXISTS idx_history_method;
+DROP INDEX IF EXISTS idx_history_status_code;
+DROP INDEX IF EXISTS idx_history_host;
+
 CREATE INDEX IF NOT EXISTS idx_history_timestamp_ms ON history (timestamp_ms);
-CREATE INDEX IF NOT EXISTS idx_history_method ON history (method);
-CREATE INDEX IF NOT EXISTS idx_history_status_code ON history (status_code);
-CREATE INDEX IF NOT EXISTS idx_history_host ON history (host);
+CREATE INDEX IF NOT EXISTS idx_history_method_nocase ON history (method COLLATE NOCASE, id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_status_code_id ON history (status_code, id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_method_status_id ON history (method COLLATE NOCASE, status_code, id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_host_nocase ON history (host COLLATE NOCASE, id DESC);
 "#;
 
 /// Errors returned by [`HistoryStore`] operations.
@@ -147,6 +173,7 @@ impl HistoryStore {
 
         let conn = Connection::open(db_path)?;
         conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
+        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         conn.execute_batch(INIT_SQL)?;
 
         Ok(Self {
@@ -158,75 +185,38 @@ impl HistoryStore {
     /// searchable header/body text (decompressing text-like responses up to
     /// [`MAX_SEARCH_DECOMPRESS_BYTES`]).
     pub fn insert(&self, entry: NewHistoryEntry) -> Result<HistorySummary, StorageError> {
-        let (request_raw, req_truncated) = truncate_raw(entry.request_raw);
-        let (response_raw, resp_truncated) = truncate_raw(entry.response_raw);
-        let truncated = entry.truncated || req_truncated || resp_truncated;
-        let response_len = response_raw.len();
-
-        let request_search_text = build_request_search_text(&request_raw);
-        let response_search_text = build_response_search_text(
-            &response_raw,
-            &entry.mime_type,
-            entry.response_content_encoding.as_deref(),
-        );
-
-        let response_len_i64 = i64::try_from(response_len).unwrap_or(i64::MAX);
-        let duration_ms_i64 = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
+        let prepared = prepare_entry(entry);
 
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        conn.execute(
-            "INSERT INTO history (
-                timestamp_ms, scheme, host, port, method, path, query, status_code,
-                response_len, mime_type, duration_ms, tls, edited, truncated,
-                request_raw, response_raw, response_content_encoding,
-                request_search_text, response_search_text
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12, ?13, ?14,
-                ?15, ?16, ?17,
-                ?18, ?19
-            )",
-            params![
-                entry.timestamp_ms,
-                &entry.scheme,
-                &entry.host,
-                i64::from(entry.port),
-                &entry.method,
-                &entry.path,
-                &entry.query,
-                i64::from(entry.status_code),
-                response_len_i64,
-                &entry.mime_type,
-                duration_ms_i64,
-                entry.tls,
-                entry.edited,
-                truncated,
-                &request_raw,
-                &response_raw,
-                &entry.response_content_encoding,
-                &request_search_text,
-                &response_search_text,
-            ],
-        )?;
-        let id = conn.last_insert_rowid();
+        let mut stmt = conn.prepare_cached(INSERT_SQL)?;
+        let id = execute_prepared_insert(&conn, &mut stmt, &prepared)?;
+        Ok(prepared.into_summary(id))
+    }
 
-        Ok(HistorySummary {
-            id,
-            timestamp_ms: entry.timestamp_ms,
-            scheme: entry.scheme,
-            host: entry.host,
-            port: entry.port,
-            method: entry.method,
-            path: entry.path,
-            query: entry.query,
-            status_code: entry.status_code,
-            response_len,
-            mime_type: entry.mime_type,
-            duration_ms: entry.duration_ms,
-            tls: entry.tls,
-            edited: entry.edited,
-            truncated,
-        })
+    /// Inserts multiple captured exchanges inside a single SQLite transaction using a cached
+    /// prepared statement, preprocessing truncation and search text before acquiring the lock.
+    pub fn insert_batch(
+        &self,
+        entries: Vec<NewHistoryEntry>,
+    ) -> Result<Vec<HistorySummary>, StorageError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let prepared: Vec<PreparedEntry> = entries.into_iter().map(prepare_entry).collect();
+        let mut summaries = Vec::with_capacity(prepared.len());
+
+        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(INSERT_SQL)?;
+            for item in prepared {
+                let id = execute_prepared_insert(&tx, &mut stmt, &item)?;
+                summaries.push(item.into_summary(id));
+            }
+        }
+        tx.commit()?;
+        Ok(summaries)
     }
 
     /// Queries lightweight summary rows matching `filter`, aborting early with
@@ -249,21 +239,29 @@ impl HistoryStore {
         if !search.is_empty() {
             let pattern = escape_like_pattern(&search.to_lowercase());
             let idx = push_param(Value::Text(pattern));
+            let can_match_status = search.bytes().all(|b| b.is_ascii_digit());
+            let status_clause = if can_match_status {
+                format!(" OR CAST(status_code AS TEXT) LIKE ?{idx} ESCAPE '\\'")
+            } else {
+                String::new()
+            };
             if filter.search_payload {
                 clauses.push(format!(
-                    "(LOWER(host) LIKE ?{idx} ESCAPE '\\' \
-                      OR LOWER(path) LIKE ?{idx} ESCAPE '\\' \
-                      OR LOWER(query) LIKE ?{idx} ESCAPE '\\' \
-                      OR LOWER(method) LIKE ?{idx} ESCAPE '\\' \
+                    "(host LIKE ?{idx} ESCAPE '\\' \
+                      OR path LIKE ?{idx} ESCAPE '\\' \
+                      OR query LIKE ?{idx} ESCAPE '\\' \
+                      OR method LIKE ?{idx} ESCAPE '\\'\
+                      {status_clause} \
                       OR request_search_text LIKE ?{idx} ESCAPE '\\' \
                       OR response_search_text LIKE ?{idx} ESCAPE '\\')"
                 ));
             } else {
                 clauses.push(format!(
-                    "(LOWER(host) LIKE ?{idx} ESCAPE '\\' \
-                      OR LOWER(path) LIKE ?{idx} ESCAPE '\\' \
-                      OR LOWER(query) LIKE ?{idx} ESCAPE '\\' \
-                      OR LOWER(method) LIKE ?{idx} ESCAPE '\\')"
+                    "(host LIKE ?{idx} ESCAPE '\\' \
+                      OR path LIKE ?{idx} ESCAPE '\\' \
+                      OR query LIKE ?{idx} ESCAPE '\\' \
+                      OR method LIKE ?{idx} ESCAPE '\\'\
+                      {status_clause})"
                 ));
             }
         }
@@ -275,7 +273,7 @@ impl HistoryStore {
             .filter(|m| !m.is_empty())
         {
             let idx = push_param(Value::Text(method.to_ascii_uppercase()));
-            clauses.push(format!("UPPER(method) = ?{idx}"));
+            clauses.push(format!("method = ?{idx} COLLATE NOCASE"));
         }
 
         if let Some(class) = filter.status_class {
@@ -296,17 +294,19 @@ impl HistoryStore {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         check_cancelled(cancel)?;
 
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(params_from_iter(values))?;
         let mut summaries = Vec::new();
 
         while let Some(row) = rows.next()? {
             check_cancelled(cancel)?;
-            let summary = row_to_summary(row)?;
-            if filter.hide_static && is_static_asset_path(&summary.path) {
+            if filter.hide_static
+                && let Ok(path) = row.get_ref(6)?.as_str()
+                && is_static_asset_path(path)
+            {
                 continue;
             }
-            summaries.push(summary);
+            summaries.push(row_to_summary(row)?);
         }
 
         check_cancelled(cancel)?;
@@ -315,12 +315,9 @@ impl HistoryStore {
 
     /// Lazily fetches the full raw request and response payloads for `id`.
     pub fn get_detail(&self, id: i64) -> Result<Option<HistoryDetail>, StorageError> {
-        let sql = format!(
-            "SELECT {SUMMARY_COLUMNS}, request_raw, response_raw, response_content_encoding \
-             FROM history WHERE id = ?1"
-        );
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        conn.query_row(&sql, params![id], |row| {
+        let mut stmt = conn.prepare_cached(DETAIL_SQL)?;
+        stmt.query_row(params![id], |row| {
             let summary = row_to_summary(row)?;
             let request_raw: Vec<u8> = row.get(15)?;
             let response_raw: Vec<u8> = row.get(16)?;
@@ -339,23 +336,138 @@ impl HistoryStore {
     /// Deletes a single history row by `id`.
     pub fn delete(&self, id: i64) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        conn.execute("DELETE FROM history WHERE id = ?1", params![id])?;
+        let mut stmt = conn.prepare_cached("DELETE FROM history WHERE id = ?1")?;
+        stmt.execute(params![id])?;
         Ok(())
     }
 
     /// Removes all rows from the history table.
     pub fn clear(&self) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        conn.execute("DELETE FROM history", [])?;
+        let mut stmt = conn.prepare_cached("DELETE FROM history")?;
+        stmt.execute([])?;
         Ok(())
     }
 
     /// Returns the total number of stored history rows.
     pub fn count(&self) -> Result<usize, StorageError> {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let n: i64 = conn.query_row("SELECT COUNT(*) FROM history", [], |row| row.get(0))?;
+        let mut stmt = conn.prepare_cached("SELECT COUNT(*) FROM history")?;
+        let n: i64 = stmt.query_row([], |row| row.get(0))?;
         Ok(usize::try_from(n).unwrap_or(0))
     }
+}
+
+struct PreparedEntry {
+    timestamp_ms: i64,
+    scheme: String,
+    host: String,
+    port: u16,
+    method: String,
+    path: String,
+    query: String,
+    status_code: u16,
+    response_len: usize,
+    mime_type: String,
+    duration_ms: u64,
+    tls: bool,
+    edited: bool,
+    truncated: bool,
+    request_raw: Vec<u8>,
+    response_raw: Vec<u8>,
+    response_content_encoding: Option<String>,
+    request_search_text: String,
+    response_search_text: String,
+}
+
+impl PreparedEntry {
+    fn into_summary(self, id: i64) -> HistorySummary {
+        HistorySummary {
+            id,
+            timestamp_ms: self.timestamp_ms,
+            scheme: self.scheme,
+            host: self.host,
+            port: self.port,
+            method: self.method,
+            path: self.path,
+            query: self.query,
+            status_code: self.status_code,
+            response_len: self.response_len,
+            mime_type: self.mime_type,
+            duration_ms: self.duration_ms,
+            tls: self.tls,
+            edited: self.edited,
+            truncated: self.truncated,
+        }
+    }
+}
+
+fn prepare_entry(entry: NewHistoryEntry) -> PreparedEntry {
+    let (request_raw, req_truncated) = truncate_raw(entry.request_raw);
+    let (response_raw, resp_truncated) = truncate_raw(entry.response_raw);
+    let truncated = entry.truncated || req_truncated || resp_truncated;
+    let response_len = response_raw.len();
+
+    let request_search_text = build_request_search_text(&request_raw);
+    let response_search_text = build_response_search_text(
+        &response_raw,
+        &entry.mime_type,
+        entry.response_content_encoding.as_deref(),
+    );
+
+    PreparedEntry {
+        timestamp_ms: entry.timestamp_ms,
+        scheme: entry.scheme,
+        host: entry.host,
+        port: entry.port,
+        method: entry.method,
+        path: entry.path,
+        query: entry.query,
+        status_code: entry.status_code,
+        response_len,
+        mime_type: entry.mime_type,
+        duration_ms: entry.duration_ms,
+        tls: entry.tls,
+        edited: entry.edited,
+        truncated,
+        request_raw,
+        response_raw,
+        response_content_encoding: entry.response_content_encoding,
+        request_search_text,
+        response_search_text,
+    }
+}
+
+fn execute_prepared_insert(
+    conn: &Connection,
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    entry: &PreparedEntry,
+) -> Result<i64, StorageError> {
+    let response_len_i64 = i64::try_from(entry.response_len).unwrap_or(i64::MAX);
+    let duration_ms_i64 = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
+
+    stmt.execute(params![
+        entry.timestamp_ms,
+        &entry.scheme,
+        &entry.host,
+        i64::from(entry.port),
+        &entry.method,
+        &entry.path,
+        &entry.query,
+        i64::from(entry.status_code),
+        response_len_i64,
+        &entry.mime_type,
+        duration_ms_i64,
+        entry.tls,
+        entry.edited,
+        entry.truncated,
+        &entry.request_raw,
+        &entry.response_raw,
+        &entry.response_content_encoding,
+        &entry.request_search_text,
+        &entry.response_search_text,
+    ])?;
+    Ok(conn.last_insert_rowid())
 }
 
 fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), StorageError> {
@@ -416,52 +528,54 @@ fn escape_like_pattern(input: &str) -> String {
 }
 
 fn is_text_like_mime(mime_type: &str) -> bool {
-    let base = mime_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    base.starts_with("text/")
-        || matches!(
-            base.as_str(),
-            "application/json"
-                | "application/xml"
-                | "application/javascript"
-                | "application/x-www-form-urlencoded"
-        )
+    let base = mime_type.split(';').next().unwrap_or("").trim();
+    (base.len() >= 5 && base.as_bytes()[..5].eq_ignore_ascii_case(b"text/"))
+        || base.eq_ignore_ascii_case("application/json")
+        || base.eq_ignore_ascii_case("application/xml")
+        || base.eq_ignore_ascii_case("application/javascript")
+        || base.eq_ignore_ascii_case("application/x-www-form-urlencoded")
 }
 
 fn has_non_identity_encoding(content_encoding: Option<&str>) -> bool {
     content_encoding.is_some_and(|raw| {
         raw.split(',')
-            .map(|part| part.trim().to_ascii_lowercase())
-            .any(|enc| !enc.is_empty() && enc != "identity")
+            .map(str::trim)
+            .any(|enc| !enc.is_empty() && !enc.eq_ignore_ascii_case("identity"))
     })
 }
 
 fn is_static_asset_path(path: &str) -> bool {
-    let clean = path
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(path)
-        .to_ascii_lowercase();
-    STATIC_ASSET_EXTENSIONS
-        .iter()
-        .any(|ext| clean.ends_with(ext))
+    let clean = path.split(['?', '#']).next().unwrap_or(path);
+    let bytes = clean.as_bytes();
+    STATIC_ASSET_EXTENSIONS.iter().any(|ext| {
+        bytes.len() >= ext.len()
+            && bytes[bytes.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+    })
 }
 
-fn extract_header_value(head: &[u8], header_name: &str) -> Option<String> {
-    let head_str = std::str::from_utf8(head).ok()?;
-    for line in head_str.lines() {
-        let trimmed_line = line.strip_suffix('\r').unwrap_or(line);
-        if let Some((name, value)) = trimmed_line.split_once(':')
-            && name.trim().eq_ignore_ascii_case(header_name)
-        {
-            return Some(value.trim().to_string());
+fn extract_header_value<'a>(head: &'a [u8], header_name: &str) -> Option<Cow<'a, str>> {
+    let target = header_name.as_bytes();
+    for raw_line in head.split(|&b| b == b'\n').skip(1) {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = line[..colon].trim_ascii();
+        if name.eq_ignore_ascii_case(target) {
+            let value = line[colon + 1..].trim_ascii();
+            return Some(String::from_utf8_lossy(value));
         }
     }
     None
+}
+
+fn lowercase_in_place_or_alloc(mut s: String) -> String {
+    if s.is_ascii() {
+        s.make_ascii_lowercase();
+        s
+    } else {
+        s.to_lowercase()
+    }
 }
 
 fn append_capped_text(out: &mut String, bytes: &[u8]) {
@@ -479,7 +593,7 @@ fn build_request_search_text(request_raw: &[u8]) -> String {
     if !body.is_empty() && content_type.as_deref().is_none_or(is_text_like_mime) {
         append_capped_text(&mut out, body);
     }
-    out.to_lowercase()
+    lowercase_in_place_or_alloc(out)
 }
 
 fn build_response_search_text(
@@ -500,7 +614,7 @@ fn build_response_search_text(
             append_capped_text(&mut out, body);
         }
     }
-    out.to_lowercase()
+    lowercase_in_place_or_alloc(out)
 }
 
 #[cfg(test)]
@@ -1035,5 +1149,210 @@ mod tests {
 
         store.clear().expect("clear");
         assert_eq!(store.count().expect("count after clear"), 0);
+    }
+
+    #[test]
+    fn text_search_matches_status_code_and_non_utf8_unrelated_header_preserves_content_type() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = HistoryStore::open(&dir.path().join("history.db")).expect("open");
+
+        let s404 = store
+            .insert(sample_entry("GET", "/api/missing", 404))
+            .expect("insert 404");
+        let s401 = store
+            .insert(sample_entry("GET", "/api/auth", 401))
+            .expect("insert 401");
+        store
+            .insert(sample_entry("GET", "/api/ok", 200))
+            .expect("insert 200");
+
+        // Exact status code match via search box (search_payload = false).
+        let hits_404 = store
+            .query_summaries(
+                &HistoryFilter {
+                    search: "404".to_string(),
+                    search_payload: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("search 404");
+        assert_eq!(hits_404.len(), 1);
+        assert_eq!(hits_404[0].id, s404.id);
+
+        // Partial status prefix matches 401 and 404.
+        let hits_40 = store
+            .query_summaries(
+                &HistoryFilter {
+                    search: "40".to_string(),
+                    search_payload: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("search 40");
+        assert_eq!(hits_40.len(), 2);
+        let ids: Vec<i64> = hits_40.iter().map(|s| s.id).collect();
+        assert!(ids.contains(&s404.id));
+        assert!(ids.contains(&s401.id));
+
+        // Request with an unrelated non-UTF-8 header AND `Content-Type: image/png` must still
+        // detect `image/png` and skip indexing binary payload bytes.
+        let mut raw_req = b"POST /upload HTTP/1.1\r\nHost: api.example.com\r\nX-Raw: \xff\xfe\r\nContent-Type: image/png\r\n\r\n".to_vec();
+        raw_req.extend_from_slice(b"hidden_png_needle");
+        let mut bin_entry = sample_entry("POST", "/upload", 201);
+        bin_entry.request_raw = raw_req;
+        store.insert(bin_entry).expect("insert binary with non-utf8 header");
+
+        let binary_hits = store
+            .query_summaries(
+                &HistoryFilter {
+                    search: "hidden_png_needle".to_string(),
+                    search_payload: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("search binary needle");
+        assert!(
+            binary_hits.is_empty(),
+            "binary request body must not be indexed when unrelated header is non-UTF-8"
+        );
+    }
+
+    #[test]
+    fn perf_10k_rows_insert_and_filter_queries() {
+        use std::time::Instant;
+
+        let dir = TempDir::new().expect("tempdir");
+        let store = HistoryStore::open(&dir.path().join("history.db")).expect("open");
+
+        let methods = ["GET", "POST", "PUT", "DELETE", "PATCH"];
+        let statuses = [200u16, 201, 204, 301, 304, 400, 401, 404, 500, 503];
+        let paths = [
+            "/api/v1/users",
+            "/api/v1/orders",
+            "/api/v1/login",
+            "/assets/app.js",
+            "/assets/style.css",
+            "/assets/logo.png",
+        ];
+
+        let mut batch = Vec::with_capacity(10_000);
+        for i in 0..10_000usize {
+            let method = methods[i % methods.len()];
+            let status = statuses[i % statuses.len()];
+            let path = paths[i % paths.len()];
+            let mut e = sample_entry(method, path, status);
+            e.timestamp_ms = 1_700_000_000_000 + i as i64;
+            e.host = format!("svc-{}.example.com", i % 20);
+            batch.push(e);
+        }
+
+        let t0 = Instant::now();
+        let inserted = store.insert_batch(batch).expect("insert_batch 10k");
+        let insert_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(inserted.len(), 10_000);
+        assert_eq!(store.count().expect("count 10k"), 10_000);
+
+        // Verify query planner uses our COLLATE NOCASE index for method filtering.
+        {
+            let conn = store.conn.lock().expect("lock conn");
+            let mut stmt = conn
+                .prepare("EXPLAIN QUERY PLAN SELECT id FROM history WHERE method = 'POST' COLLATE NOCASE ORDER BY id DESC")
+                .expect("explain");
+            let plan: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .expect("query plan")
+                .map(|r| r.expect("plan row"))
+                .collect();
+            let joined = plan.join(" | ");
+            assert!(
+                joined.contains("idx_history_method_nocase"),
+                "expected method filter to use idx_history_method_nocase, got: {joined}"
+            );
+            assert!(
+                !joined.contains("TEMP B-TREE"),
+                "expected no TEMP B-TREE sort for method + ORDER BY id DESC, got: {joined}"
+            );
+        }
+
+        let t_method = Instant::now();
+        let post_rows = store
+            .query_summaries(
+                &HistoryFilter {
+                    method: Some("POST".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("method filter");
+        let method_ms = t_method.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(post_rows.len(), 2_000);
+
+        let t_status = Instant::now();
+        let status_rows = store
+            .query_summaries(
+                &HistoryFilter {
+                    status_class: Some(4),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("status filter");
+        let status_ms = t_status.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(status_rows.len(), 3_000);
+
+        let t_combo = Instant::now();
+        let combo_rows = store
+            .query_summaries(
+                &HistoryFilter {
+                    method: Some("post".to_string()),
+                    status_class: Some(4),
+                    hide_static: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("combo filter");
+        let combo_ms = t_combo.elapsed().as_secs_f64() * 1000.0;
+        assert!(!combo_rows.is_empty());
+        assert!(combo_rows.iter().all(|r| r.method == "POST" && (400..500).contains(&r.status_code)));
+
+        let t_search = Instant::now();
+        let search_rows = store
+            .query_summaries(
+                &HistoryFilter {
+                    search: "svc-7.example".to_string(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("search filter");
+        let search_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(search_rows.len(), 500);
+
+        let t_status_search = Instant::now();
+        let status_search_rows = store
+            .query_summaries(
+                &HistoryFilter {
+                    search: "404".to_string(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("status text search");
+        let status_search_ms = t_status_search.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(status_search_rows.len(), 1_000);
+
+        assert!(insert_ms < 2_000.0, "10k batch insert took {insert_ms:.2}ms");
+        assert!(method_ms < 50.0, "method query took {method_ms:.2}ms (>= 50ms)");
+        assert!(status_ms < 50.0, "status query took {status_ms:.2}ms (>= 50ms)");
+        assert!(combo_ms < 50.0, "combo query took {combo_ms:.2}ms (>= 50ms)");
+        assert!(search_ms < 50.0, "search query took {search_ms:.2}ms (>= 50ms)");
+        assert!(
+            status_search_ms < 50.0,
+            "status_code search took {status_search_ms:.2}ms (>= 50ms)"
+        );
     }
 }

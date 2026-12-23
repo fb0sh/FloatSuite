@@ -1,8 +1,10 @@
 //! Folder-based workspace manager, config persistence, tree scanning, and `.http` creation.
 
+use std::cmp::Ordering;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -96,7 +98,7 @@ impl Workspace {
         } else {
             let default_cfg = WorkspaceConfig::default();
             let serialized = toml::to_string_pretty(&default_cfg)?;
-            fs::write(&config_path, serialized)?;
+            atomic_write(&config_path, serialized.as_bytes())?;
             default_cfg
         };
 
@@ -114,12 +116,12 @@ impl Workspace {
         self.root.join(WORKSPACE_META_DIR).join(HISTORY_DB_FILENAME)
     }
 
-    /// Persists `self.config` to `<root>/.floatsuite/config.toml`.
+    /// Persists `self.config` to `<root>/.floatsuite/config.toml` atomically.
     pub fn save_config(&self) -> Result<(), WorkspaceError> {
         let meta_dir = self.root.join(WORKSPACE_META_DIR);
         fs::create_dir_all(&meta_dir)?;
         let serialized = toml::to_string_pretty(&self.config)?;
-        fs::write(meta_dir.join(CONFIG_FILENAME), serialized)?;
+        atomic_write(&meta_dir.join(CONFIG_FILENAME), serialized.as_bytes())?;
         Ok(())
     }
 
@@ -149,11 +151,20 @@ impl Workspace {
                 .open(&candidate)
             {
                 Ok(mut file) => {
-                    file.write_all(serialized.as_bytes())?;
+                    if let Err(err) = file.write_all(serialized.as_bytes()) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(err.into());
+                    }
                     return Ok(candidate);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    seq = seq.saturating_add(1);
+                    seq = seq.checked_add(1).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "repeater filename sequence exhausted",
+                        )
+                    })?;
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -161,18 +172,66 @@ impl Workspace {
     }
 }
 
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    let pid = std::process::id();
+
+    let (mut file, tmp_path) = loop {
+        let seq = TMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let candidate = parent.join(format!(".{base_name}.tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (f, candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
 fn scan_dir_recursive(dir: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
     let mut nodes = Vec::new();
 
     for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         if SKIPPED_DIRS.contains(&name.as_str()) {
             continue;
         }
 
         let path = entry.path();
-        let file_type = entry.file_type()?;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let is_dir = file_type.is_dir();
         let is_http_file = !is_dir
             && path
@@ -180,7 +239,7 @@ fn scan_dir_recursive(dir: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("http"));
         let children = if is_dir {
-            scan_dir_recursive(&path)?
+            scan_dir_recursive(&path).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -197,7 +256,7 @@ fn scan_dir_recursive(dir: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
     nodes.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| cmp_ascii_ci(&a.name, &b.name))
             .then_with(|| a.name.cmp(&b.name))
     });
 
@@ -205,7 +264,7 @@ fn scan_dir_recursive(dir: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
 }
 
 fn sanitize_slug(raw: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(raw.len().min(MAX_SLUG_LEN));
     let mut last_dash = false;
 
     for ch in raw.chars() {
@@ -248,7 +307,7 @@ impl RecentWorkspaces {
         recent.paths.truncate(MAX_RECENT_WORKSPACES);
 
         let serialized = serde_json::to_string_pretty(&recent)?;
-        fs::write(config_dir.join(RECENT_FILENAME), serialized)?;
+        atomic_write(&config_dir.join(RECENT_FILENAME), serialized.as_bytes())?;
         Ok(recent)
     }
 }
@@ -329,5 +388,67 @@ mod tests {
             .expect("record first again");
         assert_eq!(saved.paths, vec![dir.path().to_path_buf(), other.path().to_path_buf()]);
         assert_eq!(RecentWorkspaces::load(cfg_dir.path()), saved);
+    }
+
+    #[test]
+    fn config_and_recent_writes_are_atomic_and_leave_no_temp_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ws = Workspace::open(dir.path().to_path_buf()).expect("open");
+        ws.config.listen_addr = "127.0.0.1:9090".to_string();
+        ws.config.strict_upstream_tls = true;
+        ws.save_config().expect("save_config");
+
+        let reopened = Workspace::open(dir.path().to_path_buf()).expect("reopen");
+        assert_eq!(reopened.config, ws.config);
+
+        let meta_entries: Vec<String> = std::fs::read_dir(dir.path().join(WORKSPACE_META_DIR))
+            .expect("read .floatsuite")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(meta_entries, vec![CONFIG_FILENAME.to_string()]);
+
+        let cfg_dir = tempfile::tempdir().expect("cfg tempdir");
+        RecentWorkspaces::record_and_save(cfg_dir.path(), dir.path().to_path_buf())
+            .expect("save recent 1");
+        RecentWorkspaces::record_and_save(cfg_dir.path(), dir.path().to_path_buf())
+            .expect("save recent 2");
+        let recent_entries: Vec<String> = std::fs::read_dir(cfg_dir.path())
+            .expect("read cfg_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(recent_entries, vec![RECENT_FILENAME.to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_tree_skips_unreadable_subdirectories_gracefully() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let locked = dir.path().join("locked_subdir");
+        let readable = dir.path().join("readable_subdir");
+        std::fs::create_dir(&locked).expect("create locked");
+        std::fs::write(locked.join("secret.http"), "GET / HTTP/1.1\nHost: a\n\n")
+            .expect("write secret");
+        std::fs::create_dir(&readable).expect("create readable");
+        std::fs::write(readable.join("ok.http"), "GET / HTTP/1.1\nHost: a\n\n")
+            .expect("write ok");
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        let ws = Workspace::open(dir.path().to_path_buf()).expect("open");
+        let tree_res = ws.scan_tree();
+
+        // Restore permissions before assertions/cleanup so TempDir can remove it cleanly.
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+
+        let tree = tree_res.expect("scan_tree must not abort on unreadable subdir");
+        let readable_node = tree
+            .iter()
+            .find(|n| n.name == "readable_subdir")
+            .expect("readable_subdir present");
+        assert_eq!(readable_node.children.len(), 1);
+        assert_eq!(readable_node.children[0].name, "ok.http");
     }
 }

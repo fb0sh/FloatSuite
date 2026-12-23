@@ -13,7 +13,7 @@ pub fn show_file_editor(
     let t = ui.theme();
     let mut dirty_update: Option<bool> = None;
     let mut save_clicked = false;
-    let dirty = !file.load_failed && file.content != file.saved_content;
+    let dirty = !file.load_failed && file.dirty;
 
     ui.column().fill().bg(t.background).children(|ui| {
         ui.row()
@@ -30,7 +30,7 @@ pub fn show_file_editor(
                     .truncate();
                 ui.spacer();
                 if dirty {
-                    ui.badge("未保存");
+                    ui.badge("未保存").warning();
                 }
                 if ui
                     .button("保存")
@@ -58,7 +58,7 @@ pub fn show_file_editor(
         } else {
             if let Some(err) = &file.error {
                 ui.row().w_fill().px(12).py(6).children(|ui| {
-                    ui.text(format_args!("{err}")).text_sm().text_color(t.danger);
+                    ui.alert(format_args!("{err}")).danger();
                 });
             }
 
@@ -71,7 +71,9 @@ pub fn show_file_editor(
                     .h_fill()
                     .aria_label(format_args!("文件内容 {title}"));
                 if resp.changed() {
-                    dirty_update = Some(file.content != file.saved_content);
+                    let now_dirty = file.content != file.saved_content;
+                    file.dirty = now_dirty;
+                    dirty_update = Some(now_dirty);
                 }
             });
         }

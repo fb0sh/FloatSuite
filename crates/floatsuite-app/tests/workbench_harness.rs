@@ -653,8 +653,20 @@ fn unreadable_file_shows_banner_and_repeater_rejects_invalid_port_in_ui() {
     h.shortcut(Shortcut::command('s'));
     assert_eq!(fs::read(&bin_path).expect("read raw.bin"), original);
 
-    // 2) Repeater refuses to send when port input is invalid ("abc").
+    // 2) Repeater refuses to send or save when port input is invalid ("+443" / "abc").
+    let orig_http = fs::read_to_string(&http_path).expect("read original bad-port.http");
     h.click(Role::TreeItem, "bad-port.http");
+    h.click(Role::TextInput, "目标 Port");
+    h.shortcut(Shortcut::command('a'));
+    h.type_text("+443");
+    assert!(h.find(Role::Label, "未保存").is_some());
+    h.shortcut(Shortcut::command('s'));
+    assert_eq!(
+        fs::read_to_string(&http_path).expect("read bad-port.http after blocked save"),
+        orig_http
+    );
+    assert!(!h.all(Role::Alert).is_empty());
+
     h.click(Role::TextInput, "目标 Port");
     h.shortcut(Shortcut::command('a'));
     h.type_text("abc");
@@ -669,4 +681,530 @@ fn unreadable_file_shows_banner_and_repeater_rejects_invalid_port_in_ui() {
             .as_deref()
             .is_some_and(|e| e.contains("无效端口号"))
     );
+}
+
+#[test]
+fn history_empty_state_in_place_and_copy_curl_autoloads_unselected_row() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) Empty History renders empty state cleanly in place (no squeezed table).
+    assert!(
+        h.find(Role::Label, "暂无抓包记录，启动 Proxy 捕获流量后将显示在这里")
+            .is_some()
+    );
+
+    // Insert 2 rows so we can test filtered empty state + reset + unselected copy as curl.
+    let store = h.app.backend.history_store().expect("history store");
+    let id1 = store
+        .insert(NewHistoryEntry {
+            timestamp_ms: 1_700_000_010_000,
+            scheme: "https".to_owned(),
+            host: "api.example.com".to_owned(),
+            port: 443,
+            method: "POST".to_owned(),
+            path: "/v1/items".to_owned(),
+            query: "page=1".to_owned(),
+            status_code: 201,
+            mime_type: "application/json".to_owned(),
+            duration_ms: 15,
+            tls: true,
+            edited: false,
+            truncated: false,
+            request_raw: b"POST /v1/items?page=1 HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"name\":\"fs\"}"
+                .to_vec(),
+            response_raw: b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"id\":1}"
+                .to_vec(),
+            response_content_encoding: None,
+        })
+        .expect("insert row 1");
+    let _id2 = store
+        .insert(NewHistoryEntry {
+            timestamp_ms: 1_700_000_011_000,
+            scheme: "https".to_owned(),
+            host: "api.example.com".to_owned(),
+            port: 443,
+            method: "GET".to_owned(),
+            path: "/v1/health".to_owned(),
+            query: String::new(),
+            status_code: 200,
+            mime_type: "text/plain".to_owned(),
+            duration_ms: 4,
+            tls: true,
+            edited: false,
+            truncated: false,
+            request_raw: b"GET /v1/health HTTP/1.1\r\nHost: api.example.com\r\n\r\n".to_vec(),
+            response_raw: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            response_content_encoding: None,
+        })
+        .expect("insert row 2");
+
+    h.app.refresh_history_query();
+    h.app.backend.refresh_history_count();
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app.history.rows.len() == 2 && h.app.history.total_count == 2
+    });
+
+    // 2) Filter to 0 rows -> shows filtered empty state + "重置筛选" button that restores rows.
+    h.click(Role::ComboBox, "Method 筛选");
+    h.click(Role::ListBoxOption, "DELETE");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app.history.rows.is_empty()
+    });
+    assert!(h.find(Role::Label, "暂无匹配的抓包记录").is_some());
+    assert!(h.find(Role::Button, "重置筛选").is_some());
+    h.click(Role::Button, "重置筛选");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app.history.rows.len() == 2
+    });
+
+    // 3) Copy as curl on an UNSELECTED row auto-loads its detail and writes curl to clipboard.
+    assert!(h.app.history.selected_id.is_none());
+    h.app.history.pending_copy_curl_id = Some(id1.id);
+    h.app.backend.load_history_detail(id1.id);
+    let mut copied_curl: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while copied_curl.is_none() {
+        h.app.poll_backend();
+        let out = h.frame();
+        if let Some(clip) = out.clipboard {
+            copied_curl = Some(clip);
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for auto-loaded curl copy");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let curl = copied_curl.expect("curl copied");
+    assert!(curl.contains("curl -X POST"), "unexpected curl: {curl}");
+    assert!(curl.contains("https://api.example.com/v1/items?page=1"), "unexpected curl: {curl}");
+    assert!(curl.contains("--data-raw"), "unexpected curl: {curl}");
+}
+
+#[test]
+fn listen_addr_blur_without_change_skips_persisting_config_toml() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let config_path = dir.path().join(".floatsuite/config.toml");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.open_proxy_tab();
+    h.frame();
+
+    // Inject a sentinel comment into config.toml; an unnecessary save_config() would overwrite it.
+    let mut cfg_with_sentinel = fs::read_to_string(&config_path).expect("read config.toml");
+    cfg_with_sentinel.push_str("\n# unchanged-sentinel\n");
+    fs::write(&config_path, &cfg_with_sentinel).expect("write sentinel config.toml");
+
+    // Focus, submit, and blur Proxy listen_addr without editing -> sentinel must survive!
+    h.click(Role::TextInput, "监听地址");
+    h.key(Key::Enter);
+    h.click(Role::Button, "History");
+    let after_proxy_blur = fs::read_to_string(&config_path).expect("read config after proxy blur");
+    assert!(
+        after_proxy_blur.contains("# unchanged-sentinel"),
+        "Proxy blur/submit without edit must not rewrite config.toml"
+    );
+
+    // Same check in Settings popover.
+    h.click(Role::Button, "设置");
+    h.click(Role::TextInput, "默认监听地址");
+    h.key(Key::Enter);
+    let after_settings_submit =
+        fs::read_to_string(&config_path).expect("read config after settings submit");
+    assert!(
+        after_settings_submit.contains("# unchanged-sentinel"),
+        "Settings submit without edit must not rewrite config.toml"
+    );
+
+    // Actually editing the address DOES persist.
+    h.shortcut(Shortcut::command('a'));
+    h.type_text("127.0.0.1:9191");
+    h.key(Key::Enter);
+    let after_edit = fs::read_to_string(&config_path).expect("read config after edit");
+    assert!(after_edit.contains("127.0.0.1:9191"));
+}
+
+#[test]
+fn sidebar_arrow_keys_browse_tree_without_opening_every_file() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    fs::write(dir.path().join("a.txt"), "alpha").expect("write a.txt");
+    fs::write(dir.path().join("b.txt"), "beta").expect("write b.txt");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // Click a.txt -> opens a.txt tab (History + a.txt = 2 tabs)
+    h.click(Role::TreeItem, "a.txt");
+    assert_eq!(h.app.tabs.len(), 2);
+    assert!(h.find(Role::MultilineTextInput, "文件内容 a.txt").is_some());
+
+    // Arrow Down moves selection to b.txt WITHOUT opening b.txt!
+    h.key(Key::Down);
+    assert_eq!(
+        h.app.tree_selected.as_deref(),
+        Some(dir.path().join("b.txt").as_path())
+    );
+    assert_eq!(
+        h.app.tabs.len(),
+        2,
+        "arrow-key browsing must not open unselected files"
+    );
+    assert!(h.find(Role::MultilineTextInput, "文件内容 b.txt").is_none());
+
+    // Pressing Enter explicitly opens b.txt!
+    h.key(Key::Enter);
+    assert_eq!(h.app.tabs.len(), 3);
+    assert!(h.find(Role::MultilineTextInput, "文件内容 b.txt").is_some());
+}
+
+#[test]
+fn terminal_caches_snapshot_renders_ime_preedit_and_shows_exited_banner_with_restart() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    h.click(Role::Button, "切换底部终端");
+    assert!(h.find(Role::Document, "终端画布").is_some());
+
+    // Let initial shell prompt settle, then verify unchanged frames do not rebuild snapshots.
+    thread::sleep(Duration::from_millis(120));
+    h.app.poll_backend();
+    h.frame();
+    let builds_before = h
+        .app
+        .bottom_terminal
+        .as_ref()
+        .expect("bottom terminal")
+        .snapshot_builds;
+    let rev_before = h
+        .app
+        .bottom_terminal
+        .as_ref()
+        .and_then(|t| t.session.as_ref())
+        .expect("session")
+        .revision();
+    for _ in 0..5 {
+        h.frame();
+    }
+    let rev_after = h
+        .app
+        .bottom_terminal
+        .as_ref()
+        .and_then(|t| t.session.as_ref())
+        .expect("session")
+        .revision();
+    let builds_after = h
+        .app
+        .bottom_terminal
+        .as_ref()
+        .expect("bottom terminal")
+        .snapshot_builds;
+    if rev_before == rev_after {
+        assert_eq!(
+            builds_before, builds_after,
+            "unchanged frames must reuse cached TerminalSnapshot"
+        );
+    }
+
+    // Focus terminal canvas, test IME preedit composition and Ctrl+Shift+C copy.
+    h.click(Role::Document, "终端画布");
+    h.compose("nihao");
+    h.compose("");
+    let copy_out = h.shortcut(Shortcut::parse("ctrl-shift-c").expect("parse ctrl-shift-c"));
+    assert!(copy_out.clipboard.is_some());
+
+    // Exit the shell process -> exited banner + "重启终端" button must appear.
+    h.type_text("exit");
+    h.key(Key::Enter);
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.find(Role::Button, "重启终端").is_some()
+    });
+    assert!(h.find(Role::Label, "已退出").is_some());
+    assert!(h.find(Role::Label, "终端进程已退出").is_some());
+
+    // Click "重启终端" -> spawns a fresh live shell session and hides exited banner.
+    h.click(Role::Button, "重启终端");
+    h.frame();
+    assert!(h.find(Role::Button, "重启终端").is_none());
+    assert!(
+        h.app
+            .bottom_terminal
+            .as_ref()
+            .and_then(|t| t.session.as_ref())
+            .is_some_and(|s| !s.is_exited())
+    );
+}
+
+fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let stride = (width as usize) * 4;
+    let mut raw = Vec::with_capacity((stride + 1) * (height as usize));
+    for y in 0..height as usize {
+        raw.push(0); // filter type 0 (None)
+        raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
+    }
+
+    // Wrap raw scanlines in a valid zlib stream using uncompressed stored deflate blocks.
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let end = (offset + 65535).min(raw.len());
+        let len = (end - offset) as u16;
+        let is_final = u8::from(end == raw.len());
+        zlib.push(is_final);
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..end]);
+        offset = end;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn save_harness_png(h: &Harness<FloatSuiteApp>, path: &std::path::Path) {
+    let snap = h.snapshot();
+    let mut rgba = Vec::with_capacity(snap.pixels.len() * 4);
+    for &p in &snap.pixels {
+        rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 0xFF]);
+    }
+    let png = encode_png_rgba(snap.width, snap.height, &rgba);
+    fs::write(path, png).expect("write png screenshot");
+}
+
+#[test]
+#[ignore]
+fn capture_visual_screenshots() {
+    use floatsuite_app::{RepeaterHistoryItem, ThemeMode, build_theme};
+    use floatsuite_core::http_wire::{RawHttpResponse, RequestBody, TargetEndpoint};
+    use floatsuite_proxy::InterceptedRequest;
+
+    let out_dir = std::path::PathBuf::from(
+        std::env::var("FLOATSUITE_CAPTURE_DIR").expect("FLOATSUITE_CAPTURE_DIR env var"),
+    );
+    fs::create_dir_all(&out_dir).expect("create capture dir");
+
+    let dir = tempfile::tempdir().expect("temp workspace");
+    let repeater_dir = dir.path().join("repeater");
+    fs::create_dir_all(&repeater_dir).expect("create repeater dir");
+    fs::write(
+        repeater_dir.join("login.http"),
+        "# @target https://api.example.com:443\n# @auto-content-length true\nPOST /v1/auth/login HTTP/1.1\nHost: api.example.com\nContent-Type: application/json\nUser-Agent: FloatSuite/0.1\n\n{\"email\":\"alice@example.com\",\"otp\":\"492018\"}\n",
+    )
+    .expect("write login.http");
+    fs::write(
+        repeater_dir.join("profile.http"),
+        "# @target https://api.example.com:443\n# @auto-content-length true\nGET /v1/users/me HTTP/1.1\nHost: api.example.com\nAuthorization: Bearer tok_live_98a7c\n\n",
+    )
+    .expect("write profile.http");
+    fs::write(dir.path().join("notes.md"), "# Audit Notes\n- Check CSRF token\n")
+        .expect("write notes.md");
+    fs::write(dir.path().join("poc.py"), "import requests\nprint('ok')\n")
+        .expect("write poc.py");
+
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1280, 800)
+            .theme(build_theme(ThemeMode::Light)),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) Empty History screenshot (Light)
+    save_harness_png(&h, &out_dir.join("history_empty_light.png"));
+
+    // Populate realistic History rows
+    let store = h.app.backend.history_store().expect("history store");
+    let entries = [
+        ("POST", "/v1/auth/login", 200, "application/json", 42,
+         r#"{"email":"alice@example.com","otp":"492018"}"#,
+         r#"{"ok":true,"user":{"id":104,"role":"admin"},"token":"eyJhbGciOiJIUzI1NiJ9"}"#),
+        ("GET", "/v1/users/me", 200, "application/json", 18, "",
+         r#"{"id":104,"name":"Alice","plan":"enterprise"}"#),
+        ("GET", "/v1/redirect/sso", 302, "text/html", 11, "", "<html>Redirecting...</html>"),
+        ("DELETE", "/v1/sessions/99", 401, "application/json", 27, "",
+         r#"{"error":"unauthorized","code":"TOKEN_EXPIRED"}"#),
+        ("POST", "/v1/billing/webhook", 500, "application/json", 163,
+         r#"{"event":"invoice.paid"}"#,
+         r#"{"error":"upstream_timeout","retryable":true}"#),
+    ];
+    for (i, (method, path, status, mime, ms, req_b, resp_b)) in entries.iter().enumerate() {
+        let req_raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{req_b}",
+            req_b.len()
+        );
+        let resp_raw = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{resp_b}",
+            resp_b.len()
+        );
+        store
+            .insert(NewHistoryEntry {
+                timestamp_ms: 1_700_000_000_000 + (i as i64) * 1000,
+                scheme: "https".to_owned(),
+                host: "api.example.com".to_owned(),
+                port: 443,
+                method: (*method).to_owned(),
+                path: (*path).to_owned(),
+                query: String::new(),
+                status_code: *status,
+                mime_type: (*mime).to_owned(),
+                duration_ms: *ms,
+                tls: true,
+                edited: false,
+                truncated: false,
+                request_raw: req_raw.into_bytes(),
+                response_raw: resp_raw.into_bytes(),
+                response_content_encoding: None,
+            })
+            .expect("insert history row");
+    }
+
+    h.app.refresh_history_query();
+    h.app.backend.refresh_history_count();
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app.history.rows.len() == 5
+    });
+
+    // Open Proxy tab (with 1 queued intercepted request) & Repeater tab so tab bar shows all tabs
+    h.app.open_proxy_tab();
+    h.app.proxy.running = true;
+    h.app.proxy.bound_addr = Some("127.0.0.1:8080".to_owned());
+    h.app.proxy.intercept_enabled = true;
+    let intercept_wire = b"POST /v1/orders HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer tok_live_98a7c\r\nContent-Type: application/json\r\n\r\n{\"sku\":\"FS-PRO\",\"qty\":2}".to_vec();
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 1,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "api.example.com".to_owned(),
+            port: 443,
+        },
+        head_text: "POST /v1/orders HTTP/1.1\nHost: api.example.com\nAuthorization: Bearer tok_live_98a7c\nContent-Type: application/json".to_owned(),
+        body: RequestBody::Utf8("{\"sku\":\"FS-PRO\",\"qty\":2}".to_owned()),
+        was_chunked: false,
+        original_wire: intercept_wire,
+    });
+    h.app.sync_proxy_editor();
+
+    h.app.open_repeater_file(repeater_dir.join("login.http"));
+    let rep_id = *h.app.repeaters.keys().next().expect("rep id");
+    if let Some(rep) = h.app.repeaters.get_mut(&rep_id) {
+        rep.history.push(RepeaterHistoryItem {
+            status_code: 200,
+            duration_ms: 38,
+            response_len: 184,
+            raw_response: Some(RawHttpResponse {
+                raw_head: b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Request-Id: req_94af2".to_vec(),
+                body: br#"{"ok":true,"user":{"id":104,"name":"Alice","role":"admin"},"expires_in":3600}"#.to_vec(),
+                status_code: 200,
+                reason: "OK".to_owned(),
+                content_type: Some("application/json".to_owned()),
+                content_encoding: None,
+                is_chunked: false,
+                keep_alive: true,
+                is_upgrade_101: false,
+                truncated: false,
+            }),
+            error: None,
+        });
+        rep.history_index = Some(0);
+        rep.sync_response_view();
+    }
+
+    // Activate History tab, select /v1/auth/login row, and open bottom Terminal drawer
+    h.app.open_history_tab();
+    h.frame();
+    h.click(Role::Label, "/v1/auth/login");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app.history.selected_detail.is_some()
+    });
+    h.click(Role::Button, "切换底部终端");
+    if let Some(term) = h.app.bottom_terminal.as_ref().and_then(|t| t.session.as_ref()) {
+        let _ = term.write_bytes(
+            b"printf '\\033[2J\\033[H\\033[32m$ curl -x http://127.0.0.1:8080 -k https://api.example.com/v1/auth/login\\033[0m\\nHTTP/1.1 200 OK\\n{\"ok\":true,\"user\":\"alice\"}\\n'\n",
+        );
+    }
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .bottom_terminal
+            .as_ref()
+            .and_then(|t| t.session.as_ref())
+            .is_some_and(|s| {
+                let text = s.plain_text();
+                text.contains("HTTP/1.1 200 OK") && !text.contains("printf")
+            })
+    });
+    h.frame();
+
+    // 2) History + Bottom Terminal (Light)
+    save_harness_png(&h, &out_dir.join("history_terminal_light.png"));
+
+    // 3) Repeater (Light)
+    h.click(Role::Button, "login.http");
+    h.frame();
+    save_harness_png(&h, &out_dir.join("repeater_light.png"));
+
+    // Switch to Dark Theme
+    h.click(Role::Button, "切换主题");
+    h.frame();
+    assert!(h.ctx.theme().is_dark(), "theme toggle must switch to dark theme");
+
+    // 4) Proxy Intercept (Dark)
+    h.click(Role::Button, "Proxy •1");
+    h.frame();
+    save_harness_png(&h, &out_dir.join("proxy_dark.png"));
+
+    // 5) History + Bottom Terminal (Dark)
+    h.click(Role::Button, "History");
+    h.frame();
+    save_harness_png(&h, &out_dir.join("history_terminal_dark.png"));
+
+    // 6) Repeater (Dark)
+    h.click(Role::Button, "login.http");
+    h.frame();
+    save_harness_png(&h, &out_dir.join("repeater_dark.png"));
 }

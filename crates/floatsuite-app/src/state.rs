@@ -17,7 +17,7 @@ use floatsuite_core::repeater::SendOptions;
 use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistorySummary};
 use floatsuite_core::workspace::{FileTreeNode, RecentWorkspaces, Workspace};
 use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent};
-use floatsuite_terminal::TerminalSession;
+use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
 
 use crate::actions::Cmd;
 use crate::backend::{BackendBridge, BackendEvent};
@@ -46,7 +46,7 @@ pub enum CaExportFormat {
 }
 
 /// Display format for HTTP request/response bodies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PayloadViewMode {
     Raw,
     Pretty,
@@ -78,6 +78,7 @@ pub struct FileTabState {
     pub path: PathBuf,
     pub content: String,
     pub saved_content: String,
+    pub dirty: bool,
     pub error: Option<String>,
     pub load_failed: bool,
 }
@@ -115,12 +116,18 @@ pub struct RepeaterTabState {
     pub history_index: Option<usize>,
     pub split_size: f32,
     pub error: Option<String>,
+    pub error_is_send: bool,
     pub parse_failed: bool,
     pub body_preview_text: String,
     pub body_preview_notice: Option<String>,
     pub resp_view_text: String,
     pub resp_view_notice: Option<String>,
+    resp_preview_cache: HashMap<(usize, PayloadViewMode), (String, Option<String>)>,
+    cached_resp_key: Option<(usize, PayloadViewMode)>,
+    pub preview_format_count: u64,
 }
+
+const MAX_PREVIEW_CACHE_ENTRIES: usize = 64;
 
 impl RepeaterTabState {
     /// Builds a Repeater tab state from a parsed [`HttpFileDoc`].
@@ -158,11 +165,15 @@ impl RepeaterTabState {
             history_index: None,
             split_size: 460.0,
             error: None,
+            error_is_send: false,
             parse_failed: false,
             body_preview_text,
             body_preview_notice,
             resp_view_text: String::new(),
             resp_view_notice: None,
+            resp_preview_cache: HashMap::new(),
+            cached_resp_key: None,
+            preview_format_count: 0,
         }
     }
 
@@ -193,11 +204,15 @@ impl RepeaterTabState {
             history_index: None,
             split_size: 460.0,
             error: Some(error_msg),
+            error_is_send: false,
             parse_failed: true,
             body_preview_text: String::new(),
             body_preview_notice: None,
             resp_view_text: String::new(),
             resp_view_notice: None,
+            resp_preview_cache: HashMap::new(),
+            cached_resp_key: None,
+            preview_format_count: 0,
         }
     }
 
@@ -206,21 +221,48 @@ impl RepeaterTabState {
         is_inline_editable_body(&self.body)
     }
 
-    /// Recomputes cached response preview text from the active history entry and `view_mode`.
+    /// Recomputes cached response preview text from the active history entry and `view_mode`,
+    /// reusing memoized `(history_index, view_mode)` entries to avoid re-decompressing or
+    /// re-formatting on repeated toggles or frames.
     pub fn sync_response_view(&mut self) {
-        let Some(item) = self.history_index.and_then(|idx| self.history.get(idx)) else {
+        let Some(idx) = self.history_index else {
             self.resp_view_text.clear();
             self.resp_view_notice = None;
+            self.cached_resp_key = None;
+            return;
+        };
+        let key = (idx, self.view_mode);
+        if self.cached_resp_key == Some(key) {
+            return;
+        }
+        let Some(item) = self.history.get(idx) else {
+            self.resp_view_text.clear();
+            self.resp_view_notice = None;
+            self.cached_resp_key = None;
             return;
         };
         let Some(resp) = &item.raw_response else {
             self.resp_view_text.clear();
             self.resp_view_notice = None;
+            self.cached_resp_key = Some(key);
             return;
         };
+        if let Some((text, notice)) = self.resp_preview_cache.get(&key) {
+            self.resp_view_text = text.clone();
+            self.resp_view_notice = notice.clone();
+            self.cached_resp_key = Some(key);
+            return;
+        }
         let (text, notice) = format_raw_response_preview(resp, self.view_mode);
+        self.preview_format_count = self.preview_format_count.saturating_add(1);
+        if self.resp_preview_cache.len() >= MAX_PREVIEW_CACHE_ENTRIES {
+            self.resp_preview_cache.clear();
+        }
+        self.resp_preview_cache
+            .insert(key, (text.clone(), notice.clone()));
         self.resp_view_text = text;
         self.resp_view_notice = notice;
+        self.cached_resp_key = Some(key);
     }
 
     /// Moves the session history cursor by `delta` and refreshes the cached response view.
@@ -236,6 +278,7 @@ impl RepeaterTabState {
         if self.history_index != Some(next) {
             self.history_index = Some(next);
             self.error = self.history[next].error.clone();
+            self.error_is_send = self.error.is_some();
             self.sync_response_view();
         }
     }
@@ -243,7 +286,7 @@ impl RepeaterTabState {
     /// Parses and validates `self.port` against `self.scheme`.
     ///
     /// Empty input defaults to `80` for `http` and `443` for `https`; non-empty invalid
-    /// values (`"0"`, non-digits, `> 65535`) return an error instead of falling back.
+    /// values (`"0"`, leading `+`, non-digits, `> 65535`) return an error instead of falling back.
     pub fn parse_port(&self) -> Result<u16, String> {
         let trimmed = self.port.trim();
         if trimmed.is_empty() {
@@ -252,6 +295,9 @@ impl RepeaterTabState {
             } else {
                 443
             });
+        }
+        if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("无效端口号: {trimmed}（请输入 1-65535）"));
         }
         let port = trimmed
             .parse::<u16>()
@@ -299,6 +345,9 @@ impl RepeaterTabState {
     /// Computes whether the Repeater tab has unsaved edits without cloning or base64-encoding
     /// binary or oversized bodies.
     pub fn compute_dirty(&self) -> bool {
+        if self.validated_target().is_err() {
+            return true;
+        }
         if self.is_inline_editable() {
             serialize_http_file(&self.to_doc()) != self.saved_snapshot
         } else {
@@ -309,13 +358,28 @@ impl RepeaterTabState {
     }
 
     /// Updates saved metadata snapshots after writing the `.http` file to disk.
+    ///
+    /// Keeps `head_text` and `body` in sync with the saved document, transitioning to
+    /// body-protection mode if an inline-editable body grew beyond `MAX_INLINE_EDIT_BYTES`.
     pub fn mark_saved(&mut self, doc: &HttpFileDoc, serialized: String) {
+        let was_inline = self.is_inline_editable();
+        self.head_text = doc.head_text.clone();
+        if was_inline {
+            self.body = doc.body.clone();
+            if !self.is_inline_editable() {
+                let (preview, notice) = format_body_protection_preview(&self.body);
+                self.body_preview_text = preview;
+                self.body_preview_notice = notice;
+                self.raw_editor = self.head_text.clone();
+            }
+        }
         self.saved_snapshot = serialized;
         self.saved_target = doc.target.clone();
         self.saved_auto_content_length = doc.auto_content_length;
         self.saved_head_text = doc.head_text.clone();
         self.dirty = false;
         self.error = None;
+        self.error_is_send = false;
     }
 
     /// Converts the current editor fields into an [`HttpFileDoc`].
@@ -345,10 +409,15 @@ pub struct TerminalTabState {
     pub id: u64,
     pub title: String,
     pub cwd: PathBuf,
+    pub cwd_display: String,
     pub session: Option<TerminalSession>,
     pub error: Option<String>,
     pub scrollback_offset: usize,
+    pub scroll_accum: f32,
     pub last_grid_size: (u16, u16),
+    pub cached_snapshot: Option<TerminalSnapshot>,
+    pub cached_revision: u64,
+    pub snapshot_builds: u64,
 }
 
 /// State for the Proxy view and bottom sidebar summary card.
@@ -362,6 +431,7 @@ pub struct ProxyState {
     pub strict_upstream_tls: bool,
     pub queue: Vec<InterceptedRequest>,
     pub editor_req_id: Option<u64>,
+    pub editor_target_display: String,
     pub editor_head: String,
     pub editor_body: RequestBody,
     pub editor_unified: String,
@@ -369,6 +439,8 @@ pub struct ProxyState {
     pub editor_body_notice: Option<String>,
     pub editor_split_size: f32,
     pub editor_dirty: bool,
+    pub proxy_cmd_display: String,
+    proxy_cmd_addr: String,
     pub last_error: Option<String>,
     pub summary_expanded: bool,
 }
@@ -379,8 +451,24 @@ impl ProxyState {
         is_inline_editable_body(&self.editor_body)
     }
 
+    /// Keeps `proxy_cmd_display` synchronized with the active proxy address without
+    /// allocating on unchanged frames.
+    pub fn sync_proxy_cmd_display(&mut self) {
+        let addr = self
+            .bound_addr
+            .as_deref()
+            .unwrap_or(self.listen_addr_input.as_str());
+        if self.proxy_cmd_addr != addr {
+            self.proxy_cmd_addr.clear();
+            self.proxy_cmd_addr.push_str(addr);
+            self.proxy_cmd_display =
+                format!("export HTTPS_PROXY=http://{addr} HTTP_PROXY=http://{addr}");
+        }
+    }
+
     fn clear_editor(&mut self) {
         self.editor_req_id = None;
+        self.editor_target_display.clear();
         self.editor_head.clear();
         self.editor_body = RequestBody::Utf8(String::new());
         self.editor_unified.clear();
@@ -392,15 +480,19 @@ impl ProxyState {
 
 impl Default for ProxyState {
     fn default() -> Self {
+        let default_addr = "127.0.0.1:8080".to_owned();
+        let proxy_cmd_display =
+            format!("export HTTPS_PROXY=http://{default_addr} HTTP_PROXY=http://{default_addr}");
         Self {
             running: false,
             bound_addr: None,
-            listen_addr_input: "127.0.0.1:8080".to_owned(),
+            listen_addr_input: default_addr.clone(),
             intercept_enabled: false,
             auto_content_length: true,
             strict_upstream_tls: false,
             queue: Vec::new(),
             editor_req_id: None,
+            editor_target_display: String::new(),
             editor_head: String::new(),
             editor_body: RequestBody::Utf8(String::new()),
             editor_unified: String::new(),
@@ -408,6 +500,8 @@ impl Default for ProxyState {
             editor_body_notice: None,
             editor_split_size: 200.0,
             editor_dirty: false,
+            proxy_cmd_display,
+            proxy_cmd_addr: default_addr,
             last_error: None,
             summary_expanded: true,
         }
@@ -424,16 +518,46 @@ pub struct HistoryState {
     pub total_count: usize,
     pub selected_id: Option<i64>,
     pub selected_detail: Option<HistoryDetail>,
+    pub selected_url_display: String,
     pub req_view: PayloadViewMode,
     pub resp_view: PayloadViewMode,
     pub req_inspector_text: String,
     pub req_inspector_notice: Option<String>,
     pub resp_inspector_text: String,
     pub resp_inspector_notice: Option<String>,
+    req_preview_cache: HashMap<(i64, PayloadViewMode), (String, Option<String>)>,
+    resp_preview_cache: HashMap<(i64, PayloadViewMode), (String, Option<String>)>,
+    cached_req_key: Option<(i64, PayloadViewMode)>,
+    cached_resp_key: Option<(i64, PayloadViewMode)>,
+    pub preview_format_count: u64,
     pub search_due_at: Option<Duration>,
     pub pending_send_repeater_id: Option<i64>,
+    pub pending_copy_curl_id: Option<i64>,
+    pub pending_curl_clipboard: Option<String>,
     pub split_size: f32,
     pub last_error: Option<String>,
+}
+
+impl HistoryState {
+    /// Clears all memoized inspector previews (called on workspace switch or History clear).
+    pub fn clear_preview_cache(&mut self) {
+        self.req_preview_cache.clear();
+        self.resp_preview_cache.clear();
+        self.cached_req_key = None;
+        self.cached_resp_key = None;
+    }
+
+    /// Invalidates cached previews for a single deleted row.
+    pub fn evict_preview_cache(&mut self, id: i64) {
+        self.req_preview_cache.retain(|(row_id, _), _| *row_id != id);
+        self.resp_preview_cache.retain(|(row_id, _), _| *row_id != id);
+        if self.cached_req_key.is_some_and(|(row_id, _)| row_id == id) {
+            self.cached_req_key = None;
+        }
+        if self.cached_resp_key.is_some_and(|(row_id, _)| row_id == id) {
+            self.cached_resp_key = None;
+        }
+    }
 }
 
 impl Default for HistoryState {
@@ -446,14 +570,22 @@ impl Default for HistoryState {
             total_count: 0,
             selected_id: None,
             selected_detail: None,
+            selected_url_display: String::new(),
             req_view: PayloadViewMode::Pretty,
             resp_view: PayloadViewMode::Pretty,
             req_inspector_text: String::new(),
             req_inspector_notice: None,
             resp_inspector_text: String::new(),
             resp_inspector_notice: None,
+            req_preview_cache: HashMap::new(),
+            resp_preview_cache: HashMap::new(),
+            cached_req_key: None,
+            cached_resp_key: None,
+            preview_format_count: 0,
             search_due_at: None,
             pending_send_repeater_id: None,
+            pending_copy_curl_id: None,
+            pending_curl_clipboard: None,
             split_size: 260.0,
             last_error: None,
         }
@@ -480,6 +612,7 @@ pub fn build_theme(mode: ThemeMode) -> Theme {
 pub struct FloatSuiteApp {
     pub workspace: Option<Workspace>,
     pub file_tree: Vec<FileTreeNode>,
+    pub http_files_cache: Vec<PathBuf>,
     pub tree_selected: Option<PathBuf>,
     pub tree_expanded: BTreeSet<PathBuf>,
     pub recent_workspaces: Vec<PathBuf>,
@@ -501,6 +634,7 @@ pub struct FloatSuiteApp {
     pub theme_mode: ThemeMode,
     pub status_message: Option<String>,
     pub pending_ca_export_format: Option<CaExportFormat>,
+    pub ca_cert_display: String,
     pub backend: BackendBridge,
     pub clipboard: Clipboard,
     temp_config_dir: Option<PathBuf>,
@@ -558,9 +692,12 @@ impl FloatSuiteApp {
         clipboard: Clipboard,
         temp_config_dir: Option<PathBuf>,
     ) -> Self {
+        let backend = BackendBridge::new(config_dir);
+        let ca_cert_display = backend.ca_cert_path().display().to_string();
         Self {
             workspace: None,
             file_tree: Vec::new(),
+            http_files_cache: Vec::new(),
             tree_selected: None,
             tree_expanded: BTreeSet::new(),
             recent_workspaces: Vec::new(),
@@ -582,7 +719,8 @@ impl FloatSuiteApp {
             theme_mode: ThemeMode::Light,
             status_message: None,
             pending_ca_export_format: None,
-            backend: BackendBridge::new(config_dir),
+            ca_cert_display,
+            backend,
             clipboard,
             temp_config_dir,
         }
@@ -635,6 +773,7 @@ impl FloatSuiteApp {
 
         self.workspace = Some(ws);
         self.file_tree = tree;
+        self.rebuild_http_files_cache();
         self.tree_selected = None;
         self.tree_expanded = expanded;
 
@@ -645,6 +784,11 @@ impl FloatSuiteApp {
         Ok(())
     }
 
+    fn rebuild_http_files_cache(&mut self) {
+        self.http_files_cache.clear();
+        collect_http_files_into(&self.file_tree, &mut self.http_files_cache);
+    }
+
     /// Rescans the workspace directory tree on demand.
     pub fn refresh_file_tree(&mut self) {
         let Some(ws) = &self.workspace else {
@@ -653,6 +797,7 @@ impl FloatSuiteApp {
         match ws.scan_tree() {
             Ok(tree) => {
                 self.file_tree = tree;
+                self.rebuild_http_files_cache();
             }
             Err(err) => {
                 self.status_message = Some(format!("刷新文件树失败: {err}"));
@@ -722,6 +867,7 @@ impl FloatSuiteApp {
 
     /// Opens a plain-text file tab (or focuses it if already open).
     pub fn open_file_tab(&mut self, path: PathBuf) {
+        self.tree_selected = Some(path.clone());
         if let Some((&tab_id, _)) = self.files.iter().find(|(_, st)| st.path == path) {
             self.active_tab_id = Some(tab_id);
             return;
@@ -738,6 +884,7 @@ impl FloatSuiteApp {
                 path,
                 saved_content: content.clone(),
                 content,
+                dirty: false,
                 error,
                 load_failed,
             },
@@ -753,6 +900,7 @@ impl FloatSuiteApp {
 
     /// Opens a `.http` file as a Repeater tab (or focuses it if already open).
     pub fn open_repeater_file(&mut self, path: PathBuf) {
+        self.tree_selected = Some(path.clone());
         if let Some((&tab_id, _)) = self.repeaters.iter().find(|(_, st)| st.path.as_ref() == Some(&path))
         {
             self.active_tab_id = Some(tab_id);
@@ -849,16 +997,22 @@ impl FloatSuiteApp {
                 term.session = Some(session);
                 term.error = None;
                 term.scrollback_offset = 0;
+                term.scroll_accum = 0.0;
                 term.last_grid_size = (24, 80);
+                term.cached_snapshot = None;
+                term.cached_revision = 0;
             }
             Err(err) => {
                 term.session = None;
                 term.error = Some(err);
+                term.cached_snapshot = None;
+                term.cached_revision = 0;
             }
         }
     }
 
     fn create_terminal_state(&self, id: u64, title: String, cwd: PathBuf) -> TerminalTabState {
+        let cwd_display = cwd.display().to_string();
         let (session, error) = match self.backend.spawn_terminal(cwd.clone(), 24, 80) {
             Ok(s) => (Some(s), None),
             Err(err) => (None, Some(err)),
@@ -867,10 +1021,38 @@ impl FloatSuiteApp {
             id,
             title,
             cwd,
+            cwd_display,
             session,
             error,
             scrollback_offset: 0,
+            scroll_accum: 0.0,
             last_grid_size: (24, 80),
+            cached_snapshot: None,
+            cached_revision: 0,
+            snapshot_builds: 0,
+        }
+    }
+
+    /// Activates a tab by ID and synchronizes sidebar file selection for File/Repeater tabs.
+    pub fn activate_tab(&mut self, tab_id: u64) {
+        self.active_tab_id = Some(tab_id);
+        let kind = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.kind);
+        match kind {
+            Some(TabKind::File(id)) => {
+                if let Some(file) = self.files.get(&id) {
+                    self.tree_selected = Some(file.path.clone());
+                }
+            }
+            Some(TabKind::Repeater(id)) => {
+                if let Some(path) = self.repeaters.get(&id).and_then(|r| r.path.clone()) {
+                    self.tree_selected = Some(path);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -895,6 +1077,7 @@ impl FloatSuiteApp {
                         match fs::write(&file.path, &file.content) {
                             Ok(()) => {
                                 file.saved_content = file.content.clone();
+                                file.dirty = false;
                                 file.error = None;
                                 saved_label = Some(file_label(&file.path));
                             }
@@ -921,7 +1104,12 @@ impl FloatSuiteApp {
                         let msg =
                             "当前 .http 文件解析失败，已阻止保存以避免覆盖原文件".to_owned();
                         rep.error = Some(msg.clone());
+                        rep.error_is_send = false;
                         blocked_msg = Some(msg);
+                    } else if let Err(err_msg) = rep.validated_target() {
+                        rep.error = Some(err_msg.clone());
+                        rep.error_is_send = false;
+                        blocked_msg = Some(format!("保存失败：{err_msg}"));
                     } else {
                         let doc = rep.to_doc();
                         let serialized = serialize_http_file(&doc);
@@ -933,6 +1121,7 @@ impl FloatSuiteApp {
                                 }
                                 Err(err) => {
                                     rep.error = Some(format!("保存失败: {err}"));
+                                    rep.error_is_send = false;
                                 }
                             }
                         } else if let Some(ws) = workspace_opt {
@@ -945,6 +1134,7 @@ impl FloatSuiteApp {
                                 }
                                 Err(err) => {
                                     rep.error = Some(format!("保存失败: {err}"));
+                                    rep.error_is_send = false;
                                 }
                             }
                         }
@@ -1045,6 +1235,10 @@ impl FloatSuiteApp {
             return;
         }
         let req_id = front.id;
+        let target_display = format!(
+            "{}://{}:{}",
+            front.target.scheme, front.target.host, front.target.port
+        );
         let head_text = front.head_text.clone();
         let body = front.body.clone();
         let inline_editable = is_inline_editable_body(&body);
@@ -1059,6 +1253,7 @@ impl FloatSuiteApp {
             format_body_protection_preview(&body)
         };
         self.proxy.editor_req_id = Some(req_id);
+        self.proxy.editor_target_display = target_display;
         self.proxy.editor_head = head_text;
         self.proxy.editor_body = body;
         self.proxy.editor_unified = unified;
@@ -1168,57 +1363,108 @@ impl FloatSuiteApp {
         self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
     }
 
+    /// Resets all History search/method/status/static filters and refreshes the query.
+    pub fn reset_history_filters(&mut self) {
+        self.history.filter = HistoryFilter::default();
+        self.history.method_filter = "ALL".to_owned();
+        self.history.status_filter = "ALL".to_owned();
+        self.refresh_history_query();
+    }
+
     /// Selects a History row and lazily loads its raw request/response payload.
     pub fn select_history_row(&mut self, id: i64) {
         let changed = self.history.selected_id != Some(id);
         self.history.selected_id = Some(id);
         if changed {
             self.history.selected_detail = None;
+            self.history.selected_url_display.clear();
             self.history.req_inspector_text.clear();
             self.history.req_inspector_notice = None;
             self.history.resp_inspector_text.clear();
             self.history.resp_inspector_notice = None;
+            self.history.cached_req_key = None;
+            self.history.cached_resp_key = None;
         }
         self.backend.load_history_detail(id);
     }
 
-    /// Recomputes cached inspector strings for the currently selected History detail.
+    /// Recomputes cached inspector strings for the currently selected History detail,
+    /// reusing memoized `(detail_id, view_mode)` previews for both Request and Response so
+    /// switching view modes or rows never re-decompresses or re-formats redundantly.
     pub fn sync_history_inspector(&mut self) {
         let Some(detail) = &self.history.selected_detail else {
+            self.history.selected_url_display.clear();
             self.history.req_inspector_text.clear();
             self.history.req_inspector_notice = None;
             self.history.resp_inspector_text.clear();
             self.history.resp_inspector_notice = None;
+            self.history.cached_req_key = None;
+            self.history.cached_resp_key = None;
             return;
         };
-        let req_ct = extract_header_value_from_raw(&detail.request_raw, "content-type");
-        let req_ce = extract_header_value_from_raw(&detail.request_raw, "content-encoding");
-        let (req_text, req_notice) = format_http_message_preview(
-            &detail.request_raw,
-            req_ct.as_deref(),
-            req_ce.as_deref(),
-            self.history.req_view,
-        );
-        self.history.req_inspector_text = req_text;
-        self.history.req_inspector_notice = req_notice;
 
-        let resp_ct = if detail.summary.mime_type.is_empty() {
-            extract_header_value_from_raw(&detail.response_raw, "content-type")
-        } else {
-            Some(detail.summary.mime_type.clone())
-        };
-        let resp_ce = detail
-            .response_content_encoding
-            .clone()
-            .or_else(|| extract_header_value_from_raw(&detail.response_raw, "content-encoding"));
-        let (resp_text, resp_notice) = format_http_message_preview(
-            &detail.response_raw,
-            resp_ct.as_deref(),
-            resp_ce.as_deref(),
-            self.history.resp_view,
-        );
-        self.history.resp_inspector_text = resp_text;
-        self.history.resp_inspector_notice = resp_notice;
+        let detail_id = detail.summary.id;
+        let req_key = (detail_id, self.history.req_view);
+        if self.history.cached_req_key != Some(req_key) {
+            if let Some((text, notice)) = self.history.req_preview_cache.get(&req_key) {
+                self.history.req_inspector_text = text.clone();
+                self.history.req_inspector_notice = notice.clone();
+            } else {
+                let req_ct = extract_header_value_from_raw(&detail.request_raw, "content-type");
+                let req_ce = extract_header_value_from_raw(&detail.request_raw, "content-encoding");
+                let (req_text, req_notice) = format_http_message_preview(
+                    &detail.request_raw,
+                    req_ct.as_deref(),
+                    req_ce.as_deref(),
+                    self.history.req_view,
+                );
+                self.history.preview_format_count =
+                    self.history.preview_format_count.saturating_add(1);
+                if self.history.req_preview_cache.len() >= MAX_PREVIEW_CACHE_ENTRIES {
+                    self.history.req_preview_cache.clear();
+                }
+                self.history
+                    .req_preview_cache
+                    .insert(req_key, (req_text.clone(), req_notice.clone()));
+                self.history.req_inspector_text = req_text;
+                self.history.req_inspector_notice = req_notice;
+            }
+            self.history.cached_req_key = Some(req_key);
+        }
+
+        let resp_key = (detail_id, self.history.resp_view);
+        if self.history.cached_resp_key != Some(resp_key) {
+            if let Some((text, notice)) = self.history.resp_preview_cache.get(&resp_key) {
+                self.history.resp_inspector_text = text.clone();
+                self.history.resp_inspector_notice = notice.clone();
+            } else {
+                let resp_ct = if detail.summary.mime_type.is_empty() {
+                    extract_header_value_from_raw(&detail.response_raw, "content-type")
+                } else {
+                    Some(detail.summary.mime_type.clone())
+                };
+                let resp_ce = detail.response_content_encoding.clone().or_else(|| {
+                    extract_header_value_from_raw(&detail.response_raw, "content-encoding")
+                });
+                let (resp_text, resp_notice) = format_http_message_preview(
+                    &detail.response_raw,
+                    resp_ct.as_deref(),
+                    resp_ce.as_deref(),
+                    self.history.resp_view,
+                );
+                self.history.preview_format_count =
+                    self.history.preview_format_count.saturating_add(1);
+                if self.history.resp_preview_cache.len() >= MAX_PREVIEW_CACHE_ENTRIES {
+                    self.history.resp_preview_cache.clear();
+                }
+                self.history
+                    .resp_preview_cache
+                    .insert(resp_key, (resp_text.clone(), resp_notice.clone()));
+                self.history.resp_inspector_text = resp_text;
+                self.history.resp_inspector_notice = resp_notice;
+            }
+            self.history.cached_resp_key = Some(resp_key);
+        }
     }
 
     /// Creates a new `.http` file in `<workspace>/repeater/` from a History row and focuses it.
@@ -1235,6 +1481,24 @@ impl FloatSuiteApp {
         }
         self.history.pending_send_repeater_id = Some(id);
         self.backend.load_history_detail(id);
+    }
+
+    /// Copies a History row as a `curl` command, automatically loading its detail if unselected.
+    pub fn copy_history_curl(&mut self, id: i64, ui: &mut Ui<'_>) {
+        if let Some(detail) = self
+            .history
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.summary.id == id)
+        {
+            let curl = build_history_curl(detail);
+            self.clipboard.write_text(ui, &curl);
+            self.status_message = Some("已复制为 curl 命令".to_owned());
+            return;
+        }
+        self.history.pending_copy_curl_id = Some(id);
+        self.backend.load_history_detail(id);
+        self.status_message = Some("正在加载报文以复制 curl...".to_owned());
     }
 
     /// Converts a loaded [`HistoryDetail`] into a `.http` Repeater tab on disk and activates it.
@@ -1299,6 +1563,7 @@ impl FloatSuiteApp {
         self.backend.delete_history(id);
         self.history.rows.retain(|r| r.id != id);
         self.history.total_count = self.history.total_count.saturating_sub(1);
+        self.history.evict_preview_cache(id);
         if self.history.selected_id == Some(id) {
             self.history.selected_id = None;
             self.history.selected_detail = None;
@@ -1314,6 +1579,7 @@ impl FloatSuiteApp {
         self.history.selected_id = None;
         self.history.selected_detail = None;
         self.history.total_count = 0;
+        self.history.clear_preview_cache();
         self.sync_history_inspector();
         self.status_message = Some("正在清空历史记录...".to_owned());
     }
@@ -1343,12 +1609,14 @@ impl FloatSuiteApp {
             };
             if rep.parse_failed {
                 rep.error = Some("当前 .http 文件解析失败，请先修复后再发送".to_owned());
+                rep.error_is_send = false;
                 return;
             }
             let target = match rep.validated_target() {
                 Ok(t) => t,
                 Err(msg) => {
                     rep.error = Some(msg);
+                    rep.error_is_send = false;
                     return;
                 }
             };
@@ -1357,6 +1625,7 @@ impl FloatSuiteApp {
             let method = extract_request_method(&doc.head_text);
             let raw_wire = doc.to_wire_bytes();
             rep.error = None;
+            rep.error_is_send = false;
             (target, raw_wire, method)
         };
         let send_id = self.backend.send_repeater(
@@ -1382,13 +1651,20 @@ impl FloatSuiteApp {
             rep.sending = false;
             rep.active_send_id = 0;
             rep.error = Some("请求已取消".to_owned());
+            rep.error_is_send = true;
         }
     }
 
-    /// Saves workspace config settings (`listen_addr`, `strict_upstream_tls`).
+    /// Saves workspace config settings (`listen_addr`, `strict_upstream_tls`) only when changed.
     pub fn persist_workspace_config(&mut self) {
         if let Some(ws) = &mut self.workspace {
-            ws.config.listen_addr = self.proxy.listen_addr_input.trim().to_owned();
+            let trimmed = self.proxy.listen_addr_input.trim();
+            if ws.config.listen_addr == trimmed
+                && ws.config.strict_upstream_tls == self.proxy.strict_upstream_tls
+            {
+                return;
+            }
+            ws.config.listen_addr = trimmed.to_owned();
             ws.config.strict_upstream_tls = self.proxy.strict_upstream_tls;
             if let Err(err) = ws.save_config() {
                 self.status_message = Some(format!("保存配置失败: {err}"));
@@ -1445,13 +1721,26 @@ impl FloatSuiteApp {
                 }
                 BackendEvent::HistoryDetailLoaded { id, detail } => {
                     if self.history.selected_id == Some(id) {
+                        self.history.selected_url_display = detail
+                            .as_ref()
+                            .map(|d| format_history_url(&d.summary))
+                            .unwrap_or_default();
                         self.history.selected_detail = detail.clone();
                         self.sync_history_inspector();
                     }
                     if self.history.pending_send_repeater_id == Some(id) {
                         self.history.pending_send_repeater_id = None;
-                        if let Some(loaded) = detail {
-                            self.create_repeater_from_history_detail(&loaded);
+                        if let Some(loaded) = detail.as_ref() {
+                            self.create_repeater_from_history_detail(loaded);
+                        }
+                    }
+                    if self.history.pending_copy_curl_id == Some(id) {
+                        self.history.pending_copy_curl_id = None;
+                        if let Some(loaded) = detail.as_ref() {
+                            self.history.pending_curl_clipboard =
+                                Some(build_history_curl(loaded));
+                        } else {
+                            self.status_message = Some("未找到该流量报文，无法复制 curl".to_owned());
                         }
                     }
                 }
@@ -1460,6 +1749,7 @@ impl FloatSuiteApp {
                     self.history.selected_id = None;
                     self.history.selected_detail = None;
                     self.history.total_count = 0;
+                    self.history.clear_preview_cache();
                     self.sync_history_inspector();
                 }
                 BackendEvent::HistoryError(err) => {
@@ -1477,6 +1767,7 @@ impl FloatSuiteApp {
                         match result {
                             Ok(outcome) => {
                                 rep.error = None;
+                                rep.error_is_send = false;
                                 rep.history.push(RepeaterHistoryItem {
                                     status_code: outcome.response.status_code,
                                     duration_ms: outcome.duration_ms,
@@ -1489,6 +1780,7 @@ impl FloatSuiteApp {
                             }
                             Err(err) => {
                                 rep.error = Some(err.clone());
+                                rep.error_is_send = true;
                                 rep.history.push(RepeaterHistoryItem {
                                     status_code: 0,
                                     duration_ms: 0,
@@ -1586,12 +1878,37 @@ impl App for FloatSuiteApp {
     }
 }
 
+fn collect_http_files_into(nodes: &[FileTreeNode], out: &mut Vec<PathBuf>) {
+    for node in nodes {
+        if node.is_dir {
+            collect_http_files_into(&node.children, out);
+        } else if node.is_http_file {
+            out.push(node.path.clone());
+        }
+    }
+}
+
 /// Formats a display file name from a path.
 pub fn file_label(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Interprets a byte slice truncated at a fixed byte cap as UTF-8, trimming an
+/// incomplete trailing multi-byte sequence so valid UTF-8 never degrades into hex.
+fn utf8_prefix_str(slice: &[u8]) -> Option<&str> {
+    if slice.contains(&0) {
+        return None;
+    }
+    match std::str::from_utf8(slice) {
+        Ok(s) => Some(s),
+        Err(err) if err.error_len().is_none() => {
+            std::str::from_utf8(&slice[..err.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    }
 }
 
 const HEX_PREVIEW_MAX_BYTES: usize = 1024;
@@ -1774,9 +2091,9 @@ fn format_head_and_body_preview(
         let slice = prefix
             .as_deref()
             .unwrap_or(&body[..body.len().min(TEXT_PREVIEW_MAX_BYTES)]);
-        let rendered = match std::str::from_utf8(slice) {
-            Ok(text) if !slice.contains(&0) => format!("{text}\n... (已截断)"),
-            _ => format_hex_preview(slice, HEX_PREVIEW_MAX_BYTES),
+        let rendered = match utf8_prefix_str(slice) {
+            Some(text) => format!("{text}\n... (已截断)"),
+            None => format_hex_preview(slice, HEX_PREVIEW_MAX_BYTES),
         };
         return (format!("{head_str}\n\n{rendered}"), Some(notice));
     }
@@ -1797,16 +2114,16 @@ fn format_head_and_body_preview(
         return (format!("{head_str}\n\n{body_str}"), None);
     }
 
-    // Pretty mode with decompression size cap guard.
+    // Pretty mode with single-pass decompression + size cap guard (no double decompression).
     if let Some(decompressed) =
         decompress_body_prefix(body, content_encoding, MAX_INLINE_EDIT_BYTES + 1)
     {
         if decompressed.len() > MAX_INLINE_EDIT_BYTES {
             let notice = "解压后报文体超过 512 KiB，已启用截断预览".to_owned();
             let slice = &decompressed[..TEXT_PREVIEW_MAX_BYTES.min(decompressed.len())];
-            let rendered = match std::str::from_utf8(slice) {
-                Ok(text) if !slice.contains(&0) => format!("{text}\n... (已截断)"),
-                _ => format_hex_preview(slice, HEX_PREVIEW_MAX_BYTES),
+            let rendered = match utf8_prefix_str(slice) {
+                Some(text) => format!("{text}\n... (已截断)"),
+                None => format_hex_preview(slice, HEX_PREVIEW_MAX_BYTES),
             };
             return (format!("{head_str}\n\n{rendered}"), Some(notice));
         }
@@ -1824,7 +2141,7 @@ fn format_head_and_body_preview(
             );
         }
         return (
-            format_pretty_message(raw_head, body, content_type, content_encoding),
+            format_pretty_message(raw_head, &decompressed, content_type, None),
             None,
         );
     }
@@ -1840,13 +2157,22 @@ fn format_head_and_body_preview(
         );
     }
     (
-        format_pretty_message(raw_head, body, content_type, content_encoding),
+        format_pretty_message(raw_head, body, content_type, None),
         None,
     )
 }
 
 /// Builds the full URL string for a History summary row.
 pub fn format_history_url(summary: &HistorySummary) -> String {
+    let query = summary.query.strip_prefix('?').unwrap_or(&summary.query);
+    if summary.path.starts_with("http://") || summary.path.starts_with("https://") {
+        return if query.is_empty() || summary.path.contains('?') {
+            summary.path.clone()
+        } else {
+            format!("{}?{query}", summary.path)
+        };
+    }
+
     let default_port = (summary.scheme.eq_ignore_ascii_case("http") && summary.port == 80)
         || (summary.scheme.eq_ignore_ascii_case("https") && summary.port == 443);
     let host = if summary.host.contains(':') && !summary.host.starts_with('[') {
@@ -1859,16 +2185,24 @@ pub fn format_history_url(summary: &HistorySummary) -> String {
     } else {
         format!("{host}:{}", summary.port)
     };
-    let path = if summary.path.starts_with('/') {
-        summary.path.as_str()
+    if summary.path == "*" {
+        return if query.is_empty() {
+            format!("{}://{authority}", summary.scheme)
+        } else {
+            format!("{}://{authority}?{query}", summary.scheme)
+        };
+    }
+    let base = if summary.path.is_empty() {
+        format!("{}://{authority}/", summary.scheme)
+    } else if summary.path.starts_with('/') {
+        format!("{}://{authority}{}", summary.scheme, summary.path)
     } else {
-        "/"
+        format!("{}://{authority}/{}", summary.scheme, summary.path)
     };
-    let query = summary.query.strip_prefix('?').unwrap_or(&summary.query);
     if query.is_empty() {
-        format!("{}://{authority}{path}", summary.scheme)
+        base
     } else {
-        format!("{}://{authority}{path}?{query}", summary.scheme)
+        format!("{base}?{query}")
     }
 }
 
@@ -1882,6 +2216,16 @@ pub fn build_history_curl(detail: &HistoryDetail) -> String {
         host: detail.summary.host.clone(),
         port: detail.summary.port,
     };
+    let fallback_target = if detail.summary.query.is_empty() {
+        detail.summary.path.clone()
+    } else {
+        let q = detail
+            .summary
+            .query
+            .strip_prefix('?')
+            .unwrap_or(&detail.summary.query);
+        format!("{}?{q}", detail.summary.path)
+    };
     let req = RawHttpRequest {
         raw_head: head_bytes.to_vec(),
         body: body_bytes.to_vec(),
@@ -1892,13 +2236,16 @@ pub fn build_history_curl(detail: &HistoryDetail) -> String {
         target: parsed
             .as_ref()
             .map(|p| p.target.clone())
-            .unwrap_or_else(|| detail.summary.path.clone()),
+            .unwrap_or(fallback_target),
         version: parsed
             .as_ref()
             .map(|p| format!("HTTP/1.{}", p.minor_version))
             .unwrap_or_else(|| "HTTP/1.1".to_owned()),
         host_header: parsed.as_ref().and_then(|p| p.framing.host_header.clone()),
-        content_length: Some(body_bytes.len()),
+        content_length: match &parsed {
+            Some(p) => p.framing.content_length,
+            None => (!body_bytes.is_empty()).then_some(body_bytes.len()),
+        },
         is_chunked: parsed.as_ref().is_some_and(|p| p.framing.is_chunked),
         keep_alive: parsed.as_ref().is_some_and(|p| p.keep_alive),
     };
@@ -2060,10 +2407,14 @@ mod tests {
         app.new_repeater_tab();
         let rep_id = *app.repeaters.keys().next().expect("repeater id");
 
-        for bad_port in ["0", "abc", "99999"] {
+        for bad_port in ["0", "abc", "99999", "+443", "-80"] {
             let rep = app.repeaters.get_mut(&rep_id).expect("rep");
             rep.port = bad_port.to_owned();
             rep.error = None;
+            assert!(
+                rep.compute_dirty(),
+                "invalid port {bad_port:?} must mark repeater dirty"
+            );
             app.send_repeater_tab(rep_id);
             let rep = app.repeaters.get(&rep_id).expect("rep");
             assert!(!rep.sending, "invalid port {bad_port:?} must not send");
@@ -2083,23 +2434,215 @@ mod tests {
         assert_eq!(rep.validated_target().expect("https default").port, 443);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn open_workspace_scan_failure_preserves_existing_workspace_and_store() {
-        use std::os::unix::fs::PermissionsExt;
+    fn repeater_save_blocks_invalid_port_and_preserves_file_on_disk() {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let http_path = dir.path().join("check.http");
+        let original = "# @target https://api.example.com:8443\n# @auto-content-length true\nGET /v1/ping HTTP/1.1\nHost: api.example.com\n\n";
+        fs::write(&http_path, original).expect("write .http");
 
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+        app.open_repeater_file(http_path.clone());
+        let rep_id = *app.repeaters.keys().next().expect("repeater id");
+
+        for bad_port in ["abc", "0", "+443", "70000"] {
+            let rep = app.repeaters.get_mut(&rep_id).expect("rep");
+            rep.port = bad_port.to_owned();
+            rep.dirty = rep.compute_dirty();
+            assert!(rep.dirty, "bad port {bad_port:?} must be dirty");
+            app.save_active_tab();
+            assert_eq!(
+                fs::read_to_string(&http_path).expect("read .http"),
+                original,
+                "invalid port {bad_port:?} must not overwrite file"
+            );
+            let rep = app.repeaters.get(&rep_id).expect("rep");
+            assert!(
+                rep.error.as_deref().is_some_and(|e| e.contains("无效端口号")),
+                "expected port error for {bad_port:?}, got {:?}",
+                rep.error
+            );
+            assert!(!rep.error_is_send);
+        }
+    }
+
+    #[test]
+    fn repeater_mark_saved_syncs_body_when_inline_grows_past_512kib() {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let http_path = dir.path().join("grow.http");
+        let initial = "# @target https://api.example.com:443\n# @auto-content-length true\nPOST /big HTTP/1.1\nHost: api.example.com\n\nsmall";
+        fs::write(&http_path, initial).expect("write initial .http");
+
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+        app.open_repeater_file(http_path.clone());
+        let rep_id = *app.repeaters.keys().next().expect("repeater id");
+
+        let huge_body = "A".repeat(MAX_INLINE_EDIT_BYTES + 2048);
+        {
+            let rep = app.repeaters.get_mut(&rep_id).expect("rep");
+            assert!(rep.is_inline_editable());
+            rep.raw_editor = format!("POST /big HTTP/1.1\nHost: api.example.com\n\n{huge_body}");
+            rep.dirty = rep.compute_dirty();
+            assert!(rep.dirty);
+        }
+
+        app.save_active_tab();
+
+        let rep = app.repeaters.get(&rep_id).expect("rep");
+        assert!(!rep.dirty);
+        assert!(!rep.is_inline_editable());
+        assert_eq!(rep.body, RequestBody::Utf8(huge_body.clone()));
+        assert!(rep.body_preview_notice.is_some());
+        assert!(!rep.body_preview_text.is_empty());
+        assert_eq!(rep.raw_editor, rep.head_text);
+        let on_disk = fs::read_to_string(&http_path).expect("read saved .http");
+        assert!(on_disk.ends_with(&huge_body));
+    }
+
+    #[test]
+    fn format_history_url_handles_options_star_and_non_slash_paths() {
+        let mut s = sample_summary(1, "api.example.com");
+        s.path = "*".to_owned();
+        assert_eq!(format_history_url(&s), "https://api.example.com");
+
+        s.port = 8443;
+        assert_eq!(format_history_url(&s), "https://api.example.com:8443");
+
+        s.port = 443;
+        s.path = "v1/items".to_owned();
+        assert_eq!(format_history_url(&s), "https://api.example.com/v1/items");
+
+        s.path = "".to_owned();
+        assert_eq!(format_history_url(&s), "https://api.example.com/");
+
+        s.path = "https://other.example/x".to_owned();
+        s.query = "a=1".to_owned();
+        assert_eq!(format_history_url(&s), "https://other.example/x?a=1");
+    }
+
+    #[test]
+    fn build_history_curl_uses_parsed_content_length_and_handles_options_star() {
+        let mut s = sample_summary(1, "api.example.com");
+        s.method = "OPTIONS".to_owned();
+        s.path = "*".to_owned();
+        let detail = HistoryDetail {
+            summary: s,
+            request_raw: b"OPTIONS * HTTP/1.1\r\nHost: api.example.com\r\n\r\n".to_vec(),
+            response_raw: b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            response_content_encoding: None,
+        };
+        let curl = build_history_curl(&detail);
+        assert!(curl.contains("-X OPTIONS"), "unexpected curl: {curl}");
+        assert!(curl.contains("--request-target '*'"), "unexpected curl: {curl}");
+        assert!(!curl.contains("--data"), "GET/OPTIONS without body must not emit --data: {curl}");
+    }
+
+    #[test]
+    fn utf8_multibyte_over_512kib_truncates_on_char_boundary_not_hex() {
+        // 3-byte Chinese char repeated so byte TEXT_PREVIEW_MAX_BYTES (16384 % 3 == 1) falls
+        // right in the middle of a multi-byte UTF-8 sequence.
+        let chinese_body = "中".repeat((MAX_INLINE_EDIT_BYTES / 3) + 100);
+        assert!(chinese_body.len() > MAX_INLINE_EDIT_BYTES);
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8";
+
+        for mode in [PayloadViewMode::Raw, PayloadViewMode::Pretty] {
+            let (text, notice) = format_head_and_body_preview(
+                head,
+                chinese_body.as_bytes(),
+                Some("application/json; charset=utf-8"),
+                None,
+                mode,
+            );
+            assert!(notice.is_some());
+            assert!(
+                text.contains("中中中"),
+                "expected Chinese UTF-8 preview in {mode:?}, got prefix: {:?}",
+                &text[..text.len().min(120)]
+            );
+            assert!(text.ends_with("... (已截断)"));
+            assert!(!text.contains("0000  e4 b8 ad"), "must not degrade into hex dump");
+        }
+    }
+
+    #[test]
+    fn preview_caches_avoid_redundant_formatting_for_history_and_repeater() {
+        let mut app = FloatSuiteApp::new_headless_for_test(None);
+        let detail = HistoryDetail {
+            summary: sample_summary(42, "api.example.com"),
+            request_raw: b"POST /v1/data HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\n\r\n{\"a\":1}".to_vec(),
+            response_raw: b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}".to_vec(),
+            response_content_encoding: None,
+        };
+        app.history.selected_id = Some(42);
+        app.history.selected_detail = Some(detail);
+        app.history.req_view = PayloadViewMode::Pretty;
+        app.history.resp_view = PayloadViewMode::Pretty;
+
+        app.sync_history_inspector();
+        assert_eq!(app.history.preview_format_count, 2);
+        // Steady-state repeated call does zero formatting.
+        app.sync_history_inspector();
+        assert_eq!(app.history.preview_format_count, 2);
+        // Switching only resp_view to Raw formats ONLY response (+1), never request.
+        app.history.resp_view = PayloadViewMode::Raw;
+        app.sync_history_inspector();
+        assert_eq!(app.history.preview_format_count, 3);
+        // Switching resp_view back to Pretty hits cache (+0).
+        app.history.resp_view = PayloadViewMode::Pretty;
+        app.sync_history_inspector();
+        assert_eq!(app.history.preview_format_count, 3);
+
+        // Repeater preview cache test
+        let doc = HttpFileDoc {
+            target: TargetEndpoint {
+                scheme: "https".to_owned(),
+                host: "api.example.com".to_owned(),
+                port: 443,
+            },
+            auto_content_length: true,
+            head_text: "GET / HTTP/1.1\nHost: api.example.com".to_owned(),
+            body: RequestBody::Utf8(String::new()),
+        };
+        let mut rep = RepeaterTabState::from_doc(None, doc);
+        rep.history.push(RepeaterHistoryItem {
+            status_code: 200,
+            duration_ms: 10,
+            response_len: 40,
+            raw_response: Some(RawHttpResponse {
+                raw_head: b"HTTP/1.1 200 OK\r\nContent-Type: application/json".to_vec(),
+                body: br#"{"cached":true}"#.to_vec(),
+                status_code: 200,
+                reason: "OK".to_owned(),
+                content_type: Some("application/json".to_owned()),
+                content_encoding: None,
+                is_chunked: false,
+                keep_alive: false,
+                is_upgrade_101: false,
+                truncated: false,
+            }),
+            error: None,
+        });
+        rep.history_index = Some(0);
+        rep.view_mode = PayloadViewMode::Pretty;
+        rep.sync_response_view();
+        assert_eq!(rep.preview_format_count, 1);
+        rep.sync_response_view();
+        assert_eq!(rep.preview_format_count, 1);
+        rep.view_mode = PayloadViewMode::Raw;
+        rep.sync_response_view();
+        assert_eq!(rep.preview_format_count, 2);
+        rep.view_mode = PayloadViewMode::Pretty;
+        rep.sync_response_view();
+        assert_eq!(rep.preview_format_count, 2);
+    }
+
+    #[test]
+    fn open_workspace_store_failure_preserves_existing_workspace_and_store() {
         let good_dir = tempfile::tempdir().expect("good workspace");
         let bad_dir = tempfile::tempdir().expect("bad workspace");
-        let unreadable = bad_dir.path().join("locked");
-        fs::create_dir(&unreadable).expect("create locked dir");
-        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))
-            .expect("chmod 000");
-
-        let is_unreadable = fs::read_dir(&unreadable).is_err();
-        if !is_unreadable {
-            let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755));
-            return;
-        }
+        // Make `.floatsuite/history.db` a directory so `HistoryStore::open` fails.
+        fs::create_dir_all(bad_dir.path().join(".floatsuite/history.db"))
+            .expect("create blocking history.db dir");
 
         let mut app = FloatSuiteApp::new_headless_for_test(Some(good_dir.path().to_path_buf()));
         let orig_root = app.workspace.as_ref().expect("orig ws").root.clone();
@@ -2108,15 +2651,13 @@ mod tests {
 
         let err = app
             .open_workspace(bad_dir.path().to_path_buf())
-            .expect_err("open_workspace should fail when scan_tree fails");
-        assert!(err.contains("扫描文件树失败"), "unexpected error: {err}");
+            .expect_err("open_workspace should fail when history.db cannot be opened");
+        assert!(err.contains("打开历史数据库失败"), "unexpected error: {err}");
         assert_eq!(
             app.workspace.as_ref().expect("ws preserved").root,
             orig_root
         );
         let after_store = app.backend.history_store().expect("store preserved");
         assert!(std::sync::Arc::ptr_eq(&orig_store, &after_store));
-
-        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755));
     }
 }

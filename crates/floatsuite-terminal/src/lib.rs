@@ -3,16 +3,17 @@
 use std::io::{ErrorKind, Read, Write};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use thiserror::Error;
 
 const DEFAULT_SCROLLBACK: usize = 2000;
-const READ_BUFFER_BYTES: usize = 8192;
+const READ_BUFFER_BYTES: usize = 32 * 1024;
+const WAKE_COALESCE_INTERVAL: Duration = Duration::from_millis(8);
 const READER_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 struct ReaderDoneSignal(Arc<(Mutex<bool>, Condvar)>);
@@ -23,6 +24,155 @@ impl Drop for ReaderDoneSignal {
         let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
         *done = true;
         cvar.notify_all();
+    }
+}
+
+struct WakeState {
+    last_wake: Option<Instant>,
+    pending_deadline: Option<Instant>,
+    closed: bool,
+}
+
+/// Coalesces rapid PTY output wakes while keeping interactive first-byte latency immediate.
+///
+/// The first output after an idle window (`>= WAKE_COALESCE_INTERVAL`) invokes `wake`
+/// synchronously on the caller thread. Subsequent output within the coalescing window
+/// schedules a single trailing wake on a lazily spawned timer thread so bursts never drop
+/// their final frame and idle/interactive sessions spawn no extra thread.
+struct WakeCoalescer {
+    shared: Arc<(Mutex<WakeState>, Condvar)>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    dropped: Arc<AtomicBool>,
+    timer_thread: Option<JoinHandle<()>>,
+}
+
+impl WakeCoalescer {
+    fn new(wake: Arc<dyn Fn() + Send + Sync>, dropped: Arc<AtomicBool>) -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(WakeState {
+                    last_wake: None,
+                    pending_deadline: None,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            wake,
+            dropped,
+            timer_thread: None,
+        }
+    }
+
+    fn notify_output(&mut self) {
+        if self.dropped.load(Ordering::Acquire) {
+            return;
+        }
+        let now = Instant::now();
+        let fire_now = {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let due = state
+                .last_wake
+                .is_none_or(|last| now.saturating_duration_since(last) >= WAKE_COALESCE_INTERVAL);
+            if due {
+                state.last_wake = Some(now);
+                state.pending_deadline = None;
+                true
+            } else {
+                if state.pending_deadline.is_none() {
+                    let last = state.last_wake.expect("checked above");
+                    state.pending_deadline = Some(last + WAKE_COALESCE_INTERVAL);
+                    cvar.notify_one();
+                }
+                false
+            }
+        };
+
+        if fire_now {
+            (self.wake)();
+        } else if self.timer_thread.is_none() && !self.spawn_timer_thread() {
+            // Fallback if OS rejects thread creation: clear pending and wake directly.
+            let (lock, _) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.pending_deadline = None;
+            state.last_wake = Some(Instant::now());
+            drop(state);
+            (self.wake)();
+        }
+    }
+
+    fn spawn_timer_thread(&mut self) -> bool {
+        let shared = Arc::clone(&self.shared);
+        let wake = Arc::clone(&self.wake);
+        let dropped = Arc::clone(&self.dropped);
+        match std::thread::Builder::new()
+            .name("floatsuite-pty-wake".to_owned())
+            .spawn(move || {
+                loop {
+                    let should_wake = {
+                        let (lock, cvar) = &*shared;
+                        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        loop {
+                            if state.closed {
+                                return;
+                            }
+                            match state.pending_deadline {
+                                None => {
+                                    state = cvar.wait(state).unwrap_or_else(PoisonError::into_inner);
+                                }
+                                Some(deadline) => {
+                                    let now = Instant::now();
+                                    if now >= deadline {
+                                        state.pending_deadline = None;
+                                        state.last_wake = Some(now);
+                                        break true;
+                                    }
+                                    let wait = deadline.saturating_duration_since(now);
+                                    let (next_state, _) = cvar
+                                        .wait_timeout(state, wait)
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    state = next_state;
+                                }
+                            }
+                        }
+                    };
+                    if should_wake && !dropped.load(Ordering::Acquire) {
+                        wake();
+                    }
+                }
+            }) {
+            Ok(handle) => {
+                self.timer_thread = Some(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn finish(mut self) {
+        self.shutdown_timer();
+        if !self.dropped.load(Ordering::Acquire) {
+            (self.wake)();
+        }
+    }
+
+    fn shutdown_timer(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.pending_deadline = None;
+            state.closed = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.timer_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WakeCoalescer {
+    fn drop(&mut self) {
+        self.shutdown_timer();
     }
 }
 
@@ -116,15 +266,18 @@ pub struct TerminalSession {
     reader: Mutex<Option<JoinHandle<()>>>,
     reader_done: Arc<(Mutex<bool>, Condvar)>,
     parser: Arc<Mutex<vt100::Parser>>,
+    revision: Arc<AtomicU64>,
     exited: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
 }
 
 impl TerminalSession {
     /// Spawns a shell attached to a newly opened PTY and begins parsing output
     /// on a background thread.
     ///
-    /// `wake` is invoked after each chunk of parsed output and once more after
-    /// the stream hits EOF/exit so UI hosts can schedule a repaint.
+    /// `wake` is invoked immediately for interactive output after an idle window,
+    /// coalesced during sustained bursts, and once more after the stream hits
+    /// EOF/exit so UI hosts can schedule a repaint.
     pub fn spawn(
         cfg: TerminalConfig,
         wake: Arc<dyn Fn() + Send + Sync>,
@@ -173,17 +326,22 @@ impl TerminalSession {
             nz_cols,
             cfg.scrollback,
         )));
+        let revision = Arc::new(AtomicU64::new(1));
         let exited = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
         let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
 
         let reader_parser = Arc::clone(&parser);
+        let reader_revision = Arc::clone(&revision);
         let reader_exited = Arc::clone(&exited);
+        let reader_dropped = Arc::clone(&dropped);
         let reader_done_tx = Arc::clone(&reader_done);
         let reader_handle = match std::thread::Builder::new()
             .name("floatsuite-pty-reader".to_owned())
             .spawn(move || {
                 let _done_guard = ReaderDoneSignal(reader_done_tx);
-                let mut buf = [0u8; READ_BUFFER_BYTES];
+                let mut coalescer = WakeCoalescer::new(wake, reader_dropped);
+                let mut buf = vec![0u8; READ_BUFFER_BYTES];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
@@ -192,17 +350,21 @@ impl TerminalSession {
                                 let mut guard =
                                     reader_parser.lock().unwrap_or_else(PoisonError::into_inner);
                                 guard.process(&buf[..n]);
+                                reader_revision.fetch_add(1, Ordering::Release);
                             }
-                            wake();
+                            coalescer.notify_output();
                         }
                         Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                        // On Linux, closing the slave end of a PTY yields EIO instead of Ok(0).
+                        // Treat non-EINTR read errors (e.g., Linux EIO on slave close or master
+                        // teardown) as end-of-stream.
                         Err(_) => break,
                     }
                 }
-                // Mark exited only after all preceding PTY bytes have been fed into vt100.
+                // Mark exited and bump revision only after all preceding PTY bytes have been
+                // fed into vt100 so callers observing the new revision always see `exited == true`.
                 reader_exited.store(true, Ordering::Release);
-                wake();
+                reader_revision.fetch_add(1, Ordering::Release);
+                coalescer.finish();
             }) {
             Ok(handle) => handle,
             Err(err) => {
@@ -218,8 +380,20 @@ impl TerminalSession {
             reader: Mutex::new(Some(reader_handle)),
             reader_done,
             parser,
+            revision,
             exited,
+            dropped,
         })
+    }
+
+    /// Returns a monotonic revision counter (starting at `1`) that increments
+    /// whenever PTY output, resize, scrollback offset, or process exit changes
+    /// the visible terminal state.
+    ///
+    /// UI hosts can compare `revision()` against the revision of their cached
+    /// [`TerminalSnapshot`] to skip snapshotting unchanged frames.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     /// Writes raw input bytes (e.g. encoded keystrokes or pasted text) to the PTY.
@@ -231,6 +405,9 @@ impl TerminalSession {
                 "terminal writer is closed",
             ))
         })?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
         writer.write_all(bytes)?;
         writer.flush()?;
         Ok(())
@@ -257,7 +434,10 @@ impl TerminalSession {
 
         // Lock order is strictly `master` -> `parser` so concurrent resizes stay consistent.
         let mut parser_guard = self.parser.lock().map_err(|_| TerminalError::Poisoned)?;
-        parser_guard.set_size(nz_rows, nz_cols);
+        if parser_guard.screen().size() != (nz_rows, nz_cols) {
+            parser_guard.set_size(nz_rows, nz_cols);
+            self.revision.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -266,7 +446,11 @@ impl TerminalSession {
     /// Out-of-range offsets are clamped to `scrollback_len` by `vt100`.
     pub fn set_scrollback_offset(&self, offset: usize) {
         let mut parser = self.parser.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = parser.screen().scrollback();
         parser.screen_mut().set_scrollback(offset);
+        if parser.screen().scrollback() != before {
+            self.revision.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Captures a snapshot of the currently visible grid (respecting scrollback offset).
@@ -282,13 +466,17 @@ impl TerminalSession {
                 cells.push(convert_cell(screen.cell(row, col)));
             }
         }
+        let cursor = screen.cursor_position();
+        let cursor_visible = !screen.hide_cursor() && screen.scrollback() == 0;
+        let scrollback_len = screen.scrollback_len();
+        drop(parser);
         TerminalSnapshot {
             rows,
             cols,
             cells,
-            cursor: screen.cursor_position(),
-            cursor_visible: !screen.hide_cursor() && screen.scrollback() == 0,
-            scrollback_len: screen.scrollback_len(),
+            cursor,
+            cursor_visible,
+            scrollback_len,
             exited: self.exited.load(Ordering::Acquire),
         }
     }
@@ -307,6 +495,7 @@ impl TerminalSession {
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
         // Terminate and reap the child before dropping `writer`: on Unix,
         // `portable-pty`'s `UnixMasterWriter::drop` writes `\n` + `VEOF`, which
         // would execute any partial unsubmitted command at a live shell prompt.
@@ -392,6 +581,7 @@ fn resolve_shell_from(override_shell: Option<&str>, env_shell: Option<&str>) -> 
     }
 }
 
+#[inline]
 fn convert_color(color: vt100::Color) -> TerminalColor {
     match color {
         vt100::Color::Default => TerminalColor::Default,
@@ -400,12 +590,19 @@ fn convert_color(color: vt100::Color) -> TerminalColor {
     }
 }
 
+#[inline]
 fn convert_cell(cell: Option<&vt100::Cell>) -> TerminalCell {
     let Some(cell) = cell else {
         return TerminalCell::default();
     };
-    let ch = if cell.has_contents() {
-        cell.contents().chars().next().unwrap_or(' ')
+    let ch = if cell.has_contents() && !cell.is_wide_continuation() {
+        let contents = cell.contents();
+        let bytes = contents.as_bytes();
+        if bytes.first().is_some_and(|&b| b.is_ascii()) {
+            bytes[0] as char
+        } else {
+            contents.chars().next().unwrap_or(' ')
+        }
     } else {
         ' '
     };
@@ -779,5 +976,175 @@ mod tests {
             "Drop blocked waiting for detached grandchild: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn revision_increments_on_output_resize_scrollback_and_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = TerminalSession::spawn(
+            TerminalConfig {
+                cwd: dir.path().to_path_buf(),
+                rows: 5,
+                cols: 40,
+                shell: test_shell(),
+                scrollback: 100,
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn shell");
+
+        let rev0 = session.revision();
+        assert!(rev0 >= 1);
+
+        // Resize changes revision; identical resize is a no-op.
+        session.resize(6, 50).expect("resize");
+        let rev_after_resize = session.revision();
+        assert!(rev_after_resize > rev0);
+        session.resize(6, 50).expect("same resize");
+        assert_eq!(session.revision(), rev_after_resize);
+
+        // Output and exit advance revision monotonically.
+        session
+            .write_bytes(
+                b"i=1; while [ $i -le 15 ]; do printf 'REV-%02d\\n' $i; i=$((i+1)); done; exit\n",
+            )
+            .expect("write loop");
+        wait_for_exit(&session, Duration::from_secs(5));
+        let rev_after_exit = session.revision();
+        assert!(rev_after_exit > rev_after_resize);
+
+        // Scrollback offset change increments revision; duplicate offset is a no-op.
+        let snap = session.snapshot();
+        assert!(snap.exited);
+        assert!(snap.scrollback_len > 0);
+        session.set_scrollback_offset(1);
+        let rev_scrolled = session.revision();
+        assert!(rev_scrolled > rev_after_exit);
+        session.set_scrollback_offset(1);
+        assert_eq!(session.revision(), rev_scrolled);
+        session.set_scrollback_offset(0);
+        assert!(session.revision() > rev_scrolled);
+    }
+
+    #[test]
+    fn wake_coalescer_keeps_first_wake_immediate_and_coalesces_bursts() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut coalescer = WakeCoalescer::new(
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+            dropped,
+        );
+
+        // First wake after idle fires synchronously with sub-millisecond latency.
+        let t0 = Instant::now();
+        coalescer.notify_output();
+        let first_latency = t0.elapsed();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(
+            first_latency < Duration::from_millis(5),
+            "first wake should be immediate, took {first_latency:?}"
+        );
+        assert!(
+            coalescer.timer_thread.is_none(),
+            "idle/single output must not spawn a timer thread"
+        );
+
+        // Rapid burst of 1,000 outputs within the coalescing window schedules one trailing wake.
+        for _ in 0..1000 {
+            coalescer.notify_output();
+        }
+        assert!(
+            wakes.load(Ordering::Relaxed) <= 2,
+            "burst must be coalesced, got {} wakes",
+            wakes.load(Ordering::Relaxed)
+        );
+
+        // Trailing wake must fire shortly after WAKE_COALESCE_INTERVAL so no frame is dropped.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while wakes.load(Ordering::Relaxed) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "trailing wake did not fire within 200ms"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+
+        // After idle interval elapses, next output wakes synchronously again.
+        std::thread::sleep(WAKE_COALESCE_INTERVAL + Duration::from_millis(4));
+        let t1 = Instant::now();
+        coalescer.notify_output();
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
+        assert!(t1.elapsed() < Duration::from_millis(5));
+
+        coalescer.finish();
+        assert_eq!(wakes.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn pty_flood_coalesces_wakes_and_preserves_final_output() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let session = TerminalSession::spawn(
+            TerminalConfig {
+                cwd: dir.path().to_path_buf(),
+                rows: 24,
+                cols: 80,
+                shell: test_shell(),
+                scrollback: 500,
+            },
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+        .expect("spawn shell");
+
+        session
+            .write_bytes(
+                b"i=1; while [ $i -le 1500 ]; do printf 'FLOOD_%04d\\n' $i; i=$((i+1)); done; echo FLOOD_END; exit\n",
+            )
+            .expect("write flood");
+        wait_for_exit(&session, Duration::from_secs(10));
+
+        let text = session.plain_text();
+        assert!(text.contains("FLOOD_END"), "missing final output:\n{text}");
+        assert!(
+            text.contains("FLOOD_1500"),
+            "missing last flood line:\n{text}"
+        );
+        let total_wakes = wakes.load(Ordering::Relaxed);
+        assert!(total_wakes >= 1);
+        assert!(
+            total_wakes < 200,
+            "expected wake coalescing to cap flood wakes well below line count, got {total_wakes}"
+        );
+    }
+
+    #[test]
+    fn rapid_resizes_keep_snapshots_consistent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = TerminalSession::spawn(
+            TerminalConfig {
+                cwd: dir.path().to_path_buf(),
+                rows: 10,
+                cols: 40,
+                shell: test_shell(),
+                ..TerminalConfig::default()
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn shell");
+
+        for (rows, cols) in [(1, 1), (40, 120), (24, 80), (50, 200), (12, 60)] {
+            session.resize(rows, cols).expect("resize");
+            let snap = session.snapshot();
+            assert_eq!((snap.rows, snap.cols), (rows, cols));
+            assert_eq!(snap.cells.len(), usize::from(rows) * usize::from(cols));
+        }
+        session.write_bytes(b"").expect("empty write is no-op");
     }
 }
