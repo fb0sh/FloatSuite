@@ -1,0 +1,288 @@
+//! Local Root CA manager and LRU-cached dynamic leaf certificate signer for MITM TLS.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::IpAddr;
+use std::num::NonZeroUsize;
+use std::path::Path;
+use std::sync::{Arc, Mutex, Once};
+
+use lru::LruCache;
+use rcgen::string::Ia5String;
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
+};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use thiserror::Error;
+use time::{Duration, OffsetDateTime};
+
+/// File name of the persisted Root CA certificate in PEM format.
+pub const CA_CERT_FILENAME: &str = "floatsuite-ca.crt";
+
+/// File name of the persisted Root CA private key in PEM format.
+pub const CA_KEY_FILENAME: &str = "floatsuite-ca.key";
+
+const LEAF_CACHE_CAPACITY: usize = 256;
+const CA_COMMON_NAME: &str = "FloatSuite Local Root CA";
+const CA_ORG_NAME: &str = "FloatSuite";
+
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    // Project ruling selects `ring` to avoid pulling `aws-lc-rs` native build toolchains.
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+}
+
+/// Idempotently installs the `ring` crypto provider as the `rustls` process default.
+pub fn ensure_crypto_provider() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = ring_provider().install_default();
+    });
+}
+
+/// Errors returned while loading, generating, exporting, or signing certificates.
+#[derive(Debug, Error)]
+pub enum CaError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("incomplete CA directory (expected both {CA_CERT_FILENAME} and {CA_KEY_FILENAME})")]
+    IncompleteCaFiles,
+    #[error("invalid hostname or IP for certificate SAN: {0}")]
+    InvalidHost(String),
+    #[error("certificate generation error: {0}")]
+    Rcgen(#[from] rcgen::Error),
+    #[error("TLS config error: {0}")]
+    Rustls(#[from] rustls::Error),
+    #[error("PEM parse error: {0}")]
+    Pem(String),
+}
+
+/// Root CA authority capable of exporting its public cert and signing cached leaf `ServerConfig`s.
+pub struct CaAuthority {
+    ca_cert_pem: String,
+    ca_cert_der: Vec<u8>,
+    issuer: Issuer<'static, KeyPair>,
+    leaf_cache: Mutex<LruCache<String, Arc<rustls::ServerConfig>>>,
+}
+
+impl CaAuthority {
+    /// Loads an existing Root CA from `ca_dir`, or generates and persists a new ECDSA P-256 CA.
+    pub fn load_or_generate(ca_dir: &Path) -> Result<Self, CaError> {
+        ensure_crypto_provider();
+        fs::create_dir_all(ca_dir)?;
+
+        let cert_path = ca_dir.join(CA_CERT_FILENAME);
+        let key_path = ca_dir.join(CA_KEY_FILENAME);
+
+        let (ca_cert_pem, ca_cert_der, issuer) = match (cert_path.is_file(), key_path.is_file()) {
+            (true, true) => {
+                let cert_pem = fs::read_to_string(&cert_path)?;
+                let key_pem = fs::read_to_string(&key_path)?;
+                let key_pair = KeyPair::from_pem(&key_pem)?;
+                let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes())
+                    .map_err(|e| CaError::Pem(e.to_string()))?
+                    .to_vec();
+                let issuer = Issuer::from_ca_cert_pem(&cert_pem, key_pair)?;
+                (cert_pem, cert_der, issuer)
+            }
+            (false, false) => {
+                let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+                let mut params = CertificateParams::default();
+                let mut dn = DistinguishedName::new();
+                dn.push(DnType::CommonName, CA_COMMON_NAME);
+                dn.push(DnType::OrganizationName, CA_ORG_NAME);
+                params.distinguished_name = dn;
+                params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                params.key_usages = vec![
+                    KeyUsagePurpose::KeyCertSign,
+                    KeyUsagePurpose::CrlSign,
+                    KeyUsagePurpose::DigitalSignature,
+                ];
+                let now = OffsetDateTime::now_utc();
+                params.not_before = now - Duration::days(1);
+                params.not_after = now + Duration::days(3650);
+
+                let cert = params.self_signed(&key_pair)?;
+                let cert_pem = cert.pem();
+                let cert_der = cert.der().to_vec();
+                let key_pem = key_pair.serialize_pem();
+
+                fs::write(&cert_path, cert_pem.as_bytes())?;
+                write_private_key(&key_path, key_pem.as_bytes())?;
+
+                let issuer = Issuer::new(params, key_pair);
+                (cert_pem, cert_der, issuer)
+            }
+            _ => return Err(CaError::IncompleteCaFiles),
+        };
+
+        let cap = NonZeroUsize::new(LEAF_CACHE_CAPACITY).expect("cache capacity is non-zero");
+        Ok(Self {
+            ca_cert_pem,
+            ca_cert_der,
+            issuer,
+            leaf_cache: Mutex::new(LruCache::new(cap)),
+        })
+    }
+
+    /// Returns the Root CA certificate in PEM format.
+    pub fn ca_cert_pem(&self) -> &str {
+        &self.ca_cert_pem
+    }
+
+    /// Returns the Root CA certificate in DER format.
+    pub fn ca_cert_der(&self) -> &[u8] {
+        &self.ca_cert_der
+    }
+
+    /// Writes the Root CA certificate in PEM format to `dest`.
+    pub fn export_pem(&self, dest: &Path) -> Result<(), CaError> {
+        write_with_parent(dest, self.ca_cert_pem.as_bytes())
+    }
+
+    /// Writes the Root CA certificate in DER format to `dest`.
+    pub fn export_der(&self, dest: &Path) -> Result<(), CaError> {
+        write_with_parent(dest, &self.ca_cert_der)
+    }
+
+    /// Signs (or retrieves from LRU cache) a `rustls::ServerConfig` for `host` advertising `http/1.1`.
+    pub fn server_config_for_host(&self, host: &str) -> Result<Arc<rustls::ServerConfig>, CaError> {
+        ensure_crypto_provider();
+        let (cache_key, san) = normalize_host_and_san(host)?;
+
+        {
+            let mut cache = self.leaf_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cfg) = cache.get(&cache_key) {
+                return Ok(Arc::clone(cfg));
+            }
+        }
+
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+        let mut params = CertificateParams::default();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, cache_key.clone());
+        params.distinguished_name = dn;
+        params.is_ca = IsCa::NoCa;
+        params.subject_alt_names = vec![san];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let now = OffsetDateTime::now_utc();
+        params.not_before = now - Duration::days(1);
+        params.not_after = now + Duration::days(365);
+
+        let leaf_cert = params.signed_by(&leaf_key, &self.issuer)?;
+        let leaf_cert_der = CertificateDer::from(leaf_cert.der().to_vec());
+        let leaf_key_der = PrivateKeyDer::try_from(leaf_key.serialize_der())
+            .map_err(|e| CaError::Pem(e.to_string()))?;
+
+        let mut server_config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf_cert_der], leaf_key_der)?;
+        server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let arc = Arc::new(server_config);
+
+        let mut cache = self.leaf_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = cache.get(&cache_key) {
+            return Ok(Arc::clone(existing));
+        }
+        cache.put(cache_key, Arc::clone(&arc));
+        Ok(arc)
+    }
+}
+
+fn normalize_host_and_san(host: &str) -> Result<(String, SanType), CaError> {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.is_empty() {
+        return Err(CaError::InvalidHost(host.to_string()));
+    }
+
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return Ok((ip.to_string(), SanType::IpAddress(ip)));
+    }
+
+    let lowered = unbracketed.to_ascii_lowercase();
+    let dns = Ia5String::try_from(lowered.clone())
+        .map_err(|_| CaError::InvalidHost(host.to_string()))?;
+    Ok((lowered, SanType::DnsName(dns)))
+}
+
+fn write_with_parent(dest: &Path, bytes: &[u8]) -> Result<(), CaError> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dest, bytes)?;
+    Ok(())
+}
+
+fn write_private_key(path: &Path, bytes: &[u8]) -> Result<(), CaError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ca_generates_persists_exports_and_signs_cached_leaf_cert() {
+        let ca_dir = tempfile::tempdir().expect("ca tempdir");
+        let export_dir = tempfile::tempdir().expect("export tempdir");
+
+        let ca1 = CaAuthority::load_or_generate(ca_dir.path()).expect("generate ca");
+        let cert_path = ca_dir.path().join(CA_CERT_FILENAME);
+        let key_path = ca_dir.path().join(CA_KEY_FILENAME);
+        assert!(cert_path.is_file());
+        assert!(key_path.is_file());
+
+        let ca2 = CaAuthority::load_or_generate(ca_dir.path()).expect("reload ca");
+        assert_eq!(ca1.ca_cert_pem(), ca2.ca_cert_pem());
+        assert_eq!(ca1.ca_cert_der(), ca2.ca_cert_der());
+
+        let pem_out = export_dir.path().join("exported.crt");
+        let der_out = export_dir.path().join("exported.der");
+        ca2.export_pem(&pem_out).expect("export pem");
+        ca2.export_der(&der_out).expect("export der");
+        assert_eq!(
+            std::fs::read_to_string(&pem_out).expect("read pem"),
+            ca2.ca_cert_pem()
+        );
+        assert_eq!(std::fs::read(&der_out).expect("read der"), ca2.ca_cert_der());
+
+        let cfg1 = ca2
+            .server_config_for_host("api.example.com")
+            .expect("dns leaf config");
+        let cfg2 = ca2
+            .server_config_for_host("API.Example.COM")
+            .expect("cached dns leaf config");
+        assert!(Arc::ptr_eq(&cfg1, &cfg2));
+        assert_eq!(cfg1.alpn_protocols, vec![b"http/1.1".to_vec()]);
+
+        let ip_cfg = ca2
+            .server_config_for_host("127.0.0.1")
+            .expect("ip leaf config");
+        assert_eq!(ip_cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+
+        let ipv6_cfg = ca2
+            .server_config_for_host("[::1]")
+            .expect("ipv6 leaf config");
+        assert_eq!(ipv6_cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+}
