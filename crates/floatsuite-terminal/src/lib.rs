@@ -94,8 +94,8 @@ pub enum TerminalError {
 /// Headless interactive PTY terminal session.
 ///
 /// All PTY handles are synchronized behind mutexes so `TerminalSession` is
-/// `Send + Sync`. Dropping the session closes the PTY handles, terminates any
-/// still-running child process, and waits for the reader thread to exit.
+/// `Send + Sync`. Dropping the session terminates any still-running child
+/// process, closes the PTY handles, and waits for the reader thread to exit.
 pub struct TerminalSession {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
@@ -289,6 +289,17 @@ impl TerminalSession {
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
+        // Terminate and reap the child before dropping `writer`: on Unix,
+        // `portable-pty`'s `UnixMasterWriter::drop` writes `\n` + `VEOF`, which
+        // would execute any partial unsubmitted command at a live shell prompt.
+        if let Some(mut child) = self
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            terminate_and_reap(&mut *child);
+        }
         drop(
             self.writer
                 .lock()
@@ -301,14 +312,6 @@ impl Drop for TerminalSession {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take(),
         );
-        if let Some(mut child) = self
-            .child
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            terminate_and_reap(&mut *child);
-        }
         if let Some(reader) = self
             .reader
             .lock()
@@ -655,6 +658,61 @@ mod tests {
             start.elapsed() < Duration::from_secs(3),
             "Drop took too long: {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn drop_does_not_submit_partial_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sentinel = dir.path().join("must-not-exist");
+        let session = TerminalSession::spawn(
+            TerminalConfig {
+                cwd: dir.path().to_path_buf(),
+                rows: 10,
+                cols: 120,
+                shell: test_shell(),
+                ..TerminalConfig::default()
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn shell");
+
+        // Ignore SIGHUP so portable-pty's UnixMasterWriter::drop (which writes "\n" + VEOF)
+        // deterministically executes any unsubmitted line if writer is dropped before child dies.
+        #[cfg(unix)]
+        {
+            session
+                .write_bytes(b"trap '' HUP\n")
+                .expect("ignore SIGHUP in test shell");
+            let ready_deadline = Instant::now() + Duration::from_secs(2);
+            while !session.plain_text().contains("trap '' HUP") {
+                assert!(Instant::now() < ready_deadline, "timed out waiting for trap");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let partial = format!("touch '{}'", sentinel.display());
+        session
+            .write_bytes(partial.as_bytes())
+            .expect("write partial command");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !session.plain_text().contains("must-not-exist") {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for partial command echo; screen was:\n{}",
+                session.plain_text()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(session);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            !sentinel.exists(),
+            "Drop unexpectedly submitted partial command and created {}",
+            sentinel.display()
         );
     }
 }
