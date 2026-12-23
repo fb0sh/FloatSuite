@@ -291,7 +291,7 @@ impl HistoryStore {
             sql.push_str(" WHERE ");
             sql.push_str(&clauses.join(" AND "));
         }
-        sql.push_str(" ORDER BY id ASC");
+        sql.push_str(" ORDER BY id DESC");
 
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         check_cancelled(cancel)?;
@@ -600,19 +600,19 @@ mod tests {
             .query_summaries(&HistoryFilter::default(), None)
             .expect("query summaries");
         assert_eq!(summaries.len(), 2);
-        assert_eq!(summaries[0].id, id1);
-        assert_eq!(summaries[0].host, "auth.example.com");
-        assert_eq!(summaries[0].method, "POST");
-        assert_eq!(summaries[0].response_len, first_resp.len());
-        assert_eq!(summaries[1].id, id2);
-        assert!(summaries[1].edited);
-        assert_eq!(summaries[1].response_len, second_resp.len());
+        assert_eq!(summaries[0].id, id2);
+        assert!(summaries[0].edited);
+        assert_eq!(summaries[0].response_len, second_resp.len());
+        assert_eq!(summaries[1].id, id1);
+        assert_eq!(summaries[1].host, "auth.example.com");
+        assert_eq!(summaries[1].method, "POST");
+        assert_eq!(summaries[1].response_len, first_resp.len());
 
         let detail1 = reopened
             .get_detail(id1)
             .expect("get_detail")
             .expect("row exists");
-        assert_eq!(detail1.summary, summaries[0]);
+        assert_eq!(detail1.summary, summaries[1]);
         assert_eq!(detail1.request_raw, first_req);
         assert_eq!(detail1.response_raw, first_resp);
         assert_eq!(detail1.response_content_encoding, None);
@@ -950,6 +950,7 @@ mod tests {
             )
             .expect("query POST");
         assert_eq!(post_hits.len(), 2);
+        assert!(post_hits[0].id > post_hits[1].id, "expected newest-first ordering");
 
         let four_xx = store
             .query_summaries(

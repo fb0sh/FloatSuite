@@ -89,9 +89,10 @@ pub fn show_repeater_view(
                     edited = true;
                 }
 
+                let port_placeholder = if scheme_val == "http" { "80" } else { "443" };
                 if ui
                     .text_input(&mut rep.port)
-                    .placeholder("443")
+                    .placeholder(port_placeholder)
                     .mono()
                     .small()
                     .w(66)

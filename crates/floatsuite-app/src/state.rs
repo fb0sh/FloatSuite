@@ -79,6 +79,7 @@ pub struct FileTabState {
     pub content: String,
     pub saved_content: String,
     pub error: Option<String>,
+    pub load_failed: bool,
 }
 
 /// Recorded response entry in a Repeater tab's session history.
@@ -239,21 +240,55 @@ impl RepeaterTabState {
         }
     }
 
+    /// Parses and validates `self.port` against `self.scheme`.
+    ///
+    /// Empty input defaults to `80` for `http` and `443` for `https`; non-empty invalid
+    /// values (`"0"`, non-digits, `> 65535`) return an error instead of falling back.
+    pub fn parse_port(&self) -> Result<u16, String> {
+        let trimmed = self.port.trim();
+        if trimmed.is_empty() {
+            return Ok(if self.scheme.eq_ignore_ascii_case("http") {
+                80
+            } else {
+                443
+            });
+        }
+        let port = trimmed
+            .parse::<u16>()
+            .map_err(|_| format!("无效端口号: {trimmed}（请输入 1-65535）"))?;
+        if port == 0 {
+            return Err("无效端口号: 0（请输入 1-65535）".to_owned());
+        }
+        Ok(port)
+    }
+
+    /// Validates scheme, host, and port editor fields and returns the target endpoint.
+    pub fn validated_target(&self) -> Result<TargetEndpoint, String> {
+        let scheme = self.scheme.trim().to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return Err(format!("不支持的协议: {scheme}"));
+        }
+        let host = self.host.trim();
+        if host.is_empty() {
+            return Err("目标 Host 不能为空".to_owned());
+        }
+        let port = self.parse_port()?;
+        Ok(TargetEndpoint {
+            scheme,
+            host: host.to_owned(),
+            port,
+        })
+    }
+
     /// Returns the normalized target endpoint from current editor fields.
     pub fn current_target(&self) -> TargetEndpoint {
-        let port = self
-            .port
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p > 0)
-            .unwrap_or_else(|| {
-                if self.scheme.eq_ignore_ascii_case("http") {
-                    80
-                } else {
-                    443
-                }
-            });
+        let port = self.parse_port().unwrap_or_else(|_| {
+            if self.scheme.eq_ignore_ascii_case("http") {
+                80
+            } else {
+                443
+            }
+        });
         TargetEndpoint {
             scheme: self.scheme.trim().to_ascii_lowercase(),
             host: self.host.trim().to_owned(),
@@ -562,11 +597,10 @@ impl FloatSuiteApp {
     /// and ensures the default `History` tab exists.
     pub fn open_workspace(&mut self, root: PathBuf) -> Result<(), String> {
         let ws = Workspace::open(root.clone()).map_err(|err| format!("打开工作区失败: {err}"))?;
-        self.backend.open_workspace_store(&ws)?;
-
         let tree = ws
             .scan_tree()
             .map_err(|err| format!("扫描文件树失败: {err}"))?;
+        self.backend.open_workspace_store(&ws)?;
         let mut expanded = BTreeSet::new();
         for node in &tree {
             if node.is_dir && node.name.eq_ignore_ascii_case("repeater") {
@@ -582,6 +616,8 @@ impl FloatSuiteApp {
         self.proxy.bound_addr = None;
         self.proxy.listen_addr_input = ws.config.listen_addr.clone();
         self.proxy.intercept_enabled = ws.config.intercept_on_start;
+        self.backend
+            .set_intercept_enabled(self.proxy.intercept_enabled);
         self.proxy.strict_upstream_tls = ws.config.strict_upstream_tls;
         self.proxy.queue.clear();
         self.proxy.clear_editor();
@@ -691,9 +727,9 @@ impl FloatSuiteApp {
             return;
         }
         let title = file_label(&path);
-        let (content, error) = match fs::read_to_string(&path) {
-            Ok(text) => (text, None),
-            Err(err) => (String::new(), Some(format!("读取文件失败: {err}"))),
+        let (content, error, load_failed) = match fs::read_to_string(&path) {
+            Ok(text) => (text, None, false),
+            Err(err) => (String::new(), Some(format!("读取文件失败: {err}")), true),
         };
         let id = self.alloc_tab_id();
         self.files.insert(
@@ -703,6 +739,7 @@ impl FloatSuiteApp {
                 saved_content: content.clone(),
                 content,
                 error,
+                load_failed,
             },
         );
         self.tabs.push(TabEntry {
@@ -848,19 +885,28 @@ impl FloatSuiteApp {
         match kind {
             TabKind::File(id) => {
                 let mut saved_label = None;
+                let mut blocked_msg = None;
                 if let Some(file) = self.files.get_mut(&id) {
-                    match fs::write(&file.path, &file.content) {
-                        Ok(()) => {
-                            file.saved_content = file.content.clone();
-                            file.error = None;
-                            saved_label = Some(file_label(&file.path));
-                        }
-                        Err(err) => {
-                            file.error = Some(format!("保存失败: {err}"));
+                    if file.load_failed {
+                        let msg = "当前文件读取失败，已阻止保存以避免覆盖原文件".to_owned();
+                        file.error = Some(msg.clone());
+                        blocked_msg = Some(msg);
+                    } else {
+                        match fs::write(&file.path, &file.content) {
+                            Ok(()) => {
+                                file.saved_content = file.content.clone();
+                                file.error = None;
+                                saved_label = Some(file_label(&file.path));
+                            }
+                            Err(err) => {
+                                file.error = Some(format!("保存失败: {err}"));
+                            }
                         }
                     }
                 }
-                if let Some(label) = saved_label {
+                if let Some(msg) = blocked_msg {
+                    self.status_message = Some(msg);
+                } else if let Some(label) = saved_label {
                     self.set_tab_dirty(active_id, false);
                     self.status_message = Some(format!("已保存 {label}"));
                 }
@@ -1299,19 +1345,19 @@ impl FloatSuiteApp {
                 rep.error = Some("当前 .http 文件解析失败，请先修复后再发送".to_owned());
                 return;
             }
-            if rep.host.trim().is_empty() {
-                rep.error = Some("目标 Host 不能为空".to_owned());
-                return;
-            }
-            let doc = rep.to_doc();
-            if doc.target.scheme != "http" && doc.target.scheme != "https" {
-                rep.error = Some(format!("不支持的协议: {}", doc.target.scheme));
-                return;
-            }
+            let target = match rep.validated_target() {
+                Ok(t) => t,
+                Err(msg) => {
+                    rep.error = Some(msg);
+                    return;
+                }
+            };
+            let mut doc = rep.to_doc();
+            doc.target = target.clone();
             let method = extract_request_method(&doc.head_text);
             let raw_wire = doc.to_wire_bytes();
             rep.error = None;
-            (doc.target, raw_wire, method)
+            (target, raw_wire, method)
         };
         let send_id = self.backend.send_repeater(
             rep_id,
@@ -1982,5 +2028,95 @@ mod tests {
         let serialized = serialize_http_file(&updated_doc);
         rep.mark_saved(&updated_doc, serialized);
         assert!(!rep.compute_dirty());
+    }
+
+    #[test]
+    fn unreadable_file_tab_sets_load_failed_and_blocks_overwrite() {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let bin_path = dir.path().join("binary.dat");
+        let original = vec![0xFF, 0xFE, 0x00, 0x80];
+        fs::write(&bin_path, &original).expect("write non-utf8 file");
+
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+        app.open_file_tab(bin_path.clone());
+        let active_id = app.active_tab_id.expect("active tab");
+        let file_id = match app.tabs.iter().find(|t| t.id == active_id).unwrap().kind {
+            TabKind::File(id) => id,
+            other => panic!("expected file tab, got {other:?}"),
+        };
+        let file = app.files.get_mut(&file_id).expect("file tab state");
+        assert!(file.load_failed);
+        assert!(file.error.is_some());
+        file.content = "corrupted overwrite".to_owned();
+
+        app.save_active_tab();
+        assert_eq!(fs::read(&bin_path).expect("read original"), original);
+        assert!(app.files.get(&file_id).expect("file state").error.is_some());
+    }
+
+    #[test]
+    fn repeater_rejects_invalid_ports_and_defaults_empty_port() {
+        let mut app = FloatSuiteApp::new_headless_for_test(None);
+        app.new_repeater_tab();
+        let rep_id = *app.repeaters.keys().next().expect("repeater id");
+
+        for bad_port in ["0", "abc", "99999"] {
+            let rep = app.repeaters.get_mut(&rep_id).expect("rep");
+            rep.port = bad_port.to_owned();
+            rep.error = None;
+            app.send_repeater_tab(rep_id);
+            let rep = app.repeaters.get(&rep_id).expect("rep");
+            assert!(!rep.sending, "invalid port {bad_port:?} must not send");
+            assert_eq!(rep.active_send_id, 0);
+            assert!(
+                rep.error.as_deref().is_some_and(|e| e.contains("无效端口号")),
+                "expected clear error for port {bad_port:?}, got {:?}",
+                rep.error
+            );
+        }
+
+        let rep = app.repeaters.get_mut(&rep_id).expect("rep");
+        rep.port = "   ".to_owned();
+        rep.scheme = "http".to_owned();
+        assert_eq!(rep.validated_target().expect("http default").port, 80);
+        rep.scheme = "https".to_owned();
+        assert_eq!(rep.validated_target().expect("https default").port, 443);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_workspace_scan_failure_preserves_existing_workspace_and_store() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let good_dir = tempfile::tempdir().expect("good workspace");
+        let bad_dir = tempfile::tempdir().expect("bad workspace");
+        let unreadable = bad_dir.path().join("locked");
+        fs::create_dir(&unreadable).expect("create locked dir");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        let is_unreadable = fs::read_dir(&unreadable).is_err();
+        if !is_unreadable {
+            let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755));
+            return;
+        }
+
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(good_dir.path().to_path_buf()));
+        let orig_root = app.workspace.as_ref().expect("orig ws").root.clone();
+        let orig_store = app.backend.history_store().expect("orig store");
+        app.backend.set_intercept_enabled(true);
+
+        let err = app
+            .open_workspace(bad_dir.path().to_path_buf())
+            .expect_err("open_workspace should fail when scan_tree fails");
+        assert!(err.contains("扫描文件树失败"), "unexpected error: {err}");
+        assert_eq!(
+            app.workspace.as_ref().expect("ws preserved").root,
+            orig_root
+        );
+        let after_store = app.backend.history_store().expect("store preserved");
+        assert!(std::sync::Arc::ptr_eq(&orig_store, &after_store));
+
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755));
     }
 }

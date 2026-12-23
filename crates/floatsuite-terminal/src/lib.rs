@@ -4,14 +4,27 @@ use std::io::{ErrorKind, Read, Write};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use thiserror::Error;
 
 const DEFAULT_SCROLLBACK: usize = 2000;
 const READ_BUFFER_BYTES: usize = 8192;
+const READER_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+struct ReaderDoneSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for ReaderDoneSignal {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *done = true;
+        cvar.notify_all();
+    }
+}
 
 /// Configuration used to spawn a [`TerminalSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +114,7 @@ pub struct TerminalSession {
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
     reader: Mutex<Option<JoinHandle<()>>>,
+    reader_done: Arc<(Mutex<bool>, Condvar)>,
     parser: Arc<Mutex<vt100::Parser>>,
     exited: Arc<AtomicBool>,
 }
@@ -160,12 +174,15 @@ impl TerminalSession {
             cfg.scrollback,
         )));
         let exited = Arc::new(AtomicBool::new(false));
+        let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
 
         let reader_parser = Arc::clone(&parser);
         let reader_exited = Arc::clone(&exited);
+        let reader_done_tx = Arc::clone(&reader_done);
         let reader_handle = match std::thread::Builder::new()
             .name("floatsuite-pty-reader".to_owned())
             .spawn(move || {
+                let _done_guard = ReaderDoneSignal(reader_done_tx);
                 let mut buf = [0u8; READ_BUFFER_BYTES];
                 loop {
                     match reader.read(&mut buf) {
@@ -199,6 +216,7 @@ impl TerminalSession {
             writer: Mutex::new(Some(writer)),
             child: Mutex::new(Some(child)),
             reader: Mutex::new(Some(reader_handle)),
+            reader_done,
             parser,
             exited,
         })
@@ -318,7 +336,16 @@ impl Drop for TerminalSession {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
-            let _ = reader.join();
+            let (lock, cvar) = &*self.reader_done;
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, READER_JOIN_TIMEOUT, |done| !*done)
+                .unwrap_or_else(PoisonError::into_inner);
+            if *guard {
+                drop(guard);
+                let _ = reader.join();
+            }
+            // Otherwise detach so Drop returns promptly when a grandchild holds the slave fd.
         }
     }
 }
@@ -713,6 +740,44 @@ mod tests {
             !sentinel.exists(),
             "Drop unexpectedly submitted partial command and created {}",
             sentinel.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_does_not_hang_on_detached_grandchild() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = TerminalSession::spawn(
+            TerminalConfig {
+                cwd: dir.path().to_path_buf(),
+                rows: 10,
+                cols: 80,
+                shell: test_shell(),
+                ..TerminalConfig::default()
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn shell");
+
+        session
+            .write_bytes(b"(sleep 2) & echo GRANDCHILD_STARTED\n")
+            .expect("spawn detached grandchild");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !session.plain_text().contains("GRANDCHILD_STARTED") {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for grandchild marker; screen was:\n{}",
+                session.plain_text()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let start = Instant::now();
+        drop(session);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "Drop blocked waiting for detached grandchild: {:?}",
+            start.elapsed()
         );
     }
 }

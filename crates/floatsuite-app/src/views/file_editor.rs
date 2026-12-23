@@ -13,7 +13,7 @@ pub fn show_file_editor(
     let t = ui.theme();
     let mut dirty_update: Option<bool> = None;
     let mut save_clicked = false;
-    let dirty = file.content != file.saved_content;
+    let dirty = !file.load_failed && file.content != file.saved_content;
 
     ui.column().fill().bg(t.background).children(|ui| {
         ui.row()
@@ -37,7 +37,7 @@ pub fn show_file_editor(
                     .icon(IconName::Save)
                     .small()
                     .outline()
-                    .disabled(!dirty)
+                    .disabled(file.load_failed || !dirty)
                     .clicked()
                 {
                     save_clicked = true;
@@ -45,24 +45,36 @@ pub fn show_file_editor(
             });
         ui.separator();
 
-        if let Some(err) = &file.error {
-            ui.row().w_fill().px(12).py(6).children(|ui| {
-                ui.text(format_args!("{err}")).text_sm().text_color(t.danger);
+        if file.load_failed {
+            let msg = file
+                .error
+                .as_deref()
+                .unwrap_or("文件读取失败，已阻止编辑与保存以避免覆盖原文件");
+            ui.column().w_fill().h_fill().p(12).children(|ui| {
+                ui.alert(format_args!("{msg}"))
+                    .title("无法读取文件")
+                    .danger();
+            });
+        } else {
+            if let Some(err) = &file.error {
+                ui.row().w_fill().px(12).py(6).children(|ui| {
+                    ui.text(format_args!("{err}")).text_sm().text_color(t.danger);
+                });
+            }
+
+            ui.column().w_fill().h_fill().p(8).children(|ui| {
+                let resp = ui
+                    .textarea(&mut file.content)
+                    .mono()
+                    .no_wrap()
+                    .w_fill()
+                    .h_fill()
+                    .aria_label(format_args!("文件内容 {title}"));
+                if resp.changed() {
+                    dirty_update = Some(file.content != file.saved_content);
+                }
             });
         }
-
-        ui.column().w_fill().h_fill().p(8).children(|ui| {
-            let resp = ui
-                .textarea(&mut file.content)
-                .mono()
-                .no_wrap()
-                .w_fill()
-                .h_fill()
-                .aria_label(format_args!("文件内容 {title}"));
-            if resp.changed() {
-                dirty_update = Some(file.content != file.saved_content);
-            }
-        });
     });
 
     (dirty_update, save_clicked)

@@ -238,6 +238,8 @@ fn history_filter_inspect_and_send_to_repeater_creates_http_file() {
     pump_until(&mut h, Duration::from_secs(5), |h| {
         h.app.history.rows.len() == 2 && h.app.history.total_count == 2
     });
+    assert_eq!(h.app.history.rows[0].path, "/assets/logo.png");
+    assert_eq!(h.app.history.rows[1].path, "/v1/login");
 
     assert!(h.find(Role::Label, "/v1/login").is_some());
     assert!(h.find(Role::Label, "/assets/logo.png").is_some());
@@ -609,4 +611,62 @@ fn repeater_sends_request_to_local_mock_server_and_steps_session_history() {
     let saved = fs::read_to_string(&http_path).expect("read updated .http");
     assert!(saved.contains("GET /step-updated HTTP/1.1"));
     assert!(saved.contains("X-Saved: yes"));
+}
+
+#[test]
+fn unreadable_file_shows_banner_and_repeater_rejects_invalid_port_in_ui() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let bin_path = dir.path().join("raw.bin");
+    let original = vec![0xFF, 0xFE, 0x00, 0x80];
+    fs::write(&bin_path, &original).expect("write binary file");
+
+    let repeater_dir = dir.path().join("repeater");
+    fs::create_dir_all(&repeater_dir).expect("create repeater dir");
+    let http_path = repeater_dir.join("bad-port.http");
+    fs::write(
+        &http_path,
+        "# @target https://api.example.com:443\n# @auto-content-length true\nGET / HTTP/1.1\nHost: api.example.com\n\n",
+    )
+    .expect("write http file");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) Unreadable/non-UTF-8 file shows danger alert banner and omits editable textarea.
+    h.click(Role::TreeItem, "raw.bin");
+    assert!(h.find(Role::MultilineTextInput, "文件内容 raw.bin").is_none());
+    assert!(
+        h.all(Role::Alert)
+            .iter()
+            .any(|el| el.name().is_some_and(|n| n.contains("无法读取文件")))
+    );
+    let file_state = h.app.files.values().next().expect("file tab state");
+    assert!(file_state.load_failed);
+    assert!(
+        file_state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("读取文件失败"))
+    );
+    h.shortcut(Shortcut::command('s'));
+    assert_eq!(fs::read(&bin_path).expect("read raw.bin"), original);
+
+    // 2) Repeater refuses to send when port input is invalid ("abc").
+    h.click(Role::TreeItem, "bad-port.http");
+    h.click(Role::TextInput, "目标 Port");
+    h.shortcut(Shortcut::command('a'));
+    h.type_text("abc");
+    h.click(Role::Button, "发送");
+    assert!(!h.all(Role::Alert).is_empty());
+    let rep_state = h.app.repeaters.values().next().expect("repeater state");
+    assert!(!rep_state.sending);
+    assert_eq!(rep_state.active_send_id, 0);
+    assert!(
+        rep_state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("无效端口号"))
+    );
 }

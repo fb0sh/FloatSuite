@@ -201,6 +201,7 @@ impl BackendBridge {
     /// Stops any active proxy, cancels in-flight jobs, and drops the current store.
     pub fn close_workspace(&mut self) {
         self.stop_proxy();
+        self.desired_intercept = false;
         self.history_cancel.store(true, Ordering::Release);
         for (_, (_, cancel_tx)) in self.repeater_cancels.drain() {
             let _ = cancel_tx.send(true);
@@ -634,5 +635,48 @@ mod tests {
             event: ProxyEvent::Stopped,
         });
         assert!(bridge.drain_events().is_empty());
+    }
+
+    #[test]
+    fn close_workspace_resets_desired_intercept() {
+        let cfg_dir = tempfile::tempdir().expect("temp config dir");
+        let ws1_dir = tempfile::tempdir().expect("temp ws1 dir");
+        let ws2_dir = tempfile::tempdir().expect("temp ws2 dir");
+        let ws1 = Workspace::open(ws1_dir.path().to_path_buf()).expect("open ws1");
+        let ws2 = Workspace::open(ws2_dir.path().to_path_buf()).expect("open ws2");
+
+        let mut bridge = BackendBridge::new(cfg_dir.path().to_path_buf());
+        bridge.open_workspace_store(&ws1).expect("open store 1");
+        bridge.set_intercept_enabled(true);
+        assert!(bridge.desired_intercept);
+
+        bridge.close_workspace();
+        assert!(!bridge.desired_intercept);
+
+        bridge.set_intercept_enabled(true);
+        assert!(bridge.desired_intercept);
+        bridge.open_workspace_store(&ws2).expect("open store 2");
+        assert!(!bridge.desired_intercept);
+
+        bridge
+            .start_proxy(ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                strict_upstream_tls: false,
+            })
+            .expect("start proxy");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while bridge.proxy_handle.is_none() {
+            assert!(Instant::now() < deadline, "timed out waiting for proxy start");
+            let _ = bridge.drain_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let handle_intercept = bridge
+            .proxy_handle
+            .as_ref()
+            .expect("proxy handle")
+            .intercept
+            .clone();
+        assert!(!handle_intercept.is_enabled());
+        bridge.close_workspace();
     }
 }

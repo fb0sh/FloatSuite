@@ -440,13 +440,30 @@ where
             req_edited,
             req_truncated,
             started,
+            resp,
         ) = match client_body {
             ClientBody::OversizedStreamed {
                 captured_prefix,
-                upstream,
+                mut upstream,
                 started,
             } => {
                 let req_raw = build_capped_raw_message(&forward_head, &captured_prefix);
+                let resp = match forward_and_capture_response(
+                    &mut upstream.reader,
+                    client.get_mut(),
+                    &req_head.parsed.method,
+                )
+                .await
+                {
+                    Ok(resp) => resp,
+                    Err((err, head_sent)) => {
+                        if !head_sent {
+                            let _ =
+                                write_simple_response(client.get_mut(), "502 Bad Gateway").await;
+                        }
+                        return Err(err);
+                    }
+                };
                 (
                     upstream,
                     req_head.parsed.method.clone(),
@@ -456,6 +473,7 @@ where
                     false,
                     true,
                     started,
+                    resp,
                 )
             }
             ClientBody::Buffered {
@@ -548,7 +566,7 @@ where
                     }
                 };
 
-                let mut upstream = match take_or_connect_upstream(
+                let (mut upstream, mut reused) = match take_or_connect_upstream(
                     &mut upstream_slot,
                     &target,
                     &ctx.upstream_tls,
@@ -562,9 +580,47 @@ where
                     }
                 };
 
-                let started = Instant::now();
-                upstream.reader.get_mut().write_all(&wire_to_send).await?;
-                upstream.reader.get_mut().flush().await?;
+                let mut started = Instant::now();
+                let resp = loop {
+                    let write_res = async {
+                        upstream.reader.get_mut().write_all(&wire_to_send).await?;
+                        upstream.reader.get_mut().flush().await
+                    }
+                    .await;
+                    let (err, head_sent) = match write_res {
+                        Ok(()) => match forward_and_capture_response(
+                            &mut upstream.reader,
+                            client.get_mut(),
+                            &method,
+                        )
+                        .await
+                        {
+                            Ok(resp) => break resp,
+                            Err(pair) => pair,
+                        },
+                        Err(io_err) => (ConnError::Io(io_err), false),
+                    };
+
+                    if reused && !head_sent {
+                        drop(upstream);
+                        reused = false;
+                        upstream = match connect_upstream(&target, &ctx.upstream_tls).await {
+                            Ok(conn) => conn,
+                            Err(connect_err) => {
+                                let _ = write_simple_response(client.get_mut(), "502 Bad Gateway")
+                                    .await;
+                                return Err(connect_err);
+                            }
+                        };
+                        started = Instant::now();
+                        continue;
+                    }
+
+                    if !head_sent {
+                        let _ = write_simple_response(client.get_mut(), "502 Bad Gateway").await;
+                    }
+                    return Err(err);
+                };
                 let req_raw_history = separate_history_raw.unwrap_or(wire_to_send);
                 (
                     upstream,
@@ -575,23 +631,8 @@ where
                     edited,
                     false,
                     started,
+                    resp,
                 )
-            }
-        };
-
-        let resp = match forward_and_capture_response(
-            &mut upstream.reader,
-            client.get_mut(),
-            &effective_method,
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err((err, head_sent)) => {
-                if !head_sent {
-                    let _ = write_simple_response(client.get_mut(), "502 Bad Gateway").await;
-                }
-                return Err(err);
             }
         };
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -751,7 +792,7 @@ where
     };
 
     if content_length > MAX_CAPTURE_BODY_BYTES {
-        let mut upstream =
+        let (mut upstream, _) =
             take_or_connect_upstream(upstream_slot, target, &ctx.upstream_tls).await?;
         let started = Instant::now();
         upstream.reader.get_mut().write_all(forward_head).await?;
@@ -815,7 +856,7 @@ where
             .checked_add(chunk_size)
             .is_none_or(|total| total > MAX_CAPTURE_BODY_BYTES);
         if exceeds {
-            let mut upstream =
+            let (mut upstream, _) =
                 take_or_connect_upstream(upstream_slot, target, upstream_tls).await?;
             let started = Instant::now();
             upstream.reader.get_mut().write_all(forward_head).await?;
@@ -1067,13 +1108,21 @@ async fn take_or_connect_upstream(
     slot: &mut Option<UpstreamConn>,
     target: &TargetEndpoint,
     upstream_tls: &Arc<ClientConfig>,
-) -> Result<UpstreamConn, ConnError> {
+) -> Result<(UpstreamConn, bool), ConnError> {
     if let Some(conn) = slot.take()
         && conn.target == *target
     {
-        return Ok(conn);
+        return Ok((conn, true));
     }
 
+    let conn = connect_upstream(target, upstream_tls).await?;
+    Ok((conn, false))
+}
+
+async fn connect_upstream(
+    target: &TargetEndpoint,
+    upstream_tls: &Arc<ClientConfig>,
+) -> Result<UpstreamConn, ConnError> {
     let host = strip_ipv6_brackets(&target.host);
     let tcp = TcpStream::connect((host, target.port))
         .await

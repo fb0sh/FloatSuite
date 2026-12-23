@@ -296,35 +296,45 @@ async fn plain_http_capture_and_history_persistence() {
             .query_summaries(&HistoryFilter::default(), None)
             .expect("query summaries");
         assert_eq!(summaries.len(), 2);
+        assert!(summaries[0].id > summaries[1].id);
 
-        let s0 = &summaries[0];
-        assert_eq!(s0.scheme, "http");
-        assert_eq!(s0.host, "127.0.0.1");
-        assert_eq!(s0.port, mock_port);
-        assert_eq!(s0.method, "GET");
-        assert_eq!(s0.path, "/items");
-        assert_eq!(s0.query, "a=1&b=2");
-        assert_eq!(s0.status_code, 200);
-        assert!(!s0.tls);
-        assert!(!s0.edited);
-        assert!(!s0.truncated);
+        let s_post = &summaries[0];
+        assert_eq!(s_post.method, "POST");
+        assert_eq!(s_post.path, "/submit");
+        let d_post = env
+            .store
+            .get_detail(s_post.id)
+            .expect("get detail post")
+            .expect("exists");
+        let (_, d_post_req_body) = split_head_and_body(&d_post.request_raw).expect("split req");
+        assert_eq!(d_post_req_body, b"hello=world");
 
-        let d0 = env.store.get_detail(s0.id).expect("get detail 0").expect("exists");
-        let (d0_req_head, _) = split_head_and_body(&d0.request_raw).expect("split d0 req");
+        let s_get = &summaries[1];
+        assert_eq!(s_get.scheme, "http");
+        assert_eq!(s_get.host, "127.0.0.1");
+        assert_eq!(s_get.port, mock_port);
+        assert_eq!(s_get.method, "GET");
+        assert_eq!(s_get.path, "/items");
+        assert_eq!(s_get.query, "a=1&b=2");
+        assert_eq!(s_get.status_code, 200);
+        assert!(!s_get.tls);
+        assert!(!s_get.edited);
+        assert!(!s_get.truncated);
+
+        let d_get = env
+            .store
+            .get_detail(s_get.id)
+            .expect("get detail get")
+            .expect("exists");
+        let (d_get_req_head, _) = split_head_and_body(&d_get.request_raw).expect("split get req");
         assert!(
-            std::str::from_utf8(d0_req_head)
+            std::str::from_utf8(d_get_req_head)
                 .expect("utf8")
                 .contains("X-CaSe-Test:  KeepMe ")
         );
-        let (_, d0_resp_body) = split_head_and_body(&d0.response_raw).expect("split d0 resp");
-        assert_eq!(d0_resp_body, br#"{"kind":"get"}"#);
-
-        let s1 = &summaries[1];
-        assert_eq!(s1.method, "POST");
-        assert_eq!(s1.path, "/submit");
-        let d1 = env.store.get_detail(s1.id).expect("get detail 1").expect("exists");
-        let (_, d1_req_body) = split_head_and_body(&d1.request_raw).expect("split d1 req");
-        assert_eq!(d1_req_body, b"hello=world");
+        let (_, d_get_resp_body) =
+            split_head_and_body(&d_get.response_raw).expect("split get resp");
+        assert_eq!(d_get_resp_body, br#"{"kind":"get"}"#);
 
         env.proxy.stop().await;
         log.wait_for(|ev| matches!(ev, ProxyEvent::Stopped)).await;
@@ -457,19 +467,20 @@ async fn https_connect_mitm_with_dynamic_leaf_cert() {
             .query_summaries(&HistoryFilter::default(), None)
             .expect("query summaries");
         assert_eq!(summaries.len(), 2);
+        assert!(summaries[0].id > summaries[1].id);
         assert!(summaries.iter().all(|s| s.tls && s.scheme == "https"));
-        assert_eq!(summaries[0].host, "localhost");
-        assert_eq!(summaries[0].port, mock_port);
-        assert_eq!(summaries[0].path, "/no-content");
-        assert_eq!(summaries[0].status_code, 204);
-        assert_eq!(summaries[1].path, "/chunked");
-        assert_eq!(summaries[1].status_code, 200);
+        assert_eq!(summaries[0].path, "/chunked");
+        assert_eq!(summaries[0].status_code, 200);
+        assert_eq!(summaries[1].host, "localhost");
+        assert_eq!(summaries[1].port, mock_port);
+        assert_eq!(summaries[1].path, "/no-content");
+        assert_eq!(summaries[1].status_code, 204);
 
-        let d1 = store
-            .get_detail(summaries[1].id)
+        let d_chunked = store
+            .get_detail(summaries[0].id)
             .expect("get detail")
             .expect("exists");
-        let (_, resp_body) = split_head_and_body(&d1.response_raw).expect("split resp");
+        let (_, resp_body) = split_head_and_body(&d_chunked.response_raw).expect("split resp");
         assert_eq!(resp_body, b"hello chunked!");
 
         proxy.stop().await;
@@ -1154,6 +1165,96 @@ async fn intercept_forward_modified_normalizes_lf_headers_with_auto_cl_disabled(
         );
         assert_eq!(received, expected.as_bytes());
 
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retries_once_on_stale_idle_upstream_keep_alive_connection() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let mock_port = listener.local_addr().expect("addr").port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+
+        let server = tokio::spawn(async move {
+            // Connection #1: reply without `Connection: close`, then drop immediately so the
+            // proxy caches a socket that becomes stale while idle.
+            {
+                let (sock, _) = listener.accept().await.expect("accept #1");
+                accepted_srv.fetch_add(1, Ordering::Relaxed);
+                let mut reader = BufReader::new(sock);
+                let (req, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                    .await
+                    .expect("read req #1")
+                    .expect("some req #1");
+                assert_eq!(req.target, "/first");
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\none!")
+                    .await
+                    .expect("write resp #1");
+                reader.get_mut().flush().await.expect("flush resp #1");
+                let mut sock = reader.into_inner();
+                let _ = sock.shutdown().await;
+            }
+
+            // Connection #2: proxy must transparently retry request #2 here.
+            {
+                let (sock, _) = listener.accept().await.expect("accept #2");
+                accepted_srv.fetch_add(1, Ordering::Relaxed);
+                let mut reader = BufReader::new(sock);
+                let (req, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                    .await
+                    .expect("read req #2")
+                    .expect("some req #2");
+                assert_eq!(req.target, "/second");
+                reader
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntwo!",
+                    )
+                    .await
+                    .expect("write resp #2");
+                reader.get_mut().flush().await.expect("flush resp #2");
+            }
+        });
+
+        let env = setup_proxy().await;
+        let sock = TcpStream::connect(env.proxy.listen_addr)
+            .await
+            .expect("connect proxy");
+        let mut client = BufReader::new(sock);
+
+        let r1 = format!(
+            "GET http://127.0.0.1:{mock_port}/first HTTP/1.1\r\nHost: 127.0.0.1:{mock_port}\r\n\r\n"
+        );
+        client.get_mut().write_all(r1.as_bytes()).await.expect("write r1");
+        client.get_mut().flush().await.expect("flush r1");
+        let resp1 = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("read resp1");
+        assert_eq!(resp1.status_code, 200);
+        assert_eq!(resp1.body, b"one!");
+
+        // Give the FIN from upstream connection #1 time to arrive before sending request #2.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let r2 = format!(
+            "GET http://127.0.0.1:{mock_port}/second HTTP/1.1\r\nHost: 127.0.0.1:{mock_port}\r\nConnection: close\r\n\r\n"
+        );
+        client.get_mut().write_all(r2.as_bytes()).await.expect("write r2");
+        client.get_mut().flush().await.expect("flush r2");
+        let resp2 = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("read resp2");
+        assert_eq!(resp2.status_code, 200);
+        assert_eq!(resp2.body, b"two!");
+
+        server.await.expect("server join");
+        assert_eq!(accepted.load(Ordering::Relaxed), 2);
         env.proxy.stop().await;
     })
     .await
