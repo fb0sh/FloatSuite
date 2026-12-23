@@ -277,7 +277,6 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "floatsuite-core",
- "httparse",
  "rustls",
  "tempfile",
  "thiserror",

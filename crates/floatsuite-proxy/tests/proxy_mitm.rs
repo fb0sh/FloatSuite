@@ -899,3 +899,160 @@ async fn non_tls_connect_and_http_101_upgrade_tunnel_transparently() {
     .await
     .expect("test timed out");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_response_streams_intact_and_records_truncated() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let total_len: usize = 11 * 1024 * 1024;
+        let payload: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
+        let server_payload = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let mock_port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            for mode in ["cl", "chunked", "eof"] {
+                let (sock, _) = listener.accept().await.expect("accept");
+                let mut reader = BufReader::new(sock);
+                let (req, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                    .await
+                    .expect("read req")
+                    .expect("some req");
+                assert_eq!(req.target, format!("/download-{mode}"));
+
+                match mode {
+                    "cl" => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\n\
+                             Content-Type: application/octet-stream\r\n\
+                             Content-Length: {total_len}\r\n\
+                             Connection: close\r\n\r\n"
+                        );
+                        reader
+                            .get_mut()
+                            .write_all(head.as_bytes())
+                            .await
+                            .expect("write cl head");
+                        reader
+                            .get_mut()
+                            .write_all(&server_payload)
+                            .await
+                            .expect("write cl body");
+                    }
+                    "chunked" => {
+                        let head = concat!(
+                            "HTTP/1.1 200 OK\r\n",
+                            "Content-Type: application/octet-stream\r\n",
+                            "Transfer-Encoding: chunked\r\n",
+                            "Connection: close\r\n\r\n",
+                        );
+                        reader
+                            .get_mut()
+                            .write_all(head.as_bytes())
+                            .await
+                            .expect("write chunked head");
+                        let c1 = &server_payload[..6 * 1024 * 1024];
+                        let c2 = &server_payload[6 * 1024 * 1024..];
+                        for chunk in [c1, c2] {
+                            reader
+                                .get_mut()
+                                .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                                .await
+                                .expect("write chunk len");
+                            reader
+                                .get_mut()
+                                .write_all(chunk)
+                                .await
+                                .expect("write chunk body");
+                            reader
+                                .get_mut()
+                                .write_all(b"\r\n")
+                                .await
+                                .expect("write chunk crlf");
+                        }
+                        reader
+                            .get_mut()
+                            .write_all(b"0\r\n\r\n")
+                            .await
+                            .expect("write end chunk");
+                    }
+                    "eof" => {
+                        let head = concat!(
+                            "HTTP/1.1 200 OK\r\n",
+                            "Content-Type: application/octet-stream\r\n",
+                            "Connection: close\r\n\r\n",
+                        );
+                        reader
+                            .get_mut()
+                            .write_all(head.as_bytes())
+                            .await
+                            .expect("write eof head");
+                        reader
+                            .get_mut()
+                            .write_all(&server_payload)
+                            .await
+                            .expect("write eof body");
+                    }
+                    _ => unreachable!(),
+                }
+                reader.get_mut().flush().await.expect("flush resp");
+            }
+        });
+
+        let env = setup_proxy().await;
+
+        for (mode, expect_chunked) in [("cl", false), ("chunked", true), ("eof", false)] {
+            let sock = TcpStream::connect(env.proxy.listen_addr)
+                .await
+                .expect("connect proxy");
+            let mut reader = BufReader::new(sock);
+            let req = format!(
+                "GET http://127.0.0.1:{mock_port}/download-{mode} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{mock_port}\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            reader
+                .get_mut()
+                .write_all(req.as_bytes())
+                .await
+                .expect("write req");
+            reader.get_mut().flush().await.expect("flush req");
+
+            let resp = read_raw_response(&mut reader, "GET", total_len + 1024)
+                .await
+                .expect("read full oversized response");
+            assert_eq!(resp.status_code, 200, "mode {mode}");
+            assert!(!resp.truncated, "mode {mode} client response must not truncate");
+            assert_eq!(resp.is_chunked, expect_chunked, "mode {mode}");
+            assert_eq!(resp.body.len(), total_len, "mode {mode} length mismatch");
+            assert_eq!(resp.body, payload, "mode {mode} payload corrupted");
+        }
+
+        server.await.expect("server join");
+
+        let mut log = EventLog::new(env.events);
+        log.wait_count(3, |ev| matches!(ev, ProxyEvent::HistoryAdded(_)))
+            .await;
+
+        let summaries = env
+            .store
+            .query_summaries(&HistoryFilter::default(), None)
+            .expect("query summaries");
+        assert_eq!(summaries.len(), 3);
+        assert!(summaries.iter().all(|s| s.truncated));
+        for summary in &summaries {
+            let detail = env
+                .store
+                .get_detail(summary.id)
+                .expect("get detail")
+                .expect("detail exists");
+            assert!(detail.response_raw.len() <= MAX_CAPTURE_BODY_BYTES);
+            let (_, stored_body) = split_head_and_body(&detail.response_raw).expect("split resp");
+            assert_eq!(stored_body, &payload[..stored_body.len()]);
+        }
+
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("test timed out");
+}

@@ -15,11 +15,11 @@ pub const MAX_CAPTURE_BODY_BYTES: usize = 10 * 1024 * 1024;
 /// Default inline editable UTF-8 body threshold (512 KiB) for UI text editors.
 pub const MAX_INLINE_EDIT_BYTES: usize = 512 * 1024;
 
-const MAX_HEADER_BYTES: usize = 128 * 1024;
-const MAX_CHUNK_SIZE_LINE_BYTES: usize = 8 * 1024;
+pub const MAX_HEADER_BYTES: usize = 128 * 1024;
+pub const MAX_CHUNK_SIZE_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADERS: usize = 1024;
 const INITIAL_HEADERS: usize = 64;
-const MAX_INTERIM_RESPONSES: usize = 8;
+pub const MAX_INTERIM_RESPONSES: usize = 8;
 const MAX_DECOMPRESS_BYTES: usize = 32 * 1024 * 1024;
 const DRAIN_BUF_SIZE: usize = 16 * 1024;
 
@@ -88,19 +88,44 @@ pub enum WireError {
     InvalidChunkedEncoding(String),
 }
 
-struct FramingHeaders {
-    host_header: Option<String>,
-    content_length: Option<usize>,
-    content_type: Option<String>,
-    content_encoding: Option<String>,
-    has_transfer_encoding: bool,
-    is_chunked: bool,
-    has_conn_close: bool,
-    has_conn_keep_alive: bool,
+/// Parsed HTTP/1.1 framing headers extracted without mutating raw header bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FramingHeaders {
+    pub host_header: Option<String>,
+    pub content_length: Option<usize>,
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub has_transfer_encoding: bool,
+    pub is_chunked: bool,
+    pub has_conn_close: bool,
+    pub has_conn_keep_alive: bool,
+}
+
+/// Parsed HTTP/1.1 request head metadata produced by [`parse_request_head`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRequestHead {
+    pub method: String,
+    pub target: String,
+    pub minor_version: u8,
+    pub framing: FramingHeaders,
+    pub keep_alive: bool,
+}
+
+/// Parsed HTTP/1.1 response head metadata produced by [`parse_response_head`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedResponseHead {
+    pub status_code: u16,
+    pub reason: String,
+    pub minor_version: u8,
+    pub framing: FramingHeaders,
+    pub keep_alive: bool,
+    pub is_upgrade_101: bool,
+    pub no_body: bool,
 }
 
 impl FramingHeaders {
-    fn from_httparse(headers: &[httparse::Header<'_>]) -> Result<Self, WireError> {
+    /// Parses HTTP/1.1 framing headers from `httparse` output, validating `Content-Length`.
+    pub fn from_httparse(headers: &[httparse::Header<'_>]) -> Result<Self, WireError> {
         let mut host_header = None;
         let mut content_length: Option<usize> = None;
         let mut content_type = None;
@@ -190,7 +215,8 @@ impl FramingHeaders {
         })
     }
 
-    fn compute_keep_alive(&self, minor_version: u8) -> bool {
+    /// Computes whether the connection stays alive according to HTTP version and `Connection`.
+    pub fn compute_keep_alive(&self, minor_version: u8) -> bool {
         if minor_version >= 1 {
             !self.has_conn_close
         } else {
@@ -224,7 +250,12 @@ fn find_header_end(buf: &[u8], start: usize) -> Option<(usize, usize)> {
     None
 }
 
-async fn read_head_bytes<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u8>>, WireError> {
+/// Reads raw HTTP header bytes (without trailing blank line), capped at [`MAX_HEADER_BYTES`].
+///
+/// Returns `Ok(None)` on clean EOF before any header bytes are read.
+pub async fn read_head_bytes<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<Vec<u8>>, WireError> {
     let mut buf = Vec::new();
     let max_total = MAX_HEADER_BYTES + 4;
 
@@ -261,7 +292,7 @@ async fn read_head_bytes<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Opti
 }
 
 /// Builds a CRLF-terminated copy of `raw_head` strictly for `httparse`, leaving `raw_head` untouched.
-fn normalize_head_for_parse(raw_head: &[u8]) -> Vec<u8> {
+pub fn normalize_head_for_parse(raw_head: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw_head.len() + 8);
     let mut prev = 0u8;
     for &b in raw_head {
@@ -275,7 +306,107 @@ fn normalize_head_for_parse(raw_head: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn read_line_crlf_capped<R: AsyncBufRead + Unpin>(
+/// Parses HTTP/1.1 request line and framing headers from `raw_head` without modifying it.
+pub fn parse_request_head(raw_head: &[u8]) -> Result<ParsedRequestHead, WireError> {
+    let parse_buf = normalize_head_for_parse(raw_head);
+    let mut header_cap = INITIAL_HEADERS;
+    let (method, target, minor_version, framing) = loop {
+        let mut headers = vec![httparse::EMPTY_HEADER; header_cap];
+        let mut req = httparse::Request::new(&mut headers);
+        match req.parse(&parse_buf) {
+            Ok(httparse::Status::Complete(_)) => {
+                let method = req
+                    .method
+                    .ok_or_else(|| WireError::InvalidRequest("missing method".into()))?
+                    .to_string();
+                let target = req
+                    .path
+                    .ok_or_else(|| WireError::InvalidRequest("missing request target".into()))?
+                    .to_string();
+                let minor = req.version.unwrap_or(1);
+                let framing = FramingHeaders::from_httparse(req.headers)?;
+                break (method, target, minor, framing);
+            }
+            Ok(httparse::Status::Partial) => {
+                return Err(WireError::InvalidRequest("incomplete request head".into()));
+            }
+            Err(httparse::Error::TooManyHeaders) if header_cap < MAX_HEADERS => {
+                header_cap = (header_cap * 2).min(MAX_HEADERS);
+            }
+            Err(e) => return Err(WireError::InvalidRequest(e.to_string())),
+        }
+    };
+
+    if framing.has_transfer_encoding && !framing.is_chunked {
+        return Err(WireError::InvalidChunkedEncoding(
+            "unsupported non-chunked final Transfer-Encoding on request".into(),
+        ));
+    }
+
+    let has_te_and_cl = framing.has_transfer_encoding && framing.content_length.is_some();
+    let keep_alive = !has_te_and_cl && framing.compute_keep_alive(minor_version);
+    Ok(ParsedRequestHead {
+        method,
+        target,
+        minor_version,
+        framing,
+        keep_alive,
+    })
+}
+
+/// Parses HTTP/1.1 response status line and framing headers from `raw_head` without modifying it.
+pub fn parse_response_head(
+    raw_head: &[u8],
+    request_method: &str,
+) -> Result<ParsedResponseHead, WireError> {
+    let parse_buf = normalize_head_for_parse(raw_head);
+    let mut header_cap = INITIAL_HEADERS;
+    let (status_code, reason, minor_version, framing) = loop {
+        let mut headers = vec![httparse::EMPTY_HEADER; header_cap];
+        let mut resp = httparse::Response::new(&mut headers);
+        match resp.parse(&parse_buf) {
+            Ok(httparse::Status::Complete(_)) => {
+                let code = resp
+                    .code
+                    .ok_or_else(|| WireError::InvalidResponse("missing status code".into()))?;
+                let reason = resp.reason.unwrap_or("").to_string();
+                let minor = resp.version.unwrap_or(1);
+                let framing = FramingHeaders::from_httparse(resp.headers)?;
+                break (code, reason, minor, framing);
+            }
+            Ok(httparse::Status::Partial) => {
+                return Err(WireError::InvalidResponse("incomplete response head".into()));
+            }
+            Err(httparse::Error::TooManyHeaders) if header_cap < MAX_HEADERS => {
+                header_cap = (header_cap * 2).min(MAX_HEADERS);
+            }
+            Err(e) => return Err(WireError::InvalidResponse(e.to_string())),
+        }
+    };
+
+    let is_upgrade_101 = status_code == 101;
+    let is_head = request_method.eq_ignore_ascii_case("HEAD");
+    let no_body = is_upgrade_101 || is_head || status_code == 204 || status_code == 304;
+    let has_te_and_cl = framing.has_transfer_encoding && framing.content_length.is_some();
+    let body_framed = no_body
+        || framing.is_chunked
+        || (!framing.has_transfer_encoding && framing.content_length.is_some());
+    let keep_alive =
+        !is_upgrade_101 && body_framed && !has_te_and_cl && framing.compute_keep_alive(minor_version);
+
+    Ok(ParsedResponseHead {
+        status_code,
+        reason,
+        minor_version,
+        framing,
+        keep_alive,
+        is_upgrade_101,
+        no_body,
+    })
+}
+
+/// Reads a single LF- or CRLF-terminated line capped at `max_len` content bytes.
+pub async fn read_line_crlf_capped<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_len: usize,
     too_large: fn(usize) -> WireError,
@@ -353,7 +484,8 @@ async fn read_exact_capped<R: AsyncBufRead + Unpin>(
     Ok(truncated)
 }
 
-fn parse_chunk_size(line: &[u8]) -> Result<usize, WireError> {
+/// Parses the hexadecimal chunk size from a chunk size line (ignoring optional `;ext`).
+pub fn parse_chunk_size(line: &[u8]) -> Result<usize, WireError> {
     let s = std::str::from_utf8(line)
         .map_err(|_| WireError::InvalidChunkedEncoding("non-UTF-8 chunk size line".into()))?;
     let size_part = s.split(';').next().unwrap_or("").trim();
@@ -366,7 +498,8 @@ fn parse_chunk_size(line: &[u8]) -> Result<usize, WireError> {
         .map_err(|e| WireError::InvalidChunkedEncoding(format!("{size_part:?}: {e}")))
 }
 
-fn chunk_size_line_too_large(max_len: usize) -> WireError {
+/// Constructs the error returned when a chunk size line exceeds `max_len`.
+pub fn chunk_size_line_too_large(max_len: usize) -> WireError {
     WireError::InvalidChunkedEncoding(format!("chunk size line exceeds {max_len} bytes"))
 }
 
@@ -374,7 +507,10 @@ fn chunk_terminator_invalid(_max_len: usize) -> WireError {
     WireError::InvalidChunkedEncoding("expected CRLF after chunk payload".into())
 }
 
-async fn consume_chunk_terminator<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<(), WireError> {
+/// Consumes the trailing CRLF/LF immediately following a chunk payload.
+pub async fn consume_chunk_terminator<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<(), WireError> {
     let line = read_line_crlf_capped(reader, 0, chunk_terminator_invalid).await?;
     if !line.is_empty() {
         return Err(WireError::InvalidChunkedEncoding(
@@ -464,44 +600,10 @@ pub async fn read_raw_request<R: AsyncBufRead + Unpin>(
         return Ok(None);
     };
 
-    let parse_buf = normalize_head_for_parse(&raw_head);
-    let mut header_cap = INITIAL_HEADERS;
-    let (method, target, minor_version, framing) = loop {
-        let mut headers = vec![httparse::EMPTY_HEADER; header_cap];
-        let mut req = httparse::Request::new(&mut headers);
-        match req.parse(&parse_buf) {
-            Ok(httparse::Status::Complete(_)) => {
-                let method = req
-                    .method
-                    .ok_or_else(|| WireError::InvalidRequest("missing method".into()))?
-                    .to_string();
-                let target = req
-                    .path
-                    .ok_or_else(|| WireError::InvalidRequest("missing request target".into()))?
-                    .to_string();
-                let minor = req.version.unwrap_or(1);
-                let framing = FramingHeaders::from_httparse(req.headers)?;
-                break (method, target, minor, framing);
-            }
-            Ok(httparse::Status::Partial) => {
-                return Err(WireError::InvalidRequest("incomplete request head".into()));
-            }
-            Err(httparse::Error::TooManyHeaders) if header_cap < MAX_HEADERS => {
-                header_cap = (header_cap * 2).min(MAX_HEADERS);
-            }
-            Err(e) => return Err(WireError::InvalidRequest(e.to_string())),
-        }
-    };
-
-    if framing.has_transfer_encoding && !framing.is_chunked {
-        return Err(WireError::InvalidChunkedEncoding(
-            "unsupported non-chunked final Transfer-Encoding on request".into(),
-        ));
-    }
-
-    let (body, truncated) = if framing.is_chunked {
+    let parsed = parse_request_head(&raw_head)?;
+    let (body, truncated) = if parsed.framing.is_chunked {
         read_chunked_body(reader, max_body).await?
-    } else if let Some(len) = framing.content_length {
+    } else if let Some(len) = parsed.framing.content_length {
         let mut body = Vec::with_capacity(len.min(max_body));
         let truncated = read_exact_capped(reader, len, &mut body, max_body).await?;
         (body, truncated)
@@ -509,19 +611,17 @@ pub async fn read_raw_request<R: AsyncBufRead + Unpin>(
         (Vec::new(), false)
     };
 
-    let has_te_and_cl = framing.has_transfer_encoding && framing.content_length.is_some();
-    let keep_alive = !has_te_and_cl && framing.compute_keep_alive(minor_version);
     Ok(Some((
         RawHttpRequest {
             raw_head,
             body,
-            method,
-            target,
-            version: format!("HTTP/1.{minor_version}"),
-            host_header: framing.host_header,
-            content_length: framing.content_length,
-            is_chunked: framing.is_chunked,
-            keep_alive,
+            method: parsed.method,
+            target: parsed.target,
+            version: format!("HTTP/1.{}", parsed.minor_version),
+            host_header: parsed.framing.host_header,
+            content_length: parsed.framing.content_length,
+            is_chunked: parsed.framing.is_chunked,
+            keep_alive: parsed.keep_alive,
         },
         truncated,
     )))
@@ -535,46 +635,21 @@ pub async fn read_raw_response<R: AsyncBufRead + Unpin>(
     request_method: &str,
     max_body: usize,
 ) -> Result<RawHttpResponse, WireError> {
-    let is_head = request_method.eq_ignore_ascii_case("HEAD");
 
     for _ in 0..=MAX_INTERIM_RESPONSES {
         let raw_head = read_head_bytes(reader)
             .await?
             .ok_or(WireError::UnexpectedEof)?;
 
-        let parse_buf = normalize_head_for_parse(&raw_head);
-        let mut header_cap = INITIAL_HEADERS;
-        let (status_code, reason, minor_version, framing) = loop {
-            let mut headers = vec![httparse::EMPTY_HEADER; header_cap];
-            let mut resp = httparse::Response::new(&mut headers);
-            match resp.parse(&parse_buf) {
-                Ok(httparse::Status::Complete(_)) => {
-                    let code = resp
-                        .code
-                        .ok_or_else(|| WireError::InvalidResponse("missing status code".into()))?;
-                    let reason = resp.reason.unwrap_or("").to_string();
-                    let minor = resp.version.unwrap_or(1);
-                    let framing = FramingHeaders::from_httparse(resp.headers)?;
-                    break (code, reason, minor, framing);
-                }
-                Ok(httparse::Status::Partial) => {
-                    return Err(WireError::InvalidResponse("incomplete response head".into()));
-                }
-                Err(httparse::Error::TooManyHeaders) if header_cap < MAX_HEADERS => {
-                    header_cap = (header_cap * 2).min(MAX_HEADERS);
-                }
-                Err(e) => return Err(WireError::InvalidResponse(e.to_string())),
-            }
-        };
-
-        if status_code == 101 {
+        let parsed = parse_response_head(&raw_head, request_method)?;
+        if parsed.is_upgrade_101 {
             return Ok(RawHttpResponse {
                 raw_head,
                 body: Vec::new(),
-                status_code,
-                reason,
-                content_type: framing.content_type,
-                content_encoding: framing.content_encoding,
+                status_code: parsed.status_code,
+                reason: parsed.reason,
+                content_type: parsed.framing.content_type,
+                content_encoding: parsed.framing.content_encoding,
                 is_chunked: false,
                 keep_alive: false,
                 is_upgrade_101: true,
@@ -582,19 +657,18 @@ pub async fn read_raw_response<R: AsyncBufRead + Unpin>(
             });
         }
 
-        if (100..200).contains(&status_code) {
+        if (100..200).contains(&parsed.status_code) {
             continue;
         }
 
-        let no_body = is_head || status_code == 204 || status_code == 304;
-        let (body, truncated) = if no_body {
+        let (body, truncated) = if parsed.no_body {
             (Vec::new(), false)
-        } else if framing.is_chunked {
+        } else if parsed.framing.is_chunked {
             read_chunked_body(reader, max_body).await?
-        } else if framing.has_transfer_encoding {
+        } else if parsed.framing.has_transfer_encoding {
             // RFC 9112 §6.3: non-chunked final Transfer-Encoding on response is close-delimited.
             read_until_eof_capped(reader, max_body).await?
-        } else if let Some(len) = framing.content_length {
+        } else if let Some(len) = parsed.framing.content_length {
             let mut body = Vec::with_capacity(len.min(max_body));
             let truncated = read_exact_capped(reader, len, &mut body, max_body).await?;
             (body, truncated)
@@ -602,22 +676,15 @@ pub async fn read_raw_response<R: AsyncBufRead + Unpin>(
             read_until_eof_capped(reader, max_body).await?
         };
 
-        let has_te_and_cl = framing.has_transfer_encoding && framing.content_length.is_some();
-        let body_framed = no_body
-            || framing.is_chunked
-            || (!framing.has_transfer_encoding && framing.content_length.is_some());
-        let keep_alive =
-            body_framed && !has_te_and_cl && framing.compute_keep_alive(minor_version);
-
         return Ok(RawHttpResponse {
             raw_head,
             body,
-            status_code,
-            reason,
-            content_type: framing.content_type,
-            content_encoding: framing.content_encoding,
-            is_chunked: framing.is_chunked,
-            keep_alive,
+            status_code: parsed.status_code,
+            reason: parsed.reason,
+            content_type: parsed.framing.content_type,
+            content_encoding: parsed.framing.content_encoding,
+            is_chunked: parsed.framing.is_chunked,
+            keep_alive: parsed.keep_alive,
             is_upgrade_101: false,
             truncated,
         });
