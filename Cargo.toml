@@ -27,7 +27,9 @@ tempfile = "3.27"
 thiserror = "2.0"
 time = "0.3"
 tokio = { version = "1.55", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 toml = "1.2"
+webpki-roots = "1.0"
 
 [profile.dev.package."*"]
 opt-level = 2

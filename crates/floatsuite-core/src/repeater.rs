@@ -1,0 +1,576 @@
+//! Raw wire HTTP/1.1 & HTTPS client for Repeater requests.
+//!
+//! Writes caller-supplied request bytes verbatim (preserving header casing,
+//! ordering, spacing, and arbitrary body bytes) over TCP or TLS and parses the
+//! response with [`crate::http_wire::read_raw_response`].
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use tokio_rustls::TlsConnector;
+
+use crate::ca::{ensure_crypto_provider, ring_provider};
+use crate::http_wire::{
+    MAX_CAPTURE_BODY_BYTES, RawHttpResponse, TargetEndpoint, WireError, read_raw_response,
+};
+
+/// Options controlling a single Repeater request send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendOptions {
+    pub timeout: Duration,
+    pub strict_tls: bool,
+}
+
+impl Default for SendOptions {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(30),
+            strict_tls: false,
+        }
+    }
+}
+
+/// Completed Repeater response and total elapsed wall-clock latency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepeaterOutcome {
+    pub response: RawHttpResponse,
+    pub duration_ms: u64,
+}
+
+/// Errors produced when building or executing a raw Repeater request.
+#[derive(Debug, Error)]
+pub enum RepeaterError {
+    #[error("unsupported target scheme: {0}")]
+    UnsupportedScheme(String),
+    #[error("invalid TLS server name {host:?}: {source}")]
+    InvalidServerName {
+        host: String,
+        #[source]
+        source: rustls::pki_types::InvalidDnsNameError,
+    },
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("TLS handshake or transport error: {0}")]
+    Tls(std::io::Error),
+    #[error("HTTP wire error: {0}")]
+    Wire(#[from] WireError),
+    #[error("request timed out after {0:?}")]
+    Timeout(Duration),
+    #[error("request cancelled")]
+    Cancelled,
+}
+
+#[derive(Debug)]
+struct AcceptAnyServerCertVerifier {
+    supported: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for AcceptAnyServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
+    }
+}
+
+/// Builds a `rustls::ClientConfig` using the workspace `ring` provider and `http/1.1` ALPN.
+///
+/// When `strict_tls` is `true`, validates server certificates against `webpki_roots`.
+/// When `strict_tls` is `false`, accepts self-signed, expired, or hostname-mismatched
+/// certificates for local/debugging targets while still verifying TLS handshake signatures.
+pub fn build_tls_client_config(strict_tls: bool) -> Arc<ClientConfig> {
+    ensure_crypto_provider();
+    let provider = Arc::new(ring_provider());
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .expect("ring provider supports safe default TLS versions");
+
+    let mut config = if strict_tls {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        builder.with_root_certificates(roots).with_no_client_auth()
+    } else {
+        let verifier = Arc::new(AcceptAnyServerCertVerifier {
+            supported: provider.signature_verification_algorithms,
+        });
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+    };
+
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(config)
+}
+
+fn strip_ipv6_brackets(host: &str) -> &str {
+    let trimmed = host.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+}
+
+async fn exchange_raw<S>(
+    mut stream: S,
+    raw_wire_bytes: &[u8],
+    method: &str,
+) -> Result<RawHttpResponse, RepeaterError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    stream.write_all(raw_wire_bytes).await?;
+    stream.flush().await?;
+    let mut reader = BufReader::new(stream);
+    Ok(read_raw_response(&mut reader, method, MAX_CAPTURE_BODY_BYTES).await?)
+}
+
+async fn wait_for_cancel(cancel: &mut watch::Receiver<bool>) {
+    while !*cancel.borrow_and_update() {
+        if cancel.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Sends `raw_wire_bytes` verbatim to `target` over HTTP/1.1 or HTTPS and reads the response.
+///
+/// Races connection setup, optional TLS handshake, write, and response read against both
+/// `opts.timeout` and `cancel`. Returns [`RepeaterError::Cancelled`] immediately if `cancel`
+/// is already `true`.
+pub async fn send_raw_request(
+    target: &TargetEndpoint,
+    raw_wire_bytes: &[u8],
+    method: &str,
+    opts: SendOptions,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<RepeaterOutcome, RepeaterError> {
+    if *cancel.borrow() {
+        return Err(RepeaterError::Cancelled);
+    }
+
+    let use_tls = if target.scheme.eq_ignore_ascii_case("http") {
+        false
+    } else if target.scheme.eq_ignore_ascii_case("https") {
+        true
+    } else {
+        return Err(RepeaterError::UnsupportedScheme(target.scheme.clone()));
+    };
+
+    let host = strip_ipv6_brackets(&target.host);
+    let server_name = if use_tls {
+        Some(
+            ServerName::try_from(host.to_string()).map_err(|source| {
+                RepeaterError::InvalidServerName {
+                    host: target.host.clone(),
+                    source,
+                }
+            })?,
+        )
+    } else {
+        None
+    };
+
+    let started = Instant::now();
+    let port = target.port;
+
+    let send_fut = async move {
+        let tcp = TcpStream::connect((host, port)).await?;
+        let _ = tcp.set_nodelay(true);
+
+        if let Some(name) = server_name {
+            let connector = TlsConnector::from(build_tls_client_config(opts.strict_tls));
+            let tls_stream = connector
+                .connect(name, tcp)
+                .await
+                .map_err(RepeaterError::Tls)?;
+            exchange_raw(tls_stream, raw_wire_bytes, method).await
+        } else {
+            exchange_raw(tcp, raw_wire_bytes, method).await
+        }
+    };
+
+    let response = tokio::select! {
+        biased;
+        () = wait_for_cancel(&mut cancel) => return Err(RepeaterError::Cancelled),
+        timed = tokio::time::timeout(opts.timeout, send_fut) => match timed {
+            Ok(res) => res?,
+            Err(_) => return Err(RepeaterError::Timeout(opts.timeout)),
+        },
+    };
+
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(RepeaterOutcome {
+        response,
+        duration_ms,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::Instant;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+    use tokio_rustls::TlsAcceptor;
+
+    use crate::ca::CaAuthority;
+    use crate::http_wire::decompress_body;
+
+    fn gzip_bytes(input: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(input).expect("gzip write");
+        encoder.finish().expect("gzip finish")
+    }
+
+    fn chunked_encode(payload: &[u8]) -> Vec<u8> {
+        let mut out = format!("{:x}\r\n", payload.len()).into_bytes();
+        out.extend_from_slice(payload);
+        out.extend_from_slice(b"\r\n0\r\n\r\n");
+        out
+    }
+
+    #[tokio::test]
+    async fn sends_exact_raw_bytes_preserving_header_casing_over_http() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let expected_json = br#"{"ok":true,"raw":"wire"}"#;
+        let compressed = gzip_bytes(expected_json);
+        let chunked = chunked_encode(&compressed);
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept http");
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.expect("read request");
+            let received = buf[..n].to_vec();
+
+            let mut resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: application/json\r\n",
+                "Content-Encoding: gzip\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n",
+                "\r\n",
+            )
+            .as_bytes()
+            .to_vec();
+            resp.extend_from_slice(&chunked);
+            socket.write_all(&resp).await.expect("write response");
+            socket.flush().await.expect("flush response");
+            received
+        });
+
+        let raw_req = format!(
+            "GET /echo HTTP/1.1\r\nX-CaSe-Test: 1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        let target = TargetEndpoint {
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+        };
+        let (_tx, rx) = watch::channel(false);
+
+        let outcome = send_raw_request(
+            &target,
+            raw_req.as_bytes(),
+            "GET",
+            SendOptions::default(),
+            rx,
+        )
+        .await
+        .expect("send http request");
+
+        let received = server.await.expect("server join");
+        let received_str = std::str::from_utf8(&received).expect("utf8 request");
+        assert_eq!(received_str, raw_req);
+        let case_pos = received_str.find("X-CaSe-Test: 1").expect("X-CaSe-Test present");
+        let host_pos = received_str.find("Host:").expect("Host present");
+        assert!(case_pos < host_pos, "X-CaSe-Test must arrive before Host:");
+
+        assert_eq!(outcome.response.status_code, 200);
+        assert!(outcome.response.is_chunked);
+        assert_eq!(
+            outcome.response.content_encoding.as_deref(),
+            Some("gzip")
+        );
+        let decoded = decompress_body(
+            &outcome.response.body,
+            outcome.response.content_encoding.as_deref(),
+        )
+        .expect("decompress gzip body");
+        assert_eq!(decoded, expected_json);
+    }
+
+    #[tokio::test]
+    async fn connects_to_self_signed_tls_server_when_strict_tls_false_and_rejects_when_true() {
+        let ca_dir = tempfile::tempdir().expect("ca tempdir");
+        let ca = CaAuthority::load_or_generate(ca_dir.path()).expect("load ca");
+        let server_cfg = ca
+            .server_config_for_host("localhost")
+            .expect("localhost leaf cert");
+        let acceptor = TlsAcceptor::from(server_cfg);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tls");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let server = tokio::spawn(async move {
+            // First connection: strict_tls = false (expected to succeed).
+            let (tcp1, _) = listener.accept().await.expect("accept tls 1");
+            let mut tls1 = acceptor.accept(tcp1).await.expect("tls handshake 1");
+            let mut buf = [0u8; 2048];
+            let n = tls1.read(&mut buf).await.expect("read tls request");
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            assert!(req_text.contains("X-Tls-Check: ok"));
+            tls1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntls-ok!",
+            )
+            .await
+            .expect("write tls response");
+            tls1.flush().await.expect("flush tls response");
+
+            // Second connection: strict_tls = true (client rejects self-signed cert).
+            let (tcp2, _) = listener.accept().await.expect("accept tls 2");
+            let _ = acceptor.accept(tcp2).await;
+        });
+
+        let raw_req = format!(
+            "GET /secure HTTP/1.1\r\nHost: localhost:{port}\r\nX-Tls-Check: ok\r\nConnection: close\r\n\r\n"
+        );
+        let target = TargetEndpoint {
+            scheme: "https".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+        };
+        let (_tx1, rx1) = watch::channel(false);
+        let outcome = send_raw_request(
+            &target,
+            raw_req.as_bytes(),
+            "GET",
+            SendOptions {
+                timeout: Duration::from_secs(5),
+                strict_tls: false,
+            },
+            rx1,
+        )
+        .await
+        .expect("relaxed TLS should accept self-signed cert");
+        assert_eq!(outcome.response.status_code, 200);
+        assert_eq!(outcome.response.body, b"tls-ok!");
+
+        let (_tx2, rx2) = watch::channel(false);
+        let err = send_raw_request(
+            &target,
+            raw_req.as_bytes(),
+            "GET",
+            SendOptions {
+                timeout: Duration::from_secs(5),
+                strict_tls: true,
+            },
+            rx2,
+        )
+        .await
+        .expect_err("strict TLS must reject self-signed cert");
+        assert!(
+            matches!(err, RepeaterError::Tls(_)),
+            "expected TLS error, got {err:?}"
+        );
+
+        server.await.expect("tls server join");
+    }
+
+    #[tokio::test]
+    async fn cancels_in_flight_request_promptly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hang");
+        let port = listener.local_addr().expect("local addr").port();
+
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.expect("accept hang");
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+        });
+
+        let target = TargetEndpoint {
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let raw_req = format!("GET /hang HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        let mut send_task = tokio::spawn(async move {
+            send_raw_request(
+                &target,
+                raw_req.as_bytes(),
+                "GET",
+                SendOptions {
+                    timeout: Duration::from_secs(10),
+                    strict_tls: false,
+                },
+                cancel_rx,
+            )
+            .await
+        });
+
+        let early_result = tokio::select! {
+            res = accepted_rx => {
+                res.expect("server accepted connection");
+                None
+            }
+            join = &mut send_task => {
+                Some(join.expect("send task should not panic before accept"))
+            }
+        };
+        assert!(
+            early_result.is_none(),
+            "send_raw_request finished before server accepted: {early_result:?}"
+        );
+
+        let cancel_started = Instant::now();
+        cancel_tx.send(true).expect("send cancel");
+
+        let result = tokio::time::timeout(Duration::from_secs(2), send_task)
+            .await
+            .expect("cancel test timed out")
+            .expect("send task join");
+        let elapsed = cancel_started.elapsed();
+        assert!(
+            matches!(result, Err(RepeaterError::Cancelled)),
+            "expected Cancelled, got {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "cancellation took too long: {elapsed:?}"
+        );
+
+        let _ = release_tx.send(());
+        server.await.expect("hang server join");
+    }
+
+    #[tokio::test]
+    async fn returns_cancelled_immediately_when_watch_already_true() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let target = TargetEndpoint {
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+        };
+        let (_tx, rx) = watch::channel(true);
+
+        let err = send_raw_request(
+            &target,
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "GET",
+            SendOptions::default(),
+            rx,
+        )
+        .await
+        .expect_err("pre-cancelled request must fail immediately");
+        assert!(matches!(err, RepeaterError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn times_out_when_server_stalls_and_rejects_unsupported_scheme() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.expect("accept");
+            let _ = release_rx.await;
+        });
+
+        let target = TargetEndpoint {
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+        };
+        let (_tx, rx) = watch::channel(false);
+        let err = send_raw_request(
+            &target,
+            b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "GET",
+            SendOptions {
+                timeout: Duration::from_millis(50),
+                strict_tls: false,
+            },
+            rx,
+        )
+        .await
+        .expect_err("stalled server should time out");
+        assert!(matches!(err, RepeaterError::Timeout(_)));
+        let _ = release_tx.send(());
+        server.await.expect("server join");
+
+        let bad_target = TargetEndpoint {
+            scheme: "ftp".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 21,
+        };
+        let (_tx2, rx2) = watch::channel(false);
+        let err = send_raw_request(
+            &bad_target,
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            "GET",
+            SendOptions::default(),
+            rx2,
+        )
+        .await
+        .expect_err("unsupported scheme must fail");
+        assert!(matches!(err, RepeaterError::UnsupportedScheme(_)));
+    }
+
+    #[test]
+    fn tls_client_config_sets_http11_alpn_and_default_send_options() {
+        let defaults = SendOptions::default();
+        assert_eq!(defaults.timeout, Duration::from_secs(30));
+        assert!(!defaults.strict_tls);
+
+        let relaxed = build_tls_client_config(false);
+        let strict = build_tls_client_config(true);
+        assert_eq!(relaxed.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        assert_eq!(strict.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+}

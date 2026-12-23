@@ -28,7 +28,7 @@ const LEAF_CACHE_CAPACITY: usize = 256;
 const CA_COMMON_NAME: &str = "FloatSuite Local Root CA";
 const CA_ORG_NAME: &str = "FloatSuite";
 
-fn ring_provider() -> rustls::crypto::CryptoProvider {
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
     // Project ruling selects `ring` to avoid pulling `aws-lc-rs` native build toolchains.
     #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
