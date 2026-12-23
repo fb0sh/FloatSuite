@@ -15,9 +15,9 @@ use floatsuite_core::repeater::{RepeaterOutcome, SendOptions, send_raw_request};
 use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistoryStore, HistorySummary};
 use floatsuite_core::workspace::Workspace;
 use floatsuite_plugin::{
-    ActionContext, ActionEffects, HeaderEdit, PluginInfo, PluginLogEntry, PluginManager,
-    ReloadReport, RequestHookInput, RequestHookMeta, RequestPatch, ResponseHookInput,
-    ResponseHookMeta,
+    ActionContext, ActionEffects, ActionFileData, ActionTarget, HARD_MAX_BODY_BYTES, HeaderEdit,
+    PluginInfo, PluginLogEntry, PluginManager, ReloadReport, RequestHookInput, RequestHookMeta,
+    RequestPatch, ResponseHookInput, ResponseHookMeta,
 };
 use floatsuite_proxy::{
     InterceptController, InterceptDecision, ProxyConfig, ProxyEvent, ProxyHandle, ProxyPluginHook,
@@ -49,6 +49,7 @@ pub enum BackendEvent {
         result: Result<RepeaterOutcome, String>,
     },
     PluginsReloaded {
+        reload_id: u64,
         plugins: Vec<PluginInfo>,
         report: ReloadReport,
     },
@@ -183,6 +184,17 @@ enum ProxyControlMsg {
     },
 }
 
+/// Parameters for executing a plugin action on a workspace file off the UI thread.
+pub struct FilePluginActionRequest {
+    pub path: PathBuf,
+    pub relative_path: String,
+    pub name: String,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub action_id: String,
+    pub action_title: String,
+}
+
 /// Owns background IO resources so `cpui` UI passes never block.
 pub struct BackendBridge {
     runtime: Runtime,
@@ -204,6 +216,7 @@ pub struct BackendBridge {
     repeater_cancels: HashMap<u64, (u64, watch::Sender<bool>)>,
     next_repeater_send_id: u64,
     plugin_manager: Arc<PluginManager>,
+    plugin_reload_seq: std::sync::atomic::AtomicU64,
 }
 
 impl BackendBridge {
@@ -245,6 +258,7 @@ impl BackendBridge {
             repeater_cancels: HashMap::new(),
             next_repeater_send_id: 1,
             plugin_manager,
+            plugin_reload_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -254,19 +268,34 @@ impl BackendBridge {
     }
 
     /// Reloads global and workspace plugins asynchronously on the background blocking pool.
-    pub fn reload_plugins(&self, workspace_dir: Option<PathBuf>, disabled_ids: Vec<String>) {
+    /// When `disabled_ids` is `Some`, updates the authoritative disabled set (e.g. on workspace
+    /// open); when `None`, preserves the manager's latest disabled state across hot-reloads.
+    pub fn reload_plugins(
+        &self,
+        workspace_dir: Option<PathBuf>,
+        disabled_ids: Option<Vec<String>>,
+    ) -> u64 {
+        let reload_id = self
+            .plugin_reload_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
         let mgr = Arc::clone(&self.plugin_manager);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
-            let report = mgr.reload(workspace_dir.as_deref(), &disabled_ids);
+            let report = match disabled_ids {
+                Some(ids) => mgr.reload(workspace_dir.as_deref(), &ids),
+                None => mgr.reload_preserving_disabled(workspace_dir.as_deref()),
+            };
             let plugins = mgr.list_plugins();
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::PluginsReloaded {
+                reload_id,
                 plugins,
                 report,
             }));
             wake();
         });
+        reload_id
     }
 
     /// Updates plugin enabled/disabled state in-place without recompiling files from disk.
@@ -276,24 +305,77 @@ impl BackendBridge {
     }
 
     /// Performs a lightweight `mtime` scan on the background pool and reloads plugins only if changed.
-    pub fn check_plugin_mtime_and_reload(
-        &self,
-        workspace_dir: Option<PathBuf>,
-        disabled_ids: Vec<String>,
-    ) {
+    pub fn check_plugin_mtime_and_reload(&self, workspace_dir: Option<PathBuf>) {
         let mgr = Arc::clone(&self.plugin_manager);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let seq_next = self
+            .plugin_reload_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
         self.runtime.spawn_blocking(move || {
             if mgr.check_mtime_changed(workspace_dir.as_deref()) {
-                let report = mgr.reload(workspace_dir.as_deref(), &disabled_ids);
+                let report = mgr.reload_preserving_disabled(workspace_dir.as_deref());
                 let plugins = mgr.list_plugins();
                 let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::PluginsReloaded {
+                    reload_id: seq_next,
                     plugins,
                     report,
                 }));
                 wake();
             }
+        });
+    }
+
+    /// Reads a workspace file (capped at `HARD_MAX_BODY_BYTES`) on the background blocking pool
+    /// and invokes `onAction` for `ActionTarget::File` without blocking `App::ui`.
+    pub fn run_file_plugin_action(&self, req: FilePluginActionRequest) {
+        let FilePluginActionRequest {
+            path,
+            relative_path,
+            name,
+            plugin_id,
+            plugin_name,
+            action_id,
+            action_title,
+        } = req;
+        let mgr = Arc::clone(&self.plugin_manager);
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let result = match std::fs::metadata(&path) {
+                Ok(meta) if meta.len() > HARD_MAX_BODY_BYTES as u64 => Err(format!(
+                    "文件体积超过插件处理上限 ({} MiB)",
+                    HARD_MAX_BODY_BYTES / (1024 * 1024)
+                )),
+                Ok(_) => match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let ctx = ActionContext {
+                            target: ActionTarget::File,
+                            request: None,
+                            response: None,
+                            file: Some(ActionFileData {
+                                path,
+                                relative_path,
+                                name,
+                                bytes: Arc::from(bytes.into_boxed_slice()),
+                            }),
+                        };
+                        mgr.run_action(&plugin_id, &action_id, ctx).map(Box::new)
+                    }
+                    Err(err) => Err(format!("读取文件失败: {err}")),
+                },
+                Err(err) => Err(format!("读取文件失败: {err}")),
+            };
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::PluginActionFinished {
+                    plugin_name,
+                    action_title,
+                    repeater_tab_id: None,
+                    result,
+                },
+            ));
+            wake();
         });
     }
 

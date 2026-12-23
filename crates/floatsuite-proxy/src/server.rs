@@ -690,7 +690,6 @@ where
                                     m.auto_content_length,
                                 );
                                 final_body = m.body;
-                                final_chunked = false;
                                 final_trailers.clear();
                                 method = m.method;
                                 eff_target = if m.query.is_empty() {
@@ -698,8 +697,11 @@ where
                                 } else {
                                     format!("{}?{}", m.path, m.query)
                                 };
-                                if let Ok(parsed_mod) = parse_request_head(&final_head) {
-                                    keep_alive = parsed_mod.keep_alive;
+                                let parsed_mod = parse_request_head(&final_head);
+                                final_chunked = !m.auto_content_length
+                                    && parsed_mod.as_ref().is_ok_and(|h| h.framing.is_chunked);
+                                if let Ok(h) = parsed_mod {
+                                    keep_alive = h.keep_alive;
                                 }
                                 edited = true;
                             }
@@ -1283,6 +1285,8 @@ where
         .unwrap_or_default();
 
     let (wire_to_client, raw_history) = if decision.modifies_wire() {
+        let orig_keep_alive = parsed.keep_alive;
+        let orig_is_upgrade_101 = parsed.is_upgrade_101;
         let new_status = decision.status.unwrap_or(parsed.status_code);
         let new_reason = decision
             .reason
@@ -1301,13 +1305,26 @@ where
             body_modified,
             decision.auto_content_length,
         );
-        if let Ok(reparsed) = parse_response_head(&new_head, hc.method) {
+        let wire_is_chunked = if let Ok(mut reparsed) = parse_response_head(&new_head, hc.method) {
+            let chunked =
+                !decision.auto_content_length && !body_modified && reparsed.framing.is_chunked;
+            // Upstream transport state cannot become keep-alive or 101-upgrade via plugin rewrite.
+            reparsed.keep_alive = orig_keep_alive && reparsed.keep_alive;
+            reparsed.is_upgrade_101 = orig_is_upgrade_101;
             parsed = reparsed;
-        }
-        let mut wire = Vec::with_capacity(new_head.len() + 4 + final_body.len());
-        wire.extend_from_slice(&new_head);
-        wire.extend_from_slice(b"\r\n\r\n");
-        wire.extend_from_slice(&final_body);
+            chunked
+        } else {
+            false
+        };
+        let wire = if wire_is_chunked {
+            build_request_wire(&new_head, &final_body, true, &[])
+        } else {
+            let mut w = Vec::with_capacity(new_head.len() + 4 + final_body.len());
+            w.extend_from_slice(&new_head);
+            w.extend_from_slice(b"\r\n\r\n");
+            w.extend_from_slice(&final_body);
+            w
+        };
         let history = build_capped_raw_message(&new_head, &final_body);
         (wire, history)
     } else if parsed.framing.is_chunked {

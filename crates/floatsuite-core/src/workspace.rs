@@ -388,6 +388,8 @@ impl Workspace {
         }
 
         let canon_root = fs::canonicalize(&self.root)?;
+        let canon_meta = fs::canonicalize(self.floatsuite_dir())
+            .unwrap_or_else(|_| canon_root.join(WORKSPACE_META_DIR));
         let mut cur = self.root.clone();
         for seg in &parts[..parts.len() - 1] {
             cur.push(seg);
@@ -395,6 +397,9 @@ impl Workspace {
                 let canon_cur = fs::canonicalize(&cur)?;
                 if !canon_cur.starts_with(&canon_root) {
                     return Err(WorkspaceError::OutsideWorkspace(cur));
+                }
+                if canon_cur.starts_with(&canon_meta) {
+                    return Err(WorkspaceError::ProtectedPath(cur));
                 }
             }
         }
@@ -404,8 +409,14 @@ impl Workspace {
         if !canon_parent.starts_with(&canon_root) {
             return Err(WorkspaceError::OutsideWorkspace(cur));
         }
+        if canon_parent.starts_with(&canon_meta) {
+            return Err(WorkspaceError::ProtectedPath(cur));
+        }
 
         let file_name = parts[parts.len() - 1];
+        if canon_parent.join(file_name) == canon_meta {
+            return Err(WorkspaceError::ProtectedPath(cur.join(file_name)));
+        }
         let initial = cur.join(file_name);
         if fs::symlink_metadata(&initial)
             .map(|m| m.file_type().is_symlink())
@@ -1012,6 +1023,12 @@ mod tests {
             assert!(matches!(
                 ws.save_plugin_file("escape_link/pwned.txt", b"1", true),
                 Err(WorkspaceError::OutsideWorkspace(_))
+            ));
+            std::os::unix::fs::symlink(ws.plugins_dir(), ws.root.join("meta_link"))
+                .expect("meta symlink");
+            assert!(matches!(
+                ws.save_plugin_file("meta_link/evil.js", b"1", true),
+                Err(WorkspaceError::ProtectedPath(_))
             ));
         }
 

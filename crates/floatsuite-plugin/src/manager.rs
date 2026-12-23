@@ -57,6 +57,8 @@ pub struct PluginManager {
     global_dir: PathBuf,
     runtime: Arc<dyn PluginRuntime>,
     registry: RwLock<Arc<CompiledRegistry>>,
+    reload_lock: Mutex<()>,
+    disabled_ids: Mutex<HashSet<String>>,
     has_request_hooks: AtomicBool,
     has_response_hooks: AtomicBool,
     generation_seq: AtomicU64,
@@ -90,6 +92,8 @@ impl PluginManager {
                 generation: 0,
                 plugins: Vec::new(),
             })),
+            reload_lock: Mutex::new(()),
+            disabled_ids: Mutex::new(HashSet::new()),
             has_request_hooks: AtomicBool::new(false),
             has_response_hooks: AtomicBool::new(false),
             generation_seq: AtomicU64::new(0),
@@ -106,8 +110,40 @@ impl PluginManager {
     /// Scans global (`~/.floatsuite/plugins`) and optional workspace (`<ws>/.floatsuite/plugins`)
     /// directories, compiles every `.js` plugin, resolves ID overrides (workspace wins over global),
     /// and atomically publishes a new immutable registry snapshot.
+    ///
+    /// Serialized with [`Self::set_disabled`] via `reload_lock` so concurrent reloads or toggles
+    /// can never overwrite each other out of order.
     pub fn reload(&self, workspace_dir: Option<&Path>, disabled_ids: &[String]) -> ReloadReport {
-        let disabled: HashSet<&str> = disabled_ids.iter().map(String::as_str).collect();
+        self.reload_inner(workspace_dir, Some(disabled_ids))
+    }
+
+    /// Reloads plugins while preserving the manager's latest authoritative `disabled_ids` set
+    /// (used for background hot-reloads so an in-flight reload never reverts a user's UI toggle).
+    pub fn reload_preserving_disabled(&self, workspace_dir: Option<&Path>) -> ReloadReport {
+        self.reload_inner(workspace_dir, None)
+    }
+
+    fn reload_inner(
+        &self,
+        workspace_dir: Option<&Path>,
+        replace_disabled: Option<&[String]>,
+    ) -> ReloadReport {
+        let _guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let disabled: HashSet<String> = {
+            let mut dguard = self
+                .disabled_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(new_ids) = replace_disabled {
+                *dguard = new_ids.iter().cloned().collect();
+            }
+            dguard.clone()
+        };
+
         let mut candidates: Vec<(PathBuf, PluginOrigin)> = Vec::new();
 
         collect_js_files(&self.global_dir, PluginOrigin::Global, &mut candidates);
@@ -234,7 +270,14 @@ impl PluginManager {
 
     /// Updates enabled/disabled state without recompiling plugins from disk.
     pub fn set_disabled(&self, disabled_ids: &[String]) {
-        let disabled: HashSet<&str> = disabled_ids.iter().map(String::as_str).collect();
+        let _guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let disabled: HashSet<String> = disabled_ids.iter().cloned().collect();
+        if let Ok(mut dguard) = self.disabled_ids.lock() {
+            *dguard = disabled.clone();
+        }
         let current = self.snapshot();
         let plugins: Vec<RegisteredPlugin> = current
             .plugins

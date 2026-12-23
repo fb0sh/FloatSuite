@@ -34,9 +34,7 @@ pub(crate) const ACTION_TIMEOUT_MS: u64 = 5_000;
 /// Maximum execution time for initial module load / manifest inspection.
 const LOAD_TIMEOUT_MS: u64 = 500;
 
-/// Internal hidden property name used to detect whether a plugin returned the original `req`/`resp`
-/// object (`return req`) vs. a freshly constructed partial patch object (`return { headers: ... }`).
-const SNAPSHOT_TAG_PROP: &str = "__floatsuite_full_snapshot__";
+type BodyOverrideSlot = Arc<std::sync::Mutex<Option<Vec<u8>>>>;
 
 /// Per-worker QuickJS VM instance caching evaluated ESM plugin namespaces for a registry generation.
 ///
@@ -197,7 +195,7 @@ impl WorkerVm {
                 .get("onRequest")
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
-            let req_obj = build_js_request(
+            let (req_obj, req_body_slot) = build_js_request(
                 &ctx,
                 &input.meta.scheme,
                 &input.meta.host,
@@ -211,11 +209,12 @@ impl WorkerVm {
             )
             .catch(&ctx)
             .map_err(|e| format_caught(&e))?;
+            let orig_req_obj = req_obj.clone();
             let ret: Value = func
                 .call((req_obj,))
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
-            parse_request_patch(&ctx, ret)
+            parse_request_patch(&ctx, ret, &orig_req_obj, &req_body_slot, &input.meta.query)
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))
         });
@@ -253,7 +252,7 @@ impl WorkerVm {
                 .get("onResponse")
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
-            let req_obj = build_js_request(
+            let (req_obj, _) = build_js_request(
                 &ctx,
                 &input.req_meta.scheme,
                 &input.req_meta.host,
@@ -267,7 +266,7 @@ impl WorkerVm {
             )
             .catch(&ctx)
             .map_err(|e| format_caught(&e))?;
-            let resp_obj = build_js_response(
+            let (resp_obj, resp_body_slot) = build_js_response(
                 &ctx,
                 input.status,
                 &input.reason,
@@ -278,11 +277,12 @@ impl WorkerVm {
             )
             .catch(&ctx)
             .map_err(|e| format_caught(&e))?;
+            let orig_resp_obj = resp_obj.clone();
             let ret: Value = func
                 .call((req_obj, resp_obj))
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
-            parse_response_patch(&ctx, ret)
+            parse_response_patch(&ctx, ret, &orig_resp_obj, &resp_body_slot)
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))
         });
@@ -321,16 +321,21 @@ impl WorkerVm {
                 .get("onAction")
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
-            let js_ctx = build_js_action_context(&ctx, action_ctx)
+            let (js_ctx, action_req_handle) = build_js_action_context(&ctx, action_ctx)
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
             let ret: Value = func
                 .call((action_id.to_string(), js_ctx))
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
-            parse_action_effects(&ctx, ret, action_ctx.request.as_ref())
-                .catch(&ctx)
-                .map_err(|e| format_caught(&e))
+            parse_action_effects(
+                &ctx,
+                ret,
+                action_ctx.request.as_ref(),
+                action_req_handle.as_ref(),
+            )
+            .catch(&ctx)
+            .map_err(|e| format_caught(&e))
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
@@ -532,9 +537,8 @@ fn build_js_request<'js>(
     headers: &[(String, String)],
     body: Arc<[u8]>,
     body_accessed_flag: Option<Arc<AtomicBool>>,
-) -> rquickjs::Result<Object<'js>> {
+) -> rquickjs::Result<(Object<'js>, BodyOverrideSlot)> {
     let obj = Object::new(ctx.clone())?;
-    obj.set(SNAPSHOT_TAG_PROP, true)?;
     obj.set("scheme", scheme)?;
     obj.set("host", host)?;
     obj.set("port", i32::from(port))?;
@@ -548,8 +552,8 @@ fn build_js_request<'js>(
     let hdr_obj = build_js_headers(ctx, headers)?;
     obj.set("headers", hdr_obj)?;
     install_get_header(ctx, &obj)?;
-    install_lazy_body_props(ctx, &obj, body, None, body_accessed_flag)?;
-    Ok(obj)
+    let body_slot = install_lazy_body_props(ctx, &obj, body, None, body_accessed_flag)?;
+    Ok((obj, body_slot))
 }
 
 fn build_js_response<'js>(
@@ -560,9 +564,8 @@ fn build_js_response<'js>(
     body: Arc<[u8]>,
     content_encoding: Option<String>,
     body_accessed_flag: Option<Arc<AtomicBool>>,
-) -> rquickjs::Result<Object<'js>> {
+) -> rquickjs::Result<(Object<'js>, BodyOverrideSlot)> {
     let obj = Object::new(ctx.clone())?;
-    obj.set(SNAPSHOT_TAG_PROP, true)?;
     obj.set("status", i32::from(status))?;
     obj.set("reason", reason)?;
     obj.set("bodyLen", body.len())?;
@@ -570,8 +573,9 @@ fn build_js_response<'js>(
     let hdr_obj = build_js_headers(ctx, headers)?;
     obj.set("headers", hdr_obj)?;
     install_get_header(ctx, &obj)?;
-    install_lazy_body_props(ctx, &obj, body, content_encoding, body_accessed_flag)?;
-    Ok(obj)
+    let body_slot =
+        install_lazy_body_props(ctx, &obj, body, content_encoding, body_accessed_flag)?;
+    Ok((obj, body_slot))
 }
 
 fn build_js_headers<'js>(
@@ -623,14 +627,13 @@ fn install_get_header<'js>(ctx: &Ctx<'js>, target: &Object<'js>) -> rquickjs::Re
 /// Defines lazy `body` and `bodyBytes` getters/setters on `target` so the underlying byte buffer
 /// is never copied or UTF-8 decoded unless JS actually reads or writes those properties.
 fn install_lazy_body_props<'js>(
-    ctx: &Ctx<'js>,
+    _ctx: &Ctx<'js>,
     target: &Object<'js>,
     raw_body: Arc<[u8]>,
     content_encoding: Option<String>,
     body_accessed_flag: Option<Arc<AtomicBool>>,
-) -> rquickjs::Result<()> {
-    let override_body: Arc<std::sync::Mutex<Option<Vec<u8>>>> =
-        Arc::new(std::sync::Mutex::new(None));
+) -> rquickjs::Result<BodyOverrideSlot> {
+    let override_body: BodyOverrideSlot = Arc::new(std::sync::Mutex::new(None));
     let decoded_cache: Arc<std::sync::Mutex<Option<Arc<[u8]>>>> =
         Arc::new(std::sync::Mutex::new(None));
 
@@ -689,8 +692,7 @@ fn install_lazy_body_props<'js>(
                 Ok(())
             },
         )
-        .configurable()
-        .enumerable(),
+        .configurable(),
     )?;
 
     // Getter + setter for `bodyBytes` (`Uint8Array`)
@@ -715,31 +717,16 @@ fn install_lazy_body_props<'js>(
                 Ok(())
             },
         )
-        .configurable()
-        .enumerable(),
+        .configurable(),
     )?;
 
-    // Expose internal helper to check whether the setter was written on a mutated input snapshot
-    let check_ov = Arc::clone(&override_body);
-    target.set(
-        "__floatsuite_take_mutated_body__",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
-            let guard = check_ov.lock().ok();
-            if let Some(Some(bytes)) = guard.as_deref() {
-                Ok(rquickjs::TypedArray::<u8>::new_copy(ctx, bytes)?.into_value())
-            } else {
-                Ok(Value::new_undefined(ctx))
-            }
-        })?,
-    )?;
-
-    Ok(())
+    Ok(override_body)
 }
 
 fn build_js_action_context<'js>(
     ctx: &Ctx<'js>,
     action_ctx: &ActionContext,
-) -> rquickjs::Result<Object<'js>> {
+) -> rquickjs::Result<(Object<'js>, Option<(Object<'js>, BodyOverrideSlot)>)> {
     let obj = Object::new(ctx.clone())?;
     let target_str = match action_ctx.target {
         ActionTarget::History => "history",
@@ -748,22 +735,26 @@ fn build_js_action_context<'js>(
     };
     obj.set("target", target_str)?;
 
+    let mut req_handle = None;
     if let Some(req) = &action_ctx.request {
-        obj.set("request", build_js_action_request(ctx, req)?)?;
+        let (req_obj, slot) = build_js_action_request(ctx, req)?;
+        obj.set("request", req_obj.clone())?;
+        req_handle = Some((req_obj, slot));
     }
     if let Some(resp) = &action_ctx.response {
-        obj.set("response", build_js_action_response(ctx, resp)?)?;
+        let (resp_obj, _) = build_js_action_response(ctx, resp)?;
+        obj.set("response", resp_obj)?;
     }
     if let Some(file) = &action_ctx.file {
         obj.set("file", build_js_action_file(ctx, file)?)?;
     }
-    Ok(obj)
+    Ok((obj, req_handle))
 }
 
 fn build_js_action_request<'js>(
     ctx: &Ctx<'js>,
     req: &ActionRequestData,
-) -> rquickjs::Result<Object<'js>> {
+) -> rquickjs::Result<(Object<'js>, BodyOverrideSlot)> {
     build_js_request(
         ctx,
         &req.scheme,
@@ -781,7 +772,7 @@ fn build_js_action_request<'js>(
 fn build_js_action_response<'js>(
     ctx: &Ctx<'js>,
     resp: &ActionResponseData,
-) -> rquickjs::Result<Object<'js>> {
+) -> rquickjs::Result<(Object<'js>, BodyOverrideSlot)> {
     build_js_response(
         ctx,
         resp.status,
@@ -810,7 +801,13 @@ fn build_js_action_file<'js>(
     Ok(obj)
 }
 
-fn parse_request_patch<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> rquickjs::Result<RequestPatch> {
+fn parse_request_patch<'js>(
+    ctx: &Ctx<'js>,
+    ret: Value<'js>,
+    orig_req_obj: &Object<'js>,
+    body_slot: &BodyOverrideSlot,
+    orig_query: &str,
+) -> rquickjs::Result<RequestPatch> {
     if ret.is_null() || ret.is_undefined() {
         return Ok(RequestPatch::Pass);
     }
@@ -821,13 +818,21 @@ fn parse_request_patch<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> rquickjs::Result
         return Ok(RequestPatch::Drop);
     }
 
-    let is_snapshot = get_opt_bool(obj, SNAPSHOT_TAG_PROP)?.unwrap_or(false);
+    let is_snapshot = obj == orig_req_obj;
     let method = get_opt_string(obj, "method")?;
     let path = get_opt_string(obj, "path")?;
-    let query = get_opt_string(obj, "query")?;
+    let mut query = get_opt_string(obj, "query")?;
+    // If plugin mutated `req.path = "/v2?foo=1"` on the input snapshot without changing `req.query`,
+    // let the query embedded in `path` take precedence (spec §4.1).
+    if is_snapshot
+        && path.as_deref().is_some_and(|p| p.contains('?'))
+        && query.as_deref() == Some(orig_query)
+    {
+        query = None;
+    }
     let auto_content_length = get_opt_bool(obj, "autoContentLength")?.unwrap_or(true);
     let headers = extract_header_edit(ctx, obj, is_snapshot)?;
-    let body = extract_body_edit(ctx, obj, is_snapshot)?;
+    let body = extract_body_edit(ctx, obj, is_snapshot.then_some(body_slot))?;
 
     if method.is_none() && path.is_none() && query.is_none() && headers.is_none() && body.is_none()
     {
@@ -844,7 +849,12 @@ fn parse_request_patch<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> rquickjs::Result
     }))
 }
 
-fn parse_response_patch<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> rquickjs::Result<ResponsePatch> {
+fn parse_response_patch<'js>(
+    ctx: &Ctx<'js>,
+    ret: Value<'js>,
+    orig_resp_obj: &Object<'js>,
+    body_slot: &BodyOverrideSlot,
+) -> rquickjs::Result<ResponsePatch> {
     if ret.is_null() || ret.is_undefined() {
         return Ok(ResponsePatch::default());
     }
@@ -852,12 +862,12 @@ fn parse_response_patch<'js>(ctx: &Ctx<'js>, ret: Value<'js>) -> rquickjs::Resul
         return Ok(ResponsePatch::default());
     };
 
-    let is_snapshot = get_opt_bool(obj, SNAPSHOT_TAG_PROP)?.unwrap_or(false);
+    let is_snapshot = obj == orig_resp_obj;
     let status = get_opt_i32(obj, "status")?.and_then(|s| u16::try_from(s).ok());
     let reason = get_opt_string(obj, "reason")?;
     let auto_content_length = get_opt_bool(obj, "autoContentLength")?.unwrap_or(true);
     let headers = extract_header_edit(ctx, obj, is_snapshot)?;
-    let body = extract_body_edit(ctx, obj, is_snapshot)?;
+    let body = extract_body_edit(ctx, obj, is_snapshot.then_some(body_slot))?;
     let mut tags = get_opt_string_vec(obj, "tags")?;
     if let Some(single_tag) = get_opt_string(obj, "tag")?
         && !single_tag.trim().is_empty()
@@ -881,6 +891,7 @@ fn parse_action_effects<'js>(
     ctx: &Ctx<'js>,
     ret: Value<'js>,
     fallback_req: Option<&ActionRequestData>,
+    orig_action_req: Option<&(Object<'js>, BodyOverrideSlot)>,
 ) -> rquickjs::Result<ActionEffects> {
     if ret.is_null() || ret.is_undefined() {
         return Ok(ActionEffects::default());
@@ -895,16 +906,27 @@ fn parse_action_effects<'js>(
     let replace_repeater = if let Ok(v) = obj.get::<_, Value>("replaceRepeater")
         && let Some(robj) = v.as_object()
     {
-        let is_snap = get_opt_bool(robj, SNAPSHOT_TAG_PROP)?.unwrap_or(false);
+        let matched_slot = orig_action_req
+            .filter(|(orig, _)| robj == orig)
+            .map(|(_, slot)| slot);
+        let is_snap = matched_slot.is_some();
+        let path = get_opt_string(robj, "path")?;
+        let mut query = get_opt_string(robj, "query")?;
+        if is_snap
+            && path.as_deref().is_some_and(|p| p.contains('?'))
+            && fallback_req.is_some_and(|r| query.as_deref() == Some(r.query.as_str()))
+        {
+            query = None;
+        }
         Some(RepeaterMutation {
             scheme: get_opt_string(robj, "scheme")?,
             host: get_opt_string(robj, "host")?,
             port: get_opt_i32(robj, "port")?.and_then(|p| u16::try_from(p).ok()),
             method: get_opt_string(robj, "method")?,
-            path: get_opt_string(robj, "path")?,
-            query: get_opt_string(robj, "query")?,
+            path,
+            query,
             headers: extract_header_edit(ctx, robj, is_snap)?,
-            body: extract_body_edit(ctx, robj, is_snap)?,
+            body: extract_body_edit(ctx, robj, matched_slot)?,
             auto_content_length: get_opt_bool(robj, "autoContentLength")?,
         })
     } else {
@@ -952,7 +974,7 @@ fn parse_action_effects<'js>(
             Some(HeaderEdit::FullReplace(list)) => list,
             _ => fallback_req.map(|r| r.headers.clone()).unwrap_or_default(),
         };
-        let body = extract_body_edit(ctx, oobj, false)?.unwrap_or_default();
+        let body = extract_body_edit(ctx, oobj, None)?.unwrap_or_default();
         let name = get_opt_string(oobj, "name")?;
         Some(NewRepeaterSpec {
             scheme,
@@ -1082,18 +1104,12 @@ fn value_to_header_values<'js>(v: Value<'js>) -> rquickjs::Result<Vec<String>> {
 fn extract_body_edit<'js>(
     ctx: &Ctx<'js>,
     obj: &Object<'js>,
-    is_full_snapshot: bool,
+    snapshot_slot: Option<&BodyOverrideSlot>,
 ) -> rquickjs::Result<Option<Vec<u8>>> {
-    if is_full_snapshot {
+    if let Some(slot) = snapshot_slot {
         // Only treat body as modified on a snapshot object if JS actually assigned `req.body = ...`
         // or `req.bodyBytes = ...` (preserving lazy body zero-copy semantics!).
-        if let Ok(check_fn) = obj.get::<_, Function>("__floatsuite_take_mutated_body__") {
-            let val: Value = check_fn.call(())?;
-            if !val.is_undefined() && !val.is_null() {
-                return Ok(Some(value_to_bytes(ctx, val)?));
-            }
-        }
-        return Ok(None);
+        return Ok(slot.lock().ok().and_then(|g| g.clone()));
     }
     if let Ok(v) = obj.get::<_, Value>("bodyBytes")
         && !v.is_null()
@@ -1254,7 +1270,7 @@ mod tests {
         let input = sample_req_input();
 
         ctx.with(|ctx| {
-            let req = build_js_request(
+            let (req, _) = build_js_request(
                 &ctx,
                 &input.meta.scheme,
                 &input.meta.host,
@@ -1268,6 +1284,8 @@ mod tests {
             )
             .expect("build req");
             ctx.globals().set("testReq", req).expect("set global");
+            let keys: String = ctx.eval("Object.keys(testReq).join(',')").expect("keys");
+            assert!(!keys.contains("__floatsuite"), "internal props must not leak: {keys}");
             let hdr: String = ctx
                 .eval(r#"testReq.getHeader("x-old")"#)
                 .expect("eval header only");
@@ -1308,6 +1326,7 @@ mod tests {
             export function onRequest(req) {
                 delete req.headers["X-Old"];
                 req.headers["X-Sign"] = "fullsig";
+                req.path = "/v2/mutated?foo=bar";
                 req.body = "rewritten";
                 return req;
             }
@@ -1316,6 +1335,20 @@ mod tests {
             Arc::clone(&sink),
         )
         .expect("inspect full");
+
+        let spread_plugin = inspect_esm_plugin(
+            PathBuf::from("spread.js"),
+            PluginOrigin::Workspace,
+            r#"
+            export const manifest = { id: "spread-p", name: "Spread", scopes: ["*"] };
+            export function onRequest(req) {
+                return { ...req, body: "spread-body" };
+            }
+            "#
+            .to_string(),
+            Arc::clone(&sink),
+        )
+        .expect("inspect spread");
 
         let mut vm = WorkerVm::new(Arc::clone(&sink)).expect("vm");
         let input = sample_req_input();
@@ -1338,6 +1371,8 @@ mod tests {
             .expect("invoke full");
         match p2 {
             RequestPatch::Modify(m) => {
+                assert_eq!(m.path.as_deref(), Some("/v2/mutated?foo=bar"));
+                assert!(m.query.is_none(), "embedded query in path must override unchanged orig query");
                 assert_eq!(m.body.as_deref(), Some(b"rewritten".as_slice()));
                 match m.headers {
                     Some(HeaderEdit::FullReplace(list)) => {
@@ -1348,6 +1383,16 @@ mod tests {
                 }
             }
             other => panic!("expected Modify, got {other:?}"),
+        }
+
+        let p3 = vm
+            .invoke_request(1, &spread_plugin, &input, &sink)
+            .expect("invoke spread");
+        match p3 {
+            RequestPatch::Modify(m) => {
+                assert_eq!(m.body.as_deref(), Some(b"spread-body".as_slice()));
+            }
+            other => panic!("expected Modify for spread, got {other:?}"),
         }
     }
 

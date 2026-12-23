@@ -17,9 +17,9 @@ use floatsuite_core::repeater::SendOptions;
 use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistorySummary};
 use floatsuite_core::workspace::{FileTreeNode, RecentWorkspaces, Workspace};
 use floatsuite_plugin::{
-    ActionContext, ActionEffects, ActionFileData, ActionRequestData, ActionResponseData,
-    ActionTarget, BUILTIN_TEMPLATES, PluginActionSpec, PluginInfo, PluginLogEntry,
-    apply_header_edit, combine_path_and_query, resolve_updated_target,
+    ActionContext, ActionEffects, ActionRequestData, ActionResponseData, ActionTarget,
+    BUILTIN_TEMPLATES, PluginActionSpec, PluginInfo, PluginLogEntry, apply_header_edit,
+    combine_path_and_query, resolve_updated_target,
 };
 use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent};
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
@@ -670,6 +670,7 @@ pub struct PluginsState {
     pub pending_history_action: Option<PendingHistoryPluginAction>,
     pub pending_clipboard_text: Option<String>,
     pub last_reload_summary: Option<String>,
+    pub last_reload_id: u64,
     pub was_window_focused: bool,
 }
 
@@ -880,7 +881,7 @@ impl FloatSuiteApp {
         self.open_history_tab();
         self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
         self.backend.refresh_history_count();
-        self.reload_plugins();
+        self.reload_plugins_with_workspace_config();
         self.status_message = Some("工作区已打开".to_owned());
         Ok(())
     }
@@ -1432,26 +1433,27 @@ impl FloatSuiteApp {
         in_global || in_ws
     }
 
-    /// Reloads all global and workspace plugins asynchronously.
+    /// Reloads all global and workspace plugins asynchronously, preserving live disabled toggles.
     pub fn reload_plugins(&mut self) {
+        let ws_dir = self.workspace.as_ref().map(|ws| ws.plugins_dir());
+        self.backend.reload_plugins(ws_dir, None);
+    }
+
+    /// Reloads plugins applying the workspace's persisted `disabled_plugins` list (on workspace open).
+    pub fn reload_plugins_with_workspace_config(&mut self) {
         let ws_dir = self.workspace.as_ref().map(|ws| ws.plugins_dir());
         let disabled = self
             .workspace
             .as_ref()
             .map(|ws| ws.config.disabled_plugins.clone())
             .unwrap_or_default();
-        self.backend.reload_plugins(ws_dir, disabled);
+        self.backend.reload_plugins(ws_dir, Some(disabled));
     }
 
     /// Lightweight `mtime` check invoked on window focus gain to pick up external edits.
     pub fn check_plugin_mtime_on_focus(&mut self) {
         let ws_dir = self.workspace.as_ref().map(|ws| ws.plugins_dir());
-        let disabled = self
-            .workspace
-            .as_ref()
-            .map(|ws| ws.config.disabled_plugins.clone())
-            .unwrap_or_default();
-        self.backend.check_plugin_mtime_and_reload(ws_dir, disabled);
+        self.backend.check_plugin_mtime_and_reload(ws_dir);
     }
 
     /// Toggles a plugin's enabled state, persists `disabled_plugins` to `.floatsuite/config.toml`,
@@ -1739,7 +1741,7 @@ impl FloatSuiteApp {
         );
     }
 
-    /// Triggers a plugin right-click action on a workspace file from the sidebar tree.
+    /// Triggers a plugin right-click action on a workspace file asynchronously (never reads on UI thread).
     pub fn trigger_file_plugin_action(
         &mut self,
         path: PathBuf,
@@ -1748,13 +1750,6 @@ impl FloatSuiteApp {
         action_id: String,
         action_title: String,
     ) {
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(err) => {
-                self.status_message = Some(format!("读取文件失败: {err}"));
-                return;
-            }
-        };
         let relative_path = self
             .workspace
             .as_ref()
@@ -1762,25 +1757,16 @@ impl FloatSuiteApp {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| file_label(&path));
         let name = file_label(&path);
-        let ctx = ActionContext {
-            target: ActionTarget::File,
-            request: None,
-            response: None,
-            file: Some(ActionFileData {
+        self.backend
+            .run_file_plugin_action(crate::backend::FilePluginActionRequest {
                 path,
                 relative_path,
                 name,
-                bytes: std::sync::Arc::from(bytes.into_boxed_slice()),
-            }),
-        };
-        self.backend.run_plugin_action(
-            plugin_id,
-            plugin_name,
-            action_id,
-            action_title,
-            None,
-            ctx,
-        );
+                plugin_id,
+                plugin_name,
+                action_id,
+                action_title,
+            });
     }
 
     /// Applies structured [`ActionEffects`] returned by a plugin action on the UI thread.
@@ -1847,6 +1833,9 @@ impl FloatSuiteApp {
                     Ok(text) => RequestBody::Utf8(text),
                     Err(e) => RequestBody::RawBytes(e.into_bytes()),
                 };
+            } else {
+                // Preserve unsaved live inline body edits parsed into `cur_doc.body`.
+                rep.body = cur_doc.body;
             }
             let inline = rep.is_inline_editable();
             rep.raw_editor = match &rep.body {
@@ -2119,6 +2108,10 @@ impl FloatSuiteApp {
                 if let Some(path) = self.repeaters.get(&id).and_then(|r| r.path.clone()) {
                     self.tree_selected = Some(path);
                 }
+            }
+            Some(TabKind::Plugins) => {
+                self.plugins.list = self.backend.plugin_manager().list_plugins();
+                self.refresh_selected_plugin_logs();
             }
             _ => {}
         }
@@ -2888,7 +2881,15 @@ impl FloatSuiteApp {
                         rep.sync_response_view();
                     }
                 }
-                BackendEvent::PluginsReloaded { plugins, report } => {
+                BackendEvent::PluginsReloaded {
+                    reload_id,
+                    plugins,
+                    report,
+                } => {
+                    if reload_id < self.plugins.last_reload_id {
+                        continue;
+                    }
+                    self.plugins.last_reload_id = reload_id;
                     self.plugins.list = plugins;
                     if let Some(sel) = &self.plugins.selected_id
                         && !self.plugins.list.iter().any(|p| &p.manifest.id == sel)
@@ -2968,6 +2969,10 @@ impl FloatSuiteApp {
                 } else {
                     self.active_history_req_id =
                         self.backend.query_history(self.history.filter.clone());
+                }
+                if !self.plugins.list.is_empty() {
+                    self.plugins.list = self.backend.plugin_manager().list_plugins();
+                    self.refresh_selected_plugin_logs();
                 }
             }
             ProxyEvent::InterceptQueued(req) => {
@@ -3866,7 +3871,11 @@ mod tests {
         let rep_tab_id = app.active_tab_id.expect("active repeater");
         assert!(app.repeaters.contains_key(&rep_tab_id));
 
-        // 2) replaceRepeater in place
+        // 2) replaceRepeater in place preserves unsaved live inline body edits
+        {
+            let rep = app.repeaters.get_mut(&rep_tab_id).expect("rep mut");
+            rep.raw_editor = format!("{}\n\nunsaved-live-body", rep.head_text);
+        }
         app.apply_plugin_action_effects(
             "demo",
             "resign",
@@ -3892,6 +3901,10 @@ mod tests {
         let rep = app.repeaters.get(&rep_tab_id).expect("rep");
         assert!(rep.head_text.contains("/v1/decoded?k=2"));
         assert!(rep.head_text.contains("X-Sign: abc"));
+        assert!(
+            rep.raw_editor.contains("unsaved-live-body"),
+            "unsaved body edit must survive header-only replaceRepeater"
+        );
         assert!(rep.dirty);
 
         // 3) saveFile blocks `.floatsuite/` writes
