@@ -31,6 +31,11 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::intercept::{InterceptController, InterceptDecision};
+use crate::plugin_hook::{
+    ProxyPluginHook, ProxyRequestDecision, ProxyRequestHookInput, ProxyRequestMeta,
+    ProxyResponseHookInput, ProxyResponseMeta, extract_raw_headers, rebuild_request_head,
+    rebuild_response_head,
+};
 
 const IO_BUF_BYTES: usize = 32 * 1024;
 const INITIAL_BODY_CAP_BYTES: usize = 64 * 1024;
@@ -59,10 +64,21 @@ pub enum ProxyEvent {
 }
 
 /// Configuration passed to [`start_proxy`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ProxyConfig {
     pub listen_addr: String,
     pub strict_upstream_tls: bool,
+    pub plugin_hook: Option<Arc<dyn ProxyPluginHook>>,
+}
+
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("listen_addr", &self.listen_addr)
+            .field("strict_upstream_tls", &self.strict_upstream_tls)
+            .field("has_plugin_hook", &self.plugin_hook.is_some())
+            .finish()
+    }
 }
 
 /// Errors returned while starting the proxy listener.
@@ -99,6 +115,7 @@ struct ProxyContext {
     store: Arc<HistoryStore>,
     upstream_tls: Arc<ClientConfig>,
     intercept: InterceptController,
+    plugin_hook: Option<Arc<dyn ProxyPluginHook>>,
     events: Sender<ProxyEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -182,6 +199,17 @@ struct StreamedResponse {
     parsed: ParsedResponseHead,
     raw_message: Vec<u8>,
     truncated: bool,
+    plugin_tags: Vec<String>,
+    plugin_note: String,
+}
+
+struct ResponseHookCtx<'a> {
+    hook: Option<&'a Arc<dyn ProxyPluginHook>>,
+    target: &'a TargetEndpoint,
+    method: &'a str,
+    eff_target: &'a str,
+    req_head: &'a [u8],
+    req_body: &'a [u8],
 }
 
 enum ResponseFailure {
@@ -275,6 +303,7 @@ pub async fn start_proxy(
         store,
         upstream_tls,
         intercept: intercept.clone(),
+        plugin_hook: cfg.plugin_hook,
         events,
         wake,
     });
@@ -482,6 +511,7 @@ where
                     &mut upstream.reader,
                     client.get_mut(),
                     &req_head.parsed.method,
+                    None,
                 )
                 .await
                 {
@@ -541,12 +571,15 @@ where
                 };
 
                 let (
-                    wire_to_send,
-                    separate_history_raw,
-                    method,
-                    eff_target,
-                    keep_alive,
-                    edited,
+                    mut final_head,
+                    mut final_body,
+                    mut final_chunked,
+                    mut final_trailers,
+                    mut method,
+                    mut eff_target,
+                    mut keep_alive,
+                    mut edited,
+                    minor_version,
                 ) = match decision {
                     Some(InterceptDecision::Drop) => {
                         let _ = client.get_mut().shutdown().await;
@@ -557,12 +590,12 @@ where
                         body: mod_body,
                         auto_content_length,
                     }) => {
-                        let body_bytes = match &mod_body {
-                            RequestBody::Utf8(s) => s.as_bytes(),
-                            RequestBody::RawBytes(b) => b.as_slice(),
+                        let body_bytes = match mod_body {
+                            RequestBody::Utf8(s) => s.into_bytes(),
+                            RequestBody::RawBytes(b) => b,
                         };
                         let final_head_str = if auto_content_length {
-                            apply_auto_content_length(&head_text, body_bytes, true)
+                            apply_auto_content_length(&head_text, &body_bytes, true)
                         } else {
                             normalize_head_crlf(&head_text)
                         };
@@ -571,55 +604,120 @@ where
                         let wire_is_chunked =
                             !auto_content_length
                                 && parsed_final.as_ref().is_ok_and(|h| h.framing.is_chunked);
-
-                        let (wire, history_raw) = if wire_is_chunked {
-                            let trailers = if was_chunked && body_bytes == body.as_slice() {
-                                raw_trailers.as_slice()
-                            } else {
-                                &[]
-                            };
-                            let wire =
-                                build_request_wire(&final_head, body_bytes, true, trailers);
-                            let history = build_capped_raw_message(&final_head, body_bytes);
-                            (wire, Some(history))
+                        let trailers = if wire_is_chunked && was_chunked && body_bytes == body {
+                            raw_trailers
                         } else {
-                            let wire = build_request_wire(&final_head, body_bytes, false, &[]);
-                            (wire, None)
+                            Vec::new()
                         };
-
-                        let (method, eff_target, keep_alive) = parsed_final
-                            .map(|h| (h.method, h.target, h.keep_alive))
+                        let (method, eff_target, keep_alive, minor_ver) = parsed_final
+                            .map(|h| (h.method, h.target, h.keep_alive, h.minor_version))
                             .unwrap_or_else(|_| {
-                                (req_head.parsed.method.clone(), origin_target.clone(), false)
+                                (
+                                    req_head.parsed.method.clone(),
+                                    origin_target.clone(),
+                                    false,
+                                    req_head.parsed.minor_version,
+                                )
                             });
-                        (wire, history_raw, method, eff_target, keep_alive, true)
-                    }
-                    Some(InterceptDecision::ForwardOriginal) | None => {
-                        let (wire, history_raw) = if was_chunked {
-                            let wire = build_request_wire(
-                                &forward_head,
-                                &body,
-                                true,
-                                &raw_trailers,
-                            );
-                            let history = build_capped_raw_message(&forward_head, &body);
-                            (wire, Some(history))
-                        } else {
-                            let mut wire = forward_head;
-                            wire.reserve(4 + body.len());
-                            wire.extend_from_slice(b"\r\n\r\n");
-                            wire.extend_from_slice(&body);
-                            (wire, None)
-                        };
                         (
-                            wire,
-                            history_raw,
-                            req_head.parsed.method,
-                            origin_target,
-                            req_head.parsed.keep_alive,
-                            false,
+                            final_head,
+                            body_bytes,
+                            wire_is_chunked,
+                            trailers,
+                            method,
+                            eff_target,
+                            keep_alive,
+                            true,
+                            minor_ver,
                         )
                     }
+                    Some(InterceptDecision::ForwardOriginal) | None => (
+                        forward_head,
+                        body,
+                        was_chunked,
+                        raw_trailers,
+                        req_head.parsed.method,
+                        origin_target,
+                        req_head.parsed.keep_alive,
+                        false,
+                        req_head.parsed.minor_version,
+                    ),
+                };
+
+                // L0+L1 fast-path plugin `onRequest` hook (runs after Intercept, before upstream send).
+                if let Some(hook) = ctx.plugin_hook.as_ref()
+                    && hook.has_request_hooks()
+                {
+                    let (req_path, req_query) = split_path_and_query(&eff_target);
+                    let content_type = parse_request_head(&final_head)
+                        .ok()
+                        .and_then(|h| h.framing.content_type);
+                    let meta = ProxyRequestMeta {
+                        scheme: target.scheme.clone(),
+                        host: target.host.clone(),
+                        port: target.port,
+                        method: method.clone(),
+                        path: req_path,
+                        query: req_query,
+                        content_type,
+                        body_len: final_body.len(),
+                    };
+                    if hook.matches_request(&meta) {
+                        let hook_clone = Arc::clone(hook);
+                        let headers = extract_raw_headers(&final_head);
+                        let body_arc: Arc<[u8]> = Arc::from(final_body.as_slice());
+                        let hook_input = ProxyRequestHookInput {
+                            meta,
+                            headers,
+                            body: body_arc,
+                        };
+                        let hook_res =
+                            tokio::task::spawn_blocking(move || hook_clone.on_request(hook_input))
+                                .await;
+                        match hook_res {
+                            Ok(ProxyRequestDecision::Drop) => {
+                                let _ = client.get_mut().shutdown().await;
+                                return Ok(());
+                            }
+                            Ok(ProxyRequestDecision::Modify(m)) => {
+                                final_head = rebuild_request_head(
+                                    &m.method,
+                                    &m.path,
+                                    &m.query,
+                                    minor_version,
+                                    &m.headers,
+                                    m.body.len(),
+                                    m.auto_content_length,
+                                );
+                                final_body = m.body;
+                                final_chunked = false;
+                                final_trailers.clear();
+                                method = m.method;
+                                eff_target = if m.query.is_empty() {
+                                    m.path
+                                } else {
+                                    format!("{}?{}", m.path, m.query)
+                                };
+                                if let Ok(parsed_mod) = parse_request_head(&final_head) {
+                                    keep_alive = parsed_mod.keep_alive;
+                                }
+                                edited = true;
+                            }
+                            Ok(ProxyRequestDecision::Pass) | Err(_) => {}
+                        }
+                    }
+                }
+
+                let (wire_to_send, separate_history_raw) = if final_chunked {
+                    let wire = build_request_wire(&final_head, &final_body, true, &final_trailers);
+                    let history = build_capped_raw_message(&final_head, &final_body);
+                    (wire, Some(history))
+                } else {
+                    let mut wire = Vec::with_capacity(final_head.len() + 4 + final_body.len());
+                    wire.extend_from_slice(&final_head);
+                    wire.extend_from_slice(b"\r\n\r\n");
+                    wire.extend_from_slice(&final_body);
+                    (wire, None)
                 };
 
                 let (mut upstream, mut reused) = match take_or_connect_upstream(
@@ -646,6 +744,14 @@ where
                             &mut upstream.reader,
                             client.get_mut(),
                             &method,
+                            Some(ResponseHookCtx {
+                                hook: ctx.plugin_hook.as_ref(),
+                                target: &target,
+                                method: &method,
+                                eff_target: &eff_target,
+                                req_head: &final_head,
+                                req_body: &final_body,
+                            }),
                         )
                         .await
                         {
@@ -737,8 +843,8 @@ where
             tls: is_tls || target.scheme.eq_ignore_ascii_case("https"),
             edited: req_edited,
             truncated: req_truncated || resp.truncated,
-            tags: Vec::new(),
-            note: String::new(),
+            tags: resp.plugin_tags,
+            note: resp.plugin_note,
             request_raw: req_raw_history,
             response_raw: resp.raw_message,
             response_content_encoding: resp.parsed.framing.content_encoding,
@@ -815,12 +921,48 @@ async fn forward_and_capture_response<R, W>(
     upstream: &mut BufReader<R>,
     client: &mut W,
     request_method: &str,
+    hook_ctx: Option<ResponseHookCtx<'_>>,
 ) -> Result<StreamedResponse, ResponseFailure>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let (mut raw_message, parsed) = read_final_response_head(upstream, request_method).await?;
+    let (raw_head, parsed) = read_final_response_head(upstream, request_method).await?;
+
+    // Fast-path L0+L1 check: only buffer response for `onResponse` if a plugin explicitly matches.
+    let active_resp_hook = hook_ctx.and_then(|hc| {
+        let hook = hc.hook?;
+        if !hook.has_response_hooks()
+            || parsed.is_upgrade_101
+            || parsed.no_body
+            || parsed
+                .framing
+                .content_length
+                .is_some_and(|len| len > MAX_CAPTURE_BODY_BYTES)
+        {
+            return None;
+        }
+        let (path, query) = split_path_and_query(hc.eff_target);
+        let meta = ProxyResponseMeta {
+            scheme: hc.target.scheme.clone(),
+            host: hc.target.host.clone(),
+            port: hc.target.port,
+            method: hc.method.to_string(),
+            path,
+            query,
+            status: parsed.status_code,
+            content_type: parsed.framing.content_type.clone(),
+            content_length: parsed.framing.content_length,
+        };
+        hook.matches_response(&meta).then_some((hook, hc))
+    });
+
+    if let Some((hook, hc)) = active_resp_hook {
+        return buffer_hook_and_forward_response(upstream, client, raw_head, parsed, hook, hc)
+            .await;
+    }
+
+    let mut raw_message = raw_head;
     raw_message.extend_from_slice(b"\r\n\r\n");
 
     if parsed.is_upgrade_101 || parsed.no_body {
@@ -840,6 +982,8 @@ where
             parsed,
             raw_message,
             truncated: false,
+            plugin_tags: Vec::new(),
+            plugin_note: String::new(),
         });
     }
 
@@ -919,6 +1063,285 @@ where
         parsed,
         raw_message,
         truncated,
+        plugin_tags: Vec::new(),
+        plugin_note: String::new(),
+    })
+}
+
+/// Buffers a plugin-matched response up to `MAX_CAPTURE_BODY_BYTES`, invokes `on_response` on
+/// a blocking thread, and writes the final response to `client`. If an unknown-length or chunked
+/// body exceeds `MAX_CAPTURE_BODY_BYTES`, flushes the buffered prefix and streams the rest safely.
+async fn buffer_hook_and_forward_response<R, W>(
+    upstream: &mut BufReader<R>,
+    client: &mut W,
+    raw_head: Vec<u8>,
+    mut parsed: ParsedResponseHead,
+    hook: &Arc<dyn ProxyPluginHook>,
+    hc: ResponseHookCtx<'_>,
+) -> Result<StreamedResponse, ResponseFailure>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut body = Vec::new();
+    let mut raw_trailers = Vec::new();
+    let mut exceeded = false;
+
+    if parsed.framing.is_chunked {
+        loop {
+            let size_line =
+                read_line_crlf_capped(upstream, MAX_CHUNK_SIZE_LINE_BYTES, chunk_size_line_too_large)
+                    .await
+                    .map_err(|err| ResponseFailure::AfterUpstreamBytes {
+                        err: err.into(),
+                        client_head_sent: false,
+                    })?;
+            let chunk_size = parse_chunk_size(&size_line).map_err(|err| {
+                ResponseFailure::AfterUpstreamBytes {
+                    err: err.into(),
+                    client_head_sent: false,
+                }
+            })?;
+            if chunk_size == 0 {
+                read_trailers_buffered(upstream, &mut raw_trailers)
+                    .await
+                    .map_err(|err| ResponseFailure::AfterUpstreamBytes {
+                        err: err.into(),
+                        client_head_sent: false,
+                    })?;
+                break;
+            }
+            if body
+                .len()
+                .checked_add(chunk_size)
+                .is_none_or(|t| t > MAX_CAPTURE_BODY_BYTES)
+            {
+                // Flush head + already-read chunks + current chunk header and stream remaining.
+                let mut lead = Vec::with_capacity(raw_head.len() + 32);
+                lead.extend_from_slice(&raw_head);
+                lead.extend_from_slice(b"\r\n\r\n");
+                if !body.is_empty() {
+                    let _ = io::Write::write_fmt(&mut lead, format_args!("{:x}\r\n", body.len()));
+                    lead.extend_from_slice(&body);
+                    lead.extend_from_slice(b"\r\n");
+                }
+                lead.extend_from_slice(&size_line);
+                lead.extend_from_slice(b"\r\n");
+                client.write_all(&lead).await.map_err(|e| {
+                    ResponseFailure::AfterUpstreamBytes {
+                        err: ConnError::Io(e),
+                        client_head_sent: true,
+                    }
+                })?;
+
+                let mut captured = build_capped_raw_message(&raw_head, &body);
+                let mut truncated = true;
+                stream_exact_bytes(upstream, client, chunk_size, &mut captured, &mut truncated)
+                    .await
+                    .map_err(|err| ResponseFailure::AfterUpstreamBytes {
+                        err,
+                        client_head_sent: true,
+                    })?;
+                consume_chunk_terminator(upstream).await.map_err(|err| {
+                    ResponseFailure::AfterUpstreamBytes {
+                        err: err.into(),
+                        client_head_sent: true,
+                    }
+                })?;
+                client.write_all(b"\r\n").await.map_err(|e| {
+                    ResponseFailure::AfterUpstreamBytes {
+                        err: ConnError::Io(e),
+                        client_head_sent: true,
+                    }
+                })?;
+                stream_chunked_body(upstream, client, &mut captured, &mut truncated)
+                    .await
+                    .map_err(|err| ResponseFailure::AfterUpstreamBytes {
+                        err,
+                        client_head_sent: true,
+                    })?;
+                client.flush().await.map_err(|e| {
+                    ResponseFailure::AfterUpstreamBytes {
+                        err: ConnError::Io(e),
+                        client_head_sent: true,
+                    }
+                })?;
+                return Ok(StreamedResponse {
+                    parsed,
+                    raw_message: captured,
+                    truncated: true,
+                    plugin_tags: Vec::new(),
+                    plugin_note: String::new(),
+                });
+            }
+            read_exact_into(upstream, chunk_size, &mut body)
+                .await
+                .map_err(|err| ResponseFailure::AfterUpstreamBytes {
+                    err: err.into(),
+                    client_head_sent: false,
+                })?;
+            consume_chunk_terminator(upstream).await.map_err(|err| {
+                ResponseFailure::AfterUpstreamBytes {
+                    err: err.into(),
+                    client_head_sent: false,
+                }
+            })?;
+        }
+    } else if !parsed.framing.has_transfer_encoding
+        && let Some(len) = parsed.framing.content_length
+    {
+        body.reserve(len.min(INITIAL_BODY_CAP_BYTES));
+        read_exact_into(upstream, len, &mut body)
+            .await
+            .map_err(|err| ResponseFailure::AfterUpstreamBytes {
+                err: err.into(),
+                client_head_sent: false,
+            })?;
+    } else {
+        loop {
+            let chunk = upstream.fill_buf().await.map_err(|e| {
+                ResponseFailure::AfterUpstreamBytes {
+                    err: ConnError::Io(e),
+                    client_head_sent: false,
+                }
+            })?;
+            if chunk.is_empty() {
+                break;
+            }
+            if body.len().saturating_add(chunk.len()) > MAX_CAPTURE_BODY_BYTES {
+                exceeded = true;
+                break;
+            }
+            let take = chunk.len();
+            body.extend_from_slice(chunk);
+            upstream.consume(take);
+        }
+        if exceeded {
+            let mut lead = Vec::with_capacity(raw_head.len() + 4 + body.len());
+            lead.extend_from_slice(&raw_head);
+            lead.extend_from_slice(b"\r\n\r\n");
+            lead.extend_from_slice(&body);
+            client.write_all(&lead).await.map_err(|e| {
+                ResponseFailure::AfterUpstreamBytes {
+                    err: ConnError::Io(e),
+                    client_head_sent: true,
+                }
+            })?;
+            let mut captured = build_capped_raw_message(&raw_head, &body);
+            let mut truncated = true;
+            stream_until_eof(upstream, client, &mut captured, &mut truncated)
+                .await
+                .map_err(|err| ResponseFailure::AfterUpstreamBytes {
+                    err,
+                    client_head_sent: true,
+                })?;
+            client.flush().await.map_err(|e| {
+                ResponseFailure::AfterUpstreamBytes {
+                    err: ConnError::Io(e),
+                    client_head_sent: true,
+                }
+            })?;
+            return Ok(StreamedResponse {
+                parsed,
+                raw_message: captured,
+                truncated: true,
+                plugin_tags: Vec::new(),
+                plugin_note: String::new(),
+            });
+        }
+    }
+
+    // Invoke `on_response` on a blocking worker thread.
+    let (req_path, req_query) = split_path_and_query(hc.eff_target);
+    let req_headers = extract_raw_headers(hc.req_head);
+    let resp_headers = extract_raw_headers(&raw_head);
+    let req_ct = parse_request_head(hc.req_head)
+        .ok()
+        .and_then(|h| h.framing.content_type);
+    let hook_input = ProxyResponseHookInput {
+        req_meta: ProxyRequestMeta {
+            scheme: hc.target.scheme.clone(),
+            host: hc.target.host.clone(),
+            port: hc.target.port,
+            method: hc.method.to_string(),
+            path: req_path,
+            query: req_query,
+            content_type: req_ct,
+            body_len: hc.req_body.len(),
+        },
+        req_headers,
+        req_body: Arc::from(hc.req_body),
+        status: parsed.status_code,
+        reason: parsed.reason.clone(),
+        resp_headers,
+        resp_body: Arc::from(body.as_slice()),
+        content_encoding: parsed.framing.content_encoding.clone(),
+    };
+    let hook_clone = Arc::clone(hook);
+    let decision = tokio::task::spawn_blocking(move || hook_clone.on_response(hook_input))
+        .await
+        .unwrap_or_default();
+
+    let (wire_to_client, raw_history) = if decision.modifies_wire() {
+        let new_status = decision.status.unwrap_or(parsed.status_code);
+        let new_reason = decision
+            .reason
+            .unwrap_or_else(|| parsed.reason.clone());
+        let final_headers = decision
+            .headers
+            .unwrap_or_else(|| extract_raw_headers(&raw_head));
+        let body_modified = decision.body.is_some();
+        let final_body = decision.body.unwrap_or(body);
+        let new_head = rebuild_response_head(
+            parsed.minor_version,
+            new_status,
+            &new_reason,
+            &final_headers,
+            final_body.len(),
+            body_modified,
+            decision.auto_content_length,
+        );
+        if let Ok(reparsed) = parse_response_head(&new_head, hc.method) {
+            parsed = reparsed;
+        }
+        let mut wire = Vec::with_capacity(new_head.len() + 4 + final_body.len());
+        wire.extend_from_slice(&new_head);
+        wire.extend_from_slice(b"\r\n\r\n");
+        wire.extend_from_slice(&final_body);
+        let history = build_capped_raw_message(&new_head, &final_body);
+        (wire, history)
+    } else if parsed.framing.is_chunked {
+        let wire = build_request_wire(&raw_head, &body, true, &raw_trailers);
+        let history = build_capped_raw_message(&raw_head, &body);
+        (wire, history)
+    } else {
+        let mut wire = Vec::with_capacity(raw_head.len() + 4 + body.len());
+        wire.extend_from_slice(&raw_head);
+        wire.extend_from_slice(b"\r\n\r\n");
+        wire.extend_from_slice(&body);
+        let history = build_capped_raw_message(&raw_head, &body);
+        (wire, history)
+    };
+
+    client.write_all(&wire_to_client).await.map_err(|e| {
+        ResponseFailure::AfterUpstreamBytes {
+            err: ConnError::Io(e),
+            client_head_sent: true,
+        }
+    })?;
+    client.flush().await.map_err(|e| {
+        ResponseFailure::AfterUpstreamBytes {
+            err: ConnError::Io(e),
+            client_head_sent: true,
+        }
+    })?;
+
+    Ok(StreamedResponse {
+        parsed,
+        raw_message: raw_history,
+        truncated: false,
+        plugin_tags: decision.tags,
+        plugin_note: decision.note.unwrap_or_default(),
     })
 }
 

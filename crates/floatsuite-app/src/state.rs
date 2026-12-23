@@ -1620,6 +1620,7 @@ impl FloatSuiteApp {
         let cfg = ProxyConfig {
             listen_addr: self.proxy.listen_addr_input.trim().to_owned(),
             strict_upstream_tls: self.proxy.strict_upstream_tls,
+            plugin_hook: None,
         };
         if let Err(err) = self.backend.start_proxy(cfg) {
             self.proxy.last_error = Some(err.clone());

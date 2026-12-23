@@ -608,6 +608,7 @@ mod tests {
             .start_proxy(ProxyConfig {
                 listen_addr: "127.0.0.1:0".to_owned(),
                 strict_upstream_tls: false,
+                plugin_hook: None,
             })
             .expect("start proxy");
 
@@ -665,6 +666,7 @@ mod tests {
             .start_proxy(ProxyConfig {
                 listen_addr: "127.0.0.1:0".to_owned(),
                 strict_upstream_tls: false,
+                plugin_hook: None,
             })
             .expect("start proxy");
         let deadline = Instant::now() + Duration::from_secs(5);

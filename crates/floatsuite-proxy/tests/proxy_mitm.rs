@@ -43,6 +43,7 @@ async fn setup_proxy() -> TestEnv {
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             strict_upstream_tls: false,
+            plugin_hook: None,
         },
         ca,
         Arc::clone(&store),
@@ -401,6 +402,7 @@ async fn https_connect_mitm_with_dynamic_leaf_cert() {
             ProxyConfig {
                 listen_addr: "127.0.0.1:0".to_string(),
                 strict_upstream_tls: false,
+                plugin_hook: None,
             },
             Arc::clone(&ca),
             Arc::clone(&store),
@@ -1836,4 +1838,253 @@ async fn proxy_keep_alive_throughput_and_latency() {
     })
     .await
     .expect("test timed out");
+}
+
+#[tokio::test]
+async fn plugin_on_request_rewrites_headers_path_query_body_and_can_drop() {
+    use floatsuite_proxy::{
+        ProxyPluginHook, ProxyRequestDecision, ProxyRequestHookInput, ProxyRequestMeta,
+        ProxyRequestMutation, ProxyResponseDecision, ProxyResponseHookInput, ProxyResponseMeta,
+    };
+
+    struct TestReqHook;
+    impl ProxyPluginHook for TestReqHook {
+        fn has_request_hooks(&self) -> bool {
+            true
+        }
+        fn has_response_hooks(&self) -> bool {
+            false
+        }
+        fn matches_request(&self, _meta: &ProxyRequestMeta) -> bool {
+            true
+        }
+        fn matches_response(&self, _meta: &ProxyResponseMeta) -> bool {
+            false
+        }
+        fn on_request(&self, input: ProxyRequestHookInput) -> ProxyRequestDecision {
+            if input.meta.path == "/drop" {
+                return ProxyRequestDecision::Drop;
+            }
+            let mut hdrs = input.headers;
+            hdrs.push(("X-Plugin-Sign".to_string(), "sig-ok".to_string()));
+            ProxyRequestDecision::Modify(ProxyRequestMutation {
+                method: input.meta.method,
+                path: "/rewritten".to_string(),
+                query: "signed=1".to_string(),
+                headers: hdrs,
+                body: b"plugin-body".to_vec(),
+                auto_content_length: true,
+            })
+        }
+        fn on_response(&self, _input: ProxyResponseHookInput) -> ProxyResponseDecision {
+            ProxyResponseDecision::default()
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            let mut reader = BufReader::new(sock);
+            let (req, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("read")
+                .expect("some");
+            let head_str = String::from_utf8_lossy(&req.raw_head);
+            assert_eq!(req.target, "/rewritten?signed=1");
+            assert!(head_str.contains("X-Plugin-Sign: sig-ok"));
+            assert_eq!(req.body, b"plugin-body");
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            reader.get_mut().write_all(resp).await.expect("write");
+            reader.get_mut().flush().await.expect("flush");
+        });
+
+        let (_dir, ca, store) = setup_ca_and_store();
+        let (tx, _rx) = unbounded();
+        let proxy = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_string(),
+                strict_upstream_tls: false,
+                plugin_hook: Some(Arc::new(TestReqHook)),
+            },
+            ca,
+            Arc::clone(&store),
+            tx,
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start proxy");
+
+        // 1) Normal request gets rewritten
+        let sock = TcpStream::connect(proxy.listen_addr).await.expect("connect");
+        let mut client = BufReader::new(sock);
+        let req = format!(
+            "POST http://127.0.0.1:{port}/orig HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 4\r\nConnection: close\r\n\r\norig"
+        );
+        client.get_mut().write_all(req.as_bytes()).await.expect("write");
+        client.get_mut().flush().await.expect("flush");
+        let resp = read_raw_response(&mut client, "POST", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("resp");
+        assert_eq!(resp.status_code, 200);
+        assert_eq!(resp.body, b"ok");
+        server.await.expect("server");
+
+        // 2) Dropped request closes connection cleanly
+        let sock2 = TcpStream::connect(proxy.listen_addr).await.expect("connect 2");
+        let mut client2 = BufReader::new(sock2);
+        let drop_req = format!(
+            "GET http://127.0.0.1:{port}/drop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        client2.get_mut().write_all(drop_req.as_bytes()).await.expect("write drop");
+        client2.get_mut().flush().await.expect("flush drop");
+        let mut buf = Vec::new();
+        client2.read_to_end(&mut buf).await.expect("eof on drop");
+        assert!(buf.is_empty());
+
+        proxy.stop().await;
+    })
+    .await
+    .expect("timeout");
+}
+
+#[tokio::test]
+async fn plugin_on_response_modifies_body_attaches_tags_and_skips_unmatched_oversized() {
+    use floatsuite_proxy::{
+        ProxyPluginHook, ProxyRequestDecision, ProxyRequestHookInput, ProxyRequestMeta,
+        ProxyResponseDecision, ProxyResponseHookInput, ProxyResponseMeta,
+    };
+
+    struct TestRespHook;
+    impl ProxyPluginHook for TestRespHook {
+        fn has_request_hooks(&self) -> bool {
+            false
+        }
+        fn has_response_hooks(&self) -> bool {
+            true
+        }
+        fn matches_request(&self, _meta: &ProxyRequestMeta) -> bool {
+            false
+        }
+        fn matches_response(&self, meta: &ProxyResponseMeta) -> bool {
+            meta.path == "/hooked"
+        }
+        fn on_request(&self, _input: ProxyRequestHookInput) -> ProxyRequestDecision {
+            ProxyRequestDecision::Pass
+        }
+        fn on_response(&self, input: ProxyResponseHookInput) -> ProxyResponseDecision {
+            let mut hdrs = input.resp_headers;
+            hdrs.push(("X-Plugin-Patched".to_string(), "1".to_string()));
+            ProxyResponseDecision {
+                status: Some(201),
+                reason: Some("Patched".to_string()),
+                headers: Some(hdrs),
+                body: Some(b"patched-response".to_vec()),
+                auto_content_length: true,
+                tags: vec!["patched".to_string(), "secret".to_string()],
+                note: Some("response tagged by plugin".to_string()),
+            }
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let big_payload = vec![b'B'; 11 * 1024 * 1024];
+        let big_len = big_payload.len();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().await.expect("accept");
+                let mut reader = BufReader::new(sock);
+                let (req, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                    .await
+                    .expect("read")
+                    .expect("some");
+                if req.target == "/hooked" {
+                    let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\norig";
+                    reader.get_mut().write_all(resp).await.expect("write");
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {big_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    reader.get_mut().write_all(head.as_bytes()).await.expect("write big head");
+                    reader.get_mut().write_all(&big_payload).await.expect("write big body");
+                }
+                reader.get_mut().flush().await.expect("flush");
+            }
+        });
+
+        let (_dir, ca, store) = setup_ca_and_store();
+        let (tx, rx) = unbounded();
+        let proxy = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_string(),
+                strict_upstream_tls: false,
+                plugin_hook: Some(Arc::new(TestRespHook)),
+            },
+            ca,
+            Arc::clone(&store),
+            tx,
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start proxy");
+
+        // 1) Matched response gets modified and tagged in History
+        let sock = TcpStream::connect(proxy.listen_addr).await.expect("connect");
+        let mut client = BufReader::new(sock);
+        let req = format!(
+            "GET http://127.0.0.1:{port}/hooked HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        client.get_mut().write_all(req.as_bytes()).await.expect("write");
+        client.get_mut().flush().await.expect("flush");
+        let resp = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("resp");
+        assert_eq!(resp.status_code, 201);
+        assert_eq!(resp.body, b"patched-response");
+        assert!(String::from_utf8_lossy(&resp.raw_head).contains("X-Plugin-Patched: 1"));
+
+        // 2) Unmatched >10 MiB response streams intact without buffering
+        let sock2 = TcpStream::connect(proxy.listen_addr).await.expect("connect 2");
+        let mut client2 = BufReader::new(sock2);
+        let req2 = format!(
+            "GET http://127.0.0.1:{port}/big HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        client2.get_mut().write_all(req2.as_bytes()).await.expect("write 2");
+        client2.get_mut().flush().await.expect("flush 2");
+        let mut raw_big = Vec::new();
+        client2.read_to_end(&mut raw_big).await.expect("read big");
+        assert!(raw_big.len() > 11 * 1024 * 1024);
+
+        server.await.expect("server");
+
+        // Wait for both HistoryAdded events
+        let mut summaries = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while summaries.len() < 2 && std::time::Instant::now() < deadline {
+            if let Ok(ProxyEvent::HistoryAdded(s)) = rx.recv_timeout(Duration::from_millis(50)) {
+                summaries.push(s);
+            }
+        }
+        let hooked_row = summaries
+            .iter()
+            .find(|s| s.path == "/hooked")
+            .expect("hooked history row");
+        assert_eq!(hooked_row.status_code, 201);
+        assert_eq!(hooked_row.tags, vec!["patched", "secret"]);
+        assert_eq!(hooked_row.note, "response tagged by plugin");
+
+        let big_row = summaries
+            .iter()
+            .find(|s| s.path == "/big")
+            .expect("big history row");
+        assert!(big_row.truncated);
+        assert!(big_row.tags.is_empty());
+
+        proxy.stop().await;
+    })
+    .await
+    .expect("timeout");
 }
