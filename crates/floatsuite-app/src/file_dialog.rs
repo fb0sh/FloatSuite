@@ -328,7 +328,8 @@ mod win32 {
         }
 
         let waker = ui.waker();
-        let tx = tx.clone();
+        let waker_worker = waker.clone();
+        let tx_worker = tx.clone();
         let kind = dialog.kind;
         let title = dialog.title.clone();
         let directory = dialog.directory.clone();
@@ -369,12 +370,12 @@ mod win32 {
             };
 
             drop(owner);
-            let _ = tx.send(DialogResult {
+            let _ = tx_worker.send(DialogResult {
                 purpose,
                 path,
                 unavailable: false,
             });
-            waker.wake();
+            waker_worker.wake();
         });
 
         if !dispatched {
