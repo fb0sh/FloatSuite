@@ -31,6 +31,21 @@ pub enum SidebarMode {
     Modules,
 }
 
+/// In-app file/folder clipboard for sidebar Copy / Cut / Paste.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileClipboard {
+    pub path: PathBuf,
+    pub cut: bool,
+}
+
+/// Modal prompt active in the left sidebar (New File, New Folder, Rename).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarModal {
+    NewFile { parent_dir: PathBuf, is_http: bool },
+    NewFolder { parent_dir: PathBuf },
+    Rename { target: PathBuf },
+}
+
 /// Active theme variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -54,7 +69,7 @@ pub enum PayloadViewMode {
 }
 
 /// Identifies the view type owned by a tab in the right-hand tab bar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TabKind {
     History,
     Proxy,
@@ -636,6 +651,11 @@ pub struct FloatSuiteApp {
     pub http_files_cache: Vec<PathBuf>,
     pub tree_selected: Option<PathBuf>,
     pub tree_expanded: BTreeSet<PathBuf>,
+    pub file_clipboard: Option<FileClipboard>,
+    pub sidebar_modal: Option<SidebarModal>,
+    pub sidebar_modal_input: String,
+    pub sidebar_modal_error: Option<String>,
+    pub pending_delete_path: Option<PathBuf>,
     pub recent_workspaces: Vec<PathBuf>,
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
@@ -722,6 +742,11 @@ impl FloatSuiteApp {
             http_files_cache: Vec::new(),
             tree_selected: None,
             tree_expanded: BTreeSet::new(),
+            file_clipboard: None,
+            sidebar_modal: None,
+            sidebar_modal_input: String::new(),
+            sidebar_modal_error: None,
+            pending_delete_path: None,
             recent_workspaces: Vec::new(),
             sidebar_visible: true,
             sidebar_width: 232.0,
@@ -804,6 +829,11 @@ impl FloatSuiteApp {
         self.rebuild_http_files_cache();
         self.tree_selected = None;
         self.tree_expanded = expanded;
+        self.file_clipboard = None;
+        self.sidebar_modal = None;
+        self.sidebar_modal_input.clear();
+        self.sidebar_modal_error = None;
+        self.pending_delete_path = None;
 
         self.open_history_tab();
         self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
@@ -834,6 +864,343 @@ impl FloatSuiteApp {
             Err(err) => {
                 self.status_message = Some(format!("刷新文件树失败: {err}"));
             }
+        }
+    }
+
+    /// Creates a new file inside `parent_dir`, refreshes the tree, and opens it in a tab.
+    pub fn sidebar_create_file(&mut self, parent_dir: &Path, name: &str) -> Result<PathBuf, String> {
+        let Some(ws) = &self.workspace else {
+            return Err("未打开工作区".to_owned());
+        };
+        let created = ws
+            .create_file_in(parent_dir, name)
+            .map_err(|err| format!("创建文件失败: {err}"))?;
+        let parent_buf = parent_dir.to_path_buf();
+        self.refresh_file_tree();
+        self.tree_expanded.insert(parent_buf);
+        self.open_path(created.clone());
+        self.status_message = Some(format!(
+            "已新建文件: {}",
+            created
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
+        ));
+        Ok(created)
+    }
+
+    /// Creates a new directory inside `parent_dir`, refreshes the tree, and expands it.
+    pub fn sidebar_create_dir(&mut self, parent_dir: &Path, name: &str) -> Result<PathBuf, String> {
+        let Some(ws) = &self.workspace else {
+            return Err("未打开工作区".to_owned());
+        };
+        let created = ws
+            .create_dir_in(parent_dir, name)
+            .map_err(|err| format!("创建文件夹失败: {err}"))?;
+        let parent_buf = parent_dir.to_path_buf();
+        self.refresh_file_tree();
+        self.tree_expanded.insert(parent_buf);
+        self.tree_expanded.insert(created.clone());
+        self.tree_selected = Some(created.clone());
+        self.status_message = Some(format!(
+            "已新建文件夹: {}",
+            created
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
+        ));
+        Ok(created)
+    }
+
+    /// Renames `src` to `new_name`, remaps open tabs/expanded state, and refreshes the tree.
+    pub fn sidebar_rename(&mut self, src: &Path, new_name: &str) -> Result<PathBuf, String> {
+        let Some(ws) = &self.workspace else {
+            return Err("未打开工作区".to_owned());
+        };
+        let dest = ws
+            .rename_entry(src, new_name)
+            .map_err(|err| format!("重命名失败: {err}"))?;
+        self.remap_open_paths(src, &dest);
+        self.refresh_file_tree();
+        self.tree_selected = Some(dest.clone());
+        self.status_message = Some(format!(
+            "已重命名为: {}",
+            dest.file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
+        ));
+        Ok(dest)
+    }
+
+    /// Records `path` in the in-app file clipboard for Copy or Cut.
+    pub fn sidebar_set_clipboard(&mut self, path: PathBuf, cut: bool) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.file_clipboard = Some(FileClipboard { path, cut });
+        self.status_message = Some(if cut {
+            format!("已剪切: {name}")
+        } else {
+            format!("已复制: {name}")
+        });
+    }
+
+    /// Pastes the in-app clipboard entry into `dest_dir` (moves on cut, copies on copy).
+    pub fn sidebar_paste_into(&mut self, dest_dir: &Path) -> Result<PathBuf, String> {
+        let Some(clip) = self.file_clipboard.clone() else {
+            return Err("剪贴板为空".to_owned());
+        };
+        let result = if clip.cut {
+            let moved = self.sidebar_move(&clip.path, dest_dir)?;
+            self.file_clipboard = None;
+            moved
+        } else {
+            let Some(ws) = &self.workspace else {
+                return Err("未打开工作区".to_owned());
+            };
+            let copied = ws
+                .copy_entry(&clip.path, dest_dir)
+                .map_err(|err| format!("粘贴失败: {err}"))?;
+            self.refresh_file_tree();
+            self.tree_expanded.insert(dest_dir.to_path_buf());
+            self.tree_selected = Some(copied.clone());
+            self.status_message = Some(format!(
+                "已粘贴: {}",
+                copied
+                    .file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default()
+            ));
+            copied
+        };
+        Ok(result)
+    }
+
+    /// Duplicates `src` directly inside its parent folder (macOS / Winc style).
+    pub fn sidebar_duplicate(&mut self, src: &Path) -> Result<PathBuf, String> {
+        let Some(ws) = &self.workspace else {
+            return Err("未打开工作区".to_owned());
+        };
+        let parent = src
+            .parent()
+            .ok_or_else(|| "无法确定所在目录".to_owned())?
+            .to_path_buf();
+        let copied = ws
+            .copy_entry(src, &parent)
+            .map_err(|err| format!("创建副本失败: {err}"))?;
+        self.refresh_file_tree();
+        self.tree_expanded.insert(parent);
+        self.tree_selected = Some(copied.clone());
+        self.status_message = Some(format!(
+            "已创建副本: {}",
+            copied
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
+        ));
+        Ok(copied)
+    }
+
+    /// Moves `src` into `dest_dir` (used by both drag-and-drop and Cut+Paste).
+    pub fn sidebar_move(&mut self, src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+        let Some(ws) = &self.workspace else {
+            return Err("未打开工作区".to_owned());
+        };
+        let dest = ws
+            .move_entry(src, dest_dir)
+            .map_err(|err| format!("移动失败: {err}"))?;
+        if dest == src {
+            return Ok(dest);
+        }
+        self.remap_open_paths(src, &dest);
+        self.refresh_file_tree();
+        self.tree_expanded.insert(dest_dir.to_path_buf());
+        self.tree_selected = Some(dest.clone());
+        self.status_message = Some(format!(
+            "已移动: {}",
+            dest.file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
+        ));
+        Ok(dest)
+    }
+
+    /// Deletes `target` from disk, closes any open tabs under it, and refreshes the tree.
+    pub fn sidebar_delete(&mut self, target: &Path) -> Result<(), String> {
+        let Some(ws) = &self.workspace else {
+            return Err("未打开工作区".to_owned());
+        };
+        ws.delete_entry(target)
+            .map_err(|err| format!("删除失败: {err}"))?;
+        self.close_tabs_under(target);
+        if self
+            .file_clipboard
+            .as_ref()
+            .is_some_and(|c| c.path == target || c.path.starts_with(target))
+        {
+            self.file_clipboard = None;
+        }
+        if self
+            .tree_selected
+            .as_ref()
+            .is_some_and(|p| p == target || p.starts_with(target))
+        {
+            self.tree_selected = None;
+        }
+        self.tree_expanded
+            .retain(|p| p != target && !p.starts_with(target));
+        self.refresh_file_tree();
+        self.status_message = Some(format!(
+            "已删除: {}",
+            target
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
+        ));
+        Ok(())
+    }
+
+    /// Handles files/folders dropped onto the window from the OS file manager.
+    pub fn handle_external_dropped_files(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.workspace.is_none() {
+            if let Some(dir) = paths.iter().find(|p| p.is_dir()) {
+                if let Err(err) = self.open_workspace(dir.clone()) {
+                    self.status_message = Some(err);
+                }
+            } else if let Some(parent) = paths[0].parent().filter(|p| p.is_dir())
+                && let Err(err) = self.open_workspace(parent.to_path_buf())
+            {
+                self.status_message = Some(err);
+            }
+            return;
+        }
+        let Some(ws_root) = self.workspace.as_ref().map(|ws| ws.root.clone()) else {
+            return;
+        };
+        let mut opened_any = false;
+        for path in paths {
+            if path.is_dir() {
+                continue;
+            }
+            if path.starts_with(&ws_root) {
+                self.open_path(path.clone());
+                opened_any = true;
+            } else if let Some(ws) = &self.workspace {
+                let is_http = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("http"));
+                let dest_dir = if is_http {
+                    ws.repeater_dir()
+                } else {
+                    ws.root.clone()
+                };
+                if let Some(name) = path.file_name() {
+                    let mut dest = dest_dir.join(name);
+                    if dest.exists() {
+                        let stem = path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "file".to_owned());
+                        let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
+                        for idx in 1u32..=1000 {
+                            let candidate = match &ext {
+                                Some(e) => dest_dir.join(format!("{stem}-{idx}.{e}")),
+                                None => dest_dir.join(format!("{stem}-{idx}")),
+                            };
+                            if !candidate.exists() {
+                                dest = candidate;
+                                break;
+                            }
+                        }
+                    }
+                    if fs::copy(path, &dest).is_ok() {
+                        self.refresh_file_tree();
+                        self.tree_expanded.insert(dest_dir);
+                        self.open_path(dest);
+                        opened_any = true;
+                    }
+                }
+            }
+        }
+        if opened_any {
+            self.status_message = Some("已打开拖入文件".to_owned());
+        }
+    }
+
+    fn remap_open_paths(&mut self, old_base: &Path, new_base: &Path) {
+        let remap = |p: &Path| -> Option<PathBuf> {
+            if p == old_base {
+                Some(new_base.to_path_buf())
+            } else if let Ok(rel) = p.strip_prefix(old_base) {
+                Some(new_base.join(rel))
+            } else {
+                None
+            }
+        };
+
+        let mut updated_titles: HashMap<TabKind, String> = HashMap::new();
+        for (&id, file) in &mut self.files {
+            if let Some(next) = remap(&file.path) {
+                file.path = next.clone();
+                if let Some(name) = next.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                    updated_titles.insert(TabKind::File(id), name);
+                }
+            }
+        }
+        for (&id, rep) in &mut self.repeaters {
+            if let Some(path) = rep.path.as_deref()
+                && let Some(next) = remap(path)
+            {
+                rep.path = Some(next.clone());
+                if let Some(name) = next.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                    updated_titles.insert(TabKind::Repeater(id), name);
+                }
+            }
+        }
+        for tab in &mut self.tabs {
+            if let Some(new_title) = updated_titles.remove(&tab.kind) {
+                tab.title = new_title;
+            }
+        }
+        let next_expanded: BTreeSet<PathBuf> = self
+            .tree_expanded
+            .iter()
+            .map(|p| remap(p).unwrap_or_else(|| p.clone()))
+            .collect();
+        self.tree_expanded = next_expanded;
+        if let Some(clip) = &mut self.file_clipboard
+            && let Some(next) = remap(&clip.path)
+        {
+            clip.path = next;
+        }
+    }
+
+    fn close_tabs_under(&mut self, target: &Path) {
+        let to_close: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match tab.kind {
+                TabKind::File(fid) => self
+                    .files
+                    .get(&fid)
+                    .filter(|f| f.path == target || f.path.starts_with(target))
+                    .map(|_| tab.id),
+                TabKind::Repeater(rid) => self
+                    .repeaters
+                    .get(&rid)
+                    .and_then(|r| r.path.as_deref())
+                    .filter(|p| *p == target || p.starts_with(target))
+                    .map(|_| tab.id),
+                _ => None,
+            })
+            .collect();
+        for id in to_close {
+            self.close_tab(id);
         }
     }
 

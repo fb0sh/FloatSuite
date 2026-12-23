@@ -78,6 +78,16 @@ pub enum WorkspaceError {
     TomlSerialize(#[from] toml::ser::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("invalid entry name: {0}")]
+    InvalidName(String),
+    #[error("path is outside workspace: {0}")]
+    OutsideWorkspace(PathBuf),
+    #[error("cannot modify protected FloatSuite item: {0}")]
+    ProtectedPath(PathBuf),
+    #[error("target already exists: {0}")]
+    AlreadyExists(PathBuf),
+    #[error("cannot move or copy a directory into itself: {0}")]
+    InvalidMoveTarget(PathBuf),
 }
 
 impl Workspace {
@@ -197,6 +207,220 @@ impl Workspace {
             }
         }
     }
+
+    /// Creates a new file inside `parent_dir` (must be within the workspace).
+    /// If `name` ends with `.http`, initializes it with a minimal valid HTTP template.
+    pub fn create_file_in(
+        &self,
+        parent_dir: &Path,
+        name: &str,
+    ) -> Result<PathBuf, WorkspaceError> {
+        let name = validate_entry_name(name)?;
+        self.ensure_within_workspace(parent_dir)?;
+        if !parent_dir.is_dir() {
+            return Err(WorkspaceError::NotADirectory(parent_dir.to_path_buf()));
+        }
+        let dest = parent_dir.join(name);
+        let initial: &[u8] = if dest
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("http"))
+        {
+            b"# @target https://example.com:443\n# @auto-content-length true\nGET / HTTP/1.1\nHost: example.com\n\n"
+        } else {
+            b""
+        };
+        match OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(mut f) => {
+                if !initial.is_empty() {
+                    f.write_all(initial)?;
+                }
+                Ok(dest)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(WorkspaceError::AlreadyExists(dest))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Creates a new subdirectory inside `parent_dir` (must be within the workspace).
+    pub fn create_dir_in(
+        &self,
+        parent_dir: &Path,
+        name: &str,
+    ) -> Result<PathBuf, WorkspaceError> {
+        let name = validate_entry_name(name)?;
+        self.ensure_within_workspace(parent_dir)?;
+        if !parent_dir.is_dir() {
+            return Err(WorkspaceError::NotADirectory(parent_dir.to_path_buf()));
+        }
+        let dest = parent_dir.join(name);
+        match fs::create_dir(&dest) {
+            Ok(()) => Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(WorkspaceError::AlreadyExists(dest))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Renames a file or directory within its current parent directory.
+    pub fn rename_entry(&self, src: &Path, new_name: &str) -> Result<PathBuf, WorkspaceError> {
+        let new_name = validate_entry_name(new_name)?;
+        self.ensure_mutable_entry(src)?;
+        let parent = src
+            .parent()
+            .ok_or_else(|| WorkspaceError::OutsideWorkspace(src.to_path_buf()))?;
+        let dest = parent.join(new_name);
+        if dest == src {
+            return Ok(dest);
+        }
+        if dest.exists() {
+            return Err(WorkspaceError::AlreadyExists(dest));
+        }
+        fs::rename(src, &dest)?;
+        Ok(dest)
+    }
+
+    /// Moves a file or directory into `dest_dir`.
+    pub fn move_entry(&self, src: &Path, dest_dir: &Path) -> Result<PathBuf, WorkspaceError> {
+        self.ensure_mutable_entry(src)?;
+        self.ensure_within_workspace(dest_dir)?;
+        if !dest_dir.is_dir() {
+            return Err(WorkspaceError::NotADirectory(dest_dir.to_path_buf()));
+        }
+        if src.is_dir() && (dest_dir == src || dest_dir.starts_with(src)) {
+            return Err(WorkspaceError::InvalidMoveTarget(dest_dir.to_path_buf()));
+        }
+        let file_name = src
+            .file_name()
+            .ok_or_else(|| WorkspaceError::InvalidName(src.display().to_string()))?;
+        let dest = dest_dir.join(file_name);
+        if dest == src {
+            return Ok(dest);
+        }
+        if dest.exists() {
+            return Err(WorkspaceError::AlreadyExists(dest));
+        }
+        fs::rename(src, &dest)?;
+        Ok(dest)
+    }
+
+    /// Copies a file or directory recursively into `dest_dir`, deduplicating names on collision.
+    pub fn copy_entry(&self, src: &Path, dest_dir: &Path) -> Result<PathBuf, WorkspaceError> {
+        self.ensure_within_workspace(src)?;
+        self.ensure_within_workspace(dest_dir)?;
+        if src == self.root || src == self.floatsuite_dir() || src == self.history_db_path() {
+            return Err(WorkspaceError::ProtectedPath(src.to_path_buf()));
+        }
+        if !dest_dir.is_dir() {
+            return Err(WorkspaceError::NotADirectory(dest_dir.to_path_buf()));
+        }
+        if src.is_dir() && (dest_dir == src || dest_dir.starts_with(src)) {
+            return Err(WorkspaceError::InvalidMoveTarget(dest_dir.to_path_buf()));
+        }
+        let dest = unique_copy_destination(src, dest_dir)?;
+        copy_recursive(src, &dest)?;
+        Ok(dest)
+    }
+
+    /// Deletes a file or directory inside the workspace (protecting root, `.floatsuite`, and `history.db`).
+    pub fn delete_entry(&self, target: &Path) -> Result<(), WorkspaceError> {
+        self.ensure_mutable_entry(target)?;
+        if target.is_dir() {
+            fs::remove_dir_all(target)?;
+        } else if target.exists() {
+            fs::remove_file(target)?;
+        }
+        Ok(())
+    }
+
+    /// Returns whether `path` is a protected workspace metadata item (`.floatsuite` root or `history.db`).
+    pub fn is_protected_path(&self, path: &Path) -> bool {
+        path == self.root || path == self.floatsuite_dir() || path == self.history_db_path()
+    }
+
+    fn ensure_within_workspace(&self, path: &Path) -> Result<(), WorkspaceError> {
+        if !path.starts_with(&self.root) {
+            return Err(WorkspaceError::OutsideWorkspace(path.to_path_buf()));
+        }
+        Ok(())
+    }
+
+    fn ensure_mutable_entry(&self, path: &Path) -> Result<(), WorkspaceError> {
+        self.ensure_within_workspace(path)?;
+        if self.is_protected_path(path) {
+            return Err(WorkspaceError::ProtectedPath(path.to_path_buf()));
+        }
+        Ok(())
+    }
+}
+
+fn validate_entry_name(raw: &str) -> Result<&str, WorkspaceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(WorkspaceError::InvalidName(raw.to_string()));
+    }
+    Ok(trimmed)
+}
+
+fn unique_copy_destination(src: &Path, dest_dir: &Path) -> Result<PathBuf, WorkspaceError> {
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| WorkspaceError::InvalidName(src.display().to_string()))?;
+    let initial = dest_dir.join(name);
+    if !initial.exists() {
+        return Ok(initial);
+    }
+
+    let (stem, ext) = if src.is_dir() {
+        (name.to_string(), None)
+    } else {
+        match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_string(), Some(e.to_string())),
+            _ => (name.to_string(), None),
+        }
+    };
+
+    for idx in 1u32..=10_000 {
+        let suffix = if idx == 1 {
+            " copy".to_string()
+        } else {
+            format!(" copy {idx}")
+        };
+        let candidate_name = match &ext {
+            Some(e) => format!("{stem}{suffix}.{e}"),
+            None => format!("{stem}{suffix}"),
+        };
+        let candidate = dest_dir.join(candidate_name);
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(WorkspaceError::AlreadyExists(initial))
+}
+
+fn copy_recursive(src: &Path, dest: &Path) -> Result<(), std::io::Error> {
+    if src.is_dir() {
+        fs::create_dir_all(dest)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let child_src = entry.path();
+            let child_dest = dest.join(entry.file_name());
+            copy_recursive(&child_src, &child_dest)?;
+        }
+    } else {
+        fs::copy(src, dest)?;
+    }
+    Ok(())
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
@@ -555,5 +779,75 @@ mod tests {
             .expect("readable_subdir present");
         assert_eq!(readable_node.children.len(), 1);
         assert_eq!(readable_node.children[0].name, "ok.http");
+    }
+
+    #[test]
+    fn workspace_file_ops_create_rename_copy_move_delete_and_guard_protected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::open(dir.path().to_path_buf()).expect("open");
+
+        // Create file & folder
+        let sub = ws.create_dir_in(&ws.root, "scripts").expect("create dir");
+        assert!(sub.is_dir());
+        let http_file = ws
+            .create_file_in(&ws.repeater_dir(), "probe.http")
+            .expect("create http");
+        let http_content = fs::read_to_string(&http_file).expect("read http");
+        assert!(http_content.contains("# @target"));
+
+        // Invalid names rejected
+        assert!(matches!(
+            ws.create_file_in(&ws.root, "../evil.txt"),
+            Err(WorkspaceError::InvalidName(_))
+        ));
+
+        // Copy deduplicates automatically
+        let copy1 = ws
+            .copy_entry(&http_file, &ws.repeater_dir())
+            .expect("copy 1");
+        assert_eq!(
+            copy1.file_name().and_then(|n| n.to_str()),
+            Some("probe copy.http")
+        );
+        let copy2 = ws
+            .copy_entry(&http_file, &ws.repeater_dir())
+            .expect("copy 2");
+        assert_eq!(
+            copy2.file_name().and_then(|n| n.to_str()),
+            Some("probe copy 2.http")
+        );
+
+        // Rename
+        let renamed = ws.rename_entry(&copy1, "auth.http").expect("rename");
+        assert!(renamed.is_file());
+        assert!(!copy1.exists());
+
+        // Move into subdir
+        let moved = ws.move_entry(&renamed, &sub).expect("move");
+        assert_eq!(moved, sub.join("auth.http"));
+        assert!(moved.is_file());
+        assert!(!renamed.exists());
+
+        // Moving folder into itself rejected
+        assert!(matches!(
+            ws.move_entry(&sub, &sub),
+            Err(WorkspaceError::InvalidMoveTarget(_))
+        ));
+
+        // Protected paths cannot be deleted or renamed
+        assert!(matches!(
+            ws.delete_entry(&ws.floatsuite_dir()),
+            Err(WorkspaceError::ProtectedPath(_))
+        ));
+        assert!(matches!(
+            ws.rename_entry(&ws.history_db_path(), "other.db"),
+            Err(WorkspaceError::ProtectedPath(_))
+        ));
+
+        // Delete file & directory cleanly
+        ws.delete_entry(&copy2).expect("delete file");
+        assert!(!copy2.exists());
+        ws.delete_entry(&sub).expect("delete dir");
+        assert!(!sub.exists());
     }
 }

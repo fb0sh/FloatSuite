@@ -73,10 +73,16 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
     dispatch_actions(app, ui);
     handle_file_dialogs(app, ui);
+    let dropped_external: Vec<PathBuf> = ui.dropped_files().to_vec();
+    if !dropped_external.is_empty() {
+        app.handle_external_dropped_files(&dropped_external);
+    }
 
     let t = ui.theme();
     let is_dark = t.is_dark();
     let outer_bg = shell_bg(is_dark);
+    let sidebar_target = if app.sidebar_visible { 1.0 } else { 0.0 };
+    let sidebar_progress = ui.spring("sidebar_slide", sidebar_target).clamp(0.0, 1.0);
 
     ui.column().fill().bg(outer_bg).children(|ui| {
         ui.row()
@@ -87,7 +93,7 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .children(|ui| {
                 if app.workspace.is_none() {
                     show_welcome_shell(app, ui);
-                } else if app.sidebar_visible {
+                } else if app.sidebar_visible && sidebar_progress >= 0.999 {
                     let mut sidebar_w = app.sidebar_width;
                     ui.resizable(&mut sidebar_w)
                         .min(180)
@@ -100,6 +106,19 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             show_right_pane(app, ui);
                         });
                     app.sidebar_width = sidebar_w;
+                } else if sidebar_progress > 0.01 {
+                    let anim_w = (app.sidebar_width * sidebar_progress).max(1.0);
+                    ui.row().fill().gap(6).children(|ui| {
+                        ui.column()
+                            .w(anim_w)
+                            .h_fill()
+                            .opacity(sidebar_progress)
+                            .overflow_hidden()
+                            .children(|ui| {
+                                sidebar::show_sidebar(app, ui);
+                            });
+                        show_right_pane(app, ui);
+                    });
                 } else {
                     show_right_pane(app, ui);
                 }
@@ -378,14 +397,16 @@ fn show_right_pane(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let border = card_border(t.is_dark());
     let has_tabs = !app.tabs.is_empty();
+    let mut dropped_to_open: Option<PathBuf> = None;
 
-    ui.column()
+    let (_, pane_resp) = ui
+        .column()
         .fill()
         .bg(t.background)
         .border(1.0, border)
         .rounded(10)
         .overflow_hidden()
-        .children(|ui| {
+        .children_with_response(|ui| {
             show_tab_bar(app, ui);
             if has_tabs {
                 ui.separator();
@@ -409,6 +430,16 @@ fn show_right_pane(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 show_active_tab(app, ui);
             }
         });
+
+    let mut pane_drop = ui.drop_target::<sidebar::DraggedTreePath>(&pane_resp);
+    if let Some(sidebar::DraggedTreePath(path)) = pane_drop.drop()
+        && path.is_file()
+    {
+        dropped_to_open = Some(path);
+    }
+    if let Some(path) = dropped_to_open {
+        app.open_path(path);
+    }
 }
 
 fn show_tab_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {

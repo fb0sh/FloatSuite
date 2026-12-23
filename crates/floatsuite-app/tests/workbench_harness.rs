@@ -1063,6 +1063,90 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_d
 }
 
 #[test]
+fn sidebar_context_menu_copy_rename_delete_drag_move_and_spring_motion() {
+    use cpui::Key;
+    use floatsuite_app::{ThemeMode, build_theme};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join("scripts")).expect("create scripts");
+    fs::write(dir.path().join("notes.md"), "hello floatsuite\n").expect("write notes.md");
+
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1280, 800)
+            .theme(build_theme(ThemeMode::Light)),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) Right-click `notes.md` -> Duplicate (`创建副本`)
+    h.secondary_click(Role::TreeItem, "notes.md");
+    h.click(Role::MenuItem, "创建副本");
+    assert!(dir.path().join("notes copy.md").is_file());
+    assert!(h.find(Role::TreeItem, "notes copy.md").is_some());
+
+    // 2) Right-click `notes.md` -> Copy -> right-click `scripts` -> Paste
+    h.secondary_click(Role::TreeItem, "notes.md");
+    h.click(Role::MenuItem, "复制");
+    h.secondary_click(Role::TreeItem, "scripts");
+    h.click(Role::MenuItem, "粘贴");
+    assert!(dir.path().join("scripts/notes.md").is_file());
+
+    // 3) Open `notes copy.md` tab, then right-click -> Rename to `guide.md` (tab title & path remap)
+    h.click(Role::TreeItem, "notes copy.md");
+    assert!(h.app.tabs.iter().any(|t| t.title == "notes copy.md"));
+    h.secondary_click(Role::TreeItem, "notes copy.md");
+    h.click(Role::MenuItem, "重命名");
+    h.click(Role::TextInput, "侧栏名称输入");
+    for _ in 0..16 {
+        h.key(Key::Backspace);
+    }
+    h.type_text("guide.md");
+    h.key(Key::Enter);
+    assert!(dir.path().join("guide.md").is_file());
+    assert!(!dir.path().join("notes copy.md").exists());
+    assert!(h.app.tabs.iter().any(|t| t.title == "guide.md"));
+
+    // 4) Drag `guide.md` onto `scripts` folder to move it (open tab path remaps automatically)
+    let from = h.get(Role::TreeItem, "guide.md").center();
+    let to = h.get(Role::TreeItem, "scripts").center();
+    h.drag_at(from, to);
+    assert!(dir.path().join("scripts/guide.md").is_file());
+    assert!(!dir.path().join("guide.md").exists());
+    assert!(
+        h.app
+            .files
+            .values()
+            .any(|f| f.path == dir.path().join("scripts/guide.md"))
+    );
+
+    // 5) Right-click `guide.md` -> Delete -> confirm alert dialog (also closes open tab)
+    h.secondary_click(Role::TreeItem, "guide.md");
+    h.click(Role::MenuItem, "删除");
+    h.click(Role::Button, "删除");
+    assert!(!dir.path().join("scripts/guide.md").exists());
+    assert!(h.find(Role::TreeItem, "guide.md").is_none());
+    assert!(!h.app.tabs.iter().any(|t| t.title == "guide.md"));
+
+    // 6) Spring slide animation settles cleanly with motion enabled
+    let mut h_anim = Harness::with(
+        Setup::new()
+            .size(1280, 800)
+            .theme(build_theme(ThemeMode::Light))
+            .motion(true),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h_anim.click(Role::Button, "折叠侧栏");
+    h_anim.advance(Duration::from_millis(60));
+    h_anim.settle();
+    assert!(!h_anim.app.sidebar_visible);
+    assert!(h_anim.find(Role::Button, "展开侧栏").is_some());
+    h_anim.click(Role::Button, "展开侧栏");
+    h_anim.settle();
+    assert!(h_anim.app.sidebar_visible);
+    assert!(h_anim.find(Role::Button, "折叠侧栏").is_some());
+}
+
+#[test]
 #[ignore]
 fn capture_visual_screenshots() {
     use floatsuite_app::{RepeaterHistoryItem, ThemeMode, build_theme};
