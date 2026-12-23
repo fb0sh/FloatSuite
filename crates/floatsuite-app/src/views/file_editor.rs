@@ -1,0 +1,69 @@
+//! Plain-text workspace file editor tab view.
+
+use cpui::{IconName, Ui};
+
+use crate::state::FileTabState;
+
+/// Renders a plain-text file editor, returning `(Option<new_dirty>, save_clicked)`.
+pub fn show_file_editor(
+    file: &mut FileTabState,
+    title: &str,
+    ui: &mut Ui<'_>,
+) -> (Option<bool>, bool) {
+    let t = ui.theme();
+    let mut dirty_update: Option<bool> = None;
+    let mut save_clicked = false;
+    let dirty = file.content != file.saved_content;
+
+    ui.column().fill().bg(t.background).children(|ui| {
+        ui.row()
+            .w_fill()
+            .h(38)
+            .px(12)
+            .gap(8)
+            .items_center()
+            .bg(t.surface)
+            .children(|ui| {
+                ui.text(format_args!("{}", file.path.display()))
+                    .text_sm()
+                    .muted()
+                    .truncate();
+                ui.spacer();
+                if dirty {
+                    ui.badge("未保存");
+                }
+                if ui
+                    .button("保存")
+                    .icon(IconName::Save)
+                    .small()
+                    .outline()
+                    .disabled(!dirty)
+                    .clicked()
+                {
+                    save_clicked = true;
+                }
+            });
+        ui.separator();
+
+        if let Some(err) = &file.error {
+            ui.row().w_fill().px(12).py(6).children(|ui| {
+                ui.text(format_args!("{err}")).text_sm().text_color(t.danger);
+            });
+        }
+
+        ui.column().w_fill().h_fill().p(8).children(|ui| {
+            let resp = ui
+                .textarea(&mut file.content)
+                .mono()
+                .no_wrap()
+                .w_fill()
+                .h_fill()
+                .aria_label(format_args!("文件内容 {title}"));
+            if resp.changed() {
+                dirty_update = Some(file.content != file.saved_content);
+            }
+        });
+    });
+
+    (dirty_update, save_clicked)
+}

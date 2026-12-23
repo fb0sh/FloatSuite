@@ -5,3 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+cpui.workspace = true
+crossbeam-channel.workspace = true
+dirs.workspace = true
+floatsuite-core = { path = "../floatsuite-core" }
+floatsuite-proxy = { path = "../floatsuite-proxy" }
+floatsuite-terminal = { path = "../floatsuite-terminal" }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard.workspace = true
+
+[dev-dependencies]
+cpui-test.workspace = true
+tempfile.workspace = true
