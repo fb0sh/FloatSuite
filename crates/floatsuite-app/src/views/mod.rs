@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use cpui::{Align, Color, FileDialog, IconName, Motion, Side, Tone, Ui};
 
 use crate::actions::{Cmd, KeymapPreset, build_keymap_for, cmd_shortcut_label};
+use crate::file_dialog::{self, DialogPurpose};
 use crate::state::{CaExportFormat, FloatSuiteApp, TabKind, ThemeMode, build_theme};
 
 /// Sidebar expand/collapse slide duration matching Winc (`SIDEBAR_ANIMATION = 200ms`).
@@ -139,11 +140,15 @@ pub(crate) fn path_name_cow(path: &std::path::Path) -> std::borrow::Cow<'_, str>
 enum TabBarAction {
     Activate(u64),
     Close(u64),
+    OpenFolder,
+    OpenWorkspace(PathBuf),
     NewRepeater,
     NewTerminal,
     OpenHistory,
     OpenProxy,
     OpenPlugins,
+    ToggleIntercept,
+    ToggleSidebar,
     ToggleBottomTerminal,
 }
 
@@ -194,9 +199,7 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 .pt(5)
                 .px(5)
                 .children(|ui| {
-                    if app.workspace.is_none() {
-                        show_welcome_shell(app, chrome, sidebar_progress, ui);
-                    } else if app.sidebar_visible && sidebar_progress >= 0.999 {
+                    if app.sidebar_visible && sidebar_progress >= 0.999 {
                         // Make the idle splitter bar blend seamlessly into the outer shell tray
                         // (glowing accent only on hover/drag), matching Winc's clean card gap.
                         let mut shell_theme = base_theme;
@@ -268,275 +271,39 @@ fn dispatch_actions(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 }
 
 fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
-    let chosen_folder = ui
-        .file_dialog_result("open_folder")
-        .and_then(|paths| paths.first().cloned());
-    if let Some(folder) = chosen_folder
-        && let Err(err) = app.open_workspace(folder)
-    {
-        app.status_message = Some(err);
-    }
-
-    let chosen_ca = ui
-        .file_dialog_result("export_ca")
-        .and_then(|paths| paths.first().cloned());
-    if let Some(dest) = chosen_ca {
-        let format = app
-            .pending_ca_export_format
-            .take()
-            .unwrap_or(CaExportFormat::Pem);
-        let res = match format {
-            CaExportFormat::Pem => app.backend.export_ca_pem(&dest),
-            CaExportFormat::Der => app.backend.export_ca_der(&dest),
-        };
-        app.status_message = Some(match res {
-            Ok(()) => format!("已导出 CA 证书: {}", dest.display()),
-            Err(err) => err,
-        });
-    }
-
-    let chosen_plugin = ui
-        .file_dialog_result("import_plugin")
-        .and_then(|paths| paths.first().cloned());
-    if let Some(src) = chosen_plugin {
-        app.import_plugin_file(&src);
-    }
-}
-
-/// Winc-style empty workspace view: floating sidebar card (with Winc left-slide motion) +
-/// floating white card with centered minimalist keyboard-shortcut launcher.
-fn show_welcome_shell(
-    app: &mut FloatSuiteApp,
-    chrome: TopBarChrome,
-    sidebar_progress: f32,
-    ui: &mut Ui<'_>,
-) {
-    let t = ui.theme();
-    let is_dark = t.is_dark();
-    let border = card_border(is_dark);
-    let sb_bg = sidebar_bg(is_dark);
-    let mut open_recent: Option<PathBuf> = None;
-    let mut trigger_open_folder = false;
-    let toggle_sb_key = cmd_shortcut_label(ui, Cmd::ToggleSidebar);
-    let open_folder_key = cmd_shortcut_label(ui, Cmd::OpenFolder);
-    let new_rep_key = cmd_shortcut_label(ui, Cmd::NewRepeater);
-    let intercept_key = cmd_shortcut_label(ui, Cmd::ToggleIntercept);
-    let new_term_key = cmd_shortcut_label(ui, Cmd::NewTerminal);
-    let bottom_term_key = cmd_shortcut_label(ui, Cmd::ToggleBottomTerminal);
-
-    let full_w = app.sidebar_width.clamp(180.0, 320.0).round();
-    let card_gap = (5.0 * sidebar_progress).round();
-
-    ui.row().fill().gap(card_gap).children(|ui| {
-        // Left floating off-white sidebar card with Winc-style horizontal slide
-        if sidebar_progress > 0.001 {
-            let visible_w = (full_w * sidebar_progress).round().max(1.0);
-            let slide_x = visible_w - full_w;
-            let card_alpha = (sidebar_progress * 1.15).clamp(0.0, 1.0);
-            ui.row()
-                .w(visible_w)
-                .h_fill()
-                .overflow_hidden()
-                .translate(slide_x, 0.0)
-                .opacity(card_alpha)
-                .children(|ui| {
-                    ui.column()
-                        .w(full_w)
-                        .h_fill()
-                        .bg(sb_bg)
-                        .border(1.0, border)
-                        .rounded(10)
-                        .overflow_hidden()
-                        .children(|ui| {
-                            ui.row()
-                                .w_fill()
-                                .h(chrome.height)
-                                .pl(chrome.left_pad)
-                                .pr(8)
-                                .gap(4)
-                                .items_center()
-                                .drag_window()
-                                .children(|ui| {
-                                    with_chrome_icons(ui, |ui| {
-                                        if ui
-                                            .button("折叠侧栏")
-                                            .icon(IconName::Sidebar)
-                                            .icon_only()
-                                            .small()
-                                            .ghost()
-                                            .aria_label("折叠侧栏")
-                                            .tooltip(format_args!("折叠侧栏 ({toggle_sb_key})"))
-                                            .clicked()
-                                        {
-                                            app.sidebar_visible = false;
-                                        }
-                                    });
-                                    ui.spacer();
-                                });
-
-                            ui.row()
-                                .w_fill()
-                                .h(28)
-                                .pl(14)
-                                .pr(8)
-                                .gap(6)
-                                .items_center()
-                                .children(|ui| {
-                                    ui.row()
-                                        .size(19, 19)
-                                        .center()
-                                        .rounded(5)
-                                        .bg(t.accent)
-                                        .children(|ui| {
-                                            ui.text("FS")
-                                                .text_size(10)
-                                                .text_color(t.accent_foreground);
-                                        });
-                                    ui.text("FloatSuite").text_sm();
-                                });
-
-                            ui.scroll().w_fill().h_fill().px(8).py(6).children(|ui| {
-                                ui.column().w_fill().gap(2).children(|ui| {
-                                    if app.recent_workspaces.is_empty() {
-                                        ui.column().w_fill().p(8).gap(4).children(|ui| {
-                                            ui.text("未打开文件夹").text_sm().muted();
-                                            ui.text("打开本地目录开始抓包与重放")
-                                                .text_size(11.5)
-                                                .muted();
-                                        });
-                                    } else {
-                                        ui.row().w_fill().px(6).py(4).children(|ui| {
-                                            ui.text("最近项目").text_size(11.5).muted();
-                                        });
-                                        for path in &app.recent_workspaces {
-                                            let label = path_name_cow(path);
-                                            ui.key(path, |ui| {
-                                                if ui
-                                                    .button(format_args!("{label}"))
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(IconName::Folder)
-                                                    .w_fill()
-                                                    .aria_label(format_args!("打开最近项目 {label}"))
-                                                    .tooltip(format_args!("{}", path.display()))
-                                                    .clicked()
-                                                {
-                                                    open_recent = Some(path.clone());
-                                                }
-                                            });
-                                        }
-                                    }
-                                });
-                            });
-                        });
-                });
+    for result in file_dialog::poll_results(ui, &app.file_dialogs) {
+        if result.unavailable {
+            app.status_message = Some("无法打开系统文件对话框，可直接将文件夹拖入窗口".to_owned());
+            continue;
         }
-
-        // Right floating white main card with Winc centered shortcut list
-        ui.column()
-            .fill()
-            .bg(t.background)
-            .border(1.0, border)
-            .rounded(10)
-            .overflow_hidden()
-            .children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .h(chrome.height)
-                    .pl(if app.sidebar_visible { 10.0 } else { chrome.left_pad })
-                    .pr(8)
-                    .gap(4)
-                    .items_center()
-                    .drag_window()
-                    .children(|ui| {
-                        with_chrome_icons(ui, |ui| {
-                            if !app.sidebar_visible
-                                && ui
-                                    .button("展开侧栏")
-                                    .icon(IconName::SidebarCollapsed)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .aria_label("展开侧栏")
-                                    .tooltip(format_args!("展开侧栏 ({toggle_sb_key})"))
-                                    .clicked()
-                            {
-                                app.sidebar_visible = true;
-                            }
-                            if ui
-                                .button("打开工作区")
-                                .icon(IconName::Plus)
-                                .icon_only()
-                                .small()
-                                .ghost()
-                                .aria_label("打开工作区")
-                                .tooltip(format_args!("打开项目文件夹 ({open_folder_key})"))
-                                .clicked()
-                            {
-                                trigger_open_folder = true;
-                            }
-                        });
-                        ui.spacer();
-                        show_window_controls(ui);
-                    });
-
-                ui.column().fill().center().p(24).children(|ui| {
-                    ui.column().w(288).gap(6).children(|ui| {
-                        // Primary interactive shortcut row: "打开文件夹"
-                        ui.row().w_fill().items_center().children(|ui| {
-                            with_chrome_icons(ui, |ui| {
-                                if ui
-                                    .button("打开文件夹")
-                                    .ghost()
-                                    .icon(IconName::FolderOpen)
-                                    .small()
-                                    .clicked()
-                                {
-                                    trigger_open_folder = true;
-                                }
-                            });
-                            ui.spacer();
-                            ui.kbd(format_args!("{open_folder_key}"));
-                        });
-
-                        show_shortcut_hint_row(ui, IconName::Send, "新建 Repeater 请求", &new_rep_key);
-                        show_shortcut_hint_row(ui, IconName::Zap, "切换 Proxy 拦截", &intercept_key);
-                        show_shortcut_hint_row(ui, IconName::Terminal, "新建终端", &new_term_key);
-                        show_shortcut_hint_row(ui, IconName::Sidebar, "显示或隐藏侧栏", &toggle_sb_key);
-                        show_shortcut_hint_row(ui, IconName::PanelBottom, "底部终端抽屉", &bottom_term_key);
-                    });
+        let Some(path) = result.path else {
+            continue;
+        };
+        match result.purpose {
+            DialogPurpose::OpenFolder => {
+                if let Err(err) = app.open_workspace(path) {
+                    app.status_message = Some(err);
+                }
+            }
+            DialogPurpose::ExportCa => {
+                let format = app
+                    .pending_ca_export_format
+                    .take()
+                    .unwrap_or(CaExportFormat::Pem);
+                let res = match format {
+                    CaExportFormat::Pem => app.backend.export_ca_pem(&path),
+                    CaExportFormat::Der => app.backend.export_ca_der(&path),
+                };
+                app.status_message = Some(match res {
+                    Ok(()) => format!("已导出 CA 证书: {}", path.display()),
+                    Err(err) => err,
                 });
-            });
-    });
-
-    if trigger_open_folder {
-        ui.show_file_dialog(
-            "open_folder",
-            FileDialog::open_folder().title("打开项目文件夹"),
-        );
+            }
+            DialogPurpose::ImportPlugin => {
+                app.import_plugin_file(&path);
+            }
+        }
     }
-    if let Some(path) = open_recent
-        && let Err(err) = app.open_workspace(path)
-    {
-        app.status_message = Some(err);
-    }
-}
-
-fn show_shortcut_hint_row(ui: &mut Ui<'_>, icon: IconName, label: &str, kbd: &str) {
-    let t = ui.theme();
-    ui.row()
-        .w_fill()
-        .h(26)
-        .pl(6)
-        .pr(0)
-        .gap(7)
-        .items_center()
-        .children(|ui| {
-            ui.icon(icon).size(14).text_color(t.muted_foreground);
-            ui.text(label).text_sm().muted();
-            ui.spacer();
-            ui.kbd(format_args!("{kbd}"));
-        });
 }
 
 fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) {
@@ -718,6 +485,14 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                             .response();
                         ui.dropdown_menu(&add_btn).children(|ui| {
                             if ui
+                                .menu_item("打开目录...")
+                                .icon(IconName::FolderOpen)
+                                .clicked()
+                            {
+                                action = Some(TabBarAction::OpenFolder);
+                            }
+                            ui.menu_separator();
+                            if ui
                                 .menu_item("新建 Repeater 请求")
                                 .icon(IconName::Send)
                                 .clicked()
@@ -777,11 +552,23 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
         match act {
             TabBarAction::Activate(id) => app.activate_tab(id),
             TabBarAction::Close(id) => app.close_tab(id),
+            TabBarAction::OpenFolder => app.show_file_dialog(
+                ui,
+                DialogPurpose::OpenFolder,
+                FileDialog::open_folder().title("打开目录"),
+            ),
+            TabBarAction::OpenWorkspace(path) => {
+                if let Err(err) = app.open_workspace(path) {
+                    app.status_message = Some(err);
+                }
+            }
             TabBarAction::NewRepeater => app.new_repeater_tab(),
             TabBarAction::NewTerminal => app.open_terminal_tab(),
             TabBarAction::OpenHistory => app.open_history_tab(),
             TabBarAction::OpenProxy => app.open_proxy_tab(),
             TabBarAction::OpenPlugins => app.open_plugins_tab(),
+            TabBarAction::ToggleIntercept => app.toggle_intercept(),
+            TabBarAction::ToggleSidebar => app.sidebar_visible = !app.sidebar_visible,
             TabBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
         }
     }
@@ -877,73 +664,186 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .map(|t| (t.id, t.kind, t.title.clone()));
 
     let Some((tab_id, kind, title)) = active else {
+        // Winc-aligned Welcome / Empty main pane: brand title + version, clickable "开始"
+        // actions with dynamic keycaps, and clickable "最近" workspaces list.
         let mut launch: Option<TabBarAction> = None;
+        let open_folder_key = cmd_shortcut_label(ui, Cmd::OpenFolder);
         let new_rep_key = cmd_shortcut_label(ui, Cmd::NewRepeater);
         let intercept_key = cmd_shortcut_label(ui, Cmd::ToggleIntercept);
         let new_term_key = cmd_shortcut_label(ui, Cmd::NewTerminal);
+        let toggle_sb_key = cmd_shortcut_label(ui, Cmd::ToggleSidebar);
+        let bottom_term_key = cmd_shortcut_label(ui, Cmd::ToggleBottomTerminal);
+
         ui.column().fill().center().p(24).children(|ui| {
-            ui.column().w(288).gap(6).children(|ui| {
+            ui.column().w(360).gap(6).children(|ui| {
+                ui.column().w_fill().pb(10).gap(2).children(|ui| {
+                    ui.title("FloatSuite");
+                    ui.text(format_args!("版本 {}", env!("CARGO_PKG_VERSION")))
+                        .text_sm()
+                        .muted();
+                });
+
+                ui.row().w_fill().pt(4).pb(2).children(|ui| {
+                    ui.text("开始").text_sm().muted();
+                });
+
                 ui.row().w_fill().items_center().children(|ui| {
-                    if ui
-                        .button("新建 Repeater 请求")
-                        .ghost()
-                        .icon(IconName::Send)
-                        .small()
-                        .clicked()
-                    {
-                        launch = Some(TabBarAction::NewRepeater);
-                    }
+                    with_chrome_icons(ui, |ui| {
+                        if ui
+                            .button("打开文件夹")
+                            .ghost()
+                            .icon(IconName::FolderOpen)
+                            .small()
+                            .clicked()
+                        {
+                            launch = Some(TabBarAction::OpenFolder);
+                        }
+                    });
+                    ui.spacer();
+                    ui.kbd(format_args!("{open_folder_key}"));
+                });
+
+                ui.row().w_fill().items_center().children(|ui| {
+                    with_chrome_icons(ui, |ui| {
+                        if ui
+                            .button("新建 Repeater 请求")
+                            .ghost()
+                            .icon(IconName::Send)
+                            .small()
+                            .clicked()
+                        {
+                            launch = Some(TabBarAction::NewRepeater);
+                        }
+                    });
                     ui.spacer();
                     ui.kbd(format_args!("{new_rep_key}"));
                 });
+
                 ui.row().w_fill().items_center().children(|ui| {
-                    if ui
-                        .button("打开 History")
-                        .ghost()
-                        .icon(IconName::History)
-                        .small()
-                        .clicked()
-                    {
-                        launch = Some(TabBarAction::OpenHistory);
-                    }
-                    ui.spacer();
-                    ui.text("History").text_size(11).muted();
-                });
-                ui.row().w_fill().items_center().children(|ui| {
-                    if ui
-                        .button("打开 Proxy")
-                        .ghost()
-                        .icon(IconName::Zap)
-                        .small()
-                        .clicked()
-                    {
-                        launch = Some(TabBarAction::OpenProxy);
-                    }
+                    with_chrome_icons(ui, |ui| {
+                        if ui
+                            .button("切换 Proxy 拦截")
+                            .ghost()
+                            .icon(IconName::Zap)
+                            .small()
+                            .clicked()
+                        {
+                            launch = Some(TabBarAction::ToggleIntercept);
+                        }
+                    });
                     ui.spacer();
                     ui.kbd(format_args!("{intercept_key}"));
                 });
+
                 ui.row().w_fill().items_center().children(|ui| {
-                    if ui
-                        .button("新建终端")
-                        .ghost()
-                        .icon(IconName::Terminal)
-                        .small()
-                        .clicked()
-                    {
-                        launch = Some(TabBarAction::NewTerminal);
-                    }
+                    with_chrome_icons(ui, |ui| {
+                        if ui
+                            .button("新建终端")
+                            .ghost()
+                            .icon(IconName::Terminal)
+                            .small()
+                            .clicked()
+                        {
+                            launch = Some(TabBarAction::NewTerminal);
+                        }
+                    });
                     ui.spacer();
                     ui.kbd(format_args!("{new_term_key}"));
                 });
+
+                ui.row().w_fill().items_center().children(|ui| {
+                    with_chrome_icons(ui, |ui| {
+                        if ui
+                            .button("显示或隐藏侧栏")
+                            .ghost()
+                            .icon(IconName::Sidebar)
+                            .small()
+                            .clicked()
+                        {
+                            launch = Some(TabBarAction::ToggleSidebar);
+                        }
+                    });
+                    ui.spacer();
+                    ui.kbd(format_args!("{toggle_sb_key}"));
+                });
+
+                ui.row().w_fill().items_center().children(|ui| {
+                    with_chrome_icons(ui, |ui| {
+                        if ui
+                            .button("底部终端抽屉")
+                            .ghost()
+                            .icon(IconName::PanelBottom)
+                            .small()
+                            .clicked()
+                        {
+                            launch = Some(TabBarAction::ToggleBottomTerminal);
+                        }
+                    });
+                    ui.spacer();
+                    ui.kbd(format_args!("{bottom_term_key}"));
+                });
+
+                if !app.recent_workspaces.is_empty() {
+                    ui.row().w_fill().pt(14).pb(2).children(|ui| {
+                        ui.text("最近").text_sm().muted();
+                    });
+                    for path in app.recent_workspaces.iter().take(6) {
+                        let label = path_name_cow(path);
+                        let parent_display = path
+                            .parent()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        ui.key(path, |ui| {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                with_chrome_icons(ui, |ui| {
+                                    if ui
+                                        .button(format_args!("{label}"))
+                                        .ghost()
+                                        .icon(IconName::Folder)
+                                        .small()
+                                        .aria_label(format_args!("打开最近项目 {label}"))
+                                        .tooltip(format_args!("{}", path.display()))
+                                        .clicked()
+                                    {
+                                        launch = Some(TabBarAction::OpenWorkspace(path.clone()));
+                                    }
+                                });
+                                if !parent_display.is_empty() {
+                                    ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
+                                        ui.text(format_args!("{parent_display}"))
+                                            .text_sm()
+                                            .muted()
+                                            .truncate();
+                                    });
+                                }
+                            });
+                        });
+                    }
+                }
             });
         });
+
         if let Some(act) = launch {
             match act {
+                TabBarAction::OpenFolder => app.show_file_dialog(
+                    ui,
+                    DialogPurpose::OpenFolder,
+                    FileDialog::open_folder().title("打开目录"),
+                ),
+                TabBarAction::OpenWorkspace(path) => {
+                    if let Err(err) = app.open_workspace(path) {
+                        app.status_message = Some(err);
+                    }
+                }
                 TabBarAction::NewRepeater => app.new_repeater_tab(),
                 TabBarAction::OpenHistory => app.open_history_tab(),
                 TabBarAction::OpenProxy => app.open_proxy_tab(),
+                TabBarAction::OpenPlugins => app.open_plugins_tab(),
                 TabBarAction::NewTerminal => app.open_terminal_tab(),
-                _ => {}
+                TabBarAction::ToggleIntercept => app.toggle_intercept(),
+                TabBarAction::ToggleSidebar => app.sidebar_visible = !app.sidebar_visible,
+                TabBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
+                TabBarAction::Activate(_) | TabBarAction::Close(_) => {}
             }
         }
         return;
@@ -1253,8 +1153,9 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
     if export_ca_pem {
         app.pending_ca_export_format = Some(CaExportFormat::Pem);
-        ui.show_file_dialog(
-            "export_ca",
+        app.show_file_dialog(
+            ui,
+            DialogPurpose::ExportCa,
             FileDialog::save_file()
                 .title("导出 Root CA 证书 (PEM)")
                 .file_name("floatsuite-ca.crt")

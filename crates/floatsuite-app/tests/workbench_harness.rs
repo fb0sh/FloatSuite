@@ -1741,3 +1741,51 @@ fn winc_keymap_presets_tab_switching_and_terminal_focus_arbitration() {
     h.shortcut(Shortcut::parse("alt-f12").expect("parse alt-f12"));
     assert!(h.app.bottom_terminal_open);
 }
+
+#[test]
+fn winc_welcome_actions_work_without_folder_and_open_folder_dialog_roundtrips() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(None),
+    );
+
+    // 1) Winc-style no-folder sidebar + Welcome page actions
+    assert!(h.find(Role::Button, "侧栏打开目录").is_some());
+    assert!(h.find(Role::Button, "打开文件夹").is_some());
+
+    // Clicking "新建 Repeater 请求" works immediately even with no folder open (matching Winc).
+    h.click(Role::Button, "新建 Repeater 请求");
+    assert!(h.app.workspace.is_none());
+    assert_eq!(h.app.tabs.len(), 1);
+    assert!(h.find(Role::Button, "发送").is_some());
+
+    // Closing the only tab returns cleanly to the Winc Welcome view.
+    let rep_tab_id = h.app.tabs[0].id;
+    h.app.close_tab(rep_tab_id);
+    h.frame();
+    assert!(h.find(Role::Button, "打开文件夹").is_some());
+
+    // 2) Clicking "打开文件夹" emits an OpenFolder dialog request; returning a path opens it.
+    let out = h.click(Role::Button, "打开文件夹");
+    let (dialog_id, dialog) = out.file_dialog.expect("expected OpenFolder file dialog request");
+    assert_eq!(dialog.kind, cpui::FileDialogKind::OpenFolder);
+
+    // Unavailable dialog reports a user-visible fallback status message instead of silent no-op.
+    h.ctx.input.file_dialog_unavailable = Some(dialog_id);
+    h.frame();
+    assert!(
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("无法打开系统文件对话框"))
+    );
+
+    // Returning a chosen directory opens the workspace.
+    h.ctx.input.file_dialog = Some((dialog_id, vec![dir.path().to_path_buf()]));
+    h.frame();
+    assert_eq!(
+        h.app.workspace.as_ref().map(|w| w.root.as_path()),
+        Some(dir.path())
+    );
+}

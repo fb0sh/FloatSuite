@@ -2,6 +2,7 @@
 
 use cpui::{FileDialog, IconName, Tone, Ui};
 
+use crate::file_dialog::DialogPurpose;
 use crate::state::{CaExportFormat, FloatSuiteApp};
 
 /// Renders the Proxy tab view.
@@ -349,8 +350,9 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
     if export_ca {
         app.pending_ca_export_format = Some(CaExportFormat::Pem);
-        ui.show_file_dialog(
-            "export_ca",
+        app.show_file_dialog(
+            ui,
+            DialogPurpose::ExportCa,
             FileDialog::save_file()
                 .title("导出 Root CA 证书 (PEM)")
                 .file_name("floatsuite-ca.crt")

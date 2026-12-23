@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use cpui::{FileDialog, IconName, Tone, Ui};
 use floatsuite_plugin::{BUILTIN_TEMPLATES, PluginLogLevel, PluginOrigin, PluginStatus};
 
+use crate::file_dialog::DialogPurpose;
 use crate::state::FloatSuiteApp;
 use crate::views::active_tab_bg;
 
@@ -350,8 +351,9 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         match act {
             PluginsUiAction::Reload => app.reload_plugins(),
             PluginsUiAction::OpenImportDialog => {
-                ui.show_file_dialog(
-                    "import_plugin",
+                app.show_file_dialog(
+                    ui,
+                    DialogPurpose::ImportPlugin,
                     FileDialog::open_file()
                         .title("导入 FloatSuite 插件 (.js)")
                         .filter("JavaScript Plugin", &["js"]),

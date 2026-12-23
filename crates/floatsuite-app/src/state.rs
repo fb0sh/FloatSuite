@@ -27,6 +27,7 @@ use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
 use crate::actions::{Cmd, KeymapPreset, build_keymap_for};
 use crate::backend::{BackendBridge, BackendEvent};
 use crate::clipboard::Clipboard;
+use crate::file_dialog::{DialogPurpose, FileDialogChannel};
 use crate::views;
 
 /// Active mode of the left sidebar.
@@ -713,6 +714,7 @@ pub struct FloatSuiteApp {
     pub ca_cert_display: String,
     pub backend: BackendBridge,
     pub clipboard: Clipboard,
+    pub file_dialogs: FileDialogChannel,
     temp_config_dir: Option<PathBuf>,
 }
 
@@ -818,6 +820,7 @@ impl FloatSuiteApp {
             ca_cert_display,
             backend,
             clipboard,
+            file_dialogs: FileDialogChannel::new(),
             temp_config_dir,
         }
     }
@@ -2805,6 +2808,17 @@ impl FloatSuiteApp {
         }
     }
 
+    /// Opens a platform-native file or folder dialog (uses Winc-style persistent STA `rfd` on
+    /// Windows and `cpui::Ui::show_file_dialog` on macOS/Linux/headless tests).
+    pub fn show_file_dialog(
+        &self,
+        ui: &mut Ui<'_>,
+        purpose: DialogPurpose,
+        dialog: cpui::FileDialog,
+    ) {
+        crate::file_dialog::show_dialog(ui, &self.file_dialogs, purpose, dialog);
+    }
+
     /// Handles global `Cmd` actions dispatched by shortcuts, menus, or buttons.
     pub fn handle_command(&mut self, cmd: Cmd, ui: &mut Ui<'_>) {
         if let Some(idx) = cmd.focus_tab_index() {
@@ -2842,17 +2856,19 @@ impl FloatSuiteApp {
             Cmd::SendRepeater => self.send_active_repeater(),
             Cmd::ToggleIntercept => self.toggle_intercept(),
             Cmd::OpenFolder => {
-                ui.show_file_dialog(
-                    "open_folder",
-                    cpui::FileDialog::open_folder().title("打开项目文件夹"),
+                self.show_file_dialog(
+                    ui,
+                    DialogPurpose::OpenFolder,
+                    cpui::FileDialog::open_folder().title("打开目录"),
                 );
             }
             Cmd::NewRepeater => self.new_repeater_tab(),
             Cmd::NewTerminal => self.open_terminal_tab(),
             Cmd::ExportCa => {
                 self.pending_ca_export_format = Some(CaExportFormat::Pem);
-                ui.show_file_dialog(
-                    "export_ca",
+                self.show_file_dialog(
+                    ui,
+                    DialogPurpose::ExportCa,
                     cpui::FileDialog::save_file()
                         .title("导出 Root CA 证书 (PEM)")
                         .file_name("floatsuite-ca.crt")

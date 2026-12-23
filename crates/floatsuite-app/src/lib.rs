@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod backend;
 pub mod clipboard;
+pub mod file_dialog;
 pub mod macos_titlebar;
 pub mod state;
 pub mod views;
