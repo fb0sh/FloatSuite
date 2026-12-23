@@ -707,6 +707,16 @@ pub fn parse_raw_head_bytes(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>), WireError>
     Ok((head.to_vec(), body.to_vec()))
 }
 
+/// Normalizes header line endings to CRLF without reordering headers, altering header casing,
+/// or modifying `Content-Length`.
+pub fn normalize_head_crlf(head: &str) -> String {
+    head.trim_end_matches(['\r', '\n'])
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
 /// Normalizes header line endings to CRLF and updates `Content-Length` without reordering or
 /// changing header name casing.
 ///

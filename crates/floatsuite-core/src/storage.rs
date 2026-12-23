@@ -17,7 +17,7 @@ pub const MAX_SEARCH_DECOMPRESS_BYTES: usize = 2 * 1024 * 1024;
 
 const BUSY_TIMEOUT_SECS: u64 = 5;
 
-const SUMMARY_COLUMNS: &str = "id, timestamp_ms, scheme, host, port, method, path, status_code, \
+const SUMMARY_COLUMNS: &str = "id, timestamp_ms, scheme, host, port, method, path, query, status_code, \
      response_len, mime_type, duration_ms, tls, edited, truncated";
 
 const STATIC_ASSET_EXTENSIONS: &[&str] = &[
@@ -102,6 +102,7 @@ pub struct HistorySummary {
     pub port: u16,
     pub method: String,
     pub path: String,
+    pub query: String,
     pub status_code: u16,
     pub response_len: usize,
     pub mime_type: String,
@@ -217,6 +218,7 @@ impl HistoryStore {
             port: entry.port,
             method: entry.method,
             path: entry.path,
+            query: entry.query,
             status_code: entry.status_code,
             response_len,
             mime_type: entry.mime_type,
@@ -320,9 +322,9 @@ impl HistoryStore {
         let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
         conn.query_row(&sql, params![id], |row| {
             let summary = row_to_summary(row)?;
-            let request_raw: Vec<u8> = row.get(14)?;
-            let response_raw: Vec<u8> = row.get(15)?;
-            let response_content_encoding: Option<String> = row.get(16)?;
+            let request_raw: Vec<u8> = row.get(15)?;
+            let response_raw: Vec<u8> = row.get(16)?;
+            let response_content_encoding: Option<String> = row.get(17)?;
             Ok(HistoryDetail {
                 summary,
                 request_raw,
@@ -374,9 +376,9 @@ fn truncate_raw(mut raw: Vec<u8>) -> (Vec<u8>, bool) {
 
 fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<HistorySummary> {
     let port_i64: i64 = row.get(4)?;
-    let status_i64: i64 = row.get(7)?;
-    let response_len_i64: i64 = row.get(8)?;
-    let duration_ms_i64: i64 = row.get(10)?;
+    let status_i64: i64 = row.get(8)?;
+    let response_len_i64: i64 = row.get(9)?;
+    let duration_ms_i64: i64 = row.get(11)?;
 
     Ok(HistorySummary {
         id: row.get(0)?,
@@ -386,13 +388,14 @@ fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<HistorySummary> {
         port: u16::try_from(port_i64).unwrap_or(0),
         method: row.get(5)?,
         path: row.get(6)?,
+        query: row.get(7)?,
         status_code: u16::try_from(status_i64).unwrap_or(0),
         response_len: usize::try_from(response_len_i64).unwrap_or(0),
-        mime_type: row.get(9)?,
+        mime_type: row.get(10)?,
         duration_ms: u64::try_from(duration_ms_i64).unwrap_or(0),
-        tls: row.get(11)?,
-        edited: row.get(12)?,
-        truncated: row.get(13)?,
+        tls: row.get(12)?,
+        edited: row.get(13)?,
+        truncated: row.get(14)?,
     })
 }
 

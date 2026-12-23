@@ -1,7 +1,6 @@
 //! Repeater view: target controls, send/cancel/save, session history stepper, and split editor.
 
 use cpui::{IconName, Ui};
-use floatsuite_core::http_file::serialize_http_file;
 
 use crate::state::{FloatSuiteApp, PayloadViewMode};
 
@@ -39,7 +38,14 @@ pub fn show_repeater_view(
     let inline_editable = rep.is_inline_editable();
     let hist_len = rep.history.len();
     let hist_idx = rep.history_index;
-    let active_item = hist_idx.and_then(|idx| rep.history.get(idx)).cloned();
+    let active_meta = hist_idx.and_then(|idx| rep.history.get(idx)).map(|item| {
+        (
+            item.status_code,
+            item.duration_ms,
+            item.response_len,
+            item.raw_response.is_some(),
+        )
+    });
     let can_prev = hist_idx.is_some_and(|i| i > 0);
     let can_next = hist_idx.is_some_and(|i| i + 1 < hist_len);
     let mut edited = false;
@@ -175,12 +181,12 @@ pub fn show_repeater_view(
                     }
                 });
 
-                if let Some(item) = &active_item
-                    && item.status_code > 0
+                if let Some((status_code, duration_ms, response_len, _)) = active_meta
+                    && status_code > 0
                 {
-                    ui.badge(format_args!("{}", item.status_code));
-                    ui.badge(format_args!("{}ms", item.duration_ms));
-                    ui.badge(format_args!("{} B", item.response_len));
+                    ui.badge(format_args!("{status_code}"));
+                    ui.badge(format_args!("{duration_ms}ms"));
+                    ui.badge(format_args!("{response_len} B"));
                 }
             });
 
@@ -287,7 +293,7 @@ pub fn show_repeater_view(
                         ui.alert(format_args!("请求失败: {err}")).danger();
                     }
 
-                    if active_item.as_ref().is_some_and(|i| i.raw_response.is_some()) {
+                    if active_meta.is_some_and(|m| m.3) {
                         if let Some(notice) = &rep.resp_view_notice {
                             ui.alert(format_args!("{notice}"))
                                 .title("响应体安全预览")
@@ -311,7 +317,7 @@ pub fn show_repeater_view(
     });
 
     if edited && !rep.parse_failed {
-        let now_dirty = serialize_http_file(&rep.to_doc()) != rep.saved_snapshot;
+        let now_dirty = rep.compute_dirty();
         rep.dirty = now_dirty;
         dirty_update = Some(now_dirty);
     }

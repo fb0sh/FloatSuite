@@ -104,6 +104,9 @@ pub struct RepeaterTabState {
     pub auto_content_length: bool,
     pub dirty: bool,
     pub saved_snapshot: String,
+    pub saved_target: TargetEndpoint,
+    pub saved_auto_content_length: bool,
+    pub saved_head_text: String,
     pub sending: bool,
     pub active_send_id: u64,
     pub view_mode: PayloadViewMode,
@@ -135,15 +138,18 @@ impl RepeaterTabState {
         let saved_snapshot = serialize_http_file(&doc);
         Self {
             path,
-            scheme: doc.target.scheme,
-            host: doc.target.host,
+            scheme: doc.target.scheme.clone(),
+            host: doc.target.host.clone(),
             port: doc.target.port.to_string(),
-            head_text: doc.head_text,
+            head_text: doc.head_text.clone(),
             body: doc.body,
             raw_editor,
             auto_content_length: doc.auto_content_length,
             dirty: false,
             saved_snapshot,
+            saved_target: doc.target,
+            saved_auto_content_length: doc.auto_content_length,
+            saved_head_text: doc.head_text,
             sending: false,
             active_send_id: 0,
             view_mode: PayloadViewMode::Pretty,
@@ -171,7 +177,14 @@ impl RepeaterTabState {
             raw_editor: raw_content.clone(),
             auto_content_length: true,
             dirty: false,
-            saved_snapshot: raw_content,
+            saved_snapshot: raw_content.clone(),
+            saved_target: TargetEndpoint {
+                scheme: String::new(),
+                host: String::new(),
+                port: 0,
+            },
+            saved_auto_content_length: true,
+            saved_head_text: raw_content,
             sending: false,
             active_send_id: 0,
             view_mode: PayloadViewMode::Pretty,
@@ -226,8 +239,8 @@ impl RepeaterTabState {
         }
     }
 
-    /// Converts the current editor fields into an [`HttpFileDoc`].
-    pub fn to_doc(&self) -> HttpFileDoc {
+    /// Returns the normalized target endpoint from current editor fields.
+    pub fn current_target(&self) -> TargetEndpoint {
         let port = self
             .port
             .trim()
@@ -241,11 +254,38 @@ impl RepeaterTabState {
                     443
                 }
             });
-        let target = TargetEndpoint {
+        TargetEndpoint {
             scheme: self.scheme.trim().to_ascii_lowercase(),
             host: self.host.trim().to_owned(),
             port,
-        };
+        }
+    }
+
+    /// Computes whether the Repeater tab has unsaved edits without cloning or base64-encoding
+    /// binary or oversized bodies.
+    pub fn compute_dirty(&self) -> bool {
+        if self.is_inline_editable() {
+            serialize_http_file(&self.to_doc()) != self.saved_snapshot
+        } else {
+            self.current_target() != self.saved_target
+                || self.auto_content_length != self.saved_auto_content_length
+                || self.head_text != self.saved_head_text
+        }
+    }
+
+    /// Updates saved metadata snapshots after writing the `.http` file to disk.
+    pub fn mark_saved(&mut self, doc: &HttpFileDoc, serialized: String) {
+        self.saved_snapshot = serialized;
+        self.saved_target = doc.target.clone();
+        self.saved_auto_content_length = doc.auto_content_length;
+        self.saved_head_text = doc.head_text.clone();
+        self.dirty = false;
+        self.error = None;
+    }
+
+    /// Converts the current editor fields into an [`HttpFileDoc`].
+    pub fn to_doc(&self) -> HttpFileDoc {
+        let target = self.current_target();
         let (head_text, body) = match &self.body {
             RequestBody::Utf8(s) if s.len() <= MAX_INLINE_EDIT_BYTES => {
                 let (h, b) = split_head_and_body_str(&self.raw_editor);
@@ -842,9 +882,7 @@ impl FloatSuiteApp {
                         if let Some(path) = rep.path.clone() {
                             match fs::write(&path, &serialized) {
                                 Ok(()) => {
-                                    rep.saved_snapshot = serialized;
-                                    rep.dirty = false;
-                                    rep.error = None;
+                                    rep.mark_saved(&doc, serialized);
                                     saved_existing = Some(file_label(&path));
                                 }
                                 Err(err) => {
@@ -856,9 +894,7 @@ impl FloatSuiteApp {
                                 Ok(path) => {
                                     let label = file_label(&path);
                                     rep.path = Some(path);
-                                    rep.saved_snapshot = serialized;
-                                    rep.dirty = false;
-                                    rep.error = None;
+                                    rep.mark_saved(&doc, serialized);
                                     saved_new = Some(label);
                                 }
                                 Err(err) => {
@@ -1782,7 +1818,12 @@ pub fn format_history_url(summary: &HistorySummary) -> String {
     } else {
         "/"
     };
-    format!("{}://{authority}{path}", summary.scheme)
+    let query = summary.query.strip_prefix('?').unwrap_or(&summary.query);
+    if query.is_empty() {
+        format!("{}://{authority}{path}", summary.scheme)
+    } else {
+        format!("{}://{authority}{path}?{query}", summary.scheme)
+    }
 }
 
 /// Converts a loaded [`HistoryDetail`] into a shell-escaped `curl` command.
@@ -1832,6 +1873,7 @@ mod tests {
             port: 443,
             method: "GET".to_owned(),
             path: "/".to_owned(),
+            query: String::new(),
             status_code: 200,
             response_len: 0,
             mime_type: "text/plain".to_owned(),
@@ -1886,5 +1928,59 @@ mod tests {
 
         app.save_active_tab();
         assert_eq!(fs::read_to_string(&http_path).expect("read file"), raw);
+    }
+
+    #[test]
+    fn format_history_url_preserves_query_string() {
+        let mut s = sample_summary(1, "api.example.com");
+        s.path = "/v1/search".to_owned();
+        assert_eq!(format_history_url(&s), "https://api.example.com/v1/search");
+
+        s.query = "foo=bar&page=2".to_owned();
+        assert_eq!(
+            format_history_url(&s),
+            "https://api.example.com/v1/search?foo=bar&page=2"
+        );
+
+        s.query = "?foo=bar".to_owned();
+        s.port = 8443;
+        assert_eq!(
+            format_history_url(&s),
+            "https://api.example.com:8443/v1/search?foo=bar"
+        );
+    }
+
+    #[test]
+    fn non_inline_repeater_dirty_tracks_head_target_and_auto_cl_without_body_rewrite() {
+        let doc = HttpFileDoc {
+            target: TargetEndpoint {
+                scheme: "https".to_owned(),
+                host: "api.example.com".to_owned(),
+                port: 443,
+            },
+            auto_content_length: true,
+            head_text: "POST /upload HTTP/1.1\nHost: api.example.com".to_owned(),
+            body: RequestBody::RawBytes(vec![0xFF, 0x00, 0xFE]),
+        };
+        let mut rep = RepeaterTabState::from_doc(None, doc.clone());
+        assert!(!rep.is_inline_editable());
+        assert!(!rep.compute_dirty());
+
+        rep.head_text.push_str("\nX-Test: 1");
+        assert!(rep.compute_dirty());
+        rep.head_text = doc.head_text.clone();
+        assert!(!rep.compute_dirty());
+
+        rep.auto_content_length = false;
+        assert!(rep.compute_dirty());
+        rep.auto_content_length = true;
+        assert!(!rep.compute_dirty());
+
+        rep.host = "other.example.com".to_owned();
+        assert!(rep.compute_dirty());
+        let updated_doc = rep.to_doc();
+        let serialized = serialize_http_file(&updated_doc);
+        rep.mark_saved(&updated_doc, serialized);
+        assert!(!rep.compute_dirty());
     }
 }

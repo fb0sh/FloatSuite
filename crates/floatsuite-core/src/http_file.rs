@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use crate::http_wire::{
     MAX_INLINE_EDIT_BYTES, RequestBody, TargetEndpoint, WireError, apply_auto_content_length,
-    parse_raw_head_bytes,
+    normalize_head_crlf, parse_raw_head_bytes,
 };
 
 /// Structured document stored in a workspace `.http` file.
@@ -65,14 +65,6 @@ impl HttpFileDoc {
         out.extend_from_slice(body_bytes);
         out
     }
-}
-
-fn normalize_head_crlf(head: &str) -> String {
-    head.trim_end_matches(['\r', '\n'])
-        .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .collect::<Vec<_>>()
-        .join("\r\n")
 }
 
 fn format_host_for_url(host: &str) -> String {

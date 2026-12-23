@@ -303,6 +303,7 @@ async fn plain_http_capture_and_history_persistence() {
         assert_eq!(s0.port, mock_port);
         assert_eq!(s0.method, "GET");
         assert_eq!(s0.path, "/items");
+        assert_eq!(s0.query, "a=1&b=2");
         assert_eq!(s0.status_code, 200);
         assert!(!s0.tls);
         assert!(!s0.edited);
@@ -1050,6 +1051,108 @@ async fn oversized_response_streams_intact_and_records_truncated() {
             let (_, stored_body) = split_head_and_body(&detail.response_raw).expect("split resp");
             assert_eq!(stored_body, &payload[..stored_body.len()]);
         }
+
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn intercept_forward_modified_normalizes_lf_headers_with_auto_cl_disabled() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let mock_port = listener.local_addr().expect("addr").port();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut body_start = None;
+            loop {
+                let n = sock.read(&mut tmp).await.expect("read req");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if body_start.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    body_start = Some(pos + 4);
+                }
+                if let Some(start) = body_start
+                    && raw.len() >= start + 5
+                {
+                    break;
+                }
+            }
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            )
+            .await
+            .expect("write resp");
+            sock.flush().await.expect("flush resp");
+            raw
+        });
+
+        let env = setup_proxy().await;
+        let mut log = EventLog::new(env.events);
+        env.proxy.intercept.set_enabled(true);
+
+        let proxy_addr = env.proxy.listen_addr;
+        let client = tokio::spawn(async move {
+            let mut sock = TcpStream::connect(proxy_addr).await.expect("connect");
+            let req = format!(
+                "POST http://127.0.0.1:{mock_port}/raw HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{mock_port}\r\n\
+                 Content-Length: 5\r\n\
+                 Connection: close\r\n\r\nhello"
+            );
+            sock.write_all(req.as_bytes()).await.expect("write req");
+            sock.flush().await.expect("flush req");
+            let mut resp = Vec::new();
+            sock.read_to_end(&mut resp).await.expect("read resp");
+            resp
+        });
+
+        let queued_ev = log
+            .wait_for(|ev| matches!(ev, ProxyEvent::InterceptQueued(_)))
+            .await;
+        let req_id = match queued_ev {
+            ProxyEvent::InterceptQueued(req) => req.id,
+            _ => unreachable!(),
+        };
+
+        let lf_head = format!(
+            "POST /raw HTTP/1.1\n\
+             X-MiXeD-CaSe:  KeepMe \n\
+             Host: 127.0.0.1:{mock_port}\n\
+             content-length: 5\n\
+             Connection: close\n"
+        );
+        assert!(env.proxy.intercept.decide(
+            req_id,
+            InterceptDecision::ForwardModified {
+                head_text: lf_head,
+                body: RequestBody::Utf8("hello".to_owned()),
+                auto_content_length: false,
+            },
+        ));
+
+        let resp = client.await.expect("client join");
+        assert!(String::from_utf8_lossy(&resp).contains("200 OK"));
+
+        let received = server.await.expect("server join");
+        let expected = format!(
+            "POST /raw HTTP/1.1\r\n\
+             X-MiXeD-CaSe:  KeepMe \r\n\
+             Host: 127.0.0.1:{mock_port}\r\n\
+             content-length: 5\r\n\
+             Connection: close\r\n\r\nhello"
+        );
+        assert_eq!(received, expected.as_bytes());
 
         env.proxy.stop().await;
     })

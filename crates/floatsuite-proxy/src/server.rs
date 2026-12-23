@@ -13,7 +13,7 @@ use floatsuite_core::http_wire::{
     MAX_CAPTURE_BODY_BYTES, MAX_CHUNK_SIZE_LINE_BYTES, MAX_HEADER_BYTES, MAX_INTERIM_RESPONSES,
     ParsedRequestHead, ParsedResponseHead, RequestBody, TargetEndpoint, WireError,
     apply_auto_content_length, chunk_size_line_too_large, consume_chunk_terminator,
-    parse_chunk_size, parse_request_head, parse_response_head, read_head_bytes,
+    normalize_head_crlf, parse_chunk_size, parse_request_head, parse_response_head, read_head_bytes,
     read_line_crlf_capped,
 };
 use floatsuite_core::repeater::build_tls_client_config;
@@ -509,7 +509,7 @@ where
                         let final_head_str = if auto_content_length {
                             apply_auto_content_length(&head_text, body_bytes, true)
                         } else {
-                            head_text.trim_end_matches(['\r', '\n']).to_string()
+                            normalize_head_crlf(&head_text)
                         };
                         let final_head = final_head_str.into_bytes();
                         let mut wire =
