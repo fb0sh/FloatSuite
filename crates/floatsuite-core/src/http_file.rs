@@ -54,7 +54,7 @@ impl HttpFileDoc {
             RequestBody::RawBytes(b) => b.as_slice(),
         };
         let head_crlf = if self.auto_content_length {
-            apply_auto_content_length(&self.head_text, body_bytes, false)
+            apply_auto_content_length(&self.head_text, body_bytes, true)
         } else {
             normalize_head_crlf(&self.head_text)
         };
@@ -371,5 +371,39 @@ mod tests {
         );
         assert!(fallback_doc.auto_content_length);
         assert_eq!(fallback_doc.body, RequestBody::Utf8(String::new()));
+    }
+
+    #[test]
+    fn to_wire_bytes_strips_chunked_only_when_auto_content_length_enabled() {
+        let base_head = "POST /upload HTTP/1.1\nX-Custom-CaSe: Keep\nTransfer-Encoding: chunked\nHost: api.example.com";
+        let target = TargetEndpoint {
+            scheme: "https".to_string(),
+            host: "api.example.com".to_string(),
+            port: 443,
+        };
+
+        let auto_doc = HttpFileDoc {
+            target: target.clone(),
+            auto_content_length: true,
+            head_text: base_head.to_string(),
+            body: RequestBody::Utf8("hello".to_string()),
+        };
+        assert_eq!(
+            auto_doc.to_wire_bytes(),
+            b"POST /upload HTTP/1.1\r\nX-Custom-CaSe: Keep\r\nHost: api.example.com\r\nContent-Length: 5\r\n\r\nhello"
+        );
+
+        let raw_chunked = b"5\r\nhello\r\n0\r\n\r\n".to_vec();
+        let manual_doc = HttpFileDoc {
+            target,
+            auto_content_length: false,
+            head_text: base_head.to_string(),
+            body: RequestBody::RawBytes(raw_chunked.clone()),
+        };
+        let mut expected_manual =
+            b"POST /upload HTTP/1.1\r\nX-Custom-CaSe: Keep\r\nTransfer-Encoding: chunked\r\nHost: api.example.com\r\n\r\n"
+                .to_vec();
+        expected_manual.extend_from_slice(&raw_chunked);
+        assert_eq!(manual_doc.to_wire_bytes(), expected_manual);
     }
 }
