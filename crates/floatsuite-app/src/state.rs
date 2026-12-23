@@ -106,6 +106,7 @@ pub struct RepeaterTabState {
     pub history_index: Option<usize>,
     pub split_size: f32,
     pub error: Option<String>,
+    pub parse_failed: bool,
 }
 
 impl RepeaterTabState {
@@ -135,6 +136,31 @@ impl RepeaterTabState {
             history_index: None,
             split_size: 420.0,
             error: None,
+            parse_failed: false,
+        }
+    }
+
+    /// Preserves raw contents of a malformed `.http` file without substituting a writable target.
+    pub fn from_parse_error(path: PathBuf, raw_content: String, error_msg: String) -> Self {
+        Self {
+            path: Some(path),
+            scheme: String::new(),
+            host: String::new(),
+            port: String::new(),
+            head_text: raw_content.clone(),
+            body: RequestBody::Utf8(String::new()),
+            raw_editor: raw_content.clone(),
+            auto_content_length: true,
+            dirty: false,
+            saved_snapshot: raw_content,
+            sending: false,
+            active_send_id: 0,
+            view_mode: PayloadViewMode::Pretty,
+            history: Vec::new(),
+            history_index: None,
+            split_size: 420.0,
+            error: Some(error_msg),
+            parse_failed: true,
         }
     }
 
@@ -304,6 +330,7 @@ pub struct FloatSuiteApp {
     pub bottom_terminal: Option<TerminalTabState>,
     pub proxy: ProxyState,
     pub history: HistoryState,
+    pub active_history_req_id: u64,
     pub theme_mode: ThemeMode,
     pub status_message: Option<String>,
     pub pending_ca_export_format: Option<CaExportFormat>,
@@ -384,6 +411,7 @@ impl FloatSuiteApp {
             bottom_terminal: None,
             proxy: ProxyState::default(),
             history: HistoryState::default(),
+            active_history_req_id: 0,
             theme_mode: ThemeMode::Light,
             status_message: None,
             pending_ca_export_format: None,
@@ -399,7 +427,7 @@ impl FloatSuiteApp {
     }
 
     /// Opens a workspace directory, initializes its SQLite `HistoryStore`, scans the file tree,
-    /// and ensures default `History` and `Proxy` tabs exist.
+    /// and ensures the default `History` tab exists.
     pub fn open_workspace(&mut self, root: PathBuf) -> Result<(), String> {
         let ws = Workspace::open(root.clone()).map_err(|err| format!("打开工作区失败: {err}"))?;
         self.backend.open_workspace_store(&ws)?;
@@ -428,6 +456,7 @@ impl FloatSuiteApp {
         self.proxy.last_error = None;
 
         self.history = HistoryState::default();
+        self.active_history_req_id = 0;
         self.files.clear();
         self.repeaters.clear();
         self.terminals.clear();
@@ -442,7 +471,7 @@ impl FloatSuiteApp {
         self.tree_expanded = expanded;
 
         self.open_history_tab();
-        self.backend.query_history(self.history.filter.clone());
+        self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
         self.backend.refresh_history_count();
         self.status_message = Some("工作区已打开".to_owned());
         Ok(())
@@ -561,19 +590,14 @@ impl FloatSuiteApp {
             return;
         }
         let title = file_label(&path);
-        let doc = match fs::read_to_string(&path) {
+        let state = match fs::read_to_string(&path) {
             Ok(content) => match parse_http_file(&content) {
-                Ok(doc) => doc,
-                Err(_) => HttpFileDoc {
-                    target: TargetEndpoint {
-                        scheme: "https".to_owned(),
-                        host: "example.com".to_owned(),
-                        port: 443,
-                    },
-                    auto_content_length: true,
-                    head_text: content,
-                    body: RequestBody::Utf8(String::new()),
-                },
+                Ok(doc) => RepeaterTabState::from_doc(Some(path), doc),
+                Err(err) => {
+                    let msg = format!(".http 文件解析失败（已阻止保存覆盖）: {err}");
+                    self.status_message = Some(msg.clone());
+                    RepeaterTabState::from_parse_error(path, content, msg)
+                }
             },
             Err(err) => {
                 self.status_message = Some(format!("读取 .http 文件失败: {err}"));
@@ -581,8 +605,7 @@ impl FloatSuiteApp {
             }
         };
         let id = self.alloc_tab_id();
-        self.repeaters
-            .insert(id, RepeaterTabState::from_doc(Some(path), doc));
+        self.repeaters.insert(id, state);
         self.tabs.push(TabEntry {
             id,
             kind: TabKind::Repeater(id),
@@ -713,39 +736,49 @@ impl FloatSuiteApp {
             TabKind::Repeater(id) => {
                 let mut saved_existing: Option<String> = None;
                 let mut saved_new: Option<String> = None;
+                let mut blocked_msg: Option<String> = None;
                 let workspace_opt = self.workspace.as_ref();
                 if let Some(rep) = self.repeaters.get_mut(&id) {
-                    let doc = rep.to_doc();
-                    let serialized = serialize_http_file(&doc);
-                    if let Some(path) = rep.path.clone() {
-                        match fs::write(&path, &serialized) {
-                            Ok(()) => {
-                                rep.saved_snapshot = serialized;
-                                rep.dirty = false;
-                                rep.error = None;
-                                saved_existing = Some(file_label(&path));
+                    if rep.parse_failed {
+                        let msg =
+                            "当前 .http 文件解析失败，已阻止保存以避免覆盖原文件".to_owned();
+                        rep.error = Some(msg.clone());
+                        blocked_msg = Some(msg);
+                    } else {
+                        let doc = rep.to_doc();
+                        let serialized = serialize_http_file(&doc);
+                        if let Some(path) = rep.path.clone() {
+                            match fs::write(&path, &serialized) {
+                                Ok(()) => {
+                                    rep.saved_snapshot = serialized;
+                                    rep.dirty = false;
+                                    rep.error = None;
+                                    saved_existing = Some(file_label(&path));
+                                }
+                                Err(err) => {
+                                    rep.error = Some(format!("保存失败: {err}"));
+                                }
                             }
-                            Err(err) => {
-                                rep.error = Some(format!("保存失败: {err}"));
-                            }
-                        }
-                    } else if let Some(ws) = workspace_opt {
-                        match ws.create_repeater_file("request", &doc) {
-                            Ok(path) => {
-                                let label = file_label(&path);
-                                rep.path = Some(path);
-                                rep.saved_snapshot = serialized;
-                                rep.dirty = false;
-                                rep.error = None;
-                                saved_new = Some(label);
-                            }
-                            Err(err) => {
-                                rep.error = Some(format!("保存失败: {err}"));
+                        } else if let Some(ws) = workspace_opt {
+                            match ws.create_repeater_file("request", &doc) {
+                                Ok(path) => {
+                                    let label = file_label(&path);
+                                    rep.path = Some(path);
+                                    rep.saved_snapshot = serialized;
+                                    rep.dirty = false;
+                                    rep.error = None;
+                                    saved_new = Some(label);
+                                }
+                                Err(err) => {
+                                    rep.error = Some(format!("保存失败: {err}"));
+                                }
                             }
                         }
                     }
                 }
-                if let Some(label) = saved_existing {
+                if let Some(msg) = blocked_msg {
+                    self.status_message = Some(msg);
+                } else if let Some(label) = saved_existing {
                     self.set_tab_dirty(active_id, false);
                     self.status_message = Some(format!("已保存 {label}"));
                 } else if let Some(label) = saved_new {
@@ -802,6 +835,9 @@ impl FloatSuiteApp {
             self.backend.stop_proxy();
             self.proxy.running = false;
             self.proxy.bound_addr = None;
+            self.proxy.queue.clear();
+            self.proxy.editor_req_id = None;
+            self.proxy.editor_dirty = false;
             return;
         }
         let cfg = ProxyConfig {
@@ -875,8 +911,10 @@ impl FloatSuiteApp {
         for ev in events {
             match ev {
                 BackendEvent::Proxy(proxy_ev) => self.apply_proxy_event(proxy_ev),
-                BackendEvent::HistorySummaries { request_id: _, rows } => {
-                    self.history.rows = rows;
+                BackendEvent::HistorySummaries { request_id, rows } => {
+                    if request_id == self.active_history_req_id {
+                        self.history.rows = rows;
+                    }
                 }
                 BackendEvent::HistoryCount(count) => {
                     self.history.total_count = count;
@@ -967,7 +1005,8 @@ impl FloatSuiteApp {
                 if self.history.filter == HistoryFilter::default() {
                     self.history.rows.insert(0, summary);
                 } else {
-                    self.backend.query_history(self.history.filter.clone());
+                    self.active_history_req_id =
+                        self.backend.query_history(self.history.filter.clone());
                 }
             }
             ProxyEvent::InterceptQueued(req) => {
@@ -1019,4 +1058,75 @@ pub fn file_label(path: &Path) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use floatsuite_core::storage::HistorySummary;
+
+    fn sample_summary(id: i64, host: &str) -> HistorySummary {
+        HistorySummary {
+            id,
+            timestamp_ms: 0,
+            scheme: "https".to_owned(),
+            host: host.to_owned(),
+            port: 443,
+            method: "GET".to_owned(),
+            path: "/".to_owned(),
+            status_code: 200,
+            response_len: 0,
+            mime_type: "text/plain".to_owned(),
+            duration_ms: 1,
+            tls: true,
+            edited: false,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn stale_history_summaries_request_id_is_ignored() {
+        let mut app = FloatSuiteApp::new_headless_for_test(None);
+        app.active_history_req_id = 5;
+        app.backend
+            .inject_event_for_test(BackendEvent::HistorySummaries {
+                request_id: 4,
+                rows: vec![sample_summary(1, "stale.example")],
+            });
+        app.poll_backend();
+        assert!(app.history.rows.is_empty());
+
+        app.backend
+            .inject_event_for_test(BackendEvent::HistorySummaries {
+                request_id: 5,
+                rows: vec![sample_summary(2, "fresh.example")],
+            });
+        app.poll_backend();
+        assert_eq!(app.history.rows.len(), 1);
+        assert_eq!(app.history.rows[0].host, "fresh.example");
+    }
+
+    #[test]
+    fn malformed_http_file_preserves_raw_content_and_blocks_overwrite() {
+        let dir = tempfile::tempdir().expect("temp workspace");
+        let http_path = dir.path().join("broken.http");
+        let raw = "# @target not-a-valid-url\nGET /secret HTTP/1.1\nHost: keep.internal\n\n";
+        fs::write(&http_path, raw).expect("write malformed .http");
+
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+        app.open_repeater_file(http_path.clone());
+        let active_id = app.active_tab_id.expect("active tab");
+        let rep_id = match app.tabs.iter().find(|t| t.id == active_id).unwrap().kind {
+            TabKind::Repeater(id) => id,
+            other => panic!("expected repeater tab, got {other:?}"),
+        };
+        let rep = app.repeaters.get(&rep_id).expect("repeater state");
+        assert!(rep.parse_failed);
+        assert!(rep.error.is_some());
+        assert_eq!(rep.raw_editor, raw);
+        assert!(rep.host.is_empty());
+
+        app.save_active_tab();
+        assert_eq!(fs::read_to_string(&http_path).expect("read file"), raw);
+    }
 }

@@ -1,6 +1,6 @@
 use std::fs;
 
-use cpui::Shortcut;
+use cpui::{Key, Shortcut};
 use cpui_test::{Harness, Role, Setup};
 use floatsuite_app::FloatSuiteApp;
 
@@ -62,4 +62,41 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
     h.click(Role::Button, "功能模块模式");
     assert!(h.find(Role::Button, "Proxy 模块").is_some());
     assert!(h.find(Role::Button, "History 模块").is_some());
+}
+
+#[test]
+fn terminal_tab_keeps_focus_and_settings_listen_addr_saves_on_submit() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let config_path = dir.path().join(".floatsuite/config.toml");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // Tab while terminal canvas is focused must keep focus inside the terminal.
+    h.click(Role::Button, "切换底部终端");
+    h.click(Role::Document, "终端画布");
+    assert_eq!(
+        h.focused().and_then(|e| e.name().map(str::to_owned)),
+        Some("终端画布".to_owned())
+    );
+    h.key(Key::Tab);
+    assert_eq!(
+        h.focused().and_then(|e| e.name().map(str::to_owned)),
+        Some("终端画布".to_owned())
+    );
+
+    // Typing listen_addr in Settings popover must not flush config.toml until submit/blur.
+    let initial_cfg = fs::read_to_string(&config_path).expect("read initial config.toml");
+    assert!(initial_cfg.contains("127.0.0.1:8080"));
+    h.click(Role::Button, "设置");
+    h.click(Role::TextInput, "默认监听地址");
+    h.shortcut(Shortcut::command('a'));
+    h.type_text("127.0.0.1:9090");
+    let mid_cfg = fs::read_to_string(&config_path).expect("read mid config.toml");
+    assert_eq!(mid_cfg, initial_cfg);
+    h.key(Key::Enter);
+    let saved_cfg = fs::read_to_string(&config_path).expect("read saved config.toml");
+    assert!(saved_cfg.contains("127.0.0.1:9090"));
 }

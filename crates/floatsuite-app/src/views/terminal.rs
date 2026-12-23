@@ -59,6 +59,7 @@ pub fn show_terminal_pane(
     let res = ui
         .canvas(Sizing::FILL, Sizing::FILL)
         .focusable()
+        .keys(&[Key::Tab, Key::Escape, Key::PageUp, Key::PageDown])
         .ime()
         .aria_role(Role::Document)
         .aria_label("终端画布")
@@ -156,10 +157,13 @@ pub fn show_terminal_pane(
             to_send.extend_from_slice(ime.text().as_bytes());
         }
 
+        if ui.take_key(Key::Tab) {
+            to_send.push(b'\t');
+        }
+
         for (key, bytes) in [
             (Key::Enter, b"\r".as_slice()),
             (Key::Backspace, b"\x7f".as_slice()),
-            (Key::Tab, b"\t".as_slice()),
             (Key::Escape, b"\x1b".as_slice()),
             (Key::Up, b"\x1b[A".as_slice()),
             (Key::Down, b"\x1b[B".as_slice()),
@@ -178,6 +182,7 @@ pub fn show_terminal_pane(
 
         for shortcut in &ui.input().shortcuts {
             if shortcut.mods.ctrl
+                && !shortcut.mods.shift
                 && !shortcut.mods.alt
                 && !shortcut.mods.cmd
                 && let KeyCode::Char(ch) = shortcut.key

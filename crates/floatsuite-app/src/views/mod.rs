@@ -616,7 +616,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 .mono()
                                 .small()
                                 .response();
-                            if input.changed() || input.submitted() {
+                            if input.submitted() || input.lost_focus() {
                                 config_changed = true;
                             }
                         });

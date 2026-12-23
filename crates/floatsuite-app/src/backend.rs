@@ -45,6 +45,14 @@ pub enum BackendEvent {
     Error(String),
 }
 
+enum RawBackendEvent {
+    Proxy {
+        generation: u64,
+        event: ProxyEvent,
+    },
+    Other(BackendEvent),
+}
+
 enum ProxyControlMsg {
     Started {
         generation: u64,
@@ -60,8 +68,8 @@ enum ProxyControlMsg {
 pub struct BackendBridge {
     runtime: Runtime,
     config_dir: PathBuf,
-    event_tx: Sender<BackendEvent>,
-    event_rx: Receiver<BackendEvent>,
+    event_tx: Sender<RawBackendEvent>,
+    event_rx: Receiver<RawBackendEvent>,
     proxy_ctl_tx: Sender<ProxyControlMsg>,
     proxy_ctl_rx: Receiver<ProxyControlMsg>,
     waker: Arc<Mutex<Option<Waker>>>,
@@ -69,6 +77,7 @@ pub struct BackendBridge {
     history_store: Option<Arc<HistoryStore>>,
     proxy_handle: Option<ProxyHandle>,
     proxy_intercept: Option<InterceptController>,
+    desired_intercept: bool,
     proxy_gen: u64,
     proxy_starting: bool,
     history_cancel: Arc<AtomicBool>,
@@ -100,6 +109,7 @@ impl BackendBridge {
             history_store: None,
             proxy_handle: None,
             proxy_intercept: None,
+            desired_intercept: false,
             proxy_gen: 0,
             proxy_starting: false,
             history_cancel: Arc::new(AtomicBool::new(false)),
@@ -225,8 +235,8 @@ impl BackendBridge {
         let wake = self.wake_callback();
         let forward_wake = Arc::clone(&wake);
         self.runtime.spawn_blocking(move || {
-            while let Ok(ev) = proxy_ev_rx.recv() {
-                let _ = event_tx.send(BackendEvent::Proxy(ev));
+            while let Ok(event) = proxy_ev_rx.recv() {
+                let _ = event_tx.send(RawBackendEvent::Proxy { generation, event });
                 forward_wake();
             }
         });
@@ -256,18 +266,17 @@ impl BackendBridge {
         self.proxy_starting = false;
         self.proxy_intercept = None;
         if let Some(handle) = self.proxy_handle.take() {
-            let event_tx = self.event_tx.clone();
-            let wake = self.wake_callback();
+            // `floatsuite-proxy` emits `ProxyEvent::Stopped` with the old generation, which
+            // `drain_events` filters out so stale events cannot race with a subsequent restart.
             self.runtime.spawn(async move {
                 handle.stop().await;
-                let _ = event_tx.send(BackendEvent::Proxy(ProxyEvent::Stopped));
-                wake();
             });
         }
     }
 
-    /// Updates the proxy's Intercept enabled flag if a controller is attached.
-    pub fn set_intercept_enabled(&self, enabled: bool) {
+    /// Updates the proxy's Intercept enabled flag (and remembers it across start handoff).
+    pub fn set_intercept_enabled(&mut self, enabled: bool) {
+        self.desired_intercept = enabled;
         if let Some(ctrl) = &self.proxy_intercept {
             ctrl.set_enabled(enabled);
         }
@@ -305,13 +314,17 @@ impl BackendBridge {
             match store.query_summaries(&filter, Some(&cancel)) {
                 Ok(rows) => {
                     if !cancel.load(Ordering::Acquire) {
-                        let _ = event_tx.send(BackendEvent::HistorySummaries { request_id, rows });
+                        let _ = event_tx.send(RawBackendEvent::Other(
+                            BackendEvent::HistorySummaries { request_id, rows },
+                        ));
                         wake();
                     }
                 }
                 Err(floatsuite_core::storage::StorageError::Cancelled) => {}
                 Err(err) => {
-                    let _ = event_tx.send(BackendEvent::HistoryError(err.to_string()));
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError(
+                        err.to_string(),
+                    )));
                     wake();
                 }
             }
@@ -328,7 +341,7 @@ impl BackendBridge {
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
             if let Ok(count) = store.count() {
-                let _ = event_tx.send(BackendEvent::HistoryCount(count));
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryCount(count)));
                 wake();
             }
         });
@@ -343,11 +356,16 @@ impl BackendBridge {
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || match store.get_detail(id) {
             Ok(detail) => {
-                let _ = event_tx.send(BackendEvent::HistoryDetailLoaded { id, detail });
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryDetailLoaded {
+                    id,
+                    detail,
+                }));
                 wake();
             }
             Err(err) => {
-                let _ = event_tx.send(BackendEvent::HistoryError(err.to_string()));
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError(
+                    err.to_string(),
+                )));
                 wake();
             }
         });
@@ -363,12 +381,15 @@ impl BackendBridge {
         self.runtime.spawn_blocking(move || match store.delete(id) {
             Ok(()) => {
                 if let Ok(count) = store.count() {
-                    let _ = event_tx.send(BackendEvent::HistoryCount(count));
+                    let _ =
+                        event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryCount(count)));
                 }
                 wake();
             }
             Err(err) => {
-                let _ = event_tx.send(BackendEvent::HistoryError(err.to_string()));
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError(
+                    err.to_string(),
+                )));
                 wake();
             }
         });
@@ -383,12 +404,14 @@ impl BackendBridge {
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || match store.clear() {
             Ok(()) => {
-                let _ = event_tx.send(BackendEvent::HistoryCleared);
-                let _ = event_tx.send(BackendEvent::HistoryCount(0));
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryCleared));
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryCount(0)));
                 wake();
             }
             Err(err) => {
-                let _ = event_tx.send(BackendEvent::HistoryError(err.to_string()));
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError(
+                    err.to_string(),
+                )));
                 wake();
             }
         });
@@ -415,11 +438,11 @@ impl BackendBridge {
             let result = send_raw_request(&target, &raw_wire, &method, opts, cancel_rx)
                 .await
                 .map_err(|err| err.to_string());
-            let _ = event_tx.send(BackendEvent::RepeaterFinished {
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::RepeaterFinished {
                 tab_id,
                 send_id,
                 result,
-            });
+            }));
             wake();
         });
         send_id
@@ -450,7 +473,7 @@ impl BackendBridge {
         TerminalSession::spawn(
             cfg,
             Arc::new(move || {
-                let _ = tx.send(BackendEvent::TerminalOutput);
+                let _ = tx.send(RawBackendEvent::Other(BackendEvent::TerminalOutput));
                 wake();
             }),
         )
@@ -465,10 +488,10 @@ impl BackendBridge {
                 ProxyControlMsg::Started { generation, handle } => {
                     if generation == self.proxy_gen {
                         self.proxy_starting = false;
+                        handle.intercept.set_enabled(self.desired_intercept);
                         self.proxy_intercept = Some(handle.intercept.clone());
-                        let addr = handle.listen_addr;
                         self.proxy_handle = Some(handle);
-                        events.push(BackendEvent::Proxy(ProxyEvent::Started(addr)));
+                        // `floatsuite-proxy` is the single source of truth for `ProxyEvent::Started`.
                     } else {
                         self.runtime.spawn(async move {
                             handle.stop().await;
@@ -483,20 +506,34 @@ impl BackendBridge {
                 }
             }
         }
-        while let Ok(ev) = self.event_rx.try_recv() {
-            if let BackendEvent::RepeaterFinished {
-                tab_id, send_id, ..
-            } = &ev
-                && self
-                    .repeater_cancels
-                    .get(tab_id)
-                    .is_some_and(|(active, _)| active == send_id)
-            {
-                self.repeater_cancels.remove(tab_id);
+        while let Ok(raw) = self.event_rx.try_recv() {
+            match raw {
+                RawBackendEvent::Proxy { generation, event } => {
+                    if generation == self.proxy_gen {
+                        events.push(BackendEvent::Proxy(event));
+                    }
+                }
+                RawBackendEvent::Other(ev) => {
+                    if let BackendEvent::RepeaterFinished {
+                        tab_id, send_id, ..
+                    } = &ev
+                        && self
+                            .repeater_cancels
+                            .get(tab_id)
+                            .is_some_and(|(active, _)| active == send_id)
+                    {
+                        self.repeater_cancels.remove(tab_id);
+                    }
+                    events.push(ev);
+                }
             }
-            events.push(ev);
         }
         events
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_event_for_test(&self, ev: BackendEvent) {
+        let _ = self.event_tx.send(RawBackendEvent::Other(ev));
     }
 
     /// Triggers an immediate wake notification if a waker is installed.
@@ -518,5 +555,84 @@ impl Drop for BackendBridge {
         }
         // Replace runtime? We can't move out of &mut self in Drop, so Tokio shuts down on field drop.
         // All child PTYs live in `FloatSuiteApp::terminals` / `bottom_terminal` and terminate on Drop.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    #[test]
+    fn stale_proxy_generation_events_are_dropped_and_started_is_single() {
+        let cfg_dir = tempfile::tempdir().expect("temp config dir");
+        let ws_dir = tempfile::tempdir().expect("temp ws dir");
+        let ws = Workspace::open(ws_dir.path().to_path_buf()).expect("open workspace");
+        let mut bridge = BackendBridge::new(cfg_dir.path().to_path_buf());
+        bridge.open_workspace_store(&ws).expect("open store");
+
+        // Stale event from an earlier generation must be dropped.
+        let stale_gen = bridge.proxy_gen;
+        bridge.proxy_gen = stale_gen + 1;
+        let current_gen = bridge.proxy_gen;
+        let stale_addr: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let current_addr: SocketAddr = "127.0.0.1:8888".parse().unwrap();
+        let _ = bridge.event_tx.send(RawBackendEvent::Proxy {
+            generation: stale_gen,
+            event: ProxyEvent::Started(stale_addr),
+        });
+        let _ = bridge.event_tx.send(RawBackendEvent::Proxy {
+            generation: stale_gen,
+            event: ProxyEvent::Stopped,
+        });
+        let _ = bridge.event_tx.send(RawBackendEvent::Proxy {
+            generation: current_gen,
+            event: ProxyEvent::Started(current_addr),
+        });
+
+        let drained = bridge.drain_events();
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(
+            drained[0],
+            BackendEvent::Proxy(ProxyEvent::Started(addr)) if addr == current_addr
+        ));
+
+        // Real proxy start emits exactly one `ProxyEvent::Started`, and `stop_proxy` bumps
+        // generation so trailing stale events do not leak into subsequent drains.
+        bridge
+            .start_proxy(ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_owned(),
+                strict_upstream_tls: false,
+            })
+            .expect("start proxy");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut started_count = 0usize;
+        while bridge.proxy_handle.is_none() || started_count == 0 {
+            assert!(Instant::now() < deadline, "timed out waiting for proxy start");
+            for ev in bridge.drain_events() {
+                if matches!(ev, BackendEvent::Proxy(ProxyEvent::Started(_))) {
+                    started_count += 1;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Drain one extra time to confirm no duplicate `Started` arrives.
+        std::thread::sleep(Duration::from_millis(30));
+        for ev in bridge.drain_events() {
+            if matches!(ev, BackendEvent::Proxy(ProxyEvent::Started(_))) {
+                started_count += 1;
+            }
+        }
+        assert_eq!(started_count, 1);
+
+        let old_gen = bridge.proxy_gen;
+        bridge.stop_proxy();
+        let _ = bridge.event_tx.send(RawBackendEvent::Proxy {
+            generation: old_gen,
+            event: ProxyEvent::Stopped,
+        });
+        assert!(bridge.drain_events().is_empty());
     }
 }
