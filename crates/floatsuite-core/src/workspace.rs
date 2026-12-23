@@ -15,6 +15,7 @@ const WORKSPACE_META_DIR: &str = ".floatsuite";
 const CONFIG_FILENAME: &str = "config.toml";
 const HISTORY_DB_FILENAME: &str = "history.db";
 const REPEATER_DIR: &str = "repeater";
+const PLUGINS_DIR: &str = "plugins";
 const RECENT_FILENAME: &str = "recent.json";
 const MAX_RECENT_WORKSPACES: usize = 20;
 const MAX_SLUG_LEN: usize = 64;
@@ -28,6 +29,7 @@ pub struct WorkspaceConfig {
     pub intercept_on_start: bool,
     pub strict_upstream_tls: bool,
     pub open_tabs: Vec<String>,
+    pub disabled_plugins: Vec<String>,
 }
 
 impl Default for WorkspaceConfig {
@@ -37,6 +39,7 @@ impl Default for WorkspaceConfig {
             intercept_on_start: false,
             strict_upstream_tls: false,
             open_tabs: Vec::new(),
+            disabled_plugins: Vec::new(),
         }
     }
 }
@@ -100,6 +103,7 @@ impl Workspace {
 
         let meta_dir = root.join(WORKSPACE_META_DIR);
         fs::create_dir_all(meta_dir.join(REPEATER_DIR))?;
+        fs::create_dir_all(meta_dir.join(PLUGINS_DIR))?;
 
         let config_path = meta_dir.join(CONFIG_FILENAME);
         let config = if config_path.is_file() {
@@ -129,6 +133,11 @@ impl Workspace {
     /// Returns the path to `<root>/.floatsuite/repeater`.
     pub fn repeater_dir(&self) -> PathBuf {
         self.floatsuite_dir().join(REPEATER_DIR)
+    }
+
+    /// Returns the path to `<root>/.floatsuite/plugins`.
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.floatsuite_dir().join(PLUGINS_DIR)
     }
 
     /// Returns the path to `<root>/.floatsuite/history.db`.
@@ -336,6 +345,85 @@ impl Workspace {
         Ok(())
     }
 
+    /// Safely writes plugin output bytes to a workspace-relative path.
+    ///
+    /// Rejects absolute paths, `..` traversal, any `.floatsuite/` path, and symlink escapes outside
+    /// the canonical workspace root. When `overwrite` is `false`, colliding filenames are
+    /// auto-deduplicated (`name-2.ext`, `name-3.ext`, ...).
+    pub fn save_plugin_file(
+        &self,
+        relative_path: &str,
+        bytes: &[u8],
+        overwrite: bool,
+    ) -> Result<PathBuf, WorkspaceError> {
+        let trimmed = relative_path.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(WorkspaceError::InvalidName(relative_path.to_string()));
+        }
+        let normalized_str = trimmed.replace('\\', "/");
+        let rel = Path::new(&normalized_str);
+        if rel.is_absolute() {
+            return Err(WorkspaceError::OutsideWorkspace(rel.to_path_buf()));
+        }
+
+        let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(seg) => {
+                    if seg.to_string_lossy().eq_ignore_ascii_case(WORKSPACE_META_DIR) {
+                        return Err(WorkspaceError::ProtectedPath(self.root.join(rel)));
+                    }
+                    parts.push(seg);
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(WorkspaceError::OutsideWorkspace(rel.to_path_buf()));
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Err(WorkspaceError::InvalidName(relative_path.to_string()));
+        }
+
+        let canon_root = fs::canonicalize(&self.root)?;
+        let mut cur = self.root.clone();
+        for seg in &parts[..parts.len() - 1] {
+            cur.push(seg);
+            if cur.exists() || fs::symlink_metadata(&cur).is_ok() {
+                let canon_cur = fs::canonicalize(&cur)?;
+                if !canon_cur.starts_with(&canon_root) {
+                    return Err(WorkspaceError::OutsideWorkspace(cur));
+                }
+            }
+        }
+
+        fs::create_dir_all(&cur)?;
+        let canon_parent = fs::canonicalize(&cur)?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(WorkspaceError::OutsideWorkspace(cur));
+        }
+
+        let file_name = parts[parts.len() - 1];
+        let initial = cur.join(file_name);
+        if fs::symlink_metadata(&initial)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(WorkspaceError::OutsideWorkspace(initial));
+        }
+
+        let dest = if !overwrite && initial.exists() {
+            unique_dash_destination(&cur, file_name)?
+        } else {
+            initial
+        };
+
+        atomic_write(&dest, bytes)?;
+        Ok(dest)
+    }
+
     /// Returns whether `path` is a protected workspace metadata item (`.floatsuite` root or `history.db`).
     pub fn is_protected_path(&self, path: &Path) -> bool {
         path == self.root || path == self.floatsuite_dir() || path == self.history_db_path()
@@ -355,6 +443,30 @@ impl Workspace {
         }
         Ok(())
     }
+}
+
+fn unique_dash_destination(
+    dest_dir: &Path,
+    file_name: &std::ffi::OsStr,
+) -> Result<PathBuf, WorkspaceError> {
+    let name = file_name
+        .to_str()
+        .ok_or_else(|| WorkspaceError::InvalidName(file_name.to_string_lossy().into_owned()))?;
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (name, None),
+    };
+    for idx in 2u32..=10_000 {
+        let candidate_name = match ext {
+            Some(e) => format!("{stem}-{idx}.{e}"),
+            None => format!("{stem}-{idx}"),
+        };
+        let candidate = dest_dir.join(candidate_name);
+        if !candidate.exists() && fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    Err(WorkspaceError::AlreadyExists(dest_dir.join(file_name)))
 }
 
 fn validate_entry_name(raw: &str) -> Result<&str, WorkspaceError> {
@@ -699,8 +811,8 @@ mod tests {
             .iter()
             .map(|n| n.name.as_str())
             .collect();
-        assert_eq!(meta_names, vec!["repeater", "config.toml"]);
-        assert_eq!(fs_tree[0].children[0].children.len(), 2);
+        assert_eq!(meta_names, vec!["plugins", "repeater", "config.toml"]);
+        assert_eq!(fs_tree[0].children[1].children.len(), 2);
 
         // RecentWorkspaces round-trip and deduplication.
         let cfg_dir = tempfile::tempdir().expect("cfg tempdir");
@@ -733,7 +845,11 @@ mod tests {
         meta_entries.sort();
         assert_eq!(
             meta_entries,
-            vec![CONFIG_FILENAME.to_string(), REPEATER_DIR.to_string()]
+            vec![
+                CONFIG_FILENAME.to_string(),
+                PLUGINS_DIR.to_string(),
+                REPEATER_DIR.to_string(),
+            ]
         );
 
         let cfg_dir = tempfile::tempdir().expect("cfg tempdir");
@@ -849,5 +965,74 @@ mod tests {
         assert!(!copy2.exists());
         ws.delete_entry(&sub).expect("delete dir");
         assert!(!sub.exists());
+    }
+
+    #[test]
+    fn workspace_open_creates_plugins_dir_and_persists_disabled_plugins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ws = Workspace::open(dir.path().to_path_buf()).expect("open");
+        assert!(ws.plugins_dir().is_dir());
+        assert!(ws.config.disabled_plugins.is_empty());
+
+        ws.config.disabled_plugins = vec!["noisy-plugin".to_string()];
+        ws.save_config().expect("save");
+
+        let reopened = Workspace::open(dir.path().to_path_buf()).expect("reopen");
+        assert_eq!(reopened.config.disabled_plugins, vec!["noisy-plugin"]);
+
+        // Legacy TOML without disabled_plugins deserializes cleanly
+        let legacy: WorkspaceConfig = toml::from_str("listen_addr = \"127.0.0.1:9090\"\n")
+            .expect("legacy config");
+        assert!(legacy.disabled_plugins.is_empty());
+    }
+
+    #[test]
+    fn save_plugin_file_blocks_dot_floatsuite_symlink_escape_and_deduplicates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let ws = Workspace::open(dir.path().to_path_buf()).expect("open");
+
+        assert!(matches!(
+            ws.save_plugin_file(".floatsuite/plugins/evil.js", b"1", true),
+            Err(WorkspaceError::ProtectedPath(_))
+        ));
+        assert!(matches!(
+            ws.save_plugin_file(".floatsuite/config.toml", b"1", true),
+            Err(WorkspaceError::ProtectedPath(_))
+        ));
+        assert!(matches!(
+            ws.save_plugin_file("../outside.txt", b"1", true),
+            Err(WorkspaceError::OutsideWorkspace(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), ws.root.join("escape_link"))
+                .expect("symlink");
+            assert!(matches!(
+                ws.save_plugin_file("escape_link/pwned.txt", b"1", true),
+                Err(WorkspaceError::OutsideWorkspace(_))
+            ));
+        }
+
+        let first = ws
+            .save_plugin_file("reports/out.txt", b"first", false)
+            .expect("first save");
+        assert_eq!(fs::read(&first).expect("read first"), b"first");
+
+        let second = ws
+            .save_plugin_file("reports/out.txt", b"second", false)
+            .expect("dedup save");
+        assert_eq!(
+            second.file_name().and_then(|n| n.to_str()),
+            Some("out-2.txt")
+        );
+        assert_eq!(fs::read(&second).expect("read second"), b"second");
+
+        let overwritten = ws
+            .save_plugin_file("reports/out.txt", b"replaced", true)
+            .expect("overwrite save");
+        assert_eq!(overwritten, first);
+        assert_eq!(fs::read(&overwritten).expect("read overwritten"), b"replaced");
     }
 }

@@ -20,22 +20,24 @@ const BUSY_TIMEOUT_SECS: u64 = 5;
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 
 const SUMMARY_COLUMNS: &str = "id, timestamp_ms, scheme, host, port, method, path, query, status_code, \
-     response_len, mime_type, duration_ms, tls, edited, truncated";
+     response_len, mime_type, duration_ms, tls, edited, truncated, tags, note";
 
 const INSERT_SQL: &str = "INSERT INTO history (
     timestamp_ms, scheme, host, port, method, path, query, status_code,
     response_len, mime_type, duration_ms, tls, edited, truncated,
+    tags, note,
     request_raw, response_raw, response_content_encoding,
     request_search_text, response_search_text
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
     ?9, ?10, ?11, ?12, ?13, ?14,
-    ?15, ?16, ?17,
-    ?18, ?19
+    ?15, ?16,
+    ?17, ?18, ?19,
+    ?20, ?21
 )";
 
 const DETAIL_SQL: &str = "SELECT id, timestamp_ms, scheme, host, port, method, path, query, status_code, \
-     response_len, mime_type, duration_ms, tls, edited, truncated, \
+     response_len, mime_type, duration_ms, tls, edited, truncated, tags, note, \
      request_raw, response_raw, response_content_encoding \
      FROM history WHERE id = ?1";
 
@@ -66,6 +68,8 @@ CREATE TABLE IF NOT EXISTS history (
     tls INTEGER NOT NULL,
     edited INTEGER NOT NULL,
     truncated INTEGER NOT NULL,
+    tags TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
     request_raw BLOB NOT NULL,
     response_raw BLOB NOT NULL,
     response_content_encoding TEXT,
@@ -113,6 +117,8 @@ pub struct NewHistoryEntry {
     pub tls: bool,
     pub edited: bool,
     pub truncated: bool,
+    pub tags: Vec<String>,
+    pub note: String,
     pub request_raw: Vec<u8>,
     pub response_raw: Vec<u8>,
     pub response_content_encoding: Option<String>,
@@ -136,6 +142,8 @@ pub struct HistorySummary {
     pub tls: bool,
     pub edited: bool,
     pub truncated: bool,
+    pub tags: Vec<String>,
+    pub note: String,
 }
 
 /// Full persisted HTTP exchange loaded lazily by [`HistoryStore::get_detail`].
@@ -175,6 +183,7 @@ impl HistoryStore {
         conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         conn.execute_batch(INIT_SQL)?;
+        migrate_history_columns(&conn)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -250,7 +259,9 @@ impl HistoryStore {
                     "(host LIKE ?{idx} ESCAPE '\\' \
                       OR path LIKE ?{idx} ESCAPE '\\' \
                       OR query LIKE ?{idx} ESCAPE '\\' \
-                      OR method LIKE ?{idx} ESCAPE '\\'\
+                      OR method LIKE ?{idx} ESCAPE '\\' \
+                      OR tags LIKE ?{idx} ESCAPE '\\' \
+                      OR note LIKE ?{idx} ESCAPE '\\'\
                       {status_clause} \
                       OR request_search_text LIKE ?{idx} ESCAPE '\\' \
                       OR response_search_text LIKE ?{idx} ESCAPE '\\')"
@@ -260,7 +271,9 @@ impl HistoryStore {
                     "(host LIKE ?{idx} ESCAPE '\\' \
                       OR path LIKE ?{idx} ESCAPE '\\' \
                       OR query LIKE ?{idx} ESCAPE '\\' \
-                      OR method LIKE ?{idx} ESCAPE '\\'\
+                      OR method LIKE ?{idx} ESCAPE '\\' \
+                      OR tags LIKE ?{idx} ESCAPE '\\' \
+                      OR note LIKE ?{idx} ESCAPE '\\'\
                       {status_clause})"
                 ));
             }
@@ -319,9 +332,9 @@ impl HistoryStore {
         let mut stmt = conn.prepare_cached(DETAIL_SQL)?;
         stmt.query_row(params![id], |row| {
             let summary = row_to_summary(row)?;
-            let request_raw: Vec<u8> = row.get(15)?;
-            let response_raw: Vec<u8> = row.get(16)?;
-            let response_content_encoding: Option<String> = row.get(17)?;
+            let request_raw: Vec<u8> = row.get(17)?;
+            let response_raw: Vec<u8> = row.get(18)?;
+            let response_content_encoding: Option<String> = row.get(19)?;
             Ok(HistoryDetail {
                 summary,
                 request_raw,
@@ -373,6 +386,9 @@ struct PreparedEntry {
     tls: bool,
     edited: bool,
     truncated: bool,
+    tags: Vec<String>,
+    tags_serialized: String,
+    note: String,
     request_raw: Vec<u8>,
     response_raw: Vec<u8>,
     response_content_encoding: Option<String>,
@@ -398,6 +414,8 @@ impl PreparedEntry {
             tls: self.tls,
             edited: self.edited,
             truncated: self.truncated,
+            tags: self.tags,
+            note: self.note,
         }
     }
 }
@@ -414,6 +432,9 @@ fn prepare_entry(entry: NewHistoryEntry) -> PreparedEntry {
         &entry.mime_type,
         entry.response_content_encoding.as_deref(),
     );
+    let tags = normalize_tags(entry.tags);
+    let tags_serialized = encode_tags(&tags);
+    let note = entry.note.trim().to_string();
 
     PreparedEntry {
         timestamp_ms: entry.timestamp_ms,
@@ -430,6 +451,9 @@ fn prepare_entry(entry: NewHistoryEntry) -> PreparedEntry {
         tls: entry.tls,
         edited: entry.edited,
         truncated,
+        tags,
+        tags_serialized,
+        note,
         request_raw,
         response_raw,
         response_content_encoding: entry.response_content_encoding,
@@ -461,6 +485,8 @@ fn execute_prepared_insert(
         entry.tls,
         entry.edited,
         entry.truncated,
+        &entry.tags_serialized,
+        &entry.note,
         &entry.request_raw,
         &entry.response_raw,
         &entry.response_content_encoding,
@@ -486,11 +512,64 @@ fn truncate_raw(mut raw: Vec<u8>) -> (Vec<u8>, bool) {
     }
 }
 
+fn migrate_history_columns(conn: &Connection) -> Result<(), StorageError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(history)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<_, _>>()?;
+    if !cols.iter().any(|c| c == "tags") {
+        conn.execute("ALTER TABLE history ADD COLUMN tags TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !cols.iter().any(|c| c == "note") {
+        conn.execute("ALTER TABLE history ADD COLUMN note TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    Ok(())
+}
+
+fn normalize_tags(tags: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in tags {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn encode_tags(tags: &[String]) -> String {
+    if tags.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(tags).unwrap_or_default()
+    }
+}
+
+fn decode_tags(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[')
+        && let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed)
+    {
+        return parsed;
+    }
+    trimmed
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<HistorySummary> {
     let port_i64: i64 = row.get(4)?;
     let status_i64: i64 = row.get(8)?;
     let response_len_i64: i64 = row.get(9)?;
     let duration_ms_i64: i64 = row.get(11)?;
+    let tags_raw: String = row.get(15)?;
+    let note: String = row.get(16)?;
 
     Ok(HistorySummary {
         id: row.get(0)?,
@@ -508,6 +587,8 @@ fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<HistorySummary> {
         tls: row.get(12)?,
         edited: row.get(13)?,
         truncated: row.get(14)?,
+        tags: decode_tags(&tags_raw),
+        note,
     })
 }
 
@@ -647,6 +728,8 @@ mod tests {
             tls: true,
             edited: false,
             truncated: false,
+            tags: Vec::new(),
+            note: String::new(),
             request_raw: format!(
                 "{method} {path}?page=1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n"
             )
@@ -1354,5 +1437,85 @@ mod tests {
             status_search_ms < 50.0,
             "status_code search took {status_search_ms:.2}ms (>= 50ms)"
         );
+    }
+
+    #[test]
+    fn migrates_legacy_history_table_and_stores_tags_note() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy.db");
+
+        // Create legacy schema without tags/note columns and insert a row
+        {
+            let conn = Connection::open(&db_path).expect("open raw sqlite");
+            conn.execute_batch(
+                "CREATE TABLE history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_ms INTEGER NOT NULL,
+                    scheme TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    port INTEGER NOT NULL,
+                    method TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    query TEXT NOT NULL,
+                    status_code INTEGER NOT NULL,
+                    response_len INTEGER NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    tls INTEGER NOT NULL,
+                    edited INTEGER NOT NULL,
+                    truncated INTEGER NOT NULL,
+                    request_raw BLOB NOT NULL,
+                    response_raw BLOB NOT NULL,
+                    response_content_encoding TEXT,
+                    request_search_text TEXT NOT NULL,
+                    response_search_text TEXT NOT NULL
+                );
+                INSERT INTO history VALUES (
+                    1, 1700000000000, 'https', 'legacy.example', 443, 'GET', '/old', '', 200,
+                    2, 'text/plain', 5, 1, 0, 0, X'474554', X'4F4B', NULL, '', ''
+                );",
+            )
+            .expect("seed legacy db");
+        }
+
+        let store = HistoryStore::open(&db_path).expect("open migrated store");
+        let mut tagged = sample_entry("POST", "/v1/keys", 200);
+        tagged.tags = vec!["aws-key".to_string(), "aws-key".to_string(), "leak".to_string()];
+        tagged.note = "found AKIA secret".to_string();
+        let inserted = store.insert(tagged).expect("insert tagged");
+        assert_eq!(inserted.tags, vec!["aws-key", "leak"]);
+        assert_eq!(inserted.note, "found AKIA secret");
+
+        let all = store
+            .query_summaries(&HistoryFilter::default(), None)
+            .expect("query all");
+        assert_eq!(all.len(), 2);
+        let legacy_row = all.iter().find(|r| r.id == 1).expect("legacy row");
+        assert!(legacy_row.tags.is_empty());
+        assert!(legacy_row.note.is_empty());
+
+        let by_tag = store
+            .query_summaries(
+                &HistoryFilter {
+                    search: "aws-key".to_string(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("search tag");
+        assert_eq!(by_tag.len(), 1);
+        assert_eq!(by_tag[0].id, inserted.id);
+
+        let by_note = store
+            .query_summaries(
+                &HistoryFilter {
+                    search: "AKIA".to_string(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("search note");
+        assert_eq!(by_note.len(), 1);
+        assert_eq!(by_note[0].id, inserted.id);
     }
 }

@@ -2690,6 +2690,8 @@ mod tests {
             tls: true,
             edited: false,
             truncated: false,
+            tags: Vec::new(),
+            note: String::new(),
         }
     }
 

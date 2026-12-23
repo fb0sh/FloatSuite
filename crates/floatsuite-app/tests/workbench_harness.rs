@@ -201,6 +201,8 @@ fn history_filter_inspect_and_send_to_repeater_creates_http_file() {
             tls: true,
             edited: false,
             truncated: false,
+            tags: Vec::new(),
+            note: String::new(),
             request_raw: b"POST /v1/login HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nContent-Length: 35\r\n\r\n{\"user\":\"alice\",\"secret\":\"tok_123\"}"
                 .to_vec(),
             response_raw: b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 25\r\n\r\n{\"ok\":true,\"token\":\"xyz\"}"
@@ -223,6 +225,8 @@ fn history_filter_inspect_and_send_to_repeater_creates_http_file() {
             tls: true,
             edited: false,
             truncated: false,
+            tags: Vec::new(),
+            note: String::new(),
             request_raw: b"GET /assets/logo.png HTTP/1.1\r\nHost: cdn.example.com\r\n\r\n".to_vec(),
             response_raw: [
                 b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 8\r\n\r\n".as_slice(),
@@ -714,6 +718,8 @@ fn history_empty_state_in_place_and_copy_curl_autoloads_unselected_row() {
             tls: true,
             edited: false,
             truncated: false,
+            tags: Vec::new(),
+            note: String::new(),
             request_raw: b"POST /v1/items?page=1 HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"name\":\"fs\"}"
                 .to_vec(),
             response_raw: b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"id\":1}"
@@ -736,6 +742,8 @@ fn history_empty_state_in_place_and_copy_curl_autoloads_unselected_row() {
             tls: true,
             edited: false,
             truncated: false,
+            tags: Vec::new(),
+            note: String::new(),
             request_raw: b"GET /v1/health HTTP/1.1\r\nHost: api.example.com\r\n\r\n".to_vec(),
             response_raw: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
             response_content_encoding: None,
@@ -1236,6 +1244,8 @@ fn capture_visual_screenshots() {
                 tls: true,
                 edited: false,
                 truncated: false,
+                tags: Vec::new(),
+                note: String::new(),
                 request_raw: req_raw.into_bytes(),
                 response_raw: resp_raw.into_bytes(),
                 response_content_encoding: None,

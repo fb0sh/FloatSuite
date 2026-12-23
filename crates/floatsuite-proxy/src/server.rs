@@ -737,6 +737,8 @@ where
             tls: is_tls || target.scheme.eq_ignore_ascii_case("https"),
             edited: req_edited,
             truncated: req_truncated || resp.truncated,
+            tags: Vec::new(),
+            note: String::new(),
             request_raw: req_raw_history,
             response_raw: resp.raw_message,
             response_content_encoding: resp.parsed.framing.content_encoding,
