@@ -2365,6 +2365,244 @@ fn stream_proxy_file_opens_burp_queue_table_and_right_click_sends_to_repeater() 
 }
 
 #[test]
+fn stream_proxy_idle_view_renders_file_template_and_sidebar_has_no_proxy_footer() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) The old bottom-left sidebar Proxy summary footer is gone; the stream.proxy top bar
+    //    and bottom status bar are the only proxy controls.
+    assert!(h.find(Role::Button, "侧栏代理启停").is_none());
+    assert!(h.find(Role::Switch, "侧栏拦截开关").is_none());
+
+    // 2) Idle stream.proxy view renders `.floatsuite/stream.proxy` with placeholders replaced
+    //    by live values (export command and local Root CA path).
+    h.click(Role::TreeItem, "stream.proxy");
+    let expected_cmd_line = format!("#   {}", h.app.proxy.proxy_cmd_display);
+    let expected_ca_line = format!("#   Root CA: {}", h.app.ca_cert_display);
+    assert!(
+        h.find(Role::Label, expected_cmd_line.as_str()).is_some(),
+        "missing rendered command line: {expected_cmd_line}"
+    );
+    assert!(
+        h.find(Role::Label, expected_ca_line.as_str()).is_some(),
+        "missing rendered Root CA line: {expected_ca_line}"
+    );
+    assert!(h.find(Role::Button, "复制 HTTPS_PROXY 命令").is_some());
+    assert!(h.find(Role::Switch, "Proxy Intercept 开关").is_some());
+    assert!(h.find(Role::Button, "启动代理").is_some());
+
+    // 3) Custom file content with placeholders renders verbatim.
+    let dir2 = tempfile::tempdir().expect("create custom temp workspace");
+    fs::create_dir_all(dir2.path().join(".floatsuite")).expect("create .floatsuite");
+    fs::write(
+        dir2.path().join(".floatsuite/stream.proxy"),
+        "# custom guide\nproxy={{HTTPS_PROXY_CMD}}\nca={{ROOT_CA_PATH}}\n",
+    )
+    .expect("write custom stream.proxy");
+    let mut h2 = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir2.path().to_path_buf())),
+    );
+    h2.click(Role::TreeItem, "stream.proxy");
+    let custom_cmd_line = format!("proxy={}", h2.app.proxy.proxy_cmd_display);
+    let custom_ca_line = format!("ca={}", h2.app.ca_cert_display);
+    assert!(h2.find(Role::Label, custom_cmd_line.as_str()).is_some());
+    assert!(h2.find(Role::Label, custom_ca_line.as_str()).is_some());
+}
+
+#[test]
+fn tab_bar_winc_style_hides_inactive_close_reveals_active_tab_and_overflow_menu() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    for n in 1..=8 {
+        fs::write(
+            dir.path().join(format!("file-{n}.md")),
+            format!("# File {n}\n"),
+        )
+        .expect("write markdown file");
+    }
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // Open 8 files so the tab strip overflows.
+    for n in 1..=8 {
+        h.click(Role::TreeItem, &format!("file-{n}.md"));
+        h.frame();
+    }
+    assert_eq!(h.app.tabs.last().map(|t| t.title.as_str()), Some("file-8.md"));
+
+    // Only the active tab exposes a close button; inactive tabs stay flat and uncluttered.
+    assert!(h.find(Role::Button, "关闭标签页 file-8.md").is_some());
+    assert!(h.find(Role::Button, "关闭标签页 file-1.md").is_none());
+
+    // The active tab is scrolled into view, and overflow shows the Winc-style chevron menu
+    // instead of a visible horizontal scrollbar.
+    let active_rect = h.get(Role::Button, "file-8.md").rect();
+    assert!(
+        active_rect.x >= 0.0 && active_rect.x + active_rect.w <= 1280.0,
+        "active tab must be fully revealed, got {active_rect:?}"
+    );
+    for _ in 0..4 {
+        h.frame();
+    }
+    assert!(h.find(Role::Button, "全部标签页").is_some());
+
+    // Chevron menu lists every tab and activates the chosen one (revealing it too).
+    h.click(Role::Button, "全部标签页");
+    h.click(Role::MenuItem, "file-1.md");
+    assert_eq!(h.app.tabs.last().map(|t| t.title.as_str()), Some("file-8.md"));
+    assert_eq!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.title.as_str()),
+        Some("file-1.md")
+    );
+    h.frame();
+    assert!(h.find(Role::Button, "关闭标签页 file-1.md").is_some());
+    assert!(h.find(Role::Button, "关闭标签页 file-8.md").is_none());
+    let first_rect = h.get(Role::Button, "file-1.md").rect();
+    assert!(
+        first_rect.x >= 0.0 && first_rect.x + first_rect.w <= 1280.0,
+        "activated tab from overflow menu must be revealed, got {first_rect:?}"
+    );
+
+    // Closing tabs until everything fits removes the chevron overflow button again.
+    for n in 2..=8 {
+        h.app.close_tab(
+            h.app
+                .tabs
+                .iter()
+                .find(|t| t.title == format!("file-{n}.md"))
+                .map(|t| t.id)
+                .expect("tab id"),
+        );
+    }
+    for _ in 0..4 {
+        h.frame();
+    }
+    assert!(h.find(Role::Button, "全部标签页").is_none());
+}
+
+#[test]
+fn workspace_file_watcher_live_syncs_open_file_stream_proxy_repeater_and_tree() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("notes.md"), "v1").expect("write notes");
+    fs::create_dir_all(dir.path().join(".floatsuite/repeater")).expect("mkdir repeater");
+    fs::write(
+        dir.path().join(".floatsuite/repeater/demo.http"),
+        "# @target https://api.example.com:443\n# @auto-content-length true\nGET /v1 HTTP/1.1\nHost: api.example.com\n\n",
+    )
+    .expect("write http");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // Open the file tab, .http Repeater tab, and stream.proxy tab.
+    h.click(Role::TreeItem, "notes.md");
+    h.click(Role::TreeItem, "demo.http");
+    h.click(Role::TreeItem, "stream.proxy");
+    h.frame();
+
+    // External edits: markdown, .http repeater, stream.proxy template, and a brand-new file.
+    fs::write(dir.path().join("notes.md"), "v2-external").expect("rewrite notes");
+    fs::write(
+        dir.path().join(".floatsuite/stream.proxy"),
+        "# live guide\n{{HTTPS_PROXY_CMD}}\nRoot CA: {{ROOT_CA_PATH}}\n",
+    )
+    .expect("rewrite stream.proxy");
+    fs::write(
+        dir.path().join(".floatsuite/repeater/demo.http"),
+        "# @target https://changed.example.com:8443\n# @auto-content-length true\nPOST /changed HTTP/1.1\nHost: changed.example.com\n\n",
+    )
+    .expect("rewrite http");
+    fs::write(dir.path().join("new-file.md"), "# new").expect("write new file");
+
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.files.values().any(|f| {
+            f.path.ends_with("notes.md") && f.content == "v2-external" && !f.dirty
+        }) && h.app.proxy.stream_proxy_template.contains("live guide")
+            && h.app.repeaters.values().any(|r| {
+                r.path
+                    .as_deref()
+                    .is_some_and(|p| p.ends_with("demo.http"))
+                    && r.host == "changed.example.com"
+                    && r.port == "8443"
+                    && r.raw_editor.contains("POST /changed HTTP/1.1")
+                    && !r.dirty
+            })
+            && h.find(Role::TreeItem, "new-file.md").is_some()
+    });
+
+    // Activating the notes tab shows the refreshed content.
+    h.click(Role::Button, "notes.md");
+    h.frame();
+    assert!(h.find(Role::MultilineTextInput, "文件内容 notes.md").is_some());
+    assert_eq!(
+        h.app
+            .files
+            .values()
+            .find(|f| f.path.ends_with("notes.md"))
+            .map(|f| f.content.as_str()),
+        Some("v2-external")
+    );
+
+    // Dirty buffers (unsaved local edits) must never be clobbered by external writes.
+    h.click(Role::MultilineTextInput, "文件内容 notes.md");
+    h.type_text(" (local)");
+    let local_before = h
+        .app
+        .files
+        .values()
+        .find(|f| f.path.ends_with("notes.md"))
+        .map(|f| f.content.clone())
+        .expect("notes file state");
+    assert!(local_before.ends_with(" (local)"));
+    if let Some(rep) = h
+        .app
+        .repeaters
+        .values_mut()
+        .find(|r| r.path.as_deref().is_some_and(|p| p.ends_with("demo.http")))
+    {
+        rep.dirty = true;
+        rep.host = "local-dirty.example.com".to_owned();
+    }
+    fs::write(dir.path().join("notes.md"), "v3-external").expect("rewrite notes v3");
+    fs::write(
+        dir.path().join(".floatsuite/repeater/demo.http"),
+        "# @target https://external.example.com:9443\n# @auto-content-length true\nGET /v3 HTTP/1.1\nHost: external.example.com\n\n",
+    )
+    .expect("rewrite http v3");
+    // Wait past a couple of watcher ticks.
+    for _ in 0..15 {
+        h.app.poll_backend();
+        h.frame();
+        thread::sleep(Duration::from_millis(25));
+    }
+    let notes = h
+        .app
+        .files
+        .values()
+        .find(|f| f.path.ends_with("notes.md"))
+        .expect("notes file state");
+    assert!(notes.dirty);
+    assert_eq!(notes.content, local_before);
+    let rep = h
+        .app
+        .repeaters
+        .values()
+        .find(|r| r.path.as_deref().is_some_and(|p| p.ends_with("demo.http")))
+        .expect("repeater state");
+    assert!(rep.dirty);
+    assert_eq!(rep.host, "local-dirty.example.com");
+}
+
+#[test]
 fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_reload() {
     let dir = tempfile::tempdir().expect("create temp workspace");
     fs::write(
@@ -2415,3 +2653,4 @@ fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_
     assert!(saved_mise.contains("enabled = true"));
     assert!(saved_mise.contains("rust = \"1.97.1\""));
 }
+

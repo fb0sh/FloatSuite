@@ -1,11 +1,11 @@
 //! Left collapsible Winc-style floating sidebar card: integrated titlebar row + pill switcher,
 //! compact project selector, Winc file-type icons, full context menu, drag-and-drop move,
-//! copy/cut/paste/rename/delete dialogs, and quiet bottom Proxy footer.
+//! copy/cut/paste/rename/delete dialogs.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use cpui::{ButtonVariant, FileDialog, IconName, Rect, Ui};
+use cpui::{ButtonVariant, FileDialog, IconName, Ui};
 use floatsuite_core::workspace::FileTreeNode;
 use floatsuite_plugin::{ActionTarget, PluginActionSpec};
 
@@ -51,8 +51,6 @@ enum SidebarAction {
         action_id: String,
         action_title: String,
     },
-    ToggleProxy,
-    ToggleIntercept,
 }
 
 /// Renders the left collapsible floating Winc sidebar card.
@@ -575,61 +573,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     }
                 }
             });
-
-            ui.separator();
-
-            // Quiet Winc-style bottom collapsible section (matching `> 大纲`)
-            ui.column().w_fill().px(10).py(6).gap(4).children(|ui| {
-                let running = app.proxy.running;
-                let mut intercept_on = app.proxy.intercept_enabled;
-                let dot_color = if running {
-                    t.success
-                } else {
-                    t.muted_foreground.alpha(0.6)
-                };
-                let addr_str = app
-                    .proxy
-                    .bound_addr
-                    .as_deref()
-                    .unwrap_or(app.proxy.listen_addr_input.as_str());
-
-                ui.collapsible("Proxy")
-                    .open(&mut app.proxy.summary_expanded)
-                    .children(|ui| {
-                        ui.column().w_fill().gap(6).pt(4).children(|ui| {
-                            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                ui.canvas(6, 6).pointer_events_none().paint(|p| {
-                                    p.rounded(Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, dot_color);
-                                });
-                                ui.text(format_args!("{addr_str}"))
-                                    .text_size(11.5)
-                                    .mono()
-                                    .muted()
-                                    .truncate();
-                            });
-                            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                let label = if running { "停止" } else { "启动" };
-                                if ui
-                                    .button(label)
-                                    .small()
-                                    .outline()
-                                    .aria_label("侧栏代理启停")
-                                    .clicked()
-                                {
-                                    action = Some(SidebarAction::ToggleProxy);
-                                }
-                                ui.spacer();
-                                if ui
-                                    .switch(&mut intercept_on, "Intercept")
-                                    .aria_label("侧栏拦截开关")
-                                    .changed()
-                                {
-                                    action = Some(SidebarAction::ToggleIntercept);
-                                }
-                            });
-                        });
-                    });
-            });
         });
 
     // Modal dialogs for New File / New Folder / Rename and destructive Delete confirmation
@@ -767,8 +710,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 action_id,
                 action_title,
             ),
-            SidebarAction::ToggleProxy => app.toggle_proxy(),
-            SidebarAction::ToggleIntercept => app.toggle_intercept(),
         }
     }
 }

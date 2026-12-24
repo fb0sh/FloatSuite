@@ -419,6 +419,66 @@ impl RepeaterTabState {
         }
     }
 
+    /// Re-applies an externally reloaded [`HttpFileDoc`] to a clean `.http` tab while
+    /// preserving response history and view state.
+    pub fn apply_disk_doc(&mut self, doc: HttpFileDoc) {
+        let inline_editable = doc.is_inline_editable();
+        let serialized = serialize_http_file(&doc);
+        let raw_editor = match &doc.body {
+            RequestBody::Utf8(body) if inline_editable && body.is_empty() => doc.head_text.clone(),
+            RequestBody::Utf8(body) if inline_editable => format!("{}\n\n{body}", doc.head_text),
+            _ => doc.head_text.clone(),
+        };
+        let (body_preview_text, body_preview_notice) = if inline_editable {
+            (String::new(), None)
+        } else {
+            format_body_protection_preview(&doc.body)
+        };
+        self.scheme = doc.target.scheme.clone();
+        self.host = doc.target.host.clone();
+        self.port = doc.target.port.to_string();
+        self.head_text = doc.head_text.clone();
+        self.body = doc.body;
+        self.raw_editor = raw_editor;
+        self.auto_content_length = doc.auto_content_length;
+        self.saved_snapshot = serialized;
+        self.saved_target = doc.target;
+        self.saved_auto_content_length = doc.auto_content_length;
+        self.saved_head_text = doc.head_text;
+        self.body_preview_text = body_preview_text;
+        self.body_preview_notice = body_preview_notice;
+        self.dirty = false;
+        self.error = None;
+        self.error_is_send = false;
+        self.parse_failed = false;
+    }
+
+    /// Shows an externally changed but malformed `.http` file as read-only raw content without
+    /// substituting a writable target, preserving response history and view state.
+    pub fn apply_disk_parse_error(&mut self, raw_content: String, error_msg: String) {
+        self.scheme.clear();
+        self.host.clear();
+        self.port.clear();
+        self.head_text = raw_content.clone();
+        self.body = RequestBody::Utf8(String::new());
+        self.raw_editor = raw_content.clone();
+        self.auto_content_length = true;
+        self.saved_snapshot = raw_content.clone();
+        self.saved_target = TargetEndpoint {
+            scheme: String::new(),
+            host: String::new(),
+            port: 0,
+        };
+        self.saved_auto_content_length = true;
+        self.saved_head_text = raw_content;
+        self.dirty = false;
+        self.error = Some(error_msg);
+        self.error_is_send = false;
+        self.parse_failed = true;
+        self.body_preview_text.clear();
+        self.body_preview_notice = None;
+    }
+
     /// Returns `true` iff the request body is UTF-8 and within `MAX_INLINE_EDIT_BYTES`.
     pub fn is_inline_editable(&self) -> bool {
         is_inline_editable_body(&self.body)
@@ -645,7 +705,7 @@ impl TerminalTabState {
     }
 }
 
-/// State for the Proxy view and bottom sidebar summary card.
+/// State for the Proxy view.
 #[derive(Debug, Clone)]
 pub struct ProxyState {
     pub running: bool,
@@ -669,8 +729,10 @@ pub struct ProxyState {
     pub editor_dirty: bool,
     pub proxy_cmd_display: String,
     proxy_cmd_addr: String,
+    /// Raw template of `.floatsuite/stream.proxy`, rendered in the idle Proxy view with
+    /// placeholders substituted for the live export command and Root CA path.
+    pub stream_proxy_template: String,
     pub last_error: Option<String>,
-    pub summary_expanded: bool,
 }
 
 impl ProxyState {
@@ -744,8 +806,8 @@ impl Default for ProxyState {
             editor_dirty: false,
             proxy_cmd_display,
             proxy_cmd_addr: default_addr,
+            stream_proxy_template: String::new(),
             last_error: None,
-            summary_expanded: true,
         }
     }
 }
@@ -1096,6 +1158,7 @@ impl FloatSuiteApp {
     /// and ensures the default `History` tab exists.
     pub fn open_workspace(&mut self, root: PathBuf) -> Result<(), String> {
         let ws = Workspace::open(root.clone()).map_err(|err| format!("打开工作区失败: {err}"))?;
+        let stream_proxy_template = ws.read_stream_proxy_content();
         let tree = ws
             .scan_tree()
             .map_err(|err| format!("扫描文件树失败: {err}"))?;
@@ -1133,6 +1196,7 @@ impl FloatSuiteApp {
         self.proxy.queue.clear();
         self.proxy.clear_editor();
         self.proxy.last_error = None;
+        self.proxy.stream_proxy_template = stream_proxy_template;
 
         self.history = HistoryState::default();
         self.active_history_req_id = 0;
@@ -1193,6 +1257,14 @@ impl FloatSuiteApp {
             Err(err) => {
                 self.status_message = Some(format!("刷新文件树失败: {err}"));
             }
+        }
+        self.refresh_stream_proxy_template();
+    }
+
+    /// Reloads the raw `.floatsuite/stream.proxy` template from disk for the idle Proxy view.
+    pub fn refresh_stream_proxy_template(&mut self) {
+        if let Some(ws) = &self.workspace {
+            self.proxy.stream_proxy_template = ws.read_stream_proxy_content();
         }
     }
 
@@ -1673,6 +1745,7 @@ impl FloatSuiteApp {
 
     /// Focuses or creates the singleton `stream.proxy` tab.
     pub fn open_proxy_tab(&mut self) {
+        self.refresh_stream_proxy_template();
         if let Some(tab) = self.tabs.iter().find(|t| t.kind == TabKind::Proxy) {
             self.active_tab_id = Some(tab.id);
             return;
@@ -1913,6 +1986,102 @@ impl FloatSuiteApp {
                 self.status_message = Some(err);
             }
         }
+    }
+
+    /// Applies external workspace filesystem changes in real time: refreshes clean open File
+    /// and Repeater tabs from disk, re-renders the `.floatsuite/stream.proxy` template, hot-reloads
+    /// changed config TOMLs and plugins, and rescans the file tree. Dirty buffers are preserved.
+    pub fn sync_workspace_files_changed(&mut self, changed_paths: &[PathBuf]) {
+        if changed_paths.is_empty() || self.workspace.is_none() {
+            return;
+        }
+        let (streams_changed, config_changed, plugins_changed) = {
+            let ws = self.workspace.as_ref().expect("checked workspace");
+            (
+                changed_paths.contains(&ws.stream_proxy_path()),
+                changed_paths.iter().any(|p| p.starts_with(ws.config_dir())),
+                changed_paths.iter().any(|p| p.starts_with(ws.plugins_dir())),
+            )
+        };
+
+        if streams_changed {
+            self.refresh_stream_proxy_template();
+        }
+
+        // Sync clean open File tabs (including TOML source / visual editors).
+        for file in self.files.values_mut() {
+            if !changed_paths.iter().any(|p| p == &file.path) || file.dirty {
+                continue;
+            }
+            match fs::read_to_string(&file.path) {
+                Ok(disk) => {
+                    if disk != file.content || file.load_failed || file.error.is_some() {
+                        file.content = disk.clone();
+                        file.saved_content = disk;
+                        file.error = None;
+                        file.load_failed = false;
+                        file.undo_stack.clear();
+                        file.redo_stack.clear();
+                        file.toml_array_drafts.clear();
+                        file.clamp_offsets();
+                    }
+                }
+                Err(err) => {
+                    file.load_failed = true;
+                    file.error = Some(format!("文件已在磁盘上删除或不可读: {err}"));
+                }
+            }
+        }
+
+        // Sync clean open Repeater tabs (preserving history and unsaved/in-flight buffers).
+        for rep in self.repeaters.values_mut() {
+            let Some(path) = rep.path.clone() else {
+                continue;
+            };
+            if !changed_paths.iter().any(|p| p == &path) || rep.dirty || rep.sending {
+                continue;
+            }
+            match fs::read_to_string(&path) {
+                Ok(raw) => {
+                    if raw == rep.saved_snapshot {
+                        continue;
+                    }
+                    match parse_http_file(&raw) {
+                        Ok(doc) => rep.apply_disk_doc(doc),
+                        Err(err) => rep.apply_disk_parse_error(
+                            raw,
+                            format!(".http 文件解析失败（已阻止保存覆盖）: {err}"),
+                        ),
+                    }
+                }
+                Err(err) => {
+                    rep.error = Some(format!("读取 .http 文件失败: {err}"));
+                    rep.error_is_send = false;
+                }
+            }
+        }
+
+        if plugins_changed {
+            self.reload_plugins_with_workspace_config();
+        }
+        if config_changed {
+            let fingerprint_changed = self.workspace.as_ref().is_some_and(|ws| {
+                ws.config_mtime_fingerprint() != self.config_fingerprint
+            });
+            if fingerprint_changed {
+                match self.reload_workspace_config() {
+                    Ok(()) => {
+                        self.status_message =
+                            Some("检测到外部配置改动，已自动热重载".to_owned());
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err);
+                    }
+                }
+            }
+        }
+
+        self.refresh_file_tree();
     }
 
     /// Toggles a plugin's enabled state, persists `disabled` to `.floatsuite/config/plugins.toml`,
@@ -3749,6 +3918,9 @@ impl FloatSuiteApp {
                     } else {
                         format!("已加载 {} 个插件", report.loaded)
                     });
+                }
+                BackendEvent::WorkspaceFilesChanged { paths } => {
+                    self.sync_workspace_files_changed(&paths);
                 }
                 BackendEvent::PluginActionFinished {
                     plugin_name,

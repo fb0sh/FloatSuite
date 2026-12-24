@@ -10,6 +10,8 @@
 - **拦截队列与交互**：
   - 顶部单行控制条：`Intercept on/off`、`Forward`、`Drop`、`Forward All`、`Drop All`、`发送到 Repeater`、监听地址、启动/停止代理、导出 CA 证书。关闭 Intercept 时自动放行队列中全部待处理请求。
   - 上半区队列列表显示 `Time | Type | Direction | Method | URL | Length`；点击任意条目切换检视，**右键任意行**提供 `Forward`、`Drop`、`发送到 Repeater`、`复制为 cURL`、`Forward All`、`Drop All`。
+  - 队列为空时的空闲态提示下方直接渲染 `.floatsuite/stream.proxy` 文件内容（[workspace.rs](../../crates/floatsuite-core/src/workspace.rs) `DEFAULT_STREAM_PROXY_CONTENT`）：`{{HTTPS_PROXY_CMD}}` 与 `{{ROOT_CA_PATH}}` 在渲染时替换为实时导出命令与 Root CA 路径，并保留一键复制 `HTTPS_PROXY` 命令；旧占位注释与空文件自动升级为新模板。外部修改 `.floatsuite/stream.proxy` 由后台工作区文件监视器实时同步到空闲态。
+  - 侧栏不再重复展示代理控制（原左下角 `Proxy` 摘要区已移除），启停/拦截/监听地址统一走顶部控制条与底部状态栏。
   - 下半区可拖拽分栏请求区支持 `Raw`（无边框实时编辑）、`Pretty`（JSON 自动美化）、`Hex`（十六进制视图）与 `Auto Content-Length` 开关；二进制或 `> 512 KiB` 请求体自动进入只读 Body 保护模式。
 
 ## `history.flow`（抓包历史）

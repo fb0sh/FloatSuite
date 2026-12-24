@@ -13,7 +13,9 @@ pub mod toml_editor;
 use std::path::PathBuf;
 
 use cpui::accesskit::Role;
-use cpui::{Align, Color, CursorIcon, FileDialog, IconName, Motion, Rect, Side, Sizing, Tone, Ui};
+use cpui::{
+    Align, Color, CursorIcon, FileDialog, IconName, Motion, Rect, Scrollbar, Side, Sizing, Tone, Ui,
+};
 
 use crate::actions::{Cmd, KeymapPreset, build_keymap_for, cmd_shortcut_label};
 use crate::file_dialog::{self, DialogPurpose};
@@ -551,6 +553,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
     let queue_len = app.proxy.queue.len();
     let sidebar_visible = app.sidebar_visible;
     let bottom_open = app.bottom_terminal_open;
+    let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
     let mut action: Option<TabBarAction> = None;
 
     ui.row()
@@ -579,237 +582,353 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                 });
             }
 
-            // Tabs + adjacent '+' button (exact Winc layout: 28pt rounded pills with 13pt text)
+            // Winc-style flat tab strip: active tab is a solid rounded pill, inactive tabs are
+            // transparent with a thin hairline divider between adjacent plain tabs. Overflow
+            // scrolls horizontally with NO visible scrollbar; a ``⌄`` menu lists every tab.
             let any_unpinned = app.tabs.iter().any(|t| !t.pinned);
-            ui.scroll().w_fill().h(32).flex_row().children(|ui| {
-                ui.row().h_fill().gap(4).items_center().children(|ui| {
-                    for tab in &app.tabs {
-                        let tab_id = tab.id;
-                        let is_active = active_id == Some(tab_id);
-                        let is_dirty = tab.dirty;
-                        let is_pinned = tab.pinned;
-                        let kind = tab.kind;
-                        let title = &tab.title;
-                        let has_other_unpinned = app
-                            .tabs
-                            .iter()
-                            .any(|other| other.id != tab_id && !other.pinned);
-                        let tab_icon = match kind {
-                            TabKind::History => IconName::History,
-                            TabKind::Proxy => IconName::Zap,
-                            TabKind::Plugins => IconName::Plug,
-                            TabKind::Repeater(_) => IconName::Send,
-                            TabKind::File(_) => IconName::FileText,
-                            TabKind::Terminal(_) => IconName::Terminal,
-                        };
-                        ui.key(tab_id, |ui| {
-                            let tab_hovered = ui.local(("tab_pill_hover", tab_id), || false);
-                            let tab_bg = if is_active {
-                                tab_active_fill
-                            } else if tab_hovered {
-                                t.muted
-                            } else {
-                                t.background.alpha(0.0)
+            let mut tab_overflow = ui.local("tab_bar_overflow", || false);
+            let (_, strip_resp) = ui
+                .scroll()
+                .w_fill()
+                .h(32)
+                .flex_row()
+                .scrollbar(Scrollbar::Never)
+                .children_with_response(|ui| {
+                    ui.row().h_fill().gap(3).items_center().children(|ui| {
+                        for (index, tab) in app.tabs.iter().enumerate() {
+                            let tab_id = tab.id;
+                            let is_active = active_id == Some(tab_id);
+                            let is_dirty = tab.dirty;
+                            let is_pinned = tab.pinned;
+                            let kind = tab.kind;
+                            let title = &tab.title;
+                            let has_other_unpinned = app
+                                .tabs
+                                .iter()
+                                .any(|other| other.id != tab_id && !other.pinned);
+                            let prev_plain = index
+                                .checked_sub(1)
+                                .and_then(|i| app.tabs.get(i))
+                                .is_some_and(|prev| active_id != Some(prev.id));
+                            if !is_active && prev_plain {
+                                let divider = if is_dark {
+                                    Color::hex(0x3a4354)
+                                } else {
+                                    Color::hex(0xd7dde8)
+                                };
+                                ui.canvas(1, 14).pointer_events_none().paint(|p| {
+                                    p.rounded(
+                                        Rect::new(0.0, 0.0, 1.0, 14.0),
+                                        0.5,
+                                        divider,
+                                    );
+                                });
+                            }
+                            let tab_icon = match kind {
+                                TabKind::History => IconName::History,
+                                TabKind::Proxy => IconName::Zap,
+                                TabKind::Plugins => IconName::Plug,
+                                TabKind::Repeater(id) => app
+                                    .repeaters
+                                    .get(&id)
+                                    .and_then(|r| r.path.as_deref())
+                                    .map(|p| {
+                                        crate::views::sidebar::icon_for_file(p, ws_history_db.as_deref())
+                                    })
+                                    .unwrap_or(IconName::Send),
+                                TabKind::File(id) => app
+                                    .files
+                                    .get(&id)
+                                    .map(|f| {
+                                        crate::views::sidebar::icon_for_file(
+                                            &f.path,
+                                            ws_history_db.as_deref(),
+                                        )
+                                    })
+                                    .unwrap_or(IconName::FileText),
+                                TabKind::Terminal(_) => IconName::Terminal,
                             };
-                            let mut label_hovered = false;
-                            let mut trail_hovered = false;
-                            let (_, pill_resp) = ui
-                                .row()
-                                .h(28)
-                                .pl(2)
-                                .pr(5)
-                                .gap(0)
-                                .items_center()
-                                .rounded(8)
-                                .bg(tab_bg)
-                                .children_with_response(|ui| {
-                                    // Silence the inner label button's own hover box so the outer
-                                    // pill highlights cohesively around `[icon title ×]` as one unit.
-                                    let mut label_theme = ui.theme();
-                                    if !is_active {
-                                        label_theme.foreground = chrome_icon(is_dark);
-                                    }
-                                    label_theme.muted = t.background.alpha(0.0);
-                                    let tab_resp = ui.with_theme(label_theme, |ui| {
-                                        if matches!(kind, TabKind::Proxy) && queue_len > 0 {
-                                            ui.button(format_args!("{title} •{queue_len}"))
-                                                .icon(tab_icon)
-                                                .ghost()
-                                                .response()
-                                        } else if is_dirty {
-                                            ui.button(format_args!("{title} •"))
-                                                .icon(tab_icon)
-                                                .ghost()
-                                                .response()
+                            let label_text = if matches!(kind, TabKind::Proxy) && queue_len > 0 {
+                                format!("{title} •{queue_len}")
+                            } else {
+                                title.clone()
+                            };
+                            ui.key(tab_id, |ui| {
+                                // Hover state comes from the previous frame's pill hit area, so
+                                // hovering anywhere in `[icon title ×]` reveals the close button.
+                                let tab_hovered = ui.local(("tab_pill_hover", tab_id), || false);
+                                let tab_bg = if is_active {
+                                    tab_active_fill
+                                } else if tab_hovered {
+                                    t.muted
+                                } else {
+                                    t.background.alpha(0.0)
+                                };
+                                let mut label_hovered = false;
+                                let mut trail_hovered = false;
+                                let (_, pill_resp) = ui
+                                    .row()
+                                    .h(28)
+                                    .pl(3)
+                                    .pr(3)
+                                    .gap(2)
+                                    .items_center()
+                                    .rounded(8)
+                                    .bg(tab_bg)
+                                    .children_with_response(|ui| {
+                                        let mut label_theme = ui.theme();
+                                        label_theme.foreground = if is_active {
+                                            t.foreground
                                         } else {
-                                            ui.button(format_args!("{title}"))
+                                            chrome_icon(is_dark)
+                                        };
+                                        label_theme.muted = t.background.alpha(0.0);
+                                        let tab_resp = ui.with_theme(label_theme, |ui| {
+                                            ui.button(label_text.as_str())
                                                 .icon(tab_icon)
                                                 .ghost()
                                                 .response()
-                                        }
-                                    });
-                                    label_hovered = tab_resp.hovered();
-                                    if tab_resp.double_clicked() {
-                                        action = Some(TabBarAction::PromptRename(tab_id));
-                                    } else if tab_resp.clicked() {
-                                        action = Some(TabBarAction::Activate(tab_id));
-                                    }
-                                    ui.context_menu(&tab_resp).children(|ui| {
-                                        if ui
-                                            .menu_item("重命名标签页")
-                                            .icon(IconName::Edit)
-                                            .clicked()
-                                        {
+                                        });
+                                        label_hovered = tab_resp.hovered();
+                                        if tab_resp.double_clicked() {
                                             action = Some(TabBarAction::PromptRename(tab_id));
+                                        } else if tab_resp.clicked() {
+                                            action = Some(TabBarAction::Activate(tab_id));
                                         }
-                                        if is_pinned {
+                                        ui.context_menu(&tab_resp).children(|ui| {
                                             if ui
-                                                .menu_item("取消固定")
-                                                .icon(IconName::PinOff)
+                                                .menu_item("重命名标签页")
+                                                .icon(IconName::Edit)
+                                                .clicked()
+                                            {
+                                                action = Some(TabBarAction::PromptRename(tab_id));
+                                            }
+                                            if is_pinned {
+                                                if ui
+                                                    .menu_item("取消固定")
+                                                    .icon(IconName::PinOff)
+                                                    .clicked()
+                                                {
+                                                    action =
+                                                        Some(TabBarAction::TogglePin(tab_id));
+                                                }
+                                            } else if ui
+                                                .menu_item("固定标签页")
+                                                .icon(IconName::Pin)
                                                 .clicked()
                                             {
                                                 action = Some(TabBarAction::TogglePin(tab_id));
                                             }
-                                        } else if ui
-                                            .menu_item("固定标签页")
-                                            .icon(IconName::Pin)
-                                            .clicked()
-                                        {
-                                            action = Some(TabBarAction::TogglePin(tab_id));
-                                        }
-                                        if matches!(kind, TabKind::Terminal(_))
-                                            && ui
-                                                .menu_item("移至底部面板")
-                                                .icon(IconName::PanelBottom)
-                                                .clicked()
-                                        {
-                                            action =
-                                                Some(TabBarAction::DemoteTerminalToPanel(tab_id));
-                                        }
-                                        ui.menu_separator();
-                                        if ui
-                                            .menu_item("关闭")
-                                            .icon(IconName::Close)
-                                            .disabled(is_pinned)
-                                            .clicked()
-                                        {
-                                            action = Some(TabBarAction::Close(tab_id));
-                                        }
-                                        if ui
-                                            .menu_item("关闭其他标签页")
-                                            .disabled(!has_other_unpinned)
-                                            .clicked()
-                                        {
-                                            action = Some(TabBarAction::CloseOthers(tab_id));
-                                        }
-                                        if ui
-                                            .menu_item("关闭全部未固定标签页")
-                                            .disabled(!any_unpinned)
-                                            .clicked()
-                                        {
-                                            action = Some(TabBarAction::CloseUnpinned);
-                                        }
-                                    });
-
-                                    // Compact circular 18×18 close/pin button centered inside the
-                                    // 28pt tab pill (matching Winc's circular tab close button).
-                                    let mut trail_theme = ui.theme();
-                                    trail_theme.foreground = chrome_icon(is_dark);
-                                    trail_theme.control_height_sm = 18.0;
-                                    trail_theme.font_size_sm = 10.0;
-                                    trail_theme.radius = 9.0;
-                                    trail_theme.muted = if is_dark {
-                                        Color::hex(0x3a4354)
-                                    } else {
-                                        Color::hex(0xdce2ec)
-                                    };
-                                    ui.with_theme(trail_theme, |ui| {
-                                        if is_pinned {
-                                            let unpin_resp = ui
-                                                .button(format_args!("取消固定 {title}"))
-                                                .icon(IconName::Pin)
-                                                .icon_only()
-                                                .small()
-                                                .ghost()
-                                                .aria_label(format_args!("取消固定标签页 {title}"))
-                                                .tooltip(format_args!("取消固定 {title}"))
-                                                .response();
-                                            trail_hovered = unpin_resp.hovered();
-                                            if unpin_resp.clicked() {
-                                                action = Some(TabBarAction::TogglePin(tab_id));
+                                            if matches!(kind, TabKind::Terminal(_))
+                                                && ui
+                                                    .menu_item("移至底部面板")
+                                                    .icon(IconName::PanelBottom)
+                                                    .clicked()
+                                            {
+                                                action = Some(
+                                                    TabBarAction::DemoteTerminalToPanel(tab_id),
+                                                );
                                             }
-                                        } else {
-                                            let close_resp = ui
-                                                .button(format_args!("关闭 {title}"))
+                                            ui.menu_separator();
+                                            if ui
+                                                .menu_item("关闭")
                                                 .icon(IconName::Close)
-                                                .icon_only()
-                                                .small()
-                                                .ghost()
-                                                .aria_label(format_args!("关闭标签页 {title}"))
-                                                .tooltip(format_args!("关闭 {title}"))
-                                                .response();
-                                            trail_hovered = close_resp.hovered();
-                                            if close_resp.clicked() {
+                                                .disabled(is_pinned)
+                                                .clicked()
+                                            {
                                                 action = Some(TabBarAction::Close(tab_id));
                                             }
+                                            if ui
+                                                .menu_item("关闭其他标签页")
+                                                .disabled(!has_other_unpinned)
+                                                .clicked()
+                                            {
+                                                action = Some(TabBarAction::CloseOthers(tab_id));
+                                            }
+                                            if ui
+                                                .menu_item("关闭全部未固定标签页")
+                                                .disabled(!any_unpinned)
+                                                .clicked()
+                                            {
+                                                action = Some(TabBarAction::CloseUnpinned);
+                                            }
+                                        });
+
+                                        // Fixed 18×18 trail slot keeps every tab the same width:
+                                        // pinned tab -> pin button, active/hovered clean tab ->
+                                        // circular close button, dirty inactive tab -> 6px dot,
+                                        // otherwise an empty spacer.
+                                        let mut trail_theme = ui.theme();
+                                        trail_theme.foreground = chrome_icon(is_dark);
+                                        trail_theme.control_height_sm = 18.0;
+                                        trail_theme.font_size_sm = 10.0;
+                                        trail_theme.radius = 9.0;
+                                        trail_theme.muted = if is_dark {
+                                            Color::hex(0x3a4354)
+                                        } else {
+                                            Color::hex(0xdce2ec)
+                                        };
+                                        if is_pinned {
+                                            ui.with_theme(trail_theme, |ui| {
+                                                let unpin_resp = ui
+                                                    .button(format_args!("取消固定 {title}"))
+                                                    .icon(IconName::Pin)
+                                                    .icon_only()
+                                                    .small()
+                                                    .ghost()
+                                                    .aria_label(format_args!(
+                                                        "取消固定标签页 {title}"
+                                                    ))
+                                                    .tooltip(format_args!("取消固定 {title}"))
+                                                    .response();
+                                                trail_hovered = unpin_resp.hovered();
+                                                if unpin_resp.clicked() {
+                                                    action =
+                                                        Some(TabBarAction::TogglePin(tab_id));
+                                                }
+                                            });
+                                        } else if is_active || tab_hovered {
+                                            ui.with_theme(trail_theme, |ui| {
+                                                let close_resp = ui
+                                                    .button(format_args!("关闭 {title}"))
+                                                    .icon(IconName::Close)
+                                                    .icon_only()
+                                                    .small()
+                                                    .ghost()
+                                                    .aria_label(format_args!(
+                                                        "关闭标签页 {title}"
+                                                    ))
+                                                    .tooltip(format_args!("关闭 {title}"))
+                                                    .response();
+                                                trail_hovered = close_resp.hovered();
+                                                if close_resp.clicked() {
+                                                    action = Some(TabBarAction::Close(tab_id));
+                                                }
+                                            });
+                                        } else if is_dirty {
+                                            ui.row()
+                                                .w(18)
+                                                .h(18)
+                                                .justify_center()
+                                                .items_center()
+                                                .children(|ui| {
+                                                    ui.canvas(6, 6)
+                                                        .pointer_events_none()
+                                                        .paint(|p| {
+                                                            p.rounded(
+                                                                Rect::new(0.0, 0.0, 6.0, 6.0),
+                                                                3.0,
+                                                                t.warning,
+                                                            );
+                                                        });
+                                                });
+                                        } else {
+                                            ui.row().w(18).h(18).children(|_| {});
                                         }
                                     });
+                                ui.local_mut(("tab_pill_hover", tab_id), || false, |h| {
+                                    *h = pill_resp.hovered() || label_hovered || trail_hovered;
                                 });
-                            ui.local_mut(("tab_pill_hover", tab_id), || false, |h| {
-                                *h = pill_resp.hovered() || label_hovered || trail_hovered;
+                                // Reveal the active tab whenever the active tab changes.
+                                if is_active {
+                                    let revealed =
+                                        ui.local("tab_bar_revealed", || None::<u64>);
+                                    if revealed != Some(tab_id) {
+                                        ui.scroll_into_view(&pill_resp);
+                                        ui.local_mut("tab_bar_revealed", || None::<u64>, |v| {
+                                            *v = Some(tab_id);
+                                        });
+                                    }
+                                }
                             });
-                        });
-                    }
-
-                    with_top_chrome_icons(ui, |ui| {
-                        let add_btn = ui
-                            .button("新建标签页")
-                            .icon(IconName::Plus)
-                            .icon_only()
-                            .ghost()
-                            .aria_label("新建标签页")
-                            .tooltip("新建标签页")
-                            .response();
-                        ui.dropdown_menu(&add_btn).children(|ui| {
-                            if ui
-                                .menu_item("打开目录...")
-                                .icon(IconName::FolderOpen)
-                                .clicked()
-                            {
-                                action = Some(TabBarAction::OpenFolder);
-                            }
-                            ui.menu_separator();
-                            if ui
-                                .menu_item("新建 Repeater 请求")
-                                .icon(IconName::Send)
-                                .clicked()
-                            {
-                                action = Some(TabBarAction::NewRepeater);
-                            }
-                            if ui
-                                .menu_item("新建终端")
-                                .icon(IconName::Terminal)
-                                .clicked()
-                            {
-                                action = Some(TabBarAction::NewTerminal);
-                            }
-                            ui.menu_separator();
-                            if ui
-                                .menu_item("打开 history.flow")
-                                .icon(IconName::History)
-                                .clicked()
-                            {
-                                action = Some(TabBarAction::OpenHistory);
-                            }
-                            if ui.menu_item("打开 Proxy").icon(IconName::Zap).clicked() {
-                                action = Some(TabBarAction::OpenProxy);
-                            }
-                            if ui.menu_item("打开 Plugins").icon(IconName::Plug).clicked() {
-                                action = Some(TabBarAction::OpenPlugins);
-                            }
-                        });
+                        }
                     });
                 });
+            // Overflow detection has one frame of latency (layout metrics arrive after the
+            // strip lays out), with hysteresis so the ``⌄`` button does not flicker.
+            if let Some(metrics) = ui.scroll_metrics(&strip_resp) {
+                tab_overflow = if tab_overflow {
+                    metrics.extent > metrics.viewport + 26.0
+                } else {
+                    metrics.max_offset() > 0.5
+                };
+            }
+            ui.local_mut("tab_bar_overflow", || false, |v| *v = tab_overflow);
+
+            with_top_chrome_icons(ui, |ui| {
+                let add_btn = ui
+                    .button("新建标签页")
+                    .icon(IconName::Plus)
+                    .icon_only()
+                    .ghost()
+                    .aria_label("新建标签页")
+                    .tooltip("新建标签页")
+                    .response();
+                ui.dropdown_menu(&add_btn).children(|ui| {
+                    if ui
+                        .menu_item("打开目录...")
+                        .icon(IconName::FolderOpen)
+                        .clicked()
+                    {
+                        action = Some(TabBarAction::OpenFolder);
+                    }
+                    ui.menu_separator();
+                    if ui
+                        .menu_item("新建 Repeater 请求")
+                        .icon(IconName::Send)
+                        .clicked()
+                    {
+                        action = Some(TabBarAction::NewRepeater);
+                    }
+                    if ui
+                        .menu_item("新建终端")
+                        .icon(IconName::Terminal)
+                        .clicked()
+                    {
+                        action = Some(TabBarAction::NewTerminal);
+                    }
+                    ui.menu_separator();
+                    if ui
+                        .menu_item("打开 history.flow")
+                        .icon(IconName::History)
+                        .clicked()
+                    {
+                        action = Some(TabBarAction::OpenHistory);
+                    }
+                    if ui.menu_item("打开 Proxy").icon(IconName::Zap).clicked() {
+                        action = Some(TabBarAction::OpenProxy);
+                    }
+                    if ui.menu_item("打开 Plugins").icon(IconName::Plug).clicked() {
+                        action = Some(TabBarAction::OpenPlugins);
+                    }
+                });
+
+                if tab_overflow {
+                    let list_btn = ui
+                        .button("全部标签页")
+                        .icon(IconName::ChevronDown)
+                        .icon_only()
+                        .ghost()
+                        .aria_label("全部标签页")
+                        .tooltip("全部标签页")
+                        .response();
+                    ui.dropdown_menu(&list_btn).children(|ui| {
+                        for tab in &app.tabs {
+                            let tab_id = tab.id;
+                            let marker = if active_id == Some(tab_id) {
+                                "● "
+                            } else {
+                                ""
+                            };
+                            if ui
+                                .menu_item(format_args!("{marker}{}", tab.title))
+                                .clicked()
+                            {
+                                action = Some(TabBarAction::Activate(tab_id));
+                            }
+                        }
+                    });
+                }
             });
 
             let term_icon = if bottom_open {

@@ -23,6 +23,21 @@ const WORKBENCH_CONFIG_FILENAME: &str = "workbench.toml";
 const HISTORY_DB_FILENAME: &str = "history.flow";
 const LEGACY_HISTORY_DB_FILENAME: &str = "history.db";
 const STREAM_PROXY_FILENAME: &str = "stream.proxy";
+const LEGACY_STREAM_PROXY_CONTENT: &str = "# FloatSuite Proxy Intercept Stream\n";
+/// Placeholder in `.floatsuite/stream.proxy` substituted with the live
+/// `HTTPS_PROXY`/`HTTP_PROXY` export command when rendered in the idle Proxy view.
+pub const STREAM_PROXY_CMD_PLACEHOLDER: &str = "{{HTTPS_PROXY_CMD}}";
+/// Placeholder in `.floatsuite/stream.proxy` substituted with the local Root CA path.
+pub const STREAM_PROXY_ROOT_CA_PLACEHOLDER: &str = "{{ROOT_CA_PATH}}";
+/// Default content of `<root>/.floatsuite/stream.proxy`: human-readable usage notes rendered
+/// in the idle Proxy view, with live values substituted for the placeholders.
+pub const DEFAULT_STREAM_PROXY_CONTENT: &str = "\
+# FloatSuite Proxy Intercept Stream
+# 启动代理后，在终端执行以下命令，让 HTTP/HTTPS 流量经过本机代理：
+#   {{HTTPS_PROXY_CMD}}
+# 抓取 HTTPS 流量前请先信任 Root CA 证书（可在底部状态栏「CA 证书」导出并安装）：
+#   Root CA: {{ROOT_CA_PATH}}
+";
 const REPEATER_DIR: &str = "repeater";
 const PLUGINS_DIR: &str = "plugins";
 const RECENT_FILENAME: &str = "recent.json";
@@ -32,6 +47,18 @@ const SKIPPED_DIRS: &[&str] = &[".git", ".floatsuite", "target", "node_modules"]
 
 fn default_listen_addr() -> String {
     "127.0.0.1:8080".to_string()
+}
+
+/// Substitutes the live export command and Root CA path into raw `stream.proxy` content.
+pub fn render_stream_proxy_content(raw: &str, proxy_cmd: &str, root_ca: &str) -> String {
+    let source = if raw.trim().is_empty() {
+        DEFAULT_STREAM_PROXY_CONTENT
+    } else {
+        raw
+    };
+    source
+        .replace(STREAM_PROXY_CMD_PLACEHOLDER, proxy_cmd)
+        .replace(STREAM_PROXY_ROOT_CA_PLACEHOLDER, root_ca)
 }
 
 fn default_keymap_preset() -> String {
@@ -226,10 +253,12 @@ impl Workspace {
 
         let stream_proxy_path = meta_dir.join(STREAM_PROXY_FILENAME);
         if !stream_proxy_path.exists() {
-            let _ = atomic_write(
-                &stream_proxy_path,
-                b"# FloatSuite Proxy Intercept Stream\n",
-            );
+            let _ = atomic_write(&stream_proxy_path, DEFAULT_STREAM_PROXY_CONTENT.as_bytes());
+        } else if let Ok(existing) = fs::read_to_string(&stream_proxy_path)
+            && (existing.trim().is_empty() || existing == LEGACY_STREAM_PROXY_CONTENT)
+        {
+            // Upgrade the old placeholder comment to the renderable usage template.
+            let _ = atomic_write(&stream_proxy_path, DEFAULT_STREAM_PROXY_CONTENT.as_bytes());
         }
 
         let name = root
@@ -284,6 +313,15 @@ impl Workspace {
     /// Returns the path to `<root>/.floatsuite/stream.proxy`.
     pub fn stream_proxy_path(&self) -> PathBuf {
         self.floatsuite_dir().join(STREAM_PROXY_FILENAME)
+    }
+
+    /// Returns the raw text of `<root>/.floatsuite/stream.proxy`, falling back to the default
+    /// usage template when the file is missing, unreadable, or blank.
+    pub fn read_stream_proxy_content(&self) -> String {
+        match fs::read_to_string(self.stream_proxy_path()) {
+            Ok(content) if !content.trim().is_empty() => content,
+            _ => DEFAULT_STREAM_PROXY_CONTENT.to_owned(),
+        }
     }
 
     /// Reloads all modular config files under `<root>/.floatsuite/config/*.toml` without mutating
@@ -1425,5 +1463,40 @@ mod tests {
         fs::write(ws.proxy_config_path(), "listen_addr = [broken").expect("corrupt proxy.toml");
         assert!(ws.load_config().is_err());
         assert_eq!(ws.config.listen_addr, "127.0.0.1:7777");
+    }
+
+    #[test]
+    fn stream_proxy_file_holds_renderable_usage_template_and_upgrades_legacy_placeholder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::open(dir.path().to_path_buf()).expect("open");
+        let content = ws.read_stream_proxy_content();
+        assert!(content.contains(STREAM_PROXY_CMD_PLACEHOLDER));
+        assert!(content.contains(STREAM_PROXY_ROOT_CA_PLACEHOLDER));
+        let rendered = render_stream_proxy_content(
+            &content,
+            "export HTTPS_PROXY=http://127.0.0.1:8080 HTTP_PROXY=http://127.0.0.1:8080",
+            "/tmp/floatsuite-ca.crt",
+        );
+        assert!(rendered.contains(
+            "export HTTPS_PROXY=http://127.0.0.1:8080 HTTP_PROXY=http://127.0.0.1:8080"
+        ));
+        assert!(rendered.contains("Root CA: /tmp/floatsuite-ca.crt"));
+        assert!(!rendered.contains(STREAM_PROXY_CMD_PLACEHOLDER));
+        assert!(!rendered.contains(STREAM_PROXY_ROOT_CA_PLACEHOLDER));
+
+        // Legacy placeholder comment and blank files are upgraded in place on reopen.
+        fs::write(
+            ws.stream_proxy_path(),
+            "# FloatSuite Proxy Intercept Stream\n",
+        )
+        .expect("write legacy stream.proxy");
+        let reopened = Workspace::open(dir.path().to_path_buf()).expect("reopen");
+        assert!(reopened.read_stream_proxy_content().contains(STREAM_PROXY_CMD_PLACEHOLDER));
+
+        // Custom user content is preserved verbatim.
+        fs::write(reopened.stream_proxy_path(), "custom {{HTTPS_PROXY_CMD}}\n")
+            .expect("write custom stream.proxy");
+        let custom = Workspace::open(dir.path().to_path_buf()).expect("reopen custom");
+        assert_eq!(custom.read_stream_proxy_content(), "custom {{HTTPS_PROXY_CMD}}\n");
     }
 }

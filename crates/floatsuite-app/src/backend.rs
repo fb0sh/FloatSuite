@@ -53,6 +53,10 @@ pub enum BackendEvent {
         plugins: Vec<PluginInfo>,
         report: ReloadReport,
     },
+    /// One or more workspace files were added, modified, or removed on disk (background watcher).
+    WorkspaceFilesChanged {
+        paths: Vec<PathBuf>,
+    },
     PluginActionFinished {
         plugin_name: String,
         action_title: String,
@@ -184,6 +188,50 @@ enum ProxyControlMsg {
     },
 }
 
+/// Snapshot of `(mtime_nanos, len)` for every watched workspace file.
+type WorkspaceFileStamps = HashMap<PathBuf, (u128, u64)>;
+
+fn snapshot_workspace_files(root: &Path) -> WorkspaceFileStamps {
+    let mut out = HashMap::new();
+    collect_workspace_file_stamps(root, &mut out);
+    out
+}
+
+fn collect_workspace_file_stamps(dir: &Path, out: &mut WorkspaceFileStamps) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if matches!(name_str.as_ref(), ".git" | "target" | "node_modules") {
+                continue;
+            }
+            collect_workspace_file_stamps(&entry.path(), out);
+        } else if file_type.is_file() {
+            if name_str.starts_with("history.flow") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                out.insert(entry.path(), (mtime, meta.len()));
+            }
+        }
+    }
+}
+
 /// Parameters for executing a plugin action on a workspace file off the UI thread.
 pub struct FilePluginActionRequest {
     pub path: PathBuf,
@@ -217,6 +265,7 @@ pub struct BackendBridge {
     next_repeater_send_id: u64,
     plugin_manager: Arc<PluginManager>,
     plugin_reload_seq: std::sync::atomic::AtomicU64,
+    workspace_watch_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl BackendBridge {
@@ -259,6 +308,7 @@ impl BackendBridge {
             next_repeater_send_id: 1,
             plugin_manager,
             plugin_reload_seq: std::sync::atomic::AtomicU64::new(0),
+            workspace_watch_cancel: None,
         }
     }
 
@@ -490,7 +540,52 @@ impl BackendBridge {
             .map_err(|err| format!("打开历史数据库失败: {err}"))?;
         self.close_workspace();
         self.history_store = Some(Arc::clone(&store));
+        self.start_workspace_watch(&workspace.root);
         Ok(store)
+    }
+
+    /// Spawns a lightweight background poller that detects filesystem changes inside the
+    /// workspace and emits [`BackendEvent::WorkspaceFilesChanged`] so open tabs and metadata
+    /// stay in sync with the files on disk in real time.
+    fn start_workspace_watch(&mut self, root: &Path) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(prev) = self.workspace_watch_cancel.replace(Arc::clone(&cancel)) {
+            prev.store(true, Ordering::Release);
+        }
+        let initial = snapshot_workspace_files(root);
+        let root = root.to_path_buf();
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let mut known = initial;
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let next = snapshot_workspace_files(&root);
+                if next == known {
+                    continue;
+                }
+                let mut paths: Vec<PathBuf> = next
+                    .iter()
+                    .filter(|(path, stamp)| known.get(*path) != Some(*stamp))
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                for path in known.keys() {
+                    if !next.contains_key(path) {
+                        paths.push(path.clone());
+                    }
+                }
+                known = next;
+                if !paths.is_empty() {
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::WorkspaceFilesChanged { paths },
+                    ));
+                    wake();
+                }
+            }
+        });
     }
 
     /// Returns the currently open `HistoryStore`, if any.
@@ -500,6 +595,9 @@ impl BackendBridge {
 
     /// Stops any active proxy, cancels in-flight jobs, and drops the current store.
     pub fn close_workspace(&mut self) {
+        if let Some(cancel) = self.workspace_watch_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
         self.stop_proxy();
         self.desired_intercept = false;
         self.history_cancel.store(true, Ordering::Release);

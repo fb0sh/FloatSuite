@@ -3,6 +3,7 @@
 
 use cpui::{Color, FileDialog, IconName, Ui};
 use floatsuite_core::http_wire::RequestBody;
+use floatsuite_core::workspace::render_stream_proxy_content;
 use floatsuite_proxy::InterceptedRequest;
 
 use crate::file_dialog::DialogPurpose;
@@ -233,6 +234,14 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     ui.separator();
 
                     if app.proxy.queue.is_empty() {
+                        // Idle usage guide is rendered straight from `.floatsuite/stream.proxy`
+                        // (file-first): placeholders are replaced with the live export command
+                        // and Root CA path so the file never holds stale dynamic values.
+                        let rendered = render_stream_proxy_content(
+                            &app.proxy.stream_proxy_template,
+                            &app.proxy.proxy_cmd_display,
+                            &app.ca_cert_display,
+                        );
                         ui.column()
                             .fill()
                             .center()
@@ -251,32 +260,27 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     .text_sm()
                                     .muted();
                                 });
-                                ui.row()
-                                    .w_fill()
-                                    .max_w(520)
-                                    .gap(6)
-                                    .items_center()
+                                ui.column()
+                                    .max_w(640)
+                                    .rounded(6)
+                                    .bg(table_header_bg)
+                                    .px(10)
+                                    .py(8)
+                                    .gap(3)
                                     .children(|ui| {
-                                        ui.text_input(&mut app.proxy.proxy_cmd_display)
-                                            .read_only()
-                                            .mono()
-                                            .small()
-                                            .w_fill()
-                                            .aria_label("HTTPS_PROXY 命令");
-                                        if ui
-                                            .button("复制 HTTPS_PROXY 命令")
-                                            .icon(IconName::Copy)
-                                            .small()
-                                            .ghost()
-                                            .clicked()
-                                        {
-                                            copy_proxy_cmd = true;
+                                        for line in rendered.lines() {
+                                            ui.text(line).text_size(11.5).mono().muted();
                                         }
                                     });
-                                ui.text(format_args!("Root CA: {}", app.ca_cert_display))
-                                    .text_size(11.0)
-                                    .mono()
-                                    .muted();
+                                if ui
+                                    .button("复制 HTTPS_PROXY 命令")
+                                    .icon(IconName::Copy)
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                                {
+                                    copy_proxy_cmd = true;
+                                }
                             });
                     } else {
                         ui.scroll().fill().children(|ui| {

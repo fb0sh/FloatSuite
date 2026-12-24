@@ -6,7 +6,7 @@
 
 | 路径 | 角色 | 默认打开方式 | 受保护 |
 | --- | --- | --- | --- |
-| `.floatsuite/stream.proxy` | 代理拦截流入口 | `TabKind::Proxy`（Burp 风格拦截队列） | 是 |
+| `.floatsuite/stream.proxy` | 代理拦截流入口（文件内容保存空闲态使用说明模板，`{{HTTPS_PROXY_CMD}}` / `{{ROOT_CA_PATH}}` 由 Proxy 视图替换为实时值；旧占位注释自动升级） | `TabKind::Proxy`（Burp 风格拦截队列） | 是 |
 | `.floatsuite/history.flow` | SQLite WAL 流量历史库（自动迁移旧版 `history.db`） | `TabKind::History` | 是 |
 | `.floatsuite/config/proxy.toml` | 代理监听、拦截开关与 TLS 校验配置 | `.toml` 可视化 / 源码双模式，保存或外部改写后热加载 | 目录受保护 |
 | `.floatsuite/config/plugins.toml` | 禁用插件 ID 列表 | `.toml` 可视化 / 源码双模式，热加载 | 目录受保护 |
@@ -22,10 +22,15 @@
   - 上区默认展开 `.floatsuite`，细横线分隔下区项目文件树（跳过 `.git`、`target`、`node_modules`）。
   - **单击文件夹**（整行任意位置，不仅限于箭头）立即展开/折叠；**单击文件**直接打开对应视图；方向键仅浏览选中，不触发打开。
   - 支持 `Shift` 连续多选与 `Cmd/Ctrl` 离散多选（多选修饰键按下时不打开文件），右键菜单与拖拽移动支持批量操作。
+  - 不再提供底部 `Proxy` 摘要区：代理启停、监听地址与 Intercept 开关统一收敛在 `stream.proxy` 顶部控制条与底部状态栏（`Proxy {addr}` 胶囊点击打开 Proxy 标签）。
   - **侧栏分隔条**（[mod.rs](../../crates/floatsuite-app/src/views/mod.rs)）：`6px` 隐形命中区（仅悬浮显示 `ResizeHorizontal` 光标），双击重置为 `240pt`，向左拖过最小宽度一半自动折叠并记忆折叠前宽度，同一次按住向右拖回可无缝展开。
+- **实时文件同步**（[backend.rs](../../crates/floatsuite-app/src/backend.rs) `start_workspace_watch` + [state.rs](../../crates/floatsuite-app/src/state.rs) `sync_workspace_files_changed`）：
+  - 工作区打开后后台每 250ms 轻量扫描 `(mtime, len)` 快照（跳过 `.git`、`target`、`node_modules`、符号链接与 `history.flow*`），发现新增/修改/删除时发送 `BackendEvent::WorkspaceFilesChanged`。
+  - 未修改（clean）的已打开文件 / `.http` Repeater 标签自动从磁盘重载对应内容；脏缓冲区（本地未保存编辑）不会被覆盖；`stream.proxy` 模板、`.floatsuite/config/*.toml` 热重载、工作区 `.js` 插件重载与文件树刷新同步生效。
 - **右侧标签栏**：
   - 统一承载 `history.flow`、`stream.proxy`、`Plugins`、`.http`、普通文件与 `Terminal`；**所有标签页均支持右键重命名、固定与关闭**（固定标签移至左侧且禁止 `Mod+W` 关闭）。
-  - 标签外胶囊统一悬停态，关闭/固定按钮为 `18×18` 圆形（`radius = 9.0`）垂直居中于 `28pt` 胶囊内。
+  - Winc 风格扁平标签条：当前标签为实心圆角胶囊，非当前标签透明，相邻两个非当前标签之间绘制 `1×14pt` 细竖线；仅当前或悬停标签显示 `18×18` 圆形关闭按钮（`radius = 9.0`），非当前未悬停的脏标签显示 6px 修饰圆点，固定标签显示图钉按钮；文件标签按扩展名复用侧栏 `icon_for_file` 图标。
+  - 标签溢出时不显示滚动条（`Scrollbar::Never`），切换当前标签时自动滚入视口；溢出时右侧 `+` 旁出现 `⌄`「全部标签页」下拉菜单，可列出并切换全部标签。
 - **键位方案**（[actions.rs](../../crates/floatsuite-app/src/actions.rs)）：
   - 支持 `VS Code`（默认）与 `IntelliJ IDEA (Winc)` 双预设，可在底部设置弹窗或 `workbench.toml` 切换并实时生效。
 
