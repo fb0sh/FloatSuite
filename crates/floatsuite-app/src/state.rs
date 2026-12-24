@@ -47,10 +47,10 @@ pub enum SidebarMode {
     Modules,
 }
 
-/// In-app file/folder clipboard for sidebar Copy / Cut / Paste.
+/// In-app file/folder clipboard for sidebar Copy / Cut / Paste (single or multi-select).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileClipboard {
-    pub path: PathBuf,
+    pub paths: Vec<PathBuf>,
     pub cut: bool,
 }
 
@@ -564,6 +564,7 @@ pub struct HistoryState {
     pub rows: Vec<HistorySummary>,
     pub total_count: usize,
     pub selected_id: Option<i64>,
+    pub selected_ids: BTreeSet<i64>,
     pub selected_detail: Option<HistoryDetail>,
     pub selected_url_display: String,
     pub req_view: PayloadViewMode,
@@ -616,6 +617,7 @@ impl Default for HistoryState {
             rows: Vec::new(),
             total_count: 0,
             selected_id: None,
+            selected_ids: BTreeSet::new(),
             selected_detail: None,
             selected_url_display: String::new(),
             req_view: PayloadViewMode::Pretty,
@@ -729,12 +731,14 @@ pub struct FloatSuiteApp {
     pub file_tree: Vec<FileTreeNode>,
     pub http_files_cache: Vec<PathBuf>,
     pub tree_selected: Option<PathBuf>,
+    pub tree_selection: BTreeSet<PathBuf>,
     pub tree_expanded: BTreeSet<PathBuf>,
     pub file_clipboard: Option<FileClipboard>,
     pub sidebar_modal: Option<SidebarModal>,
     pub sidebar_modal_input: String,
     pub sidebar_modal_error: Option<String>,
-    pub pending_delete_path: Option<PathBuf>,
+    pub pending_delete_paths: Vec<PathBuf>,
+    config_fingerprint: u64,
     pub recent_workspaces: Vec<PathBuf>,
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
@@ -838,12 +842,14 @@ impl FloatSuiteApp {
             file_tree: Vec::new(),
             http_files_cache: Vec::new(),
             tree_selected: None,
+            tree_selection: BTreeSet::new(),
             tree_expanded: BTreeSet::new(),
             file_clipboard: None,
             sidebar_modal: None,
             sidebar_modal_input: String::new(),
             sidebar_modal_error: None,
-            pending_delete_path: None,
+            pending_delete_paths: Vec::new(),
+            config_fingerprint: 0,
             recent_workspaces: Vec::new(),
             sidebar_visible: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
@@ -896,12 +902,14 @@ impl FloatSuiteApp {
             .map_err(|err| format!("扫描 .floatsuite 目录失败: {err}"))?;
         let mut expanded = BTreeSet::new();
         expanded.insert(ws.floatsuite_dir());
+        expanded.insert(ws.config_dir());
         expanded.insert(ws.repeater_dir());
         for node in &tree {
             if node.is_dir && node.name.eq_ignore_ascii_case("repeater") {
                 expanded.insert(node.path.clone());
             }
         }
+        let config_fp = ws.config_mtime_fingerprint();
 
         if let Ok(recent) = RecentWorkspaces::record_and_save(self.backend.config_dir(), root) {
             self.recent_workspaces = recent.paths;
@@ -940,12 +948,14 @@ impl FloatSuiteApp {
         self.file_tree = tree;
         self.rebuild_http_files_cache();
         self.tree_selected = None;
+        self.tree_selection.clear();
         self.tree_expanded = expanded;
         self.file_clipboard = None;
         self.sidebar_modal = None;
         self.sidebar_modal_input.clear();
         self.sidebar_modal_error = None;
-        self.pending_delete_path = None;
+        self.pending_delete_paths.clear();
+        self.config_fingerprint = config_fp;
 
         self.open_history_tab();
         self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
@@ -1048,52 +1058,67 @@ impl FloatSuiteApp {
         Ok(dest)
     }
 
-    /// Records `path` in the in-app file clipboard for Copy or Cut.
-    pub fn sidebar_set_clipboard(&mut self, path: PathBuf, cut: bool) {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        self.file_clipboard = Some(FileClipboard { path, cut });
-        self.status_message = Some(if cut {
-            format!("已剪切: {name}")
+    /// Records one or more paths in the in-app file clipboard for Copy or Cut.
+    pub fn sidebar_set_clipboard(&mut self, paths: Vec<PathBuf>, cut: bool) {
+        let pruned = prune_nested_paths(&paths);
+        if pruned.is_empty() {
+            return;
+        }
+        let summary = if pruned.len() == 1 {
+            pruned[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
         } else {
-            format!("已复制: {name}")
+            format!("{} 个项目", pruned.len())
+        };
+        self.file_clipboard = Some(FileClipboard { paths: pruned, cut });
+        self.status_message = Some(if cut {
+            format!("已剪切: {summary}")
+        } else {
+            format!("已复制: {summary}")
         });
     }
 
-    /// Pastes the in-app clipboard entry into `dest_dir` (moves on cut, copies on copy).
-    pub fn sidebar_paste_into(&mut self, dest_dir: &Path) -> Result<PathBuf, String> {
+    /// Pastes all in-app clipboard entries into `dest_dir` (moves on cut, copies on copy).
+    pub fn sidebar_paste_into(&mut self, dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
         let Some(clip) = self.file_clipboard.clone() else {
             return Err("剪贴板为空".to_owned());
         };
-        let result = if clip.cut {
-            let moved = self.sidebar_move(&clip.path, dest_dir)?;
+        if clip.cut {
+            let moved = self.sidebar_move_many(&clip.paths, dest_dir)?;
             self.file_clipboard = None;
-            moved
+            Ok(moved)
         } else {
             let Some(ws) = &self.workspace else {
                 return Err("未打开工作区".to_owned());
             };
-            let copied = ws
-                .copy_entry(&clip.path, dest_dir)
-                .map_err(|err| format!("粘贴失败: {err}"))?;
+            let mut copied_paths = Vec::new();
+            for src in &clip.paths {
+                let copied = ws
+                    .copy_entry(src, dest_dir)
+                    .map_err(|err| format!("粘贴失败: {err}"))?;
+                copied_paths.push(copied);
+            }
+            let any_plugin = copied_paths.iter().any(|p| self.is_plugin_js_path(p));
             self.refresh_file_tree();
-            if self.is_plugin_js_path(&copied) {
+            if any_plugin {
                 self.reload_plugins();
             }
             self.tree_expanded.insert(dest_dir.to_path_buf());
-            self.tree_selected = Some(copied.clone());
-            self.status_message = Some(format!(
-                "已粘贴: {}",
-                copied
+            self.tree_selection = copied_paths.iter().cloned().collect();
+            self.tree_selected = copied_paths.last().cloned();
+            let summary = if copied_paths.len() == 1 {
+                copied_paths[0]
                     .file_name()
-                    .map(|n| n.to_string_lossy())
+                    .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default()
-            ));
-            copied
-        };
-        Ok(result)
+            } else {
+                format!("{} 个项目", copied_paths.len())
+            };
+            self.status_message = Some(format!("已粘贴: {summary}"));
+            Ok(copied_paths)
+        }
     }
 
     /// Duplicates `src` directly inside its parent folder (macOS / Winc style).
@@ -1113,7 +1138,7 @@ impl FloatSuiteApp {
             self.reload_plugins();
         }
         self.tree_expanded.insert(parent);
-        self.tree_selected = Some(copied.clone());
+        self.set_single_tree_selection(copied.clone());
         self.status_message = Some(format!(
             "已创建副本: {}",
             copied
@@ -1124,70 +1149,120 @@ impl FloatSuiteApp {
         Ok(copied)
     }
 
-    /// Moves `src` into `dest_dir` (used by both drag-and-drop and Cut+Paste).
+    /// Moves `src` into `dest_dir` (used by single-item drag-and-drop).
     pub fn sidebar_move(&mut self, src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
-        let Some(ws) = &self.workspace else {
-            return Err("未打开工作区".to_owned());
-        };
-        let dest = ws
-            .move_entry(src, dest_dir)
-            .map_err(|err| format!("移动失败: {err}"))?;
-        if dest == src {
-            return Ok(dest);
+        let moved = self.sidebar_move_many(&[src.to_path_buf()], dest_dir)?;
+        Ok(moved.into_iter().next().unwrap_or_else(|| src.to_path_buf()))
+    }
+
+    /// Moves one or more entries into `dest_dir` (used by multi-select drag-and-drop and Cut+Paste).
+    pub fn sidebar_move_many(
+        &mut self,
+        srcs: &[PathBuf],
+        dest_dir: &Path,
+    ) -> Result<Vec<PathBuf>, String> {
+        let pruned = prune_nested_paths(srcs);
+        if pruned.is_empty() {
+            return Ok(Vec::new());
         }
-        self.remap_open_paths(src, &dest);
+        let mut moved_pairs = Vec::new();
+        let mut any_plugin = false;
+        for src in &pruned {
+            let Some(ws) = &self.workspace else {
+                return Err("未打开工作区".to_owned());
+            };
+            let dest = ws
+                .move_entry(src, dest_dir)
+                .map_err(|err| format!("移动失败: {err}"))?;
+            if dest != *src {
+                any_plugin |= self.is_plugin_js_path(src) || self.is_plugin_js_path(&dest);
+                self.remap_open_paths(src, &dest);
+                moved_pairs.push(dest);
+            }
+        }
+        if moved_pairs.is_empty() {
+            return Ok(Vec::new());
+        }
         self.refresh_file_tree();
-        if self.is_plugin_js_path(src) || self.is_plugin_js_path(&dest) {
+        if any_plugin {
             self.reload_plugins();
         }
         self.tree_expanded.insert(dest_dir.to_path_buf());
-        self.tree_selected = Some(dest.clone());
-        self.status_message = Some(format!(
-            "已移动: {}",
-            dest.file_name()
-                .map(|n| n.to_string_lossy())
+        self.tree_selection = moved_pairs.iter().cloned().collect();
+        self.tree_selected = moved_pairs.last().cloned();
+        let summary = if moved_pairs.len() == 1 {
+            moved_pairs[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default()
-        ));
-        Ok(dest)
+        } else {
+            format!("{} 个项目", moved_pairs.len())
+        };
+        self.status_message = Some(format!("已移动: {summary}"));
+        Ok(moved_pairs)
     }
 
-    /// Deletes `target` from disk, closes any open tabs under it, and refreshes the tree.
-    pub fn sidebar_delete(&mut self, target: &Path) -> Result<(), String> {
-        let Some(ws) = &self.workspace else {
-            return Err("未打开工作区".to_owned());
-        };
-        ws.delete_entry(target)
-            .map_err(|err| format!("删除失败: {err}"))?;
-        self.close_tabs_under(target);
-        if self
-            .file_clipboard
-            .as_ref()
-            .is_some_and(|c| c.path == target || c.path.starts_with(target))
-        {
-            self.file_clipboard = None;
+    /// Deletes one or more targets from disk, closes any open tabs under them, and refreshes the tree.
+    pub fn sidebar_delete_many(&mut self, targets: &[PathBuf]) -> Result<(), String> {
+        let pruned = prune_nested_paths(targets);
+        if pruned.is_empty() {
+            return Ok(());
         }
-        if self
-            .tree_selected
-            .as_ref()
-            .is_some_and(|p| p == target || p.starts_with(target))
-        {
-            self.tree_selected = None;
+        let mut any_plugin = false;
+        let mut deleted_count = 0usize;
+        for target in &pruned {
+            let Some(ws) = &self.workspace else {
+                return Err("未打开工作区".to_owned());
+            };
+            ws.delete_entry(target)
+                .map_err(|err| format!("删除失败: {err}"))?;
+            self.close_tabs_under(target);
+            if let Some(clip) = &mut self.file_clipboard {
+                clip.paths
+                    .retain(|p| p != target && !p.starts_with(target));
+                if clip.paths.is_empty() {
+                    self.file_clipboard = None;
+                }
+            }
+            if self
+                .tree_selected
+                .as_ref()
+                .is_some_and(|p| p == target || p.starts_with(target))
+            {
+                self.tree_selected = None;
+            }
+            self.tree_selection
+                .retain(|p| p != target && !p.starts_with(target));
+            self.tree_expanded
+                .retain(|p| p != target && !p.starts_with(target));
+            any_plugin |= self.is_plugin_js_path(target);
+            deleted_count += 1;
         }
-        self.tree_expanded
-            .retain(|p| p != target && !p.starts_with(target));
-        let was_plugin = self.is_plugin_js_path(target);
         self.refresh_file_tree();
-        if was_plugin {
+        if any_plugin {
             self.reload_plugins();
         }
-        self.status_message = Some(format!(
-            "已删除: {}",
-            target
+        let summary = if deleted_count == 1 {
+            pruned[0]
                 .file_name()
-                .map(|n| n.to_string_lossy())
+                .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default()
-        ));
+        } else {
+            format!("{deleted_count} 个项目")
+        };
+        self.status_message = Some(format!("已删除: {summary}"));
         Ok(())
+    }
+
+    /// Deletes a single target from disk.
+    pub fn sidebar_delete(&mut self, target: &Path) -> Result<(), String> {
+        self.sidebar_delete_many(&[target.to_path_buf()])
+    }
+
+    fn set_single_tree_selection(&mut self, path: PathBuf) {
+        self.tree_selection.clear();
+        self.tree_selection.insert(path.clone());
+        self.tree_selected = Some(path);
     }
 
     /// Handles files/folders dropped onto the window from the OS file manager.
@@ -1324,10 +1399,18 @@ impl FloatSuiteApp {
             .map(|p| remap(p).unwrap_or_else(|| p.clone()))
             .collect();
         self.tree_expanded = next_expanded;
-        if let Some(clip) = &mut self.file_clipboard
-            && let Some(next) = remap(&clip.path)
-        {
-            clip.path = next;
+        let next_selection: BTreeSet<PathBuf> = self
+            .tree_selection
+            .iter()
+            .map(|p| remap(p).unwrap_or_else(|| p.clone()))
+            .collect();
+        self.tree_selection = next_selection;
+        if let Some(clip) = &mut self.file_clipboard {
+            for p in &mut clip.paths {
+                if let Some(next) = remap(p) {
+                    *p = next;
+                }
+            }
         }
     }
 
@@ -1510,7 +1593,115 @@ impl FloatSuiteApp {
         self.backend.check_plugin_mtime_and_reload(ws_dir);
     }
 
-    /// Toggles a plugin's enabled state, persists `disabled_plugins` to `.floatsuite/config.toml`,
+    /// Returns whether `path` is a `.toml` config file inside `<workspace>/.floatsuite/config/`.
+    pub fn is_config_toml_path(&self, path: &Path) -> bool {
+        let is_toml = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+        is_toml
+            && self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| path.starts_with(ws.config_dir()))
+    }
+
+    /// Hot-reloads `.floatsuite/config/*.toml` and applies changes live (restarting the running
+    /// proxy if `listen_addr` or `strict_upstream_tls` changed, updating Intercept, plugin
+    /// enabled flags, and keymap preset).
+    pub fn reload_workspace_config(&mut self) -> Result<(), String> {
+        let (prev, next, next_fp) = {
+            let Some(ws) = &mut self.workspace else {
+                return Ok(());
+            };
+            let prev = ws.config.clone();
+            let next = ws
+                .load_config()
+                .map_err(|err| format!("配置文件解析失败: {err}"))?;
+            let fp = ws.config_mtime_fingerprint();
+            (prev, next, fp)
+        };
+        self.config_fingerprint = next_fp;
+
+        let addr_changed = prev.listen_addr != next.listen_addr;
+        let tls_changed = prev.strict_upstream_tls != next.strict_upstream_tls;
+        let intercept_changed = prev.intercept_on_start != next.intercept_on_start;
+        let plugins_changed = prev.disabled_plugins != next.disabled_plugins;
+        let keymap_changed = prev.keymap_preset != next.keymap_preset;
+
+        self.proxy.listen_addr_input = next.listen_addr.clone();
+        self.proxy.strict_upstream_tls = next.strict_upstream_tls;
+        if intercept_changed {
+            self.proxy.intercept_enabled = next.intercept_on_start;
+            self.backend
+                .set_intercept_enabled(self.proxy.intercept_enabled);
+            if !self.proxy.intercept_enabled {
+                self.proxy.queue.clear();
+                self.proxy.clear_editor();
+            }
+        }
+        if (addr_changed || tls_changed) && (self.proxy.running || self.backend.is_proxy_active()) {
+            self.backend.stop_proxy();
+            self.proxy.running = false;
+            self.proxy.bound_addr = None;
+            let cfg = ProxyConfig {
+                listen_addr: self.proxy.listen_addr_input.trim().to_owned(),
+                strict_upstream_tls: self.proxy.strict_upstream_tls,
+                plugin_hook: None,
+            };
+            if let Err(err) = self.backend.start_proxy(cfg) {
+                self.proxy.last_error = Some(err.clone());
+                return Err(format!("配置已加载，但重启代理失败: {err}"));
+            }
+            self.proxy.last_error = None;
+        }
+        if plugins_changed {
+            self.plugins.list = self.backend.set_disabled_plugins(&next.disabled_plugins);
+        }
+        if keymap_changed {
+            let preset = KeymapPreset::from_key(&next.keymap_preset);
+            if self.keymap_preset != preset {
+                self.keymap_preset = preset;
+                self.keymap_needs_sync = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lightweight `mtime` check invoked on window focus gain to hot-reload external edits to
+    /// `.floatsuite/config/*.toml` and refresh any unmodified open editor tabs for those files.
+    pub fn check_config_mtime_on_focus(&mut self) {
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let fp = ws.config_mtime_fingerprint();
+        if fp == self.config_fingerprint {
+            return;
+        }
+        // Sync any unmodified open File tabs under `.floatsuite/config/`.
+        let cfg_dir = ws.config_dir();
+        for file in self.files.values_mut() {
+            if !file.dirty
+                && file.path.starts_with(&cfg_dir)
+                && let Ok(disk) = fs::read_to_string(&file.path)
+            {
+                file.content = disk.clone();
+                file.saved_content = disk;
+                file.error = None;
+                file.load_failed = false;
+            }
+        }
+        match self.reload_workspace_config() {
+            Ok(()) => {
+                self.status_message = Some("检测到外部配置改动，已自动热重载".to_owned());
+            }
+            Err(err) => {
+                self.status_message = Some(err);
+            }
+        }
+    }
+
+    /// Toggles a plugin's enabled state, persists `disabled` to `.floatsuite/config/plugins.toml`,
     /// and updates the live proxy registry immediately.
     pub fn toggle_plugin_enabled(&mut self, plugin_id: &str) {
         let disabled = if let Some(ws) = &mut self.workspace {
@@ -1524,8 +1715,11 @@ impl FloatSuiteApp {
             } else {
                 ws.config.disabled_plugins.push(plugin_id.to_owned());
             }
-            let _ = ws.save_config();
-            ws.config.disabled_plugins.clone()
+            let _ = ws.save_plugins_config();
+            let fp = ws.config_mtime_fingerprint();
+            let list = ws.config.disabled_plugins.clone();
+            self.config_fingerprint = fp;
+            list
         } else {
             let currently_enabled = self
                 .plugins
@@ -2211,6 +2405,19 @@ impl FloatSuiteApp {
                     {
                         self.reload_plugins();
                         self.status_message = Some(format!("已保存并热重载插件 {label}"));
+                    } else if saved_path
+                        .as_deref()
+                        .is_some_and(|p| self.is_config_toml_path(p))
+                    {
+                        match self.reload_workspace_config() {
+                            Ok(()) => {
+                                self.status_message =
+                                    Some(format!("已保存并热重载配置 {label}"));
+                            }
+                            Err(err) => {
+                                self.status_message = Some(format!("已保存 {label}，但{err}"));
+                            }
+                        }
                     } else {
                         self.status_message = Some(format!("已保存 {label}"));
                     }
@@ -2748,18 +2955,40 @@ impl FloatSuiteApp {
         self.active_tab_id = Some(id);
     }
 
-    /// Deletes a single History row and updates local state immediately.
-    pub fn delete_history_row(&mut self, id: i64) {
-        self.backend.delete_history(id);
-        self.history.rows.retain(|r| r.id != id);
-        self.history.total_count = self.history.total_count.saturating_sub(1);
-        self.history.evict_preview_cache(id);
-        if self.history.selected_id == Some(id) {
+    /// Deletes one or more History rows and updates local state immediately.
+    pub fn delete_history_rows(&mut self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let id_set: BTreeSet<i64> = ids.iter().copied().collect();
+        for &id in &id_set {
+            self.backend.delete_history(id);
+            self.history.evict_preview_cache(id);
+            self.history.selected_ids.remove(&id);
+        }
+        let before = self.history.rows.len();
+        self.history.rows.retain(|r| !id_set.contains(&r.id));
+        let removed = before.saturating_sub(self.history.rows.len());
+        self.history.total_count = self.history.total_count.saturating_sub(removed.max(1));
+        if self
+            .history
+            .selected_id
+            .is_some_and(|sid| id_set.contains(&sid))
+        {
             self.history.selected_id = None;
             self.history.selected_detail = None;
             self.sync_history_inspector();
         }
-        self.status_message = Some(format!("已删除记录 #{id}"));
+        self.status_message = Some(if id_set.len() == 1 {
+            format!("已删除记录 #{}", ids[0])
+        } else {
+            format!("已删除 {} 条历史记录", id_set.len())
+        });
+    }
+
+    /// Deletes a single History row and updates local state immediately.
+    pub fn delete_history_row(&mut self, id: i64) {
+        self.delete_history_rows(&[id]);
     }
 
     /// Clears all persisted History records asynchronously.
@@ -2892,22 +3121,33 @@ impl FloatSuiteApp {
     }
 
     pub fn persist_workspace_config(&mut self) {
-        if let Some(ws) = &mut self.workspace {
-            let trimmed = self.proxy.listen_addr_input.trim();
-            let preset_key = self.keymap_preset.as_key();
-            if ws.config.listen_addr == trimmed
-                && ws.config.strict_upstream_tls == self.proxy.strict_upstream_tls
-                && ws.config.keymap_preset == preset_key
-            {
-                return;
-            }
+        let Some(ws) = &mut self.workspace else {
+            return;
+        };
+        let trimmed = self.proxy.listen_addr_input.trim();
+        let preset_key = self.keymap_preset.as_key();
+        let proxy_changed = ws.config.listen_addr != trimmed
+            || ws.config.strict_upstream_tls != self.proxy.strict_upstream_tls;
+        let workbench_changed = ws.config.keymap_preset != preset_key;
+        if !proxy_changed && !workbench_changed {
+            return;
+        }
+        if proxy_changed {
             ws.config.listen_addr = trimmed.to_owned();
             ws.config.strict_upstream_tls = self.proxy.strict_upstream_tls;
-            ws.config.keymap_preset = preset_key.to_owned();
-            if let Err(err) = ws.save_config() {
-                self.status_message = Some(format!("保存配置失败: {err}"));
+            if let Err(err) = ws.save_proxy_config() {
+                self.status_message = Some(format!("保存代理配置失败: {err}"));
+                return;
             }
         }
+        if workbench_changed {
+            ws.config.keymap_preset = preset_key.to_owned();
+            if let Err(err) = ws.save_workbench_config() {
+                self.status_message = Some(format!("保存工作台配置失败: {err}"));
+                return;
+            }
+        }
+        self.config_fingerprint = ws.config_mtime_fingerprint();
     }
 
     /// Opens a platform-native file or folder dialog (uses Winc-style persistent STA `rfd` on
@@ -3034,6 +3274,7 @@ impl FloatSuiteApp {
                 BackendEvent::HistoryCleared => {
                     self.history.rows.clear();
                     self.history.selected_id = None;
+                    self.history.selected_ids.clear();
                     self.history.selected_detail = None;
                     self.history.total_count = 0;
                     self.history.clear_preview_cache();
@@ -3218,6 +3459,23 @@ impl App for FloatSuiteApp {
         }
         views::show_workbench(self, ui);
     }
+}
+
+fn prune_nested_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if !unique.contains(p) {
+            unique.push(p.clone());
+        }
+    }
+    unique.sort_by_key(|p| p.components().count());
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in unique {
+        if !out.iter().any(|anc| p.starts_with(anc)) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 fn collect_http_files_into(nodes: &[FileTreeNode], out: &mut Vec<PathBuf>) {

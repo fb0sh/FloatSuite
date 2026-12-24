@@ -21,7 +21,7 @@ impl KeymapPreset {
         (KeymapPreset::Idea, "IntelliJ IDEA (Winc)"),
     ];
 
-    /// Stable config serialization key stored in `.floatsuite/config.toml`.
+    /// Stable config serialization key stored in `.floatsuite/config/workbench.toml`.
     pub const fn as_key(self) -> &'static str {
         match self {
             KeymapPreset::VsCode => "vscode",

@@ -1,5 +1,6 @@
 //! History view: filter toolbar, virtualized traffic table, context menu, and split inspector.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use cpui::{Align, IconName, TableColumn, Theme, Tone, Ui};
@@ -37,7 +38,7 @@ enum HistoryAction {
     CopyCurl(i64),
     CopyUrlById(i64),
     CopySelectedUrl,
-    DeleteRow(i64),
+    DeleteRows(Vec<i64>),
     OpenClearDialog,
     ClearAllConfirmed,
     CopyInspectorReq,
@@ -220,6 +221,15 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .history
                         .selected_id
                         .and_then(|id| app.history.rows.iter().position(|r| r.id == id));
+                    let mut selected_rows: BTreeSet<usize> = app
+                        .history
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| app.history.selected_ids.contains(&r.id))
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    let selected_ids_snapshot = app.history.selected_ids.clone();
 
                     let rows_ref = &app.history.rows;
                     let table_resp = ui
@@ -227,6 +237,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .row_height(26)
                         .h_fill()
                         .selected(&mut selected_row)
+                        .selection(&mut selected_rows)
                         .show(|row, i| {
                             let item = &rows_ref[i];
                             let row_id = item.id;
@@ -245,6 +256,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     ui,
                                     &resp,
                                     row_id,
+                                    &selected_ids_snapshot,
                                     &history_plugin_actions,
                                     &mut action,
                                 );
@@ -261,11 +273,16 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 .muted();
                         });
 
-                    if table_resp.changed()
-                        && let Some(idx) = selected_row
-                        && let Some(summary) = app.history.rows.get(idx)
-                    {
-                        action = Some(HistoryAction::SelectRow(summary.id));
+                    if table_resp.changed() {
+                        app.history.selected_ids = selected_rows
+                            .iter()
+                            .filter_map(|&idx| app.history.rows.get(idx).map(|r| r.id))
+                            .collect();
+                        if let Some(idx) = selected_row
+                            && let Some(summary) = app.history.rows.get(idx)
+                        {
+                            action = Some(HistoryAction::SelectRow(summary.id));
+                        }
                     }
                 }
             })
@@ -312,7 +329,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     app.status_message = Some("已复制 URL".to_owned());
                 }
             }
-            HistoryAction::DeleteRow(id) => app.delete_history_row(id),
+            HistoryAction::DeleteRows(ids) => app.delete_history_rows(&ids),
             HistoryAction::OpenClearDialog => ui.open_dialog("clear_history"),
             HistoryAction::ClearAllConfirmed => app.clear_all_history(),
             HistoryAction::CopyInspectorReq => {
@@ -348,9 +365,20 @@ fn render_row_context_menu(
     ui: &mut Ui<'_>,
     resp: &cpui::Response,
     row_id: i64,
+    selected_ids: &BTreeSet<i64>,
     plugin_actions: &[(String, String, PluginActionSpec)],
     action: &mut Option<HistoryAction>,
 ) {
+    let delete_targets: Vec<i64> = if selected_ids.len() > 1 && selected_ids.contains(&row_id) {
+        selected_ids.iter().copied().collect()
+    } else {
+        vec![row_id]
+    };
+    let delete_label = if delete_targets.len() > 1 {
+        format!("删除 ({} 条)", delete_targets.len())
+    } else {
+        "删除".to_owned()
+    };
     ui.context_menu(resp).children(|ui| {
         if ui
             .menu_item("发送到 Repeater")
@@ -389,12 +417,12 @@ fn render_row_context_menu(
         }
         ui.menu_separator();
         if ui
-            .menu_item("删除")
+            .menu_item(delete_label)
             .icon(IconName::Trash)
             .danger()
             .clicked()
         {
-            *action = Some(HistoryAction::DeleteRow(row_id));
+            *action = Some(HistoryAction::DeleteRows(delete_targets));
         }
     });
 }
@@ -496,7 +524,7 @@ fn show_inspector(
                     .ghost()
                     .clicked()
                 {
-                    *action = Some(HistoryAction::DeleteRow(selected_id));
+                    *action = Some(HistoryAction::DeleteRows(vec![selected_id]));
                 }
             });
 

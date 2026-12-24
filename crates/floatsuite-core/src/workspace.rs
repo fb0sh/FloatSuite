@@ -1,10 +1,13 @@
 //! Folder-based workspace manager, config persistence, tree scanning, and `.http` creation.
 
 use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -12,7 +15,11 @@ use thiserror::Error;
 use crate::http_file::{HttpFileDoc, serialize_http_file};
 
 const WORKSPACE_META_DIR: &str = ".floatsuite";
-const CONFIG_FILENAME: &str = "config.toml";
+const CONFIG_DIR: &str = "config";
+const LEGACY_CONFIG_FILENAME: &str = "config.toml";
+const PROXY_CONFIG_FILENAME: &str = "proxy.toml";
+const PLUGINS_CONFIG_FILENAME: &str = "plugins.toml";
+const WORKBENCH_CONFIG_FILENAME: &str = "workbench.toml";
 const HISTORY_DB_FILENAME: &str = "history.flow";
 const LEGACY_HISTORY_DB_FILENAME: &str = "history.db";
 const REPEATER_DIR: &str = "repeater";
@@ -22,14 +29,64 @@ const MAX_RECENT_WORKSPACES: usize = 20;
 const MAX_SLUG_LEN: usize = 64;
 const SKIPPED_DIRS: &[&str] = &[".git", ".floatsuite", "target", "node_modules"];
 
+fn default_listen_addr() -> String {
+    "127.0.0.1:8080".to_string()
+}
+
 fn default_keymap_preset() -> String {
     "vscode".to_string()
 }
 
-/// Workspace-level configuration persisted in `<root>/.floatsuite/config.toml`.
+/// Proxy settings persisted in `<root>/.floatsuite/config/proxy.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyFileConfig {
+    #[serde(default = "default_listen_addr")]
+    pub listen_addr: String,
+    pub intercept_on_start: bool,
+    pub strict_upstream_tls: bool,
+}
+
+impl Default for ProxyFileConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: default_listen_addr(),
+            intercept_on_start: false,
+            strict_upstream_tls: false,
+        }
+    }
+}
+
+/// Plugin settings persisted in `<root>/.floatsuite/config/plugins.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginsFileConfig {
+    pub disabled: Vec<String>,
+}
+
+/// Workbench UI/keymap settings persisted in `<root>/.floatsuite/config/workbench.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkbenchFileConfig {
+    #[serde(default = "default_keymap_preset")]
+    pub keymap_preset: String,
+    pub open_tabs: Vec<String>,
+}
+
+impl Default for WorkbenchFileConfig {
+    fn default() -> Self {
+        Self {
+            keymap_preset: default_keymap_preset(),
+            open_tabs: Vec::new(),
+        }
+    }
+}
+
+/// Unified workspace configuration loaded from `<root>/.floatsuite/config/*.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceConfig {
+    #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
     pub intercept_on_start: bool,
     pub strict_upstream_tls: bool,
@@ -42,12 +99,50 @@ pub struct WorkspaceConfig {
 impl Default for WorkspaceConfig {
     fn default() -> Self {
         Self {
-            listen_addr: "127.0.0.1:8080".to_string(),
+            listen_addr: default_listen_addr(),
             intercept_on_start: false,
             strict_upstream_tls: false,
             open_tabs: Vec::new(),
             disabled_plugins: Vec::new(),
             keymap_preset: default_keymap_preset(),
+        }
+    }
+}
+
+impl WorkspaceConfig {
+    fn proxy_file(&self) -> ProxyFileConfig {
+        ProxyFileConfig {
+            listen_addr: self.listen_addr.clone(),
+            intercept_on_start: self.intercept_on_start,
+            strict_upstream_tls: self.strict_upstream_tls,
+        }
+    }
+
+    fn plugins_file(&self) -> PluginsFileConfig {
+        PluginsFileConfig {
+            disabled: self.disabled_plugins.clone(),
+        }
+    }
+
+    fn workbench_file(&self) -> WorkbenchFileConfig {
+        WorkbenchFileConfig {
+            keymap_preset: self.keymap_preset.clone(),
+            open_tabs: self.open_tabs.clone(),
+        }
+    }
+
+    fn from_parts(
+        proxy: ProxyFileConfig,
+        plugins: PluginsFileConfig,
+        workbench: WorkbenchFileConfig,
+    ) -> Self {
+        Self {
+            listen_addr: proxy.listen_addr,
+            intercept_on_start: proxy.intercept_on_start,
+            strict_upstream_tls: proxy.strict_upstream_tls,
+            open_tabs: workbench.open_tabs,
+            disabled_plugins: plugins.disabled,
+            keymap_preset: workbench.keymap_preset,
         }
     }
 }
@@ -102,28 +197,31 @@ pub enum WorkspaceError {
 }
 
 impl Workspace {
-    /// Opens an existing folder as a FloatSuite workspace, creating `.floatsuite/config.toml`
-    /// and `.floatsuite/repeater/` if they do not yet exist.
+    /// Opens an existing folder as a FloatSuite workspace, creating `.floatsuite/config/*.toml`,
+    /// `.floatsuite/plugins/`, and `.floatsuite/repeater/` if they do not yet exist.
+    ///
+    /// Automatically migrates legacy `.floatsuite/config.toml` and `.floatsuite/history.db`.
     pub fn open(root: PathBuf) -> Result<Self, WorkspaceError> {
         if !root.is_dir() {
             return Err(WorkspaceError::NotADirectory(root));
         }
 
         let meta_dir = root.join(WORKSPACE_META_DIR);
+        let cfg_dir = meta_dir.join(CONFIG_DIR);
+        fs::create_dir_all(&cfg_dir)?;
         fs::create_dir_all(meta_dir.join(REPEATER_DIR))?;
         fs::create_dir_all(meta_dir.join(PLUGINS_DIR))?;
         migrate_legacy_history_db(&meta_dir)?;
+        migrate_legacy_config_toml(&meta_dir, &cfg_dir)?;
 
-        let config_path = meta_dir.join(CONFIG_FILENAME);
-        let config = if config_path.is_file() {
-            let content = fs::read_to_string(&config_path)?;
-            toml::from_str(&content)?
-        } else {
-            let default_cfg = WorkspaceConfig::default();
-            let serialized = toml::to_string_pretty(&default_cfg)?;
-            atomic_write(&config_path, serialized.as_bytes())?;
-            default_cfg
-        };
+        let proxy_path = cfg_dir.join(PROXY_CONFIG_FILENAME);
+        let plugins_path = cfg_dir.join(PLUGINS_CONFIG_FILENAME);
+        let workbench_path = cfg_dir.join(WORKBENCH_CONFIG_FILENAME);
+
+        let proxy: ProxyFileConfig = read_or_create_toml(&proxy_path)?;
+        let plugins: PluginsFileConfig = read_or_create_toml(&plugins_path)?;
+        let workbench: WorkbenchFileConfig = read_or_create_toml(&workbench_path)?;
+        let config = WorkspaceConfig::from_parts(proxy, plugins, workbench);
 
         let name = root
             .file_name()
@@ -137,6 +235,26 @@ impl Workspace {
     /// Returns the path to `<root>/.floatsuite`.
     pub fn floatsuite_dir(&self) -> PathBuf {
         self.root.join(WORKSPACE_META_DIR)
+    }
+
+    /// Returns the path to `<root>/.floatsuite/config`.
+    pub fn config_dir(&self) -> PathBuf {
+        self.floatsuite_dir().join(CONFIG_DIR)
+    }
+
+    /// Returns the path to `<root>/.floatsuite/config/proxy.toml`.
+    pub fn proxy_config_path(&self) -> PathBuf {
+        self.config_dir().join(PROXY_CONFIG_FILENAME)
+    }
+
+    /// Returns the path to `<root>/.floatsuite/config/plugins.toml`.
+    pub fn plugins_config_path(&self) -> PathBuf {
+        self.config_dir().join(PLUGINS_CONFIG_FILENAME)
+    }
+
+    /// Returns the path to `<root>/.floatsuite/config/workbench.toml`.
+    pub fn workbench_config_path(&self) -> PathBuf {
+        self.config_dir().join(WORKBENCH_CONFIG_FILENAME)
     }
 
     /// Returns the path to `<root>/.floatsuite/repeater`.
@@ -154,12 +272,71 @@ impl Workspace {
         self.floatsuite_dir().join(HISTORY_DB_FILENAME)
     }
 
-    /// Persists `self.config` to `<root>/.floatsuite/config.toml` atomically.
+    /// Reloads all modular config files under `<root>/.floatsuite/config/*.toml` without mutating
+    /// `self.config` if any file fails to parse.
+    pub fn load_config(&mut self) -> Result<WorkspaceConfig, WorkspaceError> {
+        let proxy: ProxyFileConfig = read_or_default_toml(&self.proxy_config_path())?;
+        let plugins: PluginsFileConfig = read_or_default_toml(&self.plugins_config_path())?;
+        let workbench: WorkbenchFileConfig = read_or_default_toml(&self.workbench_config_path())?;
+        let next = WorkspaceConfig::from_parts(proxy, plugins, workbench);
+        self.config = next.clone();
+        Ok(next)
+    }
+
+    /// Computes a lightweight metadata fingerprint over the config files for external hot-reload.
+    pub fn config_mtime_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for path in [
+            self.proxy_config_path(),
+            self.plugins_config_path(),
+            self.workbench_config_path(),
+        ] {
+            path.hash(&mut hasher);
+            if let Ok(meta) = fs::metadata(&path) {
+                meta.len().hash(&mut hasher);
+                if let Ok(modified) = meta.modified()
+                    && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+                {
+                    dur.as_secs().hash(&mut hasher);
+                    dur.subsec_nanos().hash(&mut hasher);
+                }
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Persists only `<root>/.floatsuite/config/proxy.toml` atomically.
+    pub fn save_proxy_config(&self) -> Result<(), WorkspaceError> {
+        let cfg_dir = self.config_dir();
+        fs::create_dir_all(&cfg_dir)?;
+        let serialized = toml::to_string_pretty(&self.config.proxy_file())?;
+        atomic_write(&self.proxy_config_path(), serialized.as_bytes())?;
+        Ok(())
+    }
+
+    /// Persists only `<root>/.floatsuite/config/plugins.toml` atomically.
+    pub fn save_plugins_config(&self) -> Result<(), WorkspaceError> {
+        let cfg_dir = self.config_dir();
+        fs::create_dir_all(&cfg_dir)?;
+        let serialized = toml::to_string_pretty(&self.config.plugins_file())?;
+        atomic_write(&self.plugins_config_path(), serialized.as_bytes())?;
+        Ok(())
+    }
+
+    /// Persists only `<root>/.floatsuite/config/workbench.toml` atomically.
+    pub fn save_workbench_config(&self) -> Result<(), WorkspaceError> {
+        let cfg_dir = self.config_dir();
+        fs::create_dir_all(&cfg_dir)?;
+        let serialized = toml::to_string_pretty(&self.config.workbench_file())?;
+        atomic_write(&self.workbench_config_path(), serialized.as_bytes())?;
+        Ok(())
+    }
+
+    /// Persists all modular config files under `<root>/.floatsuite/config/` atomically.
     pub fn save_config(&self) -> Result<(), WorkspaceError> {
-        let meta_dir = self.floatsuite_dir();
-        fs::create_dir_all(&meta_dir)?;
-        let serialized = toml::to_string_pretty(&self.config)?;
-        atomic_write(&meta_dir.join(CONFIG_FILENAME), serialized.as_bytes())?;
+        self.save_proxy_config()?;
+        self.save_plugins_config()?;
+        self.save_workbench_config()?;
         Ok(())
     }
 
@@ -444,9 +621,12 @@ impl Workspace {
         Ok(dest)
     }
 
-    /// Returns whether `path` is a protected workspace metadata item (`.floatsuite` root or `history.flow`).
+    /// Returns whether `path` is a protected workspace metadata item (`.floatsuite`, `.floatsuite/config`, or `history.flow`).
     pub fn is_protected_path(&self, path: &Path) -> bool {
-        path == self.root || path == self.floatsuite_dir() || path == self.history_db_path()
+        path == self.root
+            || path == self.floatsuite_dir()
+            || path == self.config_dir()
+            || path == self.history_db_path()
     }
 
     fn ensure_within_workspace(&self, path: &Path) -> Result<(), WorkspaceError> {
@@ -463,6 +643,63 @@ impl Workspace {
         }
         Ok(())
     }
+}
+
+fn read_or_create_toml<T>(path: &Path) -> Result<T, WorkspaceError>
+where
+    T: Default + Serialize + for<'de> Deserialize<'de>,
+{
+    if path.is_file() {
+        let content = fs::read_to_string(path)?;
+        Ok(toml::from_str(&content)?)
+    } else {
+        let default_val = T::default();
+        let serialized = toml::to_string_pretty(&default_val)?;
+        atomic_write(path, serialized.as_bytes())?;
+        Ok(default_val)
+    }
+}
+
+fn read_or_default_toml<T>(path: &Path) -> Result<T, WorkspaceError>
+where
+    T: Default + for<'de> Deserialize<'de>,
+{
+    if path.is_file() {
+        let content = fs::read_to_string(path)?;
+        Ok(toml::from_str(&content)?)
+    } else {
+        Ok(T::default())
+    }
+}
+
+fn migrate_legacy_config_toml(meta_dir: &Path, cfg_dir: &Path) -> Result<(), WorkspaceError> {
+    let legacy = meta_dir.join(LEGACY_CONFIG_FILENAME);
+    let proxy_path = cfg_dir.join(PROXY_CONFIG_FILENAME);
+    if !legacy.is_file() || proxy_path.exists() {
+        return Ok(());
+    }
+    let content = fs::read_to_string(&legacy)?;
+    let parsed: WorkspaceConfig = toml::from_str(&content)?;
+    atomic_write(
+        &proxy_path,
+        toml::to_string_pretty(&parsed.proxy_file())?.as_bytes(),
+    )?;
+    let plugins_path = cfg_dir.join(PLUGINS_CONFIG_FILENAME);
+    if !plugins_path.exists() {
+        atomic_write(
+            &plugins_path,
+            toml::to_string_pretty(&parsed.plugins_file())?.as_bytes(),
+        )?;
+    }
+    let workbench_path = cfg_dir.join(WORKBENCH_CONFIG_FILENAME);
+    if !workbench_path.exists() {
+        atomic_write(
+            &workbench_path,
+            toml::to_string_pretty(&parsed.workbench_file())?.as_bytes(),
+        )?;
+    }
+    let _ = fs::remove_file(&legacy);
+    Ok(())
 }
 
 fn migrate_legacy_history_db(meta_dir: &Path) -> Result<(), std::io::Error> {
@@ -784,8 +1021,9 @@ mod tests {
             .expect("write probe.HTTP");
 
         let ws = Workspace::open(dir.path().to_path_buf()).expect("workspace open");
-        let cfg_path = dir.path().join(".floatsuite/config.toml");
-        assert!(cfg_path.is_file());
+        assert!(ws.proxy_config_path().is_file());
+        assert!(ws.plugins_config_path().is_file());
+        assert!(ws.workbench_config_path().is_file());
         assert_eq!(ws.history_db_path(), dir.path().join(".floatsuite/history.flow"));
 
         let tree = ws.scan_tree().expect("scan tree");
@@ -836,8 +1074,8 @@ mod tests {
         let project_names: Vec<&str> = updated_tree.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(project_names, vec!["notes.md", "probe.HTTP"]);
 
-        // `.floatsuite` tree exposes `repeater/` (with both `.http` files) and `config.toml`,
-        // skipping SQLite WAL/SHM transient files.
+        // `.floatsuite` tree exposes `config/`, `plugins/`, and `repeater/` (with both `.http`
+        // files), skipping SQLite WAL/SHM transient files.
         std::fs::write(dir.path().join(".floatsuite/history.flow-wal"), "").expect("wal");
         std::fs::write(dir.path().join(".floatsuite/history.flow-shm"), "").expect("shm");
         let fs_tree = ws.scan_floatsuite_tree().expect("scan floatsuite tree");
@@ -848,8 +1086,14 @@ mod tests {
             .iter()
             .map(|n| n.name.as_str())
             .collect();
-        assert_eq!(meta_names, vec!["plugins", "repeater", "config.toml"]);
-        assert_eq!(fs_tree[0].children[1].children.len(), 2);
+        assert_eq!(meta_names, vec!["config", "plugins", "repeater"]);
+        let cfg_names: Vec<&str> = fs_tree[0].children[0]
+            .children
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(cfg_names, vec!["plugins.toml", "proxy.toml", "workbench.toml"]);
+        assert_eq!(fs_tree[0].children[2].children.len(), 2);
 
         // RecentWorkspaces round-trip and deduplication.
         let cfg_dir = tempfile::tempdir().expect("cfg tempdir");
@@ -883,9 +1127,22 @@ mod tests {
         assert_eq!(
             meta_entries,
             vec![
-                CONFIG_FILENAME.to_string(),
+                CONFIG_DIR.to_string(),
                 PLUGINS_DIR.to_string(),
                 REPEATER_DIR.to_string(),
+            ]
+        );
+        let mut cfg_entries: Vec<String> = std::fs::read_dir(reopened.config_dir())
+            .expect("read .floatsuite/config")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        cfg_entries.sort();
+        assert_eq!(
+            cfg_entries,
+            vec![
+                PLUGINS_CONFIG_FILENAME.to_string(),
+                PROXY_CONFIG_FILENAME.to_string(),
+                WORKBENCH_CONFIG_FILENAME.to_string(),
             ]
         );
 
@@ -1111,5 +1368,42 @@ mod tests {
             fs::read(meta.join("history.flow")).expect("flow preserved"),
             b"legacy-db-bytes"
         );
+    }
+
+    #[test]
+    fn workspace_open_migrates_legacy_config_toml_into_config_dir_and_reloads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let meta = dir.path().join(".floatsuite");
+        fs::create_dir_all(&meta).expect("create .floatsuite");
+        fs::write(
+            meta.join("config.toml"),
+            "listen_addr = \"127.0.0.1:9999\"\nstrict_upstream_tls = true\ndisabled_plugins = [\"demo\"]\nkeymap_preset = \"idea\"\n",
+        )
+        .expect("write legacy config.toml");
+
+        let mut ws = Workspace::open(dir.path().to_path_buf()).expect("open");
+        assert!(!meta.join("config.toml").exists());
+        assert!(ws.proxy_config_path().is_file());
+        assert!(ws.plugins_config_path().is_file());
+        assert!(ws.workbench_config_path().is_file());
+        assert_eq!(ws.config.listen_addr, "127.0.0.1:9999");
+        assert!(ws.config.strict_upstream_tls);
+        assert_eq!(ws.config.disabled_plugins, vec!["demo"]);
+        assert_eq!(ws.config.keymap_preset, "idea");
+
+        // Editing proxy.toml directly on disk reloads cleanly via load_config().
+        fs::write(
+            ws.proxy_config_path(),
+            "listen_addr = \"127.0.0.1:7777\"\nintercept_on_start = true\nstrict_upstream_tls = false\n",
+        )
+        .expect("rewrite proxy.toml");
+        let reloaded = ws.load_config().expect("reload config");
+        assert_eq!(reloaded.listen_addr, "127.0.0.1:7777");
+        assert!(reloaded.intercept_on_start);
+        assert!(!reloaded.strict_upstream_tls);
+        // Invalid TOML returns error without corrupting existing in-memory config.
+        fs::write(ws.proxy_config_path(), "listen_addr = [broken").expect("corrupt proxy.toml");
+        assert!(ws.load_config().is_err());
+        assert_eq!(ws.config.listen_addr, "127.0.0.1:7777");
     }
 }

@@ -2,6 +2,7 @@
 //! compact project selector, Winc file-type icons, full context menu, drag-and-drop move,
 //! copy/cut/paste/rename/delete dialogs, and quiet bottom Proxy footer.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use cpui::{ButtonVariant, FileDialog, IconName, Rect, Ui};
@@ -16,9 +17,9 @@ use crate::views::{
     with_chrome_icons, with_top_chrome_icons,
 };
 
-/// Drag-and-drop payload representing a workspace file or directory being dragged from the sidebar.
+/// Drag-and-drop payload representing one or more workspace files/directories dragged from the sidebar.
 #[derive(Debug, Clone)]
-pub struct DraggedTreePath(pub PathBuf);
+pub struct DraggedTreePaths(pub Vec<PathBuf>);
 
 enum SidebarAction {
     Collapse,
@@ -26,15 +27,16 @@ enum SidebarAction {
     OpenWorkspace(PathBuf),
     OpenFolderDialog,
     NewRepeater,
+    ToggleDir(PathBuf),
     PromptNewFile { parent_dir: PathBuf, is_http: bool },
     PromptNewFolder { parent_dir: PathBuf },
     PromptRename { target: PathBuf },
-    PromptDelete { target: PathBuf },
+    PromptDelete { targets: Vec<PathBuf> },
     ConfirmDelete,
-    CopyEntry { path: PathBuf, cut: bool },
+    CopyEntries { paths: Vec<PathBuf>, cut: bool },
     PasteInto { dest_dir: PathBuf },
     DuplicateEntry { path: PathBuf },
-    MoveEntry { src: PathBuf, dest_dir: PathBuf },
+    MoveEntries { srcs: Vec<PathBuf>, dest_dir: PathBuf },
     CopyPathText { text: String, relative: bool },
     RefreshTree,
     ExportCa(CaExportFormat),
@@ -73,20 +75,29 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         _ => None,
     };
 
-            let ws_root = app.workspace.as_ref().map(|ws| ws.root.clone());
+    let ws_root = app.workspace.as_ref().map(|ws| ws.root.clone());
     let ws_floatsuite_dir = app.workspace.as_ref().map(|ws| ws.floatsuite_dir());
+    let ws_config_dir = app.workspace.as_ref().map(|ws| ws.config_dir());
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
     let has_clipboard = app.file_clipboard.is_some();
+    let selected_snapshot = app.tree_selection.clone();
     let file_plugin_actions = app.plugin_actions_for_target(ActionTarget::File);
 
-    // Floating drag preview pill following cursor while dragging any sidebar entry.
-    if let Some(DraggedTreePath(dragged)) = ui.drag_payload::<DraggedTreePath>().cloned() {
-        let name = path_name_cow(&dragged).into_owned();
-        let is_dir = dragged.is_dir();
-        let icon = if is_dir {
+    // Floating drag preview pill following cursor while dragging one or more sidebar entries.
+    if let Some(DraggedTreePaths(dragged)) = ui.drag_payload::<DraggedTreePaths>().cloned()
+        && let Some(first) = dragged.first()
+    {
+        let label = if dragged.len() == 1 {
+            path_name_cow(first).into_owned()
+        } else {
+            format!("{} 个项目", dragged.len())
+        };
+        let icon = if dragged.len() > 1 {
+            IconName::Files
+        } else if first.is_dir() {
             IconName::Folder
         } else {
-            icon_for_file(&dragged, ws_history_db.as_deref())
+            icon_for_file(first, ws_history_db.as_deref())
         };
         ui.drag_preview(|ui| {
             ui.row()
@@ -100,7 +111,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 .shadow_sm()
                 .children(|ui| {
                     ui.icon(icon).size(13).text_color(t.accent);
-                    ui.text(format_args!("{name}")).text_sm();
+                    ui.text(format_args!("{label}")).text_sm();
                 });
         });
     }
@@ -366,12 +377,12 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     }
                 });
 
-            // Dropping any dragged file onto the project header moves it to workspace root.
+            // Dropping dragged files onto the project header moves them to workspace root.
             if let Some(root) = ws_root.as_ref() {
-                let mut root_drop = ui.drop_target::<DraggedTreePath>(&header_resp);
-                if let Some(DraggedTreePath(src)) = root_drop.drop() {
-                    action = Some(SidebarAction::MoveEntry {
-                        src,
+                let mut root_drop = ui.drop_target::<DraggedTreePaths>(&header_resp);
+                if let Some(DraggedTreePaths(srcs)) = root_drop.drop() {
+                    action = Some(SidebarAction::MoveEntries {
+                        srcs,
                         dest_dir: root.clone(),
                     });
                 }
@@ -398,8 +409,10 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         let ctx = TreeRenderCtx {
                             ws_root: ws_root.as_deref(),
                             floatsuite_dir: ws_floatsuite_dir.as_deref(),
+                            config_dir: ws_config_dir.as_deref(),
                             history_db: ws_history_db.as_deref(),
                             has_clipboard,
+                            selected_paths: &selected_snapshot,
                             file_plugin_actions: &file_plugin_actions,
                         };
                         ui.column().w_fill().gap(4).children(|ui| {
@@ -407,6 +420,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 let fs_nodes = &app.floatsuite_tree;
                                 ui.key("floatsuite_meta_tree", |ui| {
                                     ui.tree(&mut app.tree_selected)
+                                        .selection(&mut app.tree_selection)
                                         .expanded(&mut app.tree_expanded)
                                         .children(|tree| {
                                             render_tree_nodes(tree, fs_nodes, &ctx, &mut action);
@@ -423,6 +437,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 let nodes = &app.file_tree;
                                 ui.key("project_files_tree", |ui| {
                                     ui.tree(&mut app.tree_selected)
+                                        .selection(&mut app.tree_selection)
                                         .expanded(&mut app.tree_expanded)
                                         .children(|tree| {
                                             render_tree_nodes(tree, nodes, &ctx, &mut action);
@@ -637,6 +652,11 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 );
             }
             SidebarAction::NewRepeater => app.new_repeater_tab(),
+            SidebarAction::ToggleDir(dir_path) => {
+                if !app.tree_expanded.remove(&dir_path) {
+                    app.tree_expanded.insert(dir_path);
+                }
+            }
             SidebarAction::PromptNewFile {
                 parent_dir,
                 is_http,
@@ -666,19 +686,20 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 app.sidebar_modal_error = None;
                 ui.open_dialog("sidebar_entry_modal");
             }
-            SidebarAction::PromptDelete { target } => {
-                app.pending_delete_path = Some(target);
+            SidebarAction::PromptDelete { targets } => {
+                app.pending_delete_paths = targets;
                 ui.open_dialog("delete_tree_entry");
             }
             SidebarAction::ConfirmDelete => {
-                if let Some(target) = app.pending_delete_path.take()
-                    && let Err(err) = app.sidebar_delete(&target)
+                let targets = std::mem::take(&mut app.pending_delete_paths);
+                if !targets.is_empty()
+                    && let Err(err) = app.sidebar_delete_many(&targets)
                 {
                     app.status_message = Some(err);
                 }
             }
-            SidebarAction::CopyEntry { path, cut } => {
-                app.sidebar_set_clipboard(path, cut);
+            SidebarAction::CopyEntries { paths, cut } => {
+                app.sidebar_set_clipboard(paths, cut);
             }
             SidebarAction::PasteInto { dest_dir } => {
                 if let Err(err) = app.sidebar_paste_into(&dest_dir) {
@@ -690,8 +711,8 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     app.status_message = Some(err);
                 }
             }
-            SidebarAction::MoveEntry { src, dest_dir } => {
-                if let Err(err) = app.sidebar_move(&src, &dest_dir) {
+            SidebarAction::MoveEntries { srcs, dest_dir } => {
+                if let Err(err) = app.sidebar_move_many(&srcs, &dest_dir) {
                     app.status_message = Some(err);
                 }
             }
@@ -841,15 +862,22 @@ fn show_sidebar_dialogs(
         }
     }
 
-    // 2) Delete confirmation modal
-    let delete_desc = app.pending_delete_path.as_ref().map(|p| {
-        let name = path_name_cow(p);
-        if p.is_dir() {
-            format!("确定要永久删除文件夹「{name}」及其中的所有文件吗？此操作无法撤销。")
-        } else {
-            format!("确定要永久删除「{name}」吗？此操作无法撤销。")
+    // 2) Delete confirmation modal (single or multi-select)
+    let delete_desc = match app.pending_delete_paths.as_slice() {
+        [] => None,
+        [p] => {
+            let name = path_name_cow(p);
+            Some(if p.is_dir() {
+                format!("确定要永久删除文件夹「{name}」及其中的所有文件吗？此操作无法撤销。")
+            } else {
+                format!("确定要永久删除「{name}」吗？此操作无法撤销。")
+            })
         }
-    });
+        many => Some(format!(
+            "确定要永久删除所选的 {} 个项目吗？此操作无法撤销。",
+            many.len()
+        )),
+    };
     let confirmed_delete = ui
         .alert_dialog("delete_tree_entry", "确认删除？")
         .description(
@@ -869,8 +897,10 @@ fn show_sidebar_dialogs(
 struct TreeRenderCtx<'a> {
     ws_root: Option<&'a Path>,
     floatsuite_dir: Option<&'a Path>,
+    config_dir: Option<&'a Path>,
     history_db: Option<&'a Path>,
     has_clipboard: bool,
+    selected_paths: &'a BTreeSet<PathBuf>,
     file_plugin_actions: &'a [(String, String, PluginActionSpec)],
 }
 
@@ -878,7 +908,22 @@ impl TreeRenderCtx<'_> {
     fn is_protected(&self, path: &Path) -> bool {
         self.ws_root == Some(path)
             || self.floatsuite_dir == Some(path)
+            || self.config_dir == Some(path)
             || self.history_db == Some(path)
+    }
+
+    fn mutable_batch_for(&self, path: &Path) -> Vec<PathBuf> {
+        if self.selected_paths.len() > 1 && self.selected_paths.contains(path) {
+            self.selected_paths
+                .iter()
+                .filter(|p| !self.is_protected(p))
+                .cloned()
+                .collect()
+        } else if !self.is_protected(path) {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        }
     }
 
     fn relative_display(&self, path: &Path) -> String {
@@ -907,18 +952,28 @@ fn render_tree_nodes(
                     render_tree_nodes(child_tree, &node.children, ctx, action);
                 });
             let ui = tree.ui();
-            if !protected {
-                let drag_path = dir_path.clone();
-                ui.drag_source(&resp, || DraggedTreePath(drag_path));
+            // Single-clicking anywhere on a folder row (without Shift/Cmd multi-select modifiers)
+            // toggles expand/collapse directly, matching the leading chevron arrow and Winc.
+            let mods = ui.input().shift || ui.input().command;
+            if resp.clicked() && !resp.double_clicked() && !mods {
+                *action = Some(SidebarAction::ToggleDir(dir_path.clone()));
             }
-            let mut drop = ui.drop_target::<DraggedTreePath>(&resp);
-            if let Some(DraggedTreePath(src)) = drop.drop()
-                && src != dir_path
-            {
-                *action = Some(SidebarAction::MoveEntry {
-                    src,
-                    dest_dir: dir_path.clone(),
-                });
+            let drag_batch = ctx.mutable_batch_for(&dir_path);
+            if !drag_batch.is_empty() {
+                ui.drag_source(&resp, || DraggedTreePaths(drag_batch));
+            }
+            let mut drop = ui.drop_target::<DraggedTreePaths>(&resp);
+            if let Some(DraggedTreePaths(srcs)) = drop.drop() {
+                let filtered: Vec<PathBuf> = srcs
+                    .into_iter()
+                    .filter(|s| s != &dir_path)
+                    .collect();
+                if !filtered.is_empty() {
+                    *action = Some(SidebarAction::MoveEntries {
+                        srcs: filtered,
+                        dest_dir: dir_path.clone(),
+                    });
+                }
             }
             render_dir_context_menu(ui, &resp, &dir_path, protected, ctx, action);
         } else {
@@ -932,9 +987,9 @@ fn render_tree_nodes(
                 *action = Some(SidebarAction::OpenPath(path.clone()));
             }
             let ui = tree.ui();
-            if !protected {
-                let drag_path = path.clone();
-                ui.drag_source(&resp, || DraggedTreePath(drag_path));
+            let drag_batch = ctx.mutable_batch_for(&path);
+            if !drag_batch.is_empty() {
+                ui.drag_source(&resp, || DraggedTreePaths(drag_batch));
             }
             render_file_context_menu(ui, &resp, &path, protected, ctx, action);
         }
@@ -950,6 +1005,8 @@ fn render_dir_context_menu(
     action: &mut Option<SidebarAction>,
 ) {
     let dir_buf = dir_path.to_path_buf();
+    let batch = ctx.mutable_batch_for(dir_path);
+    let multi_count = batch.len();
     let abs_text = dir_path.display().to_string();
     let rel_text = ctx.relative_display(dir_path);
 
@@ -992,20 +1049,33 @@ fn render_dir_context_menu(
                 dest_dir: dir_buf.clone(),
             });
         }
-        if !protected {
-            if ui.menu_item("复制").icon(IconName::Copy).clicked() {
-                *action = Some(SidebarAction::CopyEntry {
-                    path: dir_buf.clone(),
+        if !batch.is_empty() {
+            let copy_label = if multi_count > 1 {
+                format!("复制 ({multi_count} 项)")
+            } else {
+                "复制".to_owned()
+            };
+            let cut_label = if multi_count > 1 {
+                format!("剪切 ({multi_count} 项)")
+            } else {
+                "剪切".to_owned()
+            };
+            if ui.menu_item(copy_label).icon(IconName::Copy).clicked() {
+                *action = Some(SidebarAction::CopyEntries {
+                    paths: batch.clone(),
                     cut: false,
                 });
             }
-            if ui.menu_item("剪切").icon(IconName::Scissors).clicked() {
-                *action = Some(SidebarAction::CopyEntry {
-                    path: dir_buf.clone(),
+            if ui.menu_item(cut_label).icon(IconName::Scissors).clicked() {
+                *action = Some(SidebarAction::CopyEntries {
+                    paths: batch.clone(),
                     cut: true,
                 });
             }
-            if ui.menu_item("重命名").icon(IconName::Edit).clicked() {
+            if multi_count == 1
+                && !protected
+                && ui.menu_item("重命名").icon(IconName::Edit).clicked()
+            {
                 *action = Some(SidebarAction::PromptRename {
                     target: dir_buf.clone(),
                 });
@@ -1027,15 +1097,20 @@ fn render_dir_context_menu(
             });
         }
 
-        if !protected {
+        if !batch.is_empty() {
+            let del_label = if multi_count > 1 {
+                format!("删除 ({multi_count} 项)")
+            } else {
+                "删除".to_owned()
+            };
             ui.menu_separator();
             if ui
-                .menu_item("删除")
+                .menu_item(del_label)
                 .icon(IconName::Trash)
                 .danger()
                 .clicked()
             {
-                *action = Some(SidebarAction::PromptDelete { target: dir_buf });
+                *action = Some(SidebarAction::PromptDelete { targets: batch });
             }
         }
     });
@@ -1050,6 +1125,8 @@ fn render_file_context_menu(
     action: &mut Option<SidebarAction>,
 ) {
     let file_buf = file_path.to_path_buf();
+    let batch = ctx.mutable_batch_for(file_path);
+    let multi_count = batch.len();
     let parent_dir = file_path
         .parent()
         .map(Path::to_path_buf)
@@ -1086,20 +1163,33 @@ fn render_file_context_menu(
 
         ui.menu_separator();
 
-        if !protected {
-            if ui.menu_item("复制").icon(IconName::Copy).clicked() {
-                *action = Some(SidebarAction::CopyEntry {
-                    path: file_buf.clone(),
+        if !batch.is_empty() {
+            let copy_label = if multi_count > 1 {
+                format!("复制 ({multi_count} 项)")
+            } else {
+                "复制".to_owned()
+            };
+            let cut_label = if multi_count > 1 {
+                format!("剪切 ({multi_count} 项)")
+            } else {
+                "剪切".to_owned()
+            };
+            if ui.menu_item(copy_label).icon(IconName::Copy).clicked() {
+                *action = Some(SidebarAction::CopyEntries {
+                    paths: batch.clone(),
                     cut: false,
                 });
             }
-            if ui.menu_item("剪切").icon(IconName::Scissors).clicked() {
-                *action = Some(SidebarAction::CopyEntry {
-                    path: file_buf.clone(),
+            if ui.menu_item(cut_label).icon(IconName::Scissors).clicked() {
+                *action = Some(SidebarAction::CopyEntries {
+                    paths: batch.clone(),
                     cut: true,
                 });
             }
-            if ui.menu_item("创建副本").icon(IconName::Files).clicked() {
+            if multi_count == 1
+                && !protected
+                && ui.menu_item("创建副本").icon(IconName::Files).clicked()
+            {
                 *action = Some(SidebarAction::DuplicateEntry {
                     path: file_buf.clone(),
                 });
@@ -1114,7 +1204,10 @@ fn render_file_context_menu(
         {
             *action = Some(SidebarAction::PasteInto { dest_dir: parent });
         }
-        if !protected && ui.menu_item("重命名").icon(IconName::Edit).clicked() {
+        if multi_count == 1
+            && !protected
+            && ui.menu_item("重命名").icon(IconName::Edit).clicked()
+        {
             *action = Some(SidebarAction::PromptRename {
                 target: file_buf.clone(),
             });
@@ -1154,15 +1247,20 @@ fn render_file_context_menu(
             }
         }
 
-        if !protected {
+        if !batch.is_empty() {
+            let del_label = if multi_count > 1 {
+                format!("删除 ({multi_count} 项)")
+            } else {
+                "删除".to_owned()
+            };
             ui.menu_separator();
             if ui
-                .menu_item("删除")
+                .menu_item(del_label)
                 .icon(IconName::Trash)
                 .danger()
                 .clicked()
             {
-                *action = Some(SidebarAction::PromptDelete { target: file_buf });
+                *action = Some(SidebarAction::PromptDelete { targets: batch });
             }
         }
     });

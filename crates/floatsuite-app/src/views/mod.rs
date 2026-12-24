@@ -243,6 +243,7 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let window_focused = ui.window_focused();
     if window_focused && !app.plugins.was_window_focused {
         app.check_plugin_mtime_on_focus();
+        app.check_config_mtime_on_focus();
     }
     app.plugins.was_window_focused = window_focused;
     dispatch_actions(app, ui);
@@ -435,7 +436,7 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
     let border = card_border(is_dark);
     let shadow = card_shadow(is_dark);
     let has_tabs = !app.tabs.is_empty();
-    let mut dropped_to_open: Option<PathBuf> = None;
+    let mut dropped_to_open: Vec<PathBuf> = Vec::new();
 
     let (_, pane_resp) = ui
         .column()
@@ -470,13 +471,15 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
             }
         });
 
-    let mut pane_drop = ui.drop_target::<sidebar::DraggedTreePath>(&pane_resp);
-    if let Some(sidebar::DraggedTreePath(path)) = pane_drop.drop()
-        && path.is_file()
-    {
-        dropped_to_open = Some(path);
+    let mut pane_drop = ui.drop_target::<sidebar::DraggedTreePaths>(&pane_resp);
+    if let Some(sidebar::DraggedTreePaths(paths)) = pane_drop.drop() {
+        for path in paths {
+            if path.is_file() {
+                dropped_to_open.push(path);
+            }
+        }
     }
-    if let Some(path) = dropped_to_open {
+    for path in dropped_to_open {
         app.open_path(path);
     }
 }
@@ -532,11 +535,6 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                             .tabs
                             .iter()
                             .any(|other| other.id != tab_id && !other.pinned);
-                        let tab_bg = if is_active {
-                            tab_active_fill
-                        } else {
-                            t.background.alpha(0.0)
-                        };
                         let tab_icon = match kind {
                             TabKind::History => IconName::History,
                             TabKind::Proxy => IconName::Zap,
@@ -546,7 +544,18 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                             TabKind::Terminal(_) => IconName::Terminal,
                         };
                         ui.key(tab_id, |ui| {
-                            ui.row()
+                            let tab_hovered = ui.local(("tab_pill_hover", tab_id), || false);
+                            let tab_bg = if is_active {
+                                tab_active_fill
+                            } else if tab_hovered {
+                                t.muted
+                            } else {
+                                t.background.alpha(0.0)
+                            };
+                            let mut label_hovered = false;
+                            let mut trail_hovered = false;
+                            let (_, pill_resp) = ui
+                                .row()
                                 .h(28)
                                 .pl(2)
                                 .pr(2)
@@ -554,8 +563,15 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                 .items_center()
                                 .rounded(8)
                                 .bg(tab_bg)
-                                .children(|ui| {
-                                    let render_tab_btn = |ui: &mut Ui<'_>| {
+                                .children_with_response(|ui| {
+                                    // Silence the inner label button's own hover box so the outer
+                                    // pill highlights cohesively around `[icon title ×]` as one unit.
+                                    let mut label_theme = ui.theme();
+                                    if !is_active {
+                                        label_theme.foreground = chrome_icon(is_dark);
+                                    }
+                                    label_theme.muted = t.background.alpha(0.0);
+                                    let tab_resp = ui.with_theme(label_theme, |ui| {
                                         if matches!(kind, TabKind::Proxy) && queue_len > 0 {
                                             ui.button(format_args!("{title} •{queue_len}"))
                                                 .icon(tab_icon)
@@ -572,12 +588,8 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                                 .ghost()
                                                 .response()
                                         }
-                                    };
-                                    let tab_resp = if is_active {
-                                        render_tab_btn(ui)
-                                    } else {
-                                        with_chrome_icons(ui, render_tab_btn)
-                                    };
+                                    });
+                                    label_hovered = tab_resp.hovered();
                                     if tab_resp.double_clicked() {
                                         action = Some(TabBarAction::PromptRename(tab_id));
                                     } else if tab_resp.clicked() {
@@ -631,34 +643,48 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                         }
                                     });
 
-                                    with_chrome_icons(ui, |ui| {
+                                    let mut trail_theme = ui.theme();
+                                    trail_theme.foreground = chrome_icon(is_dark);
+                                    trail_theme.muted = if is_dark {
+                                        Color::hex(0x3a4354)
+                                    } else {
+                                        Color::hex(0xdce2ec)
+                                    };
+                                    ui.with_theme(trail_theme, |ui| {
                                         if is_pinned {
-                                            let unpin_btn = ui
+                                            let unpin_resp = ui
                                                 .button(format_args!("取消固定 {title}"))
                                                 .icon(IconName::Pin)
                                                 .icon_only()
                                                 .small()
                                                 .ghost()
                                                 .aria_label(format_args!("取消固定标签页 {title}"))
-                                                .tooltip(format_args!("取消固定 {title}"));
-                                            if unpin_btn.clicked() {
+                                                .tooltip(format_args!("取消固定 {title}"))
+                                                .response();
+                                            trail_hovered = unpin_resp.hovered();
+                                            if unpin_resp.clicked() {
                                                 action = Some(TabBarAction::TogglePin(tab_id));
                                             }
                                         } else {
-                                            let close_btn = ui
+                                            let close_resp = ui
                                                 .button(format_args!("关闭 {title}"))
                                                 .icon(IconName::Close)
                                                 .icon_only()
                                                 .small()
                                                 .ghost()
                                                 .aria_label(format_args!("关闭标签页 {title}"))
-                                                .tooltip(format_args!("关闭 {title}"));
-                                            if close_btn.clicked() {
+                                                .tooltip(format_args!("关闭 {title}"))
+                                                .response();
+                                            trail_hovered = close_resp.hovered();
+                                            if close_resp.clicked() {
                                                 action = Some(TabBarAction::Close(tab_id));
                                             }
                                         }
                                     });
                                 });
+                            ui.local_mut(("tab_pill_hover", tab_id), || false, |h| {
+                                *h = pill_resp.hovered() || label_hovered || trail_hovered;
+                            });
                         });
                     }
 

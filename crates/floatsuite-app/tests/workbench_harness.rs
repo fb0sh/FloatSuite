@@ -74,7 +74,7 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
 #[test]
 fn terminal_tab_keeps_focus_and_settings_listen_addr_saves_on_submit() {
     let dir = tempfile::tempdir().expect("create temp workspace");
-    let config_path = dir.path().join(".floatsuite/config.toml");
+    let config_path = dir.path().join(".floatsuite/config/proxy.toml");
 
     let mut h = Harness::with(
         Setup::new().size(1280, 800),
@@ -794,7 +794,7 @@ fn history_empty_state_in_place_and_copy_curl_autoloads_unselected_row() {
 #[test]
 fn listen_addr_blur_without_change_skips_persisting_config_toml() {
     let dir = tempfile::tempdir().expect("create temp workspace");
-    let config_path = dir.path().join(".floatsuite/config.toml");
+    let config_path = dir.path().join(".floatsuite/config/proxy.toml");
 
     let mut h = Harness::with(
         Setup::new().size(1280, 800),
@@ -1046,11 +1046,12 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_f
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // `.floatsuite` and `.floatsuite/repeater` are expanded by default at the top of the sidebar.
+    // `.floatsuite`, `.floatsuite/config`, and `.floatsuite/repeater` are expanded by default at the top of the sidebar.
     assert!(h.find(Role::TreeItem, ".floatsuite").is_some());
+    assert!(h.find(Role::TreeItem, "config").is_some());
+    assert!(h.find(Role::TreeItem, "proxy.toml").is_some());
     assert!(h.find(Role::TreeItem, "repeater").is_some());
     assert!(h.find(Role::TreeItem, "history.flow").is_some());
-    assert!(h.find(Role::TreeItem, "config.toml").is_some());
     // Project files appear below the horizontal divider, with zero top-level `repeater/` pollution.
     assert!(h.find(Role::TreeItem, "README.md").is_some());
     assert!(!dir.path().join("repeater").exists());
@@ -1414,7 +1415,7 @@ fn plugins_tab_creates_template_toggles_and_reloads() {
         .expect("api-signer present");
     assert!(!signer.enabled);
     let cfg_toml =
-        std::fs::read_to_string(dir.path().join(".floatsuite/config.toml")).expect("read config");
+        std::fs::read_to_string(dir.path().join(".floatsuite/config/plugins.toml")).expect("read plugins config");
     assert!(cfg_toml.contains("api-signer"));
 
     // Write a broken syntax plugin and click reload -> error surfaced without breaking valid plugin
@@ -1667,7 +1668,6 @@ fn sidebar_collapse_and_expand_animate_smoothly_on_welcome_and_workspace() {
 #[test]
 fn winc_keymap_presets_tab_switching_and_terminal_focus_arbitration() {
     let dir = tempfile::tempdir().expect("create temp workspace");
-    let config_path = dir.path().join(".floatsuite/config.toml");
 
     let mut h = Harness::with(
         Setup::new().size(1280, 800),
@@ -1735,7 +1735,8 @@ fn winc_keymap_presets_tab_switching_and_terminal_focus_arbitration() {
     // Switch keymap preset to IntelliJ IDEA (Winc default) and verify persistence + new bindings.
     h.app.set_keymap_preset(KeymapPreset::Idea);
     h.frame();
-    let cfg = fs::read_to_string(&config_path).expect("read config.toml");
+    let cfg = fs::read_to_string(dir.path().join(".floatsuite/config/workbench.toml"))
+        .expect("read workbench.toml");
     assert!(cfg.contains("keymap_preset = \"idea\""));
 
     // In IDEA preset, Mod+Shift+F12 toggles sidebar and Alt+F12 toggles bottom terminal.
@@ -1922,4 +1923,116 @@ fn sidebar_splitter_matches_winc_drag_double_click_reset_and_drag_collapse() {
     assert!(!h.app.sidebar_visible);
     assert_eq!(h.app.sidebar_width, pre_drag_w3);
     assert!(h.app.sidebar_drag.is_none());
+}
+
+#[test]
+fn sidebar_single_click_expands_folder_shift_multi_select_and_config_hot_reload() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    fs::write(dir.path().join("alpha.txt"), "a").expect("write alpha");
+    fs::write(dir.path().join("beta.txt"), "b").expect("write beta");
+    fs::write(dir.path().join("gamma.txt"), "c").expect("write gamma");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) Clicking `.floatsuite` folder row body collapses it; clicking again expands it.
+    assert!(h.find(Role::TreeItem, "proxy.toml").is_some());
+    h.click(Role::TreeItem, ".floatsuite");
+    assert!(
+        h.find(Role::TreeItem, "proxy.toml").is_none(),
+        "single-clicking folder row body must collapse it"
+    );
+    h.click(Role::TreeItem, ".floatsuite");
+    assert!(
+        h.find(Role::TreeItem, "proxy.toml").is_some(),
+        "single-clicking collapsed folder row body must expand it"
+    );
+
+    // 2) Shift-clicking selects a range of multiple files in the sidebar tree,
+    //    and right-click Delete removes the entire selected batch.
+    h.click(Role::TreeItem, "alpha.txt");
+    assert_eq!(h.app.tree_selection.len(), 1);
+    h.hold_shift(true);
+    h.click(Role::TreeItem, "gamma.txt");
+    h.hold_shift(false);
+    assert_eq!(
+        h.app.tree_selection.len(),
+        3,
+        "Shift-click must select alpha.txt, beta.txt, and gamma.txt"
+    );
+    h.secondary_click(Role::TreeItem, "beta.txt");
+    h.click(Role::MenuItem, "删除 (3 项)");
+    h.click(Role::Button, "删除");
+    assert!(!dir.path().join("alpha.txt").exists());
+    assert!(!dir.path().join("beta.txt").exists());
+    assert!(!dir.path().join("gamma.txt").exists());
+
+    // 3) Shift-clicking in History table selects multiple rows and supports batch delete.
+    let store = h.app.backend.history_store().expect("history store");
+    for (idx, path) in ["/one", "/two", "/three"].iter().enumerate() {
+        store
+            .insert(NewHistoryEntry {
+                timestamp_ms: 1_700_000_000_000 + (idx as i64) * 1000,
+                scheme: "https".to_owned(),
+                host: "api.example.com".to_owned(),
+                port: 443,
+                method: "GET".to_owned(),
+                path: (*path).to_owned(),
+                query: String::new(),
+                status_code: 200,
+                mime_type: "application/json".to_owned(),
+                duration_ms: 10,
+                tls: true,
+                edited: false,
+                truncated: false,
+                tags: Vec::new(),
+                note: String::new(),
+                request_raw: format!("GET {path} HTTP/1.1\r\nHost: api.example.com\r\n\r\n").into_bytes(),
+                response_raw: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+                response_content_encoding: None,
+            })
+            .expect("insert history row");
+    }
+    h.app.refresh_history_query();
+    h.app.backend.refresh_history_count();
+    pump_until(&mut h, Duration::from_secs(3), |h| h.app.history.rows.len() == 3);
+    h.frame();
+    h.click(Role::Label, "/three");
+    h.hold_shift(true);
+    h.click(Role::Label, "/two");
+    h.hold_shift(false);
+    assert_eq!(h.app.history.selected_ids.len(), 2);
+    h.secondary_click(Role::Label, "/two");
+    h.click(Role::MenuItem, "删除 (2 条)");
+    assert_eq!(h.app.history.rows.len(), 1);
+    assert_eq!(h.app.history.rows[0].path, "/one");
+
+    // 4) In-app edit & save of `.floatsuite/config/proxy.toml` hot-reloads proxy settings live.
+    h.double_click(Role::TreeItem, "proxy.toml");
+    assert!(h.find(Role::MultilineTextInput, "文件内容 proxy.toml").is_some());
+    replace_multiline_text(
+        &mut h,
+        "文件内容 proxy.toml",
+        &[
+            "listen_addr = \"127.0.0.1:9595\"",
+            "intercept_on_start = true",
+            "strict_upstream_tls = true",
+        ],
+    );
+    h.shortcut(Shortcut::command('s'));
+    assert_eq!(h.app.proxy.listen_addr_input, "127.0.0.1:9595");
+    assert!(h.app.proxy.intercept_enabled);
+    assert!(h.app.proxy.strict_upstream_tls);
+
+    // 5) External edit to `.floatsuite/config/workbench.toml` hot-reloads automatically on focus gain.
+    fs::write(
+        dir.path().join(".floatsuite/config/workbench.toml"),
+        "keymap_preset = \"idea\"\nopen_tabs = []\n",
+    )
+    .expect("externally edit workbench.toml");
+    h.app.plugins.was_window_focused = false;
+    h.frame();
+    assert_eq!(h.app.keymap_preset, KeymapPreset::Idea);
 }

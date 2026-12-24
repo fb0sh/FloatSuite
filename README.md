@@ -16,8 +16,8 @@
     - `<workspace>/.floatsuite/history.flow`：SQLite WAL 抓包历史流文件（兼容旧版 `history.db` 自动无缝迁移），重开项目完整保留。
     - `<workspace>/.floatsuite/repeater/*.http`：纯文本 Repeater 请求文件（工作区任意位置的 `.http` 均渲染为可交互 Repeater，遇到非 UTF-8 二进制 Body 自动以 `# @body-encoding base64` 无损保存）。
     - `<workspace>/.floatsuite/plugins/*.js`：嵌入式 QuickJS-NG 单文件插件。
-    - `<workspace>/.floatsuite/config.toml`：工作区代理、插件与键位配置。
-  - 左侧目录树上部默认展开 `.floatsuite`（单击选中，**双击或回车打开** `history.flow`、`.http` 及其他文件），下方以细横线分隔展示项目自身的文件夹与文件（Winc 风格）。
+    - `<workspace>/.floatsuite/config/`：模块化工作区配置（`proxy.toml`、`plugins.toml`、`workbench.toml`，兼容旧版 `config.toml` 自动迁移，支持保存及外部编辑热加载）。
+  - 左侧目录树上部默认展开 `.floatsuite`（单击文件夹行直接展开/折叠，支持 `Shift` / `Cmd(Ctrl)` 多选批量复制、拖拽与删除；双击或回车打开 `history.flow`、`.http` 及配置文件），下方以细横线分隔展示项目自身的文件夹与文件（Winc 风格）。
 - **HTTP/1.1 + HTTPS MITM Proxy**
   - 全局共享本地 Root CA（首次运行自动生成，支持一键导出 PEM/DER 证书），按域名/IP 动态签发带 X.509 AKI 的叶证书并 LRU 缓存。
   - 实时 **Intercept（拦截）** FIFO 队列：支持查看/修改原始请求后 `Forward`、`Drop`、`Forward All`、`发送到 Repeater` 与 `Auto Content-Length` 开关；关闭 Intercept 时自动放行队列中全部请求。
