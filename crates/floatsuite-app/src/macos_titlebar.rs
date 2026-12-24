@@ -22,11 +22,158 @@ pub fn sync_macos_titlebar(_ui: &Ui<'_>) -> Option<TrafficLightMetrics> {
 }
 
 #[cfg(target_os = "macos")]
+fn ensure_macos_system_menus() {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use objc2::rc::{Allocated, Retained, autoreleasepool};
+    use objc2::runtime::{AnyObject, Sel};
+    use objc2::{class, msg_send, sel};
+
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.load(Ordering::Relaxed) {
+        return;
+    }
+
+    const UTF8: usize = 4;
+    /// `NSEventModifierFlagControl` (`1 << 18`).
+    const MOD_CONTROL: usize = 1 << 18;
+    /// `NSEventModifierFlagCommand` (`1 << 20`).
+    const MOD_COMMAND: usize = 1 << 20;
+
+    let ns_string = |text: &str| -> Option<Retained<AnyObject>> {
+        // SAFETY: `alloc` is immediately initialized with valid UTF-8 bytes and length.
+        unsafe {
+            let s: Allocated<AnyObject> = msg_send![class!(NSString), alloc];
+            let bytes = text.as_ptr().cast::<c_void>();
+            msg_send![s, initWithBytes: bytes, length: text.len(), encoding: UTF8]
+        }
+    };
+
+    let new_menu = |title: &str| -> Option<Retained<AnyObject>> {
+        let title = ns_string(title)?;
+        // SAFETY: `NSMenu` allocated and initialized on the main AppKit thread.
+        unsafe {
+            let menu: Allocated<AnyObject> = msg_send![class!(NSMenu), alloc];
+            msg_send![menu, initWithTitle: &*title]
+        }
+    };
+
+    let new_item = |title: &str,
+                    action: Option<Sel>,
+                    key_equiv: &str,
+                    mask: Option<usize>|
+     -> Option<Retained<AnyObject>> {
+        let title = ns_string(title)?;
+        let key = ns_string(key_equiv)?;
+        // SAFETY: `NSMenuItem` allocated and initialized on the main AppKit thread;
+        // `Option<Sel>` encodes as a nullable `SEL`.
+        unsafe {
+            let item: Allocated<AnyObject> = msg_send![class!(NSMenuItem), alloc];
+            let item: Option<Retained<AnyObject>> =
+                msg_send![item, initWithTitle: &*title, action: action, keyEquivalent: &*key];
+            if let (Some(item), Some(mask)) = (item.as_deref(), mask) {
+                let _: () = msg_send![item, setKeyEquivalentModifierMask: mask];
+            }
+            item
+        }
+    };
+
+    autoreleasepool(|_| {
+        // SAFETY: Runs on the main AppKit UI thread after winit's `applicationDidFinishLaunching:`
+        // has installed the default Application menu. Every returned pointer is null-checked.
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let Some(app) = app.as_ref() else {
+                return;
+            };
+            let main_menu: *mut AnyObject = msg_send![app, mainMenu];
+            let Some(main_menu) = main_menu.as_ref() else {
+                return;
+            };
+
+            // If another subsystem already registered a Windows menu, leave it intact.
+            let existing_win_menu: *mut AnyObject = msg_send![app, windowsMenu];
+            if !existing_win_menu.is_null() {
+                INSTALLED.store(true, Ordering::Relaxed);
+                return;
+            }
+
+            // 1) Minimal Edit menu (no Cmd+C/V/X/A/Z items so cpui keeps full text/terminal
+            //    control, while macOS auto-populates Emoji & Symbols `⌃⌘Space`/`Fn+E` & Dictation).
+            if let (Some(edit_item), Some(edit_menu)) =
+                (new_item("Edit", None, "", None), new_menu("Edit"))
+            {
+                let _: () = msg_send![&*edit_item, setSubmenu: &*edit_menu];
+                let _: () = msg_send![main_menu, addItem: &*edit_item];
+            }
+
+            // 2) View menu with native Enter/Exit Full Screen (`⌃⌘F` and `Fn+F`).
+            if let (Some(view_item), Some(view_menu)) =
+                (new_item("View", None, "", None), new_menu("View"))
+            {
+                if let Some(fs_item) = new_item(
+                    "Enter Full Screen",
+                    Some(sel!(toggleFullScreen:)),
+                    "f",
+                    Some(MOD_CONTROL | MOD_COMMAND),
+                ) {
+                    let _: () = msg_send![&*view_menu, addItem: &*fs_item];
+                }
+                let _: () = msg_send![&*view_item, setSubmenu: &*view_menu];
+                let _: () = msg_send![main_menu, addItem: &*view_item];
+                let _: () = msg_send![&*view_menu, update];
+            }
+
+            // 3) Window menu registered via `[NSApp setWindowsMenu:]` so macOS automatically
+            //    injects Sequoia's "Move & Resize" (`Fn+Ctrl+F` Fill, `Fn+Ctrl+C` Center,
+            //    `Fn+Ctrl+Arrows` Tile, `Fn+Ctrl+R` Restore), `⌘M` Minimize, `⌘\`` cycling, etc.
+            if let (Some(win_item), Some(win_menu)) =
+                (new_item("Window", None, "", None), new_menu("Window"))
+            {
+                if let Some(min_item) = new_item(
+                    "Minimize",
+                    Some(sel!(performMiniaturize:)),
+                    "m",
+                    Some(MOD_COMMAND),
+                ) {
+                    let _: () = msg_send![&*win_menu, addItem: &*min_item];
+                }
+                if let Some(zoom_item) =
+                    new_item("Zoom", Some(sel!(performZoom:)), "", None)
+                {
+                    let _: () = msg_send![&*win_menu, addItem: &*zoom_item];
+                }
+                let sep: *mut AnyObject = msg_send![class!(NSMenuItem), separatorItem];
+                if let Some(sep) = sep.as_ref() {
+                    let _: () = msg_send![&*win_menu, addItem: sep];
+                }
+                if let Some(front_item) = new_item(
+                    "Bring All to Front",
+                    Some(sel!(arrangeInFront:)),
+                    "",
+                    None,
+                ) {
+                    let _: () = msg_send![&*win_menu, addItem: &*front_item];
+                }
+                let _: () = msg_send![&*win_item, setSubmenu: &*win_menu];
+                let _: () = msg_send![main_menu, addItem: &*win_item];
+                let _: () = msg_send![app, setWindowsMenu: &*win_menu];
+                let _: () = msg_send![&*win_menu, update];
+                INSTALLED.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
 pub fn sync_macos_titlebar(ui: &Ui<'_>) -> Option<TrafficLightMetrics> {
     use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use objc2::encode::{Encode, Encoding};
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
+
+    ensure_macos_system_menus();
 
     /// `NSWindowStyleMaskFullScreen`.
     const FULL_SCREEN: usize = 1 << 14;
