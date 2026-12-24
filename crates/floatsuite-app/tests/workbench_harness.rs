@@ -2219,4 +2219,41 @@ fn winc_code_editor_editing_auto_indent_tab_undo_redo_and_status_bar() {
     assert!(!h.app.files.get(&fid).expect("file").dirty);
     let saved = fs::read_to_string(dir.path().join(".mise.toml")).expect("read saved .mise.toml");
     assert_eq!(saved, "[tools]\nrust = \"1.97.1\"\n  node = \"22\"\ngo = \"1.24\"");
+
+    // 6) Short file must NOT scroll horizontally or vertically when content fits viewport.
+    let center = h.get(Role::MultilineTextInput, "文件内容 .mise.toml").center();
+    h.scroll_at(center, 120.0, 120.0);
+    assert_eq!(h.app.files.get(&fid).expect("file").scroll_x, 0.0);
+    assert_eq!(h.app.files.get(&fid).expect("file").scroll_y, 0.0);
+    h.scroll_at(center, -120.0, -120.0);
+    assert_eq!(h.app.files.get(&fid).expect("file").scroll_x, 0.0);
+    assert_eq!(h.app.files.get(&fid).expect("file").scroll_y, 0.0);
+
+    // 7) Long overflowing content scrolls in natural cpui direction (dx > 0 -> right, dy > 0 -> down)
+    //    and clamps cleanly to content bounds.
+    let long_line = "x".repeat(260);
+    let mut big = String::new();
+    for i in 0..80 {
+        big.push_str(&format!("line_{i:02} = \"{long_line}\"\n"));
+    }
+    h.app.files.get_mut(&fid).expect("file").content = big;
+    h.frame();
+    let center = h.get(Role::MultilineTextInput, "文件内容 .mise.toml").center();
+    h.scroll_at(center, 80.0, 100.0);
+    let sx1 = h.app.files.get(&fid).expect("file").scroll_x;
+    let sy1 = h.app.files.get(&fid).expect("file").scroll_y;
+    assert!(sx1 > 0.0, "positive dx must scroll right, got {sx1}");
+    assert!(sy1 > 0.0, "positive dy must scroll down, got {sy1}");
+
+    h.scroll_at(center, -40.0, -50.0);
+    let sx2 = h.app.files.get(&fid).expect("file").scroll_x;
+    let sy2 = h.app.files.get(&fid).expect("file").scroll_y;
+    assert!(sx2 < sx1 && sx2 > 0.0, "negative dx must scroll left ({sx2} vs {sx1})");
+    assert!(sy2 < sy1 && sy2 > 0.0, "negative dy must scroll up ({sy2} vs {sy1})");
+
+    // Shrinking content back below viewport clamps scroll offsets immediately to 0.
+    h.app.files.get_mut(&fid).expect("file").content = "short = true\n".to_owned();
+    h.frame();
+    assert_eq!(h.app.files.get(&fid).expect("file").scroll_x, 0.0);
+    assert_eq!(h.app.files.get(&fid).expect("file").scroll_y, 0.0);
 }

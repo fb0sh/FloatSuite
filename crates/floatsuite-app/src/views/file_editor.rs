@@ -306,6 +306,29 @@ pub fn show_file_editor(
                         thumb_color,
                     );
                 }
+
+                // 5) Thin Winc overlay horizontal scrollbar when longest line overflows viewport
+                let visible_text_w = (w - text_origin_x - SCROLLBAR_TRACK_W).max(0.0);
+                let max_line_w = max_content_line_width(&file.content, char_w);
+                if max_line_w > visible_text_w + 1.0 && visible_text_w > 32.0 {
+                    let total_w = max_line_w + char_w * 3.0;
+                    let max_sx = (total_w - visible_text_w).max(1.0);
+                    let track_left = text_origin_x;
+                    let track_w = (w - track_left - SCROLLBAR_TRACK_W).max(24.0);
+                    let thumb_w = (track_w * (visible_text_w / total_w))
+                        .max(28.0)
+                        .min(track_w);
+                    let ratio = (scroll_x / max_sx).clamp(0.0, 1.0);
+                    let thumb_x = track_left + ratio * (track_w - thumb_w);
+                    let thumb_h = 4.0;
+                    let thumb_y = h - thumb_h - 3.0;
+                    let thumb_color = t.muted_foreground.alpha(if is_dark { 0.25 } else { 0.20 });
+                    p.rounded(
+                        Rect::new(thumb_x, thumb_y, thumb_w, thumb_h),
+                        thumb_h * 0.5,
+                        thumb_color,
+                    );
+                }
             });
         ui.grab(&res);
         canvas_res = Some(res);
@@ -329,6 +352,15 @@ pub fn show_file_editor(
     let text_origin_x = gutter_w + TEXT_LEFT_GAP;
     let content_h = TOP_PAD + (line_count as f32) * line_h + BOTTOM_PAD;
     let max_scroll_y = (content_h - vh).max(0.0);
+    let visible_text_w = (vw - text_origin_x - SCROLLBAR_TRACK_W).max(0.0);
+    let max_line_w = max_content_line_width(&file.content, char_w);
+    let max_scroll_x = if max_line_w > visible_text_w + 1.0 {
+        (max_line_w - visible_text_w + char_w * 3.0).max(0.0)
+    } else {
+        0.0
+    };
+    file.scroll_y = file.scroll_y.clamp(0.0, max_scroll_y);
+    file.scroll_x = file.scroll_x.clamp(0.0, max_scroll_x);
 
     // Pointer cursor, scrollbar drag, and mouse selection
     let in_scrollbar = |px: f32| {
@@ -461,15 +493,15 @@ pub fn show_file_editor(
         file.preferred_col = None;
     }
 
-    // Smooth wheel / trackpad scrolling
+    // Smooth wheel / trackpad scrolling (cpui: scroll > 0 = down, scroll_x > 0 = right)
     if res.hovered() {
         let sy = ui.input().scroll;
         let sx = ui.input().scroll_x;
-        if sy.abs() > f32::EPSILON {
-            file.scroll_y = (file.scroll_y - sy).clamp(0.0, max_scroll_y);
+        if sy.abs() > f32::EPSILON && max_scroll_y > 0.0 {
+            file.scroll_y = (file.scroll_y + sy).clamp(0.0, max_scroll_y);
         }
-        if sx.abs() > f32::EPSILON {
-            file.scroll_x = (file.scroll_x - sx).max(0.0);
+        if sx.abs() > f32::EPSILON && max_scroll_x > 0.0 {
+            file.scroll_x = (file.scroll_x + sx).clamp(0.0, max_scroll_x);
         }
     }
 
@@ -877,6 +909,35 @@ fn ordered_selection(anchor: usize, cursor: usize) -> Option<Range<usize>> {
     }
 }
 
+fn line_visual_width(line: &str, char_w: f32) -> f32 {
+    if line.is_ascii() && !line.contains('\t') {
+        return (line.len() as f32) * char_w;
+    }
+    let mut acc = 0.0f32;
+    for ch in line.chars() {
+        acc += if ch == '\t' {
+            char_w * 2.0
+        } else if ch.is_ascii() {
+            char_w
+        } else {
+            char_w * 1.9
+        };
+    }
+    acc
+}
+
+fn max_content_line_width(content: &str, char_w: f32) -> f32 {
+    let mut max_w = 0.0f32;
+    for raw in content.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let w = line_visual_width(line, char_w);
+        if w > max_w {
+            max_w = w;
+        }
+    }
+    max_w
+}
+
 fn byte_offset_for_x(line: &str, rel_x: f32, char_w: f32) -> usize {
     let mut acc = 0.0f32;
     for (idx, ch) in line.char_indices() {
@@ -1125,7 +1186,7 @@ fn move_vertical(file: &mut FileTabState, delta: isize, extend: bool) {
 fn ensure_caret_visible(file: &mut FileTabState, vw: f32, vh: f32, char_w: f32, line_h: f32) {
     let starts = compute_line_starts(&file.content);
     let line_count = starts.len().max(1);
-    let (li, col) = byte_to_line_col(&file.content, &starts, file.cursor);
+    let (li, _) = byte_to_line_col(&file.content, &starts, file.cursor);
     let cy = TOP_PAD + (li as f32) * line_h;
     if cy < file.scroll_y + TOP_PAD {
         file.scroll_y = (cy - TOP_PAD).max(0.0);
@@ -1136,10 +1197,20 @@ fn ensure_caret_visible(file: &mut FileTabState, vw: f32, vh: f32, char_w: f32, 
 
     let gutter_w = gutter_width(line_count.to_string().len().max(2), char_w);
     let text_w = (vw - gutter_w - TEXT_LEFT_GAP - SCROLLBAR_TRACK_W).max(40.0);
-    let cx = (col as f32) * char_w;
+    let (ls, le) = line_byte_bounds(&file.content, &starts, li);
+    let col_bytes = file.cursor.saturating_sub(ls).min(le - ls);
+    let cx = line_visual_width(&file.content[ls..ls + col_bytes], char_w);
+    let max_line_w = max_content_line_width(&file.content, char_w);
+    let max_scroll_x = if max_line_w > text_w + 1.0 {
+        (max_line_w - text_w + char_w * 3.0).max(0.0)
+    } else {
+        0.0
+    };
     if cx < file.scroll_x {
-        file.scroll_x = (cx - char_w * 4.0).max(0.0);
+        file.scroll_x = (cx - char_w * 4.0).clamp(0.0, max_scroll_x);
     } else if cx > file.scroll_x + text_w - char_w * 2.0 {
-        file.scroll_x = (cx - text_w + char_w * 6.0).max(0.0);
+        file.scroll_x = (cx - text_w + char_w * 6.0).clamp(0.0, max_scroll_x);
+    } else {
+        file.scroll_x = file.scroll_x.clamp(0.0, max_scroll_x);
     }
 }
