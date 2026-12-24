@@ -117,6 +117,15 @@ pub enum PayloadViewMode {
     Headers,
 }
 
+/// Request view mode inside the Burp-style `stream.proxy` lower inspector/editor pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProxyRequestViewMode {
+    #[default]
+    Raw,
+    Pretty,
+    Hex,
+}
+
 /// Identifies the view type owned by a tab in the right-hand tab bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TabKind {
@@ -160,6 +169,16 @@ pub struct EditorSnapshot {
     pub anchor: usize,
 }
 
+/// Editing mode for `.toml` files (`Visual` form editor vs `Source` Winc code editor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TomlEditMode {
+    /// Visual structured form editor (switches, inputs, dropdowns, arrays, tables).
+    #[default]
+    Visual,
+    /// Raw syntax-highlighted Winc source editor.
+    Source,
+}
+
 /// State for an open workspace code/text file tab.
 #[derive(Debug, Clone)]
 pub struct FileTabState {
@@ -179,6 +198,10 @@ pub struct FileTabState {
     pub last_metrics: (f32, f32),
     pub undo_stack: Vec<EditorSnapshot>,
     pub redo_stack: Vec<EditorSnapshot>,
+    pub toml_mode: TomlEditMode,
+    pub toml_array_drafts: HashMap<String, String>,
+    pub toml_add_key: String,
+    pub toml_add_val: String,
 }
 
 impl FileTabState {
@@ -189,6 +212,10 @@ impl FileTabState {
         error: Option<String>,
         load_failed: bool,
     ) -> Self {
+        let is_toml = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
         Self {
             path,
             saved_content: content.clone(),
@@ -206,7 +233,23 @@ impl FileTabState {
             last_metrics: (7.8, 20.0),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            toml_mode: if is_toml {
+                TomlEditMode::Visual
+            } else {
+                TomlEditMode::Source
+            },
+            toml_array_drafts: HashMap::new(),
+            toml_add_key: String::new(),
+            toml_add_val: String::new(),
         }
+    }
+
+    /// Returns whether this file is a `.toml` document eligible for Visual / Source dual-mode editing.
+    pub fn is_toml(&self) -> bool {
+        self.path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
     }
 
     /// Clamps `cursor` and `anchor` to valid UTF-8 char boundaries within `content`.
@@ -612,6 +655,9 @@ pub struct ProxyState {
     pub auto_content_length: bool,
     pub strict_upstream_tls: bool,
     pub queue: Vec<InterceptedRequest>,
+    pub selected_id: Option<u64>,
+    pub queue_split_size: f32,
+    pub request_view: ProxyRequestViewMode,
     pub editor_req_id: Option<u64>,
     pub editor_target_display: String,
     pub editor_head: String,
@@ -649,6 +695,7 @@ impl ProxyState {
     }
 
     fn clear_editor(&mut self) {
+        self.selected_id = None;
         self.editor_req_id = None;
         self.editor_target_display.clear();
         self.editor_head.clear();
@@ -657,6 +704,16 @@ impl ProxyState {
         self.editor_body_preview.clear();
         self.editor_body_notice = None;
         self.editor_dirty = false;
+    }
+
+    /// Returns the currently selected intercepted request (falling back to the queue head).
+    pub fn selected_request(&self) -> Option<&InterceptedRequest> {
+        if let Some(id) = self.selected_id
+            && let Some(req) = self.queue.iter().find(|r| r.id == id)
+        {
+            return Some(req);
+        }
+        self.queue.first()
     }
 }
 
@@ -673,6 +730,9 @@ impl Default for ProxyState {
             auto_content_length: true,
             strict_upstream_tls: false,
             queue: Vec::new(),
+            selected_id: None,
+            queue_split_size: 230.0,
+            request_view: ProxyRequestViewMode::Raw,
             editor_req_id: None,
             editor_target_display: String::new(),
             editor_head: String::new(),
@@ -1611,7 +1671,7 @@ impl FloatSuiteApp {
         self.active_tab_id = Some(id);
     }
 
-    /// Focuses or creates the singleton Proxy tab.
+    /// Focuses or creates the singleton `stream.proxy` tab.
     pub fn open_proxy_tab(&mut self) {
         if let Some(tab) = self.tabs.iter().find(|t| t.kind == TabKind::Proxy) {
             self.active_tab_id = Some(tab.id);
@@ -1619,12 +1679,13 @@ impl FloatSuiteApp {
         }
         let id = self.alloc_tab_id();
         self.tabs
-            .push(TabEntry::new(id, TabKind::Proxy, "Proxy".to_owned(), false));
+            .push(TabEntry::new(id, TabKind::Proxy, "stream.proxy".to_owned(), false));
         self.active_tab_id = Some(id);
     }
 
-    /// Opens a path from the sidebar tree (`.floatsuite/history.flow` -> History, `.http` -> Repeater,
-    /// other files -> plain File editor).
+    /// Opens a path from the sidebar tree (`.floatsuite/history.flow` -> History,
+    /// `.floatsuite/stream.proxy` or `.proxy` -> Proxy stream, `.http` -> Repeater,
+    /// other files -> File / TOML visual editor).
     pub fn open_path(&mut self, path: PathBuf) {
         if self
             .workspace
@@ -1633,6 +1694,19 @@ impl FloatSuiteApp {
         {
             self.tree_selected = Some(path);
             self.open_history_tab();
+            return;
+        }
+        let is_proxy = self
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| ws.stream_proxy_path() == path)
+            || path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("proxy"));
+        if is_proxy {
+            self.tree_selected = Some(path);
+            self.open_proxy_tab();
             return;
         }
         let is_http = path
@@ -2851,22 +2925,31 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Synchronizes the Proxy intercept editor buffers with the front item in `proxy.queue`.
+    /// Selects a specific queued intercepted request by ID and syncs the editor buffer.
+    pub fn select_intercept(&mut self, id: u64) {
+        if self.proxy.queue.iter().any(|r| r.id == id) {
+            self.proxy.selected_id = Some(id);
+            self.sync_proxy_editor();
+        }
+    }
+
+    /// Synchronizes the Proxy intercept editor buffers with the selected item in `proxy.queue`.
     pub fn sync_proxy_editor(&mut self) {
-        let Some(front) = self.proxy.queue.first() else {
+        let Some(selected) = self.proxy.selected_request().cloned() else {
             self.proxy.clear_editor();
             return;
         };
-        if self.proxy.editor_req_id == Some(front.id) {
+        self.proxy.selected_id = Some(selected.id);
+        if self.proxy.editor_req_id == Some(selected.id) {
             return;
         }
-        let req_id = front.id;
+        let req_id = selected.id;
         let target_display = format!(
             "{}://{}:{}",
-            front.target.scheme, front.target.host, front.target.port
+            selected.target.scheme, selected.target.host, selected.target.port
         );
-        let head_text = front.head_text.clone();
-        let body = front.body.clone();
+        let head_text = selected.head_text;
+        let body = selected.body;
         let inline_editable = is_inline_editable_body(&body);
         let unified = match &body {
             RequestBody::Utf8(s) if inline_editable && s.is_empty() => head_text.clone(),
@@ -2888,42 +2971,47 @@ impl FloatSuiteApp {
         self.proxy.editor_dirty = false;
     }
 
-    fn current_intercept_head_and_body(&self) -> Option<(TargetEndpoint, String, RequestBody)> {
-        let front = self.proxy.queue.first()?;
-        if !self.proxy.editor_dirty {
-            return Some((front.target.clone(), front.head_text.clone(), front.body.clone()));
-        }
-        if self.proxy.is_inline_editable() {
-            let (head, body_text) = split_head_and_body_str(&self.proxy.editor_unified);
-            Some((front.target.clone(), head, RequestBody::Utf8(body_text)))
-        } else {
-            Some((
-                front.target.clone(),
+    fn intercept_head_and_body_for(&self, id: u64) -> Option<(TargetEndpoint, String, RequestBody)> {
+        let req = self.proxy.queue.iter().find(|r| r.id == id)?;
+        if self.proxy.editor_req_id == Some(id) && self.proxy.editor_dirty {
+            if self.proxy.is_inline_editable() {
+                let (head, body_text) = split_head_and_body_str(&self.proxy.editor_unified);
+                return Some((req.target.clone(), head, RequestBody::Utf8(body_text)));
+            }
+            return Some((
+                req.target.clone(),
                 self.proxy.editor_head.clone(),
                 self.proxy.editor_body.clone(),
-            ))
+            ));
         }
+        Some((req.target.clone(), req.head_text.clone(), req.body.clone()))
     }
 
-    /// Forwards the front queued intercepted request (preserving binary bodies intact).
-    pub fn forward_front_intercept(&mut self) {
-        let Some(front_id) = self.proxy.queue.first().map(|r| r.id) else {
-            return;
-        };
-        let decision = if !self.proxy.editor_dirty {
-            InterceptDecision::ForwardOriginal
-        } else if let Some((_, head_text, body)) = self.current_intercept_head_and_body() {
-            InterceptDecision::ForwardModified {
-                head_text,
-                body,
-                auto_content_length: self.proxy.auto_content_length,
+    fn current_intercept_head_and_body(&self) -> Option<(TargetEndpoint, String, RequestBody)> {
+        let id = self.proxy.selected_request()?.id;
+        self.intercept_head_and_body_for(id)
+    }
+
+    /// Forwards a specific queued intercepted request (preserving binary bodies intact).
+    pub fn forward_intercept(&mut self, id: u64) {
+        let decision = if self.proxy.editor_req_id == Some(id) && self.proxy.editor_dirty {
+            if let Some((_, head_text, body)) = self.intercept_head_and_body_for(id) {
+                InterceptDecision::ForwardModified {
+                    head_text,
+                    body,
+                    auto_content_length: self.proxy.auto_content_length,
+                }
+            } else {
+                InterceptDecision::ForwardOriginal
             }
         } else {
             InterceptDecision::ForwardOriginal
         };
-        if self.backend.intercept_decide(front_id, decision) {
-            self.proxy.queue.retain(|r| r.id != front_id);
-            self.proxy.clear_editor();
+        if self.backend.intercept_decide(id, decision) {
+            self.proxy.queue.retain(|r| r.id != id);
+            if self.proxy.selected_id == Some(id) || self.proxy.editor_req_id == Some(id) {
+                self.proxy.clear_editor();
+            }
             self.sync_proxy_editor();
             self.status_message = Some("已放行拦截请求".to_owned());
         } else {
@@ -2931,18 +3019,31 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Drops the front queued intercepted request and aborts its connection.
-    pub fn drop_front_intercept(&mut self) {
-        let Some(front_id) = self.proxy.queue.first().map(|r| r.id) else {
-            return;
-        };
-        if self.backend.intercept_decide(front_id, InterceptDecision::Drop) {
-            self.proxy.queue.retain(|r| r.id != front_id);
-            self.proxy.clear_editor();
+    /// Forwards the currently selected (or front) queued intercepted request.
+    pub fn forward_front_intercept(&mut self) {
+        if let Some(id) = self.proxy.selected_request().map(|r| r.id) {
+            self.forward_intercept(id);
+        }
+    }
+
+    /// Drops a specific queued intercepted request and aborts its connection.
+    pub fn drop_intercept(&mut self, id: u64) {
+        if self.backend.intercept_decide(id, InterceptDecision::Drop) {
+            self.proxy.queue.retain(|r| r.id != id);
+            if self.proxy.selected_id == Some(id) || self.proxy.editor_req_id == Some(id) {
+                self.proxy.clear_editor();
+            }
             self.sync_proxy_editor();
             self.status_message = Some("已丢弃拦截请求".to_owned());
         } else {
             self.status_message = Some("丢弃失败：未找到待处理请求".to_owned());
+        }
+    }
+
+    /// Drops the currently selected (or front) queued intercepted request.
+    pub fn drop_front_intercept(&mut self) {
+        if let Some(id) = self.proxy.selected_request().map(|r| r.id) {
+            self.drop_intercept(id);
         }
     }
 
@@ -2957,7 +3058,33 @@ impl FloatSuiteApp {
         self.status_message = Some("已放行全部拦截请求".to_owned());
     }
 
-    /// Sends the front intercepted request (reflecting unsaved header/body edits) to a new Repeater `.http` file.
+    /// Drops all queued intercepted requests in FIFO order.
+    pub fn drop_all_intercept(&mut self) {
+        if self.proxy.queue.is_empty() {
+            return;
+        }
+        self.backend.intercept_drop_all();
+        self.proxy.queue.clear();
+        self.proxy.clear_editor();
+        self.status_message = Some("已丢弃全部拦截请求".to_owned());
+    }
+
+    /// Sends a specific queued intercepted request to a new Repeater `.http` file.
+    pub fn send_intercept_id_to_repeater(&mut self, id: u64) {
+        let Some((target, head_text, body)) = self.intercept_head_and_body_for(id) else {
+            return;
+        };
+        let doc = HttpFileDoc {
+            target,
+            auto_content_length: self.proxy.auto_content_length,
+            head_text,
+            body,
+        };
+        self.create_and_open_repeater_doc(doc);
+    }
+
+    /// Sends the currently selected intercepted request (reflecting unsaved header/body edits)
+    /// to a new Repeater `.http` file.
     pub fn send_intercept_to_repeater(&mut self) {
         let Some((target, head_text, body)) = self.current_intercept_head_and_body() else {
             return;
@@ -2969,6 +3096,49 @@ impl FloatSuiteApp {
             body,
         };
         self.create_and_open_repeater_doc(doc);
+    }
+
+    /// Builds a `curl` command for a queued intercepted request by ID.
+    pub fn build_intercept_curl(&self, id: u64) -> Option<String> {
+        let (target, head_text, body) = self.intercept_head_and_body_for(id)?;
+        let mut lines = head_text.lines();
+        let req_line = lines.next().unwrap_or("GET / HTTP/1.1");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET");
+        let path = parts.next().unwrap_or("/");
+        let default_port = if target.scheme.eq_ignore_ascii_case("https") {
+            443
+        } else {
+            80
+        };
+        let url = if target.port == default_port {
+            format!("{}://{}{}", target.scheme, target.host, path)
+        } else {
+            format!("{}://{}:{}{}", target.scheme, target.host, target.port, path)
+        };
+        let mut cmd = format!("curl -X {method} '{}'", url.replace('\'', "'\\''"));
+        for header in lines {
+            let trimmed = header.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((name, _)) = trimmed.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-length")
+            {
+                continue;
+            }
+            cmd.push_str(&format!(" -H '{}'", trimmed.replace('\'', "'\\''")));
+        }
+        match body {
+            RequestBody::Utf8(ref s) if !s.is_empty() => {
+                cmd.push_str(&format!(" --data-raw '{}'", s.replace('\'', "'\\''")));
+            }
+            RequestBody::RawBytes(ref b) if !b.is_empty() => {
+                cmd.push_str(&format!(" --data-binary '<{} raw bytes>'", b.len()));
+            }
+            _ => {}
+        }
+        Some(cmd)
     }
 
     /// Refreshes the History query from current filter controls (`method_filter`, `status_filter`, etc.).

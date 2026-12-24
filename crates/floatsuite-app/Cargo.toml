@@ -12,7 +12,9 @@ floatsuite-core = { path = "../floatsuite-core" }
 floatsuite-plugin = { path = "../floatsuite-plugin" }
 floatsuite-proxy = { path = "../floatsuite-proxy" }
 floatsuite-terminal = { path = "../floatsuite-terminal" }
+serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+toml.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard.workspace = true

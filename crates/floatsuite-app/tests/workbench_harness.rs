@@ -394,7 +394,7 @@ fn proxy_intercept_queue_forward_drop_and_binary_split_protection() {
     pump_until(&mut h, Duration::from_secs(5), |h| {
         h.app.proxy.queue.len() == 1
     });
-    assert!(h.find(Role::Button, "Proxy •1").is_some());
+    assert!(h.find(Role::Button, "stream.proxy •1").is_some());
     assert!(h.find(Role::MultilineTextInput, "拦截请求报文").is_some());
 
     let host_line = format!("Host: 127.0.0.1:{mock_port}");
@@ -416,8 +416,8 @@ fn proxy_intercept_queue_forward_drop_and_binary_split_protection() {
     pump_until(&mut h, Duration::from_secs(5), |h| {
         h.app.proxy.queue.is_empty()
     });
-    assert!(h.find(Role::Button, "Proxy •1").is_none());
-    assert!(h.find(Role::Label, "队列: 0").is_some());
+    assert!(h.find(Role::Button, "stream.proxy •1").is_none());
+    assert!(h.find(Role::Button, "stream.proxy").is_some());
 
     let req1_bytes = recorded.lock().expect("lock")[0].clone();
     let req1_str = String::from_utf8_lossy(&req1_bytes);
@@ -1259,14 +1259,17 @@ fn capture_visual_screenshots() {
         h.app.history.rows.len() == 5
     });
 
-    // Open Proxy tab (with 1 queued intercepted request) & Repeater tab so tab bar shows all tabs
+    // Open stream.proxy tab (with 3 realistic queued intercepted requests matching Burp view)
     h.app.open_proxy_tab();
     h.app.proxy.running = true;
     h.app.proxy.bound_addr = Some("127.0.0.1:8080".to_owned());
     h.app.proxy.intercept_enabled = true;
-    let intercept_wire = b"POST /v1/orders HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer tok_live_98a7c\r\nContent-Type: application/json\r\n\r\n{\"sku\":\"FS-PRO\",\"qty\":2}".to_vec();
+    let intercept_wire_1 = b"POST /v1/orders HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer tok_live_98a7c\r\nContent-Type: application/json\r\n\r\n{\"sku\":\"FS-PRO\",\"qty\":2}".to_vec();
+    let intercept_wire_2 = b"GET /v1/users/me?expand=roles HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer tok_live_98a7c\r\nAccept: application/json\r\n\r\n".to_vec();
+    let intercept_wire_3 = b"DELETE /v1/sessions/99 HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer tok_live_98a7c\r\n\r\n".to_vec();
     h.app.proxy.queue.push(InterceptedRequest {
         id: 1,
+        received_at_ms: 1_700_039_880_000,
         target: TargetEndpoint {
             scheme: "https".to_owned(),
             host: "api.example.com".to_owned(),
@@ -1275,7 +1278,33 @@ fn capture_visual_screenshots() {
         head_text: "POST /v1/orders HTTP/1.1\nHost: api.example.com\nAuthorization: Bearer tok_live_98a7c\nContent-Type: application/json".to_owned(),
         body: RequestBody::Utf8("{\"sku\":\"FS-PRO\",\"qty\":2}".to_owned()),
         was_chunked: false,
-        original_wire: intercept_wire,
+        original_wire: intercept_wire_1,
+    });
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 2,
+        received_at_ms: 1_700_039_882_000,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "api.example.com".to_owned(),
+            port: 443,
+        },
+        head_text: "GET /v1/users/me?expand=roles HTTP/1.1\nHost: api.example.com\nAuthorization: Bearer tok_live_98a7c\nAccept: application/json".to_owned(),
+        body: RequestBody::Utf8(String::new()),
+        was_chunked: false,
+        original_wire: intercept_wire_2,
+    });
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 3,
+        received_at_ms: 1_700_039_885_000,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "api.example.com".to_owned(),
+            port: 443,
+        },
+        head_text: "DELETE /v1/sessions/99 HTTP/1.1\nHost: api.example.com\nAuthorization: Bearer tok_live_98a7c".to_owned(),
+        body: RequestBody::Utf8(String::new()),
+        was_chunked: false,
+        original_wire: intercept_wire_3,
     });
     h.app.sync_proxy_editor();
 
@@ -1336,9 +1365,17 @@ fn capture_visual_screenshots() {
     h.frame();
     save_harness_png(&h, &out_dir.join("repeater_light.png"));
 
-    // 3.5) Code Editor (Light) — hide bottom terminal and open proxy.toml to match Winc screenshot
+    // 3.5) Visual TOML Editor + Source Code Editor + Burp-style stream.proxy (Light)
     h.click(Role::Button, "切换底部终端");
+    h.click(Role::Button, "stream.proxy •3");
+    h.frame();
+    save_harness_png(&h, &out_dir.join("proxy_stream_light.png"));
+
     h.click(Role::TreeItem, "proxy.toml");
+    h.frame();
+    save_harness_png(&h, &out_dir.join("toml_visual_light.png"));
+
+    h.click(Role::Button, "TOML 源码模式");
     h.frame();
     // Place caret on line 2 so current-line highlight + active gutter number + Ln:Col are visible
     h.click(Role::MultilineTextInput, "文件内容 proxy.toml");
@@ -1354,7 +1391,7 @@ fn capture_visual_screenshots() {
     assert!(h.ctx.theme().is_dark(), "theme toggle must switch to dark theme");
 
     // 4) Proxy Intercept (Dark)
-    h.click(Role::Button, "Proxy •1");
+    h.click(Role::Button, "stream.proxy •3");
     h.frame();
     save_harness_png(&h, &out_dir.join("proxy_dark.png"));
 
@@ -2028,8 +2065,9 @@ fn sidebar_single_click_expands_folder_shift_multi_select_and_config_hot_reload(
     assert_eq!(h.app.history.rows.len(), 1);
     assert_eq!(h.app.history.rows[0].path, "/one");
 
-    // 4) In-app edit & save of `.floatsuite/config/proxy.toml` hot-reloads proxy settings live.
-    h.double_click(Role::TreeItem, "proxy.toml");
+    // 4) In-app edit & save of `.floatsuite/config/proxy.toml` (in Source mode) hot-reloads proxy settings live.
+    h.click(Role::TreeItem, "proxy.toml");
+    h.click(Role::Button, "TOML 源码模式");
     assert!(h.find(Role::MultilineTextInput, "文件内容 proxy.toml").is_some());
     replace_multiline_text(
         &mut h,
@@ -2151,8 +2189,9 @@ fn winc_code_editor_editing_auto_indent_tab_undo_redo_and_status_bar() {
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) Single-click opens `.mise.toml` in frameless Winc code editor and shows status bar metadata.
+    // 1) Single-click opens `.mise.toml`; switching to Source mode exposes frameless Winc code editor.
     h.click(Role::TreeItem, ".mise.toml");
+    h.click(Role::Button, "TOML 源码模式");
     let editor = h.get(Role::MultilineTextInput, "文件内容 .mise.toml");
     let rect = editor.rect();
     assert!(h.find(Role::Label, "TOML").is_some());
@@ -2256,4 +2295,123 @@ fn winc_code_editor_editing_auto_indent_tab_undo_redo_and_status_bar() {
     h.frame();
     assert_eq!(h.app.files.get(&fid).expect("file").scroll_x, 0.0);
     assert_eq!(h.app.files.get(&fid).expect("file").scroll_y, 0.0);
+}
+
+#[test]
+fn stream_proxy_file_opens_burp_queue_table_and_right_click_sends_to_repeater() {
+    use floatsuite_core::http_wire::{RequestBody, TargetEndpoint};
+    use floatsuite_proxy::InterceptedRequest;
+
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) `.floatsuite/stream.proxy` is auto-created and visible in the `.floatsuite` tree.
+    assert!(dir.path().join(".floatsuite/stream.proxy").is_file());
+    assert!(h.find(Role::TreeItem, "stream.proxy").is_some());
+
+    // 2) Single-clicking `stream.proxy` opens the Burp-style Proxy stream tab.
+    h.click(Role::TreeItem, "stream.proxy");
+    assert!(h.find(Role::Button, "stream.proxy").is_some());
+
+    // 3) Populate 2 queued intercepted requests, select the 2nd row, verify editor switches,
+    //    then right-click the 2nd row -> "发送到 Repeater" creates a `.http` Repeater tab.
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 101,
+        received_at_ms: 1_700_039_880_000,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "first.example.com".to_owned(),
+            port: 443,
+        },
+        head_text: "GET /first HTTP/1.1\nHost: first.example.com".to_owned(),
+        body: RequestBody::Utf8(String::new()),
+        was_chunked: false,
+        original_wire: b"GET /first HTTP/1.1\r\nHost: first.example.com\r\n\r\n".to_vec(),
+    });
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 102,
+        received_at_ms: 1_700_039_885_000,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "second.example.com".to_owned(),
+            port: 443,
+        },
+        head_text: "POST /second HTTP/1.1\nHost: second.example.com".to_owned(),
+        body: RequestBody::Utf8("{\"ok\":true}".to_owned()),
+        was_chunked: false,
+        original_wire:
+            b"POST /second HTTP/1.1\r\nHost: second.example.com\r\n\r\n{\"ok\":true}".to_vec(),
+    });
+    h.app.sync_proxy_editor();
+    h.frame();
+
+    assert!(h.find(Role::Label, "https://first.example.com/first").is_some());
+    assert!(h.find(Role::Label, "https://second.example.com/second").is_some());
+
+    h.click(Role::Label, "https://second.example.com/second");
+    assert_eq!(h.app.proxy.selected_id, Some(102));
+    assert!(h.app.proxy.editor_unified.contains("POST /second HTTP/1.1"));
+
+    // Right-click 2nd row -> Send to Repeater
+    h.secondary_click(Role::Label, "https://second.example.com/second");
+    h.click(Role::MenuItem, "发送到 Repeater");
+    assert_eq!(h.app.repeaters.len(), 1);
+    let rep = h.app.repeaters.values().next().expect("repeater created");
+    assert_eq!(rep.host, "second.example.com");
+    assert!(rep.raw_editor.contains("{\"ok\":true}"));
+}
+
+#[test]
+fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_reload() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    fs::write(
+        dir.path().join(".mise.toml"),
+        "[tools]\nrust = \"1.97.1\"\n",
+    )
+    .expect("write .mise.toml");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) `.floatsuite/config/proxy.toml` opens in Visual mode by default.
+    h.click(Role::TreeItem, "proxy.toml");
+    assert!(h.find(Role::TextInput, "TOML listen_addr").is_some());
+    assert!(h.find(Role::Switch, "TOML intercept_on_start").is_some());
+    assert!(h.find(Role::Switch, "TOML strict_upstream_tls").is_some());
+
+    // Toggle switches visually -> marks dirty, updates TOML content, and Save hot-reloads proxy state.
+    h.click(Role::Switch, "TOML intercept_on_start");
+    h.click(Role::Switch, "TOML strict_upstream_tls");
+    h.click(Role::Button, "保存 proxy.toml");
+    assert!(h.app.proxy.intercept_enabled);
+    assert!(h.app.proxy.strict_upstream_tls);
+    let saved_proxy =
+        fs::read_to_string(dir.path().join(".floatsuite/config/proxy.toml")).expect("read proxy.toml");
+    assert!(saved_proxy.contains("intercept_on_start = true"));
+    assert!(saved_proxy.contains("strict_upstream_tls = true"));
+
+    // Switching to Source mode shows the live synchronized TOML text.
+    h.click(Role::Button, "TOML 源码模式");
+    assert!(h.find(Role::MultilineTextInput, "文件内容 proxy.toml").is_some());
+
+    // 2) Generic project `.mise.toml` also opens in Visual mode with `[tools]` section & Add Key support.
+    h.click(Role::TreeItem, ".mise.toml");
+    assert!(h.find(Role::Label, "[tools]").is_some());
+    assert!(h.find(Role::TextInput, "TOML tools.rust").is_some());
+
+    // Add a new top-level boolean key visually and verify live TOML sync + save.
+    h.click(Role::TextInput, "新增 TOML 键名");
+    h.type_text("enabled");
+    h.click(Role::TextInput, "新增 TOML 值");
+    h.type_text("true");
+    h.click(Role::Button, "添加 TOML 配置项");
+    h.click(Role::Button, "保存 .mise.toml");
+    let saved_mise = fs::read_to_string(dir.path().join(".mise.toml")).expect("read .mise.toml");
+    assert!(saved_mise.contains("enabled = true"));
+    assert!(saved_mise.contains("rust = \"1.97.1\""));
 }

@@ -1241,8 +1241,10 @@ dependencies = [
  "floatsuite-terminal",
  "objc2 0.6.5",
  "rfd",
+ "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "windows-sys 0.59.0",
 ]
 

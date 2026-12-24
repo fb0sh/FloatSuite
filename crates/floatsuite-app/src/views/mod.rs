@@ -8,6 +8,7 @@ pub mod repeater;
 pub mod sidebar;
 pub mod syntax;
 pub mod terminal;
+pub mod toml_editor;
 
 use std::path::PathBuf;
 

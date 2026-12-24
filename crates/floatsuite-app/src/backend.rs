@@ -602,6 +602,13 @@ impl BackendBridge {
         }
     }
 
+    /// Drops all queued intercepted requests in FIFO order.
+    pub fn intercept_drop_all(&self) {
+        if let Some(ctrl) = &self.proxy_intercept {
+            ctrl.drop_all();
+        }
+    }
+
     /// Dispatches a cancellable History summary query on the background blocking pool.
     pub fn query_history(&mut self, filter: HistoryFilter) -> u64 {
         self.history_cancel.store(true, Ordering::Release);

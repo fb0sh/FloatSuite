@@ -22,6 +22,7 @@ const PLUGINS_CONFIG_FILENAME: &str = "plugins.toml";
 const WORKBENCH_CONFIG_FILENAME: &str = "workbench.toml";
 const HISTORY_DB_FILENAME: &str = "history.flow";
 const LEGACY_HISTORY_DB_FILENAME: &str = "history.db";
+const STREAM_PROXY_FILENAME: &str = "stream.proxy";
 const REPEATER_DIR: &str = "repeater";
 const PLUGINS_DIR: &str = "plugins";
 const RECENT_FILENAME: &str = "recent.json";
@@ -223,6 +224,14 @@ impl Workspace {
         let workbench: WorkbenchFileConfig = read_or_create_toml(&workbench_path)?;
         let config = WorkspaceConfig::from_parts(proxy, plugins, workbench);
 
+        let stream_proxy_path = meta_dir.join(STREAM_PROXY_FILENAME);
+        if !stream_proxy_path.exists() {
+            let _ = atomic_write(
+                &stream_proxy_path,
+                b"# FloatSuite Proxy Intercept Stream\n",
+            );
+        }
+
         let name = root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -270,6 +279,11 @@ impl Workspace {
     /// Returns the path to `<root>/.floatsuite/history.flow`.
     pub fn history_db_path(&self) -> PathBuf {
         self.floatsuite_dir().join(HISTORY_DB_FILENAME)
+    }
+
+    /// Returns the path to `<root>/.floatsuite/stream.proxy`.
+    pub fn stream_proxy_path(&self) -> PathBuf {
+        self.floatsuite_dir().join(STREAM_PROXY_FILENAME)
     }
 
     /// Reloads all modular config files under `<root>/.floatsuite/config/*.toml` without mutating
@@ -506,7 +520,11 @@ impl Workspace {
     pub fn copy_entry(&self, src: &Path, dest_dir: &Path) -> Result<PathBuf, WorkspaceError> {
         self.ensure_within_workspace(src)?;
         self.ensure_within_workspace(dest_dir)?;
-        if src == self.root || src == self.floatsuite_dir() || src == self.history_db_path() {
+        if src == self.root
+            || src == self.floatsuite_dir()
+            || src == self.history_db_path()
+            || src == self.stream_proxy_path()
+        {
             return Err(WorkspaceError::ProtectedPath(src.to_path_buf()));
         }
         if !dest_dir.is_dir() {
@@ -621,12 +639,13 @@ impl Workspace {
         Ok(dest)
     }
 
-    /// Returns whether `path` is a protected workspace metadata item (`.floatsuite`, `.floatsuite/config`, or `history.flow`).
+    /// Returns whether `path` is a protected workspace metadata item (`.floatsuite`, `.floatsuite/config`, `history.flow`, or `stream.proxy`).
     pub fn is_protected_path(&self, path: &Path) -> bool {
         path == self.root
             || path == self.floatsuite_dir()
             || path == self.config_dir()
             || path == self.history_db_path()
+            || path == self.stream_proxy_path()
     }
 
     fn ensure_within_workspace(&self, path: &Path) -> Result<(), WorkspaceError> {
@@ -1086,7 +1105,7 @@ mod tests {
             .iter()
             .map(|n| n.name.as_str())
             .collect();
-        assert_eq!(meta_names, vec!["config", "plugins", "repeater"]);
+        assert_eq!(meta_names, vec!["config", "plugins", "repeater", "stream.proxy"]);
         let cfg_names: Vec<&str> = fs_tree[0].children[0]
             .children
             .iter()
@@ -1130,6 +1149,7 @@ mod tests {
                 CONFIG_DIR.to_string(),
                 PLUGINS_DIR.to_string(),
                 REPEATER_DIR.to_string(),
+                STREAM_PROXY_FILENAME.to_string(),
             ]
         );
         let mut cfg_entries: Vec<String> = std::fs::read_dir(reopened.config_dir())

@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::Sender;
 use floatsuite_core::http_wire::{RequestBody, TargetEndpoint};
@@ -15,6 +16,7 @@ use crate::ProxyEvent;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterceptedRequest {
     pub id: u64,
+    pub received_at_ms: i64,
     pub target: TargetEndpoint,
     pub head_text: String,
     pub body: RequestBody,
@@ -166,6 +168,21 @@ impl InterceptController {
         }
     }
 
+    /// Drops all currently queued requests in FIFO order without changing the enabled state.
+    pub fn drop_all(&self) {
+        let flushed = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.drain_all_locked(&mut state)
+        };
+
+        if !flushed.is_empty() {
+            for tx in flushed {
+                let _ = tx.send(InterceptDecision::Drop);
+            }
+            (self.inner.wake)();
+        }
+    }
+
     /// Returns queued request IDs in FIFO order.
     pub fn pending_ids(&self) -> Vec<u64> {
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -191,8 +208,13 @@ impl InterceptController {
             state.order.push_back(id);
             state.pending.insert(id, tx);
 
+            let received_at_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
             let req = InterceptedRequest {
                 id,
+                received_at_ms,
                 target,
                 head_text,
                 body,

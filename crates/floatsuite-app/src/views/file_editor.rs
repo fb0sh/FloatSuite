@@ -26,7 +26,8 @@ const SCROLLBAR_TRACK_W: f32 = 12.0;
 const FALLBACK_CHAR_W: f32 = 7.8;
 const MAX_UNDO_HISTORY: usize = 200;
 
-/// Renders a Winc-style code/text file editor, returning `(Option<new_dirty>, save_clicked)`.
+/// Renders a Winc-style code/text file editor (or dual-mode visual/source editor for `.toml`),
+/// returning `(Option<new_dirty>, save_clicked)`.
 pub fn show_file_editor(
     file: &mut FileTabState,
     title: &str,
@@ -34,8 +35,6 @@ pub fn show_file_editor(
     ui: &mut Ui<'_>,
 ) -> (Option<bool>, bool) {
     let t = ui.theme();
-    let is_dark = t.is_dark();
-
     if file.load_failed {
         let msg = file
             .error
@@ -48,6 +47,23 @@ pub fn show_file_editor(
         });
         return (None, false);
     }
+
+    if file.is_toml() {
+        return super::toml_editor::show_toml_editor(file, title, clipboard, ui);
+    }
+
+    show_code_canvas(file, title, clipboard, ui)
+}
+
+/// Renders the Winc-style frameless syntax-highlighted code canvas directly.
+pub(crate) fn show_code_canvas(
+    file: &mut FileTabState,
+    title: &str,
+    clipboard: &Clipboard,
+    ui: &mut Ui<'_>,
+) -> (Option<bool>, bool) {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
 
     file.clamp_offsets();
     let lang = SyntaxLang::from_path(&file.path);
