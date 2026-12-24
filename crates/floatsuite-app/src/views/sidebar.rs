@@ -12,7 +12,8 @@ use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
 use crate::state::{CaExportFormat, FloatSuiteApp, SidebarModal, SidebarMode, TabKind};
 use crate::views::{
-    TopBarChrome, card_border, path_name_cow, sidebar_bg, with_chrome_icons, with_top_chrome_icons,
+    CARD_RADIUS, TopBarChrome, card_border, card_shadow, path_name_cow, sidebar_bg,
+    with_chrome_icons, with_top_chrome_icons,
 };
 
 /// Drag-and-drop payload representing a workspace file or directory being dragged from the sidebar.
@@ -57,6 +58,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let t = ui.theme();
     let is_dark = t.is_dark();
     let border = card_border(is_dark);
+    let shadow = card_shadow(is_dark);
     let sb_bg = sidebar_bg(is_dark);
     let mut action: Option<SidebarAction> = None;
 
@@ -106,8 +108,9 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     ui.column()
         .fill()
         .bg(sb_bg)
-        .border(1.0, border)
-        .rounded(10)
+        .rounded(CARD_RADIUS)
+        .shadow(3.0, 0.5, shadow)
+        .when(is_dark, |c| c.border(1.0, border))
         .overflow_hidden()
         .children(|ui| {
             // Top bar: macOS traffic lights aligned + collapse icon + Winc pill mode switcher

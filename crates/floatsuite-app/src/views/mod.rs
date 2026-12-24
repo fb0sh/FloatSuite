@@ -37,7 +37,21 @@ pub(crate) fn sidebar_bg(is_dark: bool) -> Color {
     }
 }
 
-/// Delicate floating-card border color matching Winc.
+/// Concentric floating-card corner radius (`12pt` on macOS to track Tahoe's outer window curve
+/// smoothly across the `5pt` shell margin; `10pt` on Linux/Windows).
+pub(crate) const CARD_RADIUS: f32 = if cfg!(target_os = "macos") { 12.0 } else { 10.0 };
+
+/// Soft elevation shadow matching Winc's borderless floating paper cards in light mode.
+pub(crate) fn card_shadow(is_dark: bool) -> Color {
+    if is_dark {
+        Color::hex(0x000000).alpha(0.28)
+    } else {
+        Color::hex(0x0f172a).alpha(0.055)
+    }
+}
+
+/// Delicate floating-card border color (used only in dark mode; light mode uses Winc's borderless
+/// elevated paper sheet + whisper-soft ambient shadow).
 pub(crate) fn card_border(is_dark: bool) -> Color {
     if is_dark {
         Color::hex(0x2a303d)
@@ -119,19 +133,15 @@ pub struct TopBarChrome {
 
 fn chrome_from_traffic_lights(m: crate::macos_titlebar::TrafficLightMetrics) -> TopBarChrome {
     const SHELL_PAD: f32 = 5.0;
-    const CARD_BORDER: f32 = 1.0;
-    const CARD_ORIGIN: f32 = SHELL_PAD + CARD_BORDER;
-    let height = ((m.center_y - CARD_ORIGIN) * 2.0).clamp(36.0, 44.0);
+    let height = ((m.center_y - SHELL_PAD) * 2.0).clamp(36.0, 44.0);
     // Align `[◧]` glyph at x ≈ 96pt (17pt past green dot right edge), matching Winc.
     // For a 28×28 button with a 16pt icon, internal left inset is 6pt -> button left = right_x + 11pt.
-    let left_pad = (m.right_x - CARD_ORIGIN + 11.0).max(10.0);
+    let left_pad = (m.right_x - SHELL_PAD + 11.0).max(10.0);
     TopBarChrome { height, left_pad }
 }
 
 fn compute_top_bar_chrome(ui: &Ui<'_>) -> TopBarChrome {
     const SHELL_PAD: f32 = 5.0;
-    const CARD_BORDER: f32 = 1.0;
-    const CARD_ORIGIN: f32 = SHELL_PAD + CARD_BORDER;
 
     if let Some(m) = crate::macos_titlebar::sync_macos_titlebar(ui) {
         chrome_from_traffic_lights(m)
@@ -139,7 +149,7 @@ fn compute_top_bar_chrome(ui: &Ui<'_>) -> TopBarChrome {
         let insets = ui.title_bar_insets();
         if insets.left > 0.0 {
             let approx_green_right = (insets.left + 56.0) * 0.5;
-            let left_pad = (approx_green_right - CARD_ORIGIN + 11.0).max(10.0);
+            let left_pad = (approx_green_right - SHELL_PAD + 11.0).max(10.0);
             TopBarChrome {
                 height: 38.0,
                 left_pad,
@@ -347,7 +357,9 @@ fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
 fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) {
     let t = ui.theme();
-    let border = card_border(t.is_dark());
+    let is_dark = t.is_dark();
+    let border = card_border(is_dark);
+    let shadow = card_shadow(is_dark);
     let has_tabs = !app.tabs.is_empty();
     let mut dropped_to_open: Option<PathBuf> = None;
 
@@ -355,8 +367,9 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
         .column()
         .fill()
         .bg(t.background)
-        .border(1.0, border)
-        .rounded(10)
+        .rounded(CARD_RADIUS)
+        .shadow(3.0, 0.5, shadow)
+        .when(is_dark, |c| c.border(1.0, border))
         .overflow_hidden()
         .children_with_response(|ui| {
             show_tab_bar(app, chrome, ui);
@@ -1010,7 +1023,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     // Seamless Winc footer sitting directly on the outer shell tray (no harsh divider line)
     ui.row()
         .w_fill()
-        .h(28)
+        .h(25)
         .px(12)
         .gap(8)
         .items_center()
@@ -1234,8 +1247,8 @@ mod tests {
             right_x: 79.0,
             center_y: 24.5,
         });
-        assert!((chrome.height - 37.0).abs() < 0.01);
-        // CARD_ORIGIN (6.0) + left_pad (84.0) + 28pt button icon inset (6.0) = 96.0pt (matches Winc)
-        assert!((chrome.left_pad - 84.0).abs() < 0.01);
+        assert!((chrome.height - 39.0).abs() < 0.01);
+        // SHELL_PAD (5.0) + left_pad (85.0) + 28pt button icon inset (6.0) = 96.0pt (matches Winc)
+        assert!((chrome.left_pad - 85.0).abs() < 0.01);
     }
 }

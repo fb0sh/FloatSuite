@@ -408,7 +408,7 @@ fn show_inspector(
 ) {
     let t = ui.theme();
     let Some(detail) = app.history.selected_detail.as_ref() else {
-        ui.column().fill().center().bg(t.surface).children(|ui| {
+        ui.column().fill().center().bg(t.background).children(|ui| {
             if app.history.selected_id.is_some() {
                 ui.text("正在加载报文...").text_sm().muted();
             } else {

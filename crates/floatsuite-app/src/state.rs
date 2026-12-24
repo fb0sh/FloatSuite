@@ -623,12 +623,12 @@ pub fn build_theme(mode: ThemeMode) -> Theme {
                 .with_accent(Color::hex(0x3b63f6))
                 .with_font_size(13.0)
                 .with_radius(6.0);
-            t.background = Color::hex(0xffffff);
+            t.background = Color::hex(0xfbfbfc);
             t.foreground = Color::hex(0x1f2329);
-            t.surface = Color::hex(0xf8f9fb);
+            t.surface = Color::hex(0xf5f6f9);
             t.muted = Color::hex(0xeff1f5);
             t.muted_foreground = Color::hex(0x646d7a);
-            t.border = Color::hex(0xe5e8ef);
+            t.border = Color::hex(0xeceff4);
             t.border_strong = Color::hex(0xdce1ea);
             t.secondary = Color::hex(0xeff1f5);
             t.font_size = 13.0;
