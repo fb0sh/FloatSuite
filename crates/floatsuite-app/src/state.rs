@@ -30,6 +30,16 @@ use crate::clipboard::Clipboard;
 use crate::file_dialog::{DialogPurpose, FileDialogChannel};
 use crate::views;
 
+/// Default sidebar width in logical pixels (also restored by double-clicking the splitter).
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 240.0;
+
+/// Active drag session for the Winc-style sidebar/right-pane splitter.
+#[derive(Debug, Clone, Copy)]
+pub struct SidebarDrag {
+    pub start_x: f32,
+    pub start_width: f32,
+}
+
 /// Active mode of the left sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarMode {
@@ -728,6 +738,7 @@ pub struct FloatSuiteApp {
     pub recent_workspaces: Vec<PathBuf>,
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
+    pub sidebar_drag: Option<SidebarDrag>,
     pub sidebar_mode: SidebarMode,
     pub tabs: Vec<TabEntry>,
     pub active_tab_id: Option<u64>,
@@ -835,7 +846,8 @@ impl FloatSuiteApp {
             pending_delete_path: None,
             recent_workspaces: Vec::new(),
             sidebar_visible: true,
-            sidebar_width: 232.0,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            sidebar_drag: None,
             sidebar_mode: SidebarMode::Files,
             tabs: Vec::new(),
             active_tab_id: None,

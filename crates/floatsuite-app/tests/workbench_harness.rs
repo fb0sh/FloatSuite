@@ -1862,3 +1862,64 @@ fn file_first_double_click_open_closable_history_flow_and_all_tabs_pin_rename() 
     assert_eq!(h.app.tabs.len(), 1);
     assert_eq!(h.app.tabs[0].title, "主站流量");
 }
+
+#[test]
+fn sidebar_splitter_matches_winc_drag_double_click_reset_and_drag_collapse() {
+    use cpui::CursorIcon;
+    use floatsuite_app::state::DEFAULT_SIDEBAR_WIDTH;
+
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) Hovering the 6px splitter gap shows horizontal resize cursor.
+    let splitter = h.get(Role::Splitter, "侧栏宽度分隔条");
+    let rect = splitter.rect();
+    let start = splitter.center();
+    assert!((rect.w - 6.0).abs() < 0.5, "expected 6px Winc island gap, got {}", rect.w);
+    let hover_out = h.move_to(start);
+    assert_eq!(hover_out.cursor, CursorIcon::ResizeHorizontal);
+
+    // 2) Dragging right widens past 380px dynamically (preserving >=320px right pane).
+    h.drag_at(start, (start.0 + 220.0, start.1));
+    assert!(
+        (h.app.sidebar_width - (DEFAULT_SIDEBAR_WIDTH + 220.0)).abs() <= 1.0,
+        "expected widened sidebar (~{}), got {}",
+        DEFAULT_SIDEBAR_WIDTH + 220.0,
+        h.app.sidebar_width
+    );
+
+    // 3) Double-clicking the splitter resets width back to DEFAULT_SIDEBAR_WIDTH.
+    h.double_click(Role::Splitter, "侧栏宽度分隔条");
+    assert_eq!(h.app.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
+
+    // 4) Dragging left below min_w / 2 auto-collapses while preserving pre-drag width,
+    //    and dragging back right in the same unbroken drag reopens it.
+    let start2 = h.get(Role::Splitter, "侧栏宽度分隔条").center();
+    let pre_drag_w = h.app.sidebar_width;
+    h.press_at(start2);
+    let collapse_out = h.move_to((20.0, start2.1));
+    assert_eq!(collapse_out.cursor, CursorIcon::ResizeHorizontal);
+    assert!(!h.app.sidebar_visible, "dragging past min/2 must auto-collapse sidebar");
+    assert_eq!(
+        h.app.sidebar_width, pre_drag_w,
+        "auto-collapse must restore pre-drag width for later reopen"
+    );
+
+    // Dragging back right past min/2 in the same hold reopens smoothly.
+    h.move_to((start2.0 + 40.0, start2.1));
+    assert!(h.app.sidebar_visible, "dragging back past min/2 must reopen sidebar");
+    assert!((h.app.sidebar_width - (pre_drag_w + 40.0)).abs() <= 1.0);
+    h.release_at((start2.0 + 40.0, start2.1));
+    assert!(h.app.sidebar_drag.is_none());
+
+    // 5) Dragging to collapse and releasing leaves sidebar collapsed with pre-drag width preserved.
+    let start3 = h.get(Role::Splitter, "侧栏宽度分隔条").center();
+    let pre_drag_w3 = h.app.sidebar_width;
+    h.drag_at(start3, (10.0, start3.1));
+    assert!(!h.app.sidebar_visible);
+    assert_eq!(h.app.sidebar_width, pre_drag_w3);
+    assert!(h.app.sidebar_drag.is_none());
+}

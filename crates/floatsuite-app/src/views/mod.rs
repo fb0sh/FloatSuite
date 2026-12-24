@@ -10,14 +10,40 @@ pub mod terminal;
 
 use std::path::PathBuf;
 
-use cpui::{Align, Color, FileDialog, IconName, Motion, Side, Tone, Ui};
+use cpui::accesskit::Role;
+use cpui::{Align, Color, CursorIcon, FileDialog, IconName, Motion, Side, Sizing, Tone, Ui};
 
 use crate::actions::{Cmd, KeymapPreset, build_keymap_for, cmd_shortcut_label};
 use crate::file_dialog::{self, DialogPurpose};
-use crate::state::{CaExportFormat, FloatSuiteApp, TabKind, ThemeMode, build_theme};
+use crate::state::{
+    CaExportFormat, DEFAULT_SIDEBAR_WIDTH, FloatSuiteApp, SidebarDrag, TabKind, ThemeMode,
+    build_theme,
+};
 
 /// Sidebar expand/collapse slide duration matching Winc (`SIDEBAR_ANIMATION = 200ms`).
 const SIDEBAR_MOTION_SECS: f32 = 0.20;
+/// Outer margin around floating cards (`5pt`).
+const ISLAND_MARGIN: f32 = 5.0;
+/// Gap (and invisible drag hit area) between sidebar card and right pane card, matching Winc's
+/// `ISLAND_GAP = 6.0`.
+const ISLAND_GAP: f32 = 6.0;
+/// Minimum right-pane width preserved while widening the sidebar, matching Winc's `320pt`.
+const MIN_RIGHT_PANE_WIDTH: f32 = 320.0;
+
+fn min_sidebar_width(chrome: TopBarChrome) -> f32 {
+    // Base minimum keeps `[FS] name ∨` and toolbar icons legible; on macOS / left-button chrome
+    // also reserve room for traffic lights + collapse button + `[Files|Modules]` pill.
+    let chrome_min = if chrome.left_pad > 20.0 {
+        chrome.left_pad + 28.0 + 68.0 + 18.0
+    } else {
+        180.0
+    };
+    chrome_min.max(180.0).round()
+}
+
+fn max_sidebar_width(window_width: f32, min_w: f32) -> f32 {
+    (window_width - 2.0 * ISLAND_MARGIN - ISLAND_GAP - MIN_RIGHT_PANE_WIDTH).max(min_w)
+}
 
 /// Outer cool-neutral window frame color matching Winc's floating-card shell (`#E8EBF0`).
 pub(crate) fn shell_bg(is_dark: bool) -> Color {
@@ -231,6 +257,37 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let is_dark = base_theme.is_dark();
     let outer_bg = shell_bg(is_dark);
     let chrome = compute_top_bar_chrome(ui);
+    let (win_w, _) = ui.window_size();
+    let min_w = min_sidebar_width(chrome);
+    let max_w = max_sidebar_width(win_w, min_w);
+
+    // Winc `Drag::Splitter` behavior:
+    // - Smooth integer-pixel resize between `min_w` and `win_w - 320`
+    // - Dragging below `min_w / 2` auto-collapses the sidebar (preserving pre-drag width for reopen)
+    // - Dragging back right past `min_w / 2` in the same unbroken drag reopens the sidebar
+    if let Some(drag) = app.sidebar_drag {
+        let input = ui.input();
+        if !input.down || input.released || input.cancel {
+            app.sidebar_drag = None;
+        } else {
+            ui.set_cursor(CursorIcon::ResizeHorizontal);
+            if let Some((px, _)) = ui.pointer() {
+                let wanted = drag.start_width + (px - drag.start_x);
+                if wanted < min_w / 2.0 {
+                    if app.sidebar_visible {
+                        app.sidebar_width = drag.start_width;
+                        app.sidebar_visible = false;
+                    }
+                } else {
+                    app.sidebar_width = wanted.clamp(min_w, max_w).round();
+                    if !app.sidebar_visible {
+                        app.sidebar_visible = true;
+                    }
+                }
+            }
+        }
+    }
+
     let sidebar_target = if app.sidebar_visible { 1.0 } else { 0.0 };
     let sidebar_progress = ui
         .animate_with(
@@ -239,6 +296,7 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             Motion::new(SIDEBAR_MOTION_SECS).ease_out(),
         )
         .clamp(0.0, 1.0);
+    let clamped_w = app.sidebar_width.clamp(min_w, max_w).round();
 
     let linux_border = cfg!(target_os = "linux") && !ui.window_maximized();
     ui.column()
@@ -249,40 +307,52 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             ui.row()
                 .w_fill()
                 .h_fill()
-                .pt(5)
-                .px(5)
+                .pt(ISLAND_MARGIN)
+                .px(ISLAND_MARGIN)
                 .children(|ui| {
                     if app.sidebar_visible && sidebar_progress >= 0.999 {
-                        // Make the idle splitter bar blend seamlessly into the outer shell tray
-                        // (glowing accent only on hover/drag), matching Winc's clean card gap.
-                        let mut shell_theme = base_theme;
-                        shell_theme.border = outer_bg;
-                        let mut sidebar_w = app.sidebar_width;
-                        ui.with_theme(shell_theme, |ui| {
-                            ui.resizable(&mut sidebar_w)
-                                .min(180)
-                                .max(380)
-                                .min_rest(360)
-                                .first(|ui| {
-                                    ui.with_theme(base_theme, |ui| {
-                                        sidebar::show_sidebar(app, chrome, ui);
-                                    });
-                                })
-                                .second(|ui| {
-                                    ui.with_theme(base_theme, |ui| {
-                                        show_right_pane(app, chrome, ui);
-                                    });
-                                });
+                        ui.column().w(clamped_w).h_fill().children(|ui| {
+                            sidebar::show_sidebar(app, chrome, ui);
                         });
-                        app.sidebar_width = sidebar_w;
+
+                        // Clean invisible 6px Winc island gap: no hover/focus line, only
+                        // `ResizeHorizontal` cursor, drag resize / drag-to-collapse, and
+                        // double-click to reset to default width.
+                        let splitter = ui
+                            .canvas(ISLAND_GAP, Sizing::FILL)
+                            .aria_role(Role::Splitter)
+                            .aria_label("侧栏宽度分隔条")
+                            .aria_range(f64::from(clamped_w), f64::from(min_w), f64::from(max_w))
+                            .track_pointer()
+                            .paint(|_| {});
+                        ui.grab(&splitter);
+                        if splitter.hovered() || app.sidebar_drag.is_some() {
+                            ui.set_cursor(CursorIcon::ResizeHorizontal);
+                        }
+                        if splitter.double_clicked() {
+                            app.sidebar_drag = None;
+                            app.sidebar_width = DEFAULT_SIDEBAR_WIDTH.clamp(min_w, max_w).round();
+                        } else if splitter.pressed()
+                            && app.sidebar_drag.is_none()
+                            && let Some((px, _)) = ui.pointer()
+                        {
+                            app.sidebar_drag = Some(SidebarDrag {
+                                start_x: px,
+                                start_width: clamped_w,
+                            });
+                        }
+
+                        ui.column().fill().children(|ui| {
+                            show_right_pane(app, chrome, ui);
+                        });
                     } else if sidebar_progress > 0.001 {
                         // Winc-style horizontal slide: full-width sidebar card translates out
                         // to the left (`side_x = visible_w - full_w`) inside a clipping slot,
                         // avoiding any text reflow or squishing during collapse/expand.
-                        let full_w = app.sidebar_width.clamp(180.0, 380.0).round();
+                        let full_w = clamped_w;
                         let visible_w = (full_w * sidebar_progress).round().max(1.0);
                         let slide_x = visible_w - full_w;
-                        let card_gap = (5.0 * sidebar_progress).round();
+                        let card_gap = (ISLAND_GAP * sidebar_progress).round();
                         let card_alpha = (sidebar_progress * 1.15).clamp(0.0, 1.0);
                         ui.row().fill().gap(card_gap).children(|ui| {
                             ui.row()
