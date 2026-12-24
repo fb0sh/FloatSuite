@@ -558,8 +558,8 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                 .row()
                                 .h(28)
                                 .pl(2)
-                                .pr(2)
-                                .gap(1)
+                                .pr(5)
+                                .gap(0)
                                 .items_center()
                                 .rounded(8)
                                 .bg(tab_bg)
@@ -643,8 +643,13 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                         }
                                     });
 
+                                    // Compact circular 18×18 close/pin button centered inside the
+                                    // 28pt tab pill (matching Winc's circular tab close button).
                                     let mut trail_theme = ui.theme();
                                     trail_theme.foreground = chrome_icon(is_dark);
+                                    trail_theme.control_height_sm = 18.0;
+                                    trail_theme.font_size_sm = 10.0;
+                                    trail_theme.radius = 9.0;
                                     trail_theme.muted = if is_dark {
                                         Color::hex(0x3a4354)
                                     } else {

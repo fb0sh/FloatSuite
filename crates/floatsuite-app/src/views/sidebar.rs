@@ -982,11 +982,14 @@ fn render_tree_nodes(
                 .item(path.clone(), format_args!("{}", node.name))
                 .icon(icon)
                 .show();
-            // Single-click selects the item; double-click or Enter (`submitted`) opens it in a tab.
-            if resp.submitted() {
+            let ui = tree.ui();
+            // Single-click (without Shift/Cmd multi-select modifiers) or Enter opens immediately
+            // (matching Winc); Shift/Cmd-click only modifies multi-selection, and arrow keys
+            // browse selection without opening every file.
+            let mods = ui.input().shift || ui.input().command;
+            if (resp.clicked() && !mods) || resp.submitted() {
                 *action = Some(SidebarAction::OpenPath(path.clone()));
             }
-            let ui = tree.ui();
             let drag_batch = ctx.mutable_batch_for(&path);
             if !drag_batch.is_empty() {
                 ui.drag_source(&resp, || DraggedTreePaths(drag_batch));

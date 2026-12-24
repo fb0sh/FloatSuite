@@ -848,14 +848,14 @@ fn sidebar_arrow_keys_browse_tree_without_opening_every_file() {
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // Single-click a.txt selects it without opening a tab.
+    // Single-click a.txt opens a.txt tab (history.flow + a.txt = 2 tabs).
     h.click(Role::TreeItem, "a.txt");
     assert_eq!(
         h.app.tree_selected.as_deref(),
         Some(dir.path().join("a.txt").as_path())
     );
-    assert_eq!(h.app.tabs.len(), 1);
-    assert!(h.find(Role::MultilineTextInput, "文件内容 a.txt").is_none());
+    assert_eq!(h.app.tabs.len(), 2);
+    assert!(h.find(Role::MultilineTextInput, "文件内容 a.txt").is_some());
 
     // Arrow Down moves selection to b.txt WITHOUT opening b.txt!
     h.key(Key::Down);
@@ -865,14 +865,14 @@ fn sidebar_arrow_keys_browse_tree_without_opening_every_file() {
     );
     assert_eq!(
         h.app.tabs.len(),
-        1,
+        2,
         "arrow-key browsing must not open unselected files"
     );
     assert!(h.find(Role::MultilineTextInput, "文件内容 b.txt").is_none());
 
     // Pressing Enter explicitly opens b.txt!
     h.key(Key::Enter);
-    assert_eq!(h.app.tabs.len(), 2);
+    assert_eq!(h.app.tabs.len(), 3);
     assert!(h.find(Role::MultilineTextInput, "文件内容 b.txt").is_some());
 }
 
@@ -1815,23 +1815,23 @@ fn file_first_double_click_open_closable_history_flow_and_all_tabs_pin_rename() 
     h.click(Role::Button, "关闭标签页 history.flow");
     assert!(h.app.tabs.is_empty());
 
-    // 2) Single-clicking `history.flow` or root `probe.http` selects without opening;
-    //    double-clicking opens them with their file-type-specific interactive views.
+    // 2) Clicking `history.flow` or root `probe.http` opens them immediately with their
+    //    file-type-specific interactive views (matching Winc).
     h.click(Role::TreeItem, "history.flow");
-    assert!(h.app.tabs.is_empty(), "single-click must not open history.flow");
-    h.double_click(Role::TreeItem, "history.flow");
     assert_eq!(h.app.tabs.len(), 1);
     assert_eq!(h.app.tabs[0].kind, TabKind::History);
     assert_eq!(h.app.tabs[0].title, "history.flow");
 
     h.click(Role::TreeItem, "probe.http");
-    assert_eq!(h.app.tabs.len(), 1, "single-click must not open probe.http");
-    h.double_click(Role::TreeItem, "probe.http");
     assert_eq!(h.app.tabs.len(), 2);
     assert!(
         h.find(Role::Button, "发送").is_some(),
         "any .http file anywhere in workspace must render as interactive Repeater"
     );
+
+    // Circular close button is 18×18 centered inside the 28pt tab pill.
+    let close_rect = h.get(Role::Button, "关闭标签页 probe.http").rect();
+    assert!((close_rect.w - 18.0).abs() < 0.5 && (close_rect.h - 18.0).abs() < 0.5);
 
     // 3) Right-click `probe.http` tab -> Pin moves it to the left and protects it from closing.
     h.secondary_click(Role::Button, "probe.http");
@@ -1950,8 +1950,8 @@ fn sidebar_single_click_expands_folder_shift_multi_select_and_config_hot_reload(
         "single-clicking collapsed folder row body must expand it"
     );
 
-    // 2) Shift-clicking selects a range of multiple files in the sidebar tree,
-    //    and right-click Delete removes the entire selected batch.
+    // 2) Shift-clicking selects a range of multiple files in the sidebar tree without opening
+    //    gamma.txt, and right-click Delete removes the entire selected batch.
     h.click(Role::TreeItem, "alpha.txt");
     assert_eq!(h.app.tree_selection.len(), 1);
     h.hold_shift(true);
@@ -1962,12 +1962,19 @@ fn sidebar_single_click_expands_folder_shift_multi_select_and_config_hot_reload(
         3,
         "Shift-click must select alpha.txt, beta.txt, and gamma.txt"
     );
+    assert!(
+        h.find(Role::MultilineTextInput, "文件内容 gamma.txt").is_none(),
+        "Shift-click must not open the range-end file"
+    );
     h.secondary_click(Role::TreeItem, "beta.txt");
     h.click(Role::MenuItem, "删除 (3 项)");
     h.click(Role::Button, "删除");
     assert!(!dir.path().join("alpha.txt").exists());
     assert!(!dir.path().join("beta.txt").exists());
     assert!(!dir.path().join("gamma.txt").exists());
+
+    // Activate history.flow tab before testing History table Shift multi-select.
+    h.click(Role::Button, "history.flow");
 
     // 3) Shift-clicking in History table selects multiple rows and supports batch delete.
     let store = h.app.backend.history_store().expect("history store");
