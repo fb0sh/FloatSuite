@@ -27,7 +27,9 @@
 实现位于 [floatsuite-terminal](../../crates/floatsuite-terminal/src/lib.rs) 与 [terminal.rs](../../crates/floatsuite-app/src/views/terminal.rs)：
 
 - **终端能力**：`portable-pty` + `vt100`，支持 TrueColor/256/16 色、粗体/暗色/斜体/下划线/反显、宽字符、bracketed paste、alternate screen、application cursor 与 10,000 行滚回缓存；同样式单元格批量合并绘制以降低 CPU 光栅化开销。
+- **Winc 风格终端绘制**：`14pt` 左槽 / `8pt` 右底留白（与 Winc `GUTTER`/`PAD` 对齐）；聚焦时为 `cursor` 色实心方块光标并在方块内用底色反绘字形，失焦时为细线轮廓方块；Light 光标黑色、Dark 浅灰。
 - **工作台交互**：
   - 底部终端以独立浮动卡片呈现，顶部 `6px` 隐形分隔条支持拖拽调高与双击重置，支持多标签会话、最大化/还原、升级为右侧主标签页以及从主标签页降级回底部面板。
+  - 卡片头部对齐 Winc 终端面板：36pt 扁平标签条（当前标签实心胶囊、相邻非当前标签细竖线分隔、灰色运行状态点/黄色结束点、仅当前或悬停标签显示 `18×18` 关闭按钮）、标签放不下时不显示滚动条而是 `+` 旁出现 `⌄`「全部终端标签」菜单、移除头部分隔线；右侧操作按钮使用 Winc 图标语义（`PanelBottomToEditor` 移至主标签、`Expand/Shrink` 最大化还原、`CollapseDown` 收起）。
   - 画布支持鼠标拖选/双击选词/三击选行、悬浮细滚动条与“回到底部”悬浮胶囊；默认工作目录为当前打开的项目目录。
   - **焦点仲裁**：终端获焦时仅 `Cmd::active_in_terminal()` 白名单快捷键（侧栏/终端切换、Tab 切换等）由工作台截获，其余按键（含 `Ctrl+C`、`Ctrl+D` 等）直接透传给 PTY。

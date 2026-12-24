@@ -1419,7 +1419,9 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
         .when(is_dark, |c| c.border(1.0, border))
         .overflow_hidden()
         .children(|ui| {
-            // Winc-style 36px floating terminal card header: status-dot tab pills + '+' + panel actions.
+            // Winc-style 36px floating terminal header: flat tabs (solid active pill + hairline
+            // dividers, close slot only on active/hovered tab), '+' + overflow chevron, and panel
+            // actions on the right. Header and terminal content share one flat card surface.
             ui.row()
                 .w_fill()
                 .h(36)
@@ -1428,98 +1430,191 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                 .items_center()
                 .bg(t.background)
                 .children(|ui| {
-                    ui.scroll().w_fill().h(30).flex_row().children(|ui| {
-                        ui.row().h_fill().gap(4).items_center().children(|ui| {
-                            for (idx, (tid, label, exited)) in term_tabs.iter().enumerate() {
-                                let is_active = idx == active_idx;
-                                let dot_color = if *exited { t.warning } else { t.success };
-                                ui.key(("bottom_term_tab", *tid), |ui| {
-                                    let tab_hovered =
-                                        ui.local(("bterm_pill_hover", *tid), || false);
-                                    let tab_bg = if is_active {
-                                        tab_active_fill
-                                    } else if tab_hovered {
-                                        t.muted
+                    let mut term_overflow = ui.local("bterm_overflow", || false);
+                    let (_, strip_resp) = ui
+                        .scroll()
+                        .w_fill()
+                        .h(30)
+                        .flex_row()
+                        .scrollbar(Scrollbar::Never)
+                        .children_with_response(|ui| {
+                            ui.row().h_fill().gap(3).items_center().children(|ui| {
+                                for (idx, (tid, label, exited)) in term_tabs.iter().enumerate() {
+                                    let is_active = idx == active_idx;
+                                    let prev_plain = idx
+                                        .checked_sub(1)
+                                        .is_some_and(|prev| prev != active_idx);
+                                    if !is_active && prev_plain {
+                                        let divider = if is_dark {
+                                            Color::hex(0x3a4354)
+                                        } else {
+                                            Color::hex(0xd7dde8)
+                                        };
+                                        ui.canvas(1, 14).pointer_events_none().paint(|p| {
+                                            p.rounded(Rect::new(0.0, 0.0, 1.0, 14.0), 0.5, divider);
+                                        });
+                                    }
+                                    // Winc terminal tab mark: running is a muted dot, ended a warning dot.
+                                    let dot_color = if *exited {
+                                        t.warning
                                     } else {
-                                        t.background.alpha(0.0)
+                                        t.muted_foreground
                                     };
-                                    let mut label_hovered = false;
-                                    let mut close_hovered = false;
-                                    let (_, pill_resp) = ui
-                                        .row()
-                                        .h(26)
-                                        .pl(9)
-                                        .pr(5)
-                                        .gap(4)
-                                        .items_center()
-                                        .rounded(8)
-                                        .bg(tab_bg)
-                                        .children_with_response(|ui| {
-                                            ui.canvas(6, 6).pointer_events_none().paint(|p| {
-                                                p.rounded(
-                                                    Rect::new(0.0, 0.0, 6.0, 6.0),
-                                                    3.0,
-                                                    dot_color,
-                                                );
-                                            });
-                                            let mut label_theme = ui.theme();
-                                            label_theme.font_size = 12.5;
-                                            label_theme.control_height = 24.0;
-                                            label_theme.spacing = 4.0;
-                                            if !is_active {
-                                                label_theme.foreground = chrome_icon(is_dark);
-                                            }
-                                            label_theme.muted = t.background.alpha(0.0);
-                                            let btn_resp = ui.with_theme(label_theme, |ui| {
-                                                ui.button(format_args!("{label}"))
-                                                    .ghost()
-                                                    .aria_label(format_args!("底部终端标签 {label}"))
-                                                    .response()
-                                            });
-                                            label_hovered = btn_resp.hovered();
-                                            if btn_resp.clicked() {
-                                                header_act = Some(BottomTermAction::Activate(idx));
-                                            }
+                                    ui.key(("bottom_term_tab", *tid), |ui| {
+                                        let tab_hovered =
+                                            ui.local(("bterm_pill_hover", *tid), || false);
+                                        let tab_bg = if is_active {
+                                            tab_active_fill
+                                        } else if tab_hovered {
+                                            t.muted
+                                        } else {
+                                            t.background.alpha(0.0)
+                                        };
+                                        let mut label_hovered = false;
+                                        let mut trail_hovered = false;
+                                        let (_, pill_resp) = ui
+                                            .row()
+                                            .h(26)
+                                            .pl(8)
+                                            .pr(3)
+                                            .gap(2)
+                                            .items_center()
+                                            .rounded(8)
+                                            .bg(tab_bg)
+                                            .children_with_response(|ui| {
+                                                ui.row().gap(5).items_center().children(|ui| {
+                                                    ui.canvas(6, 6)
+                                                        .pointer_events_none()
+                                                        .paint(|p| {
+                                                            p.rounded(
+                                                                Rect::new(0.0, 0.0, 6.0, 6.0),
+                                                                3.0,
+                                                                dot_color,
+                                                            );
+                                                        });
+                                                    let mut label_theme = ui.theme();
+                                                    label_theme.font_size = 13.0;
+                                                    label_theme.control_height = 24.0;
+                                                    label_theme.spacing = 4.0;
+                                                    label_theme.foreground = if *exited {
+                                                        t.muted_foreground
+                                                    } else if is_active {
+                                                        t.foreground
+                                                    } else {
+                                                        chrome_icon(is_dark)
+                                                    };
+                                                    label_theme.muted =
+                                                        t.background.alpha(0.0);
+                                                    let btn_resp =
+                                                        ui.with_theme(label_theme, |ui| {
+                                                            ui.button(format_args!("{label}"))
+                                                                .ghost()
+                                                                .aria_label(format_args!(
+                                                                    "底部终端标签 {label}"
+                                                                ))
+                                                                .response()
+                                                        });
+                                                    label_hovered = btn_resp.hovered();
+                                                    if btn_resp.clicked() {
+                                                        header_act = Some(
+                                                            BottomTermAction::Activate(idx),
+                                                        );
+                                                    }
+                                                });
 
-                                            let mut close_theme = ui.theme();
-                                            close_theme.foreground = chrome_icon(is_dark);
-                                            close_theme.control_height_sm = 18.0;
-                                            close_theme.font_size_sm = 10.0;
-                                            close_theme.radius = 9.0;
-                                            close_theme.muted = if is_dark {
-                                                Color::hex(0x3a4354)
-                                            } else {
-                                                Color::hex(0xdce2ec)
-                                            };
-                                            ui.with_theme(close_theme, |ui| {
-                                                let close_resp = ui
-                                                    .button(format_args!("关闭终端 {label}"))
-                                                    .icon(IconName::Close)
-                                                    .icon_only()
-                                                    .small()
-                                                    .ghost()
-                                                    .aria_label(format_args!("关闭终端标签 {label}"))
-                                                    .tooltip(format_args!("关闭 {label}"))
-                                                    .response();
-                                                close_hovered = close_resp.hovered();
-                                                if close_resp.clicked() {
-                                                    header_act =
-                                                        Some(BottomTermAction::CloseTab(idx));
+                                                let mut close_theme = ui.theme();
+                                                close_theme.foreground = chrome_icon(is_dark);
+                                                close_theme.control_height_sm = 18.0;
+                                                close_theme.font_size_sm = 10.0;
+                                                close_theme.radius = 9.0;
+                                                close_theme.muted = if is_dark {
+                                                    Color::hex(0x3a4354)
+                                                } else {
+                                                    Color::hex(0xdce2ec)
+                                                };
+                                                if is_active || tab_hovered {
+                                                    ui.with_theme(close_theme, |ui| {
+                                                        let close_resp = ui
+                                                            .button(format_args!(
+                                                                "关闭终端 {label}"
+                                                            ))
+                                                            .icon(IconName::Close)
+                                                            .icon_only()
+                                                            .small()
+                                                            .ghost()
+                                                            .aria_label(format_args!(
+                                                                "关闭终端标签 {label}"
+                                                            ))
+                                                            .tooltip(format_args!("关闭 {label}"))
+                                                            .response();
+                                                        trail_hovered = close_resp.hovered();
+                                                        if close_resp.clicked() {
+                                                            header_act = Some(
+                                                                BottomTermAction::CloseTab(idx),
+                                                            );
+                                                        }
+                                                    });
+                                                } else {
+                                                    ui.row().w(18).h(18).children(|_| {});
                                                 }
                                             });
+                                        ui.local_mut(("bterm_pill_hover", *tid), || false, |h| {
+                                            *h = pill_resp.hovered()
+                                                || label_hovered
+                                                || trail_hovered;
                                         });
-                                    ui.local_mut(("bterm_pill_hover", *tid), || false, |h| {
-                                        *h = pill_resp.hovered() || label_hovered || close_hovered;
+                                        if is_active {
+                                            let revealed =
+                                                ui.local("bterm_revealed", || None::<u64>);
+                                            if revealed != Some(*tid) {
+                                                ui.scroll_into_view(&pill_resp);
+                                                ui.local_mut(
+                                                    "bterm_revealed",
+                                                    || None::<u64>,
+                                                    |v| {
+                                                        *v = Some(*tid);
+                                                    },
+                                                );
+                                            }
+                                        }
                                     });
-                                });
-                            }
+                                }
 
-                            with_chrome_icons(ui, |ui| {
+                                // When tabs fit, Winc keeps '+' right after the last tab.
+                                if !term_overflow {
+                                    with_chrome_icons(ui, |ui| {
+                                        if ui
+                                            .button("新建底部终端")
+                                            .icon(IconName::Plus)
+                                            .icon_only()
+                                            .small()
+                                            .ghost()
+                                            .aria_label("新建底部终端")
+                                            .tooltip("新建终端会话")
+                                            .clicked()
+                                        {
+                                            header_act = Some(BottomTermAction::AddTab);
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                    if let Some(metrics) = ui.scroll_metrics(&strip_resp) {
+                        term_overflow = if term_overflow {
+                            metrics.extent > metrics.viewport + 62.0
+                        } else {
+                            metrics.max_offset() > 0.5
+                        };
+                    }
+                    ui.local_mut("bterm_overflow", || false, |v| *v = term_overflow);
+
+                    with_chrome_icons(ui, |ui| {
+                        ui.row().gap(2).items_center().children(|ui| {
+                            if term_overflow {
                                 if ui
                                     .button("新建底部终端")
                                     .icon(IconName::Plus)
                                     .icon_only()
-                                    .small()
                                     .ghost()
                                     .aria_label("新建底部终端")
                                     .tooltip("新建终端会话")
@@ -1527,18 +1622,33 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                                 {
                                     header_act = Some(BottomTermAction::AddTab);
                                 }
-                            });
-                        });
-                    });
+                                let list_btn = ui
+                                    .button("全部终端标签")
+                                    .icon(IconName::ChevronDown)
+                                    .icon_only()
+                                    .ghost()
+                                    .aria_label("全部终端标签")
+                                    .tooltip("全部终端标签")
+                                    .response();
+                                ui.dropdown_menu(&list_btn).children(|ui| {
+                                    for (idx, (_, label, _)) in term_tabs.iter().enumerate() {
+                                        let marker = if idx == active_idx { "● " } else { "" };
+                                        if ui
+                                            .menu_item(format_args!("{marker}{label}"))
+                                            .clicked()
+                                        {
+                                            header_act =
+                                                Some(BottomTermAction::Activate(idx));
+                                        }
+                                    }
+                                });
+                            }
 
-                    with_chrome_icons(ui, |ui| {
-                        ui.row().gap(2).items_center().children(|ui| {
                             if !term_tabs.is_empty()
                                 && ui
                                     .button("移至标签页")
                                     .icon(IconName::PanelBottomToEditor)
                                     .icon_only()
-                                    .small()
                                     .ghost()
                                     .aria_label("移至主标签页")
                                     .tooltip("移至主标签栏")
@@ -1548,15 +1658,14 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                             }
 
                             let (max_icon, max_tip) = if maximized {
-                                (IconName::ChevronDown, "还原终端面板")
+                                (IconName::Shrink, "还原终端面板")
                             } else {
-                                (IconName::ChevronUp, "最大化终端面板")
+                                (IconName::Expand, "最大化终端面板")
                             };
                             if ui
                                 .button(max_tip)
                                 .icon(max_icon)
                                 .icon_only()
-                                .small()
                                 .ghost()
                                 .aria_label(max_tip)
                                 .tooltip(max_tip)
@@ -1567,9 +1676,8 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
 
                             if ui
                                 .button("关闭底部终端")
-                                .icon(IconName::Close)
+                                .icon(IconName::CollapseDown)
                                 .icon_only()
-                                .small()
                                 .ghost()
                                 .aria_label("关闭底部终端")
                                 .tooltip("隐藏终端面板")
@@ -1580,8 +1688,6 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                         });
                     });
                 });
-
-            ui.separator();
 
             if let Some(term) = app.bottom_terminals.get_mut(active_idx) {
                 term_ev = terminal::show_terminal_pane(term, &app.backend, &app.clipboard, ui);

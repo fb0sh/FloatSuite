@@ -24,7 +24,8 @@ use crate::state::{TerminalSelection, TerminalTabState};
 const TERMINAL_FONT_SIZE: f32 = 13.0;
 const TERMINAL_LINE_HEIGHT: f32 = 20.0;
 const PADDING_X: f32 = 14.0;
-const PADDING_Y: f32 = 10.0;
+const PADDING_Y: f32 = 8.0;
+const PADDING_RIGHT: f32 = 8.0;
 const SCROLLBAR_TRACK_W: f32 = 12.0;
 const FALLBACK_CHAR_W: f32 = 7.8;
 const SCROLL_PIXELS_PER_LINE: f32 = 20.0;
@@ -156,7 +157,7 @@ pub fn show_terminal_pane(
                     let line_h = TERMINAL_LINE_HEIGHT;
                     measured_metrics = Some((char_w, line_h));
 
-                    let right_pad = PADDING_X + SCROLLBAR_TRACK_W * 0.5;
+                    let right_pad = PADDING_RIGHT + SCROLLBAR_TRACK_W * 0.5;
                     let avail_w = (w - PADDING_X - right_pad).max(0.0);
                     let avail_h = (h - PADDING_Y * 2.0).max(0.0);
                     let cols = (avail_w / char_w).floor().max(1.0) as u16;
@@ -237,12 +238,18 @@ pub fn show_terminal_pane(
                         );
                     }
 
-                    // 4) Cursor & IME preedit (solid beam when focused, subtle outline block when unfocused)
+                    // 4) Winc-style cursor & IME preedit: solid caret-colored block with the
+                    // glyph redrawn in the terminal background when focused, dashed outline
+                    // block when unfocused (matching Winc's terminal caret in Light/Dark).
                     if snapshot.cursor_visible && !snapshot.exited {
                         let (cur_row, cur_col) = snapshot.cursor;
                         let cx = PADDING_X + f32::from(cur_col) * char_w;
                         let cy = PADDING_Y + f32::from(cur_row) * line_h;
-                        let cursor_color = t.accent;
+                        let caret_color = if is_dark {
+                            Color::hex(0xcbd5e1)
+                        } else {
+                            Color::hex(0x000000)
+                        };
                         let focused = p.response().focused();
                         let preedit = p.ime().map(|ime| ime.preedit()).unwrap_or("");
                         if !preedit.is_empty() {
@@ -258,18 +265,39 @@ pub fn show_terminal_pane(
                                 (cx, cy + line_h - 1.5),
                                 (cx + preedit_w + 4.0, cy + line_h - 1.5),
                                 1.5,
-                                cursor_color,
+                                caret_color,
                             );
                             p.ime_caret(Rect::new(cx + preedit_w + 4.0, cy, 2.0, line_h));
                         } else if focused {
-                            p.rounded(
-                                Rect::new(cx, cy + 2.0, 2.0, line_h - 4.0),
-                                1.0,
-                                cursor_color,
+                            p.rect(
+                                Rect::new(cx, cy + 1.0, char_w, line_h - 2.0),
+                                caret_color,
                             );
+                            if let Some(cell) = snapshot
+                                .cells
+                                .get(usize::from(cur_row) * snap_cols_u + usize::from(cur_col))
+                                && !cell.ch.is_whitespace()
+                                && !cell.wide_continuation
+                            {
+                                let mut glyph_buf = [0u8; 4];
+                                let glyph = cell.ch.encode_utf8(&mut glyph_buf);
+                                let mut glyph_font = base_font;
+                                if cell.bold {
+                                    glyph_font.weight = FontWeight::BOLD;
+                                }
+                                if cell.italic {
+                                    glyph_font.italic = true;
+                                }
+                                p.text(
+                                    glyph_font,
+                                    (cx, cy + text_y_offset),
+                                    glyph,
+                                    default_bg,
+                                );
+                            }
                             p.ime_caret(Rect::new(cx, cy, 2.0, line_h));
                         } else {
-                            let outline = t.muted_foreground.alpha(0.45);
+                            let outline = caret_color.alpha(0.55);
                             let r = Rect::new(cx, cy + 2.0, char_w, line_h - 4.0);
                             p.line((r.x, r.y), (r.x + r.w, r.y), 1.0, outline);
                             p.line((r.x, r.y + r.h), (r.x + r.w, r.y + r.h), 1.0, outline);
