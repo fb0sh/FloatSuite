@@ -35,9 +35,9 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) Click notes.md in tree -> opens File tab, edit & Save (mod-s) writes to disk
+    // 1) Double-click notes.md in tree -> opens File tab, edit & Save (mod-s) writes to disk
     assert!(h.find(Role::TreeItem, "notes.md").is_some());
-    h.click(Role::TreeItem, "notes.md");
+    h.double_click(Role::TreeItem, "notes.md");
     assert!(h.find(Role::MultilineTextInput, "文件内容 notes.md").is_some());
     h.click(Role::MultilineTextInput, "文件内容 notes.md");
     h.type_text(" world");
@@ -45,9 +45,9 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
     let saved_notes = fs::read_to_string(&notes_path).expect("read saved notes.md");
     assert_eq!(saved_notes, "hello world");
 
-    // Clicking login.http in tree opens a Repeater tab
+    // Double-clicking login.http in tree opens a Repeater tab
     assert!(h.find(Role::TreeItem, "login.http").is_some());
-    h.click(Role::TreeItem, "login.http");
+    h.double_click(Role::TreeItem, "login.http");
     assert!(h.find(Role::Button, "发送").is_some());
     assert!(h.find(Role::MultilineTextInput, "Repeater 请求报文").is_some());
 
@@ -333,7 +333,7 @@ fn history_filter_inspect_and_send_to_repeater_creates_http_file() {
     assert!(rep.raw_editor.contains("tok_123"));
 
     // Clear history via alert_dialog confirm
-    h.click(Role::Button, "History");
+    h.click(Role::Button, "history.flow");
     h.click(Role::Button, "清空历史");
     h.click(Role::Button, "确认清空");
     pump_until(&mut h, Duration::from_secs(5), |h| {
@@ -543,7 +543,7 @@ fn repeater_sends_request_to_local_mock_server_and_steps_session_history() {
         Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
-    h.click(Role::TreeItem, "test.http");
+    h.double_click(Role::TreeItem, "test.http");
     assert!(h.find(Role::Button, "发送").is_some());
 
     // First send
@@ -639,7 +639,7 @@ fn unreadable_file_shows_banner_and_repeater_rejects_invalid_port_in_ui() {
     );
 
     // 1) Unreadable/non-UTF-8 file shows danger alert banner and omits editable textarea.
-    h.click(Role::TreeItem, "raw.bin");
+    h.double_click(Role::TreeItem, "raw.bin");
     assert!(h.find(Role::MultilineTextInput, "文件内容 raw.bin").is_none());
     assert!(
         h.all(Role::Alert)
@@ -659,7 +659,7 @@ fn unreadable_file_shows_banner_and_repeater_rejects_invalid_port_in_ui() {
 
     // 2) Repeater refuses to send or save when port input is invalid ("+443" / "abc").
     let orig_http = fs::read_to_string(&http_path).expect("read original bad-port.http");
-    h.click(Role::TreeItem, "bad-port.http");
+    h.double_click(Role::TreeItem, "bad-port.http");
     h.click(Role::TextInput, "目标 Port");
     h.shortcut(Shortcut::command('a'));
     h.type_text("+443");
@@ -811,7 +811,7 @@ fn listen_addr_blur_without_change_skips_persisting_config_toml() {
     // Focus, submit, and blur Proxy listen_addr without editing -> sentinel must survive!
     h.click(Role::TextInput, "监听地址");
     h.key(Key::Enter);
-    h.click(Role::Button, "History");
+    h.click(Role::Button, "history.flow");
     let after_proxy_blur = fs::read_to_string(&config_path).expect("read config after proxy blur");
     assert!(
         after_proxy_blur.contains("# unchanged-sentinel"),
@@ -848,10 +848,14 @@ fn sidebar_arrow_keys_browse_tree_without_opening_every_file() {
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // Click a.txt -> opens a.txt tab (History + a.txt = 2 tabs)
+    // Single-click a.txt selects it without opening a tab.
     h.click(Role::TreeItem, "a.txt");
-    assert_eq!(h.app.tabs.len(), 2);
-    assert!(h.find(Role::MultilineTextInput, "文件内容 a.txt").is_some());
+    assert_eq!(
+        h.app.tree_selected.as_deref(),
+        Some(dir.path().join("a.txt").as_path())
+    );
+    assert_eq!(h.app.tabs.len(), 1);
+    assert!(h.find(Role::MultilineTextInput, "文件内容 a.txt").is_none());
 
     // Arrow Down moves selection to b.txt WITHOUT opening b.txt!
     h.key(Key::Down);
@@ -861,14 +865,14 @@ fn sidebar_arrow_keys_browse_tree_without_opening_every_file() {
     );
     assert_eq!(
         h.app.tabs.len(),
-        2,
+        1,
         "arrow-key browsing must not open unselected files"
     );
     assert!(h.find(Role::MultilineTextInput, "文件内容 b.txt").is_none());
 
     // Pressing Enter explicitly opens b.txt!
     h.key(Key::Enter);
-    assert_eq!(h.app.tabs.len(), 3);
+    assert_eq!(h.app.tabs.len(), 2);
     assert!(h.find(Role::MultilineTextInput, "文件内容 b.txt").is_some());
 }
 
@@ -1027,7 +1031,7 @@ fn save_harness_png(h: &Harness<FloatSuiteApp>, path: &std::path::Path) {
 }
 
 #[test]
-fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_db() {
+fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_flow() {
     use floatsuite_app::{ThemeMode, build_theme};
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1045,7 +1049,7 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_d
     // `.floatsuite` and `.floatsuite/repeater` are expanded by default at the top of the sidebar.
     assert!(h.find(Role::TreeItem, ".floatsuite").is_some());
     assert!(h.find(Role::TreeItem, "repeater").is_some());
-    assert!(h.find(Role::TreeItem, "history.db").is_some());
+    assert!(h.find(Role::TreeItem, "history.flow").is_some());
     assert!(h.find(Role::TreeItem, "config.toml").is_some());
     // Project files appear below the horizontal divider, with zero top-level `repeater/` pollution.
     assert!(h.find(Role::TreeItem, "README.md").is_some());
@@ -1059,8 +1063,8 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_d
         .count();
     assert_eq!(created_count, 1);
 
-    // Clicking `history.db` inside `.floatsuite` switches cleanly to the History tab instead of a binary editor.
-    h.click(Role::TreeItem, "history.db");
+    // Double-clicking `history.flow` inside `.floatsuite` switches cleanly to the History tab instead of a binary editor.
+    h.double_click(Role::TreeItem, "history.flow");
     let active_kind = h
         .app
         .active_tab_id
@@ -1100,7 +1104,7 @@ fn sidebar_context_menu_copy_rename_delete_drag_move_and_spring_motion() {
     assert!(dir.path().join("scripts/notes.md").is_file());
 
     // 3) Open `notes copy.md` tab, then right-click -> Rename to `guide.md` (tab title & path remap)
-    h.click(Role::TreeItem, "notes copy.md");
+    h.double_click(Role::TreeItem, "notes copy.md");
     assert!(h.app.tabs.iter().any(|t| t.title == "notes copy.md"));
     h.secondary_click(Role::TreeItem, "notes copy.md");
     h.click(Role::MenuItem, "重命名");
@@ -1348,7 +1352,7 @@ fn capture_visual_screenshots() {
     save_harness_png(&h, &out_dir.join("proxy_dark.png"));
 
     // 5) History + Bottom Terminal (Dark)
-    h.click(Role::Button, "History");
+    h.click(Role::Button, "history.flow");
     h.frame();
     save_harness_png(&h, &out_dir.join("history_terminal_dark.png"));
 
@@ -1788,4 +1792,73 @@ fn winc_welcome_actions_work_without_folder_and_open_folder_dialog_roundtrips() 
         h.app.workspace.as_ref().map(|w| w.root.as_path()),
         Some(dir.path())
     );
+}
+
+#[test]
+fn file_first_double_click_open_closable_history_flow_and_all_tabs_pin_rename() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    fs::write(
+        dir.path().join("probe.http"),
+        "# @target https://api.example.com:443\n# @auto-content-length true\nGET /ping HTTP/1.1\nHost: api.example.com\n\n",
+    )
+    .expect("write root probe.http");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) Initial `history.flow` tab can be closed directly via its close button.
+    assert!(h.find(Role::Button, "history.flow").is_some());
+    assert!(h.find(Role::Button, "关闭标签页 history.flow").is_some());
+    h.click(Role::Button, "关闭标签页 history.flow");
+    assert!(h.app.tabs.is_empty());
+
+    // 2) Single-clicking `history.flow` or root `probe.http` selects without opening;
+    //    double-clicking opens them with their file-type-specific interactive views.
+    h.click(Role::TreeItem, "history.flow");
+    assert!(h.app.tabs.is_empty(), "single-click must not open history.flow");
+    h.double_click(Role::TreeItem, "history.flow");
+    assert_eq!(h.app.tabs.len(), 1);
+    assert_eq!(h.app.tabs[0].kind, TabKind::History);
+    assert_eq!(h.app.tabs[0].title, "history.flow");
+
+    h.click(Role::TreeItem, "probe.http");
+    assert_eq!(h.app.tabs.len(), 1, "single-click must not open probe.http");
+    h.double_click(Role::TreeItem, "probe.http");
+    assert_eq!(h.app.tabs.len(), 2);
+    assert!(
+        h.find(Role::Button, "发送").is_some(),
+        "any .http file anywhere in workspace must render as interactive Repeater"
+    );
+
+    // 3) Right-click `probe.http` tab -> Pin moves it to the left and protects it from closing.
+    h.secondary_click(Role::Button, "probe.http");
+    h.click(Role::MenuItem, "固定标签页");
+    assert_eq!(h.app.tabs[0].title, "probe.http");
+    assert!(h.app.tabs[0].pinned);
+    assert!(h.find(Role::Button, "取消固定标签页 probe.http").is_some());
+    assert!(h.find(Role::Button, "关闭标签页 probe.http").is_none());
+
+    // Mod+W must not close a pinned tab.
+    h.shortcut(Shortcut::command('w'));
+    assert_eq!(h.app.tabs.len(), 2);
+    assert_eq!(h.app.tabs[0].title, "probe.http");
+
+    // 4) Right-click `history.flow` tab -> Rename updates the tab title via dialog.
+    h.secondary_click(Role::Button, "history.flow");
+    h.click(Role::MenuItem, "重命名标签页");
+    h.click(Role::TextInput, "标签页名称输入");
+    h.shortcut(Shortcut::command('a'));
+    h.type_text("主站流量");
+    h.key(Key::Enter);
+    assert!(h.app.tabs.iter().any(|t| t.title == "主站流量"));
+    assert!(h.find(Role::Button, "主站流量").is_some());
+
+    // 5) Unpinning `probe.http` restores its close button and lets it close cleanly.
+    h.click(Role::Button, "取消固定标签页 probe.http");
+    assert!(!h.app.tabs[0].pinned);
+    h.click(Role::Button, "关闭标签页 probe.http");
+    assert_eq!(h.app.tabs.len(), 1);
+    assert_eq!(h.app.tabs[0].title, "主站流量");
 }

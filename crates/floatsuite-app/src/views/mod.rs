@@ -189,6 +189,10 @@ pub(crate) fn path_name_cow(path: &std::path::Path) -> std::borrow::Cow<'_, str>
 enum TabBarAction {
     Activate(u64),
     Close(u64),
+    CloseOthers(u64),
+    CloseUnpinned,
+    TogglePin(u64),
+    PromptRename(u64),
     OpenFolder,
     OpenWorkspace(PathBuf),
     NewRepeater,
@@ -444,14 +448,20 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
             }
 
             // Tabs + adjacent '+' button (exact Winc layout: 28pt rounded pills with 13pt text)
+            let any_unpinned = app.tabs.iter().any(|t| !t.pinned);
             ui.scroll().w_fill().h(32).flex_row().children(|ui| {
                 ui.row().h_fill().gap(4).items_center().children(|ui| {
                     for tab in &app.tabs {
                         let tab_id = tab.id;
                         let is_active = active_id == Some(tab_id);
                         let is_dirty = tab.dirty;
+                        let is_pinned = tab.pinned;
                         let kind = tab.kind;
                         let title = &tab.title;
+                        let has_other_unpinned = app
+                            .tabs
+                            .iter()
+                            .any(|other| other.id != tab_id && !other.pinned);
                         let tab_bg = if is_active {
                             tab_active_fill
                         } else {
@@ -465,12 +475,11 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                             TabKind::File(_) => IconName::FileText,
                             TabKind::Terminal(_) => IconName::Terminal,
                         };
-                        let closable = !matches!(kind, TabKind::History | TabKind::Proxy);
                         ui.key(tab_id, |ui| {
                             ui.row()
                                 .h(28)
                                 .pl(2)
-                                .pr(if closable { 2 } else { 4 })
+                                .pr(2)
                                 .gap(1)
                                 .items_center()
                                 .rounded(8)
@@ -481,29 +490,91 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                             ui.button(format_args!("{title} •{queue_len}"))
                                                 .icon(tab_icon)
                                                 .ghost()
-                                                .clicked()
+                                                .response()
                                         } else if is_dirty {
                                             ui.button(format_args!("{title} •"))
                                                 .icon(tab_icon)
                                                 .ghost()
-                                                .clicked()
+                                                .response()
                                         } else {
                                             ui.button(format_args!("{title}"))
                                                 .icon(tab_icon)
                                                 .ghost()
-                                                .clicked()
+                                                .response()
                                         }
                                     };
-                                    let clicked = if is_active {
+                                    let tab_resp = if is_active {
                                         render_tab_btn(ui)
                                     } else {
                                         with_chrome_icons(ui, render_tab_btn)
                                     };
-                                    if clicked {
+                                    if tab_resp.double_clicked() {
+                                        action = Some(TabBarAction::PromptRename(tab_id));
+                                    } else if tab_resp.clicked() {
                                         action = Some(TabBarAction::Activate(tab_id));
                                     }
-                                    if closable {
-                                        with_chrome_icons(ui, |ui| {
+                                    ui.context_menu(&tab_resp).children(|ui| {
+                                        if ui
+                                            .menu_item("重命名标签页")
+                                            .icon(IconName::Edit)
+                                            .clicked()
+                                        {
+                                            action = Some(TabBarAction::PromptRename(tab_id));
+                                        }
+                                        if is_pinned {
+                                            if ui
+                                                .menu_item("取消固定")
+                                                .icon(IconName::PinOff)
+                                                .clicked()
+                                            {
+                                                action = Some(TabBarAction::TogglePin(tab_id));
+                                            }
+                                        } else if ui
+                                            .menu_item("固定标签页")
+                                            .icon(IconName::Pin)
+                                            .clicked()
+                                        {
+                                            action = Some(TabBarAction::TogglePin(tab_id));
+                                        }
+                                        ui.menu_separator();
+                                        if ui
+                                            .menu_item("关闭")
+                                            .icon(IconName::Close)
+                                            .disabled(is_pinned)
+                                            .clicked()
+                                        {
+                                            action = Some(TabBarAction::Close(tab_id));
+                                        }
+                                        if ui
+                                            .menu_item("关闭其他标签页")
+                                            .disabled(!has_other_unpinned)
+                                            .clicked()
+                                        {
+                                            action = Some(TabBarAction::CloseOthers(tab_id));
+                                        }
+                                        if ui
+                                            .menu_item("关闭全部未固定标签页")
+                                            .disabled(!any_unpinned)
+                                            .clicked()
+                                        {
+                                            action = Some(TabBarAction::CloseUnpinned);
+                                        }
+                                    });
+
+                                    with_chrome_icons(ui, |ui| {
+                                        if is_pinned {
+                                            let unpin_btn = ui
+                                                .button(format_args!("取消固定 {title}"))
+                                                .icon(IconName::Pin)
+                                                .icon_only()
+                                                .small()
+                                                .ghost()
+                                                .aria_label(format_args!("取消固定标签页 {title}"))
+                                                .tooltip(format_args!("取消固定 {title}"));
+                                            if unpin_btn.clicked() {
+                                                action = Some(TabBarAction::TogglePin(tab_id));
+                                            }
+                                        } else {
                                             let close_btn = ui
                                                 .button(format_args!("关闭 {title}"))
                                                 .icon(IconName::Close)
@@ -515,8 +586,8 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                             if close_btn.clicked() {
                                                 action = Some(TabBarAction::Close(tab_id));
                                             }
-                                        });
-                                    }
+                                        }
+                                    });
                                 });
                         });
                     }
@@ -555,7 +626,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                             }
                             ui.menu_separator();
                             if ui
-                                .menu_item("打开 History")
+                                .menu_item("打开 history.flow")
                                 .icon(IconName::History)
                                 .clicked()
                             {
@@ -598,6 +669,16 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
         match act {
             TabBarAction::Activate(id) => app.activate_tab(id),
             TabBarAction::Close(id) => app.close_tab(id),
+            TabBarAction::CloseOthers(id) => app.close_other_tabs(id),
+            TabBarAction::CloseUnpinned => app.close_unpinned_tabs(),
+            TabBarAction::TogglePin(id) => app.toggle_pin_tab(id),
+            TabBarAction::PromptRename(id) => {
+                if let Some(tab) = app.tabs.iter().find(|t| t.id == id) {
+                    app.rename_tab_id = Some(id);
+                    app.rename_tab_input = tab.title.clone();
+                    ui.open_dialog("rename_tab_modal");
+                }
+            }
             TabBarAction::OpenFolder => app.show_file_dialog(
                 ui,
                 DialogPurpose::OpenFolder,
@@ -616,6 +697,48 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
             TabBarAction::ToggleIntercept => app.toggle_intercept(),
             TabBarAction::ToggleSidebar => app.sidebar_visible = !app.sidebar_visible,
             TabBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
+        }
+    }
+
+    if let Some(rename_id) = app.rename_tab_id {
+        let mut submit = false;
+        let mut cancel = false;
+        ui.dialog("rename_tab_modal")
+            .title("重命名标签页")
+            .children(|ui| {
+                ui.column().w(300).gap(10).children(|ui| {
+                    let input = ui
+                        .text_input(&mut app.rename_tab_input)
+                        .placeholder("输入标签页名称")
+                        .w_fill()
+                        .autofocus()
+                        .aria_label("标签页名称输入")
+                        .response();
+                    if input.submitted() {
+                        submit = true;
+                    }
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button("取消").small().ghost().clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("确认").small().primary().clicked() {
+                            submit = true;
+                        }
+                    });
+                });
+            });
+
+        if cancel {
+            app.rename_tab_id = None;
+            app.rename_tab_input.clear();
+            ui.close_dialog("rename_tab_modal");
+        } else if submit {
+            let input_title = app.rename_tab_input.clone();
+            if app.rename_tab(rename_id, &input_title) {
+                app.rename_tab_id = None;
+                app.rename_tab_input.clear();
+                ui.close_dialog("rename_tab_modal");
+            }
         }
     }
 }
@@ -748,6 +871,24 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     ui.spacer();
                     ui.kbd(format_args!("{open_folder_key}"));
                 });
+
+                if app.workspace.is_some() {
+                    ui.row().w_fill().items_center().children(|ui| {
+                        with_chrome_icons(ui, |ui| {
+                            if ui
+                                .button("打开 history.flow")
+                                .ghost()
+                                .icon(IconName::History)
+                                .small()
+                                .clicked()
+                            {
+                                launch = Some(TabBarAction::OpenHistory);
+                            }
+                        });
+                        ui.spacer();
+                        ui.text("双击侧栏文件").text_size(11.5).muted();
+                    });
+                }
 
                 ui.row().w_fill().items_center().children(|ui| {
                     with_chrome_icons(ui, |ui| {
@@ -889,7 +1030,12 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 TabBarAction::ToggleIntercept => app.toggle_intercept(),
                 TabBarAction::ToggleSidebar => app.sidebar_visible = !app.sidebar_visible,
                 TabBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
-                TabBarAction::Activate(_) | TabBarAction::Close(_) => {}
+                TabBarAction::Activate(_)
+                | TabBarAction::Close(_)
+                | TabBarAction::CloseOthers(_)
+                | TabBarAction::CloseUnpinned
+                | TabBarAction::TogglePin(_)
+                | TabBarAction::PromptRename(_) => {}
             }
         }
         return;

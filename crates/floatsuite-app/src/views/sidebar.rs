@@ -927,9 +927,8 @@ fn render_tree_nodes(
                 .item(path.clone(), format_args!("{}", node.name))
                 .icon(icon)
                 .show();
-            // Open only on explicit click or Enter/double-click (`submitted`), so
-            // arrow-key navigation browses selection without opening every file.
-            if resp.clicked() || resp.submitted() {
+            // Single-click selects the item; double-click or Enter (`submitted`) opens it in a tab.
+            if resp.submitted() {
                 *action = Some(SidebarAction::OpenPath(path.clone()));
             }
             let ui = tree.ui();
@@ -1203,6 +1202,7 @@ pub(crate) fn icon_for_file(path: &Path, history_db: Option<&Path>) -> IconName 
         .as_deref()
     {
         Some("http") => IconName::Send,
+        Some("flow") => IconName::History,
         Some("lock" | "crt" | "pem" | "der" | "key") => IconName::FileLock,
         Some("md" | "markdown") => IconName::FileMarkdown,
         Some("json" | "jsonc") => IconName::FileJson,

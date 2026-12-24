@@ -13,7 +13,8 @@ use crate::http_file::{HttpFileDoc, serialize_http_file};
 
 const WORKSPACE_META_DIR: &str = ".floatsuite";
 const CONFIG_FILENAME: &str = "config.toml";
-const HISTORY_DB_FILENAME: &str = "history.db";
+const HISTORY_DB_FILENAME: &str = "history.flow";
+const LEGACY_HISTORY_DB_FILENAME: &str = "history.db";
 const REPEATER_DIR: &str = "repeater";
 const PLUGINS_DIR: &str = "plugins";
 const RECENT_FILENAME: &str = "recent.json";
@@ -111,6 +112,7 @@ impl Workspace {
         let meta_dir = root.join(WORKSPACE_META_DIR);
         fs::create_dir_all(meta_dir.join(REPEATER_DIR))?;
         fs::create_dir_all(meta_dir.join(PLUGINS_DIR))?;
+        migrate_legacy_history_db(&meta_dir)?;
 
         let config_path = meta_dir.join(CONFIG_FILENAME);
         let config = if config_path.is_file() {
@@ -147,7 +149,7 @@ impl Workspace {
         self.floatsuite_dir().join(PLUGINS_DIR)
     }
 
-    /// Returns the path to `<root>/.floatsuite/history.db`.
+    /// Returns the path to `<root>/.floatsuite/history.flow`.
     pub fn history_db_path(&self) -> PathBuf {
         self.floatsuite_dir().join(HISTORY_DB_FILENAME)
     }
@@ -341,7 +343,7 @@ impl Workspace {
         Ok(dest)
     }
 
-    /// Deletes a file or directory inside the workspace (protecting root, `.floatsuite`, and `history.db`).
+    /// Deletes a file or directory inside the workspace (protecting root, `.floatsuite`, and `history.flow`).
     pub fn delete_entry(&self, target: &Path) -> Result<(), WorkspaceError> {
         self.ensure_mutable_entry(target)?;
         if target.is_dir() {
@@ -442,7 +444,7 @@ impl Workspace {
         Ok(dest)
     }
 
-    /// Returns whether `path` is a protected workspace metadata item (`.floatsuite` root or `history.db`).
+    /// Returns whether `path` is a protected workspace metadata item (`.floatsuite` root or `history.flow`).
     pub fn is_protected_path(&self, path: &Path) -> bool {
         path == self.root || path == self.floatsuite_dir() || path == self.history_db_path()
     }
@@ -461,6 +463,23 @@ impl Workspace {
         }
         Ok(())
     }
+}
+
+fn migrate_legacy_history_db(meta_dir: &Path) -> Result<(), std::io::Error> {
+    let legacy = meta_dir.join(LEGACY_HISTORY_DB_FILENAME);
+    let current = meta_dir.join(HISTORY_DB_FILENAME);
+    if !legacy.is_file() || current.exists() {
+        return Ok(());
+    }
+    fs::rename(&legacy, &current)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let legacy_sidecar = meta_dir.join(format!("{LEGACY_HISTORY_DB_FILENAME}{suffix}"));
+        let current_sidecar = meta_dir.join(format!("{HISTORY_DB_FILENAME}{suffix}"));
+        if legacy_sidecar.is_file() && !current_sidecar.exists() {
+            let _ = fs::rename(&legacy_sidecar, &current_sidecar);
+        }
+    }
+    Ok(())
 }
 
 fn unique_dash_destination(
@@ -767,7 +786,7 @@ mod tests {
         let ws = Workspace::open(dir.path().to_path_buf()).expect("workspace open");
         let cfg_path = dir.path().join(".floatsuite/config.toml");
         assert!(cfg_path.is_file());
-        assert_eq!(ws.history_db_path(), dir.path().join(".floatsuite/history.db"));
+        assert_eq!(ws.history_db_path(), dir.path().join(".floatsuite/history.flow"));
 
         let tree = ws.scan_tree().expect("scan tree");
         let names: Vec<&str> = tree.iter().map(|n| n.name.as_str()).collect();
@@ -819,8 +838,8 @@ mod tests {
 
         // `.floatsuite` tree exposes `repeater/` (with both `.http` files) and `config.toml`,
         // skipping SQLite WAL/SHM transient files.
-        std::fs::write(dir.path().join(".floatsuite/history.db-wal"), "").expect("wal");
-        std::fs::write(dir.path().join(".floatsuite/history.db-shm"), "").expect("shm");
+        std::fs::write(dir.path().join(".floatsuite/history.flow-wal"), "").expect("wal");
+        std::fs::write(dir.path().join(".floatsuite/history.flow-shm"), "").expect("shm");
         let fs_tree = ws.scan_floatsuite_tree().expect("scan floatsuite tree");
         assert_eq!(fs_tree.len(), 1);
         assert_eq!(fs_tree[0].name, ".floatsuite");
@@ -974,7 +993,7 @@ mod tests {
             Err(WorkspaceError::ProtectedPath(_))
         ));
         assert!(matches!(
-            ws.rename_entry(&ws.history_db_path(), "other.db"),
+            ws.rename_entry(&ws.history_db_path(), "other.flow"),
             Err(WorkspaceError::ProtectedPath(_))
         ));
 
@@ -1058,5 +1077,39 @@ mod tests {
             .expect("overwrite save");
         assert_eq!(overwritten, first);
         assert_eq!(fs::read(&overwritten).expect("read overwritten"), b"replaced");
+    }
+
+    #[test]
+    fn workspace_open_migrates_legacy_history_db_to_history_flow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let meta = dir.path().join(".floatsuite");
+        fs::create_dir_all(&meta).expect("create .floatsuite");
+        fs::write(meta.join("history.db"), b"legacy-db-bytes").expect("write legacy db");
+        fs::write(meta.join("history.db-wal"), b"legacy-wal").expect("write legacy wal");
+        fs::write(meta.join("history.db-shm"), b"legacy-shm").expect("write legacy shm");
+
+        let ws = Workspace::open(dir.path().to_path_buf()).expect("open");
+        assert_eq!(ws.history_db_path(), meta.join("history.flow"));
+        assert!(!meta.join("history.db").exists());
+        assert_eq!(
+            fs::read(meta.join("history.flow")).expect("read migrated flow"),
+            b"legacy-db-bytes"
+        );
+        assert_eq!(
+            fs::read(meta.join("history.flow-wal")).expect("read migrated wal"),
+            b"legacy-wal"
+        );
+        assert_eq!(
+            fs::read(meta.join("history.flow-shm")).expect("read migrated shm"),
+            b"legacy-shm"
+        );
+
+        // If history.flow already exists, a stray history.db must not overwrite it.
+        fs::write(meta.join("history.db"), b"stray-old").expect("write stray legacy");
+        let _reopened = Workspace::open(dir.path().to_path_buf()).expect("reopen");
+        assert_eq!(
+            fs::read(meta.join("history.flow")).expect("flow preserved"),
+            b"legacy-db-bytes"
+        );
     }
 }

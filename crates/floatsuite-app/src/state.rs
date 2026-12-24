@@ -92,6 +92,21 @@ pub struct TabEntry {
     pub kind: TabKind,
     pub title: String,
     pub dirty: bool,
+    pub pinned: bool,
+    pub custom_title: bool,
+}
+
+impl TabEntry {
+    fn new(id: u64, kind: TabKind, title: String, dirty: bool) -> Self {
+        Self {
+            id,
+            kind,
+            title,
+            dirty,
+            pinned: false,
+            custom_title: false,
+        }
+    }
 }
 
 /// State for an open plain-text file tab.
@@ -716,6 +731,8 @@ pub struct FloatSuiteApp {
     pub sidebar_mode: SidebarMode,
     pub tabs: Vec<TabEntry>,
     pub active_tab_id: Option<u64>,
+    pub rename_tab_id: Option<u64>,
+    pub rename_tab_input: String,
     next_tab_id: u64,
     pub files: HashMap<u64, FileTabState>,
     pub repeaters: HashMap<u64, RepeaterTabState>,
@@ -822,6 +839,8 @@ impl FloatSuiteApp {
             sidebar_mode: SidebarMode::Files,
             tabs: Vec::new(),
             active_tab_id: None,
+            rename_tab_id: None,
+            rename_tab_input: String::new(),
             next_tab_id: 1,
             files: HashMap::new(),
             repeaters: HashMap::new(),
@@ -899,6 +918,8 @@ impl FloatSuiteApp {
         self.terminals.clear();
         self.tabs.clear();
         self.active_tab_id = None;
+        self.rename_tab_id = None;
+        self.rename_tab_input.clear();
         self.bottom_terminal = None;
         self.bottom_terminal_open = false;
 
@@ -1279,7 +1300,9 @@ impl FloatSuiteApp {
             }
         }
         for tab in &mut self.tabs {
-            if let Some(new_title) = updated_titles.remove(&tab.kind) {
+            if let Some(new_title) = updated_titles.remove(&tab.kind)
+                && !tab.custom_title
+            {
                 tab.title = new_title;
             }
         }
@@ -1316,7 +1339,7 @@ impl FloatSuiteApp {
             })
             .collect();
         for id in to_close {
-            self.close_tab(id);
+            self.force_close_tab(id);
         }
     }
 
@@ -1335,19 +1358,15 @@ impl FloatSuiteApp {
         id
     }
 
-    /// Focuses or creates the singleton History tab.
+    /// Focuses or creates the singleton `history.flow` tab.
     pub fn open_history_tab(&mut self) {
         if let Some(tab) = self.tabs.iter().find(|t| t.kind == TabKind::History) {
             self.active_tab_id = Some(tab.id);
             return;
         }
         let id = self.alloc_tab_id();
-        self.tabs.push(TabEntry {
-            id,
-            kind: TabKind::History,
-            title: "History".to_owned(),
-            dirty: false,
-        });
+        self.tabs
+            .push(TabEntry::new(id, TabKind::History, "history.flow".to_owned(), false));
         self.active_tab_id = Some(id);
     }
 
@@ -1358,17 +1377,12 @@ impl FloatSuiteApp {
             return;
         }
         let id = self.alloc_tab_id();
-        self.tabs.push(TabEntry {
-            id,
-            kind: TabKind::Proxy,
-            title: "Proxy".to_owned(),
-            dirty: false,
-        });
+        self.tabs
+            .push(TabEntry::new(id, TabKind::Proxy, "Proxy".to_owned(), false));
         self.active_tab_id = Some(id);
     }
 
-    /// Opens a workspace file: `.http` files open as Repeater tabs, all others as File tabs.
-    /// Opens a path from the sidebar tree (`.floatsuite/history.db` -> History, `.http` -> Repeater,
+    /// Opens a path from the sidebar tree (`.floatsuite/history.flow` -> History, `.http` -> Repeater,
     /// other files -> plain File editor).
     pub fn open_path(&mut self, path: PathBuf) {
         if self
@@ -1415,12 +1429,8 @@ impl FloatSuiteApp {
                 load_failed,
             },
         );
-        self.tabs.push(TabEntry {
-            id,
-            kind: TabKind::File(id),
-            title,
-            dirty: false,
-        });
+        self.tabs
+            .push(TabEntry::new(id, TabKind::File(id), title, false));
         self.active_tab_id = Some(id);
     }
 
@@ -1435,12 +1445,8 @@ impl FloatSuiteApp {
             self.active_tab_id = Some(existing);
         } else {
             let id = self.alloc_tab_id();
-            self.tabs.push(TabEntry {
-                id,
-                kind: TabKind::Plugins,
-                title: "Plugins".to_owned(),
-                dirty: false,
-            });
+            self.tabs
+                .push(TabEntry::new(id, TabKind::Plugins, "Plugins".to_owned(), false));
             self.active_tab_id = Some(id);
         }
         self.plugins.list = self.backend.plugin_manager().list_plugins();
@@ -1937,12 +1943,8 @@ impl FloatSuiteApp {
             let id = self.alloc_tab_id();
             self.repeaters
                 .insert(id, RepeaterTabState::from_doc(path.clone(), doc));
-            self.tabs.push(TabEntry {
-                id,
-                kind: TabKind::Repeater(id),
-                title,
-                dirty: false,
-            });
+            self.tabs
+                .push(TabEntry::new(id, TabKind::Repeater(id), title, false));
             self.active_tab_id = Some(id);
             if path.is_some() {
                 self.refresh_file_tree();
@@ -2014,12 +2016,8 @@ impl FloatSuiteApp {
         };
         let id = self.alloc_tab_id();
         self.repeaters.insert(id, state);
-        self.tabs.push(TabEntry {
-            id,
-            kind: TabKind::Repeater(id),
-            title,
-            dirty: false,
-        });
+        self.tabs
+            .push(TabEntry::new(id, TabKind::Repeater(id), title, false));
         self.active_tab_id = Some(id);
     }
 
@@ -2049,12 +2047,12 @@ impl FloatSuiteApp {
         let id = self.alloc_tab_id();
         self.repeaters
             .insert(id, RepeaterTabState::from_doc(None, doc));
-        self.tabs.push(TabEntry {
+        self.tabs.push(TabEntry::new(
             id,
-            kind: TabKind::Repeater(id),
-            title: "untitled.http".to_owned(),
-            dirty: true,
-        });
+            TabKind::Repeater(id),
+            "untitled.http".to_owned(),
+            true,
+        ));
         self.active_tab_id = Some(id);
     }
 
@@ -2064,12 +2062,12 @@ impl FloatSuiteApp {
         let id = self.alloc_tab_id();
         let term = self.create_terminal_state(id, "Terminal".to_owned(), cwd);
         self.terminals.insert(id, term);
-        self.tabs.push(TabEntry {
+        self.tabs.push(TabEntry::new(
             id,
-            kind: TabKind::Terminal(id),
-            title: "Terminal".to_owned(),
-            dirty: false,
-        });
+            TabKind::Terminal(id),
+            "Terminal".to_owned(),
+            false,
+        ));
         self.active_tab_id = Some(id);
     }
 
@@ -2135,6 +2133,11 @@ impl FloatSuiteApp {
             .find(|t| t.id == tab_id)
             .map(|t| t.kind);
         match kind {
+            Some(TabKind::History) => {
+                if let Some(ws) = &self.workspace {
+                    self.tree_selected = Some(ws.history_db_path());
+                }
+            }
             Some(TabKind::File(id)) => {
                 if let Some(file) = self.files.get(&id) {
                     self.tree_selected = Some(file.path.clone());
@@ -2254,7 +2257,9 @@ impl FloatSuiteApp {
                     self.status_message = Some(format!("已保存 {label}"));
                 } else if let Some(label) = saved_new {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active_id) {
-                        tab.title = label.clone();
+                        if !tab.custom_title {
+                            tab.title = label.clone();
+                        }
                         tab.dirty = false;
                     }
                     self.refresh_file_tree();
@@ -2265,12 +2270,24 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Closes a tab by ID and updates `active_tab_id` cleanly.
+    /// Closes an unpinned tab by ID and updates `active_tab_id` cleanly.
     pub fn close_tab(&mut self, tab_id: u64) {
+        if self.tabs.iter().any(|t| t.id == tab_id && t.pinned) {
+            self.status_message = Some("标签页已固定，请先取消固定后再关闭".to_owned());
+            return;
+        }
+        self.force_close_tab(tab_id);
+    }
+
+    fn force_close_tab(&mut self, tab_id: u64) {
         let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
         let removed = self.tabs.remove(pos);
+        if self.rename_tab_id == Some(tab_id) {
+            self.rename_tab_id = None;
+            self.rename_tab_input.clear();
+        }
         match removed.kind {
             TabKind::File(id) => {
                 self.files.remove(&id);
@@ -2291,6 +2308,57 @@ impl FloatSuiteApp {
                 .or_else(|| pos.checked_sub(1).and_then(|i| self.tabs.get(i)))
                 .map(|t| t.id);
         }
+    }
+
+    /// Closes all unpinned tabs except `keep_id`.
+    pub fn close_other_tabs(&mut self, keep_id: u64) {
+        let to_close: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id && !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        for id in to_close {
+            self.force_close_tab(id);
+        }
+    }
+
+    /// Closes all unpinned tabs.
+    pub fn close_unpinned_tabs(&mut self) {
+        let to_close: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        for id in to_close {
+            self.force_close_tab(id);
+        }
+    }
+
+    /// Toggles pinned state on a tab, keeping all pinned tabs grouped on the left of the tab bar.
+    pub fn toggle_pin_tab(&mut self, tab_id: u64) {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let mut tab = self.tabs.remove(pos);
+        tab.pinned = !tab.pinned;
+        let pinned_prefix = self.tabs.iter().take_while(|t| t.pinned).count();
+        self.tabs.insert(pinned_prefix, tab);
+    }
+
+    /// Renames any open tab's display title without touching underlying files on disk.
+    pub fn rename_tab(&mut self, tab_id: u64, new_title: &str) -> bool {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.title = trimmed.to_owned();
+            tab.custom_title = true;
+            return true;
+        }
+        false
     }
 
     /// Updates a tab's dirty indicator.
@@ -2659,12 +2727,12 @@ impl FloatSuiteApp {
         let id = self.alloc_tab_id();
         self.repeaters
             .insert(id, RepeaterTabState::from_doc(None, doc));
-        self.tabs.push(TabEntry {
+        self.tabs.push(TabEntry::new(
             id,
-            kind: TabKind::Repeater(id),
-            title: format!("{method}.http"),
-            dirty: true,
-        });
+            TabKind::Repeater(id),
+            format!("{method}.http"),
+            true,
+        ));
         self.active_tab_id = Some(id);
     }
 
@@ -3938,9 +4006,9 @@ mod tests {
     fn open_workspace_store_failure_preserves_existing_workspace_and_store() {
         let good_dir = tempfile::tempdir().expect("good workspace");
         let bad_dir = tempfile::tempdir().expect("bad workspace");
-        // Make `.floatsuite/history.db` a directory so `HistoryStore::open` fails.
-        fs::create_dir_all(bad_dir.path().join(".floatsuite/history.db"))
-            .expect("create blocking history.db dir");
+        // Make `.floatsuite/history.flow` a directory so `HistoryStore::open` fails.
+        fs::create_dir_all(bad_dir.path().join(".floatsuite/history.flow"))
+            .expect("create blocking history.flow dir");
 
         let mut app = FloatSuiteApp::new_headless_for_test(Some(good_dir.path().to_path_buf()));
         let orig_root = app.workspace.as_ref().expect("orig ws").root.clone();
@@ -3949,7 +4017,7 @@ mod tests {
 
         let err = app
             .open_workspace(bad_dir.path().to_path_buf())
-            .expect_err("open_workspace should fail when history.db cannot be opened");
+            .expect_err("open_workspace should fail when history.flow cannot be opened");
         assert!(err.contains("打开历史数据库失败"), "unexpected error: {err}");
         assert_eq!(
             app.workspace.as_ref().expect("ws preserved").root,
@@ -3957,6 +4025,61 @@ mod tests {
         );
         let after_store = app.backend.history_store().expect("store preserved");
         assert!(std::sync::Arc::ptr_eq(&orig_store, &after_store));
+    }
+
+    #[test]
+    fn tabs_support_rename_pin_grouping_and_closing_history_and_proxy() {
+        let dir = tempfile::tempdir().expect("ws");
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+
+        // Default workspace tab is `history.flow`.
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].title, "history.flow");
+        let hist_id = app.tabs[0].id;
+
+        app.open_proxy_tab();
+        let proxy_id = app.active_tab_id.expect("proxy tab");
+        app.new_repeater_tab();
+        let rep_id = app.active_tab_id.expect("repeater tab");
+        assert_eq!(app.tabs.len(), 3);
+
+        // Pinning repeater moves it to the left-aligned pinned prefix.
+        app.toggle_pin_tab(rep_id);
+        assert_eq!(app.tabs[0].id, rep_id);
+        assert!(app.tabs[0].pinned);
+
+        // Pinned tab cannot be closed via close_tab; history & proxy can be closed.
+        app.close_tab(rep_id);
+        assert!(app.tabs.iter().any(|t| t.id == rep_id));
+        app.close_tab(hist_id);
+        assert!(!app.tabs.iter().any(|t| t.id == hist_id));
+        app.close_tab(proxy_id);
+        assert!(!app.tabs.iter().any(|t| t.id == proxy_id));
+        assert_eq!(app.tabs.len(), 1);
+
+        // Reopening history.flow works cleanly and renaming updates custom_title.
+        app.open_path(dir.path().join(".floatsuite/history.flow"));
+        let reopened_hist_id = app.active_tab_id.expect("reopened history");
+        assert!(app.rename_tab(reopened_hist_id, "登录流量"));
+        assert_eq!(
+            app.tabs
+                .iter()
+                .find(|t| t.id == reopened_hist_id)
+                .map(|t| (t.title.as_str(), t.custom_title)),
+            Some(("登录流量", true))
+        );
+        assert!(!app.rename_tab(reopened_hist_id, "   "));
+
+        // Close all unpinned tabs keeps pinned repeater tab alive.
+        app.close_unpinned_tabs();
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].id, rep_id);
+
+        // Unpinning allows closing.
+        app.toggle_pin_tab(rep_id);
+        assert!(!app.tabs[0].pinned);
+        app.close_tab(rep_id);
+        assert!(app.tabs.is_empty());
     }
 
     #[test]
