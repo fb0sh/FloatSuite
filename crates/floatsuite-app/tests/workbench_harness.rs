@@ -893,14 +893,12 @@ fn terminal_caches_snapshot_renders_ime_preedit_and_shows_exited_banner_with_res
     h.frame();
     let builds_before = h
         .app
-        .bottom_terminal
-        .as_ref()
+        .active_bottom_terminal()
         .expect("bottom terminal")
         .snapshot_builds;
     let rev_before = h
         .app
-        .bottom_terminal
-        .as_ref()
+        .active_bottom_terminal()
         .and_then(|t| t.session.as_ref())
         .expect("session")
         .revision();
@@ -909,15 +907,13 @@ fn terminal_caches_snapshot_renders_ime_preedit_and_shows_exited_banner_with_res
     }
     let rev_after = h
         .app
-        .bottom_terminal
-        .as_ref()
+        .active_bottom_terminal()
         .and_then(|t| t.session.as_ref())
         .expect("session")
         .revision();
     let builds_after = h
         .app
-        .bottom_terminal
-        .as_ref()
+        .active_bottom_terminal()
         .expect("bottom terminal")
         .snapshot_builds;
     if rev_before == rev_after {
@@ -949,8 +945,7 @@ fn terminal_caches_snapshot_renders_ime_preedit_and_shows_exited_banner_with_res
     assert!(h.find(Role::Button, "重启终端").is_none());
     assert!(
         h.app
-            .bottom_terminal
-            .as_ref()
+            .active_bottom_terminal()
             .and_then(|t| t.session.as_ref())
             .is_some_and(|s| !s.is_exited())
     );
@@ -1317,15 +1312,14 @@ fn capture_visual_screenshots() {
         h.app.history.selected_detail.is_some()
     });
     h.click(Role::Button, "切换底部终端");
-    if let Some(term) = h.app.bottom_terminal.as_ref().and_then(|t| t.session.as_ref()) {
+    if let Some(term) = h.app.active_bottom_terminal().and_then(|t| t.session.as_ref()) {
         let _ = term.write_bytes(
             b"printf '\\033[2J\\033[H\\033[32m$ curl -x http://127.0.0.1:8080 -k https://api.example.com/v1/auth/login\\033[0m\\nHTTP/1.1 200 OK\\n{\"ok\":true,\"user\":\"alice\"}\\n'\n",
         );
     }
     pump_until(&mut h, Duration::from_secs(3), |h| {
         h.app
-            .bottom_terminal
-            .as_ref()
+            .active_bottom_terminal()
             .and_then(|t| t.session.as_ref())
             .is_some_and(|s| {
                 let text = s.plain_text();
@@ -2042,4 +2036,83 @@ fn sidebar_single_click_expands_folder_shift_multi_select_and_config_hot_reload(
     h.app.plugins.was_window_focused = false;
     h.frame();
     assert_eq!(h.app.keymap_preset, KeymapPreset::Idea);
+}
+
+#[test]
+fn winc_floating_terminal_panel_multi_tab_maximize_promote_splitter_and_selection() {
+    use cpui::CursorIcon;
+    use floatsuite_app::state::DEFAULT_BOTTOM_TERMINAL_HEIGHT;
+
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) Open floating bottom terminal panel and verify multi-tab session management.
+    h.click(Role::Button, "切换底部终端");
+    assert!(h.app.bottom_terminal_open);
+    assert_eq!(h.app.bottom_terminals.len(), 1);
+    h.click(Role::Button, "新建底部终端");
+    assert_eq!(h.app.bottom_terminals.len(), 2);
+    assert_eq!(h.app.active_bottom_terminal, 1);
+
+    // 2) Clean 6px horizontal divider resizes terminal height and double-click resets it.
+    let split = h.get(Role::Splitter, "终端高度分隔条");
+    let s_rect = split.rect();
+    let s_start = split.center();
+    assert!((s_rect.h - 6.0).abs() < 0.5);
+    assert_eq!(h.move_to(s_start).cursor, CursorIcon::ResizeVertical);
+    h.drag_at(s_start, (s_start.0, s_start.1 - 80.0));
+    assert!((h.app.bottom_terminal_height - (DEFAULT_BOTTOM_TERMINAL_HEIGHT + 80.0)).abs() <= 1.0);
+    h.double_click(Role::Splitter, "终端高度分隔条");
+    assert_eq!(h.app.bottom_terminal_height, DEFAULT_BOTTOM_TERMINAL_HEIGHT);
+
+    // 3) Maximize & restore toggle expands terminal card over main pane cleanly.
+    h.click(Role::Button, "最大化终端面板");
+    assert!(h.app.bottom_terminal_maximized);
+    assert!(h.find(Role::Button, "history.flow").is_none());
+    h.click(Role::Button, "还原终端面板");
+    assert!(!h.app.bottom_terminal_maximized);
+    assert!(h.find(Role::Button, "history.flow").is_some());
+
+    // 4) Hover terminal canvas shows I-beam cursor; Select All + Copy copies text cleanly.
+    let canvas_center = h.get(Role::Document, "终端画布").center();
+    assert_eq!(h.move_to(canvas_center).cursor, CursorIcon::Text);
+    h.click(Role::Document, "终端画布");
+    let sel_all = if cfg!(target_os = "macos") {
+        Shortcut::command('a')
+    } else {
+        Shortcut::parse("ctrl-shift-a").expect("ctrl-shift-a")
+    };
+    let copy_key = if cfg!(target_os = "macos") {
+        Shortcut::command('c')
+    } else {
+        Shortcut::parse("ctrl-shift-c").expect("ctrl-shift-c")
+    };
+    h.shortcut(sel_all);
+    assert!(
+        h.app
+            .active_bottom_terminal()
+            .and_then(|t| t.selection)
+            .is_some_and(|s| !s.is_empty())
+    );
+    let copy_out = h.shortcut(copy_key);
+    assert!(copy_out.clipboard.is_some());
+
+    // 5) Promote bottom terminal to main tab bar, then demote back to bottom panel.
+    h.click(Role::Button, "移至主标签页");
+    assert_eq!(h.app.bottom_terminals.len(), 1);
+    let term_tab = h
+        .app
+        .tabs
+        .iter()
+        .find(|t| matches!(t.kind, TabKind::Terminal(_)))
+        .expect("promoted terminal tab")
+        .title
+        .clone();
+    h.secondary_click(Role::Button, &term_tab);
+    h.click(Role::MenuItem, "移至底部面板");
+    assert_eq!(h.app.bottom_terminals.len(), 2);
+    assert!(!h.app.tabs.iter().any(|t| matches!(t.kind, TabKind::Terminal(_))));
 }

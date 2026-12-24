@@ -32,12 +32,45 @@ use crate::views;
 
 /// Default sidebar width in logical pixels (also restored by double-clicking the splitter).
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 240.0;
+/// Default height of the Winc-style floating bottom terminal card.
+pub const DEFAULT_BOTTOM_TERMINAL_HEIGHT: f32 = 260.0;
 
 /// Active drag session for the Winc-style sidebar/right-pane splitter.
 #[derive(Debug, Clone, Copy)]
 pub struct SidebarDrag {
     pub start_x: f32,
     pub start_width: f32,
+}
+
+/// Active drag session for the Winc-style floating bottom terminal divider.
+#[derive(Debug, Clone, Copy)]
+pub struct BottomTerminalDrag {
+    pub start_y: f32,
+    pub start_height: f32,
+}
+
+/// Active text selection range in a terminal viewport (row, col).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub anchor: (u16, u16),
+    pub head: (u16, u16),
+    pub dragging: bool,
+}
+
+impl TerminalSelection {
+    /// Returns `(start, end)` ordered top-left to bottom-right.
+    pub fn normalized(self) -> ((u16, u16), (u16, u16)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    /// Returns `true` when start and end collapse to the exact same position.
+    pub fn is_empty(self) -> bool {
+        self.anchor == self.head
+    }
 }
 
 /// Active mode of the left sidebar.
@@ -451,7 +484,7 @@ impl RepeaterTabState {
     }
 }
 
-/// State for an interactive PTY terminal instance (Tab or bottom drawer).
+/// State for an interactive PTY terminal instance (Tab or floating bottom panel).
 pub struct TerminalTabState {
     pub id: u64,
     pub title: String,
@@ -462,9 +495,31 @@ pub struct TerminalTabState {
     pub scrollback_offset: usize,
     pub scroll_accum: f32,
     pub last_grid_size: (u16, u16),
+    pub last_cell_metrics: (f32, f32),
+    pub selection: Option<TerminalSelection>,
+    pub scrollbar_drag: bool,
     pub cached_snapshot: Option<TerminalSnapshot>,
     pub cached_revision: u64,
     pub snapshot_builds: u64,
+}
+
+impl TerminalTabState {
+    /// Returns the clean display label for a terminal tab pill (live OSC title or shell name).
+    pub fn display_label(&self) -> &str {
+        if let Some(snap) = &self.cached_snapshot {
+            let t = snap.title.trim();
+            if !t.is_empty() {
+                return t;
+            }
+        }
+        if let Some(session) = &self.session {
+            let name = session.shell_name();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        &self.title
+    }
 }
 
 /// State for the Proxy view and bottom sidebar summary card.
@@ -754,7 +809,11 @@ pub struct FloatSuiteApp {
     pub terminals: HashMap<u64, TerminalTabState>,
     pub bottom_terminal_open: bool,
     pub bottom_terminal_height: f32,
-    pub bottom_terminal: Option<TerminalTabState>,
+    pub bottom_terminal_maximized: bool,
+    pub bottom_terminal_drag: Option<BottomTerminalDrag>,
+    pub bottom_terminals: Vec<TerminalTabState>,
+    pub active_bottom_terminal: usize,
+    next_bottom_terminal_id: u64,
     pub proxy: ProxyState,
     pub history: HistoryState,
     pub plugins: PluginsState,
@@ -864,8 +923,12 @@ impl FloatSuiteApp {
             repeaters: HashMap::new(),
             terminals: HashMap::new(),
             bottom_terminal_open: false,
-            bottom_terminal_height: 220.0,
-            bottom_terminal: None,
+            bottom_terminal_height: DEFAULT_BOTTOM_TERMINAL_HEIGHT,
+            bottom_terminal_maximized: false,
+            bottom_terminal_drag: None,
+            bottom_terminals: Vec::new(),
+            active_bottom_terminal: 0,
+            next_bottom_terminal_id: 1,
             proxy: ProxyState::default(),
             history: HistoryState::default(),
             plugins: PluginsState::default(),
@@ -940,8 +1003,11 @@ impl FloatSuiteApp {
         self.active_tab_id = None;
         self.rename_tab_id = None;
         self.rename_tab_input.clear();
-        self.bottom_terminal = None;
+        self.bottom_terminals.clear();
+        self.active_bottom_terminal = 0;
         self.bottom_terminal_open = false;
+        self.bottom_terminal_maximized = false;
+        self.bottom_terminal_drag = None;
 
         self.workspace = Some(ws);
         self.floatsuite_tree = fs_tree;
@@ -2267,41 +2333,124 @@ impl FloatSuiteApp {
         let cwd = self.terminal_cwd();
         let id = self.alloc_tab_id();
         let term = self.create_terminal_state(id, "Terminal".to_owned(), cwd);
+        let title = term.display_label().to_owned();
         self.terminals.insert(id, term);
-        self.tabs.push(TabEntry::new(
-            id,
-            TabKind::Terminal(id),
-            "Terminal".to_owned(),
-            false,
-        ));
+        self.tabs
+            .push(TabEntry::new(id, TabKind::Terminal(id), title, false));
         self.active_tab_id = Some(id);
     }
 
-    /// Toggles the bottom terminal drawer, spawning its PTY on first open.
-    pub fn toggle_bottom_terminal(&mut self) {
-        self.bottom_terminal_open = !self.bottom_terminal_open;
-        if self.bottom_terminal_open && self.bottom_terminal.is_none() {
-            let cwd = self.terminal_cwd();
-            self.bottom_terminal = Some(self.create_terminal_state(0, "Terminal".to_owned(), cwd));
+    /// Returns the currently active terminal session inside the floating bottom panel.
+    pub fn active_bottom_terminal(&self) -> Option<&TerminalTabState> {
+        self.bottom_terminals.get(self.active_bottom_terminal)
+    }
+
+    /// Returns a mutable reference to the currently active bottom panel terminal session.
+    pub fn active_bottom_terminal_mut(&mut self) -> Option<&mut TerminalTabState> {
+        self.bottom_terminals.get_mut(self.active_bottom_terminal)
+    }
+
+    /// Spawns a new shell session tab inside the floating bottom terminal panel and focuses it.
+    pub fn add_bottom_terminal(&mut self) {
+        let cwd = self.terminal_cwd();
+        let id = self.next_bottom_terminal_id;
+        self.next_bottom_terminal_id = self.next_bottom_terminal_id.saturating_add(1);
+        let term = self.create_terminal_state(id, format!("Terminal {id}"), cwd);
+        self.bottom_terminals.push(term);
+        self.active_bottom_terminal = self.bottom_terminals.len().saturating_sub(1);
+        self.bottom_terminal_open = true;
+    }
+
+    /// Closes a terminal session tab inside the floating bottom terminal panel.
+    /// Closing the last session automatically hides the bottom panel.
+    pub fn close_bottom_terminal(&mut self, idx: usize) {
+        if idx >= self.bottom_terminals.len() {
+            return;
+        }
+        self.bottom_terminals.remove(idx);
+        if self.bottom_terminals.is_empty() {
+            self.active_bottom_terminal = 0;
+            self.bottom_terminal_open = false;
+            self.bottom_terminal_maximized = false;
+        } else if self.active_bottom_terminal >= self.bottom_terminals.len() {
+            self.active_bottom_terminal = self.bottom_terminals.len() - 1;
         }
     }
 
-    /// Respawns the bottom terminal or a terminal tab session.
+    /// Moves the active bottom terminal session up into the main tab bar (matching Winc).
+    pub fn promote_bottom_terminal_to_tab(&mut self) {
+        if self.active_bottom_terminal >= self.bottom_terminals.len() {
+            return;
+        }
+        let mut term = self.bottom_terminals.remove(self.active_bottom_terminal);
+        if self.bottom_terminals.is_empty() {
+            self.active_bottom_terminal = 0;
+            self.bottom_terminal_open = false;
+            self.bottom_terminal_maximized = false;
+        } else if self.active_bottom_terminal >= self.bottom_terminals.len() {
+            self.active_bottom_terminal = self.bottom_terminals.len() - 1;
+        }
+        let tab_id = self.alloc_tab_id();
+        term.id = tab_id;
+        let title = term.display_label().to_owned();
+        self.terminals.insert(tab_id, term);
+        self.tabs
+            .push(TabEntry::new(tab_id, TabKind::Terminal(tab_id), title, false));
+        self.active_tab_id = Some(tab_id);
+    }
+
+    /// Moves an open main Terminal tab down into the floating bottom terminal panel.
+    pub fn demote_terminal_tab_to_panel(&mut self, tab_id: u64) {
+        let Some(term) = self.terminals.remove(&tab_id) else {
+            return;
+        };
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
+            self.tabs.remove(pos);
+            if self.active_tab_id == Some(tab_id) {
+                self.active_tab_id = self
+                    .tabs
+                    .get(pos)
+                    .or_else(|| pos.checked_sub(1).and_then(|i| self.tabs.get(i)))
+                    .map(|t| t.id);
+            }
+        }
+        self.bottom_terminals.push(term);
+        self.active_bottom_terminal = self.bottom_terminals.len().saturating_sub(1);
+        self.bottom_terminal_open = true;
+    }
+
+    /// Toggles the floating bottom terminal panel, spawning its initial shell on first open.
+    pub fn toggle_bottom_terminal(&mut self) {
+        self.bottom_terminal_open = !self.bottom_terminal_open;
+        if self.bottom_terminal_open {
+            if self.bottom_terminals.is_empty() {
+                self.add_bottom_terminal();
+            }
+        } else {
+            self.bottom_terminal_maximized = false;
+        }
+    }
+
+    /// Respawns a terminal session in place, clearing stale selection and scrollback.
     pub fn respawn_terminal(&mut self, term: &mut TerminalTabState) {
         let cwd = term.cwd.clone();
         match self.backend.spawn_terminal(cwd, 24, 80) {
             Ok(session) => {
+                term.title = session.shell_name().to_owned();
                 term.session = Some(session);
                 term.error = None;
                 term.scrollback_offset = 0;
                 term.scroll_accum = 0.0;
                 term.last_grid_size = (24, 80);
+                term.selection = None;
+                term.scrollbar_drag = false;
                 term.cached_snapshot = None;
                 term.cached_revision = 0;
             }
             Err(err) => {
                 term.session = None;
                 term.error = Some(err);
+                term.selection = None;
                 term.cached_snapshot = None;
                 term.cached_revision = 0;
             }
@@ -2314,9 +2463,14 @@ impl FloatSuiteApp {
             Ok(s) => (Some(s), None),
             Err(err) => (None, Some(err)),
         };
+        let resolved_title = session
+            .as_ref()
+            .map(|s| s.shell_name().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(title);
         TerminalTabState {
             id,
-            title,
+            title: resolved_title,
             cwd,
             cwd_display,
             session,
@@ -2324,6 +2478,9 @@ impl FloatSuiteApp {
             scrollback_offset: 0,
             scroll_accum: 0.0,
             last_grid_size: (24, 80),
+            last_cell_metrics: (7.8, 20.0),
+            selection: None,
+            scrollbar_drag: false,
             cached_snapshot: None,
             cached_revision: 0,
             snapshot_builds: 0,
@@ -3434,7 +3591,7 @@ impl FloatSuiteApp {
 impl Drop for FloatSuiteApp {
     fn drop(&mut self) {
         self.terminals.clear();
-        self.bottom_terminal = None;
+        self.bottom_terminals.clear();
         self.backend.close_workspace();
         if let Some(dir) = self.temp_config_dir.take() {
             let _ = fs::remove_dir_all(dir);

@@ -11,13 +11,13 @@ pub mod terminal;
 use std::path::PathBuf;
 
 use cpui::accesskit::Role;
-use cpui::{Align, Color, CursorIcon, FileDialog, IconName, Motion, Side, Sizing, Tone, Ui};
+use cpui::{Align, Color, CursorIcon, FileDialog, IconName, Motion, Rect, Side, Sizing, Tone, Ui};
 
 use crate::actions::{Cmd, KeymapPreset, build_keymap_for, cmd_shortcut_label};
 use crate::file_dialog::{self, DialogPurpose};
 use crate::state::{
-    CaExportFormat, DEFAULT_SIDEBAR_WIDTH, FloatSuiteApp, SidebarDrag, TabKind, ThemeMode,
-    build_theme,
+    BottomTerminalDrag, CaExportFormat, DEFAULT_BOTTOM_TERMINAL_HEIGHT, DEFAULT_SIDEBAR_WIDTH,
+    FloatSuiteApp, SidebarDrag, TabKind, ThemeMode, build_theme,
 };
 
 /// Sidebar expand/collapse slide duration matching Winc (`SIDEBAR_ANIMATION = 200ms`).
@@ -219,6 +219,7 @@ enum TabBarAction {
     CloseUnpinned,
     TogglePin(u64),
     PromptRename(u64),
+    DemoteTerminalToPanel(u64),
     OpenFolder,
     OpenWorkspace(PathBuf),
     NewRepeater,
@@ -436,49 +437,105 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
     let border = card_border(is_dark);
     let shadow = card_shadow(is_dark);
     let has_tabs = !app.tabs.is_empty();
-    let mut dropped_to_open: Vec<PathBuf> = Vec::new();
+    let (_, win_h) = ui.window_size();
+    let min_term_h: f32 = 140.0;
+    let max_term_h: f32 = (win_h - 210.0).max(min_term_h);
 
-    let (_, pane_resp) = ui
-        .column()
-        .fill()
-        .bg(t.background)
-        .rounded(CARD_RADIUS)
-        .shadow(3.0, 0.5, shadow)
-        .when(is_dark, |c| c.border(1.0, border))
-        .overflow_hidden()
-        .children_with_response(|ui| {
-            show_tab_bar(app, chrome, ui);
-            if has_tabs {
-                ui.separator();
-            }
-            if app.bottom_terminal_open {
-                let mut term_h = app.bottom_terminal_height;
-                ui.resizable(&mut term_h)
-                    .vertical()
-                    .size_second()
-                    .min(120)
-                    .max(420)
-                    .min_rest(160)
-                    .first(|ui| {
-                        show_active_tab(app, ui);
-                    })
-                    .second(|ui| {
-                        show_bottom_terminal_drawer(app, ui);
-                    });
-                app.bottom_terminal_height = term_h;
-            } else {
-                show_active_tab(app, ui);
-            }
-        });
-
-    let mut pane_drop = ui.drop_target::<sidebar::DraggedTreePaths>(&pane_resp);
-    if let Some(sidebar::DraggedTreePaths(paths)) = pane_drop.drop() {
-        for path in paths {
-            if path.is_file() {
-                dropped_to_open.push(path);
+    // Handle active Winc-style vertical drag between the main card and bottom terminal card.
+    if let Some(drag) = app.bottom_terminal_drag {
+        let input = ui.input();
+        if !input.down || input.released || input.cancel || !app.bottom_terminal_open {
+            app.bottom_terminal_drag = None;
+        } else {
+            ui.set_cursor(CursorIcon::ResizeVertical);
+            if let Some((_, py)) = ui.pointer() {
+                let wanted = drag.start_height - (py - drag.start_y);
+                app.bottom_terminal_height = wanted.clamp(min_term_h, max_term_h).round();
             }
         }
     }
+
+    let mut dropped_to_open: Vec<PathBuf> = Vec::new();
+    let clamped_term_h = app
+        .bottom_terminal_height
+        .clamp(min_term_h, max_term_h)
+        .round();
+
+    // Right column hosts either a single full-height floating card, a maximized floating terminal
+    // card, or two stacked Winc floating cards separated by a clean 6px ISLAND_GAP drag bar.
+    ui.column().fill().children(|ui| {
+        if app.bottom_terminal_open && app.bottom_terminal_maximized {
+            show_bottom_terminal_card(app, true, ui);
+            return;
+        }
+
+        let (_, pane_resp) = ui
+            .column()
+            .fill()
+            .bg(t.background)
+            .rounded(CARD_RADIUS)
+            .shadow(3.0, 0.5, shadow)
+            .when(is_dark, |c| c.border(1.0, border))
+            .overflow_hidden()
+            .children_with_response(|ui| {
+                show_tab_bar(app, chrome, ui);
+                if has_tabs {
+                    ui.separator();
+                }
+                show_active_tab(app, ui);
+            });
+
+        let mut pane_drop = ui.drop_target::<sidebar::DraggedTreePaths>(&pane_resp);
+        if let Some(sidebar::DraggedTreePaths(paths)) = pane_drop.drop() {
+            for path in paths {
+                if path.is_file() {
+                    dropped_to_open.push(path);
+                }
+            }
+        }
+
+        if app.bottom_terminal_open {
+            // Clean invisible 6px Winc island gap between main card and floating terminal card:
+            // vertical resize cursor on hover/drag, double-click resets to default height.
+            let splitter = ui
+                .canvas(Sizing::FILL, ISLAND_GAP)
+                .aria_role(Role::Splitter)
+                .aria_label("终端高度分隔条")
+                .aria_range(
+                    f64::from(clamped_term_h),
+                    f64::from(min_term_h),
+                    f64::from(max_term_h),
+                )
+                .track_pointer()
+                .paint(|_| {});
+            ui.grab(&splitter);
+            if splitter.hovered() || app.bottom_terminal_drag.is_some() {
+                ui.set_cursor(CursorIcon::ResizeVertical);
+            }
+            if splitter.double_clicked() {
+                app.bottom_terminal_drag = None;
+                app.bottom_terminal_height = DEFAULT_BOTTOM_TERMINAL_HEIGHT
+                    .clamp(min_term_h, max_term_h)
+                    .round();
+            } else if splitter.pressed()
+                && app.bottom_terminal_drag.is_none()
+                && let Some((_, py)) = ui.pointer()
+            {
+                app.bottom_terminal_drag = Some(BottomTerminalDrag {
+                    start_y: py,
+                    start_height: clamped_term_h,
+                });
+            }
+
+            ui.column()
+                .w_fill()
+                .h(clamped_term_h)
+                .children(|ui| {
+                    show_bottom_terminal_card(app, false, ui);
+                });
+        }
+    });
+
     for path in dropped_to_open {
         app.open_path(path);
     }
@@ -617,6 +674,15 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                             .clicked()
                                         {
                                             action = Some(TabBarAction::TogglePin(tab_id));
+                                        }
+                                        if matches!(kind, TabKind::Terminal(_))
+                                            && ui
+                                                .menu_item("移至底部面板")
+                                                .icon(IconName::PanelBottom)
+                                                .clicked()
+                                        {
+                                            action =
+                                                Some(TabBarAction::DemoteTerminalToPanel(tab_id));
                                         }
                                         ui.menu_separator();
                                         if ui
@@ -773,6 +839,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
             TabBarAction::CloseOthers(id) => app.close_other_tabs(id),
             TabBarAction::CloseUnpinned => app.close_unpinned_tabs(),
             TabBarAction::TogglePin(id) => app.toggle_pin_tab(id),
+            TabBarAction::DemoteTerminalToPanel(id) => app.demote_terminal_tab_to_panel(id),
             TabBarAction::PromptRename(id) => {
                 if let Some(tab) = app.tabs.iter().find(|t| t.id == id) {
                     app.rename_tab_id = Some(id);
@@ -1136,6 +1203,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 | TabBarAction::CloseOthers(_)
                 | TabBarAction::CloseUnpinned
                 | TabBarAction::TogglePin(_)
+                | TabBarAction::DemoteTerminalToPanel(_)
                 | TabBarAction::PromptRename(_) => {}
             }
         }
@@ -1193,65 +1261,249 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn show_bottom_terminal_drawer(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+enum BottomTermAction {
+    Activate(usize),
+    CloseTab(usize),
+    AddTab,
+    PromoteToTab,
+    ToggleMaximize,
+    HidePanel,
+}
+
+fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut Ui<'_>) {
     let t = ui.theme();
-    let mut close_drawer = false;
+    let is_dark = t.is_dark();
+    let border = card_border(is_dark);
+    let shadow = card_shadow(is_dark);
+    let tab_active_fill = active_tab_bg(is_dark);
+    let active_idx = app.active_bottom_terminal;
+    let mut header_act: Option<BottomTermAction> = None;
     let mut term_ev = terminal::TerminalPaneEvents::default();
 
-    ui.column().fill().bg(t.background).children(|ui| {
-        ui.row()
-            .w_fill()
-            .h(26)
-            .px(10)
-            .gap(8)
-            .items_center()
-            .bg(t.surface)
-            .children(|ui| {
-                let cwd_display = app
-                    .bottom_terminal
-                    .as_ref()
-                    .map(|term| term.cwd_display.as_str())
-                    .unwrap_or("");
-                ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
-                    ui.text(format_args!(">_ Terminal ({cwd_display})"))
-                        .text_size(11.5)
-                        .muted()
-                        .truncate();
+    // Pre-collect tab header metadata to keep borrows clean.
+    let term_tabs: Vec<(u64, String, bool)> = app
+        .bottom_terminals
+        .iter()
+        .map(|term| {
+            let exited = term.session.as_ref().is_none_or(|s| s.is_exited());
+            (term.id, term.display_label().to_owned(), exited)
+        })
+        .collect();
+
+    ui.column()
+        .fill()
+        .bg(t.background)
+        .rounded(CARD_RADIUS)
+        .shadow(3.0, 0.5, shadow)
+        .when(is_dark, |c| c.border(1.0, border))
+        .overflow_hidden()
+        .children(|ui| {
+            // Winc-style 36px floating terminal card header: status-dot tab pills + '+' + panel actions.
+            ui.row()
+                .w_fill()
+                .h(36)
+                .px(8)
+                .gap(4)
+                .items_center()
+                .bg(t.background)
+                .children(|ui| {
+                    ui.scroll().w_fill().h(30).flex_row().children(|ui| {
+                        ui.row().h_fill().gap(4).items_center().children(|ui| {
+                            for (idx, (tid, label, exited)) in term_tabs.iter().enumerate() {
+                                let is_active = idx == active_idx;
+                                let dot_color = if *exited { t.warning } else { t.success };
+                                ui.key(("bottom_term_tab", *tid), |ui| {
+                                    let tab_hovered =
+                                        ui.local(("bterm_pill_hover", *tid), || false);
+                                    let tab_bg = if is_active {
+                                        tab_active_fill
+                                    } else if tab_hovered {
+                                        t.muted
+                                    } else {
+                                        t.background.alpha(0.0)
+                                    };
+                                    let mut label_hovered = false;
+                                    let mut close_hovered = false;
+                                    let (_, pill_resp) = ui
+                                        .row()
+                                        .h(26)
+                                        .pl(9)
+                                        .pr(5)
+                                        .gap(4)
+                                        .items_center()
+                                        .rounded(8)
+                                        .bg(tab_bg)
+                                        .children_with_response(|ui| {
+                                            ui.canvas(6, 6).pointer_events_none().paint(|p| {
+                                                p.rounded(
+                                                    Rect::new(0.0, 0.0, 6.0, 6.0),
+                                                    3.0,
+                                                    dot_color,
+                                                );
+                                            });
+                                            let mut label_theme = ui.theme();
+                                            label_theme.font_size = 12.5;
+                                            label_theme.control_height = 24.0;
+                                            label_theme.spacing = 4.0;
+                                            if !is_active {
+                                                label_theme.foreground = chrome_icon(is_dark);
+                                            }
+                                            label_theme.muted = t.background.alpha(0.0);
+                                            let btn_resp = ui.with_theme(label_theme, |ui| {
+                                                ui.button(format_args!("{label}"))
+                                                    .ghost()
+                                                    .aria_label(format_args!("底部终端标签 {label}"))
+                                                    .response()
+                                            });
+                                            label_hovered = btn_resp.hovered();
+                                            if btn_resp.clicked() {
+                                                header_act = Some(BottomTermAction::Activate(idx));
+                                            }
+
+                                            let mut close_theme = ui.theme();
+                                            close_theme.foreground = chrome_icon(is_dark);
+                                            close_theme.control_height_sm = 18.0;
+                                            close_theme.font_size_sm = 10.0;
+                                            close_theme.radius = 9.0;
+                                            close_theme.muted = if is_dark {
+                                                Color::hex(0x3a4354)
+                                            } else {
+                                                Color::hex(0xdce2ec)
+                                            };
+                                            ui.with_theme(close_theme, |ui| {
+                                                let close_resp = ui
+                                                    .button(format_args!("关闭终端 {label}"))
+                                                    .icon(IconName::Close)
+                                                    .icon_only()
+                                                    .small()
+                                                    .ghost()
+                                                    .aria_label(format_args!("关闭终端标签 {label}"))
+                                                    .tooltip(format_args!("关闭 {label}"))
+                                                    .response();
+                                                close_hovered = close_resp.hovered();
+                                                if close_resp.clicked() {
+                                                    header_act =
+                                                        Some(BottomTermAction::CloseTab(idx));
+                                                }
+                                            });
+                                        });
+                                    ui.local_mut(("bterm_pill_hover", *tid), || false, |h| {
+                                        *h = pill_resp.hovered() || label_hovered || close_hovered;
+                                    });
+                                });
+                            }
+
+                            with_chrome_icons(ui, |ui| {
+                                if ui
+                                    .button("新建底部终端")
+                                    .icon(IconName::Plus)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label("新建底部终端")
+                                    .tooltip("新建终端会话")
+                                    .clicked()
+                                {
+                                    header_act = Some(BottomTermAction::AddTab);
+                                }
+                            });
+                        });
+                    });
+
+                    with_chrome_icons(ui, |ui| {
+                        ui.row().gap(2).items_center().children(|ui| {
+                            if !term_tabs.is_empty()
+                                && ui
+                                    .button("移至标签页")
+                                    .icon(IconName::PanelBottomToEditor)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label("移至主标签页")
+                                    .tooltip("移至主标签栏")
+                                    .clicked()
+                            {
+                                header_act = Some(BottomTermAction::PromoteToTab);
+                            }
+
+                            let (max_icon, max_tip) = if maximized {
+                                (IconName::ChevronDown, "还原终端面板")
+                            } else {
+                                (IconName::ChevronUp, "最大化终端面板")
+                            };
+                            if ui
+                                .button(max_tip)
+                                .icon(max_icon)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label(max_tip)
+                                .tooltip(max_tip)
+                                .clicked()
+                            {
+                                header_act = Some(BottomTermAction::ToggleMaximize);
+                            }
+
+                            if ui
+                                .button("关闭底部终端")
+                                .icon(IconName::Close)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("关闭底部终端")
+                                .tooltip("隐藏终端面板")
+                                .clicked()
+                            {
+                                header_act = Some(BottomTermAction::HidePanel);
+                            }
+                        });
+                    });
                 });
-                let close_btn = ui
-                    .button("关闭底部终端")
-                    .icon(IconName::Close)
-                    .icon_only()
-                    .small()
-                    .ghost()
-                    .aria_label("关闭底部终端")
-                    .tooltip("关闭底部终端");
-                if close_btn.clicked() {
-                    close_drawer = true;
-                }
-            });
-        ui.separator();
-        if let Some(term) = app.bottom_terminal.as_mut() {
-            term_ev = terminal::show_terminal_pane(term, &app.backend, &app.clipboard, ui);
-        } else {
-            ui.column().fill().center().children(|ui| {
-                ui.text("终端未启动").text_sm().muted();
-            });
-        }
-    });
+
+            ui.separator();
+
+            if let Some(term) = app.bottom_terminals.get_mut(active_idx) {
+                term_ev = terminal::show_terminal_pane(term, &app.backend, &app.clipboard, ui);
+            } else {
+                ui.column().fill().center().children(|ui| {
+                    show_quiet_empty(ui, IconName::Terminal, "暂无活动终端会话");
+                });
+            }
+        });
 
     if term_ev.focused {
         app.terminal_focused = true;
     }
-    if term_ev.respawn && let Some(mut term) = app.bottom_terminal.take() {
+    if term_ev.respawn && active_idx < app.bottom_terminals.len() {
+        let mut term = app.bottom_terminals.remove(active_idx);
         app.respawn_terminal(&mut term);
-        app.bottom_terminal = Some(term);
+        app.bottom_terminals.insert(active_idx, term);
     }
     if term_ev.new_terminal {
-        app.open_terminal_tab();
+        app.add_bottom_terminal();
     }
-    if close_drawer || term_ev.close {
-        app.bottom_terminal_open = false;
+    if term_ev.close {
+        app.close_bottom_terminal(active_idx);
+    }
+
+    if let Some(act) = header_act {
+        match act {
+            BottomTermAction::Activate(idx) => {
+                if idx < app.bottom_terminals.len() {
+                    app.active_bottom_terminal = idx;
+                }
+            }
+            BottomTermAction::CloseTab(idx) => app.close_bottom_terminal(idx),
+            BottomTermAction::AddTab => app.add_bottom_terminal(),
+            BottomTermAction::PromoteToTab => app.promote_bottom_terminal_to_tab(),
+            BottomTermAction::ToggleMaximize => {
+                app.bottom_terminal_maximized = !app.bottom_terminal_maximized;
+            }
+            BottomTermAction::HidePanel => {
+                app.bottom_terminal_open = false;
+                app.bottom_terminal_maximized = false;
+            }
+        }
     }
 }
 

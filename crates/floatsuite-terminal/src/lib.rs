@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use thiserror::Error;
 
-const DEFAULT_SCROLLBACK: usize = 2000;
+const DEFAULT_SCROLLBACK: usize = 10_000;
 const READ_BUFFER_BYTES: usize = 32 * 1024;
 const WAKE_COALESCE_INTERVAL: Duration = Duration::from_millis(8);
 const READER_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
@@ -214,7 +214,12 @@ pub struct TerminalCell {
     pub fg: TerminalColor,
     pub bg: TerminalColor,
     pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
     pub inverse: bool,
+    pub wide: bool,
+    pub wide_continuation: bool,
 }
 
 impl Default for TerminalCell {
@@ -224,7 +229,12 @@ impl Default for TerminalCell {
             fg: TerminalColor::Default,
             bg: TerminalColor::Default,
             bold: false,
+            dim: false,
+            italic: false,
+            underline: false,
             inverse: false,
+            wide: false,
+            wide_continuation: false,
         }
     }
 }
@@ -238,6 +248,11 @@ pub struct TerminalSnapshot {
     pub cursor: (u16, u16),
     pub cursor_visible: bool,
     pub scrollback_len: usize,
+    pub scrollback_offset: usize,
+    pub alternate_screen: bool,
+    pub bracketed_paste: bool,
+    pub application_cursor: bool,
+    pub title: String,
     pub exited: bool,
 }
 
@@ -260,6 +275,7 @@ pub enum TerminalError {
 /// `Send + Sync`. Dropping the session terminates any still-running child
 /// process, closes the PTY handles, and waits for the reader thread to exit.
 pub struct TerminalSession {
+    shell_name: String,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
@@ -295,9 +311,18 @@ impl TerminalSession {
             .map_err(|err| TerminalError::Pty(err.to_string()))?;
 
         let shell = resolve_shell(cfg.shell.as_deref());
+        let shell_name = std::path::Path::new(&shell)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("shell")
+            .to_owned();
         let mut cmd = CommandBuilder::new(shell);
         cmd.cwd(&cfg.cwd);
         cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "FloatSuite");
+        cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
 
         let mut child = pair
             .slave
@@ -374,6 +399,7 @@ impl TerminalSession {
         };
 
         Ok(Self {
+            shell_name,
             master: Mutex::new(Some(pair.master)),
             writer: Mutex::new(Some(writer)),
             child: Mutex::new(Some(child)),
@@ -384,6 +410,11 @@ impl TerminalSession {
             exited,
             dropped,
         })
+    }
+
+    /// Returns the short display name of the spawned shell (e.g. `"zsh"`, `"bash"`).
+    pub fn shell_name(&self) -> &str {
+        &self.shell_name
     }
 
     /// Returns a monotonic revision counter (starting at `1`) that increments
@@ -453,6 +484,13 @@ impl TerminalSession {
         }
     }
 
+    /// Clears accumulated scrollback history and bumps the revision counter.
+    pub fn clear_scrollback(&self) {
+        let mut parser = self.parser.lock().unwrap_or_else(PoisonError::into_inner);
+        parser.screen_mut().clear_scrollback();
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
     /// Captures a snapshot of the currently visible grid (respecting scrollback offset).
     pub fn snapshot(&self) -> TerminalSnapshot {
         let parser = self.parser.lock().unwrap_or_else(PoisonError::into_inner);
@@ -467,8 +505,13 @@ impl TerminalSession {
             }
         }
         let cursor = screen.cursor_position();
-        let cursor_visible = !screen.hide_cursor() && screen.scrollback() == 0;
+        let scrollback_offset = screen.scrollback();
+        let cursor_visible = !screen.hide_cursor() && scrollback_offset == 0;
         let scrollback_len = screen.scrollback_len();
+        let alternate_screen = screen.alternate_screen();
+        let bracketed_paste = screen.bracketed_paste();
+        let application_cursor = screen.application_cursor();
+        let title = String::new();
         drop(parser);
         TerminalSnapshot {
             rows,
@@ -477,8 +520,23 @@ impl TerminalSession {
             cursor,
             cursor_visible,
             scrollback_len,
+            scrollback_offset,
+            alternate_screen,
+            bracketed_paste,
+            application_cursor,
+            title,
             exited: self.exited.load(Ordering::Acquire),
         }
+    }
+
+    /// Extracts plain text between two `(row, col)` coordinates in the visible viewport
+    /// (order-independent, inclusive of start, exclusive of end column).
+    pub fn text_between(&self, a: (u16, u16), b: (u16, u16)) -> String {
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        let parser = self.parser.lock().unwrap_or_else(PoisonError::into_inner);
+        parser
+            .screen()
+            .contents_between(start.0, start.1, end.0, end.1)
     }
 
     /// Returns the plain text contents of the currently visible grid.
@@ -611,7 +669,12 @@ fn convert_cell(cell: Option<&vt100::Cell>) -> TerminalCell {
         fg: convert_color(cell.fgcolor()),
         bg: convert_color(cell.bgcolor()),
         bold: cell.bold(),
+        dim: cell.dim(),
+        italic: cell.italic(),
+        underline: cell.underline(),
         inverse: cell.inverse(),
+        wide: cell.is_wide(),
+        wide_continuation: cell.is_wide_continuation(),
     }
 }
 
@@ -685,7 +748,7 @@ mod tests {
         let rows = NonZeroU16::new(4).unwrap();
         let cols = NonZeroU16::new(16).unwrap();
         let mut parser = vt100::Parser::new(rows, cols, 0);
-        parser.process(b"\x1b[1;7;38;2;10;20;30;48;5;42mX\x1b[0m");
+        parser.process(b"\x1b[1;3;4;7;38;2;10;20;30;48;5;42mX\x1b[0;2mD\x1b[0m");
         let cell = convert_cell(parser.screen().cell(0, 0));
         assert_eq!(
             cell,
@@ -694,9 +757,16 @@ mod tests {
                 fg: TerminalColor::Rgb(10, 20, 30),
                 bg: TerminalColor::Indexed(42),
                 bold: true,
+                dim: false,
+                italic: true,
+                underline: true,
                 inverse: true,
+                wide: false,
+                wide_continuation: false,
             }
         );
+        let dim_cell = convert_cell(parser.screen().cell(0, 1));
+        assert!(dim_cell.dim && !dim_cell.bold && dim_cell.ch == 'D');
         assert_eq!(convert_cell(None), TerminalCell::default());
     }
 

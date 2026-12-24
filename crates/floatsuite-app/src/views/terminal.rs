@@ -1,7 +1,17 @@
-//! Interactive PTY terminal canvas view shared between Terminal tabs and the bottom drawer.
+//! Interactive Winc-style PTY terminal canvas view shared between Terminal tabs and the
+//! floating bottom terminal panel.
+//!
+//! Features:
+//! - Winc Light/Dark ANSI 16 + 256 + 24-bit TrueColor palettes with bold/dim/italic/underline/wide
+//!   character rendering and batched paint coalescing
+//! - Native mouse text selection (click-drag, double-click word, triple-click line, Shift-extend),
+//!   I-beam cursor, and selection-aware copy
+//! - Zero-resize overlay scrollbar (draggable) and floating "jump to bottom" pill
+//! - Full terminal protocol support: bracketed paste, application cursor keys, alternate-screen
+//!   wheel-to-arrow translation, full Ctrl+A..Z, word-editing chords, and F1..F12
 
 use cpui::accesskit::Role;
-use cpui::{Color, Font, FontWeight, IconName, Key, KeyCode, Rect, Sizing, Ui};
+use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, KeyCode, Rect, Sizing, Ui};
 use floatsuite_terminal::{TerminalCell, TerminalColor};
 #[cfg(test)]
 use floatsuite_terminal::TerminalSnapshot;
@@ -9,12 +19,14 @@ use floatsuite_terminal::TerminalSnapshot;
 use crate::actions::Cmd;
 use crate::backend::BackendBridge;
 use crate::clipboard::Clipboard;
-use crate::state::TerminalTabState;
+use crate::state::{TerminalSelection, TerminalTabState};
 
-const TERMINAL_FONT_SIZE: f32 = 12.5;
-const PADDING_X: f32 = 10.0;
-const PADDING_Y: f32 = 6.0;
-const FALLBACK_CHAR_W: f32 = 7.5;
+const TERMINAL_FONT_SIZE: f32 = 13.0;
+const TERMINAL_LINE_HEIGHT: f32 = 20.0;
+const PADDING_X: f32 = 14.0;
+const PADDING_Y: f32 = 10.0;
+const SCROLLBAR_TRACK_W: f32 = 12.0;
+const FALLBACK_CHAR_W: f32 = 7.8;
 const SCROLL_PIXELS_PER_LINE: f32 = 20.0;
 const MAX_COALESCED_SPACES: usize = 4;
 
@@ -38,7 +50,7 @@ pub fn show_terminal_pane(
 
     if let Some(err) = term.error.as_deref() {
         ui.column().fill().center().gap(10).p(16).children(|ui| {
-            ui.text(format_args!("{err}")).text_sm();
+            ui.text(format_args!("{err}")).text_sm().muted();
             if ui.button("重试").outline().small().clicked() {
                 events.respawn = true;
             }
@@ -67,149 +79,272 @@ pub fn show_terminal_pane(
     let t = ui.theme();
     let is_dark = t.is_dark();
     let default_bg = if is_dark {
-        Color::hex(0x1b1f27)
+        Color::hex(0x181c23)
     } else {
         Color::hex(0xffffff)
     };
     let default_fg = if is_dark {
-        Color::hex(0xe2e8f0)
+        Color::hex(0xdfe1e5)
     } else {
         Color::hex(0x1e293b)
     };
+    let selection_fill = t.accent.alpha(if is_dark { 0.30 } else { 0.20 });
 
     let scrollback_offset = term.scrollback_offset;
+    let selection = term.selection;
+    let scrollbar_drag = term.scrollbar_drag;
     let snapshot = term
         .cached_snapshot
         .as_ref()
         .expect("terminal snapshot populated above");
     let scrollback_len = snapshot.scrollback_len;
+    let alternate_screen = snapshot.alternate_screen;
+    let bracketed_paste = snapshot.bracketed_paste;
+    let application_cursor = snapshot.application_cursor;
+    let snap_rows = snapshot.rows;
+    let snap_cols = snapshot.cols;
     let exited = snapshot.exited;
 
     let mut measured_grid: Option<(u16, u16)> = None;
+    let mut measured_metrics: Option<(f32, f32)> = None;
     let mut scroll_bottom = false;
     let mut canvas_res: Option<cpui::Response> = None;
+    let pointer_now = ui.pointer();
 
     ui.column().fill().bg(default_bg).children(|ui| {
-        if scrollback_offset > 0 {
-            ui.row()
-                .w_fill()
-                .h(28)
-                .px(10)
-                .gap(8)
-                .items_center()
-                .bg(t.surface)
-                .children(|ui| {
-                    ui.badge(format_args!("历史回看 -{scrollback_offset} 行"))
-                        .primary();
-                    ui.spacer();
-                    if ui
-                        .button("回到底部")
-                        .icon(IconName::ArrowDown)
-                        .small()
-                        .ghost()
-                        .clicked()
-                    {
-                        scroll_bottom = true;
+        ui.stack().fill().children(|ui| {
+            let res = ui
+                .canvas(Sizing::FILL, Sizing::FILL)
+                .focusable()
+                .keys(&[
+                    Key::Tab,
+                    Key::Escape,
+                    Key::PageUp,
+                    Key::PageDown,
+                    Key::Home,
+                    Key::End,
+                    Key::Up,
+                    Key::Down,
+                    Key::Left,
+                    Key::Right,
+                    Key::WordLeft,
+                    Key::WordRight,
+                    Key::Delete,
+                    Key::F1,
+                    Key::F2,
+                    Key::F3,
+                    Key::F4,
+                    Key::F5,
+                    Key::F6,
+                    Key::F7,
+                    Key::F8,
+                    Key::F9,
+                    Key::F10,
+                    Key::F11,
+                    Key::F12,
+                ])
+                .ime()
+                .aria_role(Role::Document)
+                .aria_label("终端画布")
+                .paint(|p| {
+                    p.opaque();
+                    let (w, h) = p.size();
+                    p.rect(Rect::new(0.0, 0.0, w, h), default_bg);
+
+                    let base_font = Font::mono(TERMINAL_FONT_SIZE);
+                    let char_w = p.measure(base_font, "M").max(FALLBACK_CHAR_W);
+                    let line_h = TERMINAL_LINE_HEIGHT;
+                    measured_metrics = Some((char_w, line_h));
+
+                    let right_pad = PADDING_X + SCROLLBAR_TRACK_W * 0.5;
+                    let avail_w = (w - PADDING_X - right_pad).max(0.0);
+                    let avail_h = (h - PADDING_Y * 2.0).max(0.0);
+                    let cols = (avail_w / char_w).floor().max(1.0) as u16;
+                    let rows = (avail_h / line_h).floor().max(1.0) as u16;
+                    if w > 0.0 && h > 0.0 {
+                        measured_grid = Some((rows, cols));
+                    }
+
+                    let snap_cols_u = usize::from(snapshot.cols);
+                    let mut run_buf = String::with_capacity(snap_cols_u.min(256));
+                    let sel_range = selection.filter(|s| !s.is_empty()).map(|s| s.normalized());
+                    let text_y_offset = ((line_h - TERMINAL_FONT_SIZE) * 0.42).floor();
+
+                    for row in 0..snapshot.rows {
+                        let y = PADDING_Y + f32::from(row) * line_h;
+                        let row_start = usize::from(row) * snap_cols_u;
+                        let row_end = (row_start + snap_cols_u).min(snapshot.cells.len());
+                        let row_cells = &snapshot.cells[row_start..row_end];
+
+                        // 1) Coalesced cell backgrounds
+                        emit_row_bg_spans(
+                            row_cells,
+                            default_fg,
+                            default_bg,
+                            is_dark,
+                            |start_col, len, bg| {
+                                let x = PADDING_X + f32::from(start_col) * char_w;
+                                let span_w = f32::from(len) * char_w + 0.5;
+                                p.rect(Rect::new(x, y, span_w, line_h), bg);
+                            },
+                        );
+
+                        // 2) Active text selection highlight
+                        if let Some(((sr, sc), (er, ec))) = sel_range
+                            && row >= sr
+                            && row <= er
+                        {
+                            let c0 = if row == sr { sc } else { 0 };
+                            let c1 = if row == er {
+                                ec.min(snapshot.cols)
+                            } else {
+                                snapshot.cols
+                            };
+                            if c1 > c0 {
+                                let x = PADDING_X + f32::from(c0) * char_w;
+                                let sel_w = f32::from(c1 - c0) * char_w;
+                                p.rect(Rect::new(x, y, sel_w, line_h), selection_fill);
+                            }
+                        }
+
+                        // 3) Coalesced styled text runs + underlines
+                        emit_row_text_runs(
+                            row_cells,
+                            default_fg,
+                            default_bg,
+                            is_dark,
+                            &mut run_buf,
+                            |start_col, span_cols, fg, bold, italic, underline, text| {
+                                let x = PADDING_X + f32::from(start_col) * char_w;
+                                let mut font = base_font;
+                                if bold {
+                                    font.weight = FontWeight::BOLD;
+                                }
+                                if italic {
+                                    font.italic = true;
+                                }
+                                p.text(font, (x, y + text_y_offset), text, fg);
+                                if underline {
+                                    let uw = f32::from(span_cols) * char_w;
+                                    p.line(
+                                        (x, y + line_h - 2.0),
+                                        (x + uw, y + line_h - 2.0),
+                                        1.0,
+                                        fg.alpha(0.85),
+                                    );
+                                }
+                            },
+                        );
+                    }
+
+                    // 4) Cursor & IME preedit (solid beam when focused, subtle outline block when unfocused)
+                    if snapshot.cursor_visible && !snapshot.exited {
+                        let (cur_row, cur_col) = snapshot.cursor;
+                        let cx = PADDING_X + f32::from(cur_col) * char_w;
+                        let cy = PADDING_Y + f32::from(cur_row) * line_h;
+                        let cursor_color = t.accent;
+                        let focused = p.response().focused();
+                        let preedit = p.ime().map(|ime| ime.preedit()).unwrap_or("");
+                        if !preedit.is_empty() {
+                            let preedit_w = p.measure(base_font, preedit).max(char_w);
+                            let preedit_bg = if is_dark {
+                                Color::hex(0x252c38)
+                            } else {
+                                Color::hex(0xeef3ff)
+                            };
+                            p.rounded(Rect::new(cx, cy + 1.0, preedit_w + 4.0, line_h - 2.0), 3.0, preedit_bg);
+                            p.text(base_font, (cx + 2.0, cy + text_y_offset), preedit, default_fg);
+                            p.line(
+                                (cx, cy + line_h - 1.5),
+                                (cx + preedit_w + 4.0, cy + line_h - 1.5),
+                                1.5,
+                                cursor_color,
+                            );
+                            p.ime_caret(Rect::new(cx + preedit_w + 4.0, cy, 2.0, line_h));
+                        } else if focused {
+                            p.rounded(
+                                Rect::new(cx, cy + 2.0, 2.0, line_h - 4.0),
+                                1.0,
+                                cursor_color,
+                            );
+                            p.ime_caret(Rect::new(cx, cy, 2.0, line_h));
+                        } else {
+                            let outline = t.muted_foreground.alpha(0.45);
+                            let r = Rect::new(cx, cy + 2.0, char_w, line_h - 4.0);
+                            p.line((r.x, r.y), (r.x + r.w, r.y), 1.0, outline);
+                            p.line((r.x, r.y + r.h), (r.x + r.w, r.y + r.h), 1.0, outline);
+                            p.line((r.x, r.y), (r.x, r.y + r.h), 1.0, outline);
+                            p.line((r.x + r.w, r.y), (r.x + r.w, r.y + r.h), 1.0, outline);
+                        }
+                    }
+
+                    // 5) Sleek Winc overlay scrollbar when scrollback history exists
+                    if scrollback_len > 0 && h > 24.0 && !alternate_screen {
+                        let canvas_rect = p.response().rect();
+                        let over_sb = pointer_now.is_some_and(|(px, _)| {
+                            px >= canvas_rect.x + w - SCROLLBAR_TRACK_W
+                                && px <= canvas_rect.x + w
+                        });
+                        let active_sb = scrollbar_drag || over_sb;
+                        let thumb_w = if active_sb { 6.0 } else { 4.0 };
+                        let track_top = 6.0;
+                        let track_h = (h - 12.0).max(16.0);
+                        let total_lines = (scrollback_len + usize::from(snapshot.rows)) as f32;
+                        let visible_frac = (f32::from(snapshot.rows) / total_lines).clamp(0.08, 1.0);
+                        let thumb_h = (track_h * visible_frac).max(24.0).min(track_h);
+                        let ratio = 1.0 - (scrollback_offset as f32 / scrollback_len as f32).clamp(0.0, 1.0);
+                        let thumb_y = track_top + ratio * (track_h - thumb_h);
+                        let thumb_x = w - thumb_w - 3.0;
+                        let thumb_color = if active_sb {
+                            t.muted_foreground.alpha(if is_dark { 0.55 } else { 0.45 })
+                        } else {
+                            t.muted_foreground.alpha(if is_dark { 0.28 } else { 0.22 })
+                        };
+                        p.rounded(
+                            Rect::new(thumb_x, thumb_y, thumb_w, thumb_h),
+                            thumb_w * 0.5,
+                            thumb_color,
+                        );
                     }
                 });
-            ui.separator();
-        }
+            ui.grab(&res);
+            canvas_res = Some(res);
 
-        let res = ui
-            .canvas(Sizing::FILL, Sizing::FILL)
-            .focusable()
-            .keys(&[Key::Tab, Key::Escape, Key::PageUp, Key::PageDown])
-            .ime()
-            .aria_role(Role::Document)
-            .aria_label("终端画布")
-            .paint(|p| {
-                p.opaque();
-                let (w, h) = p.size();
-                p.rect(Rect::new(0.0, 0.0, w, h), default_bg);
-
-                let base_font = Font::mono(TERMINAL_FONT_SIZE);
-                let mut bold_font = base_font;
-                bold_font.weight = FontWeight::BOLD;
-                let char_w = p.measure(base_font, "M").max(FALLBACK_CHAR_W);
-                let line_h = (TERMINAL_FONT_SIZE * 1.35).ceil();
-
-                let avail_w = (w - PADDING_X * 2.0).max(0.0);
-                let avail_h = (h - PADDING_Y * 2.0).max(0.0);
-                let cols = (avail_w / char_w).floor().max(1.0) as u16;
-                let rows = (avail_h / line_h).floor().max(1.0) as u16;
-                if w > 0.0 && h > 0.0 {
-                    measured_grid = Some((rows, cols));
-                }
-
-                // Batch-render each row by coalescing contiguous same-color background spans
-                // and contiguous same-style ASCII text runs, cutting paint calls by ~50x-100x.
-                let snap_cols = usize::from(snapshot.cols);
-                let mut run_buf = String::with_capacity(snap_cols.min(256));
-                for row in 0..snapshot.rows {
-                    let y = PADDING_Y + f32::from(row) * line_h;
-                    let row_start = usize::from(row) * snap_cols;
-                    let row_end = (row_start + snap_cols).min(snapshot.cells.len());
-                    let row_cells = &snapshot.cells[row_start..row_end];
-
-                    emit_row_bg_spans(row_cells, default_fg, default_bg, is_dark, |start_col, len, bg| {
-                        let x = PADDING_X + f32::from(start_col) * char_w;
-                        let span_w = f32::from(len) * char_w + 0.5;
-                        p.rect(Rect::new(x, y, span_w, line_h), bg);
+            // Floating overlay "jump to bottom" pill when scrolled up — zero layout shift / zero PTY resize!
+            if scrollback_offset > 0 && !alternate_screen {
+                ui.column()
+                    .fill()
+                    .p(12)
+                    .justify_end()
+                    .items_end()
+                    .children(|ui| {
+                        ui.row()
+                            .rounded(14)
+                            .bg(t.background.alpha(0.95))
+                            .border(1.0, t.border_strong)
+                            .shadow_sm()
+                            .px(4)
+                            .py(1)
+                            .children(|ui| {
+                                if ui
+                                    .button(format_args!("回到底部 (-{scrollback_offset})"))
+                                    .icon(IconName::ArrowDown)
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                                {
+                                    scroll_bottom = true;
+                                }
+                            });
                     });
-
-                    emit_row_text_runs(
-                        row_cells,
-                        default_fg,
-                        default_bg,
-                        is_dark,
-                        &mut run_buf,
-                        |start_col, fg, bold, text| {
-                            let x = PADDING_X + f32::from(start_col) * char_w;
-                            let font = if bold { bold_font } else { base_font };
-                            p.text(font, (x, y + 1.0), text, fg);
-                        },
-                    );
-                }
-
-                if snapshot.cursor_visible && !snapshot.exited {
-                    let (cur_row, cur_col) = snapshot.cursor;
-                    let cx = PADDING_X + f32::from(cur_col) * char_w;
-                    let cy = PADDING_Y + f32::from(cur_row) * line_h;
-                    let cursor_color = if is_dark {
-                        Color::hex(0x60a5fa)
-                    } else {
-                        Color::hex(0x2563eb)
-                    };
-                    let preedit = p.ime().map(|ime| ime.preedit()).unwrap_or("");
-                    if !preedit.is_empty() {
-                        let preedit_w = p.measure(base_font, preedit).max(char_w);
-                        let preedit_bg = if is_dark {
-                            Color::hex(0x1e293b)
-                        } else {
-                            Color::hex(0xeff6ff)
-                        };
-                        p.rect(Rect::new(cx, cy, preedit_w + 2.0, line_h), preedit_bg);
-                        p.text(base_font, (cx + 1.0, cy + 1.0), preedit, default_fg);
-                        p.line(
-                            (cx, cy + line_h - 1.0),
-                            (cx + preedit_w + 2.0, cy + line_h - 1.0),
-                            1.5,
-                            cursor_color,
-                        );
-                        p.ime_caret(Rect::new(cx + preedit_w + 2.0, cy, 2.0, line_h));
-                    } else {
-                        p.rect(Rect::new(cx, cy + 1.0, 2.0, line_h - 2.0), cursor_color);
-                        p.ime_caret(Rect::new(cx, cy, 2.0, line_h));
-                    }
-                }
-            });
-        canvas_res = Some(res);
+            }
+        });
 
         if exited {
             ui.separator();
             ui.row()
                 .w_fill()
-                .h(36)
+                .h(34)
                 .px(12)
                 .gap(8)
                 .items_center()
@@ -235,7 +370,11 @@ pub fn show_terminal_pane(
         return events;
     };
 
-    // Resize PTY only when layout grid dimensions change.
+    if let Some(metrics) = measured_metrics {
+        term.last_cell_metrics = metrics;
+    }
+
+    // Resize PTY only when layout grid dimensions actually change.
     if let Some((rows, cols)) = measured_grid
         && (rows, cols) != term.last_grid_size
         && let Some(session) = &term.session
@@ -244,30 +383,165 @@ pub fn show_terminal_pane(
         term.last_grid_size = (rows, cols);
     }
 
-    // Handle smooth trackpad & mouse wheel scrollback with fractional line accumulator.
+    // Pointer cursor, scrollbar dragging, and Winc-style mouse text selection.
+    let rect = res.rect();
+    let (char_w, line_h) = term.last_cell_metrics;
+    let in_scrollbar = |px: f32| {
+        scrollback_len > 0
+            && !alternate_screen
+            && rect.w > SCROLLBAR_TRACK_W
+            && px >= rect.x + rect.w - SCROLLBAR_TRACK_W
+            && px <= rect.x + rect.w
+    };
+
+    if term.scrollbar_drag {
+        let input = ui.input();
+        if !input.down || input.released || input.cancel {
+            term.scrollbar_drag = false;
+        } else if let Some((_, py)) = ui.pointer()
+            && scrollback_len > 0
+            && rect.h > 12.0
+        {
+            let frac = ((py - rect.y - 6.0) / (rect.h - 12.0)).clamp(0.0, 1.0);
+            let next_offset = ((1.0 - frac) * scrollback_len as f32).round() as usize;
+            set_scrollback(term, next_offset.min(scrollback_len));
+        }
+    } else if res.hovered()
+        && let Some((px, _)) = ui.pointer()
+    {
+        if in_scrollbar(px) {
+            ui.set_cursor(CursorIcon::Default);
+        } else {
+            ui.set_cursor(CursorIcon::Text);
+        }
+    }
+
+    let point_to_cell = |px: f32, py: f32, between: bool| -> (u16, u16) {
+        let rel_x = (px - rect.x - PADDING_X).max(0.0);
+        let rel_y = (py - rect.y - PADDING_Y).max(0.0);
+        let max_row = snap_rows.saturating_sub(1);
+        let row = (rel_y / line_h).floor().clamp(0.0, f32::from(max_row)) as u16;
+        let col_f = rel_x / char_w.max(1.0);
+        let col = if between {
+            col_f.round()
+        } else {
+            col_f.floor()
+        }
+        .clamp(0.0, f32::from(snap_cols)) as u16;
+        (row, col)
+    };
+
+    // Begin scrollbar drag or text selection on press.
+    if res.pressed()
+        && ui.input().pressed
+        && let Some((px, py)) = ui.pointer()
+    {
+        if in_scrollbar(px) {
+            term.scrollbar_drag = true;
+            if scrollback_len > 0 && rect.h > 12.0 {
+                let frac = ((py - rect.y - 6.0) / (rect.h - 12.0)).clamp(0.0, 1.0);
+                let next_offset = ((1.0 - frac) * scrollback_len as f32).round() as usize;
+                set_scrollback(term, next_offset.min(scrollback_len));
+            }
+        } else if ui.input().shift {
+            let head = point_to_cell(px, py, true);
+            let anchor = term.selection.map_or((0, 0), |s| s.anchor);
+            term.selection = Some(TerminalSelection {
+                anchor,
+                head,
+                dragging: true,
+            });
+        } else {
+            let cell = point_to_cell(px, py, true);
+            term.selection = Some(TerminalSelection {
+                anchor: cell,
+                head: cell,
+                dragging: true,
+            });
+        }
+    }
+
+    // Continue active text selection drag smoothly even outside canvas bounds while mouse held.
+    if let Some(mut sel) = term.selection
+        && sel.dragging
+    {
+        let input = ui.input();
+        if !input.down || input.released || input.cancel {
+            sel.dragging = false;
+            term.selection = if sel.is_empty() { None } else { Some(sel) };
+        } else if let Some((px, py)) = ui.pointer() {
+            ui.set_cursor(CursorIcon::Text);
+            sel.head = point_to_cell(px, py, true);
+            term.selection = Some(sel);
+        }
+    }
+
+    // Double-click selects word; triple-click selects entire line (exact Winc behavior).
+    if res.clicks() >= 2
+        && let Some((px, py)) = ui.pointer()
+        && !in_scrollbar(px)
+        && let Some(snap) = term.cached_snapshot.as_ref()
+    {
+        let (row, col) = point_to_cell(px, py, false);
+        if res.clicks() >= 3 {
+            term.selection = Some(TerminalSelection {
+                anchor: (row, 0),
+                head: (row, snap.cols),
+                dragging: false,
+            });
+        } else if let Some((c0, c1)) = word_bounds_at(snap, row, col) {
+            term.selection = Some(TerminalSelection {
+                anchor: (row, c0),
+                head: (row, c1),
+                dragging: false,
+            });
+        }
+    }
+
+    // Handle smooth trackpad & mouse wheel scrollback (or Up/Down arrows on alternate screen).
     if res.hovered() && ui.input().scroll.abs() > f32::EPSILON {
         let lines = accumulate_scroll_lines(&mut term.scroll_accum, ui.input().scroll);
         if lines != 0 {
-            let next = if lines < 0 {
-                term.scrollback_offset
-                    .saturating_add(lines.unsigned_abs())
-                    .min(scrollback_len)
-            } else {
-                term.scrollback_offset.saturating_sub(lines as usize)
-            };
-            if next != term.scrollback_offset {
-                term.scrollback_offset = next;
+            if alternate_screen && !exited {
+                // Full-screen TUI apps (less, vim, man, git log) receive arrow key steps.
+                let seq = if lines < 0 {
+                    if application_cursor { b"\x1bOA" } else { b"\x1b[A" }
+                } else if application_cursor {
+                    b"\x1bOB"
+                } else {
+                    b"\x1b[B"
+                };
+                let count = lines.unsigned_abs().min(8);
+                let mut buf = Vec::with_capacity(count * seq.len());
+                for _ in 0..count {
+                    buf.extend_from_slice(seq);
+                }
                 if let Some(session) = &term.session {
-                    session.set_scrollback_offset(next);
+                    let _ = session.write_bytes(&buf);
                 }
             } else {
-                term.scroll_accum = 0.0;
+                let next = if lines < 0 {
+                    term.scrollback_offset
+                        .saturating_add(lines.unsigned_abs())
+                        .min(scrollback_len)
+                } else {
+                    term.scrollback_offset.saturating_sub(lines as usize)
+                };
+                if next != term.scrollback_offset {
+                    term.selection = None;
+                    set_scrollback(term, next);
+                } else {
+                    term.scroll_accum = 0.0;
+                }
             }
         }
     }
 
-    let mut copy_screen = false;
+    let mut copy_selection_or_all = false;
+    let mut copy_all_screen = false;
     let mut paste_clip = false;
+    let mut select_all = false;
+    let mut clear_screen = false;
 
     // Handle keyboard / IME / Winc-aligned terminal shortcuts when focused.
     events.focused = res.focused();
@@ -277,7 +551,11 @@ pub fn show_terminal_pane(
         if let Some(ime) = ui.ime_on(&res) {
             ime_pasted = ime.pasted();
             if !ime.text().is_empty() {
-                to_send.extend_from_slice(ime.text().as_bytes());
+                if ime_pasted && bracketed_paste {
+                    append_bracketed_paste(&mut to_send, ime.text());
+                } else {
+                    to_send.extend_from_slice(ime.text().as_bytes());
+                }
             }
         }
 
@@ -285,19 +563,38 @@ pub fn show_terminal_pane(
             to_send.push(b'\t');
         }
 
+        let up = if application_cursor { b"\x1bOA".as_slice() } else { b"\x1b[A".as_slice() };
+        let down = if application_cursor { b"\x1bOB".as_slice() } else { b"\x1b[B".as_slice() };
+        let right = if application_cursor { b"\x1bOC".as_slice() } else { b"\x1b[C".as_slice() };
+        let left = if application_cursor { b"\x1bOD".as_slice() } else { b"\x1b[D".as_slice() };
+
         for (key, bytes) in [
             (Key::Enter, b"\r".as_slice()),
             (Key::Backspace, b"\x7f".as_slice()),
             (Key::Escape, b"\x1b".as_slice()),
-            (Key::Up, b"\x1b[A".as_slice()),
-            (Key::Down, b"\x1b[B".as_slice()),
-            (Key::Right, b"\x1b[C".as_slice()),
-            (Key::Left, b"\x1b[D".as_slice()),
+            (Key::Up, up),
+            (Key::Down, down),
+            (Key::Right, right),
+            (Key::Left, left),
+            (Key::WordLeft, b"\x1bb".as_slice()),
+            (Key::WordRight, b"\x1bf".as_slice()),
             (Key::Home, b"\x1b[H".as_slice()),
             (Key::End, b"\x1b[F".as_slice()),
             (Key::Delete, b"\x1b[3~".as_slice()),
             (Key::PageUp, b"\x1b[5~".as_slice()),
             (Key::PageDown, b"\x1b[6~".as_slice()),
+            (Key::F1, b"\x1bOP".as_slice()),
+            (Key::F2, b"\x1bOQ".as_slice()),
+            (Key::F3, b"\x1bOR".as_slice()),
+            (Key::F4, b"\x1bOS".as_slice()),
+            (Key::F5, b"\x1b[15~".as_slice()),
+            (Key::F6, b"\x1b[17~".as_slice()),
+            (Key::F7, b"\x1b[18~".as_slice()),
+            (Key::F8, b"\x1b[19~".as_slice()),
+            (Key::F9, b"\x1b[20~".as_slice()),
+            (Key::F10, b"\x1b[21~".as_slice()),
+            (Key::F11, b"\x1b[23~".as_slice()),
+            (Key::F12, b"\x1b[24~".as_slice()),
         ] {
             if ui.key_pressed_on(&res, key) {
                 to_send.extend_from_slice(bytes);
@@ -314,10 +611,35 @@ pub fn show_terminal_pane(
             }
 
             let m = shortcut.mods;
+            // Word / line deletion chords (Alt+Backspace -> \x1b\x7f, macOS Cmd+Backspace -> \x15).
+            if matches!(shortcut.key, KeyCode::Named(Key::Backspace)) {
+                if m.alt && !m.ctrl && !m.cmd {
+                    to_send.extend_from_slice(b"\x1b\x7f");
+                    continue;
+                }
+                if cfg!(target_os = "macos") && m.cmd && !m.ctrl && !m.alt {
+                    to_send.push(0x15);
+                    continue;
+                }
+            }
+            if cfg!(target_os = "macos") && m.cmd && !m.ctrl && !m.alt && !m.shift {
+                match shortcut.key {
+                    KeyCode::Named(Key::Left) => {
+                        to_send.push(0x01);
+                        continue;
+                    }
+                    KeyCode::Named(Key::Right) => {
+                        to_send.push(0x05);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
             // Winc COMMON terminal shortcuts: Ctrl+Insert copy, Shift+Insert paste.
             if matches!(shortcut.key, KeyCode::Named(Key::Insert)) {
                 if m.ctrl && !m.shift && !m.alt && !m.cmd {
-                    copy_screen = true;
+                    copy_selection_or_all = true;
                     continue;
                 }
                 if m.shift && !m.ctrl && !m.alt && !m.cmd && !ime_pasted {
@@ -328,16 +650,18 @@ pub fn show_terminal_pane(
 
             if let KeyCode::Char(ch) = shortcut.key {
                 let lower = ch.to_ascii_lowercase();
-                let is_mac_cmd = cfg!(target_os = "macos") && m.cmd && !m.ctrl && !m.alt && !m.shift;
+                let is_mac_cmd =
+                    cfg!(target_os = "macos") && m.cmd && !m.ctrl && !m.alt && !m.shift;
                 let is_pc_ctrl_shift =
                     !cfg!(target_os = "macos") && m.ctrl && m.shift && !m.alt && !m.cmd;
                 let is_plain_ctrl = m.ctrl && !m.shift && !m.alt && !m.cmd;
 
                 if is_mac_cmd || is_pc_ctrl_shift {
                     match lower {
-                        'c' => copy_screen = true,
+                        'c' => copy_selection_or_all = true,
                         'v' if !ime_pasted => paste_clip = true,
-                        'k' => to_send.push(0x0c),
+                        'a' => select_all = true,
+                        'k' => clear_screen = true,
                         'w' => events.close = true,
                         't' => events.new_terminal = true,
                         _ => {}
@@ -348,18 +672,12 @@ pub fn show_terminal_pane(
                         paste_clip = true;
                         continue;
                     }
+                    // Full Ctrl+A..Z control byte mapping (0x01..=0x1a) plus Ctrl+\ / Ctrl+] / Ctrl+_.
                     match lower {
-                        'a' => to_send.push(0x01),
-                        'b' => to_send.push(0x02),
-                        'c' => to_send.push(0x03),
-                        'd' => to_send.push(0x04),
-                        'e' => to_send.push(0x05),
-                        'k' => to_send.push(0x0b),
-                        'l' => to_send.push(0x0c),
-                        'r' => to_send.push(0x12),
-                        'u' => to_send.push(0x15),
-                        'w' => to_send.push(0x17),
-                        'z' => to_send.push(0x1a),
+                        'a'..='z' => to_send.push((lower as u8) - b'a' + 1),
+                        '\\' => to_send.push(0x1c),
+                        ']' => to_send.push(0x1d),
+                        '_' => to_send.push(0x1f),
                         _ => {}
                     }
                 }
@@ -367,6 +685,7 @@ pub fn show_terminal_pane(
         }
 
         if !to_send.is_empty() && !exited && term.session.is_some() {
+            term.selection = None;
             reset_scrollback(term);
             if let Some(session) = &term.session {
                 let _ = session.write_bytes(&to_send);
@@ -374,23 +693,70 @@ pub fn show_terminal_pane(
         }
     }
 
+    let has_selection = term.selection.is_some_and(|s| !s.is_empty());
     ui.context_menu(&res).children(|ui| {
-        if ui.menu_item("复制整屏文本").clicked() {
-            copy_screen = true;
+        if ui
+            .menu_item("复制")
+            .icon(IconName::Copy)
+            .disabled(!has_selection)
+            .clicked()
+        {
+            copy_selection_or_all = true;
         }
-        if ui.menu_item("粘贴").clicked() {
+        if ui
+            .menu_item("粘贴")
+            .icon(IconName::Clipboard)
+            .clicked()
+        {
             paste_clip = true;
         }
-        if ui.menu_item("回到底部").clicked() {
+        if ui.menu_item("全选").clicked() {
+            select_all = true;
+        }
+        if ui.menu_item("复制整屏文本").clicked() {
+            copy_all_screen = true;
+        }
+        ui.menu_separator();
+        if ui.menu_item("清屏").icon(IconName::Trash).clicked() {
+            clear_screen = true;
+        }
+        if scrollback_offset > 0
+            && ui
+                .menu_item("回到底部")
+                .icon(IconName::ArrowDown)
+                .clicked()
+        {
             scroll_bottom = true;
         }
         ui.menu_separator();
-        if ui.menu_item("重启终端").clicked() {
+        if ui
+            .menu_item("重启终端")
+            .icon(IconName::Refresh)
+            .clicked()
+        {
             events.respawn = true;
         }
     });
 
-    if copy_screen && let Some(session) = &term.session {
+    if select_all {
+        term.selection = Some(TerminalSelection {
+            anchor: (0, 0),
+            head: (snap_rows.saturating_sub(1), snap_cols),
+            dragging: false,
+        });
+    }
+    if copy_selection_or_all && let Some(session) = &term.session {
+        let text = if let Some(sel) = term.selection.filter(|s| !s.is_empty()) {
+            let (start, end) = sel.normalized();
+            let extracted = session.text_between(start, end);
+            term.selection = None;
+            extracted
+        } else {
+            session.plain_text()
+        };
+        clipboard.write_text(ui, &text);
+    }
+    if copy_all_screen && let Some(session) = &term.session {
         let text = session.plain_text();
         clipboard.write_text(ui, &text);
     }
@@ -400,9 +766,26 @@ pub fn show_terminal_pane(
         && !text.is_empty()
         && term.session.is_some()
     {
+        term.selection = None;
+        reset_scrollback(term);
+        let mut payload = Vec::with_capacity(text.len() + 16);
+        if bracketed_paste {
+            append_bracketed_paste(&mut payload, &text);
+        } else {
+            payload.extend_from_slice(text.as_bytes());
+        }
+        if let Some(session) = &term.session {
+            let _ = session.write_bytes(&payload);
+        }
+    }
+    if clear_screen && term.session.is_some() {
+        term.selection = None;
         reset_scrollback(term);
         if let Some(session) = &term.session {
-            let _ = session.write_bytes(text.as_bytes());
+            session.clear_scrollback();
+            if !exited {
+                let _ = session.write_bytes(b"\x0c");
+            }
         }
     }
     if scroll_bottom && term.session.is_some() {
@@ -412,13 +795,71 @@ pub fn show_terminal_pane(
     events
 }
 
+fn append_bracketed_paste(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(b"\x1b[200~");
+    // Strip any embedded bracketed-paste terminator so pasted payloads cannot break out.
+    let sanitized = text.replace("\x1b[201~", "");
+    out.extend_from_slice(sanitized.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~' | '@' | '+' | '%')
+}
+
+fn word_bounds_at(
+    snapshot: &floatsuite_terminal::TerminalSnapshot,
+    row: u16,
+    col: u16,
+) -> Option<(u16, u16)> {
+    let cols = usize::from(snapshot.cols);
+    let row_start = usize::from(row).checked_mul(cols)?;
+    let row_end = (row_start + cols).min(snapshot.cells.len());
+    let row_cells = snapshot.cells.get(row_start..row_end)?;
+    if row_cells.is_empty() {
+        return None;
+    }
+    let mut idx = usize::from(col).min(row_cells.len() - 1);
+    if row_cells[idx].wide_continuation && idx > 0 {
+        idx -= 1;
+    }
+    let target = row_cells[idx].ch;
+    if target == ' ' {
+        return None;
+    }
+    let want_word = is_word_char(target);
+    let mut start = idx;
+    while start > 0 {
+        let prev = row_cells[start - 1];
+        if prev.wide_continuation || (prev.ch != ' ' && is_word_char(prev.ch) == want_word) {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut end = idx + 1;
+    while end < row_cells.len() {
+        let cur = row_cells[end];
+        if cur.wide_continuation || (cur.ch != ' ' && is_word_char(cur.ch) == want_word) {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    Some((start as u16, end as u16))
+}
+
+fn set_scrollback(term: &mut TerminalTabState, offset: usize) {
+    term.scrollback_offset = offset;
+    if let Some(session) = &term.session {
+        session.set_scrollback_offset(offset);
+    }
+}
+
 fn reset_scrollback(term: &mut TerminalTabState) {
     term.scroll_accum = 0.0;
     if term.scrollback_offset > 0 {
-        term.scrollback_offset = 0;
-        if let Some(session) = &term.session {
-            session.set_scrollback_offset(0);
-        }
+        set_scrollback(term, 0);
     }
 }
 
@@ -446,7 +887,7 @@ fn emit_row_bg_spans(
 
     for (col_idx, cell) in row_cells.iter().enumerate() {
         let bg = if cell.inverse {
-            map_terminal_color(cell.fg, default_fg, is_dark)
+            map_terminal_fg(cell.fg, cell.bold, cell.dim, default_fg, is_dark)
         } else {
             map_terminal_color(cell.bg, default_bg, is_dark)
         };
@@ -474,27 +915,40 @@ fn emit_row_bg_spans(
 }
 
 /// Coalesces contiguous same-style ASCII text runs in a single row while placing non-ASCII
-/// glyphs at their exact cell columns so monospace alignment never drifts.
+/// and wide glyphs at their exact cell columns so monospace alignment never drifts.
 fn emit_row_text_runs(
     row_cells: &[TerminalCell],
     default_fg: Color,
     default_bg: Color,
     is_dark: bool,
     run_buf: &mut String,
-    mut emit: impl FnMut(u16, Color, bool, &str),
+    mut emit: impl FnMut(u16, u16, Color, bool, bool, bool, &str),
 ) {
     run_buf.clear();
     let mut run_start: u16 = 0;
     let mut run_fg = default_fg;
     let mut run_bold = false;
+    let mut run_italic = false;
+    let mut run_underline = false;
     let mut pending_spaces: usize = 0;
 
     for (col_idx, cell) in row_cells.iter().enumerate() {
-        if cell.ch == ' ' {
+        if cell.wide_continuation {
+            continue;
+        }
+        if cell.ch == ' ' && !cell.underline {
             if !run_buf.is_empty() {
                 pending_spaces += 1;
                 if pending_spaces > MAX_COALESCED_SPACES {
-                    emit(run_start, run_fg, run_bold, run_buf.as_str());
+                    emit(
+                        run_start,
+                        run_buf.len() as u16,
+                        run_fg,
+                        run_bold,
+                        run_italic,
+                        run_underline,
+                        run_buf.as_str(),
+                    );
                     run_buf.clear();
                     pending_spaces = 0;
                 }
@@ -505,12 +959,19 @@ fn emit_row_text_runs(
         let fg = if cell.inverse {
             map_terminal_color(cell.bg, default_bg, is_dark)
         } else {
-            map_terminal_color(cell.fg, default_fg, is_dark)
+            map_terminal_fg(cell.fg, cell.bold, cell.dim, default_fg, is_dark)
         };
         let bold = cell.bold;
+        let italic = cell.italic;
+        let underline = cell.underline;
 
-        if cell.ch.is_ascii_graphic() {
-            if !run_buf.is_empty() && run_fg == fg && run_bold == bold {
+        if cell.ch.is_ascii_graphic() || (cell.ch == ' ' && underline) {
+            if !run_buf.is_empty()
+                && run_fg == fg
+                && run_bold == bold
+                && run_italic == italic
+                && run_underline == underline
+            {
                 for _ in 0..pending_spaces {
                     run_buf.push(' ');
                 }
@@ -518,29 +979,56 @@ fn emit_row_text_runs(
                 run_buf.push(cell.ch);
             } else {
                 if !run_buf.is_empty() {
-                    emit(run_start, run_fg, run_bold, run_buf.as_str());
+                    emit(
+                        run_start,
+                        run_buf.len() as u16,
+                        run_fg,
+                        run_bold,
+                        run_italic,
+                        run_underline,
+                        run_buf.as_str(),
+                    );
                     run_buf.clear();
                 }
                 pending_spaces = 0;
                 run_start = col_idx as u16;
                 run_fg = fg;
                 run_bold = bold;
+                run_italic = italic;
+                run_underline = underline;
                 run_buf.push(cell.ch);
             }
         } else {
             if !run_buf.is_empty() {
-                emit(run_start, run_fg, run_bold, run_buf.as_str());
+                emit(
+                    run_start,
+                    run_buf.len() as u16,
+                    run_fg,
+                    run_bold,
+                    run_italic,
+                    run_underline,
+                    run_buf.as_str(),
+                );
                 run_buf.clear();
             }
             pending_spaces = 0;
             let mut utf8 = [0u8; 4];
             let s = cell.ch.encode_utf8(&mut utf8);
-            emit(col_idx as u16, fg, bold, s);
+            let span = if cell.wide { 2 } else { 1 };
+            emit(col_idx as u16, span, fg, bold, italic, underline, s);
         }
     }
 
     if !run_buf.is_empty() {
-        emit(run_start, run_fg, run_bold, run_buf.as_str());
+        emit(
+            run_start,
+            run_buf.len() as u16,
+            run_fg,
+            run_bold,
+            run_italic,
+            run_underline,
+            run_buf.as_str(),
+        );
         run_buf.clear();
     }
 }
@@ -552,12 +1040,12 @@ pub(crate) fn count_batched_paint_commands(
     is_dark: bool,
 ) -> (usize, usize) {
     let default_bg = if is_dark {
-        Color::hex(0x1b1f27)
+        Color::hex(0x181c23)
     } else {
         Color::hex(0xffffff)
     };
     let default_fg = if is_dark {
-        Color::hex(0xe2e8f0)
+        Color::hex(0xdfe1e5)
     } else {
         Color::hex(0x1e293b)
     };
@@ -578,7 +1066,7 @@ pub(crate) fn count_batched_paint_commands(
             default_bg,
             is_dark,
             &mut run_buf,
-            |_, _, _, _| {
+            |_, _, _, _, _, _, _| {
                 text_count += 1;
             },
         );
@@ -590,6 +1078,21 @@ fn color_rgb(r: u8, g: u8, b: u8) -> Color {
     Color::hex((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
 }
 
+fn map_terminal_fg(
+    color: TerminalColor,
+    bold: bool,
+    dim: bool,
+    default: Color,
+    is_dark: bool,
+) -> Color {
+    let effective = match color {
+        TerminalColor::Indexed(idx @ 0..=7) if bold => TerminalColor::Indexed(idx + 8),
+        other => other,
+    };
+    let base = map_terminal_color(effective, default, is_dark);
+    if dim { base.alpha(0.62) } else { base }
+}
+
 fn map_terminal_color(color: TerminalColor, default: Color, is_dark: bool) -> Color {
     match color {
         TerminalColor::Default => default,
@@ -598,14 +1101,15 @@ fn map_terminal_color(color: TerminalColor, default: Color, is_dark: bool) -> Co
     }
 }
 
+/// Winc-aligned high-contrast Light & Dark ANSI 16 palettes + standard xterm-256 cube & grays.
 fn xterm_256_color(idx: u8, is_dark: bool) -> Color {
     const DARK_ANSI: [u32; 16] = [
-        0x1e293b, 0xf87171, 0x4ade80, 0xfacc15, 0x60a5fa, 0xc084fc, 0x22d3ee, 0xe2e8f0, 0x64748b,
-        0xfca5a5, 0x86efac, 0xfde047, 0x93c5fd, 0xd8b4fe, 0x67e8f9, 0xf8fafc,
+        0x2b2d30, 0xf75464, 0x5fb865, 0xd6ae58, 0x548af7, 0xc77dbb, 0x2aacb8, 0xdfe1e5, 0x6f737a,
+        0xff7a86, 0x73bd79, 0xf2c55c, 0x6ba0ff, 0xd896cb, 0x4cc3ce, 0xffffff,
     ];
     const LIGHT_ANSI: [u32; 16] = [
-        0x0f172a, 0xdc2626, 0x16a34a, 0xca8a04, 0x2563eb, 0x9333ea, 0x0891b2, 0x475569, 0x64748b,
-        0xef4444, 0x22c55e, 0xeab308, 0x3b82f6, 0xa855f7, 0x06b6d4, 0x0f172a,
+        0x000000, 0xc7222d, 0x067d17, 0x9e7b0a, 0x1750eb, 0x871094, 0x00627a, 0x6c707e, 0x5e6066,
+        0xe55765, 0x3e8f48, 0xc27d04, 0x3574f0, 0xa33eb5, 0x0e8c9e, 0xa8adbd,
     ];
 
     match idx {
@@ -662,7 +1166,7 @@ mod tests {
                     },
                     bg: TerminalColor::Default,
                     bold: c < 2,
-                    inverse: false,
+                    ..TerminalCell::default()
                 };
             }
         }
@@ -674,7 +1178,7 @@ mod tests {
                 fg: TerminalColor::Indexed(15),
                 bg: TerminalColor::Indexed(4),
                 bold: true,
-                inverse: false,
+                ..TerminalCell::default()
             };
         }
 
@@ -685,6 +1189,11 @@ mod tests {
             cursor: (20, 0),
             cursor_visible: true,
             scrollback_len: 0,
+            scrollback_offset: 0,
+            alternate_screen: false,
+            bracketed_paste: false,
+            application_cursor: false,
+            title: String::new(),
             exited: false,
         };
 
@@ -705,7 +1214,11 @@ mod tests {
             row[i].ch = ch;
         }
         row[3].ch = '中';
+        row[3].wide = true;
+        row[4].wide_continuation = true;
         row[5].ch = '文';
+        row[5].wide = true;
+        row[6].wide_continuation = true;
         for (i, ch) in "ok".chars().enumerate() {
             row[7 + i].ch = ch;
         }
@@ -716,9 +1229,16 @@ mod tests {
 
         let mut buf = String::new();
         let mut emitted: Vec<(u16, String)> = Vec::new();
-        emit_row_text_runs(&row, default_fg, default_bg, false, &mut buf, |col, _, _, text| {
-            emitted.push((col, text.to_owned()));
-        });
+        emit_row_text_runs(
+            &row,
+            default_fg,
+            default_bg,
+            false,
+            &mut buf,
+            |col, _, _, _, _, _, text| {
+                emitted.push((col, text.to_owned()));
+            },
+        );
 
         assert_eq!(
             emitted,
@@ -742,5 +1262,31 @@ mod tests {
         assert!((accum - (-4.0)).abs() < 1e-5);
         assert_eq!(accumulate_scroll_lines(&mut accum, 24.0), 1);
         assert!(accum.abs() < 1e-5);
+    }
+
+    #[test]
+    fn word_bounds_selects_identifiers_and_urls() {
+        let cols: u16 = 40;
+        let mut cells = vec![TerminalCell::default(); usize::from(cols)];
+        for (i, ch) in "curl https://api.test/v1 ok".chars().enumerate() {
+            cells[i].ch = ch;
+        }
+        let snap = TerminalSnapshot {
+            rows: 1,
+            cols,
+            cells,
+            cursor: (0, 0),
+            cursor_visible: true,
+            scrollback_len: 0,
+            scrollback_offset: 0,
+            alternate_screen: false,
+            bracketed_paste: false,
+            application_cursor: false,
+            title: String::new(),
+            exited: false,
+        };
+        assert_eq!(word_bounds_at(&snap, 0, 8), Some((5, 24)));
+        assert_eq!(word_bounds_at(&snap, 0, 1), Some((0, 4)));
+        assert_eq!(word_bounds_at(&snap, 0, 4), None);
     }
 }
