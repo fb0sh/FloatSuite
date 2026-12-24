@@ -1,0 +1,41 @@
+# 工作台、文件优先模型与编辑器规范
+
+## 文件优先的工作区结构
+
+打开任意本地目录即成为工作区，FloatSuite 产生的数据全部集中落在 `<workspace>/.floatsuite/` 内，不污染用户项目根目录（实现见 [workspace.rs](../../crates/floatsuite-core/src/workspace.rs)）：
+
+| 路径 | 角色 | 默认打开方式 | 受保护 |
+| --- | --- | --- | --- |
+| `.floatsuite/stream.proxy` | 代理拦截流入口 | `TabKind::Proxy`（Burp 风格拦截队列） | 是 |
+| `.floatsuite/history.flow` | SQLite WAL 流量历史库（自动迁移旧版 `history.db`） | `TabKind::History` | 是 |
+| `.floatsuite/config/proxy.toml` | 代理监听、拦截开关与 TLS 校验配置 | `.toml` 可视化 / 源码双模式，保存或外部改写后热加载 | 目录受保护 |
+| `.floatsuite/config/plugins.toml` | 禁用插件 ID 列表 | `.toml` 可视化 / 源码双模式，热加载 | 目录受保护 |
+| `.floatsuite/config/workbench.toml` | 键位预设与恢复标签页（自动迁移旧版 `config.toml`） | `.toml` 可视化 / 源码双模式，热加载 | 目录受保护 |
+| `.floatsuite/repeater/*.http`（及工作区任意 `.http`） | HTTP 重放请求文件（二进制 Body 自动 `# @body-encoding base64`） | `TabKind::Repeater` | 否 |
+| `.floatsuite/plugins/*.js` | 工作区单文件 QuickJS-NG 插件（覆盖同名全局插件） | Winc 代码编辑器（保存自动重载插件） | 否 |
+
+## Winc 风格界面与交互约定
+
+视觉配色与尺寸对齐 Winc（浮岛卡片 `#FFFFFF` / `#181C23`，外框托盘 `#F1F2F5` / `#101318`，卡片间距 `ISLAND_GAP = 6pt`）：
+
+- **左侧文件栏**（[sidebar.rs](../../crates/floatsuite-app/src/views/sidebar.rs)）：
+  - 上区默认展开 `.floatsuite`，细横线分隔下区项目文件树（跳过 `.git`、`target`、`node_modules`）。
+  - **单击文件夹**（整行任意位置，不仅限于箭头）立即展开/折叠；**单击文件**直接打开对应视图；方向键仅浏览选中，不触发打开。
+  - 支持 `Shift` 连续多选与 `Cmd/Ctrl` 离散多选（多选修饰键按下时不打开文件），右键菜单与拖拽移动支持批量操作。
+  - **侧栏分隔条**（[mod.rs](../../crates/floatsuite-app/src/views/mod.rs)）：`6px` 隐形命中区（仅悬浮显示 `ResizeHorizontal` 光标），双击重置为 `240pt`，向左拖过最小宽度一半自动折叠并记忆折叠前宽度，同一次按住向右拖回可无缝展开。
+- **右侧标签栏**：
+  - 统一承载 `history.flow`、`stream.proxy`、`Plugins`、`.http`、普通文件与 `Terminal`；**所有标签页均支持右键重命名、固定与关闭**（固定标签移至左侧且禁止 `Mod+W` 关闭）。
+  - 标签外胶囊统一悬停态，关闭/固定按钮为 `18×18` 圆形（`radius = 9.0`）垂直居中于 `28pt` 胶囊内。
+- **键位方案**（[actions.rs](../../crates/floatsuite-app/src/actions.rs)）：
+  - 支持 `VS Code`（默认）与 `IntelliJ IDEA (Winc)` 双预设，可在底部设置弹窗或 `workbench.toml` 切换并实时生效。
+
+## Winc 代码编辑器与 `.toml` 双模式编辑器
+
+- **代码编辑器**（[file_editor.rs](../../crates/floatsuite-app/src/views/file_editor.rs)、[syntax.rs](../../crates/floatsuite-app/src/views/syntax.rs)）：
+  - 无边框、无蓝色焦点环、无冗余路径顶栏，直接铺满主卡片。
+  - 右对齐行号槽（点击选中整行）、`6px` 内缩圆角当前行高亮（浅色 `#F5F8FE` / 深色 `#222733`）、Winc 精确 Light/Dark 语法高亮（`TOML`/`JSON`/`JS`/`TS`/`Rust`/`Python`/`YAML`/`Shell`/`Markdown`/`HTTP`）。
+  - 滚动遵循 `cpui` 累加语义（`scroll > 0` 向下，`scroll_x > 0` 向右）；横向滚动上限严格按最长行可视宽度钳位，未溢出时禁止横向滑动。
+  - 底部状态栏左侧（无临时状态提示时）显示相对路径面包屑，右侧实时显示 `{行}:{列}`、`LF/CRLF`、`UTF-8`、`空格: 2` 与语言名称。
+- **`.toml` 可视化与源码双模式**（[toml_editor.rs](../../crates/floatsuite-app/src/views/toml_editor.rs)）：
+  - 任意 `.toml` 文件默认以 **可视化** 模式打开，顶部提供 `可视化 | 源码` 切换与 `保存` 按钮，双向实时同步 `file.content`；TOML 解析失败时提供一键切回源码修复。
+  - `.floatsuite/config/{proxy,plugins,workbench}.toml` 渲染带说明的专用表单，保存后触发配置热重载；通用 `.toml` 递归渲染顶层字段、`[section]` 卡片与“添加配置项”行。
