@@ -1336,6 +1336,18 @@ fn capture_visual_screenshots() {
     h.frame();
     save_harness_png(&h, &out_dir.join("repeater_light.png"));
 
+    // 3.5) Code Editor (Light) — hide bottom terminal and open proxy.toml to match Winc screenshot
+    h.click(Role::Button, "切换底部终端");
+    h.click(Role::TreeItem, "proxy.toml");
+    h.frame();
+    // Place caret on line 2 so current-line highlight + active gutter number + Ln:Col are visible
+    h.click(Role::MultilineTextInput, "文件内容 proxy.toml");
+    h.key(Key::Up);
+    h.frame();
+    save_harness_png(&h, &out_dir.join("code_editor_light.png"));
+    h.click(Role::Button, "切换底部终端");
+    h.frame();
+
     // Switch to Dark Theme
     h.click(Role::Button, "切换主题");
     h.frame();
@@ -1355,6 +1367,12 @@ fn capture_visual_screenshots() {
     h.click(Role::Button, "login.http");
     h.frame();
     save_harness_png(&h, &out_dir.join("repeater_dark.png"));
+
+    // 7) Code Editor (Dark)
+    h.click(Role::Button, "切换底部终端");
+    h.click(Role::Button, "proxy.toml");
+    h.frame();
+    save_harness_png(&h, &out_dir.join("code_editor_dark.png"));
 }
 
 #[test]
@@ -2115,4 +2133,90 @@ fn winc_floating_terminal_panel_multi_tab_maximize_promote_splitter_and_selectio
     h.click(Role::MenuItem, "移至底部面板");
     assert_eq!(h.app.bottom_terminals.len(), 2);
     assert!(!h.app.tabs.iter().any(|t| matches!(t.kind, TabKind::Terminal(_))));
+}
+
+#[test]
+fn winc_code_editor_editing_auto_indent_tab_undo_redo_and_status_bar() {
+    use cpui::CursorIcon;
+
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    fs::write(
+        dir.path().join(".mise.toml"),
+        "[tools]\nrust = \"1.97.1\"\n",
+    )
+    .expect("write .mise.toml");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) Single-click opens `.mise.toml` in frameless Winc code editor and shows status bar metadata.
+    h.click(Role::TreeItem, ".mise.toml");
+    let editor = h.get(Role::MultilineTextInput, "文件内容 .mise.toml");
+    let rect = editor.rect();
+    assert!(h.find(Role::Label, "TOML").is_some());
+    assert!(h.find(Role::Label, "UTF-8").is_some());
+    assert!(h.find(Role::Label, "空格: 2").is_some());
+    assert!(h.find(Role::Label, "LF").is_some());
+
+    // Hovering editor text area shows I-beam cursor; hovering gutter shows default pointer.
+    assert_eq!(
+        h.move_to((rect.x + rect.w * 0.5, rect.y + 40.0)).cursor,
+        CursorIcon::Text
+    );
+    assert_eq!(
+        h.move_to((rect.x + 12.0, rect.y + 40.0)).cursor,
+        CursorIcon::Default
+    );
+
+    // 2) Focus editor, navigate to EOF, indent with Tab, type, Enter auto-indents, then Shift+Tab outdents.
+    h.click(Role::MultilineTextInput, "文件内容 .mise.toml");
+    h.key(Key::Tab);
+    h.type_text("node = \"22\"");
+    h.key(Key::Enter);
+    h.type_text("go = \"1.24\"");
+
+    let fid = match h
+        .app
+        .tabs
+        .iter()
+        .find(|t| t.title == ".mise.toml")
+        .expect(".mise.toml tab")
+        .kind
+    {
+        TabKind::File(id) => id,
+        _ => panic!("expected file tab"),
+    };
+    assert_eq!(
+        h.app.files.get(&fid).expect("file").content,
+        "[tools]\nrust = \"1.97.1\"\n  node = \"22\"\n  go = \"1.24\""
+    );
+    // Cursor is at line 4, col 14 -> status bar displays `4:14`.
+    assert!(h.find(Role::Label, "4:14").is_some());
+
+    // 3) Shift+Tab outdents current line by 2 spaces.
+    h.shortcut(Shortcut::parse("shift-tab").expect("shift-tab"));
+    assert_eq!(
+        h.app.files.get(&fid).expect("file").content,
+        "[tools]\nrust = \"1.97.1\"\n  node = \"22\"\ngo = \"1.24\""
+    );
+
+    // 4) Undo & Redo work cleanly via Mod+Z / Mod+Shift+Z.
+    h.shortcut(Shortcut::command('z'));
+    assert_eq!(
+        h.app.files.get(&fid).expect("file").content,
+        "[tools]\nrust = \"1.97.1\"\n  node = \"22\"\n  go = \"1.24\""
+    );
+    h.shortcut(Shortcut::parse("mod-shift-z").expect("mod-shift-z"));
+    assert_eq!(
+        h.app.files.get(&fid).expect("file").content,
+        "[tools]\nrust = \"1.97.1\"\n  node = \"22\"\ngo = \"1.24\""
+    );
+
+    // 5) Mod+S persists edited content to disk and clears dirty state.
+    h.shortcut(Shortcut::command('s'));
+    assert!(!h.app.files.get(&fid).expect("file").dirty);
+    let saved = fs::read_to_string(dir.path().join(".mise.toml")).expect("read saved .mise.toml");
+    assert_eq!(saved, "[tools]\nrust = \"1.97.1\"\n  node = \"22\"\ngo = \"1.24\"");
 }

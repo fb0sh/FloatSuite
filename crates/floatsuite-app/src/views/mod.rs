@@ -6,6 +6,7 @@ pub mod plugins;
 pub mod proxy;
 pub mod repeater;
 pub mod sidebar;
+pub mod syntax;
 pub mod terminal;
 
 use std::path::PathBuf;
@@ -1228,7 +1229,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             let mut want_save = false;
             if let Some(file) = app.files.get_mut(&file_id) {
                 let (changed_dirty, save_clicked) =
-                    file_editor::show_file_editor(file, &title, ui);
+                    file_editor::show_file_editor(file, &title, &app.clipboard, ui);
                 dirty_update = changed_dirty;
                 want_save = save_clicked;
             }
@@ -1519,6 +1520,40 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut new_preset: Option<KeymapPreset> = None;
     let bottom_term_key = cmd_shortcut_label(ui, Cmd::ToggleBottomTerminal);
 
+    let active_file_meta = app.active_tab_id.and_then(|tid| {
+        let tab = app.tabs.iter().find(|tb| tb.id == tid)?;
+        let TabKind::File(fid) = tab.kind else {
+            return None;
+        };
+        let file = app.files.get(&fid)?;
+        if file.load_failed {
+            return None;
+        }
+        let (line, col) = file.cursor_line_col();
+        let eol = file.line_ending_label();
+        let lang = syntax::SyntaxLang::from_path(&file.path).display_name();
+        let breadcrumb = app.workspace.as_ref().map(|ws| {
+            let root_name = ws
+                .root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("workspace");
+            match file.path.strip_prefix(&ws.root) {
+                Ok(rel) => {
+                    let mut parts = vec![root_name.to_owned()];
+                    for comp in rel.components() {
+                        if let std::path::Component::Normal(seg) = comp {
+                            parts.push(seg.to_string_lossy().into_owned());
+                        }
+                    }
+                    parts.join("  ›  ")
+                }
+                Err(_) => file.path.display().to_string(),
+            }
+        });
+        Some((line, col, eol, lang, breadcrumb))
+    });
+
     // Seamless Winc footer sitting directly on the outer shell tray (no harsh divider line)
     ui.row()
         .w_fill()
@@ -1581,8 +1616,26 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .text_size(11.5)
                         .muted()
                         .truncate();
+                } else if let Some((_, _, _, _, Some(ref crumb))) = active_file_meta {
+                    ui.text(format_args!("{crumb}"))
+                        .text_size(11.5)
+                        .muted()
+                        .truncate();
                 }
             });
+
+            if let Some((line, col, eol, lang, _)) = &active_file_meta {
+                ui.row().gap(10).items_center().children(|ui| {
+                    ui.text(format_args!("{line}:{col}"))
+                        .text_size(11.5)
+                        .muted()
+                        .tabular_nums(true);
+                    ui.text(*eol).text_size(11.5).muted();
+                    ui.text("UTF-8").text_size(11.5).muted();
+                    ui.text("空格: 2").text_size(11.5).muted();
+                    ui.text(*lang).text_size(11.5).muted();
+                });
+            }
 
             with_chrome_icons(ui, |ui| {
                 let ca_btn = ui

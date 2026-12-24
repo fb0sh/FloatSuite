@@ -1,0 +1,513 @@
+//! Fast, zero-dependency line-oriented syntax highlighter using Winc's exact Light & Dark
+//! color palettes (`LIGHT_TOKENS.syntax` / `DARK_TOKENS.syntax`).
+
+use std::ops::Range;
+use std::path::Path;
+
+use cpui::Color;
+
+/// Recognized file languages for syntax highlighting and status-bar display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxLang {
+    Toml,
+    Json,
+    JavaScript,
+    Rust,
+    Python,
+    Yaml,
+    Shell,
+    Markdown,
+    Http,
+    Plain,
+}
+
+impl SyntaxLang {
+    /// Infers syntax language from a file's extension or filename.
+    pub fn from_path(path: &Path) -> Self {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        match ext.as_deref() {
+            Some("toml") => Self::Toml,
+            Some("json" | "jsonc") => Self::Json,
+            Some("js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx") => Self::JavaScript,
+            Some("rs") => Self::Rust,
+            Some("py" | "pyi") => Self::Python,
+            Some("yml" | "yaml") => Self::Yaml,
+            Some("sh" | "bash" | "zsh" | "fish") => Self::Shell,
+            Some("md" | "markdown") => Self::Markdown,
+            Some("http") => Self::Http,
+            _ => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if name == "dockerfile" || name.ends_with("rc") {
+                    Self::Shell
+                } else {
+                    Self::Plain
+                }
+            }
+        }
+    }
+
+    /// Short uppercase language badge displayed in the Winc-style bottom status bar.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Toml => "TOML",
+            Self::Json => "JSON",
+            Self::JavaScript => "JavaScript",
+            Self::Rust => "Rust",
+            Self::Python => "Python",
+            Self::Yaml => "YAML",
+            Self::Shell => "Shell",
+            Self::Markdown => "Markdown",
+            Self::Http => "HTTP",
+            Self::Plain => "纯文本",
+        }
+    }
+}
+
+/// Semantic syntax token kinds mapped to Winc's exact Light/Dark syntax palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    Normal,
+    Keyword,
+    String,
+    Number,
+    Comment,
+    Section,
+    Property,
+    Function,
+    Type,
+}
+
+/// A highlighted slice of a single source line (`byte_range` relative to line start).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightSpan {
+    pub range: Range<usize>,
+    pub kind: TokenKind,
+}
+
+/// Maps a [`TokenKind`] to Winc's exact Light/Dark palette color + italic flag.
+pub fn token_style(kind: TokenKind, is_dark: bool) -> (Color, bool) {
+    if is_dark {
+        match kind {
+            TokenKind::Normal => (Color::hex(0xbcbec4), false),
+            TokenKind::Keyword => (Color::hex(0xcf8e6d), false),
+            TokenKind::String => (Color::hex(0x6aab73), false),
+            TokenKind::Number => (Color::hex(0x2aacb8), false),
+            TokenKind::Comment => (Color::hex(0x7a7e85), true),
+            TokenKind::Section => (Color::hex(0xb3ae60), false),
+            TokenKind::Property => (Color::hex(0xc77dbb), false),
+            TokenKind::Function => (Color::hex(0x56a8f5), false),
+            TokenKind::Type => (Color::hex(0x56a8f5), false),
+        }
+    } else {
+        match kind {
+            TokenKind::Normal => (Color::hex(0x080808), false),
+            TokenKind::Keyword => (Color::hex(0x0033b3), false),
+            TokenKind::String => (Color::hex(0x057414), false),
+            TokenKind::Number => (Color::hex(0x1750eb), false),
+            TokenKind::Comment => (Color::hex(0x767676), true),
+            TokenKind::Section => (Color::hex(0x736207), false),
+            TokenKind::Property => (Color::hex(0x871094), false),
+            TokenKind::Function => (Color::hex(0x00627a), false),
+            TokenKind::Type => (Color::hex(0x00627a), false),
+        }
+    }
+}
+
+/// Tokenizes a single line (without trailing `\n`) into non-overlapping, covering spans.
+pub fn highlight_line(lang: SyntaxLang, line: &str, out: &mut Vec<HighlightSpan>) {
+    out.clear();
+    if line.is_empty() {
+        return;
+    }
+    match lang {
+        SyntaxLang::Toml => highlight_toml(line, out),
+        SyntaxLang::Json => highlight_json(line, out),
+        SyntaxLang::JavaScript => highlight_code(line, JS_KEYWORDS, JS_BUILTINS, "//", out),
+        SyntaxLang::Rust => highlight_code(line, RUST_KEYWORDS, RUST_TYPES, "//", out),
+        SyntaxLang::Python => highlight_code(line, PY_KEYWORDS, PY_BUILTINS, "#", out),
+        SyntaxLang::Yaml => highlight_yaml(line, out),
+        SyntaxLang::Shell => highlight_code(line, SH_KEYWORDS, &[], "#", out),
+        SyntaxLang::Markdown => highlight_markdown(line, out),
+        SyntaxLang::Http => highlight_http(line, out),
+        SyntaxLang::Plain => out.push(HighlightSpan {
+            range: 0..line.len(),
+            kind: TokenKind::Normal,
+        }),
+    }
+}
+
+fn push_span(out: &mut Vec<HighlightSpan>, range: Range<usize>, kind: TokenKind) {
+    if range.start >= range.end {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.kind == kind
+        && last.range.end == range.start
+    {
+        last.range.end = range.end;
+        return;
+    }
+    out.push(HighlightSpan { range, kind });
+}
+
+fn highlight_toml(line: &str, out: &mut Vec<HighlightSpan>) {
+    let bytes = line.as_bytes();
+    let trimmed_start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
+    if trimmed_start < bytes.len() && bytes[trimmed_start] == b'#' {
+        push_span(out, 0..line.len(), TokenKind::Comment);
+        return;
+    }
+    if trimmed_start < bytes.len() && bytes[trimmed_start] == b'[' {
+        // Section header `[tools]` or `[[array]]` up to `#` comment
+        let comment_at = find_unquoted_byte(line, b'#').unwrap_or(line.len());
+        push_span(out, 0..trimmed_start, TokenKind::Normal);
+        push_span(out, trimmed_start..comment_at, TokenKind::Section);
+        push_span(out, comment_at..line.len(), TokenKind::Comment);
+        return;
+    }
+
+    // Key = Value
+    let mut i = 0;
+    if let Some(eq_idx) = find_unquoted_byte(line, b'=') {
+        push_span(out, 0..eq_idx, TokenKind::Normal);
+        push_span(out, eq_idx..eq_idx + 1, TokenKind::Normal);
+        i = eq_idx + 1;
+    }
+    highlight_value_expr(line, i, Some(b'#'), out);
+}
+
+fn highlight_yaml(line: &str, out: &mut Vec<HighlightSpan>) {
+    let bytes = line.as_bytes();
+    let trimmed_start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
+    if trimmed_start < bytes.len() && bytes[trimmed_start] == b'#' {
+        push_span(out, 0..line.len(), TokenKind::Comment);
+        return;
+    }
+    if let Some(colon) = find_unquoted_byte(line, b':') {
+        push_span(out, 0..trimmed_start, TokenKind::Normal);
+        push_span(out, trimmed_start..colon, TokenKind::Property);
+        push_span(out, colon..colon + 1, TokenKind::Normal);
+        highlight_value_expr(line, colon + 1, Some(b'#'), out);
+    } else {
+        highlight_value_expr(line, 0, Some(b'#'), out);
+    }
+}
+
+fn highlight_json(line: &str, out: &mut Vec<HighlightSpan>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            let end = scan_quoted(bytes, i, b'"');
+            // Peek ahead for `:` to distinguish JSON property keys from string values.
+            let mut j = end;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let kind = if j < bytes.len() && bytes[j] == b':' {
+                TokenKind::Property
+            } else {
+                TokenKind::String
+            };
+            push_span(out, i..end, kind);
+            i = end;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            push_span(out, i..bytes.len(), TokenKind::Comment);
+            break;
+        } else if b.is_ascii_digit()
+            || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        {
+            let end = scan_number(bytes, i);
+            push_span(out, i..end, TokenKind::Number);
+            i = end;
+        } else if b.is_ascii_alphabetic() {
+            let end = scan_ident(bytes, i);
+            let word = &line[i..end];
+            let kind = if matches!(word, "true" | "false" | "null") {
+                TokenKind::Keyword
+            } else {
+                TokenKind::Normal
+            };
+            push_span(out, i..end, kind);
+            i = end;
+        } else {
+            let next = next_char_boundary(line, i);
+            push_span(out, i..next, TokenKind::Normal);
+            i = next;
+        }
+    }
+}
+
+fn highlight_value_expr(line: &str, start: usize, comment_ch: Option<u8>, out: &mut Vec<HighlightSpan>) {
+    let bytes = line.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if comment_ch == Some(b) {
+            push_span(out, i..bytes.len(), TokenKind::Comment);
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            let end = scan_quoted(bytes, i, b);
+            push_span(out, i..end, TokenKind::String);
+            i = end;
+        } else if b.is_ascii_digit()
+            || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        {
+            let end = scan_number(bytes, i);
+            push_span(out, i..end, TokenKind::Number);
+            i = end;
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let end = scan_ident(bytes, i);
+            let word = &line[i..end];
+            let kind = if matches!(word, "true" | "false" | "null" | "yes" | "no" | "inf" | "nan") {
+                TokenKind::Keyword
+            } else {
+                TokenKind::Normal
+            };
+            push_span(out, i..end, kind);
+            i = end;
+        } else {
+            let next = next_char_boundary(line, i);
+            push_span(out, i..next, TokenKind::Normal);
+            i = next;
+        }
+    }
+}
+
+fn highlight_code(
+    line: &str,
+    keywords: &[&str],
+    types_or_builtins: &[&str],
+    line_comment: &str,
+    out: &mut Vec<HighlightSpan>,
+) {
+    let bytes = line.as_bytes();
+    let lc = line_comment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !lc.is_empty() && bytes[i..].starts_with(lc) {
+            push_span(out, i..bytes.len(), TokenKind::Comment);
+            break;
+        }
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let end = scan_quoted(bytes, i, b);
+            push_span(out, i..end, TokenKind::String);
+            i = end;
+        } else if b.is_ascii_digit() {
+            let end = scan_number(bytes, i);
+            push_span(out, i..end, TokenKind::Number);
+            i = end;
+        } else if b == b'@' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
+            let end = scan_ident(bytes, i + 1);
+            push_span(out, i..end, TokenKind::Section);
+            i = end;
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let end = scan_ident(bytes, i);
+            let word = &line[i..end];
+            let kind = if keywords.contains(&word) {
+                TokenKind::Keyword
+            } else if types_or_builtins.contains(&word) {
+                TokenKind::Type
+            } else if end < bytes.len() && bytes[end] == b'(' {
+                TokenKind::Function
+            } else {
+                TokenKind::Normal
+            };
+            push_span(out, i..end, kind);
+            i = end;
+        } else {
+            let next = next_char_boundary(line, i);
+            push_span(out, i..next, TokenKind::Normal);
+            i = next;
+        }
+    }
+}
+
+fn highlight_markdown(line: &str, out: &mut Vec<HighlightSpan>) {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#') {
+        push_span(out, 0..line.len(), TokenKind::Keyword);
+        return;
+    }
+    if trimmed.starts_with("```") {
+        push_span(out, 0..line.len(), TokenKind::Comment);
+        return;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let end = scan_quoted(bytes, i, b'`');
+            push_span(out, i..end, TokenKind::String);
+            i = end;
+        } else {
+            let next = next_char_boundary(line, i);
+            push_span(out, i..next, TokenKind::Normal);
+            i = next;
+        }
+    }
+}
+
+fn highlight_http(line: &str, out: &mut Vec<HighlightSpan>) {
+    if line.starts_with('#') {
+        push_span(out, 0..line.len(), TokenKind::Comment);
+        return;
+    }
+    if let Some(colon) = line.find(':') {
+        let header = &line[..colon];
+        if !header.is_empty() && !header.contains(' ') {
+            push_span(out, 0..colon, TokenKind::Property);
+            push_span(out, colon..colon + 1, TokenKind::Normal);
+            push_span(out, colon + 1..line.len(), TokenKind::String);
+            return;
+        }
+    }
+    if let Some(sp) = line.find(' ') {
+        let first = &line[..sp];
+        if matches!(
+            first,
+            "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" | "CONNECT"
+        ) {
+            push_span(out, 0..sp, TokenKind::Keyword);
+            push_span(out, sp..line.len(), TokenKind::Normal);
+            return;
+        }
+    }
+    push_span(out, 0..line.len(), TokenKind::Normal);
+}
+
+fn find_unquoted_byte(line: &str, needle: u8) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            i = scan_quoted(bytes, i, b);
+            continue;
+        }
+        if b == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && quote != b'\'' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn scan_number(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    if i < bytes.len() && bytes[i] == b'-' {
+        i += 1;
+    }
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_'))
+    {
+        i += 1;
+    }
+    i
+}
+
+fn scan_ident(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    i
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx + 1;
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i.min(s.len())
+}
+
+const JS_KEYWORDS: &[&str] = &[
+    "export", "import", "from", "default", "const", "let", "var", "function", "return", "if",
+    "else", "for", "while", "do", "switch", "case", "break", "continue", "try", "catch",
+    "finally", "throw", "new", "typeof", "instanceof", "in", "of", "async", "await", "class",
+    "extends", "true", "false", "null", "undefined", "this",
+];
+const JS_BUILTINS: &[&str] = &[
+    "fs", "console", "JSON", "Math", "Object", "Array", "String", "Number", "Boolean", "RegExp",
+    "Date", "Uint8Array", "Map", "Set", "Promise", "Error",
+];
+const RUST_KEYWORDS: &[&str] = &[
+    "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "for", "in", "while", "loop",
+    "if", "else", "match", "return", "use", "mod", "crate", "super", "self", "Self", "const",
+    "static", "type", "where", "async", "await", "move", "ref", "true", "false", "as", "unsafe",
+];
+const RUST_TYPES: &[&str] = &[
+    "String", "Vec", "Option", "Result", "Some", "None", "Ok", "Err", "Path", "PathBuf", "Box",
+    "Arc", "u8", "u16", "u32", "u64", "usize", "i32", "i64", "f32", "f64", "bool", "str",
+];
+const PY_KEYWORDS: &[&str] = &[
+    "def", "class", "return", "if", "elif", "else", "for", "while", "in", "not", "and", "or",
+    "import", "from", "as", "try", "except", "finally", "raise", "with", "yield", "lambda",
+    "pass", "break", "continue", "True", "False", "None", "async", "await",
+];
+const PY_BUILTINS: &[&str] = &[
+    "print", "len", "range", "dict", "list", "set", "str", "int", "float", "bytes", "open",
+];
+const SH_KEYWORDS: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "for", "do", "done", "while", "case", "esac", "export",
+    "local", "function", "return", "echo", "cd", "set", "exit",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlights_toml_section_strings_booleans_and_comments() {
+        let mut spans = Vec::new();
+        highlight_line(SyntaxLang::Toml, "[tools]", &mut spans);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].kind, TokenKind::Section);
+
+        highlight_line(SyntaxLang::Toml, "rust = \"1.97.1\" # pin", &mut spans);
+        assert!(spans.iter().any(|s| s.kind == TokenKind::String && &("rust = \"1.97.1\" # pin")[s.range.clone()] == "\"1.97.1\""));
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Comment));
+
+        highlight_line(SyntaxLang::Toml, "strict_upstream_tls = true", &mut spans);
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Keyword));
+    }
+
+    #[test]
+    fn highlights_json_keys_and_js_keywords() {
+        let mut spans = Vec::new();
+        highlight_line(SyntaxLang::Json, r#"  "ok": true, "n": 42"#, &mut spans);
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Property));
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Keyword));
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Number));
+
+        highlight_line(SyntaxLang::JavaScript, "export function onRequest(req) {}", &mut spans);
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Keyword));
+        assert!(spans.iter().any(|s| s.kind == TokenKind::Function));
+    }
+}

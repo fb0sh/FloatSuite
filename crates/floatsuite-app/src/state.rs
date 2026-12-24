@@ -152,7 +152,15 @@ impl TabEntry {
     }
 }
 
-/// State for an open plain-text file tab.
+/// Undo/redo snapshot for the Winc-style code editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorSnapshot {
+    pub content: String,
+    pub cursor: usize,
+    pub anchor: usize,
+}
+
+/// State for an open workspace code/text file tab.
 #[derive(Debug, Clone)]
 pub struct FileTabState {
     pub path: PathBuf,
@@ -161,6 +169,78 @@ pub struct FileTabState {
     pub dirty: bool,
     pub error: Option<String>,
     pub load_failed: bool,
+    pub cursor: usize,
+    pub anchor: usize,
+    pub preferred_col: Option<usize>,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub dragging: bool,
+    pub scrollbar_drag_y: bool,
+    pub last_metrics: (f32, f32),
+    pub undo_stack: Vec<EditorSnapshot>,
+    pub redo_stack: Vec<EditorSnapshot>,
+}
+
+impl FileTabState {
+    /// Creates a fresh editor state positioned at the start of the document.
+    pub fn new(
+        path: PathBuf,
+        content: String,
+        error: Option<String>,
+        load_failed: bool,
+    ) -> Self {
+        Self {
+            path,
+            saved_content: content.clone(),
+            content,
+            dirty: false,
+            error,
+            load_failed,
+            cursor: 0,
+            anchor: 0,
+            preferred_col: None,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            dragging: false,
+            scrollbar_drag_y: false,
+            last_metrics: (7.8, 20.0),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    /// Clamps `cursor` and `anchor` to valid UTF-8 char boundaries within `content`.
+    pub fn clamp_offsets(&mut self) {
+        self.cursor = snap_char_boundary(&self.content, self.cursor);
+        self.anchor = snap_char_boundary(&self.content, self.anchor);
+    }
+
+    /// Returns 1-based `(line, col)` of the active caret (matching Winc's `3:1` footer).
+    pub fn cursor_line_col(&self) -> (usize, usize) {
+        let pos = snap_char_boundary(&self.content, self.cursor);
+        let prefix = &self.content[..pos];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+        let col = self.content[line_start..pos].chars().count() + 1;
+        (line, col)
+    }
+
+    /// Returns `"CRLF"` if the buffer contains `\r\n`, otherwise `"LF"`.
+    pub fn line_ending_label(&self) -> &'static str {
+        if self.content.contains("\r\n") {
+            "CRLF"
+        } else {
+            "LF"
+        }
+    }
+}
+
+fn snap_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
 }
 
 /// Recorded response entry in a Repeater tab's session history.
@@ -1581,14 +1661,7 @@ impl FloatSuiteApp {
         let id = self.alloc_tab_id();
         self.files.insert(
             id,
-            FileTabState {
-                path,
-                saved_content: content.clone(),
-                content,
-                dirty: false,
-                error,
-                load_failed,
-            },
+            FileTabState::new(path, content, error, load_failed),
         );
         self.tabs
             .push(TabEntry::new(id, TabKind::File(id), title, false));
@@ -1755,6 +1828,7 @@ impl FloatSuiteApp {
                 file.saved_content = disk;
                 file.error = None;
                 file.load_failed = false;
+                file.clamp_offsets();
             }
         }
         match self.reload_workspace_config() {
