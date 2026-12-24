@@ -11,7 +11,9 @@ use floatsuite_plugin::{ActionTarget, PluginActionSpec};
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
 use crate::state::{CaExportFormat, FloatSuiteApp, SidebarModal, SidebarMode, TabKind};
-use crate::views::{TopBarChrome, card_border, path_name_cow, sidebar_bg, with_chrome_icons};
+use crate::views::{
+    TopBarChrome, card_border, path_name_cow, sidebar_bg, with_chrome_icons, with_top_chrome_icons,
+};
 
 /// Drag-and-drop payload representing a workspace file or directory being dragged from the sidebar.
 #[derive(Debug, Clone)]
@@ -119,12 +121,11 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 .drag_window()
                 .children(|ui| {
                     let toggle_key = cmd_shortcut_label(ui, Cmd::ToggleSidebar);
-                    with_chrome_icons(ui, |ui| {
+                    with_top_chrome_icons(ui, |ui| {
                         let collapse = ui
                             .button("折叠侧栏")
                             .icon(IconName::Sidebar)
                             .icon_only()
-                            .small()
                             .ghost()
                             .aria_label("折叠侧栏")
                             .tooltip(format_args!("折叠侧栏 ({toggle_key})"));
@@ -136,17 +137,17 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     ui.spacer();
 
                     // Winc-style pill segmented bar (`[Files | Modules]`)
-                    with_chrome_icons(ui, |ui| {
+                    with_top_chrome_icons(ui, |ui| {
                         ui.row()
                             .p(2)
                             .gap(2)
                             .items_center()
-                            .rounded(7)
+                            .rounded(8)
                             .bg(t.muted)
                             .children(|ui| {
                                 let files_active = app.sidebar_mode == SidebarMode::Files;
                                 ui.row()
-                                    .rounded(5)
+                                    .rounded(6)
                                     .when(files_active, |r| {
                                         r.bg(t.background).border(1.0, border)
                                     })
@@ -167,7 +168,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
 
                                 let modules_active = app.sidebar_mode == SidebarMode::Modules;
                                 ui.row()
-                                    .rounded(5)
+                                    .rounded(6)
                                     .when(modules_active, |r| {
                                         r.bg(t.background).border(1.0, border)
                                     })
@@ -201,21 +202,21 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             let (_, header_resp) = ui
                 .row()
                 .w_fill()
-                .h(28)
+                .h(30)
                 .pl(if has_workspace { 14 } else { 8 })
                 .pr(8)
-                .gap(5)
+                .gap(6)
                 .items_center()
                 .children_with_response(|ui| {
                     if has_workspace {
                         ui.row()
-                            .size(19, 19)
+                            .size(20, 20)
                             .center()
                             .rounded(5)
                             .bg(t.accent)
                             .children(|ui| {
                                 ui.text("FS")
-                                    .text_size(10)
+                                    .text_size(10.5)
                                     .text_color(t.accent_foreground);
                             });
                     }
@@ -230,7 +231,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 .button(format_args!("{ws_name}"))
                                 .icon_end(IconName::ChevronDown)
                                 .ghost()
-                                .small()
                                 .aria_label("切换项目文件夹")
                                 .tooltip(format_args!("{ws_name}"))
                                 .response();

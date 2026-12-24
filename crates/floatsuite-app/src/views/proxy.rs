@@ -63,22 +63,24 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     toggle_proxy = true;
                 }
 
-                if ui
-                    .switch(&mut intercept_on, "Intercept")
-                    .aria_label("Proxy Intercept 开关")
-                    .changed()
-                {
-                    toggle_intercept = true;
-                }
-                ui.badge(if app.proxy.intercept_enabled { "ON" } else { "OFF" })
-                    .tone(if app.proxy.intercept_enabled {
-                        Tone::Warning
-                    } else {
-                        Tone::Neutral
-                    });
+                crate::views::with_toolbar_controls(ui, |ui| {
+                    if ui
+                        .switch(&mut intercept_on, "Intercept")
+                        .aria_label("Proxy Intercept 开关")
+                        .changed()
+                    {
+                        toggle_intercept = true;
+                    }
+                    ui.badge(if app.proxy.intercept_enabled { "ON" } else { "OFF" })
+                        .tone(if app.proxy.intercept_enabled {
+                            Tone::Warning
+                        } else {
+                            Tone::Neutral
+                        });
 
-                ui.switch(&mut app.proxy.auto_content_length, "Auto Content-Length")
-                    .aria_label("Proxy Auto Content-Length");
+                    ui.switch(&mut app.proxy.auto_content_length, "Auto Content-Length")
+                        .aria_label("Proxy Auto Content-Length");
+                });
 
                 ui.badge(format_args!("队列: {queue_len}")).tone(if queue_len > 0 {
                     Tone::Warning

@@ -621,32 +621,54 @@ pub fn build_theme(mode: ThemeMode) -> Theme {
             let mut t = Theme::light()
                 .with_base_color(BaseColor::Slate)
                 .with_accent(Color::hex(0x3b63f6))
-                .with_font_size(12.5)
-                .with_radius(6.0)
-                .compact();
+                .with_font_size(13.0)
+                .with_radius(6.0);
             t.background = Color::hex(0xffffff);
             t.foreground = Color::hex(0x1f2329);
             t.surface = Color::hex(0xf8f9fb);
             t.muted = Color::hex(0xeff1f5);
             t.muted_foreground = Color::hex(0x646d7a);
-            t.border = Color::hex(0xe4e7ee);
-            t.border_strong = Color::hex(0xd1d6e0);
+            t.border = Color::hex(0xe5e8ef);
+            t.border_strong = Color::hex(0xdce1ea);
             t.secondary = Color::hex(0xeff1f5);
+            t.font_size = 13.0;
+            t.font_size_sm = 12.0;
+            t.font_size_heading = 14.5;
+            t.font_size_title = 18.0;
+            t.control_height = 28.0;
+            t.control_height_sm = 26.0;
+            t.control_height_lg = 34.0;
+            t.row_height = 26.0;
+            t.spacing = 6.0;
+            t.radius_sm = 4.0;
+            t.radius = 6.0;
+            t.radius_lg = 10.0;
             t
         }
         ThemeMode::Dark => {
             let mut t = Theme::dark()
                 .with_base_color(BaseColor::Slate)
                 .with_accent(Color::hex(0x4c74ff))
-                .with_font_size(12.5)
-                .with_radius(6.0)
-                .compact();
+                .with_font_size(13.0)
+                .with_radius(6.0);
             t.background = Color::hex(0x181c23);
             t.surface = Color::hex(0x1e232d);
             t.muted = Color::hex(0x252c38);
             t.border = Color::hex(0x2c3342);
-            t.border_strong = Color::hex(0x3c4557);
+            t.border_strong = Color::hex(0x384152);
             t.secondary = Color::hex(0x252c38);
+            t.font_size = 13.0;
+            t.font_size_sm = 12.0;
+            t.font_size_heading = 14.5;
+            t.font_size_title = 18.0;
+            t.control_height = 28.0;
+            t.control_height_sm = 26.0;
+            t.control_height_lg = 34.0;
+            t.row_height = 26.0;
+            t.spacing = 6.0;
+            t.radius_sm = 4.0;
+            t.radius = 6.0;
+            t.radius_lg = 10.0;
             t
         }
     }

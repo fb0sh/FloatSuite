@@ -249,7 +249,7 @@ fn history_filter_inspect_and_send_to_repeater_creates_http_file() {
     assert!(h.find(Role::Label, "/assets/logo.png").is_some());
 
     // Toggle hide static assets
-    h.click(Role::Switch, "隐藏静态资源");
+    h.click(Role::CheckBox, "隐藏静态资源");
     pump_until(&mut h, Duration::from_secs(5), |h| {
         h.app.history.rows.len() == 1
     });

@@ -6,7 +6,7 @@ use cpui::{Align, IconName, TableColumn, Theme, Tone, Ui};
 use floatsuite_plugin::{ActionTarget, PluginActionSpec};
 
 use crate::state::{FloatSuiteApp, PayloadViewMode, format_history_url};
-use crate::views::status_tone;
+use crate::views::{show_quiet_empty, status_tone, with_chrome_icons, with_toolbar_controls};
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 
@@ -107,12 +107,14 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     ui.request_repaint_after(SEARCH_DEBOUNCE);
                 }
 
-                if ui
-                    .checkbox(&mut app.history.filter.search_payload, "搜索报文内容")
-                    .changed()
-                {
-                    action = Some(HistoryAction::RefreshNow);
-                }
+                with_toolbar_controls(ui, |ui| {
+                    if ui
+                        .checkbox(&mut app.history.filter.search_payload, "搜索报文内容")
+                        .changed()
+                    {
+                        action = Some(HistoryAction::RefreshNow);
+                    }
+                });
 
                 let mut method_val = app.history.method_filter.as_str();
                 if ui
@@ -138,12 +140,14 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     action = Some(HistoryAction::RefreshNow);
                 }
 
-                if ui
-                    .switch(&mut app.history.filter.hide_static, "隐藏静态资源")
-                    .changed()
-                {
-                    action = Some(HistoryAction::RefreshNow);
-                }
+                with_toolbar_controls(ui, |ui| {
+                    if ui
+                        .checkbox(&mut app.history.filter.hide_static, "隐藏静态资源")
+                        .changed()
+                    {
+                        action = Some(HistoryAction::RefreshNow);
+                    }
+                });
 
                 ui.spacer();
 
@@ -158,16 +162,18 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .tabular_nums(true);
                 }
 
-                if ui
-                    .button("清空历史")
-                    .icon(IconName::Trash)
-                    .small()
-                    .ghost()
-                    .disabled(app.history.total_count == 0 && app.history.rows.is_empty())
-                    .clicked()
-                {
-                    action = Some(HistoryAction::OpenClearDialog);
-                }
+                with_chrome_icons(ui, |ui| {
+                    if ui
+                        .button("清空历史")
+                        .icon(IconName::Trash)
+                        .small()
+                        .ghost()
+                        .disabled(app.history.total_count == 0 && app.history.rows.is_empty())
+                        .clicked()
+                    {
+                        action = Some(HistoryAction::OpenClearDialog);
+                    }
+                });
             });
 
         ui.separator();
@@ -197,9 +203,13 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .p(16)
                         .children(|ui| {
                             if app.history.total_count == 0 {
-                                ui.empty("暂无抓包记录，启动 Proxy 捕获流量后将显示在这里");
+                                show_quiet_empty(
+                                    ui,
+                                    IconName::History,
+                                    "暂无抓包记录，启动 Proxy 捕获流量后将显示在这里",
+                                );
                             } else {
-                                ui.empty("暂无匹配的抓包记录");
+                                show_quiet_empty(ui, IconName::Search, "暂无匹配的抓包记录");
                                 if ui.button("重置筛选").small().outline().clicked() {
                                     action = Some(HistoryAction::ResetFilters);
                                 }
@@ -214,7 +224,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     let rows_ref = &app.history.rows;
                     let table_resp = ui
                         .table(&columns, row_count)
-                        .row_height(24)
+                        .row_height(26)
                         .h_fill()
                         .selected(&mut selected_row)
                         .show(|row, i| {
@@ -402,7 +412,11 @@ fn show_inspector(
             if app.history.selected_id.is_some() {
                 ui.text("正在加载报文...").text_sm().muted();
             } else {
-                ui.empty("选择一条流量记录以检视 Request / Response");
+                show_quiet_empty(
+                    ui,
+                    IconName::FileText,
+                    "选择一条流量记录以检视 Request / Response",
+                );
             }
         });
         return;

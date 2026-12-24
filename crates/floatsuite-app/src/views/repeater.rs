@@ -5,7 +5,7 @@ use floatsuite_plugin::ActionTarget;
 
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{FloatSuiteApp, PayloadViewMode};
-use crate::views::status_tone;
+use crate::views::{show_quiet_empty, status_tone, with_toolbar_controls};
 
 const SCHEME_OPTIONS: [(&str, &str); 2] = [("https", "https"), ("http", "http")];
 
@@ -148,13 +148,15 @@ pub fn show_repeater_view(
                     action = Some(RepeaterAction::Save);
                 }
 
-                if ui
-                    .switch(&mut rep.auto_content_length, "Auto Content-Length")
-                    .aria_label("Repeater Auto Content-Length")
-                    .changed()
-                {
-                    edited = true;
-                }
+                with_toolbar_controls(ui, |ui| {
+                    if ui
+                        .checkbox(&mut rep.auto_content_length, "Auto Content-Length")
+                        .aria_label("Repeater Auto Content-Length")
+                        .changed()
+                    {
+                        edited = true;
+                    }
+                });
 
                 if !repeater_plugin_actions.is_empty() {
                     let plugin_btn = ui
@@ -379,7 +381,11 @@ pub fn show_repeater_view(
                     } else if !sending && !(rep.error_is_send && rep.error.is_some()) {
                         let send_key = cmd_shortcut_label(ui, Cmd::SendRepeater);
                         ui.column().fill().center().children(|ui| {
-                            ui.empty(format_args!("点击「发送」或按 {send_key} 重放请求"));
+                            show_quiet_empty(
+                                ui,
+                                IconName::Send,
+                                format_args!("点击「发送」或按 {send_key} 重放请求"),
+                            );
                         });
                     }
                 });

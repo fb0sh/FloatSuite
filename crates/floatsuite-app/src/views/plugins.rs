@@ -8,7 +8,7 @@ use floatsuite_plugin::{BUILTIN_TEMPLATES, PluginLogLevel, PluginOrigin, PluginS
 
 use crate::file_dialog::DialogPurpose;
 use crate::state::FloatSuiteApp;
-use crate::views::active_tab_bg;
+use crate::views::{active_tab_bg, show_quiet_empty};
 
 enum PluginsUiAction {
     Reload,
@@ -101,7 +101,9 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 .gap(10)
                 .bg(t.background)
                 .children(|ui| {
-                    ui.empty(
+                    show_quiet_empty(
+                        ui,
+                        IconName::Plug,
                         "暂无已加载插件：点击「新建插件模板」或将单文件 .js 拖入 .floatsuite/plugins/ 即可生效",
                     );
                     ui.row().gap(8).items_center().children(|ui| {
@@ -231,7 +233,11 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             .and_then(|id| app.plugins.list.iter().find(|p| p.manifest.id == id));
                         let Some(plugin) = selected else {
                             ui.column().fill().center().children(|ui| {
-                                ui.empty("选择一个插件查看详情与运行日志");
+                                show_quiet_empty(
+                                    ui,
+                                    IconName::Plug,
+                                    "选择一个插件查看详情与运行日志",
+                                );
                             });
                             return;
                         };

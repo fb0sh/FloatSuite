@@ -63,6 +63,44 @@ pub(crate) fn with_chrome_icons<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) 
     ui.with_theme(icon_theme, f)
 }
 
+/// Runs `f` with Winc's top-bar chrome proportions (`16pt` crisp icon glyphs inside `28×28`
+/// buttons, calm `#5C6470` slate ink) so `[◧]`, `[⬓]`, `+`, and `[Files|Modules]` balance cleanly
+/// with macOS traffic lights.
+pub(crate) fn with_top_chrome_icons<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    let mut icon_theme = ui.theme();
+    icon_theme.foreground = chrome_icon(icon_theme.is_dark());
+    icon_theme.font_size = 14.0;
+    icon_theme.control_height = 28.0;
+    icon_theme.control_height_sm = 26.0;
+    ui.with_theme(icon_theme, f)
+}
+
+/// Runs `f` with unified `12pt` toolbar typography and calm slate ink so inline checkboxes/switches
+/// match the exact visual scale of neighboring `.small()` inputs, selects, and buttons.
+pub(crate) fn with_toolbar_controls<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    let mut bar_theme = ui.theme();
+    bar_theme.font_size = 12.0;
+    bar_theme.foreground = if bar_theme.is_dark() {
+        Color::hex(0xb8c2d1)
+    } else {
+        Color::hex(0x4b5563)
+    };
+    ui.with_theme(bar_theme, f)
+}
+
+/// Renders a quiet Winc-style centered empty state (`13pt` muted slate instead of loud `17pt` black).
+pub(crate) fn show_quiet_empty(ui: &mut Ui<'_>, icon: IconName, message: impl std::fmt::Display) {
+    let t = ui.theme();
+    ui.column().items_center().gap(8).children(|ui| {
+        ui.icon(icon)
+            .size(20)
+            .text_color(t.muted_foreground.alpha(0.55));
+        ui.text(format_args!("{message}"))
+            .text_size(13)
+            .muted();
+    });
+}
+
 /// Soft cool-tinted active tab pill fill (matching Winc `#EAEFF8`).
 pub(crate) fn active_tab_bg(is_dark: bool) -> Color {
     if is_dark {
@@ -83,9 +121,10 @@ fn chrome_from_traffic_lights(m: crate::macos_titlebar::TrafficLightMetrics) -> 
     const SHELL_PAD: f32 = 5.0;
     const CARD_BORDER: f32 = 1.0;
     const CARD_ORIGIN: f32 = SHELL_PAD + CARD_BORDER;
-    let height = ((m.center_y - CARD_ORIGIN) * 2.0).clamp(34.0, 44.0);
+    let height = ((m.center_y - CARD_ORIGIN) * 2.0).clamp(36.0, 44.0);
     // Align `[◧]` glyph at x ≈ 96pt (17pt past green dot right edge), matching Winc.
-    let left_pad = (m.right_x - CARD_ORIGIN + 12.0).max(10.0);
+    // For a 28×28 button with a 16pt icon, internal left inset is 6pt -> button left = right_x + 11pt.
+    let left_pad = (m.right_x - CARD_ORIGIN + 11.0).max(10.0);
     TopBarChrome { height, left_pad }
 }
 
@@ -100,14 +139,14 @@ fn compute_top_bar_chrome(ui: &Ui<'_>) -> TopBarChrome {
         let insets = ui.title_bar_insets();
         if insets.left > 0.0 {
             let approx_green_right = (insets.left + 56.0) * 0.5;
-            let left_pad = (approx_green_right - CARD_ORIGIN + 12.0).max(10.0);
+            let left_pad = (approx_green_right - CARD_ORIGIN + 11.0).max(10.0);
             TopBarChrome {
-                height: 37.0,
+                height: 38.0,
                 left_pad,
             }
         } else {
             TopBarChrome {
-                height: 36.0,
+                height: 38.0,
                 left_pad: 10.0,
             }
         }
@@ -377,12 +416,11 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
         .children(|ui| {
             let toggle_sb_key = cmd_shortcut_label(ui, Cmd::ToggleSidebar);
             if !sidebar_visible {
-                with_chrome_icons(ui, |ui| {
+                with_top_chrome_icons(ui, |ui| {
                     let expand = ui
                         .button("展开侧栏")
                         .icon(IconName::SidebarCollapsed)
                         .icon_only()
-                        .small()
                         .ghost()
                         .aria_label("展开侧栏")
                         .tooltip(format_args!("展开侧栏 ({toggle_sb_key})"));
@@ -392,9 +430,9 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                 });
             }
 
-            // Tabs + adjacent '+' button (exact Winc layout: tabs sit compactly on the left)
-            ui.scroll().w_fill().h(30).flex_row().children(|ui| {
-                ui.row().h_fill().gap(3).items_center().children(|ui| {
+            // Tabs + adjacent '+' button (exact Winc layout: 28pt rounded pills with 13pt text)
+            ui.scroll().w_fill().h(32).flex_row().children(|ui| {
+                ui.row().h_fill().gap(4).items_center().children(|ui| {
                     for tab in &app.tabs {
                         let tab_id = tab.id;
                         let is_active = active_id == Some(tab_id);
@@ -417,31 +455,28 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                         let closable = !matches!(kind, TabKind::History | TabKind::Proxy);
                         ui.key(tab_id, |ui| {
                             ui.row()
-                                .h(26)
-                                .pl(3)
+                                .h(28)
+                                .pl(2)
                                 .pr(if closable { 2 } else { 4 })
                                 .gap(1)
                                 .items_center()
-                                .rounded(7)
+                                .rounded(8)
                                 .bg(tab_bg)
                                 .children(|ui| {
                                     let render_tab_btn = |ui: &mut Ui<'_>| {
                                         if matches!(kind, TabKind::Proxy) && queue_len > 0 {
                                             ui.button(format_args!("{title} •{queue_len}"))
                                                 .icon(tab_icon)
-                                                .small()
                                                 .ghost()
                                                 .clicked()
                                         } else if is_dirty {
                                             ui.button(format_args!("{title} •"))
                                                 .icon(tab_icon)
-                                                .small()
                                                 .ghost()
                                                 .clicked()
                                         } else {
                                             ui.button(format_args!("{title}"))
                                                 .icon(tab_icon)
-                                                .small()
                                                 .ghost()
                                                 .clicked()
                                         }
@@ -473,12 +508,11 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                         });
                     }
 
-                    with_chrome_icons(ui, |ui| {
+                    with_top_chrome_icons(ui, |ui| {
                         let add_btn = ui
                             .button("新建标签页")
                             .icon(IconName::Plus)
                             .icon_only()
-                            .small()
                             .ghost()
                             .aria_label("新建标签页")
                             .tooltip("新建标签页")
@@ -531,12 +565,11 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                 IconName::PanelBottomCollapsed
             };
             let bottom_term_key = cmd_shortcut_label(ui, Cmd::ToggleBottomTerminal);
-            with_chrome_icons(ui, |ui| {
+            with_top_chrome_icons(ui, |ui| {
                 let term_toggle = ui
                     .button("切换底部终端")
                     .icon(term_icon)
                     .icon_only()
-                    .small()
                     .ghost()
                     .aria_label("切换底部终端")
                     .tooltip(format_args!("切换底部终端 ({bottom_term_key})"));
@@ -977,7 +1010,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     // Seamless Winc footer sitting directly on the outer shell tray (no harsh divider line)
     ui.row()
         .w_fill()
-        .h(26)
+        .h(28)
         .px(12)
         .gap(8)
         .items_center()
@@ -1202,7 +1235,7 @@ mod tests {
             center_y: 24.5,
         });
         assert!((chrome.height - 37.0).abs() < 0.01);
-        // CARD_ORIGIN (6.0) + left_pad (85.0) + button icon inset (5.0) = 96.0pt (matches Winc)
-        assert!((chrome.left_pad - 85.0).abs() < 0.01);
+        // CARD_ORIGIN (6.0) + left_pad (84.0) + 28pt button icon inset (6.0) = 96.0pt (matches Winc)
+        assert!((chrome.left_pad - 84.0).abs() < 0.01);
     }
 }
