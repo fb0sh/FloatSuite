@@ -25,9 +25,11 @@ use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistorySummary};
 use floatsuite_core::workspace::{FileTreeNode, RecentWorkspaces, Workspace};
 use floatsuite_plugin::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionRequestData,
-    ActionResponseData, ActionTarget, BUILTIN_TEMPLATES, PluginInfo, PluginLogEntry, PluginStatus,
-    PluginUiContext, PluginUiPage, ResolvedPluginMenuAction, apply_header_edit,
-    combine_path_and_query, resolve_updated_target,
+    ActionResponseData, ActionTarget, BUILTIN_TEMPLATES, NewRepeaterSpec, OpenDatabaseSpec,
+    OpenHistorySpec, OpenPluginSpec, PluginInfo, PluginLogEntry, PluginStatus, PluginUiContext,
+    PluginUiHttpMode, PluginUiItemContext, PluginUiPage, PluginUiRequestRef,
+    ResolvedPluginMenuAction, SendToAiSpec, SendToTerminalSpec, apply_header_edit,
+    combine_path_and_query, format_request_url, resolve_updated_target,
 };
 use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent};
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
@@ -268,6 +270,10 @@ pub enum PluginEditMode {
 #[derive(Debug, Clone, Default)]
 pub struct PluginPageState {
     pub values: HashMap<String, serde_json::Value>,
+    pub split_sizes: HashMap<String, f32>,
+    pub collapse_open: HashMap<String, bool>,
+    pub http_modes: HashMap<String, PluginUiHttpMode>,
+    pub selected_rows: HashMap<String, String>,
     pub page: Option<PluginUiPage>,
     pub loading: bool,
     pub error: Option<String>,
@@ -1326,12 +1332,17 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
    - `ctx = { target, request?, response?, file?: { path, relativePath, name, content, bytes }, folder?: { path, relativePath, name }, selection: string | null }`。
    - 返回 `{ notify?, copy?, replaceRepeater?: { scheme?, host?, port?, method?, path?, query?, headers?, body?, bodyBytes?, autoContentLength? }, replaceProxy?: { ... }, openRepeater?: { scheme?, host?, port?, method?, path?, query?, headers?, body?, bodyBytes?, name? }（缺省字段自动继承 ctx.request）, saveFile?: { relativePath, content?, bytes?, overwrite?, open? }（严格限工作区根目录内，禁止 .. 与 .floatsuite/） }`。
 4. `export function render(ctx)`（可选，声明式 Winc 插件页，上限 1000 节点 / 12 层深度 / 单表 200 行）：
-   - `ctx = { workspace: { name } | null, plugin: { id, name, version, description, enabled, hits, avgUs, lastError }, values, logs: [{ timestampMs, level, message }] }`，返回 `{ title?, subtitle?, body: [Node...] }`。
-   - 节点 `type`：`column`（`gap?, children`）、`row`（`gap?, justify?: "start"|"between"|"end", children`）、`grid`（`cols: 1..4, gap?, children`）、`card`（`title?, subtitle?, children`）、`divider`、`heading`（`text, level?: 1..3`）、`text`（`text, muted?, mono?, tone?`）、`badge`（`text, tone?`）、`stat`（`label, value, hint?, tone?`）、`alert`（`title?, text, tone?`）、`code`（`code, lang?, title?, copyable?`）、`markdown`（`content`）、`kv`（`items: [{ key, value, mono?, copyable? }]`）、`table`（`id?, columns: [{ key, title, width?, mono? }], rows: [{ id?, cells, tone?, action?: { id, label, payload?, variant? } }], emptyText?`；注意 `rows[].id` 须为字符串如 `String(r.id)`，`rows[].cells` 须为 `{ [colKey]: "字符串" }` 对象而非数组）、`empty`（`title, subtitle?`）、`button`（`id, label, variant?, payload?, disabled?`）、`input`（`id, label?, value?, placeholder?, multiline?: 行数, mono?, submitEvent?`）、`switch`（`id, label, checked?, event?`）、`select`（`id, label?, value?, options: [{ value, label }], event?`）、`segmented`（`id, value?, options: [{ value, label }], event?`）。
+   - `ctx = { workspace: { name } | null, plugin: { id, name, version, description, enabled, hits, avgUs, lastError }, values, logs: [{ timestampMs, level, message }] }`，返回 `{ title?, subtitle?, layout?: "centered"|"full"（默认 centered 980px 居中；`full` 铺满整个工作台标签页，适合分栏/主从表+报文详情）, padding?, body: [Node...] }`。
+   - **布局节点**：`column`（`gap?, children`）、`row`（`gap?, justify?: "start"|"between"|"end", children`）、`grid`（`cols: 1..4, gap?, children`）、`split`（`id?, direction?: "horizontal"|"vertical", size?, min?, max?, first: [Node], second: [Node]`，可拖拽分栏！）、`tabs`（`id, active?, event?, items: [{ id, label, badge?, children }]`）、`scroll`（`height?, children`，局部滚动区）、`box`（`id?, direction?: "column"|"row", gap?, padding?, bordered?, surface?, fill?, minHeight?, maxHeight?, children, contextMenu?, context?`）、`collapse`（`id, title, subtitle?, defaultOpen?, children`）、`card`（`title?, subtitle?, children, contextMenu?, context?`）、`divider`。
+   - **内容与专业组件**：`heading`（`text, level?: 1..3`）、`text`（`text, muted?, mono?, tone?`）、`badge`（`text, tone?`）、`tags`（`items: [{ text, tone? }]`）、`stat`（`label, value, hint?, tone?`）、`progress`（`value: 0..100, label?, hint?, tone?`）、`alert`（`title?, text, tone?`）、`code`（`code, lang?, title?, copyable?, contextMenu?, context?`）、`httpView`（`id?, title?, raw?, method?, path?, status?, headers?, body?, mode?: "raw"|"pretty"|"headers", maxHeight?, contextMenu?, context?`，内置 Raw/Pretty/Headers 切换的原生 HTTP 报文检视器！）、`markdown`（`content`）、`kv`（`items: [{ key, value, mono?, copyable? }]`）、`table`（`id?, columns: [{ key, title, width?, mono? }], rows: [{ id?, cells, tone?, payload?, action?: { id, label, payload?, variant? }, contextMenu?, context? }], emptyText?, selectedId?, selectEvent?, maxHeight?`；支持点击选中行触发 `onEvent(selectEvent, { id, row, payload })`；注意 `rows[].id` 须为字符串如 `String(r.id)`，`rows[].cells` 须为 `{ [colKey]: "字符串" }` 对象而非数组）、`empty`（`title, subtitle?`）。
+   - **交互控件**：`button`（`id, label, variant?, payload?, disabled?`）、`input`（`id, label?, value?, placeholder?, multiline?: 行数, mono?, submitEvent?`）、`switch`（`id, label, checked?, event?`）、`select`（`id, label?, value?, options: [{ value, label }], event?`）、`segmented`（`id, value?, options: [{ value, label }], event?`）。
+   - **页内右键菜单与跨模块上下文**：表格行及 `card`/`box`/`code`/`httpView` 均支持：
+     - `contextMenu: [{ id, label, payload?, danger?, disabled?, separatorBefore?, children?: [...] }]`（支持多级子菜单，点击触发 `onEvent(item.id, item.payload, ctx)`）；
+     - `context: { request?: { scheme?, host?, port?, method?, path?, query?, headers?, body?, name? }, response?: { status?, reason?, headers?, body? }, text?, host?, url?, label? }`——只要挂上 `context`，右键该行/区域就会**自动提供**「发送到 Repeater / AI 助手 / 终端 / History 筛选 / 复制 cURL」以及**其他已安装插件的右键动作**！
    - `tone`: `"default" | "neutral" | "accent" | "info" | "success" | "warning" | "danger"`；`variant`: `"primary" | "outline" | "ghost" | "danger"`。
-5. `export function onEvent(eventId, payload, ctx)`（可选，响应页面交互并自动重调 `render(ctx)`）：
-   - 事件约定：`button` 触发 `eventId = id, payload = button.payload`；表格行 `action` 触发 `eventId = action.id, payload = action.payload`；单行 `input` 回车触发 `eventId = submitEvent, payload = { id, value }`；`switch` 触发 `eventId = event || id, payload = { id, value: boolean }`；`select`/`segmented` 触发 `eventId = event || id, payload = { id, value: string }`；所有输入控件实时值也同步在 `ctx.values[id]`。
-   - 返回 `{ notify?, copy?, openRepeater?, saveFile?, setValues?: { [id]: any } }`（不支持 `replaceRepeater`/`replaceProxy`）。
+5. `export function onEvent(eventId, payload, ctx)`（可选，响应页面交互与右键菜单并自动重调 `render(ctx)`）：
+   - 事件约定：`button` / `contextMenu` 触发 `eventId = id, payload = payload`；表格行点击触发 `eventId = selectEvent, payload = { id, row, payload }`；表格行 `action` 触发 `eventId = action.id, payload = action.payload`；`tabs` 切换触发 `eventId = event, payload = { id, value }`；单行 `input` 回车触发 `eventId = submitEvent, payload = { id, value }`；`switch` 触发 `eventId = event || id, payload = { id, value: boolean }`；`select`/`segmented` 触发 `eventId = event || id, payload = { id, value: string }`；所有控件值同步在 `ctx.values[id]`。
+   - 返回跨模块动作对象：`{ notify?, copy?, openRepeater?, saveFile?, sendToAi?: { prompt?, context?, contextLabel?, autoSend? }, sendToTerminal?: { command, run?, newTab? }, openHistory?: { search?, method?, statusClass? }, openFile?: { relativePath }, openDatabase?: { table? }, openPlugin?: { pluginId, eventId?, payload? }, setValues?: { [id]: any } }`（`onAction` 同样支持上述全部跨模块动作，另额外支持 `replaceRepeater`/`replaceProxy`）。
 
 ## 原生 API `globalThis.fs`
 ### 1. 持久化存储（工作区 `.floatsuite/data.db` 与全局 `global-data.db`）
@@ -4715,6 +4726,53 @@ impl FloatSuiteApp {
             }
         }
 
+        if let Some(ai_spec) = effects.send_to_ai {
+            self.apply_send_to_ai_spec(ai_spec);
+            summary_parts.push("已发送到 AI 助手".to_owned());
+        }
+
+        if let Some(term_spec) = effects.send_to_terminal {
+            self.apply_send_to_terminal_spec(term_spec);
+            summary_parts.push("已发送到终端".to_owned());
+        }
+
+        if let Some(hist_spec) = effects.open_history {
+            self.apply_open_history_spec(hist_spec);
+            summary_parts.push("已切换到 History".to_owned());
+        }
+
+        if let Some(file_spec) = effects.open_file {
+            if let Some(ws) = &self.workspace {
+                match resolve_safe_workspace_file(&ws.root, &file_spec.relative_path) {
+                    Ok(full) => {
+                        self.open_path(full.clone());
+                        summary_parts.push(format!("已打开 {}", file_label(&full)));
+                    }
+                    Err(err) => {
+                        self.status_message =
+                            Some(format!("插件「{plugin_name}」打开文件被拒绝: {err}"));
+                        return;
+                    }
+                }
+            } else {
+                self.status_message = Some("请先打开工作区再打开文件".to_owned());
+                return;
+            }
+        }
+
+        if let Some(db_spec) = effects.open_database {
+            self.apply_open_database_spec(db_spec);
+            summary_parts.push("已打开数据表".to_owned());
+        }
+
+        if let Some(plugin_spec) = effects.open_plugin {
+            if let Some(target_name) = self.apply_open_plugin_spec(plugin_spec) {
+                summary_parts.push(format!("已发送到插件「{target_name}」"));
+            } else {
+                summary_parts.push("目标插件未找到".to_owned());
+            }
+        }
+
         if let Some(notify) = effects.notify {
             self.status_message = Some(notify);
         } else if !summary_parts.is_empty() {
@@ -4725,6 +4783,233 @@ impl FloatSuiteApp {
         } else {
             self.status_message = Some(format!("插件「{plugin_name}」· {action_title} 已完成"));
         }
+    }
+
+    fn apply_send_to_ai_spec(&mut self, spec: SendToAiSpec) {
+        self.ai_panel_visible = true;
+        let attached = spec
+            .context
+            .filter(|c| !c.trim().is_empty())
+            .map(|payload| AiAttachedContext {
+                label: spec
+                    .context_label
+                    .filter(|l| !l.trim().is_empty())
+                    .unwrap_or_else(|| "插件上下文".to_owned()),
+                payload,
+            });
+        if spec.auto_send && !self.ai.sending {
+            let prompt = if spec.prompt.trim().is_empty() {
+                "请分析附带的插件数据。".to_owned()
+            } else {
+                spec.prompt
+            };
+            self.send_ai_prompt(prompt, attached);
+        } else {
+            if let Some(att) = attached {
+                self.ai.attached_context = Some(att);
+            }
+            if !spec.prompt.trim().is_empty() {
+                self.ai.input = spec.prompt;
+            }
+        }
+    }
+
+    fn apply_send_to_terminal_spec(&mut self, spec: SendToTerminalSpec) {
+        self.bottom_terminal_open = true;
+        if spec.new_tab || self.bottom_terminals.is_empty() {
+            self.add_bottom_terminal();
+        }
+        let idx = self
+            .active_bottom_terminal
+            .min(self.bottom_terminals.len().saturating_sub(1));
+        if let Some(term) = self.bottom_terminals.get(idx)
+            && let Some(session) = term.session.as_ref()
+        {
+            let mut bytes = spec.command.into_bytes();
+            if spec.run && !bytes.ends_with(b"\n") {
+                bytes.push(b'\n');
+            }
+            let _ = session.write_bytes(&bytes);
+        }
+    }
+
+    fn apply_open_history_spec(&mut self, spec: OpenHistorySpec) {
+        self.open_history_tab();
+        if let Some(search) = spec.search {
+            self.history.filter.search = search;
+        }
+        if let Some(method) = spec.method {
+            let trimmed = method.trim().to_ascii_uppercase();
+            self.history.filter.method = if trimmed.is_empty() || trimmed == "*" {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(sc) = spec.status_class {
+            let trimmed = sc.trim().to_ascii_lowercase();
+            self.history.filter.status_class = match trimmed.as_str() {
+                "2xx" | "2" => Some(2),
+                "3xx" | "3" => Some(3),
+                "4xx" | "4" => Some(4),
+                "5xx" | "5" => Some(5),
+                _ => None,
+            };
+        }
+        self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
+    }
+
+    fn apply_open_database_spec(&mut self, spec: OpenDatabaseSpec) {
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let db_path = ws.data_db_path();
+        self.open_database_tab(db_path.clone());
+        if let Some(table) = spec.table.filter(|t| !t.trim().is_empty())
+            && let Some((&db_id, _)) = self.databases.iter().find(|(_, st)| st.path == db_path)
+        {
+            self.select_database_table(db_id, table);
+        }
+    }
+
+    fn apply_open_plugin_spec(&mut self, spec: OpenPluginSpec) -> Option<String> {
+        let info = self
+            .plugins
+            .list
+            .iter()
+            .find(|p| p.manifest.id.eq_ignore_ascii_case(&spec.plugin_id))
+            .cloned()?;
+        let target_id = info.manifest.id.clone();
+        let target_name = info.manifest.name.clone();
+        self.open_path(info.path.clone());
+        if let Some(active_id) = self.active_tab_id
+            && let Some(TabKind::File(fid)) = self
+                .tabs
+                .iter()
+                .find(|t| t.id == active_id)
+                .map(|t| t.kind)
+            && let Some(file) = self.files.get_mut(&fid)
+        {
+            file.plugin_mode = PluginEditMode::Render;
+        }
+        if let Some(event_id) = spec.event_id.filter(|s| !s.trim().is_empty()) {
+            self.dispatch_plugin_page_event(&target_id, &event_id, spec.payload);
+        } else {
+            self.request_plugin_page_render(&target_id);
+        }
+        Some(target_name)
+    }
+
+    /// Opens a plugin page row/node [`PluginUiItemContext`] directly in a new Repeater tab.
+    pub fn open_plugin_context_in_repeater(&mut self, ctx: PluginUiItemContext) {
+        let Some(req) = ctx.request else {
+            return;
+        };
+        let spec = request_ref_to_repeater_spec(&req);
+        let effects = ActionEffects {
+            open_repeater: Some(spec),
+            ..Default::default()
+        };
+        self.apply_plugin_action_effects("插件页", "发送到 Repeater", None, None, effects);
+    }
+
+    /// Sends a plugin page row/node [`PluginUiItemContext`] to the AI assistant sidebar.
+    pub fn send_plugin_context_to_ai(&mut self, ctx: PluginUiItemContext) {
+        let (label, payload) = format_plugin_item_context_for_ai(&ctx);
+        self.apply_send_to_ai_spec(SendToAiSpec {
+            prompt: String::new(),
+            context: Some(payload),
+            context_label: Some(label),
+            auto_send: false,
+        });
+        self.status_message = Some("已附带到 AI 助手".to_owned());
+    }
+
+    /// Sends a cURL (or raw command/URL) built from [`PluginUiItemContext`] to the floating terminal.
+    pub fn send_plugin_context_to_terminal(&mut self, ctx: PluginUiItemContext) {
+        let command = if let Some(req) = ctx.request.as_ref() {
+            build_curl_from_request_ref(req)
+        } else if let Some(text) = ctx.text.as_deref().filter(|s| !s.trim().is_empty()) {
+            text.to_owned()
+        } else if let Some(url) = ctx.url.as_deref().filter(|s| !s.trim().is_empty()) {
+            format!("curl -i '{url}'")
+        } else {
+            return;
+        };
+        self.apply_send_to_terminal_spec(SendToTerminalSpec {
+            command,
+            run: false,
+            new_tab: false,
+        });
+        self.status_message = Some("已发送到终端".to_owned());
+    }
+
+    /// Switches to History and filters by the host/URL from [`PluginUiItemContext`].
+    pub fn filter_history_by_plugin_context(&mut self, ctx: PluginUiItemContext) {
+        let search = ctx
+            .host
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                ctx.request
+                    .as_ref()
+                    .and_then(|r| r.host.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| ctx.url.filter(|s| !s.trim().is_empty()))
+            .unwrap_or_default();
+        self.apply_open_history_spec(OpenHistorySpec {
+            search: Some(search),
+            method: None,
+            status_class: None,
+        });
+        self.status_message = Some("已在 History 中筛选".to_owned());
+    }
+
+    /// Executes another installed plugin's `onAction` using request/response data from a plugin page row.
+    pub fn trigger_plugin_page_cross_action(
+        &mut self,
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+        ctx: PluginUiItemContext,
+    ) {
+        let request = ctx.request.as_ref().map(request_ref_to_action_data);
+        let response = ctx.response.as_ref().map(|r| {
+            let headers = flatten_json_headers(&r.headers);
+            let content_encoding = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                .map(|(_, v)| v.clone());
+            ActionResponseData {
+                status: r.status.unwrap_or(200),
+                reason: r
+                    .reason
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "OK".to_owned()),
+                headers,
+                body: std::sync::Arc::from(r.body.as_deref().unwrap_or("").as_bytes().to_vec()),
+                content_encoding,
+            }
+        });
+        let action_ctx = ActionContext {
+            target: ActionTarget::History,
+            request,
+            response,
+            file: None,
+            folder: None,
+            selection: ctx.text,
+        };
+        self.backend.run_plugin_action(
+            plugin_id,
+            plugin_name,
+            action_id,
+            action_title,
+            None,
+            None,
+            action_ctx,
+        );
     }
 
     /// Opens a `.http` file as a Repeater tab (or focuses it if already open).
@@ -7067,6 +7352,265 @@ fn parse_status_reason(raw_head: &[u8]) -> String {
     parts.next().unwrap_or("OK").trim().to_owned()
 }
 
+fn resolve_safe_workspace_file(workspace_root: &Path, relative_path: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let trimmed = relative_path.trim().trim_start_matches("./");
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("相对路径不能为空".to_owned());
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => clean.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("不允许访问工作区外路径: {relative_path}"));
+            }
+        }
+    }
+    let canon_root =
+        fs::canonicalize(workspace_root).map_err(|e| format!("无法解析工作区根目录: {e}"))?;
+    let full = canon_root.join(&clean);
+    if !full.exists() {
+        return Err(format!("文件不存在: {}", clean.display()));
+    }
+    let canon_full = fs::canonicalize(&full).map_err(|e| format!("无法解析目标路径: {e}"))?;
+    if !canon_full.starts_with(&canon_root) {
+        return Err(format!("符号链接逃逸工作区被拒绝: {relative_path}"));
+    }
+    Ok(canon_full)
+}
+
+/// Flattens JSON header objects (`string` or `string[]`) into `(name, value)` pairs.
+pub fn flatten_json_headers(
+    map: &HashMap<String, serde_json::Value>,
+) -> Vec<(String, String)> {
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    let mut out = Vec::new();
+    for k in keys {
+        match &map[k] {
+            serde_json::Value::String(s) => out.push((k.clone(), s.clone())),
+            serde_json::Value::Array(arr) => {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        out.push((k.clone(), s.to_owned()));
+                    } else if !v.is_null() {
+                        out.push((k.clone(), v.to_string()));
+                    }
+                }
+            }
+            serde_json::Value::Null => {}
+            other => out.push((k.clone(), other.to_string())),
+        }
+    }
+    out
+}
+
+struct NormalizedRequestFields {
+    scheme: String,
+    host: String,
+    port: u16,
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn normalized_request_fields(req: &PluginUiRequestRef) -> NormalizedRequestFields {
+    let scheme = req
+        .scheme
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https")
+        .to_ascii_lowercase();
+    let host = req
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("example.com")
+        .to_owned();
+    let port = req
+        .port
+        .unwrap_or(if scheme == "http" { 80 } else { 443 });
+    let method = req
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    let raw_path = req
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/");
+    let (path, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (
+            p.to_owned(),
+            req.query
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| q.to_owned()),
+        ),
+        None => (raw_path.to_owned(), req.query.clone().unwrap_or_default()),
+    };
+    let headers = flatten_json_headers(&req.headers);
+    let body = req.body.as_deref().unwrap_or("").as_bytes().to_vec();
+    NormalizedRequestFields {
+        scheme,
+        host,
+        port,
+        method,
+        path,
+        query,
+        headers,
+        body,
+    }
+}
+
+/// Builds a full URL string for a [`PluginUiRequestRef`].
+pub fn url_from_request_ref(req: &PluginUiRequestRef) -> String {
+    let r = normalized_request_fields(req);
+    format_request_url(&r.scheme, &r.host, r.port, &r.path, &r.query)
+}
+
+fn request_ref_to_repeater_spec(req: &PluginUiRequestRef) -> NewRepeaterSpec {
+    let r = normalized_request_fields(req);
+    NewRepeaterSpec {
+        scheme: r.scheme,
+        host: r.host,
+        port: r.port,
+        method: r.method,
+        path: r.path,
+        query: r.query,
+        headers: r.headers,
+        body: r.body,
+        name: req.name.clone(),
+    }
+}
+
+fn request_ref_to_action_data(req: &PluginUiRequestRef) -> ActionRequestData {
+    let r = normalized_request_fields(req);
+    ActionRequestData {
+        scheme: r.scheme,
+        host: r.host,
+        port: r.port,
+        method: r.method,
+        path: r.path,
+        query: r.query,
+        headers: r.headers,
+        body: Arc::from(r.body),
+    }
+}
+
+/// Builds a shell-safe `curl` command from a [`PluginUiRequestRef`].
+pub fn build_curl_from_request_ref(req: &PluginUiRequestRef) -> String {
+    let r = normalized_request_fields(req);
+    let target = TargetEndpoint {
+        scheme: r.scheme,
+        host: r.host.clone(),
+        port: r.port,
+    };
+    let combined = combine_path_and_query(&r.path, &r.query);
+    let mut head = format!("{} {combined} HTTP/1.1\r\n", r.method);
+    let mut host_header: Option<String> = None;
+    for (k, v) in &r.headers {
+        if k.eq_ignore_ascii_case("host") {
+            host_header = Some(v.clone());
+        }
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    if host_header.is_none() {
+        head.push_str("Host: ");
+        head.push_str(&r.host);
+        head.push_str("\r\n");
+        host_header = Some(r.host);
+    }
+    let raw_req = RawHttpRequest {
+        raw_head: head.into_bytes(),
+        content_length: (!r.body.is_empty()).then_some(r.body.len()),
+        body: r.body,
+        method: r.method,
+        target: combined,
+        version: "HTTP/1.1".to_owned(),
+        host_header,
+        is_chunked: false,
+        keep_alive: true,
+    };
+    to_curl_command(&target, &raw_req)
+}
+
+fn format_plugin_item_context_for_ai(ctx: &PluginUiItemContext) -> (String, String) {
+    let mut sections = Vec::new();
+    let mut label = ctx
+        .label
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_default();
+
+    if let Some(req) = ctx.request.as_ref() {
+        let r = normalized_request_fields(req);
+        let url = format_request_url(&r.scheme, &r.host, r.port, &r.path, &r.query);
+        if label.is_empty() {
+            label = format!("{} {}{}", r.method, r.host, r.path);
+        }
+        let mut s = format!(
+            "=== Plugin Request ({url}) ===\n{} {} HTTP/1.1\n",
+            r.method,
+            combine_path_and_query(&r.path, &r.query)
+        );
+        for (k, v) in &r.headers {
+            s.push_str(&format!("{k}: {v}\n"));
+        }
+        if !r.body.is_empty() {
+            s.push('\n');
+            s.push_str(&String::from_utf8_lossy(&r.body));
+        }
+        sections.push(s);
+    }
+    if let Some(resp) = ctx.response.as_ref() {
+        let status = resp.status.unwrap_or(200);
+        let reason = resp.reason.as_deref().unwrap_or("OK");
+        let mut s = format!("=== Plugin Response ===\nHTTP/1.1 {status} {reason}\n");
+        for (k, v) in flatten_json_headers(&resp.headers) {
+            s.push_str(&format!("{k}: {v}\n"));
+        }
+        if let Some(body) = resp.body.as_deref().filter(|b| !b.is_empty()) {
+            s.push('\n');
+            s.push_str(body);
+        }
+        sections.push(s);
+    }
+    if let Some(text) = ctx.text.as_deref().filter(|s| !s.trim().is_empty()) {
+        sections.push(format!("=== Plugin Detail ===\n{text}"));
+    }
+    if label.is_empty() {
+        label = ctx
+            .url
+            .clone()
+            .or_else(|| ctx.host.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "插件上下文".to_owned());
+    }
+    let payload = if sections.is_empty() {
+        ctx.url
+            .clone()
+            .or_else(|| ctx.host.clone())
+            .unwrap_or_else(|| label.clone())
+    } else {
+        sections.join("\n\n")
+    };
+    (label, payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7590,6 +8134,7 @@ mod tests {
                     name: Some("decoded".to_owned()),
                 }),
                 save_file: None,
+                ..ActionEffects::default()
             },
         );
         assert_eq!(app.plugins.pending_clipboard_text.as_deref(), Some("copied-code"));
@@ -7723,6 +8268,13 @@ mod tests {
             // Agent plugin check & diagnostics tools
             "check_plugin",
             "get_plugin_diagnostics",
+            // Free-form layout & cross-module handoff
+            "httpView",
+            "contextMenu",
+            "sendToAi",
+            "sendToTerminal",
+            "openHistory",
+            "openPlugin",
         ] {
             assert!(
                 AI_SYSTEM_PROMPT.contains(needle),

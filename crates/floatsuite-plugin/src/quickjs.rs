@@ -19,10 +19,12 @@ use crate::types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionPlacement,
     ActionRequestData, ActionResponseData, ActionTarget, ActionTargetBinding,
     DEFAULT_ACTION_ORDER, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY, HARD_MAX_BODY_BYTES,
-    HeaderEdit, MAX_ACTION_GROUP_DEPTH, NewRepeaterSpec, PluginActionSpec, PluginEventOutcome,
-    PluginInfo, PluginLogEntry, PluginLogLevel, PluginManifest, PluginOrigin, PluginUiContext,
-    PluginUiPage, RepeaterMutation, RequestHookInput, RequestMutation, RequestPatch,
-    ResponseHookInput, ResponsePatch, SaveFileSpec, combine_path_and_query, format_request_url,
+    HeaderEdit, MAX_ACTION_GROUP_DEPTH, NewRepeaterSpec, OpenDatabaseSpec, OpenFileSpec,
+    OpenHistorySpec, OpenPluginSpec, PluginActionSpec, PluginEventOutcome, PluginInfo,
+    PluginLogEntry, PluginLogLevel, PluginManifest, PluginOrigin, PluginUiContext, PluginUiPage,
+    RepeaterMutation, RequestHookInput, RequestMutation, RequestPatch, ResponseHookInput,
+    ResponsePatch, SaveFileSpec, SendToAiSpec, SendToTerminalSpec, combine_path_and_query,
+    format_request_url,
 };
 
 /// Single-VM memory ceiling (32 MiB) per spec §5.2.
@@ -1328,6 +1330,106 @@ fn parse_action_effects<'js>(
         None
     };
 
+    let send_to_ai = if let Ok(v) = obj.get::<_, Value>("sendToAi")
+        && let Some(aobj) = v.as_object()
+    {
+        let prompt = get_opt_string(aobj, "prompt")?.unwrap_or_default();
+        let context = get_opt_string(aobj, "context")?;
+        let context_label = get_opt_string(aobj, "contextLabel")?;
+        let auto_send = get_opt_bool(aobj, "autoSend")?.unwrap_or(false);
+        if prompt.trim().is_empty() && context.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            None
+        } else {
+            Some(SendToAiSpec {
+                prompt,
+                context,
+                context_label,
+                auto_send,
+            })
+        }
+    } else {
+        None
+    };
+
+    let send_to_terminal = if let Ok(v) = obj.get::<_, Value>("sendToTerminal")
+        && let Some(tobj) = v.as_object()
+        && let Some(command) = get_opt_string(tobj, "command")?
+        && !command.trim().is_empty()
+    {
+        Some(SendToTerminalSpec {
+            command,
+            run: get_opt_bool(tobj, "run")?.unwrap_or(false),
+            new_tab: get_opt_bool(tobj, "newTab")?.unwrap_or(false),
+        })
+    } else {
+        None
+    };
+
+    let open_history = if let Ok(v) = obj.get::<_, Value>("openHistory") {
+        if v.as_bool() == Some(true) {
+            Some(OpenHistorySpec::default())
+        } else if let Some(hobj) = v.as_object() {
+            Some(OpenHistorySpec {
+                search: get_opt_string(hobj, "search")?,
+                method: get_opt_string(hobj, "method")?,
+                status_class: get_opt_string(hobj, "statusClass")?,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let open_file = if let Ok(v) = obj.get::<_, Value>("openFile")
+        && let Some(fobj) = v.as_object()
+        && let Some(relative_path) = get_opt_string(fobj, "relativePath")?
+        && !relative_path.trim().is_empty()
+    {
+        Some(OpenFileSpec { relative_path })
+    } else {
+        None
+    };
+
+    let open_database = if let Ok(v) = obj.get::<_, Value>("openDatabase") {
+        if v.as_bool() == Some(true) {
+            Some(OpenDatabaseSpec::default())
+        } else if let Some(dobj) = v.as_object() {
+            Some(OpenDatabaseSpec {
+                table: get_opt_string(dobj, "table")?,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let open_plugin = if let Ok(v) = obj.get::<_, Value>("openPlugin")
+        && let Some(pobj) = v.as_object()
+        && let Some(plugin_id) = get_opt_string(pobj, "pluginId")?
+        && !plugin_id.trim().is_empty()
+    {
+        let event_id = get_opt_string(pobj, "eventId")?;
+        let payload = if let Ok(pv) = pobj.get::<_, Value>("payload")
+            && !pv.is_undefined()
+            && !pv.is_null()
+            && let Some(json_str) = ctx.json_stringify(pv)?
+            && let Ok(text) = json_str.to_string()
+        {
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        };
+        Some(OpenPluginSpec {
+            plugin_id,
+            event_id,
+            payload,
+        })
+    } else {
+        None
+    };
+
     Ok(ActionEffects {
         notify,
         copy,
@@ -1335,6 +1437,12 @@ fn parse_action_effects<'js>(
         replace_proxy,
         open_repeater,
         save_file,
+        send_to_ai,
+        send_to_terminal,
+        open_history,
+        open_file,
+        open_database,
+        open_plugin,
     })
 }
 

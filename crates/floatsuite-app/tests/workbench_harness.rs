@@ -5201,6 +5201,301 @@ export function render() {
     }));
 }
 
+#[test]
+fn plugin_free_layout_split_http_view_right_click_menu_and_cross_module_handoff() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plugins_dir = dir.path().join(".floatsuite/plugins");
+    fs::create_dir_all(&plugins_dir).expect("plugins dir");
+
+    let scanner_path = plugins_dir.join("shiro-workbench.plugin");
+    fs::write(
+        &scanner_path,
+        r#"
+export const manifest = {
+  id: "shiro-workbench",
+  name: "Shiro 工作台",
+  version: "1.0.0",
+  scopes: ["*"]
+};
+export function render(ctx) {
+  const picked = fs.state.get("picked") || "none";
+  return {
+    title: "Shiro 工作台",
+    layout: "full",
+    padding: 8,
+    body: [
+      {
+        type: "split",
+        id: "main-split",
+        direction: "vertical",
+        size: 240,
+        first: [
+          {
+            type: "table",
+            id: "hits",
+            selectedId: picked,
+            selectEvent: "select-hit",
+            columns: [
+              { key: "host", title: "Host", mono: true },
+              { key: "url", title: "URL", mono: true }
+            ],
+            rows: [{
+              id: "hit-1",
+              cells: { host: "10.66.66.2", url: "http://10.66.66.2:32772/login" },
+              payload: { host: "10.66.66.2" },
+              contextMenu: [
+                { id: "handoff-exploit", label: "发送到利用插件", payload: { host: "10.66.66.2" } },
+                { id: "jump-history", label: "在日志中定位", payload: { host: "10.66.66.2" } },
+                { id: "run-poc-term", label: "终端执行探针", payload: { host: "10.66.66.2" } }
+              ],
+              context: {
+                request: {
+                  scheme: "http",
+                  host: "10.66.66.2",
+                  port: 32772,
+                  method: "GET",
+                  path: "/login",
+                  headers: { Cookie: "rememberMe=1" },
+                  name: "shiro-hit"
+                },
+                response: {
+                  status: 200,
+                  headers: { "Set-Cookie": "rememberMe=deleteMe" },
+                  body: "{\"shiro\":true}"
+                }
+              }
+            }]
+          }
+        ],
+        second: [
+          {
+            type: "tabs",
+            id: "inspector-tabs",
+            items: [
+              {
+                id: "req",
+                label: "请求详情",
+                children: [
+                  { type: "text", text: "当前选中: " + picked },
+                  {
+                    type: "httpView",
+                    id: "req-view",
+                    title: "选中请求",
+                    method: "GET",
+                    path: "/login",
+                    headers: { Cookie: "rememberMe=1" }
+                  }
+                ]
+              },
+              {
+                id: "stats",
+                label: "指标",
+                children: [
+                  { type: "progress", label: "覆盖率", value: 80, tone: "accent" },
+                  { type: "tags", items: [{ text: "Shiro", tone: "danger" }] }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  };
+}
+export function onEvent(eventId, payload) {
+  if (eventId === "select-hit") {
+    fs.state.set("picked", payload.id);
+    return { notify: "已选中 " + payload.id };
+  }
+  if (eventId === "handoff-exploit") {
+    return {
+      openPlugin: {
+        pluginId: "exploit-helper",
+        eventId: "receive-target",
+        payload: { host: payload.host }
+      }
+    };
+  }
+  if (eventId === "jump-history") {
+    return { openHistory: { search: payload.host } };
+  }
+  if (eventId === "run-poc-term") {
+    return { sendToTerminal: { command: "echo shiro-" + payload.host, run: false } };
+  }
+}
+"#,
+    )
+    .expect("write shiro-workbench.plugin");
+
+    let helper_path = plugins_dir.join("exploit-helper.plugin");
+    fs::write(
+        &helper_path,
+        r#"
+export const manifest = {
+  id: "exploit-helper",
+  name: "利用辅助",
+  version: "1.0.0",
+  scopes: [],
+  actions: [
+    { id: "check-key", title: "密钥爆破检查", targets: ["history"] }
+  ]
+};
+export function onAction(actionId, ctx) {
+  if (actionId === "check-key") {
+    return { notify: "跨插件动作收到 " + (ctx.request ? ctx.request.host : "none") };
+  }
+}
+export function render() {
+  const target = fs.state.get("target") || "(empty)";
+  return {
+    title: "利用辅助",
+    body: [{ type: "text", text: "接收到的目标: " + target }]
+  };
+}
+export function onEvent(eventId, payload) {
+  if (eventId === "receive-target") {
+    fs.state.set("target", payload.host);
+    return { notify: "已接收目标 " + payload.host };
+  }
+}
+"#,
+    )
+    .expect("write exploit-helper.plugin");
+
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "shiro-workbench")
+            && h.app
+                .plugins
+                .list
+                .iter()
+                .any(|p| p.manifest.id == "exploit-helper")
+    });
+
+    // 1) Open shiro-workbench.plugin -> renders full layout + split + table + tabs + httpView
+    h.app.open_path(scanner_path.clone());
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugin_pages
+            .get("shiro-workbench")
+            .is_some_and(|st| st.error.is_none() && st.page.is_some())
+    });
+    h.frame();
+    assert!(h.find(Role::Label, "10.66.66.2").is_some());
+    assert!(h.find(Role::Label, "当前选中: none").is_some());
+
+    // 2) Click table row -> triggers selectEvent and updates bottom pane!
+    h.click(Role::Label, "10.66.66.2");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "当前选中: hit-1").is_some()
+    });
+
+    // 3) Right-click table row -> custom menu + built-in module items + other plugin menu!
+    h.secondary_click(Role::Label, "10.66.66.2");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "发送到利用插件").is_some(),
+        "custom plugin contextMenu item missing"
+    );
+    assert!(
+        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        "built-in Send to Repeater missing"
+    );
+    assert!(
+        h.find(Role::MenuItem, "发送到 AI 助手").is_some(),
+        "built-in Send to AI missing"
+    );
+    assert!(
+        h.find(Role::MenuItem, "发送 cURL 到终端").is_some(),
+        "built-in Send to Terminal missing"
+    );
+    assert!(
+        h.find(Role::MenuItem, "在 History 中筛选").is_some(),
+        "built-in Filter History missing"
+    );
+    assert!(
+        h.find(Role::MenuItem, "插件").is_some(),
+        "other installed plugins submenu missing"
+    );
+
+    // 4) Execute another plugin's onAction directly from the plugin page row's right-click menu!
+    h.click(Role::MenuItem, "插件");
+    h.frame();
+    h.click(Role::MenuItem, "利用辅助 · 密钥爆破检查");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("跨插件动作收到 10.66.66.2"))
+    });
+
+    // 5) Right-click row -> "发送到 Repeater" opens new Repeater tab with exact target & Cookie
+    h.secondary_click(Role::Label, "10.66.66.2");
+    h.frame();
+    h.click(Role::MenuItem, "发送到 Repeater");
+    h.frame();
+    let active_rep = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind);
+    assert!(matches!(active_rep, Some(TabKind::Repeater(_))));
+    if let Some(TabKind::Repeater(rid)) = active_rep {
+        let rep = h.app.repeaters.get(&rid).expect("repeater state");
+        assert_eq!(rep.host, "10.66.66.2");
+        assert_eq!(rep.port, "32772");
+        assert!(rep.head_text.contains("Cookie: rememberMe=1"));
+    }
+
+    // 6) Return to shiro-workbench, right-click row -> "发送到 AI 助手" opens AI panel with context attached
+    h.app.open_path(scanner_path.clone());
+    h.frame();
+    h.secondary_click(Role::Label, "10.66.66.2");
+    h.frame();
+    h.click(Role::MenuItem, "发送到 AI 助手");
+    h.frame();
+    assert!(h.app.ai_panel_visible);
+    assert!(
+        h.app
+            .ai
+            .attached_context
+            .as_ref()
+            .is_some_and(|c| c.payload.contains("rememberMe=1") && c.payload.contains("deleteMe"))
+    );
+
+    // 7) Right-click row -> custom "发送到利用插件" -> triggers openPlugin handoff to exploit-helper!
+    h.secondary_click(Role::Label, "10.66.66.2");
+    h.frame();
+    h.click(Role::MenuItem, "发送到利用插件");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "接收到的目标: 10.66.66.2").is_some()
+    });
+
+    // 8) Verify sendToTerminal and openHistory via custom context menu items too
+    h.app.open_path(scanner_path.clone());
+    h.frame();
+    h.secondary_click(Role::Label, "10.66.66.2");
+    h.frame();
+    h.click(Role::MenuItem, "终端执行探针");
+    pump_until(&mut h, Duration::from_secs(2), |h| {
+        h.app.bottom_terminal_open
+    });
+
+    h.secondary_click(Role::Label, "10.66.66.2");
+    h.frame();
+    h.click(Role::MenuItem, "在日志中定位");
+    pump_until(&mut h, Duration::from_secs(2), |h| {
+        h.app.history.filter.search == "10.66.66.2"
+    });
+}
+
 
 
 

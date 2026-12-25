@@ -133,6 +133,10 @@ pub struct EventCheckSummary {
     pub notify: Option<String>,
     pub has_open_repeater: bool,
     pub has_save_file: bool,
+    pub has_send_to_ai: bool,
+    pub has_send_to_terminal: bool,
+    pub has_open_history: bool,
+    pub has_open_plugin: bool,
     pub rerender_ok: bool,
     pub error: Option<String>,
 }
@@ -519,6 +523,10 @@ pub fn check_plugin_source(
                         notify: outcome.effects.notify,
                         has_open_repeater: outcome.effects.open_repeater.is_some(),
                         has_save_file: outcome.effects.save_file.is_some(),
+                        has_send_to_ai: outcome.effects.send_to_ai.is_some(),
+                        has_send_to_terminal: outcome.effects.send_to_terminal.is_some(),
+                        has_open_history: outcome.effects.open_history.is_some(),
+                        has_open_plugin: outcome.effects.open_plugin.is_some(),
                         rerender_ok: !compiled.has_render_hook || outcome.page.is_some(),
                         error: None,
                     });
@@ -538,6 +546,10 @@ pub fn check_plugin_source(
                         notify: None,
                         has_open_repeater: false,
                         has_save_file: false,
+                        has_send_to_ai: false,
+                        has_send_to_terminal: false,
+                        has_open_history: false,
+                        has_open_plugin: false,
                         rerender_ok: false,
                         error: Some(msg),
                     });
@@ -745,9 +757,27 @@ fn walk_page_node(
         PluginUiNode::Column { children, .. }
         | PluginUiNode::Row { children, .. }
         | PluginUiNode::Grid { children, .. }
-        | PluginUiNode::Card { children, .. } => {
+        | PluginUiNode::Card { children, .. }
+        | PluginUiNode::Scroll { children, .. }
+        | PluginUiNode::Container { children, .. }
+        | PluginUiNode::Collapse { children, .. } => {
             for child in children {
                 walk_page_node(child, node_count, table_row_counts);
+            }
+        }
+        PluginUiNode::Split { first, second, .. } => {
+            for child in first {
+                walk_page_node(child, node_count, table_row_counts);
+            }
+            for child in second {
+                walk_page_node(child, node_count, table_row_counts);
+            }
+        }
+        PluginUiNode::Tabs { items, .. } => {
+            for tab in items {
+                for child in &tab.children {
+                    walk_page_node(child, node_count, table_row_counts);
+                }
             }
         }
         PluginUiNode::Table { rows, .. } => {
@@ -765,11 +795,37 @@ fn has_interactive_controls(page: &PluginUiPage) -> bool {
             | PluginUiNode::Switch { .. }
             | PluginUiNode::Select { .. }
             | PluginUiNode::Segmented { .. } => true,
-            PluginUiNode::Table { rows, .. } => rows.iter().any(|r| r.action.is_some()),
+            PluginUiNode::Table {
+                rows, select_event, ..
+            } => {
+                select_event.is_some()
+                    || rows
+                        .iter()
+                        .any(|r| r.action.is_some() || !r.context_menu.is_empty())
+            }
+            PluginUiNode::Card {
+                children,
+                context_menu,
+                ..
+            }
+            | PluginUiNode::Container {
+                children,
+                context_menu,
+                ..
+            } => !context_menu.is_empty() || children.iter().any(check),
+            PluginUiNode::Code { context_menu, .. }
+            | PluginUiNode::HttpView { context_menu, .. } => !context_menu.is_empty(),
             PluginUiNode::Column { children, .. }
             | PluginUiNode::Row { children, .. }
             | PluginUiNode::Grid { children, .. }
-            | PluginUiNode::Card { children, .. } => children.iter().any(check),
+            | PluginUiNode::Scroll { children, .. }
+            | PluginUiNode::Collapse { children, .. } => children.iter().any(check),
+            PluginUiNode::Split { first, second, .. } => {
+                first.iter().any(check) || second.iter().any(check)
+            }
+            PluginUiNode::Tabs { items, event, .. } => {
+                event.is_some() || items.iter().any(|t| t.children.iter().any(check))
+            }
             _ => false,
         }
     }
@@ -968,5 +1024,111 @@ export function onEvent(eventId) {
             Some("pong")
         );
         assert!(report.logs.iter().any(|l| l.message == "seen demo.test"));
+    }
+
+    #[test]
+    fn check_plugin_validates_free_layout_context_menus_and_cross_module_effects() {
+        let src = r#"
+export const manifest = {
+  id: "free-layout",
+  name: "Free Layout",
+  version: "1.0.0",
+  scopes: ["*"]
+};
+export function render(ctx) {
+  return {
+    title: "Workbench",
+    layout: "full",
+    padding: 8,
+    body: [
+      {
+        type: "split",
+        id: "main-split",
+        direction: "vertical",
+        size: 260,
+        first: [
+          {
+            type: "table",
+            id: "hits",
+            selectedId: "row-1",
+            selectEvent: "pick-row",
+            columns: [{ key: "host", title: "Host", mono: true }],
+            rows: [{
+              id: "row-1",
+              cells: { host: "10.66.66.2" },
+              contextMenu: [
+                { id: "handoff", label: "发送到其他插件", payload: { host: "10.66.66.2" } },
+                {
+                  label: "更多工具",
+                  children: [
+                    { id: "to-ai", label: "交给 AI 分析", payload: { host: "10.66.66.2" } }
+                  ]
+                }
+              ],
+              context: {
+                request: { scheme: "http", host: "10.66.66.2", port: 8080, method: "GET", path: "/login", headers: { Cookie: "rememberMe=1" } },
+                response: { status: 200, headers: { "Set-Cookie": "rememberMe=deleteMe" }, body: "ok" }
+              }
+            }]
+          }
+        ],
+        second: [
+          {
+            type: "tabs",
+            id: "detail-tabs",
+            items: [
+              {
+                id: "req",
+                label: "请求报文",
+                children: [
+                  { type: "httpView", title: "请求", method: "GET", path: "/login", headers: { Cookie: "rememberMe=1" } }
+                ]
+              },
+              {
+                id: "meta",
+                label: "进度与标签",
+                children: [
+                  { type: "progress", label: "扫描进度", value: 75, tone: "accent" },
+                  { type: "tags", items: [{ text: "Shiro", tone: "danger" }] },
+                  { type: "collapse", id: "c1", title: "详情", defaultOpen: true, children: [{ type: "text", text: "ok" }] }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  };
+}
+export function onEvent(eventId, payload) {
+  if (eventId === "handoff") {
+    return {
+      sendToAi: { prompt: "分析 " + payload.host, context: "raw", contextLabel: payload.host },
+      sendToTerminal: { command: "echo " + payload.host, run: false },
+      openHistory: { search: payload.host },
+      openPlugin: { pluginId: "other-plugin", eventId: "load", payload }
+    };
+  }
+}
+"#;
+        let report = check_plugin_source(
+            PathBuf::from("free-layout.plugin"),
+            src.to_owned(),
+            PluginCheckOptions {
+                test_event: Some(PluginCheckEvent {
+                    event_id: "handoff".to_owned(),
+                    payload: serde_json::json!({ "host": "10.66.66.2" }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(report.ok, "expected ok, got: {report:?}");
+        let ev = report.event_check.expect("event check");
+        assert!(ev.ok);
+        assert!(ev.has_send_to_ai);
+        assert!(ev.has_send_to_terminal);
+        assert!(ev.has_open_history);
+        assert!(ev.has_open_plugin);
     }
 }

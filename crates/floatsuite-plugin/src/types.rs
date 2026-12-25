@@ -507,8 +507,67 @@ pub struct SaveFileSpec {
     pub open: bool,
 }
 
-/// Structured effects returned by `onAction(actionId, ctx)`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Spec for sending a prompt and/or contextual payload to the built-in AI assistant sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendToAiSpec {
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub context: Option<String>,
+    #[serde(default, rename = "contextLabel")]
+    pub context_label: Option<String>,
+    #[serde(default, rename = "autoSend")]
+    pub auto_send: bool,
+}
+
+/// Spec for sending a command to the workspace floating terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendToTerminalSpec {
+    pub command: String,
+    #[serde(default)]
+    pub run: bool,
+    #[serde(default, rename = "newTab")]
+    pub new_tab: bool,
+}
+
+/// Spec for switching to the History tab and optionally filtering its rows.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OpenHistorySpec {
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default, rename = "statusClass")]
+    pub status_class: Option<String>,
+}
+
+/// Spec for opening a workspace-relative file inside a workbench tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenFileSpec {
+    #[serde(rename = "relativePath")]
+    pub relative_path: String,
+}
+
+/// Spec for opening `.floatsuite/data.db` in the read-only SQLite viewer and optionally focusing a table.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OpenDatabaseSpec {
+    #[serde(default)]
+    pub table: Option<String>,
+}
+
+/// Spec for opening another plugin's tab and optionally dispatching an `onEvent` handoff payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenPluginSpec {
+    #[serde(rename = "pluginId")]
+    pub plugin_id: String,
+    #[serde(default, rename = "eventId")]
+    pub event_id: Option<String>,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+/// Structured effects returned by `onAction(actionId, ctx)` or `onEvent(eventId, payload, ctx)`.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActionEffects {
     pub notify: Option<String>,
     pub copy: Option<String>,
@@ -516,6 +575,12 @@ pub struct ActionEffects {
     pub replace_proxy: Option<RepeaterMutation>,
     pub open_repeater: Option<NewRepeaterSpec>,
     pub save_file: Option<SaveFileSpec>,
+    pub send_to_ai: Option<SendToAiSpec>,
+    pub send_to_terminal: Option<SendToTerminalSpec>,
+    pub open_history: Option<OpenHistorySpec>,
+    pub open_file: Option<OpenFileSpec>,
+    pub open_database: Option<OpenDatabaseSpec>,
+    pub open_plugin: Option<OpenPluginSpec>,
 }
 
 /// Hard node-count ceiling for a single declarative plugin UI page.
@@ -524,6 +589,149 @@ pub const MAX_PLUGIN_UI_NODES: usize = 1000;
 pub const MAX_PLUGIN_UI_DEPTH: usize = 12;
 /// Maximum number of table rows rendered per declarative table node.
 pub const MAX_PLUGIN_TABLE_ROWS: usize = 200;
+/// Maximum nesting depth for declarative plugin page right-click context submenus.
+pub const MAX_PLUGIN_UI_MENU_DEPTH: usize = 4;
+
+/// Top-level layout mode for a declarative plugin page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginUiPageLayout {
+    /// Classic centered scrollable dashboard (max-width 980px).
+    #[default]
+    Centered,
+    /// Full-bleed workbench viewport (ideal for split panes, master-detail tables, and inspectors).
+    Full,
+}
+
+/// Split orientation for declarative `split` containers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginUiSplitDirection {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+/// Flex direction for declarative `box` containers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginUiBoxDirection {
+    #[default]
+    Column,
+    Row,
+}
+
+/// Display mode for declarative `httpView` nodes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginUiHttpMode {
+    #[default]
+    Raw,
+    Pretty,
+    Headers,
+}
+
+/// Single entry (or nested submenu) inside a declarative right-click `contextMenu`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiMenuItem {
+    #[serde(default)]
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub danger: bool,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default, rename = "separatorBefore")]
+    pub separator_before: bool,
+    #[serde(default)]
+    pub children: Vec<PluginUiMenuItem>,
+}
+
+/// Lightweight HTTP request descriptor attached to a plugin UI row/node so right-clicking it
+/// automatically unlocks built-in module actions (Repeater / AI / Terminal / History / cURL) and
+/// other plugins' `onAction` menus.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiRequestRef {
+    #[serde(default)]
+    pub scheme: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Lightweight HTTP response descriptor attached alongside [`PluginUiRequestRef`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiResponseRef {
+    #[serde(default)]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// Structured cross-module context attached to a table row or declarative UI node.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiItemContext {
+    #[serde(default)]
+    pub request: Option<PluginUiRequestRef>,
+    #[serde(default)]
+    pub response: Option<PluginUiResponseRef>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl PluginUiItemContext {
+    pub fn is_empty(&self) -> bool {
+        self.request.is_none()
+            && self.response.is_none()
+            && self.text.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.host.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.url.as_deref().is_none_or(|s| s.trim().is_empty())
+    }
+}
+
+/// Single tab definition inside a declarative `tabs` container.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiTabItem {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub children: Vec<PluginUiNode>,
+}
+
+/// Compact tag/chip item inside a declarative `tags` node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUiTagItem {
+    pub text: String,
+    #[serde(default)]
+    pub tone: PluginUiTone,
+}
 
 /// Semantic tone for plugin UI badges, stats, text, alerts, and table rows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -611,6 +819,12 @@ pub struct PluginUiTableRow {
     pub tone: PluginUiTone,
     #[serde(default)]
     pub action: Option<PluginUiRowAction>,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default, rename = "contextMenu")]
+    pub context_menu: Vec<PluginUiMenuItem>,
+    #[serde(default)]
+    pub context: Option<PluginUiItemContext>,
 }
 
 /// Declarative Winc UI component node returned from a plugin's `render(ctx)` hook.
@@ -644,6 +858,78 @@ pub enum PluginUiNode {
         title: Option<String>,
         #[serde(default)]
         subtitle: Option<String>,
+        #[serde(default)]
+        children: Vec<PluginUiNode>,
+        #[serde(default, rename = "contextMenu")]
+        context_menu: Vec<PluginUiMenuItem>,
+        #[serde(default)]
+        context: Option<PluginUiItemContext>,
+    },
+    Split {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        direction: PluginUiSplitDirection,
+        #[serde(default)]
+        size: Option<f32>,
+        #[serde(default)]
+        min: Option<f32>,
+        #[serde(default)]
+        max: Option<f32>,
+        #[serde(default)]
+        first: Vec<PluginUiNode>,
+        #[serde(default)]
+        second: Vec<PluginUiNode>,
+    },
+    Tabs {
+        id: String,
+        #[serde(default)]
+        active: Option<String>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default)]
+        items: Vec<PluginUiTabItem>,
+    },
+    Scroll {
+        #[serde(default)]
+        height: Option<f32>,
+        #[serde(default)]
+        children: Vec<PluginUiNode>,
+    },
+    #[serde(rename = "box")]
+    Container {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        direction: PluginUiBoxDirection,
+        #[serde(default)]
+        gap: Option<f32>,
+        #[serde(default)]
+        padding: Option<f32>,
+        #[serde(default)]
+        bordered: bool,
+        #[serde(default)]
+        surface: bool,
+        #[serde(default)]
+        fill: bool,
+        #[serde(default, rename = "minHeight")]
+        min_height: Option<f32>,
+        #[serde(default, rename = "maxHeight")]
+        max_height: Option<f32>,
+        #[serde(default)]
+        children: Vec<PluginUiNode>,
+        #[serde(default, rename = "contextMenu")]
+        context_menu: Vec<PluginUiMenuItem>,
+        #[serde(default)]
+        context: Option<PluginUiItemContext>,
+    },
+    Collapse {
+        id: String,
+        title: String,
+        #[serde(default)]
+        subtitle: Option<String>,
+        #[serde(default, rename = "defaultOpen")]
+        default_open: bool,
         #[serde(default)]
         children: Vec<PluginUiNode>,
     },
@@ -690,6 +976,50 @@ pub enum PluginUiNode {
         title: Option<String>,
         #[serde(default = "default_true")]
         copyable: bool,
+        #[serde(default, rename = "contextMenu")]
+        context_menu: Vec<PluginUiMenuItem>,
+        #[serde(default)]
+        context: Option<PluginUiItemContext>,
+    },
+    #[serde(rename = "httpView")]
+    HttpView {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        raw: Option<String>,
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        status: Option<u16>,
+        #[serde(default)]
+        headers: std::collections::HashMap<String, serde_json::Value>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        mode: PluginUiHttpMode,
+        #[serde(default, rename = "maxHeight")]
+        max_height: Option<f32>,
+        #[serde(default, rename = "contextMenu")]
+        context_menu: Vec<PluginUiMenuItem>,
+        #[serde(default)]
+        context: Option<PluginUiItemContext>,
+    },
+    Progress {
+        value: f32,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        hint: Option<String>,
+        #[serde(default)]
+        tone: PluginUiTone,
+    },
+    Tags {
+        #[serde(default)]
+        items: Vec<PluginUiTagItem>,
     },
     Markdown {
         content: String,
@@ -707,6 +1037,12 @@ pub enum PluginUiNode {
         rows: Vec<PluginUiTableRow>,
         #[serde(default, rename = "emptyText")]
         empty_text: Option<String>,
+        #[serde(default, rename = "selectedId")]
+        selected_id: Option<String>,
+        #[serde(default, rename = "selectEvent")]
+        select_event: Option<String>,
+        #[serde(default, rename = "maxHeight")]
+        max_height: Option<f32>,
     },
     Empty {
         title: String,
@@ -788,6 +1124,10 @@ pub struct PluginUiPage {
     #[serde(default)]
     pub subtitle: Option<String>,
     #[serde(default)]
+    pub layout: PluginUiPageLayout,
+    #[serde(default)]
+    pub padding: Option<f32>,
+    #[serde(default)]
     pub body: Vec<PluginUiNode>,
 }
 
@@ -803,6 +1143,29 @@ impl PluginUiPage {
     }
 }
 
+fn validate_menu_items(items: &[PluginUiMenuItem], depth: usize) -> Result<(), String> {
+    if depth > MAX_PLUGIN_UI_MENU_DEPTH {
+        return Err(format!(
+            "插件右键菜单嵌套深度超过上限 ({MAX_PLUGIN_UI_MENU_DEPTH})"
+        ));
+    }
+    for item in items {
+        if item.label.trim().is_empty() {
+            return Err("插件右键菜单项 label 不能为空".to_owned());
+        }
+        if item.children.is_empty() && item.id.trim().is_empty() {
+            return Err(format!(
+                "插件右键菜单叶子项「{}」缺少非空 id",
+                item.label
+            ));
+        }
+        if !item.children.is_empty() {
+            validate_menu_items(&item.children, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_node(node: &PluginUiNode, depth: usize, count: &mut usize) -> Result<(), String> {
     if depth > MAX_PLUGIN_UI_DEPTH {
         return Err(format!(
@@ -815,15 +1178,55 @@ fn validate_node(node: &PluginUiNode, depth: usize, count: &mut usize) -> Result
             "插件页面组件节点数超过上限 ({MAX_PLUGIN_UI_NODES})"
         ));
     }
-    let children = match node {
+    match node {
         PluginUiNode::Column { children, .. }
         | PluginUiNode::Row { children, .. }
         | PluginUiNode::Grid { children, .. }
-        | PluginUiNode::Card { children, .. } => children.as_slice(),
-        _ => &[],
-    };
-    for child in children {
-        validate_node(child, depth + 1, count)?;
+        | PluginUiNode::Scroll { children, .. }
+        | PluginUiNode::Collapse { children, .. } => {
+            for child in children {
+                validate_node(child, depth + 1, count)?;
+            }
+        }
+        PluginUiNode::Card {
+            children,
+            context_menu,
+            ..
+        }
+        | PluginUiNode::Container {
+            children,
+            context_menu,
+            ..
+        } => {
+            validate_menu_items(context_menu, 1)?;
+            for child in children {
+                validate_node(child, depth + 1, count)?;
+            }
+        }
+        PluginUiNode::Split { first, second, .. } => {
+            for child in first {
+                validate_node(child, depth + 1, count)?;
+            }
+            for child in second {
+                validate_node(child, depth + 1, count)?;
+            }
+        }
+        PluginUiNode::Tabs { items, .. } => {
+            for tab in items {
+                for child in &tab.children {
+                    validate_node(child, depth + 1, count)?;
+                }
+            }
+        }
+        PluginUiNode::Table { rows, .. } => {
+            for row in rows.iter().take(MAX_PLUGIN_TABLE_ROWS) {
+                validate_menu_items(&row.context_menu, 1)?;
+            }
+        }
+        PluginUiNode::Code { context_menu, .. } | PluginUiNode::HttpView { context_menu, .. } => {
+            validate_menu_items(context_menu, 1)?;
+        }
+        _ => {}
     }
     Ok(())
 }
