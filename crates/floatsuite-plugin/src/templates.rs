@@ -630,7 +630,7 @@ export function render(ctx) {
 export function onEvent(eventId, payload, ctx) {
   if (eventId === "clear_findings") {
     try {
-      fs.records.clear("secret_finding");
+      fs.records.clear();
     } catch (_) {}
     fs.state.delete("findings");
     fs.state.set("findingCount", 0);
