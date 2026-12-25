@@ -109,7 +109,25 @@ impl PluginManager {
         }
     }
 
-    /// Installs a callback notified whenever any plugin mutates `fs.state`.
+    /// Attaches (or detaches) the current workspace SQLite store (`<workspace>/.floatsuite/data.db`)
+    /// so `fs.state` persists to disk and `fs.records` is enabled for the active project.
+    pub fn set_workspace_data_store(
+        &self,
+        store: Option<Arc<floatsuite_core::plugin_data::PluginDataStore>>,
+    ) {
+        self.state_store.attach_workspace_store(store);
+    }
+
+    /// Attaches (or detaches) the cross-project global SQLite store (`<config_dir>/global-data.db`)
+    /// backing `fs.global` and `fs.globalRecords`.
+    pub fn set_global_data_store(
+        &self,
+        store: Option<Arc<floatsuite_core::plugin_data::PluginDataStore>>,
+    ) {
+        self.state_store.attach_global_store(store);
+    }
+
+    /// Installs a callback notified whenever any plugin mutates `fs.state`, `fs.global`, or `fs.records`.
     pub fn set_state_change_sink(&self, sink: Option<StateChangeSink>) {
         self.state_store.set_change_sink(sink);
     }
@@ -1323,5 +1341,141 @@ export function onAction(actionId, ctx) {
             )
             .expect("run folder action");
         assert_eq!(folder_fx.copy.as_deref(), Some("sub:sub"));
+    }
+
+    #[test]
+    fn sqlite_backed_fs_state_global_and_records_persist_and_isolate_workspaces() {
+        use floatsuite_core::plugin_data::PluginDataStore;
+
+        let global_dir = tempfile::tempdir().expect("global");
+        let ws_a = tempfile::tempdir().expect("ws_a");
+        let ws_b = tempfile::tempdir().expect("ws_b");
+
+        let plugin_src = r#"
+export const manifest = {
+  id: "persist-demo",
+  name: "Persist Demo",
+  version: "1.0.0",
+  actions: [{ id: "op", title: "Op", targets: ["history"] }],
+};
+
+export function onEvent(eventId, payload) {
+  if (eventId === "write_all") {
+    fs.state.set("proj", payload.proj);
+    fs.global.set("userPref", "dark-mode");
+    const id = fs.records.append({
+      kind: "scan",
+      host: payload.host,
+      path: "/admin",
+      title: "Hit",
+      summary: "Found marker",
+      tags: ["shiro", "high"],
+      data: { score: 95 },
+    });
+    return { notify: `id:${id}` };
+  }
+  if (eventId === "read_all") {
+    const rows = fs.records.query({ tag: "shiro" });
+    const cnt = fs.records.count({ host: "TARGET.LOCAL" });
+    const one = rows.length ? fs.records.get(rows[0].id) : null;
+    const missing = fs.records.get(999999);
+    return {
+      copy: JSON.stringify({
+        proj: fs.state.get("proj") || null,
+        pref: fs.global.get("userPref") || null,
+        cnt,
+        firstTitle: one ? one.title : null,
+        firstScore: one ? one.data.score : null,
+        missing,
+      }),
+    };
+  }
+  if (eventId === "try_records_without_ws") {
+    fs.records.append({ title: "should fail" });
+  }
+}
+"#;
+        fs::write(global_dir.path().join("persist-demo.plugin"), plugin_src).expect("write plugin");
+
+        let global_db = Arc::new(
+            PluginDataStore::open(&global_dir.path().join("global-data.db")).expect("global db"),
+        );
+        let db_a = Arc::new(
+            PluginDataStore::open(&ws_a.path().join("data.db")).expect("ws_a db"),
+        );
+        let db_b = Arc::new(
+            PluginDataStore::open(&ws_b.path().join("data.db")).expect("ws_b db"),
+        );
+
+        // 1) Without workspace attached, fs.records throws a clear error.
+        let mgr1 = PluginManager::new(global_dir.path().to_path_buf());
+        mgr1.set_global_data_store(Some(Arc::clone(&global_db)));
+        mgr1.reload(None, &[]);
+        let err = mgr1
+            .dispatch_plugin_event(
+                "persist-demo",
+                "try_records_without_ws",
+                serde_json::Value::Null,
+                PluginUiContext::default(),
+            )
+            .expect_err("fs.records must fail without open workspace");
+        assert!(err.contains("requires an open workspace"), "unexpected err: {err}");
+
+        // 2) Attach workspace A, write state + global + records.
+        mgr1.set_workspace_data_store(Some(Arc::clone(&db_a)));
+        let w = mgr1
+            .dispatch_plugin_event(
+                "persist-demo",
+                "write_all",
+                serde_json::json!({"proj": "alpha", "host": "target.local"}),
+                PluginUiContext::default(),
+            )
+            .expect("write_all");
+        assert_eq!(w.effects.notify.as_deref(), Some("id:1"));
+
+        // 3) Switch to workspace B -> workspace state & records isolated, global preserved!
+        mgr1.set_workspace_data_store(Some(Arc::clone(&db_b)));
+        let b_read = mgr1
+            .dispatch_plugin_event(
+                "persist-demo",
+                "read_all",
+                serde_json::Value::Null,
+                PluginUiContext::default(),
+            )
+            .expect("read in ws B");
+        let b_json: serde_json::Value =
+            serde_json::from_str(b_read.effects.copy.as_deref().unwrap()).expect("json");
+        assert_eq!(b_json["proj"], serde_json::Value::Null);
+        assert_eq!(b_json["pref"], "dark-mode");
+        assert_eq!(b_json["cnt"], 0);
+
+        // 4) Brand new PluginManager reopening workspace A -> full data hydrated from disk!
+        drop(mgr1);
+        drop(db_a);
+        drop(global_db);
+        let mgr2 = PluginManager::new(global_dir.path().to_path_buf());
+        mgr2.set_global_data_store(Some(Arc::new(
+            PluginDataStore::open(&global_dir.path().join("global-data.db")).expect("reopen global"),
+        )));
+        mgr2.set_workspace_data_store(Some(Arc::new(
+            PluginDataStore::open(&ws_a.path().join("data.db")).expect("reopen ws_a"),
+        )));
+        mgr2.reload(None, &[]);
+        let a_read = mgr2
+            .dispatch_plugin_event(
+                "persist-demo",
+                "read_all",
+                serde_json::Value::Null,
+                PluginUiContext::default(),
+            )
+            .expect("read after reopen");
+        let a_json: serde_json::Value =
+            serde_json::from_str(a_read.effects.copy.as_deref().unwrap()).expect("json");
+        assert_eq!(a_json["proj"], "alpha");
+        assert_eq!(a_json["pref"], "dark-mode");
+        assert_eq!(a_json["cnt"], 1);
+        assert_eq!(a_json["firstTitle"], "Hit");
+        assert_eq!(a_json["firstScore"], 95);
+        assert_eq!(a_json["missing"], serde_json::Value::Null);
     }
 }

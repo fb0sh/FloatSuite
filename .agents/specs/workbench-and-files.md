@@ -8,6 +8,7 @@
 | --- | --- | --- | --- |
 | `.floatsuite/stream.proxy` | 代理拦截流入口（文件内容保存空闲态使用说明模板，`{{HTTPS_PROXY_CMD}}` / `{{ROOT_CA_PATH}}` 由 Proxy 视图替换为实时值；旧占位注释自动升级） | `TabKind::Proxy`（Burp 风格拦截队列） | 是 |
 | `.floatsuite/history.flow` | SQLite WAL 流量历史库（自动迁移旧版 `history.db`） | `TabKind::History` | 是 |
+| `.floatsuite/data.db` | SQLite WAL 插件数据与历史记录库（`plugin_kv` + `plugin_records`，对应 `fs.state` / `fs.records`；全局数据位于 `<config_dir>/global-data.db`） | `TabKind::Database`（只读 Winc SQLite 预览器） | 是 |
 | `.floatsuite/config/proxy.toml` | 代理监听、拦截开关与 TLS 校验配置 | `.toml` 可视化 / 源码双模式，保存或外部改写后热加载 | 目录受保护 |
 | `.floatsuite/config/plugins.toml` | 禁用插件 ID 列表 | `.toml` 可视化 / 源码双模式，热加载 | 目录受保护 |
 | `.floatsuite/config/workbench.toml` | 键位预设与恢复标签页（自动迁移旧版 `config.toml`） | `.toml` 可视化 / 源码双模式，热加载 | 目录受保护 |
@@ -27,10 +28,10 @@
   - 不再提供底部 `Proxy` 摘要区：代理启停、监听地址与 Intercept 开关统一收敛在 `stream.proxy` 顶部控制条与底部状态栏（`Proxy {addr}` 胶囊点击打开 Proxy 标签）。
   - **侧栏分隔条**（[mod.rs](../../crates/floatsuite-app/src/views/mod.rs)）：`6px` 隐形命中区（仅悬浮显示 `ResizeHorizontal` 光标），双击重置为 `240pt`，向左拖过最小宽度一半自动折叠并记忆折叠前宽度，同一次按住向右拖回可无缝展开。
 - **实时文件同步**（[backend.rs](../../crates/floatsuite-app/src/backend.rs) `start_workspace_watch` + [state.rs](../../crates/floatsuite-app/src/state.rs) `sync_workspace_files_changed`）：
-  - 工作区打开后后台每 250ms 轻量扫描 `(mtime, len)` 快照（跳过 `.git`、`target`、`node_modules`、符号链接与 `history.flow*`），发现新增/修改/删除时发送 `BackendEvent::WorkspaceFilesChanged`。
+  - 工作区打开后后台每 250ms 轻量扫描 `(mtime, len)` 快照（跳过 `.git`、`target`、`node_modules`、符号链接、`history.flow*` 与 `data.db*`），发现新增/修改/删除时发送 `BackendEvent::WorkspaceFilesChanged`。
   - 未修改（clean）的已打开文件 / `.http` Repeater 标签自动从磁盘重载对应内容；脏缓冲区（本地未保存编辑）不会被覆盖；`stream.proxy` 模板、`.floatsuite/config/*.toml` 热重载、工作区 `.plugin` / `.js` 插件重载与文件树刷新同步生效。
 - **右侧标签栏**：
-  - 统一承载 `history.flow`、`stream.proxy`、`Plugins`、`.http`、普通文件与 `Terminal`；**所有标签页均支持右键重命名、固定与关闭**（固定标签移至左侧且禁止 `Mod+W` 关闭）。
+  - 统一承载 `history.flow`、`stream.proxy`、`Plugins`、`data.db`/SQLite 预览（`TabKind::Database`）、`.http`、普通文件与 `Terminal`；**所有标签页均支持右键重命名、固定与关闭**（固定标签移至左侧且禁止 `Mod+W` 关闭）。
   - Winc 风格扁平标签条：当前标签为实心圆角胶囊，非当前标签透明，相邻两个非当前标签之间绘制 `1×14pt` 细竖线；仅当前或悬停标签显示 `18×18` 圆形关闭按钮（`radius = 9.0`），非当前未悬停的脏标签显示 6px 修饰圆点，固定标签显示图钉按钮；文件标签按扩展名复用侧栏 `icon_for_file` 图标。
   - 标签溢出时不显示滚动条（`Scrollbar::Never`），切换当前标签时自动滚入视口；溢出时右侧 `+` 旁出现 `⌄`「全部标签页」下拉菜单，可列出并切换全部标签。
 - **右侧 AI 助手面板**（[ai_sidebar.rs](../../crates/floatsuite-app/src/views/ai_sidebar.rs)、[markdown.rs](../../crates/floatsuite-app/src/views/markdown.rs)）：
@@ -56,3 +57,6 @@
 - **`.toml` 可视化与源码双模式**（[toml_editor.rs](../../crates/floatsuite-app/src/views/toml_editor.rs)）：
   - 任意 `.toml` 文件默认以 **可视化** 模式打开，顶部提供 `可视化 | 源码` 切换与 `保存` 按钮，双向实时同步 `file.content`；TOML 解析失败时提供一键切回源码修复。
   - `.floatsuite/config/{proxy,plugins,workbench,ai}.toml` 渲染带说明的专用表单（`ai.toml` 提供服务商预设、`base_url`、带显隐切换的密码遮罩 `api_key`、`model`、分段快捷推理档位 `reasoning_effort`、`max_tokens`、`models_dev_url` 字段，且隐藏通用「添加配置项」噪声块），保存后触发配置热重载；通用 `.toml` 递归渲染顶层字段、`[section]` 卡片与“添加配置项”行。
+- **只读 Winc SQLite 预览器**（[sqlite_viewer.rs](../../crates/floatsuite-app/src/views/sqlite_viewer.rs)、[sqlite_viewer.rs (core)](../../crates/floatsuite-core/src/sqlite_viewer.rs)）：
+  - 单击 `.floatsuite/data.db` 或工作区任意 `.db` / `.sqlite` / `.sqlite3` 文件打开 `TabKind::Database` 只读预览标签；所有查询在后台 blocking 线程池执行，强制 `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` 并按单格 `256 KiB` 截断大字段。
+  - 左侧展示表与视图清单（含精确行数），右侧顶部提供文件大小/只读标签、`数据 | 结构` 切换、搜索筛选与刷新按钮，数据视图支持分页浏览、选中行查看底部字段详情（自动 Pretty-Print JSON 单元格）以及一键复制单字段值或整行 JSON；结构视图展示列定义与原始 `CREATE TABLE` DDL。

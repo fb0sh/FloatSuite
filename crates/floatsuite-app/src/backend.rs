@@ -11,8 +11,12 @@ use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use floatsuite_core::ca::{CA_CERT_FILENAME, CaAuthority};
 use floatsuite_core::http_wire::{TargetEndpoint, decompress_body};
+use floatsuite_core::plugin_data::PluginDataStore;
 use floatsuite_core::repeater::{
     RepeaterError, RepeaterOutcome, SendOptions, send_raw_request, send_raw_request_streaming,
+};
+use floatsuite_core::sqlite_viewer::{
+    SqlitePageQuery, SqlitePageResult, SqliteSchemaSummary, load_sqlite_schema, query_sqlite_page,
 };
 use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistoryStore, HistorySummary};
 use floatsuite_core::workspace::Workspace;
@@ -150,6 +154,18 @@ pub enum BackendEvent {
     PluginStateChanged {
         plugin_id: String,
         revision: u64,
+    },
+    /// Read-only SQLite viewer finished loading table list & DDL schema.
+    SqliteSchemaLoaded {
+        tab_id: u64,
+        request_id: u64,
+        result: Result<SqliteSchemaSummary, String>,
+    },
+    /// Read-only SQLite viewer finished querying one page of rows.
+    SqlitePageLoaded {
+        tab_id: u64,
+        request_id: u64,
+        result: Result<SqlitePageResult, String>,
     },
     TerminalOutput,
     Error(String),
@@ -1232,7 +1248,7 @@ fn collect_workspace_file_stamps(dir: &Path, out: &mut WorkspaceFileStamps) {
             }
             collect_workspace_file_stamps(&entry.path(), out);
         } else if file_type.is_file() {
-            if name_str.starts_with("history.flow") {
+            if name_str.starts_with("history.flow") || name_str.starts_with("data.db") {
                 continue;
             }
             if let Ok(meta) = entry.metadata() {
@@ -1305,6 +1321,10 @@ impl BackendBridge {
         let (event_tx, event_rx) = unbounded();
         let (proxy_ctl_tx, proxy_ctl_rx) = unbounded();
         let plugin_manager = Arc::new(PluginManager::new(global_plugins_dir));
+        let global_data_path = config_dir.join("global-data.db");
+        if let Ok(global_store) = PluginDataStore::open(&global_data_path) {
+            plugin_manager.set_global_data_store(Some(Arc::new(global_store)));
+        }
         let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         {
             let state_tx = event_tx.clone();
@@ -1741,17 +1761,71 @@ impl BackendBridge {
         });
     }
 
+    /// Loads a SQLite database's read-only schema on the background blocking pool.
+    pub fn load_sqlite_schema(&self, tab_id: u64, request_id: u64, path: PathBuf) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let result = load_sqlite_schema(&path);
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::SqliteSchemaLoaded {
+                tab_id,
+                request_id,
+                result,
+            }));
+            wake();
+        });
+    }
+
+    /// Queries one paginated slice of a SQLite table in strict read-only mode on the background pool.
+    pub fn query_sqlite_page(
+        &self,
+        tab_id: u64,
+        request_id: u64,
+        path: PathBuf,
+        query: SqlitePageQuery,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let result = query_sqlite_page(&path, &query);
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::SqlitePageLoaded {
+                tab_id,
+                request_id,
+                result,
+            }));
+            wake();
+        });
+    }
+
+    /// Returns the path to `<config_dir>/global-data.db`.
+    pub fn global_data_db_path(&self) -> PathBuf {
+        self.config_dir.join("global-data.db")
+    }
+
     pub fn open_workspace_store(
         &mut self,
         workspace: &Workspace,
-    ) -> Result<Arc<HistoryStore>, String> {
+    ) -> Result<(Arc<HistoryStore>, Option<String>), String> {
         let store = HistoryStore::open(&workspace.history_db_path())
             .map(Arc::new)
             .map_err(|err| format!("打开历史数据库失败: {err}"))?;
         self.close_workspace();
         self.history_store = Some(Arc::clone(&store));
+        let plugin_db_warning = match PluginDataStore::open(&workspace.data_db_path()) {
+            Ok(data_store) => {
+                self.plugin_manager
+                    .set_workspace_data_store(Some(Arc::new(data_store)));
+                None
+            }
+            Err(err) => {
+                self.plugin_manager.set_workspace_data_store(None);
+                Some(format!(
+                    "打开工作区 data.db 失败，插件存储已降级为内存模式: {err}"
+                ))
+            }
+        };
         self.start_workspace_watch(&workspace.root);
-        Ok(store)
+        Ok((store, plugin_db_warning))
     }
 
     /// Spawns a lightweight background poller that detects filesystem changes inside the
@@ -1814,7 +1888,7 @@ impl BackendBridge {
         for (_, (_, cancel_tx)) in self.repeater_cancels.drain() {
             let _ = cancel_tx.send(true);
         }
-        self.plugin_manager.clear_all_plugin_states();
+        self.plugin_manager.set_workspace_data_store(None);
         self.history_store = None;
     }
 

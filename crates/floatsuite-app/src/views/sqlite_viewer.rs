@@ -1,0 +1,840 @@
+//! Winc-style read-only SQLite database previewer tab (`TabKind::Database`), used for
+//! `<workspace>/.floatsuite/data.db` and any `.db` / `.sqlite` / `.sqlite3` file in the workspace.
+
+use cpui::{Color, IconName, Tone, Ui};
+use floatsuite_core::sqlite_viewer::{SqliteCellValue, SqliteObjectKind};
+
+use crate::state::{FloatSuiteApp, SqliteViewMode};
+use crate::views::{active_tab_bg, show_quiet_empty, with_chrome_icons};
+
+enum SqliteViewerAction {
+    Refresh,
+    SelectTable(String),
+    SetMode(SqliteViewMode),
+    SearchChanged,
+    PrevPage,
+    NextPage,
+    SelectRow(usize),
+    CopyText(String, &'static str),
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn try_pretty_json(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    serde_json::to_string_pretty(&val).ok()
+}
+
+/// Renders a read-only Winc SQLite database previewer tab.
+pub fn show_sqlite_viewer(
+    app: &mut FloatSuiteApp,
+    _tab_id: u64,
+    db_id: u64,
+    title: &str,
+    ui: &mut Ui<'_>,
+) {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let selected_fill = active_tab_bg(is_dark);
+    let bar_bg = if is_dark {
+        Color::hex(0x1c2029)
+    } else {
+        Color::hex(0xfafbfc)
+    };
+    let hdr_bg = if is_dark {
+        Color::hex(0x222733)
+    } else {
+        Color::hex(0xf4f6fa)
+    };
+    let seg_bg = if is_dark {
+        Color::hex(0x252a36)
+    } else {
+        Color::hex(0xedeff3)
+    };
+    let seg_active_bg = if is_dark {
+        Color::hex(0x323949)
+    } else {
+        Color::hex(0xffffff)
+    };
+
+    let mut action: Option<SqliteViewerAction> = None;
+
+    let Some(db) = app.databases.get_mut(&db_id) else {
+        ui.column().fill().center().children(|ui| {
+            show_quiet_empty(ui, IconName::Database, format_args!("未找到数据库标签页: {title}"));
+        });
+        return;
+    };
+
+    let schema = db.schema.clone();
+    let page = db.page.clone();
+    let error = db.error.clone();
+    let loading = db.schema_loading || db.page_loading;
+    let mode = db.mode;
+    let selected_table = db.selected_table.clone();
+    let selected_row = db.selected_row;
+    let page_limit = db.page_limit.max(1);
+    let page_offset = db.page_offset;
+
+    ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+        // Slim Winc top bar
+        ui.row()
+            .w_fill()
+            .min_w(0)
+            .h(36)
+            .px(12)
+            .gap(8)
+            .items_center()
+            .bg(bar_bg)
+            .children(|ui| {
+                ui.icon(IconName::Database).text_color(t.accent);
+                ui.text(title).text_size(12.5);
+                ui.badge("只读").tone(Tone::Neutral);
+                if let Some(s) = schema.as_ref() {
+                    ui.text(format_byte_size(s.file_size_bytes))
+                        .text_size(11.0)
+                        .tabular_nums(true)
+                        .muted();
+                }
+
+                ui.spacer();
+
+                if mode == SqliteViewMode::Data && selected_table.is_some() {
+                    let search_resp = ui
+                        .text_input(&mut db.search_input)
+                        .placeholder("搜索表内文本…")
+                        .small()
+                        .w(190)
+                        .aria_label("SQLite 搜索框")
+                        .response();
+                    if search_resp.changed() {
+                        action = Some(SqliteViewerAction::SearchChanged);
+                    }
+                }
+
+                // Segmented pill: 数据 | 结构
+                ui.row()
+                    .p(2)
+                    .gap(2)
+                    .rounded(7)
+                    .bg(seg_bg)
+                    .items_center()
+                    .children(|ui| {
+                        let data_active = mode == SqliteViewMode::Data;
+                        let schema_active = mode == SqliteViewMode::Schema;
+                        ui.row()
+                            .rounded(5)
+                            .when(data_active, |r| r.bg(seg_active_bg))
+                            .children(|ui| {
+                                if ui
+                                    .button("数据")
+                                    .small()
+                                    .ghost()
+                                    .aria_label("SQLite 数据视图")
+                                    .clicked()
+                                {
+                                    action = Some(SqliteViewerAction::SetMode(SqliteViewMode::Data));
+                                }
+                            });
+                        ui.row()
+                            .rounded(5)
+                            .when(schema_active, |r| r.bg(seg_active_bg))
+                            .children(|ui| {
+                                if ui
+                                    .button("结构")
+                                    .small()
+                                    .ghost()
+                                    .aria_label("SQLite 结构视图")
+                                    .clicked()
+                                {
+                                    action =
+                                        Some(SqliteViewerAction::SetMode(SqliteViewMode::Schema));
+                                }
+                            });
+                    });
+
+                with_chrome_icons(ui, |ui| {
+                    if ui
+                        .button("刷新")
+                        .icon(IconName::Refresh)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .aria_label("刷新 SQLite 预览")
+                        .tooltip("重新加载表与数据")
+                        .clicked()
+                    {
+                        action = Some(SqliteViewerAction::Refresh);
+                    }
+                });
+            });
+
+        ui.separator();
+
+        if let Some(err) = error.as_deref() {
+            ui.column().fill().center().p(24).gap(12).children(|ui| {
+                ui.column().w_fill().max_w(520).gap(10).children(|ui| {
+                    ui.alert(err).title("无法预览 SQLite 数据库").danger();
+                    if ui
+                        .button("重试")
+                        .icon(IconName::Refresh)
+                        .small()
+                        .outline()
+                        .clicked()
+                    {
+                        action = Some(SqliteViewerAction::Refresh);
+                    }
+                });
+            });
+            return;
+        }
+
+        let Some(schema) = schema else {
+            ui.column().fill().center().gap(8).children(|ui| {
+                ui.spinner();
+                ui.text("正在只读加载 SQLite 表结构…").text_sm().muted();
+            });
+            return;
+        };
+
+        if schema.tables.is_empty() {
+            ui.column().fill().center().p(24).children(|ui| {
+                show_quiet_empty(ui, IconName::Database, "该 SQLite 数据库中尚无用户表或视图");
+            });
+            return;
+        }
+
+        ui.row().fill().min_w(0).gap(1).bg(t.border).children(|ui| {
+            // Left: Tables & Views list
+            ui.scroll()
+                .w(210)
+                .h_fill()
+                .bg(t.background)
+                .p(8)
+                .scrollbar_gutter()
+                .children(|ui| {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text(format_args!("表与视图 ({})", schema.tables.len()))
+                            .text_size(11.0)
+                            .muted()
+                            .mx(6)
+                            .my(2);
+                        for tbl in &schema.tables {
+                            let is_sel = selected_table.as_deref() == Some(tbl.name.as_str());
+                            let count_label = tbl
+                                .row_count
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "?".to_owned());
+                            let tbl_name = tbl.name.clone();
+                            ui.key(("sqltbl", &tbl.name), |ui| {
+                                let row_resp = ui
+                                    .row()
+                                    .w_fill()
+                                    .h(28)
+                                    .px(8)
+                                    .gap(6)
+                                    .items_center()
+                                    .rounded(6)
+                                    .when(is_sel, |r| r.bg(selected_fill))
+                                    .when(!is_sel, |r| r.hover(|s| s.bg(t.muted)))
+                                    .children_with_response(|ui| {
+                                        let icon = match tbl.kind {
+                                            SqliteObjectKind::Table => IconName::Table,
+                                            SqliteObjectKind::View => IconName::Eye,
+                                        };
+                                        ui.icon(icon).size(13).text_color(if is_sel {
+                                            t.accent
+                                        } else {
+                                            t.muted_foreground
+                                        });
+                                        ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
+                                            ui.text(tbl.name.as_str())
+                                                .text_size(12.0)
+                                                .mono()
+                                                .truncate();
+                                        });
+                                        ui.text(count_label)
+                                            .text_size(10.5)
+                                            .tabular_nums(true)
+                                            .muted();
+                                    })
+                                    .1;
+                                if row_resp.clicked() {
+                                    action = Some(SqliteViewerAction::SelectTable(tbl_name));
+                                }
+                            });
+                        }
+                    });
+                });
+
+            // Right: Data table + row detail inspector OR Schema DDL view
+            ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                let active_tbl_info = selected_table
+                    .as_deref()
+                    .and_then(|name| schema.tables.iter().find(|tb| tb.name == name));
+
+                match mode {
+                    SqliteViewMode::Schema => {
+                        let Some(tbl) = active_tbl_info else {
+                            ui.column().fill().center().children(|ui| {
+                                show_quiet_empty(ui, IconName::Table, "在左侧选择一张表查看结构");
+                            });
+                            return;
+                        };
+                        ui.scroll()
+                            .fill()
+                            .min_w(0)
+                            .p(16)
+                            .scrollbar_gutter()
+                            .children(|ui| {
+                                ui.column().w_fill().min_w(0).max_w(860).gap(14).children(|ui| {
+                                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                        ui.text(tbl.name.as_str()).text_size(14.5).mono();
+                                        ui.badge(match tbl.kind {
+                                            SqliteObjectKind::Table => "TABLE",
+                                            SqliteObjectKind::View => "VIEW",
+                                        })
+                                        .tone(Tone::Accent);
+                                        if let Some(cnt) = tbl.row_count {
+                                            ui.text(format_args!("{cnt} 行"))
+                                                .text_size(11.5)
+                                                .tabular_nums(true)
+                                                .muted();
+                                        }
+                                        ui.spacer();
+                                        if !tbl.sql.is_empty()
+                                            && ui
+                                                .button("复制 DDL")
+                                                .icon(IconName::Copy)
+                                                .small()
+                                                .outline()
+                                                .clicked()
+                                        {
+                                            action = Some(SqliteViewerAction::CopyText(
+                                                tbl.sql.clone(),
+                                                "已复制建表 DDL",
+                                            ));
+                                        }
+                                    });
+
+                                    // Column definitions table
+                                    ui.column()
+                                        .w_fill()
+                                        .rounded(8)
+                                        .border(1, t.border)
+                                        .children(|ui| {
+                                            ui.row()
+                                                .w_fill()
+                                                .h(28)
+                                                .px(10)
+                                                .gap(8)
+                                                .items_center()
+                                                .rounded(7)
+                                                .bg(hdr_bg)
+                                                .children(|ui| {
+                                                    ui.row().w_fill().min_w(0).children(|ui| {
+                                                        ui.text("列名").text_size(11.5).muted();
+                                                    });
+                                                    ui.row().w(140).children(|ui| {
+                                                        ui.text("类型").text_size(11.5).muted();
+                                                    });
+                                                    ui.row().w(80).children(|ui| {
+                                                        ui.text("非空").text_size(11.5).muted();
+                                                    });
+                                                    ui.row().w(64).children(|ui| {
+                                                        ui.text("主键").text_size(11.5).muted();
+                                                    });
+                                                });
+                                            for col in &tbl.columns {
+                                                ui.separator();
+                                                ui.row()
+                                                    .w_fill()
+                                                    .px(10)
+                                                    .py(6)
+                                                    .gap(8)
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        ui.row().w_fill().min_w(0).children(|ui| {
+                                                            ui.text(col.name.as_str())
+                                                                .text_size(12.0)
+                                                                .mono()
+                                                                .truncate();
+                                                        });
+                                                        ui.row().w(140).children(|ui| {
+                                                            ui.text(if col.decl_type.is_empty() {
+                                                                "ANY"
+                                                            } else {
+                                                                col.decl_type.as_str()
+                                                            })
+                                                            .text_size(11.5)
+                                                            .mono()
+                                                            .muted();
+                                                        });
+                                                        ui.row().w(80).children(|ui| {
+                                                            ui.text(if col.not_null {
+                                                                "NOT NULL"
+                                                            } else {
+                                                                "-"
+                                                            })
+                                                            .text_size(11.5)
+                                                            .muted();
+                                                        });
+                                                        ui.row().w(64).children(|ui| {
+                                                            if col.primary_key {
+                                                                ui.badge("PK").tone(Tone::Accent);
+                                                            } else {
+                                                                ui.text("-")
+                                                                    .text_size(11.5)
+                                                                    .muted();
+                                                            }
+                                                        });
+                                                    });
+                                            }
+                                        });
+
+                                    if !tbl.sql.is_empty() {
+                                        ui.column()
+                                            .w_fill()
+                                            .p(12)
+                                            .gap(6)
+                                            .rounded(8)
+                                            .bg(t.surface)
+                                            .border(1, t.border)
+                                            .children(|ui| {
+                                                ui.text("CREATE DDL").text_size(11.0).muted();
+                                                ui.rich_text::<()>(|rt| {
+                                                    rt.text(&tbl.sql).mono();
+                                                })
+                                                .w_fill()
+                                                .text_size(12.0)
+                                                .line_height(18.0)
+                                                .selectable();
+                                            });
+                                    }
+                                });
+                            });
+                    }
+                    SqliteViewMode::Data => {
+                        let Some(page) = page else {
+                            ui.column().fill().center().gap(8).children(|ui| {
+                                if loading {
+                                    ui.spinner();
+                                    ui.text("正在查询表数据…").text_sm().muted();
+                                } else {
+                                    show_quiet_empty(
+                                        ui,
+                                        IconName::Table,
+                                        "在左侧选择一张表预览数据",
+                                    );
+                                }
+                            });
+                            return;
+                        };
+
+                        let total_rows = page.total_rows;
+                        let total_pages =
+                            total_rows.div_ceil(page_limit as u64).max(1);
+                        let cur_page = (page_offset / page_limit) as u64 + 1;
+                        let can_prev = page_offset > 0;
+                        let can_next =
+                            (page_offset as u64).saturating_add(page_limit as u64) < total_rows;
+
+                        // Sub-toolbar: table name + pagination
+                        ui.row()
+                            .w_fill()
+                            .h(30)
+                            .px(10)
+                            .gap(8)
+                            .items_center()
+                            .bg(t.surface)
+                            .children(|ui| {
+                                ui.text(page.table.as_str()).text_size(12.0).mono();
+                                ui.text(format_args!("共 {total_rows} 行"))
+                                    .text_size(11.5)
+                                    .tabular_nums(true)
+                                    .muted();
+                                if loading {
+                                    ui.spinner();
+                                }
+                                ui.spacer();
+                                if ui
+                                    .button("上一页")
+                                    .icon(IconName::ChevronLeft)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .disabled(!can_prev)
+                                    .aria_label("SQLite 上一页")
+                                    .tooltip("上一页")
+                                    .clicked()
+                                {
+                                    action = Some(SqliteViewerAction::PrevPage);
+                                }
+                                ui.text(format_args!("{cur_page} / {total_pages}"))
+                                    .text_size(11.5)
+                                    .tabular_nums(true)
+                                    .muted();
+                                if ui
+                                    .button("下一页")
+                                    .icon(IconName::ChevronRight)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .disabled(!can_next)
+                                    .aria_label("SQLite 下一页")
+                                    .tooltip("下一页")
+                                    .clicked()
+                                {
+                                    action = Some(SqliteViewerAction::NextPage);
+                                }
+                            });
+                        ui.separator();
+
+                        let mut split = db.split_size;
+                        ui.resizable(&mut split)
+                            .vertical()
+                            .min(120)
+                            .max(560)
+                            .min_rest(110)
+                            .first(|ui| {
+                                // Upper pane: rows table
+                                ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                                    // Sticky column header
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .h(28)
+                                        .px(10)
+                                        .gap(8)
+                                        .items_center()
+                                        .bg(hdr_bg)
+                                        .children(|ui| {
+                                            ui.row().w(38).children(|ui| {
+                                                ui.text("#").text_size(11.0).muted();
+                                            });
+                                            for col in &page.columns {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .min_w(0)
+                                                    .overflow_hidden()
+                                                    .children(|ui| {
+                                                        ui.text(col.as_str())
+                                                            .text_size(11.5)
+                                                            .mono()
+                                                            .muted()
+                                                            .truncate();
+                                                    });
+                                            }
+                                        });
+                                    ui.separator();
+
+                                    if page.rows.is_empty() {
+                                        ui.column().fill().center().children(|ui| {
+                                            show_quiet_empty(
+                                                ui,
+                                                IconName::Table,
+                                                "当前表没有匹配的记录",
+                                            );
+                                        });
+                                    } else {
+                                        ui.scroll()
+                                            .fill()
+                                            .min_w(0)
+                                            .scrollbar_gutter()
+                                            .children(|ui| {
+                                                ui.column().w_fill().min_w(0).children(|ui| {
+                                                    for (row_idx, row) in
+                                                        page.rows.iter().enumerate()
+                                                    {
+                                                        let is_sel = selected_row == Some(row_idx);
+                                                        let abs_row = page_offset + row_idx + 1;
+                                                        ui.key(("sqlrow", abs_row), |ui| {
+                                                            let r = ui
+                                                                .row()
+                                                                .w_fill()
+                                                                .min_w(0)
+                                                                .px(10)
+                                                                .py(6)
+                                                                .gap(8)
+                                                                .items_center()
+                                                                .when(is_sel, |el| {
+                                                                    el.bg(selected_fill)
+                                                                })
+                                                                .when(!is_sel, |el| {
+                                                                    el.hover(|s| s.bg(t.muted))
+                                                                })
+                                                                .children_with_response(|ui| {
+                                                                    ui.row().w(38).children(
+                                                                        |ui| {
+                                                                            ui.text(format_args!(
+                                                                                "{abs_row}"
+                                                                            ))
+                                                                            .text_size(11.0)
+                                                                            .tabular_nums(true)
+                                                                            .muted();
+                                                                        },
+                                                                    );
+                                                                    for cell in row {
+                                                                        let compact =
+                                                                            cell.display_compact();
+                                                                        let muted_cell = matches!(
+                                                                            cell,
+                                                                            SqliteCellValue::Null
+                                                                                | SqliteCellValue::Blob(
+                                                                                    _
+                                                                                )
+                                                                        );
+                                                                        ui.row()
+                                                                            .w_fill()
+                                                                            .min_w(0)
+                                                                            .overflow_hidden()
+                                                                            .children(|ui| {
+                                                                                let mut txt = ui
+                                                                                    .text(compact)
+                                                                                    .text_size(12.0)
+                                                                                    .mono()
+                                                                                    .truncate();
+                                                                                if muted_cell {
+                                                                                    txt =
+                                                                                        txt.muted();
+                                                                                }
+                                                                                drop(txt);
+                                                                            });
+                                                                    }
+                                                                })
+                                                                .1;
+                                                            if r.clicked() {
+                                                                action = Some(
+                                                                    SqliteViewerAction::SelectRow(
+                                                                        row_idx,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            ui.separator();
+                                                        });
+                                                    }
+                                                });
+                                            });
+                                    }
+                                });
+                            })
+                            .second(|ui| {
+                                // Lower pane: Selected row detail inspector with JSON pretty-print
+                                ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                                    let Some(row) = selected_row.and_then(|i| page.rows.get(i))
+                                    else {
+                                        ui.column().fill().center().children(|ui| {
+                                            ui.text("点击上方任意行查看完整字段值与 JSON 格式化预览")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        return;
+                                    };
+
+                                    ui.row()
+                                        .w_fill()
+                                        .h(30)
+                                        .px(12)
+                                        .gap(8)
+                                        .items_center()
+                                        .bg(t.surface)
+                                        .children(|ui| {
+                                            let row_no =
+                                                page_offset + selected_row.unwrap_or(0) + 1;
+                                            ui.text(format_args!("行详情 #{row_no}"))
+                                                .text_size(12.0);
+                                            ui.spacer();
+                                            if ui
+                                                .button("复制整行 JSON")
+                                                .icon(IconName::Copy)
+                                                .small()
+                                                .ghost()
+                                                .aria_label("复制整行 JSON")
+                                                .clicked()
+                                            {
+                                                let mut obj = serde_json::Map::new();
+                                                for (col, cell) in
+                                                    page.columns.iter().zip(row.iter())
+                                                {
+                                                    obj.insert(col.clone(), cell.to_json_value());
+                                                }
+                                                let pretty = serde_json::to_string_pretty(
+                                                    &serde_json::Value::Object(obj),
+                                                )
+                                                .unwrap_or_default();
+                                                action = Some(SqliteViewerAction::CopyText(
+                                                    pretty,
+                                                    "已复制整行 JSON",
+                                                ));
+                                            }
+                                        });
+                                    ui.separator();
+
+                                    ui.scroll()
+                                        .fill()
+                                        .min_w(0)
+                                        .p(12)
+                                        .scrollbar_gutter()
+                                        .children(|ui| {
+                                            ui.column().w_fill().min_w(0).gap(10).children(|ui| {
+                                                for (col_idx, (col, cell)) in
+                                                    page.columns.iter().zip(row.iter()).enumerate()
+                                                {
+                                                    let full = cell.display_full();
+                                                    let truncated_from = match cell {
+                                                        SqliteCellValue::Text {
+                                                            truncated_from,
+                                                            ..
+                                                        } => *truncated_from,
+                                                        _ => None,
+                                                    };
+                                                    let pretty_json = if truncated_from.is_none() {
+                                                        try_pretty_json(&full)
+                                                    } else {
+                                                        None
+                                                    };
+                                                    let display_val = pretty_json
+                                                        .as_deref()
+                                                        .unwrap_or(full.as_str());
+                                                    let copy_payload = display_val.to_owned();
+
+                                                    ui.key(("sqlfield", col_idx, col), |ui| {
+                                                        ui.column()
+                                                            .w_fill()
+                                                            .min_w(0)
+                                                            .p(10)
+                                                            .gap(5)
+                                                            .rounded(7)
+                                                            .bg(t.surface)
+                                                            .border(1, t.border)
+                                                            .children(|ui| {
+                                                                ui.row()
+                                                                    .w_fill()
+                                                                    .items_center()
+                                                                    .gap(6)
+                                                                    .children(|ui| {
+                                                                        ui.text(col.as_str())
+                                                                            .text_size(11.5)
+                                                                            .mono();
+                                                                        if pretty_json.is_some() {
+                                                                            ui.badge("JSON")
+                                                                                .tone(Tone::Accent);
+                                                                        }
+                                                                        if let Some(orig) =
+                                                                            truncated_from
+                                                                        {
+                                                                            ui.badge(format_args!(
+                                                                                "已截断 (原长 {})",
+                                                                                format_byte_size(
+                                                                                    orig as u64
+                                                                                )
+                                                                            ))
+                                                                            .warning();
+                                                                        }
+                                                                        ui.spacer();
+                                                                        with_chrome_icons(
+                                                                            ui,
+                                                                            |ui| {
+                                                                                if ui
+                                                                                    .button("复制")
+                                                                                    .icon(
+                                                                                        IconName::Copy,
+                                                                                    )
+                                                                                    .icon_only()
+                                                                                    .small()
+                                                                                    .ghost()
+                                                                                    .aria_label(
+                                                                                        format_args!(
+                                                                                            "复制字段 {col}"
+                                                                                        ),
+                                                                                    )
+                                                                                    .tooltip(
+                                                                                        "复制字段值",
+                                                                                    )
+                                                                                    .clicked()
+                                                                                {
+                                                                                    action = Some(
+                                                                                        SqliteViewerAction::CopyText(
+                                                                                            copy_payload.clone(),
+                                                                                            "已复制字段值",
+                                                                                        ),
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        );
+                                                                    });
+                                                                ui.rich_text::<()>(|rt| {
+                                                                    rt.text(display_val).mono();
+                                                                })
+                                                                .w_fill()
+                                                                .text_size(11.5)
+                                                                .line_height(17.5)
+                                                                .selectable();
+                                                            });
+                                                    });
+                                                }
+                                            });
+                                        });
+                                });
+                            });
+                        db.split_size = split;
+                    }
+                }
+            });
+        });
+    });
+
+    if let Some(act) = action {
+        match act {
+            SqliteViewerAction::Refresh => app.refresh_database_tab(db_id),
+            SqliteViewerAction::SelectTable(name) => app.select_database_table(db_id, name),
+            SqliteViewerAction::SetMode(m) => {
+                if let Some(db) = app.databases.get_mut(&db_id) {
+                    db.mode = m;
+                }
+            }
+            SqliteViewerAction::SearchChanged => {
+                if let Some(db) = app.databases.get_mut(&db_id) {
+                    db.page_offset = 0;
+                    db.selected_row = None;
+                }
+                app.query_database_tab_page(db_id);
+            }
+            SqliteViewerAction::PrevPage => {
+                if let Some(db) = app.databases.get_mut(&db_id) {
+                    db.page_offset = db.page_offset.saturating_sub(db.page_limit);
+                    db.selected_row = None;
+                }
+                app.query_database_tab_page(db_id);
+            }
+            SqliteViewerAction::NextPage => {
+                if let Some(db) = app.databases.get_mut(&db_id) {
+                    db.page_offset = db.page_offset.saturating_add(db.page_limit);
+                    db.selected_row = None;
+                }
+                app.query_database_tab_page(db_id);
+            }
+            SqliteViewerAction::SelectRow(idx) => {
+                if let Some(db) = app.databases.get_mut(&db_id) {
+                    db.selected_row = Some(idx);
+                }
+            }
+            SqliteViewerAction::CopyText(text, msg) => {
+                app.clipboard.write_text(ui, &text);
+                app.status_message = Some(msg.to_owned());
+            }
+        }
+    }
+}

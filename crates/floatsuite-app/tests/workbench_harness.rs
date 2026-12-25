@@ -4154,6 +4154,254 @@ export function onAction(actionId, ctx) {
     });
 }
 
+#[test]
+fn plugin_sqlite_data_db_persists_isolates_workspaces_and_previews_in_sqlite_viewer() {
+    let ws_a = tempfile::tempdir().expect("ws_a");
+    let ws_b = tempfile::tempdir().expect("ws_b");
+
+    let plugin_source = r#"
+export const manifest = {
+  id: "sqlite-demo",
+  name: "SQLite 持久化测试",
+  version: "1.0.0",
+};
+
+export function render(ctx) {
+  const token = fs.state.get("token") || "";
+  const count = fs.records.count({ kind: "finding" });
+  const rows = fs.records.query({ kind: "finding", limit: 20 });
+  return {
+    title: "SQLite 持久化测试",
+    body: [
+      { type: "text", text: `state=${token};count=${count}` },
+      { type: "button", id: "write_sample", label: "写入测试数据", variant: "primary" },
+      {
+        type: "table",
+        columns: [
+          { key: "host", title: "Host" },
+          { key: "summary", title: "摘要" },
+        ],
+        rows: rows.map((r) => ({
+          id: String(r.id),
+          cells: { host: r.host, summary: r.summary },
+        })),
+      },
+    ],
+  };
+}
+
+export function onEvent(eventId, payload, ctx) {
+  if (eventId === "write_sample") {
+    fs.state.set("token", "ws-a-secret");
+    fs.global.set("sharedPreset", "global-preset-1");
+    fs.records.append({
+      kind: "finding",
+      host: "shiro.example.test",
+      path: "/login",
+      title: "Shiro 指纹",
+      summary: "rememberMe=deleteMe",
+      tags: ["shiro", "high"],
+      data: { severity: "high", cookie: "rememberMe=deleteMe" },
+    });
+    return { notify: "sqlite-demo-written" };
+  }
+}
+"#;
+
+    let plugins_a = ws_a.path().join(".floatsuite/plugins");
+    fs::create_dir_all(&plugins_a).expect("plugins_a");
+    let plugin_a_path = plugins_a.join("sqlite-demo.plugin");
+    fs::write(&plugin_a_path, plugin_source).expect("write plugin a");
+
+    let plugins_b = ws_b.path().join(".floatsuite/plugins");
+    fs::create_dir_all(&plugins_b).expect("plugins_b");
+    let plugin_b_path = plugins_b.join("sqlite-demo.plugin");
+    fs::write(&plugin_b_path, plugin_source).expect("write plugin b");
+
+    // 1) Open workspace A: data.db is created and shown in sidebar, while WAL/SHM are hidden.
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(ws_a.path().to_path_buf())),
+    );
+    assert!(ws_a.path().join(".floatsuite/data.db").exists());
+    assert!(
+        h.find(Role::TreeItem, "data.db").is_some(),
+        "sidebar should list .floatsuite/data.db"
+    );
+    assert!(h.find(Role::TreeItem, "data.db-wal").is_none());
+    assert!(h.find(Role::TreeItem, "data.db-shm").is_none());
+
+    // 2) Open the plugin page and click "写入测试数据" to write fs.state + fs.global + fs.records.
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "sqlite-demo")
+    });
+    h.app.open_path(plugin_a_path.clone());
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Button, "写入测试数据").is_some()
+    });
+    h.click(Role::Button, "写入测试数据");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.status_message.as_deref() == Some("sqlite-demo-written")
+            && h.find(Role::Label, "state=ws-a-secret;count=1").is_some()
+    });
+
+    // 3) Click `data.db` in sidebar -> opens read-only Winc SQLite viewer (`TabKind::Database`).
+    h.click(Role::TreeItem, "data.db");
+    let db_id = match h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::Database(id)) => id,
+        other => panic!("expected TabKind::Database, got {other:?}"),
+    };
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .databases
+            .get(&db_id)
+            .is_some_and(|db| db.schema.is_some() && !db.page_loading && db.page.is_some())
+    });
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name() == Some("plugin_kv"))
+    );
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name() == Some("plugin_records"))
+    );
+
+    // Switch to `plugin_records` table and verify persisted row renders.
+    h.click(Role::Label, "plugin_records");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.databases.get(&db_id).is_some_and(|db| {
+            db.selected_table.as_deref() == Some("plugin_records")
+                && !db.page_loading
+                && db.page.as_ref().is_some_and(|p| p.total_rows == 1)
+        })
+    });
+    let row_center = h
+        .all(Role::Label)
+        .into_iter()
+        .find(|el| el.name() == Some("shiro.example.test"))
+        .expect("shiro.example.test row label")
+        .center();
+
+    // Select row -> lower detail inspector appears -> Copy full row JSON works.
+    h.click_at(row_center);
+    h.frame();
+    assert!(h.find(Role::Button, "复制整行 JSON").is_some());
+    let copy_out = h.click(Role::Button, "复制整行 JSON");
+    let copied = copy_out
+        .clipboard
+        .as_deref()
+        .expect("copy row JSON should populate clipboard");
+    let parsed_row: serde_json::Value =
+        serde_json::from_str(copied).expect("copied row must be valid JSON");
+    assert_eq!(parsed_row["host"], "shiro.example.test");
+    assert_eq!(parsed_row["summary"], "rememberMe=deleteMe");
+
+    // Switch to Schema view (`结构`) and verify CREATE TABLE DDL is displayed.
+    h.click(Role::Button, "SQLite 结构视图");
+    h.frame();
+    assert!(
+        h.app
+            .databases
+            .get(&db_id)
+            .is_some_and(|db| db.mode == floatsuite_app::state::SqliteViewMode::Schema)
+    );
+    assert!(
+        h.app
+            .databases
+            .get(&db_id)
+            .and_then(|db| db.schema.as_ref())
+            .and_then(|s| s.tables.iter().find(|t| t.name == "plugin_records"))
+            .is_some_and(|t| t.sql.contains("CREATE TABLE"))
+    );
+
+    // Switch back to Data view and filter via search input.
+    h.click(Role::Button, "SQLite 数据视图");
+    h.frame();
+    h.click(Role::TextInput, "SQLite 搜索框");
+    h.type_text("no-such-host");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.databases.get(&db_id).is_some_and(|db| {
+            !db.page_loading && db.page.as_ref().is_some_and(|p| p.total_rows == 0)
+        })
+    });
+    assert!(
+        !h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name() == Some("shiro.example.test"))
+    );
+
+    // 4) Corrupt `.db` file opens cleanly with an error alert instead of panicking.
+    let corrupt_db = ws_a.path().join("broken.sqlite");
+    fs::write(&corrupt_db, b"definitely-not-a-sqlite-header").expect("write broken.sqlite");
+    h.app.open_path(corrupt_db);
+    let corrupt_id = match h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::Database(id)) => id,
+        other => panic!("expected TabKind::Database for broken.sqlite, got {other:?}"),
+    };
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .databases
+            .get(&corrupt_id)
+            .is_some_and(|db| !db.schema_loading && db.error.is_some())
+    });
+    h.frame();
+    assert!(h.find(Role::Button, "重试").is_some());
+
+    drop(h);
+
+    // 5) Reopen workspace A in a fresh app instance -> fs.state & fs.records survive restart.
+    let mut h_reopen = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(ws_a.path().to_path_buf())),
+    );
+    pump_until(&mut h_reopen, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "sqlite-demo")
+    });
+    h_reopen.app.open_path(plugin_a_path);
+    pump_until(&mut h_reopen, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "state=ws-a-secret;count=1").is_some()
+    });
+    assert!(h_reopen.find(Role::Label, "shiro.example.test").is_some());
+
+    // 6) Switch to workspace B -> workspace data is cleanly isolated (`state=;count=0`).
+    h_reopen
+        .app
+        .open_workspace(ws_b.path().to_path_buf())
+        .expect("open ws_b");
+    pump_until(&mut h_reopen, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "sqlite-demo")
+    });
+    h_reopen.app.open_path(plugin_b_path);
+    pump_until(&mut h_reopen, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "state=;count=0").is_some()
+    });
+}
+
+
 
 
 

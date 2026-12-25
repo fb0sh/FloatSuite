@@ -11,6 +11,7 @@ pub mod proxy;
 pub mod repeater;
 pub mod settings;
 pub mod sidebar;
+pub mod sqlite_viewer;
 pub mod syntax;
 pub mod terminal;
 pub mod toml_editor;
@@ -808,6 +809,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                     })
                                     .unwrap_or(IconName::FileText),
                                 TabKind::Terminal(_) => IconName::Terminal,
+                                TabKind::Database(_) => IconName::Database,
                             };
                             let label_text = if matches!(kind, TabKind::Proxy) && queue_len > 0 {
                                 format!("{title} •{queue_len}")
@@ -1553,6 +1555,9 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     );
                 }
             }
+        }
+        TabKind::Database(db_id) => {
+            sqlite_viewer::show_sqlite_viewer(app, tab_id, db_id, &title, ui);
         }
         TabKind::Terminal(term_id) => {
             let mut term_ev = terminal::TerminalPaneEvents::default();

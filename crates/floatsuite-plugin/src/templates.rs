@@ -53,7 +53,10 @@ export const manifest = {
 
 function currentSecret() {
   const saved = fs.state.get("secret");
-  return typeof saved === "string" && saved.length > 0 ? saved : DEFAULT_SECRET;
+  if (typeof saved === "string" && saved.length > 0) return saved;
+  const globalSaved = fs.global.get("defaultSecret");
+  if (typeof globalSaved === "string" && globalSaved.length > 0) return globalSaved;
+  return DEFAULT_SECRET;
 }
 
 function computeSign(method, target, body, ts) {
@@ -158,7 +161,7 @@ export function render(ctx) {
       {
         type: "card",
         title: "签名密钥与在线调试",
-        subtitle: "修改密钥即时同步至 onRequest / onAction（内存态，同工作区热重载保留）",
+        subtitle: "密钥持久化至当前工作区 data.db（fs.state），也可保存为跨工作区全局默认密钥（fs.global）",
         children: [
           {
             type: "input",
@@ -209,7 +212,8 @@ export function render(ctx) {
             gap: 8,
             children: [
               { type: "button", id: "test_sign", label: "计算测试签名", variant: "primary" },
-              { type: "button", id: "save_secret", label: "保存密钥", variant: "outline" },
+              { type: "button", id: "save_secret", label: "保存到当前工作区", variant: "outline" },
+              { type: "button", id: "save_global_secret", label: "设为全局默认密钥", variant: "outline" },
               { type: "button", id: "copy_last", label: "复制最新签名", variant: "ghost", disabled: !testResult },
               { type: "button", id: "clear_recent", label: "清空记录", variant: "ghost", disabled: recent.length === 0 },
             ],
@@ -259,8 +263,18 @@ export function onEvent(eventId, payload, ctx) {
       return { notify: "密钥不能为空" };
     }
     fs.state.set("secret", next);
-    fs.log.info("updated HMAC signing secret");
-    return { notify: "已更新 HMAC 密钥（实时生效）" };
+    fs.log.info("updated workspace HMAC signing secret");
+    return { notify: "已保存工作区 HMAC 密钥（持久化至 data.db）" };
+  }
+
+  if (eventId === "save_global_secret") {
+    const next = (ctx.values.secret || "").trim();
+    if (!next) {
+      return { notify: "密钥不能为空" };
+    }
+    fs.global.set("defaultSecret", next);
+    fs.log.info("updated global default HMAC signing secret");
+    return { notify: "已设为跨工作区全局默认密钥（global-data.db）" };
   }
 
   if (eventId === "test_sign") {
@@ -364,21 +378,34 @@ export function onResponse(req, resp) {
   }
 
   if (tags.length > 0) {
-    const total = (fs.state.get("findingCount") || 0) + 1;
-    fs.state.set("findingCount", total);
-    fs.state.push(
-      "findings",
-      {
-        id: `f-${Date.now()}-${total}`,
+    const note = notes.join("; ");
+    try {
+      fs.records.append({
+        kind: "secret_finding",
         host: req.host,
         path: req.path,
-        tags: tags.join(", "),
-        note: notes.join("; "),
-      },
-      100
-    );
+        title: `${req.host}${req.path}`,
+        summary: note,
+        tags,
+        data: { method: req.method, status: resp.status, tags, note },
+      });
+    } catch (_) {
+      const total = (fs.state.get("findingCount") || 0) + 1;
+      fs.state.set("findingCount", total);
+      fs.state.push(
+        "findings",
+        {
+          id: `f-${Date.now()}-${total}`,
+          host: req.host,
+          path: req.path,
+          tags: tags.join(", "),
+          note,
+        },
+        100
+      );
+    }
     fs.log.warn(`${req.host}${req.path} -> ${tags.join(", ")}`);
-    return { tags, note: notes.join("; ") };
+    return { tags, note };
   }
 }
 
@@ -449,10 +476,34 @@ export function onAction(actionId, ctx) {
   }
 }
 
+function loadFindings() {
+  try {
+    const rows = fs.records.query({ kind: "secret_finding", limit: 100 });
+    const total = fs.records.count({ kind: "secret_finding" });
+    return {
+      total,
+      persisted: true,
+      items: rows.map((r) => ({
+        id: String(r.id),
+        host: r.host,
+        path: r.path,
+        tags: Array.isArray(r.tags) ? r.tags.join(", ") : "",
+        note: r.summary || "",
+      })),
+    };
+  } catch (_) {
+    const legacy = (fs.state.get("findings") || []).slice().reverse();
+    return {
+      total: fs.state.get("findingCount") || legacy.length,
+      persisted: false,
+      items: legacy,
+    };
+  }
+}
+
 export function render(ctx) {
   const activeTab = ctx.values.tab || "findings";
-  const findings = fs.state.get("findings") || [];
-  const total = fs.state.get("findingCount") || 0;
+  const { items: findings, total, persisted } = loadFindings();
   const rawInput = ctx.values.codec_in || "";
   const codecOut = ctx.values.codec_out || "";
 
@@ -493,7 +544,9 @@ export function render(ctx) {
           {
             type: "card",
             title: "被动扫描命中记录",
-            subtitle: "当响应命中 AWS AK 或 JWT 特征时自动写入此处",
+            subtitle: persisted
+              ? "命中结果持久化在 .floatsuite/data.db（fs.records），点击侧栏 data.db 可直接浏览"
+              : "当响应命中 AWS AK 或 JWT 特征时自动写入此处",
             children: [
               {
                 type: "table",
@@ -503,24 +556,21 @@ export function render(ctx) {
                   { key: "tags", title: "标签", width: 110 },
                   { key: "note", title: "说明" },
                 ],
-                rows: findings
-                  .slice()
-                  .reverse()
-                  .map((item) => ({
-                    id: item.id,
-                    cells: {
-                      host: item.host,
-                      path: item.path,
-                      tags: item.tags,
-                      note: item.note,
-                    },
-                    action: {
-                      id: "copy_finding",
-                      label: "复制",
-                      payload: `${item.host}${item.path} [${item.tags}] ${item.note}`,
-                      variant: "ghost",
-                    },
-                  })),
+                rows: findings.map((item) => ({
+                  id: item.id,
+                  cells: {
+                    host: item.host,
+                    path: item.path,
+                    tags: item.tags,
+                    note: item.note,
+                  },
+                  action: {
+                    id: "copy_finding",
+                    label: "复制",
+                    payload: `${item.host}${item.path} [${item.tags}] ${item.note}`,
+                    variant: "ghost",
+                  },
+                })),
                 emptyText: "暂无命中记录；在源码中将 manifest.scopes 设为 [\"*\"] 即可自动扫描代理响应",
               },
             ],
@@ -537,7 +587,12 @@ export function render(ctx) {
         gap: 10,
         children: [
           { type: "stat", label: "累计命中", value: String(total), tone: total > 0 ? "warning" : "neutral" },
-          { type: "stat", label: "已缓存条目", value: String(findings.length), hint: "最多保留 100 条" },
+          {
+            type: "stat",
+            label: "当前展示",
+            value: String(findings.length),
+            hint: persisted ? "data.db 最多保存 50,000 条" : "未打开工作区时仅存内存",
+          },
           {
             type: "stat",
             label: "扫描范围",
@@ -574,6 +629,9 @@ export function render(ctx) {
 
 export function onEvent(eventId, payload, ctx) {
   if (eventId === "clear_findings") {
+    try {
+      fs.records.clear("secret_finding");
+    } catch (_) {}
     fs.state.delete("findings");
     fs.state.set("findingCount", 0);
     return { notify: "已清空敏感信息命中记录" };

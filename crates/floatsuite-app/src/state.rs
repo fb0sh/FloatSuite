@@ -14,6 +14,9 @@ use floatsuite_core::http_wire::{
     to_curl_command,
 };
 use floatsuite_core::repeater::SendOptions;
+use floatsuite_core::sqlite_viewer::{
+    DEFAULT_SQLITE_PAGE_LIMIT, SqlitePageQuery, SqlitePageResult, SqliteSchemaSummary,
+};
 use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistorySummary};
 use floatsuite_core::workspace::{FileTreeNode, RecentWorkspaces, Workspace};
 use floatsuite_plugin::{
@@ -138,7 +141,58 @@ pub enum TabKind {
     Settings,
     Repeater(u64),
     File(u64),
+    Database(u64),
     Terminal(u64),
+}
+
+/// Active view mode inside a read-only SQLite preview tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SqliteViewMode {
+    #[default]
+    Data,
+    Schema,
+}
+
+/// State owned by one open read-only SQLite preview tab (`TabKind::Database`).
+#[derive(Debug, Clone)]
+pub struct DatabaseTabState {
+    pub path: PathBuf,
+    pub mode: SqliteViewMode,
+    pub schema: Option<SqliteSchemaSummary>,
+    pub schema_loading: bool,
+    pub schema_req_id: u64,
+    pub selected_table: Option<String>,
+    pub search_input: String,
+    pub page: Option<SqlitePageResult>,
+    pub page_loading: bool,
+    pub page_req_id: u64,
+    pub page_limit: usize,
+    pub page_offset: usize,
+    pub selected_row: Option<usize>,
+    pub split_size: f32,
+    pub error: Option<String>,
+}
+
+impl DatabaseTabState {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            mode: SqliteViewMode::Data,
+            schema: None,
+            schema_loading: true,
+            schema_req_id: 0,
+            selected_table: None,
+            search_input: String::new(),
+            page: None,
+            page_loading: false,
+            page_req_id: 0,
+            page_limit: DEFAULT_SQLITE_PAGE_LIMIT,
+            page_offset: 0,
+            selected_row: None,
+            split_size: 320.0,
+            error: None,
+        }
+    }
 }
 
 /// Active left-rail section in the unified Winc Settings tab (`TabKind::Settings`).
@@ -1180,7 +1234,15 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 - `export function onEvent(eventId, payload, ctx)`（可选，响应页面按钮/输入/表格操作）：返回 `{ notify?, copy?, openRepeater?, saveFile?, setValues?: { [id]: "..." } }`，执行后会自动重新调用 `render(ctx)` 刷新页面。
 
 ## 原生 API `globalThis.fs`
-- `fs.state`: 跨钩子与页面共享的线程安全内存键值存储（单插件上限 2 MiB，同工作区热重载保留）：`get(key)`、`set(key, value)`、`delete(key)`、`clear()`、`keys()`、`push(key, item, maxLen?)`。可在 `onRequest`/`onResponse` 中记录命中并在 `render(ctx)` 中实时展示。
+- `fs.state`: 当前工作区隔离的持久化键值存储（落盘至 `<workspace>/.floatsuite/data.db` 的 `plugin_kv` 表，单插件上限 2 MiB，未打开工作区时自动降级为内存态；切换工作区自动隔离）：`get(key)`、`set(key, value)`、`delete(key)`、`clear()`、`keys()`、`push(key, item, maxLen?)`。在 `onRequest`/`onResponse`、`onAction` 与 `render`/`onEvent` 之间实时共享，变更会自动刷新打开中的插件页面。
+- `fs.global`: 跨工作区共享的全局持久化键值存储（落盘至用户配置目录 `global-data.db`，单插件上限 2 MiB），API 与 `fs.state` 完全一致，适合存全局默认密钥、字典或偏好设置。
+- `fs.records`: 当前工作区隔离的结构化历史记录存储（落盘至 `<workspace>/.floatsuite/data.db` 的 `plugin_records` 表，未打开工作区时抛错；单条上限 256 KiB，单插件最多 50,000 条并自动淘汰最旧记录；用户可直接点击侧栏 `.floatsuite/data.db` 在内置只读 SQLite 浏览器中查看）：
+  - `append({ kind?, host?, path?, title?, summary?, tags?: string[], data?: any })` → 返回记录 `id`（number）
+  - `query({ kind?, host?, tag?, search?, limit?, offset? })` → 返回记录数组 `[{ id, createdAt, kind, host, path, title, summary, tags, data }]`（默认按时间倒序，limit 上限 500）
+  - `count({ kind?, host?, tag?, search? })` → 返回匹配总数（number）
+  - `get(id)` → 返回单条记录或 `null`；`delete(id)` → 返回 boolean；`clear(kind?)` → 返回删除条数。
+  - **推荐分工**：配置/开关/汇总统计用 `fs.state`（或全局用 `fs.global`），持续累积的扫描命中/历史记录优先用 `fs.records` 而不要全塞进 `fs.state` 数组。
+- `fs.globalRecords`: 跨工作区共享的全局结构化记录存储（落盘至 `global-data.db`），API 与 `fs.records` 完全一致。
 - `fs.crypto`: `md5/sha1/sha256/sha512(data)`, `hmacSha1/hmacSha256/hmacSha512(key, data)`, `aesCbcEncrypt/Decrypt(key, iv, data)`, `aesEcbEncrypt/Decrypt(key, data)`, `aesGcmEncrypt/Decrypt(...)`, `randomBytes(n)`（*Bytes 变体返回字节串）。
 - `fs.encoding`: `base64Encode/Decode`, `base64UrlEncode/Decode`, `hexEncode/Decode`, `urlEncode/Decode`, `utf8Encode/Decode`。
 - `fs.compress`: `gzipCompress/gzipDecompress`。
@@ -1239,6 +1301,8 @@ pub struct FloatSuiteApp {
     next_tab_id: u64,
     pub files: HashMap<u64, FileTabState>,
     pub repeaters: HashMap<u64, RepeaterTabState>,
+    pub databases: HashMap<u64, DatabaseTabState>,
+    pub sqlite_req_seq: u64,
     pub terminals: HashMap<u64, TerminalTabState>,
     pub bottom_terminal_open: bool,
     pub bottom_terminal_height: f32,
@@ -1361,6 +1425,8 @@ impl FloatSuiteApp {
             next_tab_id: 1,
             files: HashMap::new(),
             repeaters: HashMap::new(),
+            databases: HashMap::new(),
+            sqlite_req_seq: 0,
             terminals: HashMap::new(),
             bottom_terminal_open: false,
             bottom_terminal_height: DEFAULT_BOTTOM_TERMINAL_HEIGHT,
@@ -1403,7 +1469,7 @@ impl FloatSuiteApp {
         let tree = ws
             .scan_tree()
             .map_err(|err| format!("扫描文件树失败: {err}"))?;
-        self.backend.open_workspace_store(&ws)?;
+        let (_, plugin_db_warning) = self.backend.open_workspace_store(&ws)?;
         let fs_tree = ws
             .scan_floatsuite_tree()
             .map_err(|err| format!("扫描 .floatsuite 目录失败: {err}"))?;
@@ -1440,12 +1506,12 @@ impl FloatSuiteApp {
         self.proxy.stream_proxy_template = stream_proxy_template;
         self.ai = AiState::default();
         self.plugin_pages.clear();
-        self.backend.plugin_manager().clear_all_plugin_states();
 
         self.history = HistoryState::default();
         self.active_history_req_id = 0;
         self.files.clear();
         self.repeaters.clear();
+        self.databases.clear();
         self.terminals.clear();
         self.tabs.clear();
         self.active_tab_id = None;
@@ -1473,6 +1539,9 @@ impl FloatSuiteApp {
 
         self.open_history_tab();
         self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
+        if let Some(warn) = plugin_db_warning {
+            self.status_message = Some(warn);
+        }
         self.backend.refresh_history_count();
         self.reload_plugins_with_workspace_config();
         if self.ai_panel_visible {
@@ -1956,6 +2025,11 @@ impl FloatSuiteApp {
                     .and_then(|r| r.path.as_deref())
                     .filter(|p| *p == target || p.starts_with(target))
                     .map(|_| tab.id),
+                TabKind::Database(did) => self
+                    .databases
+                    .get(&did)
+                    .filter(|d| d.path == target || d.path.starts_with(target))
+                    .map(|_| tab.id),
                 _ => None,
             })
             .collect();
@@ -2030,6 +2104,18 @@ impl FloatSuiteApp {
             self.open_proxy_tab();
             return;
         }
+        let is_sqlite = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                e.eq_ignore_ascii_case("db")
+                    || e.eq_ignore_ascii_case("sqlite")
+                    || e.eq_ignore_ascii_case("sqlite3")
+            });
+        if is_sqlite {
+            self.open_database_tab(path);
+            return;
+        }
         let is_http = path
             .extension()
             .and_then(|e| e.to_str())
@@ -2039,6 +2125,71 @@ impl FloatSuiteApp {
         } else {
             self.open_file_tab(path);
         }
+    }
+
+    /// Opens or focuses a read-only SQLite preview tab for `path` (e.g. `.floatsuite/data.db`
+    /// or any `.db`/`.sqlite`/`.sqlite3` file).
+    pub fn open_database_tab(&mut self, path: PathBuf) {
+        self.tree_selected = Some(path.clone());
+        if let Some((&tab_id, _)) = self.databases.iter().find(|(_, st)| st.path == path) {
+            self.active_tab_id = Some(tab_id);
+            self.refresh_database_tab(tab_id);
+            return;
+        }
+        let title = file_label(&path);
+        let id = self.alloc_tab_id();
+        self.databases.insert(id, DatabaseTabState::new(path));
+        self.tabs
+            .push(TabEntry::new(id, TabKind::Database(id), title, false));
+        self.active_tab_id = Some(id);
+        self.refresh_database_tab(id);
+    }
+
+    /// Reloads the table/view schema (and currently selected table page) for a SQLite preview tab.
+    pub fn refresh_database_tab(&mut self, db_id: u64) {
+        self.sqlite_req_seq = self.sqlite_req_seq.saturating_add(1);
+        let req_id = self.sqlite_req_seq;
+        let Some(db) = self.databases.get_mut(&db_id) else {
+            return;
+        };
+        db.schema_loading = true;
+        db.schema_req_id = req_id;
+        db.error = None;
+        let path = db.path.clone();
+        self.backend.load_sqlite_schema(db_id, req_id, path);
+    }
+
+    /// Selects `table_name` inside an open SQLite preview tab and queries its first page.
+    pub fn select_database_table(&mut self, db_id: u64, table_name: String) {
+        if let Some(db) = self.databases.get_mut(&db_id) {
+            db.selected_table = Some(table_name);
+            db.page_offset = 0;
+            db.selected_row = None;
+            db.page = None;
+        }
+        self.query_database_tab_page(db_id);
+    }
+
+    /// Queries the active table page (respecting search input and pagination) for `db_id`.
+    pub fn query_database_tab_page(&mut self, db_id: u64) {
+        self.sqlite_req_seq = self.sqlite_req_seq.saturating_add(1);
+        let req_id = self.sqlite_req_seq;
+        let Some(db) = self.databases.get_mut(&db_id) else {
+            return;
+        };
+        let Some(table) = db.selected_table.clone() else {
+            return;
+        };
+        db.page_loading = true;
+        db.page_req_id = req_id;
+        let path = db.path.clone();
+        let query = SqlitePageQuery {
+            table,
+            search: db.search_input.clone(),
+            limit: db.page_limit,
+            offset: db.page_offset,
+        };
+        self.backend.query_sqlite_page(db_id, req_id, path, query);
     }
 
     /// Opens a plain-text file tab (or focuses it if already open).
@@ -4276,6 +4427,7 @@ impl FloatSuiteApp {
             | TabKind::Proxy
             | TabKind::Plugins
             | TabKind::Settings
+            | TabKind::Database(_)
             | TabKind::Terminal(_) => {}
         }
     }
@@ -4305,6 +4457,9 @@ impl FloatSuiteApp {
             TabKind::Repeater(id) => {
                 self.backend.cancel_repeater(id);
                 self.repeaters.remove(&id);
+            }
+            TabKind::Database(id) => {
+                self.databases.remove(&id);
             }
             TabKind::Terminal(id) => {
                 self.terminals.remove(&id);
@@ -5494,6 +5649,67 @@ impl FloatSuiteApp {
                     let entry = self.plugin_pages.entry(plugin_id).or_default();
                     entry.latest_state_rev = entry.latest_state_rev.max(revision);
                     self.ensure_active_plugin_page_fresh();
+                }
+                BackendEvent::SqliteSchemaLoaded {
+                    tab_id,
+                    request_id,
+                    result,
+                } => {
+                    let mut trigger_page_query = false;
+                    if let Some(db) = self.databases.get_mut(&tab_id)
+                        && db.schema_req_id == request_id
+                    {
+                        db.schema_loading = false;
+                        match result {
+                            Ok(schema) => {
+                                db.error = None;
+                                let keep_selected = db.selected_table.as_ref().is_some_and(|cur| {
+                                    schema.tables.iter().any(|t| &t.name == cur)
+                                });
+                                if !keep_selected {
+                                    db.selected_table =
+                                        schema.tables.first().map(|t| t.name.clone());
+                                    db.page_offset = 0;
+                                    db.selected_row = None;
+                                }
+                                trigger_page_query = db.selected_table.is_some();
+                                db.schema = Some(schema);
+                            }
+                            Err(err) => {
+                                db.schema = None;
+                                db.page = None;
+                                db.error = Some(err);
+                            }
+                        }
+                    }
+                    if trigger_page_query {
+                        self.query_database_tab_page(tab_id);
+                    }
+                }
+                BackendEvent::SqlitePageLoaded {
+                    tab_id,
+                    request_id,
+                    result,
+                } => {
+                    if let Some(db) = self.databases.get_mut(&tab_id)
+                        && db.page_req_id == request_id
+                    {
+                        db.page_loading = false;
+                        match result {
+                            Ok(page) => {
+                                db.error = None;
+                                if let Some(sel) = db.selected_row
+                                    && sel >= page.rows.len()
+                                {
+                                    db.selected_row = None;
+                                }
+                                db.page = Some(page);
+                            }
+                            Err(err) => {
+                                db.error = Some(err);
+                            }
+                        }
+                    }
                 }
                 BackendEvent::TerminalOutput => {
                     // Terminal canvases read directly from `TerminalSession::snapshot()`.

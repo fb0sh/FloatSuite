@@ -21,8 +21,10 @@
 
 ## 原生加速 API 与沙箱约束
 
-- QuickJS 全局注入 `globalThis.fs`（[host_api.rs](../../crates/floatsuite-plugin/src/host_api.rs)）：
-  - `fs.state`：跨 worker 线程共享的内存会话键值存储（`get`/`set`/`delete`/`clear`/`keys`/`push`），单插件上限 `2 MiB`；在 `onRequest`/`onResponse` 与 `render`/`onEvent` 之间实时互通，状态变更自动通知打开中的插件页刷新；同工作区热重载保留，切换/关闭工作区清空。
+- QuickJS 全局注入 `globalThis.fs`（[host_api.rs](../../crates/floatsuite-plugin/src/host_api.rs)，持久化实现见 [plugin_data.rs](../../crates/floatsuite-core/src/plugin_data.rs)）：
+  - `fs.state`：当前工作区隔离的持久化键值存储（`get`/`set`/`delete`/`clear`/`keys`/`push`），自动写穿落盘至 `<workspace>/.floatsuite/data.db` 的 `plugin_kv` 表（按 `plugin_id` 严格命名空间隔离，单插件上限 `2 MiB`）；未打开工作区时自动降级为内存态，切换工作区自动切换数据库；变更即时通知打开中的 `.plugin` 页面刷新。
+  - `fs.global`：跨工作区全局持久化键值存储（API 与 `fs.state` 一致，单插件上限 `2 MiB`），落盘至用户配置目录 `<config_dir>/global-data.db` 的 `plugin_kv` 表，启动时自动初始化。
+  - `fs.records` / `fs.globalRecords`：结构化历史记录存储（`append`/`query`/`count`/`get`/`delete`/`clear`），落盘至对应 SQLite 数据库的 `plugin_records` 表（单条上限 `256 KiB`，单插件上限 `50,000` 条并按最旧记录自动裁剪，返回字段统一为 camelCase `{ id, createdAt, kind, host, path, title, summary, tags, data }`）；`fs.records` 强制要求打开工作区，未打开时抛出 `"fs.records requires an open workspace"`，写入/删除/清空均触发插件页面刷新。
   - `fs.crypto`（MD5/SHA1/SHA256/SHA512/HMAC/AES-CBC/AES-GCM/ECB/randomBytes）、`fs.encoding`（Base64/URL-safe Base64/Hex/UTF-8）、`fs.compress`（gzip，解压上限 `32 MiB` 防炸弹）、`fs.log`。
 - 执行超时（如死循环）由 worker 池熔断并自动重建 worker，不拖挂代理或 UI。
 - `saveFile` 由 [workspace.rs](../../crates/floatsuite-core/src/workspace.rs) `save_plugin_file` 严格限制在工作区根目录内，拒绝绝对路径、`..`、`.floatsuite` 及指向外部的符号链接。

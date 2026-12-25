@@ -77,6 +77,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let ws_floatsuite_dir = app.workspace.as_ref().map(|ws| ws.floatsuite_dir());
     let ws_config_dir = app.workspace.as_ref().map(|ws| ws.config_dir());
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
+    let ws_data_db = app.workspace.as_ref().map(|ws| ws.data_db_path());
     let has_clipboard = app.file_clipboard.is_some();
     let selected_snapshot = app.tree_selection.clone();
     let file_plugin_actions = app.plugin_actions_for_target(ActionTarget::File);
@@ -411,6 +412,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             floatsuite_dir: ws_floatsuite_dir.as_deref(),
                             config_dir: ws_config_dir.as_deref(),
                             history_db: ws_history_db.as_deref(),
+                            data_db: ws_data_db.as_deref(),
                             has_clipboard,
                             selected_paths: &selected_snapshot,
                             file_plugin_actions: &file_plugin_actions,
@@ -803,6 +805,7 @@ struct TreeRenderCtx<'a> {
     floatsuite_dir: Option<&'a Path>,
     config_dir: Option<&'a Path>,
     history_db: Option<&'a Path>,
+    data_db: Option<&'a Path>,
     has_clipboard: bool,
     selected_paths: &'a BTreeSet<PathBuf>,
     file_plugin_actions: &'a [ResolvedPluginMenuAction],
@@ -815,6 +818,7 @@ impl TreeRenderCtx<'_> {
             || self.floatsuite_dir == Some(path)
             || self.config_dir == Some(path)
             || self.history_db == Some(path)
+            || self.data_db == Some(path)
     }
 
     fn mutable_batch_for(&self, path: &Path) -> Vec<PathBuf> {
@@ -1216,6 +1220,7 @@ pub(crate) fn icon_for_file(path: &Path, history_db: Option<&Path>) -> IconName 
     {
         Some("http") => IconName::Send,
         Some("flow") => IconName::History,
+        Some("db" | "sqlite" | "sqlite3") => IconName::Database,
         Some("proxy") => IconName::Zap,
         Some("plugin") => IconName::Plug,
         Some("lock" | "crt" | "pem" | "der" | "key") => IconName::FileLock,
@@ -1230,7 +1235,7 @@ pub(crate) fn icon_for_file(path: &Path, history_db: Option<&Path>) -> IconName 
         }
         Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico") => IconName::FileImage,
         Some("zip" | "tar" | "gz" | "xz" | "bz2" | "7z" | "rar") => IconName::FileArchive,
-        Some("db" | "sqlite" | "sqlite3" | "csv" | "parquet") => IconName::FileData,
+        Some("csv" | "parquet") => IconName::FileData,
         _ => IconName::FileText,
     }
 }

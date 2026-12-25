@@ -23,6 +23,7 @@ const WORKBENCH_CONFIG_FILENAME: &str = "workbench.toml";
 const AI_CONFIG_FILENAME: &str = "ai.toml";
 const HISTORY_DB_FILENAME: &str = "history.flow";
 const LEGACY_HISTORY_DB_FILENAME: &str = "history.db";
+const DATA_DB_FILENAME: &str = "data.db";
 const STREAM_PROXY_FILENAME: &str = "stream.proxy";
 const LEGACY_STREAM_PROXY_CONTENT: &str = "# FloatSuite Proxy Intercept Stream\n";
 /// Placeholder in `.floatsuite/stream.proxy` substituted with the live
@@ -400,6 +401,11 @@ impl Workspace {
         self.floatsuite_dir().join(HISTORY_DB_FILENAME)
     }
 
+    /// Returns the path to `<root>/.floatsuite/data.db` (workspace plugin SQLite store).
+    pub fn data_db_path(&self) -> PathBuf {
+        self.floatsuite_dir().join(DATA_DB_FILENAME)
+    }
+
     /// Returns the path to `<root>/.floatsuite/stream.proxy`.
     pub fn stream_proxy_path(&self) -> PathBuf {
         self.floatsuite_dir().join(STREAM_PROXY_FILENAME)
@@ -717,6 +723,7 @@ impl Workspace {
         if src == self.root
             || src == self.floatsuite_dir()
             || src == self.history_db_path()
+            || src == self.data_db_path()
             || src == self.stream_proxy_path()
         {
             return Err(WorkspaceError::ProtectedPath(src.to_path_buf()));
@@ -833,12 +840,13 @@ impl Workspace {
         Ok(dest)
     }
 
-    /// Returns whether `path` is a protected workspace metadata item (`.floatsuite`, `.floatsuite/config`, `history.flow`, or `stream.proxy`).
+    /// Returns whether `path` is a protected workspace metadata item (`.floatsuite`, `.floatsuite/config`, `history.flow`, `data.db`, or `stream.proxy`).
     pub fn is_protected_path(&self, path: &Path) -> bool {
         path == self.root
             || path == self.floatsuite_dir()
             || path == self.config_dir()
             || path == self.history_db_path()
+            || path == self.data_db_path()
             || path == self.stream_proxy_path()
     }
 

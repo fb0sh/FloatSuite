@@ -14,6 +14,9 @@ use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B6
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use floatsuite_core::plugin_data::{
+    NewPluginRecord, PluginDataStore, PluginRecordFilter, PluginRecordOrder,
+};
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use rand::RngCore;
@@ -38,6 +41,15 @@ const HARD_STATE_PUSH_MAX_ITEMS: usize = 1000;
 /// Callback invoked whenever any plugin mutates `fs.state`.
 pub type StateChangeSink = Arc<dyn Fn(&str, u64) + Send + Sync>;
 
+/// Which persistence scope a `PluginStateStore` operation targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageScope {
+    /// Current workspace (`<workspace>/.floatsuite/data.db`), cleared on workspace switch/close.
+    Workspace,
+    /// Cross-project user global store (`<config_dir>/global-data.db`).
+    Global,
+}
+
 #[derive(Default)]
 struct PluginStateBucket {
     entries: HashMap<String, serde_json::Value>,
@@ -46,10 +58,15 @@ struct PluginStateBucket {
     revision: u64,
 }
 
-/// Thread-safe per-plugin JSON state store shared across all QuickJS workers and proxy hooks.
+/// Thread-safe per-plugin KV + structured records store shared across all QuickJS workers and
+/// proxy hooks, backed by write-through SQLite WAL databases for both workspace (`data.db`) and
+/// global (`global-data.db`) scopes.
 #[derive(Clone, Default)]
 pub struct PluginStateStore {
-    buckets: Arc<RwLock<HashMap<String, PluginStateBucket>>>,
+    workspace_buckets: Arc<RwLock<HashMap<String, PluginStateBucket>>>,
+    global_buckets: Arc<RwLock<HashMap<String, PluginStateBucket>>>,
+    workspace_db: Arc<RwLock<Option<Arc<PluginDataStore>>>>,
+    global_db: Arc<RwLock<Option<Arc<PluginDataStore>>>>,
     on_change: Arc<RwLock<Option<StateChangeSink>>>,
 }
 
@@ -61,6 +78,94 @@ impl PluginStateStore {
     pub fn set_change_sink(&self, sink: Option<StateChangeSink>) {
         let mut guard = self.on_change.write().unwrap_or_else(|e| e.into_inner());
         *guard = sink;
+    }
+
+    /// Attaches (or detaches) the current workspace SQLite store (`<workspace>/.floatsuite/data.db`),
+    /// resetting the workspace KV cache and hydrating persisted entries from disk.
+    pub fn attach_workspace_store(&self, store: Option<Arc<PluginDataStore>>) {
+        let loaded = store
+            .as_ref()
+            .and_then(|db| db.load_all_kv().ok())
+            .unwrap_or_default();
+        {
+            let mut db_guard = self.workspace_db.write().unwrap_or_else(|e| e.into_inner());
+            *db_guard = store;
+        }
+        let mut guard = self
+            .workspace_buckets
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        for (pid, entries) in loaded {
+            let mut bucket = PluginStateBucket {
+                revision: 1,
+                ..Default::default()
+            };
+            for (k, (v, sz)) in entries {
+                bucket.total_bytes = bucket.total_bytes.saturating_add(sz);
+                bucket.entry_sizes.insert(k.clone(), sz);
+                bucket.entries.insert(k, v);
+            }
+            guard.insert(pid, bucket);
+        }
+    }
+
+    /// Attaches (or detaches) the cross-project global SQLite store (`<config_dir>/global-data.db`),
+    /// hydrating persisted global KV entries into memory.
+    pub fn attach_global_store(&self, store: Option<Arc<PluginDataStore>>) {
+        let loaded = store
+            .as_ref()
+            .and_then(|db| db.load_all_kv().ok())
+            .unwrap_or_default();
+        {
+            let mut db_guard = self.global_db.write().unwrap_or_else(|e| e.into_inner());
+            *db_guard = store;
+        }
+        let mut guard = self
+            .global_buckets
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        for (pid, entries) in loaded {
+            let mut bucket = PluginStateBucket {
+                revision: 1,
+                ..Default::default()
+            };
+            for (k, (v, sz)) in entries {
+                bucket.total_bytes = bucket.total_bytes.saturating_add(sz);
+                bucket.entry_sizes.insert(k.clone(), sz);
+                bucket.entries.insert(k, v);
+            }
+            guard.insert(pid, bucket);
+        }
+    }
+
+    fn buckets_for(&self, scope: StorageScope) -> &Arc<RwLock<HashMap<String, PluginStateBucket>>> {
+        match scope {
+            StorageScope::Workspace => &self.workspace_buckets,
+            StorageScope::Global => &self.global_buckets,
+        }
+    }
+
+    fn db_for(&self, scope: StorageScope) -> Option<Arc<PluginDataStore>> {
+        let lock = match scope {
+            StorageScope::Workspace => &self.workspace_db,
+            StorageScope::Global => &self.global_db,
+        };
+        lock.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn bump_revision_and_notify(&self, plugin_id: &str) {
+        let rev = {
+            let mut guard = self
+                .workspace_buckets
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let bucket = guard.entry(plugin_id.to_owned()).or_default();
+            bucket.revision = bucket.revision.saturating_add(1);
+            bucket.revision
+        };
+        self.notify_change(plugin_id, rev);
     }
 
     fn notify_change(&self, plugin_id: &str, rev: u64) {
@@ -75,7 +180,19 @@ impl PluginStateStore {
     }
 
     pub fn get(&self, plugin_id: &str, key: &str) -> Option<serde_json::Value> {
-        let guard = self.buckets.read().unwrap_or_else(|e| e.into_inner());
+        self.get_scoped(StorageScope::Workspace, plugin_id, key)
+    }
+
+    pub fn get_scoped(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+        key: &str,
+    ) -> Option<serde_json::Value> {
+        let guard = self
+            .buckets_for(scope)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         guard
             .get(plugin_id)
             .and_then(|b| b.entries.get(key))
@@ -88,11 +205,30 @@ impl PluginStateStore {
         key: String,
         value: serde_json::Value,
     ) -> std::result::Result<u64, String> {
-        let serialized_len = serde_json::to_vec(&value)
-            .map_err(|e| format!("fs.state.set serialize error: {e}"))?
-            .len();
+        self.set_scoped(StorageScope::Workspace, plugin_id, key, value)
+    }
+
+    pub fn set_scoped(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+        key: String,
+        value: serde_json::Value,
+    ) -> std::result::Result<u64, String> {
+        let scope_label = match scope {
+            StorageScope::Workspace => "fs.state",
+            StorageScope::Global => "fs.global",
+        };
+        let serialized = serde_json::to_string(&value)
+            .map_err(|e| format!("{scope_label}.set serialize error: {e}"))?;
+        let serialized_len = serialized.len();
+        let db = self.db_for(scope);
+
         let rev = {
-            let mut guard = self.buckets.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .buckets_for(scope)
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let bucket = guard.entry(plugin_id.to_owned()).or_default();
             let prev_len = bucket.entry_sizes.get(&key).copied().unwrap_or(0);
             let next_total = bucket
@@ -101,8 +237,12 @@ impl PluginStateStore {
                 .saturating_add(serialized_len);
             if next_total > MAX_PLUGIN_STATE_BYTES {
                 return Err(format!(
-                    "fs.state exceeded 2 MiB limit for plugin {plugin_id:?}"
+                    "{scope_label} exceeded 2 MiB limit for plugin {plugin_id:?}"
                 ));
+            }
+            if let Some(db) = db.as_ref() {
+                db.set_kv(plugin_id, &key, &serialized, serialized_len)
+                    .map_err(|e| format!("{scope_label}.set persistence error: {e}"))?;
             }
             bucket.total_bytes = next_total;
             bucket.entry_sizes.insert(key.clone(), serialized_len);
@@ -110,32 +250,85 @@ impl PluginStateStore {
             bucket.revision = bucket.revision.saturating_add(1);
             bucket.revision
         };
-        self.notify_change(plugin_id, rev);
+        if scope == StorageScope::Workspace {
+            self.notify_change(plugin_id, rev);
+        } else {
+            self.bump_revision_and_notify(plugin_id);
+        }
         Ok(rev)
     }
 
     pub fn delete(&self, plugin_id: &str, key: &str) -> bool {
+        self.delete_scoped(StorageScope::Workspace, plugin_id, key)
+            .unwrap_or(false)
+    }
+
+    pub fn delete_scoped(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+        key: &str,
+    ) -> std::result::Result<bool, String> {
+        let scope_label = match scope {
+            StorageScope::Workspace => "fs.state",
+            StorageScope::Global => "fs.global",
+        };
+        let db = self.db_for(scope);
         let changed_rev = {
-            let mut guard = self.buckets.write().unwrap_or_else(|e| e.into_inner());
-            let Some(bucket) = guard.get_mut(plugin_id) else {
-                return false;
-            };
-            if bucket.entries.remove(key).is_none() {
-                return false;
+            let mut guard = self
+                .buckets_for(scope)
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut existed_in_db = false;
+            if let Some(db) = db.as_ref() {
+                existed_in_db = db
+                    .delete_kv(plugin_id, key)
+                    .map_err(|e| format!("{scope_label}.delete persistence error: {e}"))?;
             }
+            let Some(bucket) = guard.get_mut(plugin_id) else {
+                return Ok(existed_in_db);
+            };
+            let existed_in_mem = bucket.entries.remove(key).is_some();
             if let Some(sz) = bucket.entry_sizes.remove(key) {
                 bucket.total_bytes = bucket.total_bytes.saturating_sub(sz);
+            }
+            if !existed_in_mem && !existed_in_db {
+                return Ok(false);
             }
             bucket.revision = bucket.revision.saturating_add(1);
             bucket.revision
         };
-        self.notify_change(plugin_id, changed_rev);
-        true
+        if scope == StorageScope::Workspace {
+            self.notify_change(plugin_id, changed_rev);
+        } else {
+            self.bump_revision_and_notify(plugin_id);
+        }
+        Ok(true)
     }
 
     pub fn clear_plugin(&self, plugin_id: &str) {
+        let _ = self.clear_plugin_scoped(StorageScope::Workspace, plugin_id);
+    }
+
+    pub fn clear_plugin_scoped(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+    ) -> std::result::Result<(), String> {
+        let scope_label = match scope {
+            StorageScope::Workspace => "fs.state",
+            StorageScope::Global => "fs.global",
+        };
+        let db = self.db_for(scope);
         let rev = {
-            let mut guard = self.buckets.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .buckets_for(scope)
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(db) = db.as_ref() {
+                db.clear_kv(plugin_id)
+                    .map_err(|e| format!("{scope_label}.clear persistence error: {e}"))?;
+            }
             let bucket = guard.entry(plugin_id.to_owned()).or_default();
             bucket.entries.clear();
             bucket.entry_sizes.clear();
@@ -143,16 +336,31 @@ impl PluginStateStore {
             bucket.revision = bucket.revision.saturating_add(1);
             bucket.revision
         };
-        self.notify_change(plugin_id, rev);
+        if scope == StorageScope::Workspace {
+            self.notify_change(plugin_id, rev);
+        } else {
+            self.bump_revision_and_notify(plugin_id);
+        }
+        Ok(())
     }
 
     pub fn clear_all(&self) {
-        let mut guard = self.buckets.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .workspace_buckets
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         guard.clear();
     }
 
     pub fn keys(&self, plugin_id: &str) -> Vec<String> {
-        let guard = self.buckets.read().unwrap_or_else(|e| e.into_inner());
+        self.keys_scoped(StorageScope::Workspace, plugin_id)
+    }
+
+    pub fn keys_scoped(&self, scope: StorageScope, plugin_id: &str) -> Vec<String> {
+        let guard = self
+            .buckets_for(scope)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(bucket) = guard.get(plugin_id) else {
             return Vec::new();
         };
@@ -168,11 +376,30 @@ impl PluginStateStore {
         item: serde_json::Value,
         max_items: Option<usize>,
     ) -> std::result::Result<usize, String> {
+        self.push_scoped(StorageScope::Workspace, plugin_id, key, item, max_items)
+    }
+
+    pub fn push_scoped(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+        key: String,
+        item: serde_json::Value,
+        max_items: Option<usize>,
+    ) -> std::result::Result<usize, String> {
+        let scope_label = match scope {
+            StorageScope::Workspace => "fs.state",
+            StorageScope::Global => "fs.global",
+        };
         let cap = max_items
             .unwrap_or(DEFAULT_STATE_PUSH_MAX_ITEMS)
             .clamp(1, HARD_STATE_PUSH_MAX_ITEMS);
+        let db = self.db_for(scope);
         let (len, rev) = {
-            let mut guard = self.buckets.write().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .buckets_for(scope)
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let bucket = guard.entry(plugin_id.to_owned()).or_default();
             let mut list = match bucket.entries.get(&key) {
                 Some(serde_json::Value::Array(arr)) => arr.clone(),
@@ -184,9 +411,9 @@ impl PluginStateStore {
                 list.drain(..drop_n);
             }
             let new_val = serde_json::Value::Array(list);
-            let serialized_len = serde_json::to_vec(&new_val)
-                .map_err(|e| format!("fs.state.push serialize error: {e}"))?
-                .len();
+            let serialized = serde_json::to_string(&new_val)
+                .map_err(|e| format!("{scope_label}.push serialize error: {e}"))?;
+            let serialized_len = serialized.len();
             let prev_len = bucket.entry_sizes.get(&key).copied().unwrap_or(0);
             let next_total = bucket
                 .total_bytes
@@ -194,8 +421,12 @@ impl PluginStateStore {
                 .saturating_add(serialized_len);
             if next_total > MAX_PLUGIN_STATE_BYTES {
                 return Err(format!(
-                    "fs.state exceeded 2 MiB limit for plugin {plugin_id:?}"
+                    "{scope_label} exceeded 2 MiB limit for plugin {plugin_id:?}"
                 ));
+            }
+            if let Some(db) = db.as_ref() {
+                db.set_kv(plugin_id, &key, &serialized, serialized_len)
+                    .map_err(|e| format!("{scope_label}.push persistence error: {e}"))?;
             }
             let len = new_val.as_array().map_or(0, Vec::len);
             bucket.total_bytes = next_total;
@@ -204,13 +435,98 @@ impl PluginStateStore {
             bucket.revision = bucket.revision.saturating_add(1);
             (len, bucket.revision)
         };
-        self.notify_change(plugin_id, rev);
+        if scope == StorageScope::Workspace {
+            self.notify_change(plugin_id, rev);
+        } else {
+            self.bump_revision_and_notify(plugin_id);
+        }
         Ok(len)
     }
 
     pub fn revision(&self, plugin_id: &str) -> u64 {
-        let guard = self.buckets.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .workspace_buckets
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         guard.get(plugin_id).map_or(0, |b| b.revision)
+    }
+
+    fn require_records_db(&self, scope: StorageScope) -> std::result::Result<Arc<PluginDataStore>, String> {
+        self.db_for(scope).ok_or_else(|| match scope {
+            StorageScope::Workspace => "fs.records requires an open workspace".to_owned(),
+            StorageScope::Global => "fs.globalRecords store is unavailable".to_owned(),
+        })
+    }
+
+    pub fn append_record(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+        record: NewPluginRecord,
+    ) -> std::result::Result<i64, String> {
+        let db = self.require_records_db(scope)?;
+        let id = db
+            .append_record(plugin_id, record)
+            .map_err(|e| e.to_string())?;
+        self.bump_revision_and_notify(plugin_id);
+        Ok(id)
+    }
+
+    pub fn query_records(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+        filter: &PluginRecordFilter,
+    ) -> std::result::Result<Vec<floatsuite_core::plugin_data::PluginRecord>, String> {
+        let db = self.require_records_db(scope)?;
+        db.query_records(plugin_id, filter).map_err(|e| e.to_string())
+    }
+
+    pub fn count_records(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+        filter: &PluginRecordFilter,
+    ) -> std::result::Result<u64, String> {
+        let db = self.require_records_db(scope)?;
+        db.count_records(plugin_id, filter).map_err(|e| e.to_string())
+    }
+
+    pub fn get_record(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+        id: i64,
+    ) -> std::result::Result<Option<floatsuite_core::plugin_data::PluginRecord>, String> {
+        let db = self.require_records_db(scope)?;
+        db.get_record(plugin_id, id).map_err(|e| e.to_string())
+    }
+
+    pub fn delete_record(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+        id: i64,
+    ) -> std::result::Result<bool, String> {
+        let db = self.require_records_db(scope)?;
+        let deleted = db.delete_record(plugin_id, id).map_err(|e| e.to_string())?;
+        if deleted {
+            self.bump_revision_and_notify(plugin_id);
+        }
+        Ok(deleted)
+    }
+
+    pub fn clear_records(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+    ) -> std::result::Result<u64, String> {
+        let db = self.require_records_db(scope)?;
+        let removed = db.clear_records(plugin_id).map_err(|e| e.to_string())?;
+        if removed > 0 {
+            self.bump_revision_and_notify(plugin_id);
+        }
+        Ok(removed)
     }
 }
 
@@ -268,7 +584,8 @@ fn throw_err<'js>(ctx: &Ctx<'js>, msg: impl AsRef<str>) -> Error {
     Exception::throw_message(ctx, msg.as_ref())
 }
 
-/// Installs `globalThis.fs` (`crypto`, `encoding`, `compress`, `log`, `state`) on `ctx`.
+/// Installs `globalThis.fs` (`crypto`, `encoding`, `compress`, `log`, `state`, `global`,
+/// `records`, `globalRecords`) on `ctx`.
 pub(crate) fn install_host_api<'js>(
     ctx: &Ctx<'js>,
     active_plugin: ActivePluginTag,
@@ -280,7 +597,37 @@ pub(crate) fn install_host_api<'js>(
     fs_obj.set("encoding", build_encoding_obj(ctx)?)?;
     fs_obj.set("compress", build_compress_obj(ctx)?)?;
     fs_obj.set("log", build_log_obj(ctx, active_plugin.clone(), log_sink)?)?;
-    fs_obj.set("state", build_state_obj(ctx, active_plugin, state_store)?)?;
+    fs_obj.set(
+        "state",
+        build_kv_obj(
+            ctx,
+            active_plugin.clone(),
+            state_store.clone(),
+            StorageScope::Workspace,
+        )?,
+    )?;
+    fs_obj.set(
+        "global",
+        build_kv_obj(
+            ctx,
+            active_plugin.clone(),
+            state_store.clone(),
+            StorageScope::Global,
+        )?,
+    )?;
+    fs_obj.set(
+        "records",
+        build_records_obj(
+            ctx,
+            active_plugin.clone(),
+            state_store.clone(),
+            StorageScope::Workspace,
+        )?,
+    )?;
+    fs_obj.set(
+        "globalRecords",
+        build_records_obj(ctx, active_plugin, state_store, StorageScope::Global)?,
+    )?;
     ctx.globals().set("fs", fs_obj)?;
     Ok(())
 }
@@ -302,10 +649,11 @@ fn json_to_js_val<'js>(ctx: &Ctx<'js>, val: &serde_json::Value) -> Result<Value<
     ctx.json_parse(text)
 }
 
-fn build_state_obj<'js>(
+fn build_kv_obj<'js>(
     ctx: &Ctx<'js>,
     active_plugin: ActivePluginTag,
     store: PluginStateStore,
+    scope: StorageScope,
 ) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
 
@@ -317,7 +665,7 @@ fn build_state_obj<'js>(
             ctx.clone(),
             move |ctx: Ctx<'js>, key: String, default_val: Opt<Value<'js>>| -> Result<Value<'js>> {
                 let pid = tag_get.get();
-                match store_get.get(&pid, &key) {
+                match store_get.get_scoped(scope, &pid, &key) {
                     Some(v) => json_to_js_val(&ctx, &v),
                     None => Ok(default_val
                         .0
@@ -336,12 +684,14 @@ fn build_state_obj<'js>(
             move |ctx: Ctx<'js>, key: String, val: Value<'js>| -> Result<()> {
                 let pid = tag_set.get();
                 if val.is_undefined() {
-                    store_set.delete(&pid, &key);
+                    store_set
+                        .delete_scoped(scope, &pid, &key)
+                        .map_err(|e| throw_err(&ctx, e))?;
                     return Ok(());
                 }
                 let json = js_val_to_json(&ctx, val)?;
                 store_set
-                    .set(&pid, key, json)
+                    .set_scoped(scope, &pid, key, json)
                     .map_err(|e| throw_err(&ctx, e))?;
                 Ok(())
             },
@@ -352,17 +702,24 @@ fn build_state_obj<'js>(
     let store_del = store.clone();
     obj.set(
         "delete",
-        Function::new(ctx.clone(), move |key: String| -> bool {
-            store_del.delete(&tag_del.get(), &key)
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, key: String| -> Result<bool> {
+                store_del
+                    .delete_scoped(scope, &tag_del.get(), &key)
+                    .map_err(|e| throw_err(&ctx, e))
+            },
+        )?,
     )?;
 
     let tag_clear = active_plugin.clone();
     let store_clear = store.clone();
     obj.set(
         "clear",
-        Function::new(ctx.clone(), move || {
-            store_clear.clear_plugin(&tag_clear.get());
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<()> {
+            store_clear
+                .clear_plugin_scoped(scope, &tag_clear.get())
+                .map_err(|e| throw_err(&ctx, e))
         })?,
     )?;
 
@@ -371,7 +728,7 @@ fn build_state_obj<'js>(
     obj.set(
         "keys",
         Function::new(ctx.clone(), move || -> Vec<String> {
-            store_keys.keys(&tag_keys.get())
+            store_keys.keys_scoped(scope, &tag_keys.get())
         })?,
     )?;
 
@@ -389,10 +746,180 @@ fn build_state_obj<'js>(
                 let pid = tag_push.get();
                 let json = js_val_to_json(&ctx, item)?;
                 store_push
-                    .push(&pid, key, json, max_items.0)
+                    .push_scoped(scope, &pid, key, json, max_items.0)
                     .map_err(|e| throw_err(&ctx, e))
             },
         )?,
+    )?;
+
+    Ok(obj)
+}
+
+fn parse_record_filter<'js>(
+    ctx: &Ctx<'js>,
+    opts: Opt<Value<'js>>,
+) -> Result<PluginRecordFilter> {
+    let Some(val) = opts.0 else {
+        return Ok(PluginRecordFilter::default());
+    };
+    if val.is_null() || val.is_undefined() {
+        return Ok(PluginRecordFilter::default());
+    }
+    let json = js_val_to_json(ctx, val)?;
+    let Some(map) = json.as_object() else {
+        return Ok(PluginRecordFilter::default());
+    };
+    let str_opt = |k: &str| {
+        map.get(k)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_owned())
+    };
+    let order = match map.get("order").and_then(|v| v.as_str()) {
+        Some(s) if s.eq_ignore_ascii_case("asc") => PluginRecordOrder::Asc,
+        _ => PluginRecordOrder::Desc,
+    };
+    Ok(PluginRecordFilter {
+        search: str_opt("search"),
+        kind: str_opt("kind"),
+        host: str_opt("host"),
+        tag: str_opt("tag"),
+        limit: map
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize),
+        offset: map
+            .get("offset")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize),
+        order,
+    })
+}
+
+fn build_records_obj<'js>(
+    ctx: &Ctx<'js>,
+    active_plugin: ActivePluginTag,
+    store: PluginStateStore,
+    scope: StorageScope,
+) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+
+    let tag_app = active_plugin.clone();
+    let store_app = store.clone();
+    obj.set(
+        "append",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, rec: Value<'js>| -> Result<i64> {
+            let json = js_val_to_json(&ctx, rec)?;
+            let Some(map) = json.as_object() else {
+                return Err(throw_err(&ctx, "records.append expects an object"));
+            };
+            let str_field = |k: &str| {
+                map.get(k)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let tags = map
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let data = map
+                .get("data")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let new_rec = NewPluginRecord {
+                kind: str_field("kind"),
+                host: str_field("host"),
+                path: str_field("path"),
+                title: str_field("title"),
+                summary: str_field("summary"),
+                tags,
+                data,
+            };
+            store_app
+                .append_record(scope, &tag_app.get(), new_rec)
+                .map_err(|e| throw_err(&ctx, e))
+        })?,
+    )?;
+
+    let tag_q = active_plugin.clone();
+    let store_q = store.clone();
+    obj.set(
+        "query",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, opts: Opt<Value<'js>>| -> Result<Value<'js>> {
+                let filter = parse_record_filter(&ctx, opts)?;
+                let rows = store_q
+                    .query_records(scope, &tag_q.get(), &filter)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let json = serde_json::to_value(&rows)
+                    .map_err(|e| throw_err(&ctx, format!("serialize records error: {e}")))?;
+                json_to_js_val(&ctx, &json)
+            },
+        )?,
+    )?;
+
+    let tag_cnt = active_plugin.clone();
+    let store_cnt = store.clone();
+    obj.set(
+        "count",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, opts: Opt<Value<'js>>| -> Result<f64> {
+                let filter = parse_record_filter(&ctx, opts)?;
+                let n = store_cnt
+                    .count_records(scope, &tag_cnt.get(), &filter)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                Ok(n as f64)
+            },
+        )?,
+    )?;
+
+    let tag_get = active_plugin.clone();
+    let store_get = store.clone();
+    obj.set(
+        "get",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: i64| -> Result<Value<'js>> {
+            match store_get
+                .get_record(scope, &tag_get.get(), id)
+                .map_err(|e| throw_err(&ctx, e))?
+            {
+                Some(rec) => {
+                    let json = serde_json::to_value(&rec)
+                        .map_err(|e| throw_err(&ctx, format!("serialize record error: {e}")))?;
+                    json_to_js_val(&ctx, &json)
+                }
+                None => Ok(Value::new_null(ctx.clone())),
+            }
+        })?,
+    )?;
+
+    let tag_del = active_plugin.clone();
+    let store_del = store.clone();
+    obj.set(
+        "delete",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: i64| -> Result<bool> {
+            store_del
+                .delete_record(scope, &tag_del.get(), id)
+                .map_err(|e| throw_err(&ctx, e))
+        })?,
+    )?;
+
+    let tag_clr = active_plugin;
+    let store_clr = store;
+    obj.set(
+        "clear",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<f64> {
+            let n = store_clr
+                .clear_records(scope, &tag_clr.get())
+                .map_err(|e| throw_err(&ctx, e))?;
+            Ok(n as f64)
+        })?,
     )?;
 
     Ok(obj)
