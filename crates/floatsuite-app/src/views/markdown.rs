@@ -45,7 +45,7 @@ enum InlineSpan<'a> {
 
 fn lang_from_fence(lang: &str) -> SyntaxLang {
     match lang.trim().to_ascii_lowercase().as_str() {
-        "js" | "javascript" | "mjs" | "cjs" | "ts" | "typescript" | "jsx" | "tsx" => {
+        "js" | "javascript" | "mjs" | "cjs" | "plugin" | "ts" | "typescript" | "jsx" | "tsx" => {
             SyntaxLang::JavaScript
         }
         "json" | "jsonc" => SyntaxLang::Json,
@@ -60,11 +60,11 @@ fn lang_from_fence(lang: &str) -> SyntaxLang {
     }
 }
 
-/// Detects whether a fenced code block represents a saveable FloatSuite JS plugin and returns
-/// its suggested `.js` file name.
+/// Detects whether a fenced code block represents a saveable FloatSuite JS/Plugin file and
+/// returns its suggested `.plugin` (or explicit `.js`) file name.
 fn detect_plugin_file(lang: &str, code: &str) -> Option<String> {
     let l = lang.trim().to_ascii_lowercase();
-    let is_js = matches!(l.as_str(), "js" | "javascript" | "mjs" | "");
+    let is_js = matches!(l.as_str(), "js" | "javascript" | "mjs" | "plugin" | "");
     if !is_js {
         return None;
     }
@@ -79,16 +79,17 @@ fn detect_plugin_file(lang: &str, code: &str) -> Option<String> {
     {
         let raw = rest.trim();
         if !raw.is_empty() {
-            let name = if raw.ends_with(".js") {
+            let lower = raw.to_ascii_lowercase();
+            let name = if lower.ends_with(".plugin") || lower.ends_with(".js") {
                 raw.to_owned()
             } else {
-                format!("{raw}.js")
+                format!("{raw}.plugin")
             };
             return Some(name);
         }
     }
-    if trimmed.contains("export const manifest") {
-        return Some("ai-plugin.js".to_owned());
+    if trimmed.contains("export const manifest") || trimmed.contains("export function render(") {
+        return Some("ai-plugin.plugin".to_owned());
     }
     None
 }
@@ -637,6 +638,26 @@ mod tests {
             }
             other => panic!("expected code block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn detect_plugin_file_defaults_to_dot_plugin_and_preserves_explicit_js() {
+        assert_eq!(
+            detect_plugin_file("js", "// plugin: signer.plugin\nexport const manifest = {};"),
+            Some("signer.plugin".to_owned())
+        );
+        assert_eq!(
+            detect_plugin_file("plugin", "// plugin: signer\nexport const manifest = {};"),
+            Some("signer.plugin".to_owned())
+        );
+        assert_eq!(
+            detect_plugin_file("js", "// plugin: legacy.js\nexport const manifest = {};"),
+            Some("legacy.js".to_owned())
+        );
+        assert_eq!(
+            detect_plugin_file("js", "export function render(ctx) { return { children: [] }; }"),
+            Some("ai-plugin.plugin".to_owned())
+        );
     }
 
     #[test]

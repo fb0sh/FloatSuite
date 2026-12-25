@@ -1203,6 +1203,7 @@ pub(crate) fn icon_for_file(path: &Path, history_db: Option<&Path>) -> IconName 
         Some("http") => IconName::Send,
         Some("flow") => IconName::History,
         Some("proxy") => IconName::Zap,
+        Some("plugin") => IconName::Plug,
         Some("lock" | "crt" | "pem" | "der" | "key") => IconName::FileLock,
         Some("md" | "markdown") => IconName::FileMarkdown,
         Some("json" | "jsonc") => IconName::FileJson,

@@ -1,4 +1,4 @@
-//! Winc-style Plugins management tab: discovered Global/Workspace `.js` plugins, enable/disable
+//! Winc-style Plugins management tab: discovered Global/Workspace `.plugin` & `.js` plugins, enable/disable
 //! toggles, execution metrics, error diagnostics, live `fs.log` console, template creator, and import.
 
 use std::path::PathBuf;
@@ -7,7 +7,7 @@ use cpui::{FileDialog, IconName, Tone, Ui};
 use floatsuite_plugin::{BUILTIN_TEMPLATES, PluginLogLevel, PluginOrigin, PluginStatus};
 
 use crate::file_dialog::DialogPurpose;
-use crate::state::FloatSuiteApp;
+use crate::state::{FloatSuiteApp, PluginEditMode};
 use crate::views::{active_tab_bg, show_quiet_empty};
 
 enum PluginsUiAction {
@@ -16,6 +16,7 @@ enum PluginsUiAction {
     CreateTemplate(usize),
     Select(String),
     ToggleEnabled(String),
+    OpenPage(PathBuf),
     EditSource(PathBuf),
     ClearLogs,
 }
@@ -62,7 +63,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 });
 
                 if ui
-                    .button("导入 .js 插件")
+                    .button("导入插件")
                     .icon(IconName::Upload)
                     .small()
                     .outline()
@@ -104,7 +105,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     show_quiet_empty(
                         ui,
                         IconName::Plug,
-                        "暂无已加载插件：点击「新建插件模板」或将单文件 .js 拖入 .floatsuite/plugins/ 即可生效",
+                        "暂无已加载插件：点击「新建插件模板」或将单文件 .plugin / .js 拖入 .floatsuite/plugins/ 即可生效",
                     );
                     ui.row().gap(8).items_center().children(|ui| {
                         for (idx, tpl) in BUILTIN_TEMPLATES.iter().enumerate() {
@@ -185,6 +186,9 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 if is_err {
                                                     ui.badge("加载失败").danger();
                                                 } else {
+                                                    if plugin.has_render_hook {
+                                                        ui.badge("UI").tone(Tone::Accent);
+                                                    }
                                                     if plugin.has_request_hook {
                                                         ui.badge("Req").tone(Tone::Accent);
                                                     }
@@ -243,6 +247,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         };
 
                         let path_clone = plugin.path.clone();
+                        let path_for_source = plugin.path.clone();
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             ui.text(format_args!(
                                 "{}  ({})",
@@ -254,13 +259,22 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             }
                             ui.spacer();
                             if ui
+                                .button("打开页面")
+                                .icon(IconName::Eye)
+                                .small()
+                                .primary()
+                                .clicked()
+                            {
+                                action = Some(PluginsUiAction::OpenPage(path_clone));
+                            }
+                            if ui
                                 .button("编辑源码")
                                 .icon(IconName::FileCode)
                                 .small()
                                 .outline()
                                 .clicked()
                             {
-                                action = Some(PluginsUiAction::EditSource(path_clone));
+                                action = Some(PluginsUiAction::EditSource(path_for_source));
                             }
                         });
 
@@ -361,8 +375,8 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     ui,
                     DialogPurpose::ImportPlugin,
                     FileDialog::open_file()
-                        .title("导入 FloatSuite 插件 (.js)")
-                        .filter("JavaScript Plugin", &["js"]),
+                        .title("导入 FloatSuite 插件 (.plugin / .js)")
+                        .filter("FloatSuite Plugin", &["plugin", "js"]),
                 );
             }
             PluginsUiAction::CreateTemplate(idx) => app.create_plugin_from_template(idx),
@@ -371,7 +385,12 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.refresh_selected_plugin_logs();
             }
             PluginsUiAction::ToggleEnabled(id) => app.toggle_plugin_enabled(&id),
-            PluginsUiAction::EditSource(path) => app.open_path(path),
+            PluginsUiAction::OpenPage(path) => {
+                app.open_plugin_file_with_mode(path, PluginEditMode::Render);
+            }
+            PluginsUiAction::EditSource(path) => {
+                app.open_plugin_file_with_mode(path, PluginEditMode::Source);
+            }
             PluginsUiAction::ClearLogs => app.clear_selected_plugin_logs(),
         }
     }

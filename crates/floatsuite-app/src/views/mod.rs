@@ -4,6 +4,7 @@ pub mod ai_sidebar;
 pub mod file_editor;
 pub mod history;
 pub mod markdown;
+pub mod plugin_page;
 pub mod plugins;
 pub mod proxy;
 pub mod repeater;
@@ -1502,19 +1503,27 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             repeater::show_repeater_view(app, tab_id, rep_id, &title, ui);
         }
         TabKind::File(file_id) => {
-            let mut dirty_update: Option<bool> = None;
-            let mut want_save = false;
-            if let Some(file) = app.files.get_mut(&file_id) {
-                let (changed_dirty, save_clicked) =
-                    file_editor::show_file_editor(file, &title, &app.clipboard, ui);
-                dirty_update = changed_dirty;
-                want_save = save_clicked;
-            }
-            if let Some(dirty) = dirty_update {
-                app.set_tab_dirty(tab_id, dirty);
-            }
-            if want_save {
-                app.save_active_tab();
+            let is_plugin_file = app
+                .files
+                .get(&file_id)
+                .is_some_and(|f| app.is_plugin_file_path(&f.path));
+            if is_plugin_file {
+                plugin_page::show_plugin_file_tab(app, tab_id, file_id, &title, ui);
+            } else {
+                let mut dirty_update: Option<bool> = None;
+                let mut want_save = false;
+                if let Some(file) = app.files.get_mut(&file_id) {
+                    let (changed_dirty, save_clicked) =
+                        file_editor::show_file_editor(file, &title, &app.clipboard, ui);
+                    dirty_update = changed_dirty;
+                    want_save = save_clicked;
+                }
+                if let Some(dirty) = dirty_update {
+                    app.set_tab_dirty(tab_id, dirty);
+                }
+                if want_save {
+                    app.save_active_tab();
+                }
             }
         }
         TabKind::Terminal(term_id) => {

@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::types::{
-    ActionContext, ActionEffects, PluginManifest, PluginOrigin, RequestHookInput, RequestPatch,
-    ResponseHookInput, ResponsePatch,
+    ActionContext, ActionEffects, PluginEventOutcome, PluginInfo, PluginLogEntry, PluginManifest,
+    PluginOrigin, PluginUiContext, PluginUiPage, RequestHookInput, RequestPatch, ResponseHookInput,
+    ResponsePatch,
 };
 
 /// Errors returned while loading, compiling, or executing plugins.
@@ -41,6 +42,8 @@ pub struct CompiledPlugin {
     pub has_request_hook: bool,
     pub has_response_hook: bool,
     pub has_action_hook: bool,
+    pub has_render_hook: bool,
+    pub has_event_hook: bool,
 }
 
 /// Callback sink invoked when a plugin calls `fs.log.{info,warn,error}`.
@@ -80,4 +83,28 @@ pub trait PluginRuntime: Send + Sync {
         action_id: &str,
         ctx: &ActionContext,
     ) -> Result<ActionEffects, PluginError>;
+
+    /// Executes `render(ctx)` on the given plugin and returns its validated declarative UI page.
+    fn invoke_render(
+        &self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        info: &PluginInfo,
+        logs: &[PluginLogEntry],
+        ctx: &PluginUiContext,
+    ) -> Result<PluginUiPage, PluginError>;
+
+    /// Executes `onEvent(eventId, payload, ctx)` (when exported) and immediately re-renders
+    /// `render(ctx)` (when exported) in the same worker turn.
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_event(
+        &self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        info: &PluginInfo,
+        logs: &[PluginLogEntry],
+        event_id: &str,
+        payload: &serde_json::Value,
+        ctx: &PluginUiContext,
+    ) -> Result<PluginEventOutcome, PluginError>;
 }

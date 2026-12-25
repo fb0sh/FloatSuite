@@ -1,8 +1,9 @@
 //! Rust-native `globalThis.fs` acceleration API injected into QuickJS contexts:
 //! `fs.crypto`, `fs.encoding`, `fs.compress`, and `fs.log`.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyInit, KeyIvInit, block_padding::Pkcs7};
 use aes::{Aes128, Aes192, Aes256};
@@ -28,6 +29,190 @@ use crate::types::PluginLogLevel;
 const MAX_GZIP_DECOMPRESS_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum size allowed for `fs.crypto.randomBytes` (1 MiB).
 const MAX_RANDOM_BYTES: usize = 1024 * 1024;
+/// Maximum serialized JSON state size per plugin (2 MiB) to prevent unbounded memory growth.
+pub const MAX_PLUGIN_STATE_BYTES: usize = 2 * 1024 * 1024;
+/// Default and hard ceiling for `fs.state.push(key, item, maxItems?)`.
+const DEFAULT_STATE_PUSH_MAX_ITEMS: usize = 200;
+const HARD_STATE_PUSH_MAX_ITEMS: usize = 1000;
+
+/// Callback invoked whenever any plugin mutates `fs.state`.
+pub type StateChangeSink = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
+#[derive(Default)]
+struct PluginStateBucket {
+    entries: HashMap<String, serde_json::Value>,
+    entry_sizes: HashMap<String, usize>,
+    total_bytes: usize,
+    revision: u64,
+}
+
+/// Thread-safe per-plugin JSON state store shared across all QuickJS workers and proxy hooks.
+#[derive(Clone, Default)]
+pub struct PluginStateStore {
+    buckets: Arc<RwLock<HashMap<String, PluginStateBucket>>>,
+    on_change: Arc<RwLock<Option<StateChangeSink>>>,
+}
+
+impl PluginStateStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_change_sink(&self, sink: Option<StateChangeSink>) {
+        let mut guard = self.on_change.write().unwrap_or_else(|e| e.into_inner());
+        *guard = sink;
+    }
+
+    fn notify_change(&self, plugin_id: &str, rev: u64) {
+        let sink = self
+            .on_change
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = sink {
+            cb(plugin_id, rev);
+        }
+    }
+
+    pub fn get(&self, plugin_id: &str, key: &str) -> Option<serde_json::Value> {
+        let guard = self.buckets.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(plugin_id)
+            .and_then(|b| b.entries.get(key))
+            .cloned()
+    }
+
+    pub fn set(
+        &self,
+        plugin_id: &str,
+        key: String,
+        value: serde_json::Value,
+    ) -> std::result::Result<u64, String> {
+        let serialized_len = serde_json::to_vec(&value)
+            .map_err(|e| format!("fs.state.set serialize error: {e}"))?
+            .len();
+        let rev = {
+            let mut guard = self.buckets.write().unwrap_or_else(|e| e.into_inner());
+            let bucket = guard.entry(plugin_id.to_owned()).or_default();
+            let prev_len = bucket.entry_sizes.get(&key).copied().unwrap_or(0);
+            let next_total = bucket
+                .total_bytes
+                .saturating_sub(prev_len)
+                .saturating_add(serialized_len);
+            if next_total > MAX_PLUGIN_STATE_BYTES {
+                return Err(format!(
+                    "fs.state exceeded 2 MiB limit for plugin {plugin_id:?}"
+                ));
+            }
+            bucket.total_bytes = next_total;
+            bucket.entry_sizes.insert(key.clone(), serialized_len);
+            bucket.entries.insert(key, value);
+            bucket.revision = bucket.revision.saturating_add(1);
+            bucket.revision
+        };
+        self.notify_change(plugin_id, rev);
+        Ok(rev)
+    }
+
+    pub fn delete(&self, plugin_id: &str, key: &str) -> bool {
+        let changed_rev = {
+            let mut guard = self.buckets.write().unwrap_or_else(|e| e.into_inner());
+            let Some(bucket) = guard.get_mut(plugin_id) else {
+                return false;
+            };
+            if bucket.entries.remove(key).is_none() {
+                return false;
+            }
+            if let Some(sz) = bucket.entry_sizes.remove(key) {
+                bucket.total_bytes = bucket.total_bytes.saturating_sub(sz);
+            }
+            bucket.revision = bucket.revision.saturating_add(1);
+            bucket.revision
+        };
+        self.notify_change(plugin_id, changed_rev);
+        true
+    }
+
+    pub fn clear_plugin(&self, plugin_id: &str) {
+        let rev = {
+            let mut guard = self.buckets.write().unwrap_or_else(|e| e.into_inner());
+            let bucket = guard.entry(plugin_id.to_owned()).or_default();
+            bucket.entries.clear();
+            bucket.entry_sizes.clear();
+            bucket.total_bytes = 0;
+            bucket.revision = bucket.revision.saturating_add(1);
+            bucket.revision
+        };
+        self.notify_change(plugin_id, rev);
+    }
+
+    pub fn clear_all(&self) {
+        let mut guard = self.buckets.write().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+
+    pub fn keys(&self, plugin_id: &str) -> Vec<String> {
+        let guard = self.buckets.read().unwrap_or_else(|e| e.into_inner());
+        let Some(bucket) = guard.get(plugin_id) else {
+            return Vec::new();
+        };
+        let mut keys: Vec<String> = bucket.entries.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    pub fn push(
+        &self,
+        plugin_id: &str,
+        key: String,
+        item: serde_json::Value,
+        max_items: Option<usize>,
+    ) -> std::result::Result<usize, String> {
+        let cap = max_items
+            .unwrap_or(DEFAULT_STATE_PUSH_MAX_ITEMS)
+            .clamp(1, HARD_STATE_PUSH_MAX_ITEMS);
+        let (len, rev) = {
+            let mut guard = self.buckets.write().unwrap_or_else(|e| e.into_inner());
+            let bucket = guard.entry(plugin_id.to_owned()).or_default();
+            let mut list = match bucket.entries.get(&key) {
+                Some(serde_json::Value::Array(arr)) => arr.clone(),
+                _ => Vec::new(),
+            };
+            list.push(item);
+            if list.len() > cap {
+                let drop_n = list.len() - cap;
+                list.drain(..drop_n);
+            }
+            let new_val = serde_json::Value::Array(list);
+            let serialized_len = serde_json::to_vec(&new_val)
+                .map_err(|e| format!("fs.state.push serialize error: {e}"))?
+                .len();
+            let prev_len = bucket.entry_sizes.get(&key).copied().unwrap_or(0);
+            let next_total = bucket
+                .total_bytes
+                .saturating_sub(prev_len)
+                .saturating_add(serialized_len);
+            if next_total > MAX_PLUGIN_STATE_BYTES {
+                return Err(format!(
+                    "fs.state exceeded 2 MiB limit for plugin {plugin_id:?}"
+                ));
+            }
+            let len = new_val.as_array().map_or(0, Vec::len);
+            bucket.total_bytes = next_total;
+            bucket.entry_sizes.insert(key.clone(), serialized_len);
+            bucket.entries.insert(key, new_val);
+            bucket.revision = bucket.revision.saturating_add(1);
+            (len, bucket.revision)
+        };
+        self.notify_change(plugin_id, rev);
+        Ok(len)
+    }
+
+    pub fn revision(&self, plugin_id: &str) -> u64 {
+        let guard = self.buckets.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(plugin_id).map_or(0, |b| b.revision)
+    }
+}
 
 /// Shared active-plugin ID slot updated before each invocation so `fs.log.*` attributes logs
 /// to the currently executing plugin.
@@ -83,19 +268,134 @@ fn throw_err<'js>(ctx: &Ctx<'js>, msg: impl AsRef<str>) -> Error {
     Exception::throw_message(ctx, msg.as_ref())
 }
 
-/// Installs `globalThis.fs` (`crypto`, `encoding`, `compress`, `log`) on `ctx`.
+/// Installs `globalThis.fs` (`crypto`, `encoding`, `compress`, `log`, `state`) on `ctx`.
 pub(crate) fn install_host_api<'js>(
     ctx: &Ctx<'js>,
     active_plugin: ActivePluginTag,
     log_sink: LogSink,
+    state_store: PluginStateStore,
 ) -> Result<()> {
     let fs_obj = Object::new(ctx.clone())?;
     fs_obj.set("crypto", build_crypto_obj(ctx)?)?;
     fs_obj.set("encoding", build_encoding_obj(ctx)?)?;
     fs_obj.set("compress", build_compress_obj(ctx)?)?;
-    fs_obj.set("log", build_log_obj(ctx, active_plugin, log_sink)?)?;
+    fs_obj.set("log", build_log_obj(ctx, active_plugin.clone(), log_sink)?)?;
+    fs_obj.set("state", build_state_obj(ctx, active_plugin, state_store)?)?;
     ctx.globals().set("fs", fs_obj)?;
     Ok(())
+}
+
+fn js_val_to_json<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<serde_json::Value> {
+    if val.is_undefined() || val.is_null() {
+        return Ok(serde_json::Value::Null);
+    }
+    let Some(s) = ctx.json_stringify(val)? else {
+        return Ok(serde_json::Value::Null);
+    };
+    let text = s.to_string()?;
+    serde_json::from_str(&text).map_err(|e| throw_err(ctx, format!("invalid JSON value: {e}")))
+}
+
+fn json_to_js_val<'js>(ctx: &Ctx<'js>, val: &serde_json::Value) -> Result<Value<'js>> {
+    let text = serde_json::to_string(val)
+        .map_err(|e| throw_err(ctx, format!("serialize state error: {e}")))?;
+    ctx.json_parse(text)
+}
+
+fn build_state_obj<'js>(
+    ctx: &Ctx<'js>,
+    active_plugin: ActivePluginTag,
+    store: PluginStateStore,
+) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+
+    let tag_get = active_plugin.clone();
+    let store_get = store.clone();
+    obj.set(
+        "get",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, key: String, default_val: Opt<Value<'js>>| -> Result<Value<'js>> {
+                let pid = tag_get.get();
+                match store_get.get(&pid, &key) {
+                    Some(v) => json_to_js_val(&ctx, &v),
+                    None => Ok(default_val
+                        .0
+                        .unwrap_or_else(|| Value::new_undefined(ctx.clone()))),
+                }
+            },
+        )?,
+    )?;
+
+    let tag_set = active_plugin.clone();
+    let store_set = store.clone();
+    obj.set(
+        "set",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, key: String, val: Value<'js>| -> Result<()> {
+                let pid = tag_set.get();
+                if val.is_undefined() {
+                    store_set.delete(&pid, &key);
+                    return Ok(());
+                }
+                let json = js_val_to_json(&ctx, val)?;
+                store_set
+                    .set(&pid, key, json)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                Ok(())
+            },
+        )?,
+    )?;
+
+    let tag_del = active_plugin.clone();
+    let store_del = store.clone();
+    obj.set(
+        "delete",
+        Function::new(ctx.clone(), move |key: String| -> bool {
+            store_del.delete(&tag_del.get(), &key)
+        })?,
+    )?;
+
+    let tag_clear = active_plugin.clone();
+    let store_clear = store.clone();
+    obj.set(
+        "clear",
+        Function::new(ctx.clone(), move || {
+            store_clear.clear_plugin(&tag_clear.get());
+        })?,
+    )?;
+
+    let tag_keys = active_plugin.clone();
+    let store_keys = store.clone();
+    obj.set(
+        "keys",
+        Function::new(ctx.clone(), move || -> Vec<String> {
+            store_keys.keys(&tag_keys.get())
+        })?,
+    )?;
+
+    let tag_push = active_plugin;
+    let store_push = store;
+    obj.set(
+        "push",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  key: String,
+                  item: Value<'js>,
+                  max_items: Opt<usize>|
+                  -> Result<usize> {
+                let pid = tag_push.get();
+                let json = js_val_to_json(&ctx, item)?;
+                store_push
+                    .push(&pid, key, json, max_items.0)
+                    .map_err(|e| throw_err(&ctx, e))
+            },
+        )?,
+    )?;
+
+    Ok(obj)
 }
 
 fn build_crypto_obj<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
@@ -657,7 +957,8 @@ mod tests {
         tag.set("crypto-test");
 
         ctx.with(|ctx| {
-            install_host_api(&ctx, tag, sink).expect("install host api");
+            let store = PluginStateStore::new();
+            install_host_api(&ctx, tag, sink, store).expect("install host api");
             let ok: bool = ctx
                 .eval(
                     r#"
@@ -692,6 +993,17 @@ mod tests {
 
                         const gz = fs.compress.gzipCompress("hello gzip ".repeat(20));
                         if (fs.encoding.utf8Decode(fs.compress.gzipDecompress(gz)) !== "hello gzip ".repeat(20)) throw new Error("gzip");
+
+                        // fs.state roundtrip + push cap
+                        if (fs.state.get("missing", 42) !== 42) throw new Error("state default");
+                        fs.state.set("cfg", { enabled: true, tag: "shiro" });
+                        if (fs.state.get("cfg").tag !== "shiro") throw new Error("state set/get");
+                        fs.state.push("hits", { n: 1 }, 2);
+                        fs.state.push("hits", { n: 2 }, 2);
+                        fs.state.push("hits", { n: 3 }, 2);
+                        const hits = fs.state.get("hits");
+                        if (hits.length !== 2 || hits[0].n !== 2 || hits[1].n !== 3) throw new Error("state push cap");
+                        if (!fs.state.delete("cfg")) throw new Error("state delete");
 
                         fs.log.info("all-ok");
                         return true;

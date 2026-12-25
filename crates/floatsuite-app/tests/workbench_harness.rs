@@ -1442,7 +1442,7 @@ fn plugins_tab_creates_template_toggles_and_reloads() {
     // Create built-in template from empty-state CTA
     h.click(
         Role::Button,
-        "创建：API 自动签名助手 (onRequest + 右键)",
+        "创建：API 自动签名助手 (页面 + onRequest + 右键)",
     );
     pump_until(&mut h, Duration::from_secs(3), |h| {
         h.app
@@ -1451,7 +1451,7 @@ fn plugins_tab_creates_template_toggles_and_reloads() {
             .iter()
             .any(|p| p.manifest.id == "api-signer")
     });
-    assert!(dir.path().join(".floatsuite/plugins/api-signer.js").is_file());
+    assert!(dir.path().join(".floatsuite/plugins/api-signer.plugin").is_file());
 
     // Switch back to Plugins tab and disable api-signer via its Switch
     h.click(Role::Button, "Plugins");
@@ -3452,6 +3452,297 @@ fn ai_composer_is_tall_allows_reasoning_without_models_dev_and_enter_sends_while
     assert!(after_usage.from_api);
     let req_sent = recorded.lock().expect("lock")[0].clone();
     assert!(req_sent.contains("\"reasoning_effort\":\"high\""));
+}
+
+#[test]
+fn dot_plugin_dual_mode_renders_interacts_hot_reloads_and_handles_default_and_error_pages() {
+    use floatsuite_app::state::PluginEditMode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plugins_dir = dir.path().join(".floatsuite/plugins");
+    fs::create_dir_all(&plugins_dir).expect("create plugins dir");
+
+    // 1) Interactive `.plugin` with render(ctx), onEvent, and fs.state
+    let interactive_path = plugins_dir.join("jwt-tool.plugin");
+    fs::write(
+        &interactive_path,
+        r#"
+export const manifest = {
+  id: "jwt-tool",
+  name: "JWT 调试台",
+  version: "1.0.0",
+  description: "演示 .plugin 渲染与交互",
+  scopes: [],
+};
+
+export function render(ctx) {
+  const count = fs.state.get("runs") || 0;
+  const items = fs.state.get("items") || [];
+  const note = ctx.values.note || "";
+  const out = ctx.values.out || "";
+  return {
+    title: "JWT 调试台",
+    subtitle: "测试声明式渲染与交互",
+    body: [
+      {
+        type: "grid",
+        cols: 2,
+        children: [
+          { type: "stat", label: "执行次数", value: String(count), tone: "accent" },
+          { type: "stat", label: "记录数", value: String(items.length) },
+        ],
+      },
+      {
+        type: "input",
+        id: "note",
+        label: "输入内容",
+        value: note,
+        placeholder: "输入待编码文本",
+      },
+      {
+        type: "row",
+        gap: 8,
+        children: [
+          { type: "button", id: "encode_now", label: "立即编码", variant: "primary" },
+          { type: "button", id: "open_rep", label: "发往 Repeater", variant: "outline" },
+        ],
+      },
+      ...(out ? [{ type: "code", title: "编码结果", code: out, lang: "text" }] : []),
+      {
+        type: "table",
+        columns: [
+          { key: "raw", title: "原文" },
+          { key: "b64", title: "Base64", mono: true },
+        ],
+        rows: items.map((it, idx) => ({
+          id: String(idx),
+          cells: { raw: it.raw, b64: it.b64 },
+        })),
+        emptyText: "暂无记录",
+      },
+    ],
+  };
+}
+
+export function onEvent(eventId, payload, ctx) {
+  if (eventId === "encode_now") {
+    const raw = ctx.values.note || "empty";
+    const b64 = fs.encoding.base64Encode(fs.encoding.utf8Encode(raw));
+    fs.state.set("runs", (fs.state.get("runs") || 0) + 1);
+    fs.state.push("items", { raw, b64 }, 10);
+    return {
+      setValues: { out: b64 },
+      copy: b64,
+      notify: `已编码: ${b64}`,
+    };
+  }
+  if (eventId === "open_rep") {
+    return {
+      openRepeater: {
+        scheme: "https",
+        host: "jwt.example.test",
+        port: 443,
+        method: "POST",
+        path: "/verify",
+        query: "",
+        headers: [["Host", "jwt.example.test"]],
+        body: ctx.values.out || "",
+        name: "jwt-verify",
+      },
+      notify: "已打开到 Repeater",
+    };
+  }
+}
+"#,
+    )
+    .expect("write interactive plugin");
+
+    // 2) Hook-only `.plugin` without render() -> built-in default overview page
+    let hook_only_path = plugins_dir.join("hook-only.plugin");
+    fs::write(
+        &hook_only_path,
+        r#"
+export const manifest = {
+  id: "hook-only",
+  name: "纯钩子插件",
+  version: "0.1.0",
+  description: "没有导出 render 函数",
+  scopes: ["api.hook.test"],
+};
+export function onRequest(req) {
+  return undefined;
+}
+"#,
+    )
+    .expect("write hook-only plugin");
+
+    // 3) Broken syntax `.plugin` -> error card with [切换到源码修复]
+    let broken_path = plugins_dir.join("broken-ui.plugin");
+    fs::write(&broken_path, "export const manifest = {{{ SYNTAX ERROR")
+        .expect("write broken plugin");
+
+    // 4) Unregistered `.plugin` outside `.floatsuite/plugins/`
+    let outside_path = dir.path().join("scratch.plugin");
+    fs::write(
+        &outside_path,
+        "export const manifest = { id: \"scratch\", name: \"Scratch\" };",
+    )
+    .expect("write outside plugin");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "jwt-tool")
+    });
+    h.frame();
+
+    // Open interactive `.plugin` -> defaults to Render mode and finishes async render
+    h.app.open_path(interactive_path.clone());
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugin_pages
+            .get("jwt-tool")
+            .and_then(|st| st.page.as_ref())
+            .is_some()
+    });
+    h.frame();
+
+    let active_file_id = match h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        Some(floatsuite_app::state::TabKind::File(id)) => id,
+        other => panic!("expected File tab, got {other:?}"),
+    };
+    assert_eq!(
+        h.app.files.get(&active_file_id).map(|f| f.plugin_mode),
+        Some(PluginEditMode::Render)
+    );
+    assert!(h.find(Role::Button, "立即编码").is_some());
+
+    // Pause proxy hooks via header switch; page render + interaction must still work!
+    h.click(Role::Switch, "插件页启停开关 jwt-tool");
+    h.frame();
+    assert!(
+        !h.app
+            .plugins
+            .list
+            .iter()
+            .find(|p| p.manifest.id == "jwt-tool")
+            .expect("jwt-tool")
+            .enabled
+    );
+
+    // Fill declarative input and click primary button -> onEvent runs, mutates fs.state, copies, re-renders
+    h.click(Role::TextInput, "输入内容");
+    h.type_text("FloatSuite");
+    h.frame();
+    h.click(Role::Button, "立即编码");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugin_pages
+            .get("jwt-tool")
+            .and_then(|st| st.values.get("out"))
+            .and_then(|v| v.as_str())
+            == Some("RmxvYXRTdWl0ZQ==")
+    });
+    h.frame();
+    assert_eq!(
+        h.app.plugins.pending_clipboard_text.as_deref(),
+        None,
+        "clipboard side effect is consumed on next frame or written to clipboard"
+    );
+
+    // Dispatch openRepeater action from plugin UI button
+    let repeater_before = h.app.repeaters.len();
+    h.click(Role::Button, "发往 Repeater");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.repeaters.len() == repeater_before + 1
+    });
+
+    // Switch back to jwt-tool tab, toggle to Source mode, edit, save -> hot-reload & re-render
+    h.app.open_path(interactive_path.clone());
+    h.frame();
+    h.click(Role::Button, "插件源码模式");
+    h.frame();
+    assert_eq!(
+        h.app.files.get(&active_file_id).map(|f| f.plugin_mode),
+        Some(PluginEditMode::Source)
+    );
+    if let Some(f) = h.app.files.get_mut(&active_file_id) {
+        f.content = f.content.replace("立即编码", "重新编码 V2");
+        f.dirty = true;
+    }
+    h.frame();
+    h.click(Role::Button, "保存 jwt-tool.plugin");
+    h.click(Role::Button, "插件渲染模式");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Button, "重新编码 V2").is_some()
+    });
+
+    // Hook-only `.plugin` displays built-in overview (no render() required)
+    h.app.open_path(hook_only_path);
+    h.frame();
+    assert!(
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "hook-only" && !p.has_render_hook)
+    );
+    assert!(h.find(Role::Button, "插件渲染模式").is_some());
+
+    // Broken `.plugin` shows error card and [切换到源码修复] switches to Source mode
+    h.app.open_path(broken_path);
+    h.frame();
+    assert!(h.find(Role::Button, "切换到源码修复插件").is_some());
+    h.click(Role::Button, "切换到源码修复插件");
+    h.frame();
+    let broken_file_id = match h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        Some(floatsuite_app::state::TabKind::File(id)) => id,
+        other => panic!("expected File tab, got {other:?}"),
+    };
+    assert_eq!(
+        h.app.files.get(&broken_file_id).map(|f| f.plugin_mode),
+        Some(PluginEditMode::Source)
+    );
+
+    // Unregistered `.plugin` outside plugin directories shows guidance and [切换到源码查看]
+    h.app.open_path(outside_path);
+    h.frame();
+    assert!(h.find(Role::Button, "切换到源码查看").is_some());
+
+    // Plugins management tab exposes both [打开页面] (Render) and [编辑源码] (Source)
+    h.app.open_plugins_tab();
+    h.app.plugins.selected_id = Some("jwt-tool".to_owned());
+    h.frame();
+    h.click(Role::Button, "编辑源码");
+    h.frame();
+    assert_eq!(
+        h.app.files.get(&active_file_id).map(|f| f.plugin_mode),
+        Some(PluginEditMode::Source)
+    );
+    h.app.open_plugins_tab();
+    h.frame();
+    h.click(Role::Button, "打开页面");
+    h.frame();
+    assert_eq!(
+        h.app.files.get(&active_file_id).map(|f| f.plugin_mode),
+        Some(PluginEditMode::Render)
+    );
 }
 
 

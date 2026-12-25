@@ -13,12 +13,13 @@ use rquickjs::{
     Runtime, Value,
 };
 
-use crate::host_api::{ActivePluginTag, install_host_api, value_to_bytes};
+use crate::host_api::{ActivePluginTag, PluginStateStore, install_host_api, value_to_bytes};
 use crate::runtime::{CompiledPlugin, LogSink, PluginError};
 use crate::types::{
     ActionContext, ActionEffects, ActionFileData, ActionRequestData, ActionResponseData,
     ActionTarget, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY, HARD_MAX_BODY_BYTES, HeaderEdit,
-    NewRepeaterSpec, PluginActionSpec, PluginManifest, PluginOrigin, RepeaterMutation,
+    NewRepeaterSpec, PluginActionSpec, PluginEventOutcome, PluginInfo, PluginLogEntry,
+    PluginLogLevel, PluginManifest, PluginOrigin, PluginUiContext, PluginUiPage, RepeaterMutation,
     RequestHookInput, RequestMutation, RequestPatch, ResponseHookInput, ResponsePatch,
     SaveFileSpec, combine_path_and_query, format_request_url,
 };
@@ -33,6 +34,8 @@ pub(crate) const PROXY_HOOK_TIMEOUT_MS: u64 = 200;
 pub(crate) const ACTION_TIMEOUT_MS: u64 = 5_000;
 /// Maximum execution time for initial module load / manifest inspection.
 const LOAD_TIMEOUT_MS: u64 = 500;
+/// Maximum execution time for `render(ctx)` and `onEvent(...)` UI calls.
+pub(crate) const UI_HOOK_TIMEOUT_MS: u64 = 200;
 
 type BodyOverrideSlot = Arc<std::sync::Mutex<Option<Vec<u8>>>>;
 
@@ -59,7 +62,10 @@ impl Drop for WorkerVm {
 }
 
 impl WorkerVm {
-    pub(crate) fn new(log_sink: LogSink) -> Result<Self, PluginError> {
+    pub(crate) fn new(
+        log_sink: LogSink,
+        state_store: PluginStateStore,
+    ) -> Result<Self, PluginError> {
         let runtime = Runtime::new().map_err(|e| PluginError::Runtime(e.to_string()))?;
         runtime.set_memory_limit(VM_MEMORY_LIMIT_BYTES);
         runtime.set_max_stack_size(VM_STACK_LIMIT_BYTES);
@@ -88,7 +94,7 @@ impl WorkerVm {
         let active_plugin = ActivePluginTag::default();
         let tag_clone = active_plugin.clone();
         context
-            .with(|ctx| install_host_api(&ctx, tag_clone, log_sink))
+            .with(|ctx| install_host_api(&ctx, tag_clone, log_sink, state_store))
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
 
         Ok(Self {
@@ -104,7 +110,12 @@ impl WorkerVm {
     }
 
     /// Resets the cached module namespaces when the registry generation advances.
-    fn sync_generation(&mut self, generation: u64, log_sink: &LogSink) -> Result<(), PluginError> {
+    fn sync_generation(
+        &mut self,
+        generation: u64,
+        log_sink: &LogSink,
+        state_store: &PluginStateStore,
+    ) -> Result<(), PluginError> {
         if self.generation == generation {
             return Ok(());
         }
@@ -113,8 +124,9 @@ impl WorkerVm {
             Context::full(&self.runtime).map_err(|e| PluginError::Runtime(e.to_string()))?;
         let tag_clone = self.active_plugin.clone();
         let sink_clone = Arc::clone(log_sink);
+        let state_clone = state_store.clone();
         new_ctx
-            .with(|ctx| install_host_api(&ctx, tag_clone, sink_clone))
+            .with(|ctx| install_host_api(&ctx, tag_clone, sink_clone, state_clone))
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
         self.context = new_ctx;
         self.generation = generation;
@@ -177,8 +189,9 @@ impl WorkerVm {
         plugin: &CompiledPlugin,
         input: &RequestHookInput,
         log_sink: &LogSink,
+        state_store: &PluginStateStore,
     ) -> Result<RequestPatch, PluginError> {
-        self.sync_generation(generation, log_sink)?;
+        self.sync_generation(generation, log_sink, state_store)?;
         self.ensure_module_loaded(plugin)?;
         let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
@@ -234,8 +247,9 @@ impl WorkerVm {
         plugin: &CompiledPlugin,
         input: &ResponseHookInput,
         log_sink: &LogSink,
+        state_store: &PluginStateStore,
     ) -> Result<ResponsePatch, PluginError> {
-        self.sync_generation(generation, log_sink)?;
+        self.sync_generation(generation, log_sink, state_store)?;
         self.ensure_module_loaded(plugin)?;
         let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
@@ -303,8 +317,9 @@ impl WorkerVm {
         action_id: &str,
         action_ctx: &ActionContext,
         log_sink: &LogSink,
+        state_store: &PluginStateStore,
     ) -> Result<ActionEffects, PluginError> {
-        self.sync_generation(generation, log_sink)?;
+        self.sync_generation(generation, log_sink, state_store)?;
         self.ensure_module_loaded(plugin)?;
         let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
@@ -346,6 +361,217 @@ impl WorkerVm {
             Err(err) => Err(PluginError::Runtime(err)),
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn invoke_render(
+        &mut self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        info: &PluginInfo,
+        logs: &[PluginLogEntry],
+        ui_ctx: &PluginUiContext,
+        log_sink: &LogSink,
+        state_store: &PluginStateStore,
+    ) -> Result<PluginUiPage, PluginError> {
+        self.sync_generation(generation, log_sink, state_store)?;
+        self.ensure_module_loaded(plugin)?;
+        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+            return Err(PluginError::NotFound(plugin.manifest.id.clone()));
+        };
+
+        self.active_plugin.set(&plugin.manifest.id);
+        self.arm_timeout(UI_HOOK_TIMEOUT_MS);
+        let res = self.context.with(|ctx| {
+            let ns = ns_handle
+                .clone()
+                .restore(&ctx)
+                .map_err(|e| e.to_string())?;
+            call_render_on_ns(&ctx, &ns, info, logs, ui_ctx)
+        });
+        let hit_timeout = self.timed_out.load(Ordering::Acquire);
+        self.clear_timeout();
+
+        match res {
+            Ok(page) => Ok(page),
+            Err(_) if hit_timeout => Err(PluginError::Timeout(UI_HOOK_TIMEOUT_MS)),
+            Err(err) => Err(PluginError::Runtime(err)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn invoke_event(
+        &mut self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        info: &PluginInfo,
+        logs: &[PluginLogEntry],
+        event_id: &str,
+        payload: &serde_json::Value,
+        ui_ctx: &PluginUiContext,
+        log_sink: &LogSink,
+        state_store: &PluginStateStore,
+    ) -> Result<PluginEventOutcome, PluginError> {
+        self.sync_generation(generation, log_sink, state_store)?;
+        self.ensure_module_loaded(plugin)?;
+        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+            return Err(PluginError::NotFound(plugin.manifest.id.clone()));
+        };
+
+        self.active_plugin.set(&plugin.manifest.id);
+        self.arm_timeout(UI_HOOK_TIMEOUT_MS);
+        let res = self.context.with(|ctx| {
+            let ns = ns_handle
+                .clone()
+                .restore(&ctx)
+                .map_err(|e| e.to_string())?;
+            let mut effects = ActionEffects::default();
+            let mut set_values = HashMap::<String, serde_json::Value>::new();
+            let mut next_ui_ctx = ui_ctx.clone();
+
+            if plugin.has_event_hook {
+                let func: Function = ns
+                    .get("onEvent")
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&e))?;
+                let js_payload = serde_json::to_string(payload)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| {
+                        ctx.json_parse(s)
+                            .catch(&ctx)
+                            .map_err(|e| format_caught(&e))
+                    })?;
+                let js_ctx = build_js_ui_context(&ctx, info, logs, &next_ui_ctx)
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&e))?;
+                let ret: Value = func
+                    .call((event_id.to_string(), js_payload, js_ctx))
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&e))?;
+                if let Some(obj) = ret.as_object() {
+                    if let Ok(sv) = obj.get::<_, Value>("setValues")
+                        && !sv.is_undefined()
+                        && !sv.is_null()
+                        && let Some(json_str) = ctx
+                            .json_stringify(sv)
+                            .catch(&ctx)
+                            .map_err(|e| format_caught(&e))?
+                        && let Ok(text) = json_str.to_string()
+                        && let Ok(map) =
+                            serde_json::from_str::<HashMap<String, serde_json::Value>>(&text)
+                    {
+                        for (k, v) in map {
+                            next_ui_ctx.values.insert(k.clone(), v.clone());
+                            set_values.insert(k, v);
+                        }
+                    }
+                    let mut parsed = parse_action_effects(&ctx, ret, None, None)
+                        .catch(&ctx)
+                        .map_err(|e| format_caught(&e))?;
+                    parsed.replace_repeater = None;
+                    effects = parsed;
+                }
+            }
+
+            let page = if plugin.has_render_hook {
+                Some(call_render_on_ns(&ctx, &ns, info, logs, &next_ui_ctx)?)
+            } else {
+                None
+            };
+
+            Ok::<PluginEventOutcome, String>(PluginEventOutcome {
+                effects,
+                set_values,
+                page,
+            })
+        });
+        let hit_timeout = self.timed_out.load(Ordering::Acquire);
+        self.clear_timeout();
+
+        match res {
+            Ok(outcome) => Ok(outcome),
+            Err(_) if hit_timeout => Err(PluginError::Timeout(UI_HOOK_TIMEOUT_MS)),
+            Err(err) => Err(PluginError::Runtime(err)),
+        }
+    }
+}
+
+fn build_js_ui_context<'js>(
+    ctx: &Ctx<'js>,
+    info: &PluginInfo,
+    logs: &[PluginLogEntry],
+    ui_ctx: &PluginUiContext,
+) -> rquickjs::Result<Value<'js>> {
+    let avg_us = info.total_us.checked_div(info.hits).unwrap_or(0);
+    let recent_logs: Vec<serde_json::Value> = logs
+        .iter()
+        .rev()
+        .take(50)
+        .map(|entry| {
+            let level = match entry.level {
+                PluginLogLevel::Info => "info",
+                PluginLogLevel::Warn => "warn",
+                PluginLogLevel::Error => "error",
+            };
+            serde_json::json!({
+                "timestampMs": entry.timestamp_ms,
+                "level": level,
+                "message": entry.message,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "plugin": {
+            "id": info.manifest.id,
+            "name": info.manifest.name,
+            "version": info.manifest.version,
+            "description": info.manifest.description,
+            "enabled": info.enabled,
+            "hits": info.hits,
+            "avgUs": avg_us,
+            "lastError": info.last_error,
+        },
+        "values": ui_ctx.values,
+        "logs": recent_logs,
+        "workspace": ui_ctx.workspace_name.as_ref().map(|n| serde_json::json!({ "name": n })),
+    });
+    let text = serde_json::to_string(&payload)
+        .map_err(|e| rquickjs::Exception::throw_message(ctx, &e.to_string()))?;
+    ctx.json_parse(text)
+}
+
+fn call_render_on_ns<'js>(
+    ctx: &Ctx<'js>,
+    ns: &Object<'js>,
+    info: &PluginInfo,
+    logs: &[PluginLogEntry],
+    ui_ctx: &PluginUiContext,
+) -> Result<PluginUiPage, String> {
+    let func: Function = ns
+        .get("render")
+        .catch(ctx)
+        .map_err(|e| format_caught(&e))?;
+    let js_ctx = build_js_ui_context(ctx, info, logs, ui_ctx)
+        .catch(ctx)
+        .map_err(|e| format_caught(&e))?;
+    let ret: Value = func
+        .call((js_ctx,))
+        .catch(ctx)
+        .map_err(|e| format_caught(&e))?;
+    if ret.is_undefined() || ret.is_null() {
+        return Ok(PluginUiPage::default());
+    }
+    let Some(json_str) = ctx
+        .json_stringify(ret)
+        .catch(ctx)
+        .map_err(|e| format_caught(&e))?
+    else {
+        return Err("render(ctx) 返回值无法序列化为 JSON".to_owned());
+    };
+    let text = json_str.to_string().map_err(|e| e.to_string())?;
+    let page: PluginUiPage = serde_json::from_str(&text)
+        .map_err(|e| format!("解析 render(ctx) 页面结构失败: {e}"))?;
+    page.validate()?;
+    Ok(page)
 }
 
 /// Validates and inspects a single ESM plugin file inside an isolated short-lived VM.
@@ -354,6 +580,7 @@ pub(crate) fn inspect_esm_plugin(
     origin: PluginOrigin,
     source: String,
     log_sink: LogSink,
+    state_store: PluginStateStore,
 ) -> Result<CompiledPlugin, PluginError> {
     let runtime = Runtime::new().map_err(|e| PluginError::Compile(e.to_string()))?;
     runtime.set_memory_limit(VM_MEMORY_LIMIT_BYTES);
@@ -381,7 +608,7 @@ pub(crate) fn inspect_esm_plugin(
     active_tag.set(&default_id);
 
     let inspect_res = context.with(|ctx| {
-        install_host_api(&ctx, active_tag, log_sink)
+        install_host_api(&ctx, active_tag, log_sink, state_store)
             .catch(&ctx)
             .map_err(|e| PluginError::Compile(format_caught(&e)))?;
         let module_name = path.display().to_string();
@@ -412,12 +639,16 @@ pub(crate) fn inspect_esm_plugin(
         let has_request_hook = is_exported_function(&ns, "onRequest");
         let has_response_hook = is_exported_function(&ns, "onResponse");
         let has_action_hook = is_exported_function(&ns, "onAction");
+        let has_render_hook = is_exported_function(&ns, "render");
+        let has_event_hook = is_exported_function(&ns, "onEvent");
 
-        Ok::<(PluginManifest, bool, bool, bool), PluginError>((
+        Ok::<(PluginManifest, bool, bool, bool, bool, bool), PluginError>((
             manifest,
             has_request_hook,
             has_response_hook,
             has_action_hook,
+            has_render_hook,
+            has_event_hook,
         ))
     });
 
@@ -425,7 +656,14 @@ pub(crate) fn inspect_esm_plugin(
         return Err(PluginError::Timeout(LOAD_TIMEOUT_MS));
     }
 
-    let (manifest, has_request_hook, has_response_hook, has_action_hook) = inspect_res?;
+    let (
+        manifest,
+        has_request_hook,
+        has_response_hook,
+        has_action_hook,
+        has_render_hook,
+        has_event_hook,
+    ) = inspect_res?;
     Ok(CompiledPlugin {
         manifest,
         origin,
@@ -434,6 +672,8 @@ pub(crate) fn inspect_esm_plugin(
         has_request_hook,
         has_response_hook,
         has_action_hook,
+        has_render_hook,
+        has_event_hook,
     })
 }
 
@@ -1301,6 +1541,7 @@ mod tests {
     #[test]
     fn header_patch_and_full_req_mutation_both_preserve_and_delete() {
         let sink = noop_sink();
+        let store = PluginStateStore::new();
         let patch_plugin = inspect_esm_plugin(
             PathBuf::from("patch.js"),
             PluginOrigin::Workspace,
@@ -1315,6 +1556,7 @@ mod tests {
             "#
             .to_string(),
             Arc::clone(&sink),
+            store.clone(),
         )
         .expect("inspect patch");
 
@@ -1333,6 +1575,7 @@ mod tests {
             "#
             .to_string(),
             Arc::clone(&sink),
+            store.clone(),
         )
         .expect("inspect full");
 
@@ -1347,14 +1590,15 @@ mod tests {
             "#
             .to_string(),
             Arc::clone(&sink),
+            store.clone(),
         )
         .expect("inspect spread");
 
-        let mut vm = WorkerVm::new(Arc::clone(&sink)).expect("vm");
+        let mut vm = WorkerVm::new(Arc::clone(&sink), store.clone()).expect("vm");
         let input = sample_req_input();
 
         let p1 = vm
-            .invoke_request(1, &patch_plugin, &input, &sink)
+            .invoke_request(1, &patch_plugin, &input, &sink, &store)
             .expect("invoke patch");
         match p1 {
             RequestPatch::Modify(m) => {
@@ -1367,7 +1611,7 @@ mod tests {
         }
 
         let p2 = vm
-            .invoke_request(1, &full_plugin, &input, &sink)
+            .invoke_request(1, &full_plugin, &input, &sink, &store)
             .expect("invoke full");
         match p2 {
             RequestPatch::Modify(m) => {
@@ -1386,7 +1630,7 @@ mod tests {
         }
 
         let p3 = vm
-            .invoke_request(1, &spread_plugin, &input, &sink)
+            .invoke_request(1, &spread_plugin, &input, &sink, &store)
             .expect("invoke spread");
         match p3 {
             RequestPatch::Modify(m) => {
@@ -1399,6 +1643,7 @@ mod tests {
     #[test]
     fn infinite_loop_trips_timeout_and_recovers_worker() {
         let sink = noop_sink();
+        let store = PluginStateStore::new();
         let looper = inspect_esm_plugin(
             PathBuf::from("loop.js"),
             PluginOrigin::Workspace,
@@ -1410,6 +1655,7 @@ mod tests {
             "#
             .to_string(),
             Arc::clone(&sink),
+            store.clone(),
         )
         .expect("inspect looper");
 
@@ -1424,20 +1670,21 @@ mod tests {
             "#
             .to_string(),
             Arc::clone(&sink),
+            store.clone(),
         )
         .expect("inspect good");
 
-        let mut vm = WorkerVm::new(Arc::clone(&sink)).expect("vm");
+        let mut vm = WorkerVm::new(Arc::clone(&sink), store.clone()).expect("vm");
         let input = sample_req_input();
 
         let err = vm
-            .invoke_request(1, &looper, &input, &sink)
+            .invoke_request(1, &looper, &input, &sink, &store)
             .expect_err("must timeout");
         assert!(matches!(err, PluginError::Timeout(_)));
 
         // Same worker remains completely healthy for subsequent calls!
         let ok = vm
-            .invoke_request(1, &good, &input, &sink)
+            .invoke_request(1, &good, &input, &sink, &store)
             .expect("subsequent call succeeds");
         assert!(matches!(ok, RequestPatch::Modify(_)));
     }

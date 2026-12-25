@@ -494,8 +494,9 @@ impl Workspace {
         Ok(())
     }
 
-    /// Writes a single-file AI-generated plugin into `<root>/.floatsuite/plugins/`, sanitizing
-    /// the file name and avoiding overwrites (`name-2.js`, `name-3.js`, ...).
+    /// Writes a single-file plugin into `<root>/.floatsuite/plugins/`, preserving `.plugin` or
+    /// `.js` extension (defaulting extensionless names to `.plugin`), sanitizing the file name,
+    /// and avoiding overwrites (`name-2.plugin`, `name-3.plugin`, ...).
     pub fn write_workspace_plugin(
         &self,
         file_name: &str,
@@ -504,11 +505,20 @@ impl Workspace {
         let raw = Path::new(file_name.trim())
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("ai-plugin.js");
-        let stem_raw = raw
+            .unwrap_or("ai-plugin.plugin");
+        let (stem_raw, ext) = if let Some(s) = raw
+            .strip_suffix(".plugin")
+            .or_else(|| raw.strip_suffix(".PLUGIN"))
+        {
+            (s, "plugin")
+        } else if let Some(s) = raw
             .strip_suffix(".js")
             .or_else(|| raw.strip_suffix(".JS"))
-            .unwrap_or(raw);
+        {
+            (s, "js")
+        } else {
+            (raw, "plugin")
+        };
         let stem: String = stem_raw
             .chars()
             .map(|c| {
@@ -524,10 +534,10 @@ impl Workspace {
         let stem = if stem.is_empty() { "ai-plugin" } else { stem };
         let dir = self.plugins_dir();
         fs::create_dir_all(&dir)?;
-        let mut dest = dir.join(format!("{stem}.js"));
+        let mut dest = dir.join(format!("{stem}.{ext}"));
         if dest.exists() {
             for idx in 2u32..=1000 {
-                let candidate = dir.join(format!("{stem}-{idx}.js"));
+                let candidate = dir.join(format!("{stem}-{idx}.{ext}"));
                 if !candidate.exists() {
                     dest = candidate;
                     break;

@@ -15,6 +15,7 @@ pub mod scope;
 pub mod templates;
 pub mod types;
 
+pub use host_api::{MAX_PLUGIN_STATE_BYTES, PluginStateStore, StateChangeSink};
 pub use manager::{PluginManager, apply_header_edit};
 pub use pool::QuickJsWorkerPool;
 pub use runtime::{CompiledPlugin, LogSink, PluginError, PluginRuntime};
@@ -23,8 +24,12 @@ pub use templates::{BUILTIN_TEMPLATES, PluginTemplate};
 pub use types::{
     ActionContext, ActionEffects, ActionFileData, ActionRequestData, ActionResponseData,
     ActionTarget, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY, HARD_MAX_BODY_BYTES, HeaderEdit,
-    NewRepeaterSpec, PluginActionSpec, PluginInfo, PluginLogEntry, PluginLogLevel, PluginManifest,
-    PluginOrigin, PluginStatus, ReloadReport, RepeaterMutation, RequestHookInput, RequestHookMeta,
-    RequestMutation, RequestPatch, ResponseHookInput, ResponseHookMeta, ResponsePatch,
-    SaveFileSpec, combine_path_and_query, format_request_url, resolve_updated_target,
+    MAX_PLUGIN_TABLE_ROWS, MAX_PLUGIN_UI_DEPTH, MAX_PLUGIN_UI_NODES, NewRepeaterSpec,
+    PluginActionSpec, PluginEventOutcome, PluginInfo, PluginLogEntry, PluginLogLevel,
+    PluginManifest, PluginOrigin, PluginStatus, PluginUiButtonVariant, PluginUiContext,
+    PluginUiJustify, PluginUiKvItem, PluginUiNode, PluginUiOption, PluginUiPage,
+    PluginUiRowAction, PluginUiTableColumn, PluginUiTableRow, PluginUiTone, ReloadReport,
+    RepeaterMutation, RequestHookInput, RequestHookMeta, RequestMutation, RequestPatch,
+    ResponseHookInput, ResponseHookMeta, ResponsePatch, SaveFileSpec, combine_path_and_query,
+    format_request_url, resolve_updated_target,
 };

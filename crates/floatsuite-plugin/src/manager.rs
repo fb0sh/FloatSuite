@@ -7,14 +7,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::host_api::{PluginStateStore, StateChangeSink};
 use crate::pool::QuickJsWorkerPool;
 use crate::runtime::{CompiledPlugin, LogSink, PluginError, PluginRuntime};
 use crate::scope::ScopeMatcher;
 use crate::types::{
     ActionContext, ActionEffects, ActionTarget, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY,
-    HeaderEdit, PluginActionSpec, PluginInfo, PluginLogEntry, PluginLogLevel, PluginManifest,
-    PluginOrigin, PluginStatus, ReloadReport, RequestHookInput, RequestHookMeta, RequestMutation,
-    RequestPatch, ResponseHookInput, ResponseHookMeta, ResponsePatch, resolve_updated_target,
+    HeaderEdit, PluginActionSpec, PluginEventOutcome, PluginInfo, PluginLogEntry, PluginLogLevel,
+    PluginManifest, PluginOrigin, PluginStatus, PluginUiContext, PluginUiPage, ReloadReport,
+    RequestHookInput, RequestHookMeta, RequestMutation, RequestPatch, ResponseHookInput,
+    ResponseHookMeta, ResponsePatch, resolve_updated_target,
 };
 
 const MAX_LOGS_PER_PLUGIN: usize = 200;
@@ -63,6 +65,7 @@ pub struct PluginManager {
     has_response_hooks: AtomicBool,
     generation_seq: AtomicU64,
     logs: Arc<Mutex<HashMap<String, VecDeque<PluginLogEntry>>>>,
+    state_store: PluginStateStore,
     last_fingerprint: Mutex<Vec<(PathBuf, u64, u64)>>,
 }
 
@@ -75,8 +78,10 @@ impl PluginManager {
         let sink: LogSink = Arc::new(move |plugin_id, level, message| {
             push_log(&logs_ref, plugin_id, level, message);
         });
-        let runtime: Arc<dyn PluginRuntime> = Arc::new(QuickJsWorkerPool::new(None, sink));
-        Self::with_runtime(global_dir, runtime, logs)
+        let state_store = PluginStateStore::new();
+        let runtime: Arc<dyn PluginRuntime> =
+            Arc::new(QuickJsWorkerPool::new(None, sink, state_store.clone()));
+        Self::with_runtime(global_dir, runtime, logs, state_store)
     }
 
     /// Creates a `PluginManager` with a custom [`PluginRuntime`] (useful for tests or future WASM).
@@ -84,6 +89,7 @@ impl PluginManager {
         global_dir: PathBuf,
         runtime: Arc<dyn PluginRuntime>,
         logs: Arc<Mutex<HashMap<String, VecDeque<PluginLogEntry>>>>,
+        state_store: PluginStateStore,
     ) -> Self {
         Self {
             global_dir,
@@ -98,8 +104,29 @@ impl PluginManager {
             has_response_hooks: AtomicBool::new(false),
             generation_seq: AtomicU64::new(0),
             logs,
+            state_store,
             last_fingerprint: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Installs a callback notified whenever any plugin mutates `fs.state`.
+    pub fn set_state_change_sink(&self, sink: Option<StateChangeSink>) {
+        self.state_store.set_change_sink(sink);
+    }
+
+    /// Clears `fs.state` for one plugin.
+    pub fn clear_plugin_state(&self, plugin_id: &str) {
+        self.state_store.clear_plugin(plugin_id);
+    }
+
+    /// Clears `fs.state` for all plugins (called on workspace switch/close).
+    pub fn clear_all_plugin_states(&self) {
+        self.state_store.clear_all();
+    }
+
+    /// Returns the current `fs.state` revision counter for `plugin_id`.
+    pub fn plugin_state_revision(&self, plugin_id: &str) -> u64 {
+        self.state_store.revision(plugin_id)
     }
 
     /// Returns the global plugin directory (`~/.floatsuite/plugins`).
@@ -575,25 +602,85 @@ impl PluginManager {
         }
     }
 
+    /// Executes `render(ctx)` for a loaded plugin (works even while proxy hooks are disabled).
+    /// Returns `Ok(None)` when the plugin does not export `render`.
+    pub fn render_plugin(
+        &self,
+        plugin_id: &str,
+        ctx: PluginUiContext,
+    ) -> Result<Option<PluginUiPage>, String> {
+        let reg = self.snapshot();
+        let Some(p) = reg.plugins.iter().find(|p| p.manifest.id == plugin_id) else {
+            return Err(format!("未找到插件: {plugin_id}"));
+        };
+        let Some(compiled) = &p.compiled else {
+            return Err(match &p.status {
+                PluginStatus::Error(msg) => msg.clone(),
+                PluginStatus::Loaded => format!("插件未加载: {}", p.manifest.name),
+            });
+        };
+        if !compiled.has_render_hook {
+            return Ok(None);
+        }
+        let info = plugin_info_from_registered(p);
+        let logs = self.logs_for_plugin(plugin_id);
+        match self
+            .runtime
+            .invoke_render(reg.generation, compiled, &info, &logs, &ctx)
+        {
+            Ok(page) => Ok(Some(page)),
+            Err(err) => {
+                let msg = format!("render() error: {err}");
+                if let Ok(mut g) = p.metrics.last_error.lock() {
+                    *g = Some(msg.clone());
+                }
+                push_log(&self.logs, &p.manifest.id, PluginLogLevel::Error, msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Executes `onEvent(eventId, payload, ctx)` (when exported) and re-renders `render(ctx)` in
+    /// the same worker turn. Works even when proxy traffic hooks are paused (`enabled == false`).
+    pub fn dispatch_plugin_event(
+        &self,
+        plugin_id: &str,
+        event_id: &str,
+        payload: serde_json::Value,
+        ctx: PluginUiContext,
+    ) -> Result<PluginEventOutcome, String> {
+        let reg = self.snapshot();
+        let Some(p) = reg.plugins.iter().find(|p| p.manifest.id == plugin_id) else {
+            return Err(format!("未找到插件: {plugin_id}"));
+        };
+        let Some(compiled) = &p.compiled else {
+            return Err(match &p.status {
+                PluginStatus::Error(msg) => msg.clone(),
+                PluginStatus::Loaded => format!("插件未加载: {}", p.manifest.name),
+            });
+        };
+        let info = plugin_info_from_registered(p);
+        let logs = self.logs_for_plugin(plugin_id);
+        match self
+            .runtime
+            .invoke_event(reg.generation, compiled, &info, &logs, event_id, &payload, &ctx)
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                let msg = format!("onEvent({event_id}) error: {err}");
+                if let Ok(mut g) = p.metrics.last_error.lock() {
+                    *g = Some(msg.clone());
+                }
+                push_log(&self.logs, &p.manifest.id, PluginLogLevel::Error, msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
     /// Returns UI snapshot of all discovered plugins.
     pub fn list_plugins(&self) -> Vec<PluginInfo> {
         let reg = self.snapshot();
-        reg.plugins
-            .iter()
-            .map(|p| PluginInfo {
-                manifest: p.manifest.clone(),
-                origin: p.origin,
-                path: p.path.clone(),
-                enabled: p.enabled,
-                status: p.status.clone(),
-                has_request_hook: p.compiled.as_ref().is_some_and(|c| c.has_request_hook),
-                has_response_hook: p.compiled.as_ref().is_some_and(|c| c.has_response_hook),
-                has_action_hook: p.compiled.as_ref().is_some_and(|c| c.has_action_hook),
-                hits: p.metrics.hits.load(Ordering::Relaxed),
-                total_us: p.metrics.total_us.load(Ordering::Relaxed),
-                last_error: p.metrics.last_error.lock().ok().and_then(|g| g.clone()),
-            })
-            .collect()
+        reg.plugins.iter().map(plugin_info_from_registered).collect()
     }
 
     /// Returns `(plugin_id, plugin_name, action_spec)` for all enabled loaded plugins supporting `target`.
@@ -697,6 +784,24 @@ fn header_value_ci(headers: &[(String, String)], name: &str) -> Option<String> {
         .map(|(_, v)| v.clone())
 }
 
+fn plugin_info_from_registered(p: &RegisteredPlugin) -> PluginInfo {
+    PluginInfo {
+        manifest: p.manifest.clone(),
+        origin: p.origin,
+        path: p.path.clone(),
+        enabled: p.enabled,
+        status: p.status.clone(),
+        has_request_hook: p.compiled.as_ref().is_some_and(|c| c.has_request_hook),
+        has_response_hook: p.compiled.as_ref().is_some_and(|c| c.has_response_hook),
+        has_action_hook: p.compiled.as_ref().is_some_and(|c| c.has_action_hook),
+        has_render_hook: p.compiled.as_ref().is_some_and(|c| c.has_render_hook),
+        has_event_hook: p.compiled.as_ref().is_some_and(|c| c.has_event_hook),
+        hits: p.metrics.hits.load(Ordering::Relaxed),
+        total_us: p.metrics.total_us.load(Ordering::Relaxed),
+        last_error: p.metrics.last_error.lock().ok().and_then(|g| g.clone()),
+    }
+}
+
 fn collect_js_files(dir: &Path, origin: PluginOrigin, out: &mut Vec<(PathBuf, PluginOrigin)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -708,10 +813,21 @@ fn collect_js_files(dir: &Path, origin: PluginOrigin, out: &mut Vec<(PathBuf, Pl
             p.is_file()
                 && p.extension()
                     .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("js"))
+                    .is_some_and(|e| e.eq_ignore_ascii_case("js") || e.eq_ignore_ascii_case("plugin"))
         })
         .collect();
-    paths.sort();
+    // Sort `.js` before `.plugin` so within the same origin `.plugin` overrides `.js` on ID collision.
+    paths.sort_by(|a, b| {
+        let a_is_plugin = a
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("plugin"));
+        let b_is_plugin = b
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("plugin"));
+        a_is_plugin.cmp(&b_is_plugin).then_with(|| a.cmp(b))
+    });
     for p in paths {
         out.push((p, origin));
     }
@@ -925,5 +1041,154 @@ mod tests {
             .expect("run template action");
         let rep = effects.open_repeater.expect("openRepeater");
         assert_eq!(rep.body, b"Hello FloatSuite");
+
+        // Verify both built-in `.plugin` templates render and handle interactive events cleanly.
+        let signer_page = mgr
+            .render_plugin("api-signer", PluginUiContext::default())
+            .expect("render api-signer")
+            .expect("api-signer page");
+        assert_eq!(signer_page.title.as_deref(), Some("API 自动签名助手"));
+        assert!(!signer_page.body.is_empty());
+
+        let sign_outcome = mgr
+            .dispatch_plugin_event(
+                "api-signer",
+                "test_sign",
+                serde_json::Value::Null,
+                PluginUiContext::default(),
+            )
+            .expect("dispatch test_sign");
+        assert!(sign_outcome.set_values.contains_key("result"));
+        assert!(sign_outcome.page.is_some());
+
+        let mut dec_ctx = PluginUiContext::default();
+        dec_ctx.values.insert("tab".to_owned(), serde_json::json!("decoder"));
+        dec_ctx
+            .values
+            .insert("codec_in".to_owned(), serde_json::json!("SGVsbG8="));
+        let dec_outcome = mgr
+            .dispatch_plugin_event(
+                "secret-scanner-decoder",
+                "b64_decode",
+                serde_json::Value::Null,
+                dec_ctx,
+            )
+            .expect("dispatch b64_decode");
+        assert_eq!(
+            dec_outcome
+                .set_values
+                .get("codec_out")
+                .and_then(|v| v.as_str()),
+            Some("Hello")
+        );
+        assert!(dec_outcome.page.is_some());
+    }
+
+    #[test]
+    fn dot_plugin_overrides_js_and_shares_fs_state_between_hooks_render_and_events() {
+        let ws = tempfile::tempdir().expect("ws");
+        let global = tempfile::tempdir().expect("global");
+
+        // Same id in `.js` and `.plugin`: `.plugin` must take precedence in same origin.
+        fs::write(
+            ws.path().join("demo.js"),
+            r#"export const manifest = { id: "demo", name: "Old JS", scopes: ["*"] };"#,
+        )
+        .expect("write old js");
+        fs::write(
+            ws.path().join("demo.plugin"),
+            r#"
+            export const manifest = { id: "demo", name: "New Plugin", scopes: ["*"] };
+            export function onResponse(req, resp) {
+                fs.state.push("hits", { host: req.host, status: resp.status }, 10);
+            }
+            export function render(ctx) {
+                const hits = fs.state.get("hits", []);
+                const filter = ctx.values.filter || "";
+                return {
+                    title: "Demo Page",
+                    body: [
+                        { type: "stat", label: "Hits", value: String(hits.length) },
+                        { type: "text", text: "filter=" + filter },
+                    ],
+                };
+            }
+            export function onEvent(eventId, payload, ctx) {
+                if (eventId === "reset") {
+                    fs.state.clear();
+                    return { notify: "cleared", setValues: { filter: "" } };
+                }
+                if (eventId === "copy_count") {
+                    return { copy: String((fs.state.get("hits", [])).length) };
+                }
+            }
+            "#,
+        )
+        .expect("write new plugin");
+
+        let mgr = PluginManager::new(global.path().to_path_buf());
+        let report = mgr.reload(Some(ws.path()), &[]);
+        assert_eq!(report.errors, 0);
+        let plugins = mgr.list_plugins();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].manifest.name, "New Plugin");
+        assert!(plugins[0].has_render_hook);
+        assert!(plugins[0].has_event_hook);
+
+        // Proxy onResponse updates fs.state -> visible in render() across worker pool.
+        let _ = mgr.run_response_hooks(ResponseHookInput {
+            req_meta: RequestHookMeta {
+                scheme: "https".to_owned(),
+                host: "api.target.local".to_owned(),
+                port: 443,
+                method: "GET".to_owned(),
+                path: "/v1".to_owned(),
+                query: String::new(),
+                content_type: None,
+                body_len: 0,
+            },
+            req_headers: vec![("Host".to_owned(), "api.target.local".to_owned())],
+            req_body: Arc::from(&[][..]),
+            status: 200,
+            reason: "OK".to_owned(),
+            resp_headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            resp_body: Arc::from(b"{}".as_slice()),
+            content_encoding: None,
+        });
+
+        let mut ui_ctx = PluginUiContext::default();
+        ui_ctx
+            .values
+            .insert("filter".to_owned(), serde_json::json!("api"));
+        let page = mgr
+            .render_plugin("demo", ui_ctx.clone())
+            .expect("render")
+            .expect("has page");
+        assert_eq!(page.title.as_deref(), Some("Demo Page"));
+        assert!(matches!(
+            &page.body[0],
+            crate::types::PluginUiNode::Stat { value, .. } if value == "1"
+        ));
+
+        // Disabling proxy hooks still allows rendering and interacting with the plugin page.
+        mgr.set_disabled(&["demo".to_owned()]);
+        let out = mgr
+            .dispatch_plugin_event("demo", "copy_count", serde_json::Value::Null, ui_ctx.clone())
+            .expect("event while disabled");
+        assert_eq!(out.effects.copy.as_deref(), Some("1"));
+
+        let reset = mgr
+            .dispatch_plugin_event("demo", "reset", serde_json::Value::Null, ui_ctx)
+            .expect("reset event");
+        assert_eq!(reset.effects.notify.as_deref(), Some("cleared"));
+        assert_eq!(
+            reset.set_values.get("filter"),
+            Some(&serde_json::json!(""))
+        );
+        let after_page = reset.page.expect("re-rendered page");
+        assert!(matches!(
+            &after_page.body[0],
+            crate::types::PluginUiNode::Stat { value, .. } if value == "0"
+        ));
     }
 }

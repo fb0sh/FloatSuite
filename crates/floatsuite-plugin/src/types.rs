@@ -101,6 +101,8 @@ pub struct PluginInfo {
     pub has_request_hook: bool,
     pub has_response_hook: bool,
     pub has_action_hook: bool,
+    pub has_render_hook: bool,
+    pub has_event_hook: bool,
     pub hits: u64,
     pub total_us: u64,
     pub last_error: Option<String>,
@@ -297,6 +299,331 @@ pub struct ActionEffects {
     pub replace_repeater: Option<RepeaterMutation>,
     pub open_repeater: Option<NewRepeaterSpec>,
     pub save_file: Option<SaveFileSpec>,
+}
+
+/// Hard node-count ceiling for a single declarative plugin UI page.
+pub const MAX_PLUGIN_UI_NODES: usize = 1000;
+/// Hard nesting depth ceiling for declarative plugin UI trees.
+pub const MAX_PLUGIN_UI_DEPTH: usize = 12;
+/// Maximum number of table rows rendered per declarative table node.
+pub const MAX_PLUGIN_TABLE_ROWS: usize = 200;
+
+/// Semantic tone for plugin UI badges, stats, text, alerts, and table rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginUiTone {
+    #[default]
+    Default,
+    Neutral,
+    Accent,
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+/// Visual button variant for plugin UI buttons.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginUiButtonVariant {
+    Primary,
+    #[default]
+    Outline,
+    Ghost,
+    Danger,
+}
+
+/// Horizontal distribution mode for declarative `row` nodes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginUiJustify {
+    #[default]
+    Start,
+    Between,
+    End,
+}
+
+/// Option item shared by `select` and `segmented` plugin UI controls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUiOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// Key-value row rendered by a declarative `kv` node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUiKvItem {
+    pub key: String,
+    pub value: String,
+    #[serde(default)]
+    pub mono: bool,
+    #[serde(default)]
+    pub copyable: bool,
+}
+
+/// Column header definition for a declarative `table` node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiTableColumn {
+    pub key: String,
+    pub title: String,
+    #[serde(default)]
+    pub width: Option<f32>,
+    #[serde(default)]
+    pub mono: bool,
+}
+
+/// Inline action button placed at the trailing edge of a declarative `table` row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiRowAction {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub variant: PluginUiButtonVariant,
+}
+
+/// Single row in a declarative `table` node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiTableRow {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub cells: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub tone: PluginUiTone,
+    #[serde(default)]
+    pub action: Option<PluginUiRowAction>,
+}
+
+/// Declarative Winc UI component node returned from a plugin's `render(ctx)` hook.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum PluginUiNode {
+    Column {
+        #[serde(default)]
+        gap: Option<f32>,
+        #[serde(default)]
+        children: Vec<PluginUiNode>,
+    },
+    Row {
+        #[serde(default)]
+        gap: Option<f32>,
+        #[serde(default)]
+        justify: PluginUiJustify,
+        #[serde(default)]
+        children: Vec<PluginUiNode>,
+    },
+    Grid {
+        #[serde(default = "default_grid_cols")]
+        cols: usize,
+        #[serde(default)]
+        gap: Option<f32>,
+        #[serde(default)]
+        children: Vec<PluginUiNode>,
+    },
+    Card {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        subtitle: Option<String>,
+        #[serde(default)]
+        children: Vec<PluginUiNode>,
+    },
+    Divider,
+    Heading {
+        text: String,
+        #[serde(default = "default_heading_level")]
+        level: u8,
+    },
+    Text {
+        text: String,
+        #[serde(default)]
+        muted: bool,
+        #[serde(default)]
+        mono: bool,
+        #[serde(default)]
+        tone: PluginUiTone,
+    },
+    Badge {
+        text: String,
+        #[serde(default)]
+        tone: PluginUiTone,
+    },
+    Stat {
+        label: String,
+        value: String,
+        #[serde(default)]
+        hint: Option<String>,
+        #[serde(default)]
+        tone: PluginUiTone,
+    },
+    Alert {
+        #[serde(default)]
+        title: Option<String>,
+        text: String,
+        #[serde(default)]
+        tone: PluginUiTone,
+    },
+    Code {
+        code: String,
+        #[serde(default)]
+        lang: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default = "default_true")]
+        copyable: bool,
+    },
+    Markdown {
+        content: String,
+    },
+    Kv {
+        #[serde(default)]
+        items: Vec<PluginUiKvItem>,
+    },
+    Table {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        columns: Vec<PluginUiTableColumn>,
+        #[serde(default)]
+        rows: Vec<PluginUiTableRow>,
+        #[serde(default, rename = "emptyText")]
+        empty_text: Option<String>,
+    },
+    Empty {
+        title: String,
+        #[serde(default)]
+        subtitle: Option<String>,
+    },
+    Button {
+        id: String,
+        label: String,
+        #[serde(default)]
+        variant: PluginUiButtonVariant,
+        #[serde(default)]
+        payload: serde_json::Value,
+        #[serde(default)]
+        disabled: bool,
+    },
+    Input {
+        id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        placeholder: Option<String>,
+        #[serde(default)]
+        multiline: Option<u32>,
+        #[serde(default)]
+        mono: bool,
+        #[serde(default, rename = "submitEvent")]
+        submit_event: Option<String>,
+    },
+    Switch {
+        id: String,
+        label: String,
+        #[serde(default)]
+        checked: bool,
+        #[serde(default)]
+        event: Option<String>,
+    },
+    Select {
+        id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        options: Vec<PluginUiOption>,
+        #[serde(default)]
+        event: Option<String>,
+    },
+    Segmented {
+        id: String,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        options: Vec<PluginUiOption>,
+        #[serde(default)]
+        event: Option<String>,
+    },
+}
+
+fn default_grid_cols() -> usize {
+    2
+}
+
+fn default_heading_level() -> u8 {
+    2
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Top-level page description returned by `export function render(ctx)`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiPage {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub body: Vec<PluginUiNode>,
+}
+
+impl PluginUiPage {
+    /// Enforces [`MAX_PLUGIN_UI_NODES`] and [`MAX_PLUGIN_UI_DEPTH`] so a buggy plugin cannot
+    /// lock up or blow out the `cpui` widget tree.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut count = 0usize;
+        for node in &self.body {
+            validate_node(node, 1, &mut count)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_node(node: &PluginUiNode, depth: usize, count: &mut usize) -> Result<(), String> {
+    if depth > MAX_PLUGIN_UI_DEPTH {
+        return Err(format!(
+            "插件页面嵌套深度超过上限 ({MAX_PLUGIN_UI_DEPTH})"
+        ));
+    }
+    *count += 1;
+    if *count > MAX_PLUGIN_UI_NODES {
+        return Err(format!(
+            "插件页面组件节点数超过上限 ({MAX_PLUGIN_UI_NODES})"
+        ));
+    }
+    let children = match node {
+        PluginUiNode::Column { children, .. }
+        | PluginUiNode::Row { children, .. }
+        | PluginUiNode::Grid { children, .. }
+        | PluginUiNode::Card { children, .. } => children.as_slice(),
+        _ => &[],
+    };
+    for child in children {
+        validate_node(child, depth + 1, count)?;
+    }
+    Ok(())
+}
+
+/// Context passed into `render(ctx)` and `onEvent(eventId, payload, ctx)`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginUiContext {
+    pub workspace_name: Option<String>,
+    pub values: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// Outcome returned from executing a plugin UI event (`onEvent`) plus the freshly rendered page.
+#[derive(Debug, Clone, Default)]
+pub struct PluginEventOutcome {
+    pub effects: ActionEffects,
+    pub set_values: std::collections::HashMap<String, serde_json::Value>,
+    pub page: Option<PluginUiPage>,
 }
 
 /// Combines bare `path` and optional `query` into an HTTP request-target (`path?query`).

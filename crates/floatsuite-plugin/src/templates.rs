@@ -1,4 +1,4 @@
-//! Built-in single-file `.js` plugin templates created on demand from the Plugins tab.
+//! Built-in single-file `.plugin` templates created on demand from the Plugins tab.
 
 /// Template metadata and ready-to-run ESM source code.
 #[derive(Debug, Clone, Copy)]
@@ -13,19 +13,19 @@ pub struct PluginTemplate {
 pub const BUILTIN_TEMPLATES: &[PluginTemplate] = &[
     PluginTemplate {
         id: "api-signer",
-        file_name: "api-signer.js",
-        title: "API 自动签名助手 (onRequest + 右键)",
-        description: "为匹配域名的请求自动计算 HMAC-SHA256 签名并支持在 Repeater 右键一键重签",
+        file_name: "api-signer.plugin",
+        title: "API 自动签名助手 (页面 + onRequest + 右键)",
+        description: "为匹配域名的请求自动计算 HMAC-SHA256 签名，提供在线调试页面与 Repeater 右键一键重签",
         source: r#"// FloatSuite 插件示例：API 自动签名助手
-// 保存此文件 (⌘S / Ctrl+S) 即可自动热重载生效。
+// 保存此文件 (⌘S / Ctrl+S) 即可自动热重载生效；右上角可切换「渲染 | 源码」。
 
-const SECRET = "replace-with-your-secret";
+const DEFAULT_SECRET = "replace-with-your-secret";
 
 export const manifest = {
   id: "api-signer",
   name: "API 自动签名助手",
-  version: "0.1.0",
-  description: "自动为匹配域名的请求注入 X-Timestamp 与 X-Sign (HMAC-SHA256)",
+  version: "0.2.0",
+  description: "自动为匹配域名的请求注入 X-Timestamp 与 X-Sign (HMAC-SHA256)，并提供调试页面",
   priority: 100,
   // 留空不拦截代理流量；按需改为你的目标域名，例如 ["api.example.com", "*.target.local"]
   scopes: [],
@@ -44,14 +44,37 @@ export const manifest = {
   ],
 };
 
-function computeSign(req, ts) {
-  const payload = `${req.method}\n${req.target}\n${ts}\n${req.body}`;
-  return fs.crypto.hmacSha256(SECRET, payload);
+function currentSecret() {
+  const saved = fs.state.get("secret");
+  return typeof saved === "string" && saved.length > 0 ? saved : DEFAULT_SECRET;
+}
+
+function computeSign(method, target, body, ts) {
+  const payload = `${method}\n${target}\n${ts}\n${body}`;
+  return fs.crypto.hmacSha256(currentSecret(), payload);
+}
+
+function recordSigned(method, target, sign, source) {
+  const count = (fs.state.get("signedCount") || 0) + 1;
+  fs.state.set("signedCount", count);
+  fs.state.set("lastSign", sign);
+  fs.state.push(
+    "recent",
+    {
+      id: `${Date.now()}-${count}`,
+      method,
+      target,
+      sign,
+      source,
+    },
+    30
+  );
 }
 
 export function onRequest(req) {
   const ts = String(Date.now());
-  const sign = computeSign(req, ts);
+  const sign = computeSign(req.method, req.target, req.body, ts);
+  recordSigned(req.method, req.target, sign, "Proxy");
   fs.log.info(`signed ${req.method} ${req.target}`);
   return {
     headers: {
@@ -66,7 +89,8 @@ export function onAction(actionId, ctx) {
     return { notify: "当前上下文缺少请求报文" };
   }
   const ts = String(Date.now());
-  const sign = computeSign(ctx.request, ts);
+  const sign = computeSign(ctx.request.method, ctx.request.target, ctx.request.body, ts);
+  recordSigned(ctx.request.method, ctx.request.target, sign, "Action");
 
   if (actionId === "sign_in_repeater") {
     return {
@@ -87,21 +111,192 @@ export function onAction(actionId, ctx) {
     };
   }
 }
+
+export function render(ctx) {
+  const secret = currentSecret();
+  const signedCount = fs.state.get("signedCount") || 0;
+  const lastSign = fs.state.get("lastSign") || "";
+  const recent = fs.state.get("recent") || [];
+  const testMethod = ctx.values.method || "POST";
+  const testTarget = ctx.values.target || "/api/v1/orders";
+  const testBody = ctx.values.body || '{"amount":100}';
+  const testResult = ctx.values.result || lastSign;
+
+  return {
+    title: manifest.name,
+    subtitle: manifest.description,
+    body: [
+      {
+        type: "grid",
+        cols: 3,
+        gap: 10,
+        children: [
+          { type: "stat", label: "累计签名次数", value: String(signedCount), tone: "accent" },
+          { type: "stat", label: "最近记录", value: String(recent.length), hint: "最多保留 30 条" },
+          {
+            type: "stat",
+            label: "代理作用域",
+            value: manifest.scopes.length > 0 ? manifest.scopes.join(", ") : "仅手动/右键",
+            hint: "在源码 manifest.scopes 中配置",
+          },
+        ],
+      },
+      {
+        type: "card",
+        title: "签名密钥与在线调试",
+        subtitle: "修改密钥即时同步至 onRequest / onAction（内存态，同工作区热重载保留）",
+        children: [
+          {
+            type: "input",
+            id: "secret",
+            label: "HMAC Secret",
+            value: ctx.values.secret ?? secret,
+            placeholder: "输入签名密钥...",
+            mono: true,
+            submitEvent: "save_secret",
+          },
+          {
+            type: "row",
+            gap: 8,
+            children: [
+              {
+                type: "select",
+                id: "method",
+                label: "Method",
+                value: testMethod,
+                options: [
+                  { value: "POST", label: "POST" },
+                  { value: "PUT", label: "PUT" },
+                  { value: "PATCH", label: "PATCH" },
+                  { value: "GET", label: "GET" },
+                ],
+              },
+              {
+                type: "input",
+                id: "target",
+                label: "请求路径 (Target)",
+                value: testTarget,
+                placeholder: "/api/v1/orders",
+                mono: true,
+                submitEvent: "test_sign",
+              },
+            ],
+          },
+          {
+            type: "input",
+            id: "body",
+            label: "请求体 (Body)",
+            value: testBody,
+            multiline: 3,
+            mono: true,
+          },
+          {
+            type: "row",
+            gap: 8,
+            children: [
+              { type: "button", id: "test_sign", label: "计算测试签名", variant: "primary" },
+              { type: "button", id: "save_secret", label: "保存密钥", variant: "outline" },
+              { type: "button", id: "copy_last", label: "复制最新签名", variant: "ghost", disabled: !testResult },
+              { type: "button", id: "clear_recent", label: "清空记录", variant: "ghost", disabled: recent.length === 0 },
+            ],
+          },
+          ...(testResult
+            ? [{ type: "code", title: "签名结果", code: testResult, lang: "text", copyable: true }]
+            : []),
+        ],
+      },
+      {
+        type: "card",
+        title: "最近签名记录",
+        children: [
+          {
+            type: "table",
+            columns: [
+              { key: "source", title: "来源", width: 72 },
+              { key: "method", title: "方法", width: 64, mono: true },
+              { key: "target", title: "路径", mono: true },
+              { key: "sign", title: "X-Sign (前 20 位)", width: 170, mono: true },
+            ],
+            rows: recent
+              .slice()
+              .reverse()
+              .map((item) => ({
+                id: item.id,
+                cells: {
+                  source: item.source,
+                  method: item.method,
+                  target: item.target,
+                  sign: String(item.sign || "").slice(0, 20),
+                },
+                action: { id: "copy_row_sign", label: "复制", payload: item.sign, variant: "ghost" },
+              })),
+            emptyText: "暂无签名记录；点击上方「计算测试签名」或在 Repeater 中触发右键签名",
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export function onEvent(eventId, payload, ctx) {
+  if (eventId === "save_secret") {
+    const next = (ctx.values.secret || "").trim();
+    if (!next) {
+      return { notify: "密钥不能为空" };
+    }
+    fs.state.set("secret", next);
+    fs.log.info("updated HMAC signing secret");
+    return { notify: "已更新 HMAC 密钥（实时生效）" };
+  }
+
+  if (eventId === "test_sign") {
+    if (ctx.values.secret && ctx.values.secret.trim()) {
+      fs.state.set("secret", ctx.values.secret.trim());
+    }
+    const method = ctx.values.method || "POST";
+    const target = ctx.values.target || "/api/v1/orders";
+    const body = ctx.values.body || "";
+    const ts = String(Date.now());
+    const sign = computeSign(method, target, body, ts);
+    recordSigned(method, target, sign, "试算");
+    return {
+      setValues: { result: `X-Timestamp: ${ts}\nX-Sign: ${sign}` },
+      notify: `已计算签名: ${sign.slice(0, 12)}...`,
+    };
+  }
+
+  if (eventId === "copy_last") {
+    const last = fs.state.get("lastSign") || "";
+    if (!last) return { notify: "尚无签名可复制" };
+    return { copy: last, notify: "已复制最新签名" };
+  }
+
+  if (eventId === "copy_row_sign" && typeof payload === "string") {
+    return { copy: payload, notify: "已复制该条 HMAC 签名" };
+  }
+
+  if (eventId === "clear_recent") {
+    fs.state.delete("recent");
+    fs.state.set("signedCount", 0);
+    fs.state.delete("lastSign");
+    return { setValues: { result: "" }, notify: "已清空签名记录" };
+  }
+}
 "#,
     },
     PluginTemplate {
         id: "secret-scanner-decoder",
-        file_name: "secret-scanner-decoder.js",
-        title: "敏感信息被动检测 & 右键解码/脚本生成",
-        description: "被动扫描响应中的疑似密钥并写入 History 标签，右键一键 Base64 解码或生成 Python 脚本",
-        source: r#"// FloatSuite 插件示例：被动敏感信息检测 + 右键实用动作
-// 保存此文件 (⌘S / Ctrl+S) 即可自动热重载生效。
+        file_name: "secret-scanner-decoder.plugin",
+        title: "敏感信息被动检测 & 编解码工作台",
+        description: "被动扫描响应中的疑似密钥并在插件页实时汇总，内置快捷编解码器与右键导出 Python 脚本",
+        source: r#"// FloatSuite 插件示例：被动敏感信息检测 + 可视化编解码工作台
+// 保存此文件 (⌘S / Ctrl+S) 即可自动热重载生效；右上角可切换「渲染 | 源码」。
 
 export const manifest = {
   id: "secret-scanner-decoder",
-  name: "敏感信息扫描 & 解码工具",
-  version: "0.1.0",
-  description: "响应被动扫描 AK/JWT 并打标签，右键支持 Base64 解码到 Repeater 或导出 Python 脚本",
+  name: "敏感信息扫描 & 编解码工作台",
+  version: "0.2.0",
+  description: "响应被动扫描 AK/JWT 并实时汇总至插件页，内置 Base64/URL 编解码与 Python PoC 导出",
   priority: 120,
   // 按需修改为 ["*"] 或目标域名以开启被动响应扫描
   scopes: [],
@@ -141,6 +336,19 @@ export function onResponse(req, resp) {
   }
 
   if (tags.length > 0) {
+    const total = (fs.state.get("findingCount") || 0) + 1;
+    fs.state.set("findingCount", total);
+    fs.state.push(
+      "findings",
+      {
+        id: `f-${Date.now()}-${total}`,
+        host: req.host,
+        path: req.path,
+        tags: tags.join(", "),
+        note: notes.join("; "),
+      },
+      100
+    );
     fs.log.warn(`${req.host}${req.path} -> ${tags.join(", ")}`);
     return { tags, note: notes.join("; ") };
   }
@@ -203,6 +411,160 @@ export function onAction(actionId, ctx) {
       },
       notify: "已生成工作区 Python PoC 文件",
     };
+  }
+}
+
+export function render(ctx) {
+  const activeTab = ctx.values.tab || "findings";
+  const findings = fs.state.get("findings") || [];
+  const total = fs.state.get("findingCount") || 0;
+  const rawInput = ctx.values.codec_in || "";
+  const codecOut = ctx.values.codec_out || "";
+
+  const bodyNodes =
+    activeTab === "decoder"
+      ? [
+          {
+            type: "card",
+            title: "快捷编解码器",
+            subtitle: "直接调用原生 fs.encoding 完成 Base64 / URL 编解码",
+            children: [
+              {
+                type: "input",
+                id: "codec_in",
+                label: "输入文本",
+                value: rawInput,
+                placeholder: "粘贴 Base64、JWT Payload 或 URL 编码字符串...",
+                multiline: 4,
+                mono: true,
+              },
+              {
+                type: "row",
+                gap: 8,
+                children: [
+                  { type: "button", id: "b64_decode", label: "Base64 解码", variant: "primary" },
+                  { type: "button", id: "b64_encode", label: "Base64 编码", variant: "outline" },
+                  { type: "button", id: "url_decode", label: "URL 解码", variant: "outline" },
+                  { type: "button", id: "copy_codec", label: "复制结果", variant: "ghost", disabled: !codecOut },
+                ],
+              },
+              ...(codecOut
+                ? [{ type: "code", title: "输出结果", code: codecOut, lang: "text", copyable: true }]
+                : []),
+            ],
+          },
+        ]
+      : [
+          {
+            type: "card",
+            title: "被动扫描命中记录",
+            subtitle: "当响应命中 AWS AK 或 JWT 特征时自动写入此处",
+            children: [
+              {
+                type: "table",
+                columns: [
+                  { key: "host", title: "Host", width: 170, mono: true },
+                  { key: "path", title: "Path", mono: true },
+                  { key: "tags", title: "标签", width: 110 },
+                  { key: "note", title: "说明" },
+                ],
+                rows: findings
+                  .slice()
+                  .reverse()
+                  .map((item) => ({
+                    id: item.id,
+                    cells: {
+                      host: item.host,
+                      path: item.path,
+                      tags: item.tags,
+                      note: item.note,
+                    },
+                    action: {
+                      id: "copy_finding",
+                      label: "复制",
+                      payload: `${item.host}${item.path} [${item.tags}] ${item.note}`,
+                      variant: "ghost",
+                    },
+                  })),
+                emptyText: "暂无命中记录；在源码中将 manifest.scopes 设为 [\"*\"] 即可自动扫描代理响应",
+              },
+            ],
+          },
+        ];
+
+  return {
+    title: manifest.name,
+    subtitle: manifest.description,
+    body: [
+      {
+        type: "grid",
+        cols: 3,
+        gap: 10,
+        children: [
+          { type: "stat", label: "累计命中", value: String(total), tone: total > 0 ? "warning" : "neutral" },
+          { type: "stat", label: "已缓存条目", value: String(findings.length), hint: "最多保留 100 条" },
+          {
+            type: "stat",
+            label: "扫描范围",
+            value: manifest.scopes.length > 0 ? manifest.scopes.join(", ") : "未启用被动扫描",
+          },
+        ],
+      },
+      {
+        type: "row",
+        justify: "between",
+        children: [
+          {
+            type: "segmented",
+            id: "tab",
+            value: activeTab,
+            options: [
+              { value: "findings", label: `命中记录 (${findings.length})` },
+              { value: "decoder", label: "编解码工作台" },
+            ],
+          },
+          {
+            type: "button",
+            id: "clear_findings",
+            label: "清空命中",
+            variant: "ghost",
+            disabled: findings.length === 0,
+          },
+        ],
+      },
+      ...bodyNodes,
+    ],
+  };
+}
+
+export function onEvent(eventId, payload, ctx) {
+  if (eventId === "clear_findings") {
+    fs.state.delete("findings");
+    fs.state.set("findingCount", 0);
+    return { notify: "已清空敏感信息命中记录" };
+  }
+
+  if (eventId === "copy_finding" && typeof payload === "string") {
+    return { copy: payload, notify: "已复制命中详情" };
+  }
+
+  const input = ctx.values.codec_in || "";
+  if (eventId === "b64_decode") {
+    const out = fs.encoding.utf8Decode(fs.encoding.base64Decode(input.trim()));
+    return { setValues: { codec_out: out }, notify: "Base64 解码完成" };
+  }
+  if (eventId === "b64_encode") {
+    const out = fs.encoding.base64Encode(fs.encoding.utf8Encode(input));
+    return { setValues: { codec_out: out }, notify: "Base64 编码完成" };
+  }
+  if (eventId === "url_decode") {
+    const out = fs.encoding.urlDecode(input);
+    return { setValues: { codec_out: out }, notify: "URL 解码完成" };
+  }
+  if (eventId === "copy_codec") {
+    const out = ctx.values.codec_out || "";
+    if (!out) return { notify: "尚无编解码结果" };
+    return { copy: out, notify: "已复制编解码结果" };
   }
 }
 "#,

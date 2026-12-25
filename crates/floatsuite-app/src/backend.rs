@@ -18,8 +18,9 @@ use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistoryStore, Histo
 use floatsuite_core::workspace::Workspace;
 use floatsuite_plugin::{
     ActionContext, ActionEffects, ActionFileData, ActionTarget, HARD_MAX_BODY_BYTES, HeaderEdit,
-    PluginInfo, PluginLogEntry, PluginManager, ReloadReport, RequestHookInput, RequestHookMeta,
-    RequestPatch, ResponseHookInput, ResponseHookMeta,
+    PluginEventOutcome, PluginInfo, PluginLogEntry, PluginManager, PluginUiContext, PluginUiPage,
+    ReloadReport, RequestHookInput, RequestHookMeta, RequestPatch, ResponseHookInput,
+    ResponseHookMeta,
 };
 use floatsuite_proxy::{
     InterceptController, InterceptDecision, ProxyConfig, ProxyEvent, ProxyHandle, ProxyPluginHook,
@@ -129,6 +130,25 @@ pub enum BackendEvent {
         action_title: String,
         repeater_tab_id: Option<u64>,
         result: Result<Box<ActionEffects>, String>,
+    },
+    /// Async `render(ctx)` result for a `.plugin` declarative UI page.
+    PluginPageRendered {
+        render_id: u64,
+        plugin_id: String,
+        state_rev: u64,
+        result: Result<Option<PluginUiPage>, String>,
+    },
+    /// Async `onEvent(eventId, payload, ctx)` + re-render result for a `.plugin` UI page.
+    PluginPageEventFinished {
+        render_id: u64,
+        plugin_id: String,
+        state_rev: u64,
+        result: Result<Box<PluginEventOutcome>, String>,
+    },
+    /// Emitted when a plugin mutates `fs.state` (e.g. from `onRequest`/`onResponse`).
+    PluginStateChanged {
+        plugin_id: String,
+        revision: u64,
     },
     TerminalOutput,
     Error(String),
@@ -1284,6 +1304,23 @@ impl BackendBridge {
         let (event_tx, event_rx) = unbounded();
         let (proxy_ctl_tx, proxy_ctl_rx) = unbounded();
         let plugin_manager = Arc::new(PluginManager::new(global_plugins_dir));
+        let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        {
+            let state_tx = event_tx.clone();
+            let state_waker = Arc::clone(&waker);
+            plugin_manager.set_state_change_sink(Some(Arc::new(move |plugin_id, revision| {
+                let _ = state_tx.send(RawBackendEvent::Other(BackendEvent::PluginStateChanged {
+                    plugin_id: plugin_id.to_owned(),
+                    revision,
+                }));
+                let guard = state_waker
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(w) = guard.as_ref() {
+                    w.wake();
+                }
+            })));
+        }
         Self {
             runtime,
             config_dir,
@@ -1291,7 +1328,7 @@ impl BackendBridge {
             event_rx,
             proxy_ctl_tx,
             proxy_ctl_rx,
-            waker: Arc::new(Mutex::new(None)),
+            waker,
             ca: None,
             history_store: None,
             proxy_handle: None,
@@ -1448,6 +1485,54 @@ impl BackendBridge {
                     plugin_name,
                     action_title,
                     repeater_tab_id,
+                    result,
+                },
+            ));
+            wake();
+        });
+    }
+
+    /// Executes `render(ctx)` for a plugin asynchronously on the blocking pool and delivers the
+    /// resulting declarative UI snapshot via [`BackendEvent::PluginPageRendered`].
+    pub fn render_plugin_page(&self, render_id: u64, plugin_id: String, ctx: PluginUiContext) {
+        let mgr = Arc::clone(&self.plugin_manager);
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let state_rev = mgr.plugin_state_revision(&plugin_id);
+            let result = mgr.render_plugin(&plugin_id, ctx);
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::PluginPageRendered {
+                render_id,
+                plugin_id,
+                state_rev,
+                result,
+            }));
+            wake();
+        });
+    }
+
+    /// Executes `onEvent(eventId, payload, ctx)` + re-render asynchronously on the blocking pool.
+    pub fn dispatch_plugin_ui_event(
+        &self,
+        render_id: u64,
+        plugin_id: String,
+        event_id: String,
+        payload: serde_json::Value,
+        ctx: PluginUiContext,
+    ) {
+        let mgr = Arc::clone(&self.plugin_manager);
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let result = mgr
+                .dispatch_plugin_event(&plugin_id, &event_id, payload, ctx)
+                .map(Box::new);
+            let state_rev = mgr.plugin_state_revision(&plugin_id);
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::PluginPageEventFinished {
+                    render_id,
+                    plugin_id,
+                    state_rev,
                     result,
                 },
             ));
@@ -1722,6 +1807,7 @@ impl BackendBridge {
         for (_, (_, cancel_tx)) in self.repeater_cancels.drain() {
             let _ = cancel_tx.send(true);
         }
+        self.plugin_manager.clear_all_plugin_states();
         self.history_store = None;
     }
 

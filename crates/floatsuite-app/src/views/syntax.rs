@@ -31,7 +31,7 @@ impl SyntaxLang {
         match ext.as_deref() {
             Some("toml") => Self::Toml,
             Some("json" | "jsonc") => Self::Json,
-            Some("js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx") => Self::JavaScript,
+            Some("js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "plugin") => Self::JavaScript,
             Some("rs") => Self::Rust,
             Some("py" | "pyi") => Self::Python,
             Some("yml" | "yaml") => Self::Yaml,

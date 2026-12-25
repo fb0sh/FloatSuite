@@ -18,8 +18,8 @@ use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistorySummary};
 use floatsuite_core::workspace::{FileTreeNode, RecentWorkspaces, Workspace};
 use floatsuite_plugin::{
     ActionContext, ActionEffects, ActionRequestData, ActionResponseData, ActionTarget,
-    BUILTIN_TEMPLATES, PluginActionSpec, PluginInfo, PluginLogEntry, apply_header_edit,
-    combine_path_and_query, resolve_updated_target,
+    BUILTIN_TEMPLATES, PluginActionSpec, PluginInfo, PluginLogEntry, PluginUiContext, PluginUiPage,
+    apply_header_edit, combine_path_and_query, resolve_updated_target,
 };
 use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent};
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
@@ -192,6 +192,29 @@ pub enum TomlEditMode {
     Source,
 }
 
+/// Active editor mode for `.plugin` / plugin-directory `.js` files (`渲染 | 源码`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PluginEditMode {
+    /// Declarative Winc plugin page rendered from `render(ctx)` (or built-in default overview).
+    #[default]
+    Render,
+    /// Raw Winc JavaScript syntax-highlighted source editor.
+    Source,
+}
+
+/// Cached asynchronous render snapshot & local interactive control values for one plugin page.
+#[derive(Debug, Clone, Default)]
+pub struct PluginPageState {
+    pub values: HashMap<String, serde_json::Value>,
+    pub page: Option<PluginUiPage>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub in_flight_render_id: u64,
+    pub rendered_reload_gen: u64,
+    pub rendered_state_rev: u64,
+    pub latest_state_rev: u64,
+}
+
 /// State for an open workspace code/text file tab.
 #[derive(Debug, Clone)]
 pub struct FileTabState {
@@ -215,6 +238,7 @@ pub struct FileTabState {
     pub toml_array_drafts: HashMap<String, String>,
     pub toml_add_key: String,
     pub toml_add_val: String,
+    pub plugin_mode: PluginEditMode,
 }
 
 impl FileTabState {
@@ -254,7 +278,16 @@ impl FileTabState {
             toml_array_drafts: HashMap::new(),
             toml_add_key: String::new(),
             toml_add_val: String::new(),
+            plugin_mode: PluginEditMode::Render,
         }
+    }
+
+    /// Returns whether this file has the `.plugin` extension.
+    pub fn is_dot_plugin(&self) -> bool {
+        self.path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("plugin"))
     }
 
     /// Returns whether this file is a `.toml` document eligible for Visual / Source dual-mode editing.
@@ -1121,7 +1154,7 @@ pub fn estimate_tokens(text: &str) -> u64 {
 
 /// Built-in system prompt teaching the model FloatSuite's single-file QuickJS plugin contract.
 pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc 风格 HTTP/HTTPS 抓包调试 IDE）内置的 AI 助手。用中文简洁回答用户问题。
-你可以帮助用户编写 FloatSuite 单文件 ESM 插件（`.js`），插件保存到工作区 `.floatsuite/plugins/` 后会立即热重载。
+你可以帮助用户编写 FloatSuite 单文件 ESM 插件（推荐后缀 `.plugin`，同样兼容 `.js`，内部语法为标准 JavaScript ESM），保存到工作区 `.floatsuite/plugins/` 后立即热重载，并在编辑器中默认展示 `渲染 | 源码` 双模式视图。
 
 ## FloatSuite 插件契约
 每个插件必须 `export const manifest = { id, name, version, description, priority, scopes, methods, contentTypes, maxBodyBytes, actions: [{ id, title, targets }] }`：
@@ -1132,16 +1165,22 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 - `export function onRequest(req)`：`req = { scheme, host, port, method, path, query, headers (object), body (UTF-8 字符串) }`；返回 `{ headers: { ... }, method?, path?, query?, body? }` 修改请求，或 `{ drop: true }` 丢弃请求；不修改返回 undefined。
 - `export function onResponse(req, res)`：`res = { status, headers, body }`；返回 `{ status?, headers?, body?, tags?: ["..."], note?: "..." }` 可改写响应并附加 History 标签/备注。
 - `export function onAction(actionId, ctx)`：`ctx = { request?, response?, file? }`；返回 `{ notify?, copy?, replaceRepeater?: { headers?, body?, method?, path?, query?, ... }, openRepeater?: { scheme, host, port, method, path, query, headers, body, name }, saveFile?: { relativePath, content, open? } }`。
+- `export function render(ctx)`（可选，用于插件可视化页面）：`ctx = { workspace: { name } | null, plugin: { id, name, version, description, enabled, hits, avgUs, lastError }, values, logs }`，返回 `{ title?, subtitle?, body: [Node...] }`。
+  - 支持节点 `type`：`column`（`gap?, children`）、`row`（`gap?, justify?: "start"|"between"|"end", children`）、`grid`（`cols: 1..4, gap?, children`）、`card`（`title?, subtitle?, children`）、`divider`、`heading`（`text, level?: 1..3`）、`text`（`text, muted?, mono?, tone?`）、`badge`（`text, tone?`）、`stat`（`label, value, hint?, tone?`）、`alert`（`title?, text, tone?`）、`code`（`code, lang?, title?, copyable?`）、`markdown`（`content`）、`kv`（`items: [{ key, value, mono?, copyable? }]`）、`table`（`id?, columns: [{ key, title, width?, mono? }], rows: [{ id?, cells, tone?, action?: { id, label, payload?, variant? } }], emptyText?`）、`empty`（`title, subtitle?`）、`button`（`id, label, variant?, payload?, disabled?`）、`input`（`id, label?, value?, placeholder?, multiline?: 行数, mono?, submitEvent?`）、`switch`（`id, label, checked?, event?`）、`select`（`id, label?, value?, options: [{ value, label }], event?`）、`segmented`（`id, value?, options: [{ value, label }], event?`）。
+  - `tone`: `"default" | "neutral" | "accent" | "info" | "success" | "warning" | "danger"`；`variant`: `"primary" | "outline" | "ghost" | "danger"`。
+- `export function onEvent(eventId, payload, ctx)`（可选，响应页面按钮/输入/表格操作）：返回 `{ notify?, copy?, openRepeater?, saveFile?, setValues?: { [id]: "..." } }`，执行后会自动重新调用 `render(ctx)` 刷新页面。
+
 ## 原生 API `globalThis.fs`
-- `fs.crypto`: `md5/sha1/sha256/sha512(key)`, `hmacSha1/hmacSha256/hmacSha512(key, data)`, `aesCbcEncrypt/Decrypt(key, iv, data)`, `aesEcbEncrypt/Decrypt(key, data)`, `aesGcmEncrypt/Decrypt(...)`, `randomBytes(n)`（*Bytes 变体返回字节串）。
+- `fs.state`: 跨钩子与页面共享的线程安全内存键值存储（单插件上限 2 MiB，同工作区热重载保留）：`get(key)`、`set(key, value)`、`delete(key)`、`clear()`、`keys()`、`push(key, item, maxLen?)`。可在 `onRequest`/`onResponse` 中记录命中并在 `render(ctx)` 中实时展示。
+- `fs.crypto`: `md5/sha1/sha256/sha512(data)`, `hmacSha1/hmacSha256/hmacSha512(key, data)`, `aesCbcEncrypt/Decrypt(key, iv, data)`, `aesEcbEncrypt/Decrypt(key, data)`, `aesGcmEncrypt/Decrypt(...)`, `randomBytes(n)`（*Bytes 变体返回字节串）。
 - `fs.encoding`: `base64Encode/Decode`, `base64UrlEncode/Decode`, `hexEncode/Decode`, `urlEncode/Decode`, `utf8Encode/Decode`。
 - `fs.compress`: `gzipCompress/gzipDecompress`。
-- `fs.log`: `info/warn/error(msg)`（日志会显示在 Plugins 面板）。
+- `fs.log`: `info/warn/error(msg)`（日志会显示在 Plugins 面板与插件页面）。
 
 ## 输出插件代码的格式要求
-当用户要求写插件时，只输出一个 ```js 代码块，包含完整、语法正确、可直接保存运行的源码；代码块第一行写文件名注释，例如：
+当用户要求写插件时，只输出一个 ```js 代码块，包含完整、语法正确、可直接保存运行的源码；如果插件有状态展示或交互工具需求，优先同时导出 `render(ctx)` 与 `onEvent(eventId, payload, ctx)` 以便用户点开即可使用。代码块第一行写文件名注释（默认 `.plugin` 后缀），例如：
 ```js
-// plugin: request-header-note.js
+// plugin: request-header-note.plugin
 export const manifest = { ... };
 ...
 ```
@@ -1202,6 +1241,8 @@ pub struct FloatSuiteApp {
     pub proxy: ProxyState,
     pub history: HistoryState,
     pub plugins: PluginsState,
+    pub plugin_pages: HashMap<String, PluginPageState>,
+    pub plugin_page_render_seq: u64,
     pub ai: AiState,
     pub active_history_req_id: u64,
     pub theme_mode: ThemeMode,
@@ -1322,6 +1363,8 @@ impl FloatSuiteApp {
             proxy: ProxyState::default(),
             history: HistoryState::default(),
             plugins: PluginsState::default(),
+            plugin_pages: HashMap::new(),
+            plugin_page_render_seq: 0,
             ai: AiState::default(),
             active_history_req_id: 0,
             theme_mode: ThemeMode::Light,
@@ -1387,6 +1430,8 @@ impl FloatSuiteApp {
         self.proxy.last_error = None;
         self.proxy.stream_proxy_template = stream_proxy_template;
         self.ai = AiState::default();
+        self.plugin_pages.clear();
+        self.backend.plugin_manager().clear_all_plugin_states();
 
         self.history = HistoryState::default();
         self.active_history_req_id = 0;
@@ -1990,8 +2035,12 @@ impl FloatSuiteApp {
     /// Opens a plain-text file tab (or focuses it if already open).
     pub fn open_file_tab(&mut self, path: PathBuf) {
         self.tree_selected = Some(path.clone());
+        let is_plugin = self.is_plugin_file_path(&path);
         if let Some((&tab_id, _)) = self.files.iter().find(|(_, st)| st.path == path) {
             self.active_tab_id = Some(tab_id);
+            if is_plugin {
+                self.ensure_active_plugin_page_fresh();
+            }
             return;
         }
         let title = file_label(&path);
@@ -2007,6 +2056,23 @@ impl FloatSuiteApp {
         self.tabs
             .push(TabEntry::new(id, TabKind::File(id), title, false));
         self.active_tab_id = Some(id);
+        if is_plugin {
+            self.ensure_active_plugin_page_fresh();
+        }
+    }
+
+    /// Opens or focuses a `.plugin` / `.js` plugin file explicitly in either `Render` or `Source`
+    /// mode (used by the Plugins tab's "打开页面" and "编辑源码" actions).
+    pub fn open_plugin_file_with_mode(&mut self, path: PathBuf, mode: PluginEditMode) {
+        self.open_file_tab(path);
+        if let Some(active_id) = self.active_tab_id
+            && let Some(file_tab) = self.files.get_mut(&active_id)
+        {
+            file_tab.plugin_mode = mode;
+        }
+        if mode == PluginEditMode::Render {
+            self.ensure_active_plugin_page_fresh();
+        }
     }
 
     /// Focuses or opens the unified Winc Settings tab at `section`.
@@ -2060,13 +2126,14 @@ impl FloatSuiteApp {
         self.refresh_selected_plugin_logs();
     }
 
-    /// Returns whether `path` is a `.js` file inside either the workspace or global plugins folder.
+    /// Returns whether `path` is a `.plugin` or `.js` file inside either the workspace or global
+    /// plugins folder.
     pub fn is_plugin_js_path(&self, path: &Path) -> bool {
-        let is_js = path
+        let is_plugin_ext = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("js"));
-        if !is_js {
+            .is_some_and(|e| e.eq_ignore_ascii_case("plugin") || e.eq_ignore_ascii_case("js"));
+        if !is_plugin_ext {
             return false;
         }
         let in_global = path.starts_with(self.backend.plugin_manager().global_dir());
@@ -2075,6 +2142,119 @@ impl FloatSuiteApp {
             .as_ref()
             .is_some_and(|ws| path.starts_with(ws.plugins_dir()));
         in_global || in_ws
+    }
+
+    /// Returns whether `path` should open with the `渲染 | 源码` dual-mode plugin view (any `.plugin`
+    /// file, or a `.js` file living inside the workspace/global plugins folder).
+    pub fn is_plugin_file_path(&self, path: &Path) -> bool {
+        let is_dot_plugin = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("plugin"));
+        is_dot_plugin || self.is_plugin_js_path(path)
+    }
+
+    fn build_plugin_ui_context(&self, plugin_id: &str) -> PluginUiContext {
+        let values = self
+            .plugin_pages
+            .get(plugin_id)
+            .map(|st| st.values.clone())
+            .unwrap_or_default();
+        PluginUiContext {
+            workspace_name: self.workspace.as_ref().map(|ws| ws.name.clone()),
+            values,
+        }
+    }
+
+    /// Schedules an asynchronous `render(ctx)` execution for `plugin_id` on the background pool.
+    pub fn request_plugin_page_render(&mut self, plugin_id: &str) {
+        self.plugin_page_render_seq = self.plugin_page_render_seq.saturating_add(1);
+        let render_id = self.plugin_page_render_seq;
+        let ctx = self.build_plugin_ui_context(plugin_id);
+        let entry = self.plugin_pages.entry(plugin_id.to_owned()).or_default();
+        entry.loading = true;
+        entry.in_flight_render_id = render_id;
+        self.backend
+            .render_plugin_page(render_id, plugin_id.to_owned(), ctx);
+    }
+
+    /// Dispatches a declarative UI event (`onEvent` + immediate re-render) asynchronously.
+    pub fn dispatch_plugin_page_event(
+        &mut self,
+        plugin_id: &str,
+        event_id: &str,
+        payload: serde_json::Value,
+    ) {
+        self.plugin_page_render_seq = self.plugin_page_render_seq.saturating_add(1);
+        let render_id = self.plugin_page_render_seq;
+        let ctx = self.build_plugin_ui_context(plugin_id);
+        let entry = self.plugin_pages.entry(plugin_id.to_owned()).or_default();
+        entry.loading = true;
+        entry.in_flight_render_id = render_id;
+        self.backend.dispatch_plugin_ui_event(
+            render_id,
+            plugin_id.to_owned(),
+            event_id.to_owned(),
+            payload,
+            ctx,
+        );
+    }
+
+    /// Clears `fs.state` for `plugin_id` and immediately refreshes its rendered UI page.
+    pub fn clear_plugin_page_state(&mut self, plugin_id: &str) {
+        self.backend.plugin_manager().clear_plugin_state(plugin_id);
+        self.request_plugin_page_render(plugin_id);
+    }
+
+    /// Returns the registered plugin matching `path` (if loaded or errored in `PluginManager`).
+    pub fn plugin_info_for_path(&self, path: &Path) -> Option<&PluginInfo> {
+        self.plugins.list.iter().find(|p| p.path == path)
+    }
+
+    /// If the currently active tab is a plugin file in `Render` mode whose plugin exports `render`
+    /// and needs an initial or updated render, triggers one non-blocking background render.
+    pub fn ensure_active_plugin_page_fresh(&mut self) {
+        let active_path = self.active_tab_id.and_then(|tid| {
+            let tab = self.tabs.iter().find(|t| t.id == tid)?;
+            let TabKind::File(fid) = tab.kind else {
+                return None;
+            };
+            let file = self.files.get(&fid)?;
+            (file.plugin_mode == PluginEditMode::Render).then(|| file.path.clone())
+        });
+        let Some(path) = active_path else {
+            return;
+        };
+        let Some((plugin_id, has_render)) = self
+            .plugins
+            .list
+            .iter()
+            .find(|p| p.path == path)
+            .map(|p| (p.manifest.id.clone(), p.has_render_hook))
+        else {
+            return;
+        };
+        if !has_render {
+            return;
+        }
+        let reload_gen = self.plugins.last_reload_id;
+        let live_rev = self
+            .backend
+            .plugin_manager()
+            .plugin_state_revision(&plugin_id);
+        let needs_render = match self.plugin_pages.get(&plugin_id) {
+            None => true,
+            Some(st) => {
+                !st.loading
+                    && (st.page.is_none() && st.error.is_none()
+                        || st.rendered_reload_gen != reload_gen
+                        || st.rendered_state_rev != live_rev
+                        || st.rendered_state_rev != st.latest_state_rev)
+            }
+        };
+        if needs_render {
+            self.request_plugin_page_render(&plugin_id);
+        }
     }
 
     /// Reloads all global and workspace plugins asynchronously, preserving live disabled toggles.
@@ -3005,9 +3185,15 @@ impl FloatSuiteApp {
         }
         let mut dest = target_dir.join(tpl.file_name);
         if dest.exists() {
-            let stem = tpl.file_name.strip_suffix(".js").unwrap_or(tpl.id);
+            let (stem, ext) = if let Some(s) = tpl.file_name.strip_suffix(".plugin") {
+                (s, "plugin")
+            } else if let Some(s) = tpl.file_name.strip_suffix(".js") {
+                (s, "js")
+            } else {
+                (tpl.id, "plugin")
+            };
             for idx in 2u32..=1000 {
-                let candidate = target_dir.join(format!("{stem}-{idx}.js"));
+                let candidate = target_dir.join(format!("{stem}-{idx}.{ext}"));
                 if !candidate.exists() {
                     dest = candidate;
                     break;
@@ -3035,14 +3221,14 @@ impl FloatSuiteApp {
         self.status_message = Some(format!("已创建插件模板: {}", file_label(&dest)));
     }
 
-    /// Imports an external `.js` plugin file into `.floatsuite/plugins/` (or global dir) and reloads.
+    /// Imports an external `.plugin` or `.js` plugin file into `.floatsuite/plugins/` (or global dir) and reloads.
     pub fn import_plugin_file(&mut self, src: &Path) {
         if !src
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("js"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("plugin") || e.eq_ignore_ascii_case("js"))
         {
-            self.status_message = Some("仅支持导入 .js 单文件插件".to_owned());
+            self.status_message = Some("仅支持导入 .plugin 或 .js 单文件插件".to_owned());
             return;
         }
         let Some(file_name) = src.file_name() else {
@@ -4784,6 +4970,7 @@ impl FloatSuiteApp {
                     } else {
                         format!("已加载 {} 个插件", report.loaded)
                     });
+                    self.ensure_active_plugin_page_fresh();
                 }
                 BackendEvent::AiChatDelta {
                     request_id,
@@ -4954,6 +5141,85 @@ impl FloatSuiteApp {
                         }
                     }
                 }
+                BackendEvent::PluginPageRendered {
+                    render_id,
+                    plugin_id,
+                    state_rev,
+                    result,
+                } => {
+                    self.plugins.list = self.backend.plugin_manager().list_plugins();
+                    self.refresh_selected_plugin_logs();
+                    let reload_gen = self.plugins.last_reload_id;
+                    let entry = self.plugin_pages.entry(plugin_id.clone()).or_default();
+                    if render_id >= entry.in_flight_render_id {
+                        entry.loading = false;
+                        entry.rendered_reload_gen = reload_gen;
+                        entry.rendered_state_rev = state_rev;
+                        match result {
+                            Ok(page) => {
+                                entry.page = page;
+                                entry.error = None;
+                            }
+                            Err(err) => {
+                                entry.error = Some(err);
+                            }
+                        }
+                    }
+                    self.ensure_active_plugin_page_fresh();
+                }
+                BackendEvent::PluginPageEventFinished {
+                    render_id,
+                    plugin_id,
+                    state_rev,
+                    result,
+                } => {
+                    self.plugins.list = self.backend.plugin_manager().list_plugins();
+                    self.refresh_selected_plugin_logs();
+                    let plugin_name = self
+                        .plugins
+                        .list
+                        .iter()
+                        .find(|p| p.manifest.id == plugin_id)
+                        .map(|p| p.manifest.name.clone())
+                        .unwrap_or_else(|| plugin_id.clone());
+                    let reload_gen = self.plugins.last_reload_id;
+                    let mut pending_effects: Option<ActionEffects> = None;
+                    {
+                        let entry = self.plugin_pages.entry(plugin_id.clone()).or_default();
+                        if render_id >= entry.in_flight_render_id {
+                            entry.loading = false;
+                            entry.rendered_reload_gen = reload_gen;
+                            entry.rendered_state_rev = state_rev;
+                            match result {
+                                Ok(outcome) => {
+                                    for (k, v) in outcome.set_values {
+                                        entry.values.insert(k, v);
+                                    }
+                                    if outcome.page.is_some() {
+                                        entry.page = outcome.page;
+                                    }
+                                    entry.error = None;
+                                    pending_effects = Some(outcome.effects);
+                                }
+                                Err(err) => {
+                                    entry.error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(effects) = pending_effects {
+                        self.apply_plugin_action_effects(&plugin_name, "页面交互", None, effects);
+                    }
+                    self.ensure_active_plugin_page_fresh();
+                }
+                BackendEvent::PluginStateChanged {
+                    plugin_id,
+                    revision,
+                } => {
+                    let entry = self.plugin_pages.entry(plugin_id).or_default();
+                    entry.latest_state_rev = entry.latest_state_rev.max(revision);
+                    self.ensure_active_plugin_page_fresh();
+                }
                 BackendEvent::TerminalOutput => {
                     // Terminal canvases read directly from `TerminalSession::snapshot()`.
                 }
@@ -5043,11 +5309,12 @@ impl App for FloatSuiteApp {
     }
 }
 
-/// Extracts the first JavaScript plugin code block from an AI assistant reply.
+/// Extracts the first JavaScript / `.plugin` code block from an AI assistant reply.
 ///
-/// Recognizes ```` ```js ```` / ```` ```javascript ```` / ```` ```mjs ```` / bare fences whose body
-/// exports `manifest` or a hook function, and reads an optional first-line `// plugin: name.js`
-/// directive for the target filename (defaults to `ai-plugin.js`).
+/// Recognizes ```` ```js ```` / ```` ```javascript ```` / ```` ```mjs ```` / ```` ```plugin ```` /
+/// bare fences whose body exports `manifest` or a hook function, and reads an optional first-line
+/// `// plugin: name.plugin` (or `.js`) directive for the target filename (defaults to
+/// `ai-plugin.plugin`).
 pub fn extract_ai_plugin_draft(content: &str) -> Option<AiPluginDraft> {
     let mut rest = content;
     while let Some(open) = rest.find("```") {
@@ -5056,7 +5323,7 @@ pub fn extract_ai_plugin_draft(content: &str) -> Option<AiPluginDraft> {
             break;
         };
         let lang = after_open[..newline_rel].trim().to_ascii_lowercase();
-        let is_js = matches!(lang.as_str(), "" | "js" | "javascript" | "mjs" | "jsx");
+        let is_js = matches!(lang.as_str(), "" | "js" | "javascript" | "mjs" | "jsx" | "plugin");
         let body_start = open + 3 + newline_rel + 1;
         let tail = &rest[body_start..];
         let Some(close_rel) = tail.find("```") else {
@@ -5103,14 +5370,15 @@ fn extract_plugin_file_name(block: &str) -> String {
             if base.is_empty() {
                 continue;
             }
-            return if base.to_ascii_lowercase().ends_with(".js") {
+            let base_lower = base.to_ascii_lowercase();
+            return if base_lower.ends_with(".plugin") || base_lower.ends_with(".js") {
                 base.to_owned()
             } else {
-                format!("{base}.js")
+                format!("{base}.plugin")
             };
         }
     }
-    "ai-plugin.js".to_owned()
+    "ai-plugin.plugin".to_owned()
 }
 
 fn prune_nested_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -5552,13 +5820,17 @@ mod tests {
         assert!(draft.source.contains("export const manifest"));
         assert!(draft.source.ends_with('\n'));
 
+        let dot_plugin = "```plugin\n// plugin: dashboard.plugin\nexport const manifest = { id: \"dashboard\" };\nexport function render(ctx) { return { children: [] }; }\n```";
+        let draft = extract_ai_plugin_draft(dot_plugin).expect(".plugin draft");
+        assert_eq!(draft.file_name, "dashboard.plugin");
+
         let no_directive = "```javascript\nexport function onResponse(req, res) { return { tags: [\"ai\"] }; }\n```";
         let draft = extract_ai_plugin_draft(no_directive).expect("default file name");
-        assert_eq!(draft.file_name, "ai-plugin.js");
+        assert_eq!(draft.file_name, "ai-plugin.plugin");
 
         let with_path = "```js\n// @plugin: ../evil/../my-plugin\nimport x from 'y';\nexport const manifest = {};\n```";
         let draft = extract_ai_plugin_draft(with_path).expect("sanitized path directive");
-        assert_eq!(draft.file_name, "my-plugin.js");
+        assert_eq!(draft.file_name, "my-plugin.plugin");
 
         assert!(extract_ai_plugin_draft("只有普通文字，没有代码块").is_none());
         assert!(extract_ai_plugin_draft("```python\nprint('export const manifest')\n```").is_none());
