@@ -105,7 +105,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     show_quiet_empty(
                         ui,
                         IconName::Plug,
-                        "暂无已加载插件：点击「新建插件模板」或将单文件 .plugin / .js 拖入 .floatsuite/plugins/ 即可生效",
+                        "暂无已加载插件：点击「新建插件模板」或将 .plugin/ 目录包（含 index.js）放入 .floatsuite/plugins/ 即可生效",
                     );
                     ui.row().gap(8).items_center().children(|ui| {
                         for (idx, tpl) in BUILTIN_TEMPLATES.iter().enumerate() {

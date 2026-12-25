@@ -1475,9 +1475,11 @@ fn plugins_tab_creates_template_toggles_and_reloads() {
         std::fs::read_to_string(dir.path().join(".floatsuite/config/plugins.toml")).expect("read plugins config");
     assert!(cfg_toml.contains("api-signer"));
 
-    // Write a broken syntax plugin and click reload -> error surfaced without breaking valid plugin
+    // Write a broken syntax `.plugin/` bundle and click reload -> error surfaced without breaking valid plugin
+    let broken_bundle = dir.path().join(".floatsuite/plugins/broken.plugin");
+    std::fs::create_dir_all(&broken_bundle).expect("broken bundle dir");
     std::fs::write(
-        dir.path().join(".floatsuite/plugins/broken.js"),
+        broken_bundle.join("index.js"),
         "export const manifest = {{{ INVALID",
     )
     .expect("write broken plugin");
@@ -1503,9 +1505,10 @@ fn plugins_tab_creates_template_toggles_and_reloads() {
 #[test]
 fn history_and_repeater_right_click_plugin_actions_execute_and_apply_effects() {
     let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::create_dir_all(dir.path().join(".floatsuite/plugins")).expect("plugins dir");
+    let demo_bundle = dir.path().join(".floatsuite/plugins/demo-actions.plugin");
+    std::fs::create_dir_all(&demo_bundle).expect("demo bundle dir");
     std::fs::write(
-        dir.path().join(".floatsuite/plugins/demo-actions.js"),
+        demo_bundle.join("index.js"),
         r#"
         export const manifest = {
             id: "demo-actions",
@@ -2647,17 +2650,19 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
     assert_eq!(h.app.ai.messages[1].role, floatsuite_app::state::AiRole::Assistant);
     assert!(h.app.ai.last_error.is_none());
 
-    // 6) Assistant reply with a ```js block yields a save button + draft file name.
+    // 6) Assistant reply with a ```js block yields a save button + normalized `.plugin` bundle name.
     let draft = h.app.ai.plugin_draft.clone().expect("extracted plugin draft");
-    assert_eq!(draft.file_name, "header-tagger.js");
+    assert_eq!(draft.file_name, "header-tagger.plugin");
     assert!(draft.source.contains("export function onRequest(req)"));
     assert!(draft.source.starts_with("// plugin: header-tagger.js\n"));
     assert!(h.find(Role::Button, "保存 AI 插件").is_some());
 
-    // 7) Saving writes .floatsuite/plugins/header-tagger.js, opens it, and hot-reloads plugins.
+    // 7) Saving writes .floatsuite/plugins/header-tagger.plugin/index.js, opens it, and hot-reloads plugins.
     h.click(Role::Button, "保存 AI 插件");
     h.frame();
-    let saved_path = dir.path().join(".floatsuite/plugins/header-tagger.js");
+    let saved_path = dir
+        .path()
+        .join(".floatsuite/plugins/header-tagger.plugin/index.js");
     assert!(saved_path.is_file());
     let saved_src = fs::read_to_string(&saved_path).expect("read saved plugin");
     assert!(saved_src.contains("id: \"header-tagger\""));
@@ -3469,10 +3474,11 @@ fn dot_plugin_dual_mode_renders_interacts_hot_reloads_and_handles_default_and_er
     let plugins_dir = dir.path().join(".floatsuite/plugins");
     fs::create_dir_all(&plugins_dir).expect("create plugins dir");
 
-    // 1) Interactive `.plugin` with render(ctx), onEvent, and fs.state
+    // 1) Interactive `.plugin/` bundle with render(ctx), onEvent, and fs.state
     let interactive_path = plugins_dir.join("jwt-tool.plugin");
+    fs::create_dir_all(&interactive_path).expect("jwt-tool bundle");
     fs::write(
-        &interactive_path,
+        interactive_path.join("index.js"),
         r#"
 export const manifest = {
   id: "jwt-tool",
@@ -3564,10 +3570,11 @@ export function onEvent(eventId, payload, ctx) {
     )
     .expect("write interactive plugin");
 
-    // 2) Hook-only `.plugin` without render() -> built-in default overview page
+    // 2) Hook-only `.plugin/` bundle without render() -> built-in default overview page
     let hook_only_path = plugins_dir.join("hook-only.plugin");
+    fs::create_dir_all(&hook_only_path).expect("hook-only bundle");
     fs::write(
-        &hook_only_path,
+        hook_only_path.join("index.js"),
         r#"
 export const manifest = {
   id: "hook-only",
@@ -3583,15 +3590,20 @@ export function onRequest(req) {
     )
     .expect("write hook-only plugin");
 
-    // 3) Broken syntax `.plugin` -> error card with [切换到源码修复]
+    // 3) Broken syntax `.plugin/` bundle -> error card with [切换到源码修复]
     let broken_path = plugins_dir.join("broken-ui.plugin");
-    fs::write(&broken_path, "export const manifest = {{{ SYNTAX ERROR")
-        .expect("write broken plugin");
-
-    // 4) Unregistered `.plugin` outside `.floatsuite/plugins/`
-    let outside_path = dir.path().join("scratch.plugin");
+    fs::create_dir_all(&broken_path).expect("broken-ui bundle");
     fs::write(
-        &outside_path,
+        broken_path.join("index.js"),
+        "export const manifest = {{{ SYNTAX ERROR",
+    )
+    .expect("write broken plugin");
+
+    // 4) Unregistered `.plugin/` bundle outside `.floatsuite/plugins/`
+    let outside_path = dir.path().join("scratch.plugin");
+    fs::create_dir_all(&outside_path).expect("scratch bundle");
+    fs::write(
+        outside_path.join("index.js"),
         "export const manifest = { id: \"scratch\", name: \"Scratch\" };",
     )
     .expect("write outside plugin");
@@ -3862,8 +3874,9 @@ fn plugin_page_with_wide_table_and_stats_never_clips_ai_panel() {
     let plugins_dir = dir.path().join(".floatsuite/plugins");
     fs::create_dir_all(&plugins_dir).expect("plugins dir");
     let plugin_path = plugins_dir.join("framework-fingerprint.plugin");
+    fs::create_dir_all(&plugin_path).expect("framework-fingerprint bundle");
     fs::write(
-        &plugin_path,
+        plugin_path.join("index.js"),
         r#"
 export const manifest = {
   id: "framework-fingerprint",
@@ -3985,8 +3998,10 @@ fn plugin_multi_level_context_menus_work_across_proxy_folder_editor_and_selectio
     let sample_file = dir.path().join("src_dir/note.txt");
     fs::write(&sample_file, "hello SGVsbG8= world").expect("write note.txt");
 
+    let multi_bundle = plugins_dir.join("multi-menu.plugin");
+    fs::create_dir_all(&multi_bundle).expect("multi-menu bundle");
     fs::write(
-        plugins_dir.join("multi-menu.plugin"),
+        multi_bundle.join("index.js"),
         r#"
 export const manifest = {
   id: "multi-menu",
@@ -4240,14 +4255,14 @@ export function onEvent(eventId, payload, ctx) {
 "#;
 
     let plugins_a = ws_a.path().join(".floatsuite/plugins");
-    fs::create_dir_all(&plugins_a).expect("plugins_a");
     let plugin_a_path = plugins_a.join("sqlite-demo.plugin");
-    fs::write(&plugin_a_path, plugin_source).expect("write plugin a");
+    fs::create_dir_all(&plugin_a_path).expect("plugin_a bundle");
+    fs::write(plugin_a_path.join("index.js"), plugin_source).expect("write plugin a");
 
     let plugins_b = ws_b.path().join(".floatsuite/plugins");
-    fs::create_dir_all(&plugins_b).expect("plugins_b");
     let plugin_b_path = plugins_b.join("sqlite-demo.plugin");
-    fs::write(&plugin_b_path, plugin_source).expect("write plugin b");
+    fs::create_dir_all(&plugin_b_path).expect("plugin_b bundle");
+    fs::write(plugin_b_path.join("index.js"), plugin_source).expect("write plugin b");
 
     // 1) Open workspace A: data.db is created and shown in sidebar, while WAL/SHM are hidden.
     let mut h = Harness::with(
@@ -4779,7 +4794,7 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
                 1 => {
                     // Round 1: stream a split tool_call to read_file
                     let c1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_r1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\".floatsuite/plugins/\"}}]}}]}\n\n";
-                    let c2 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"shiro-demo.plugin\\\"}\"}}]}}]}\n\n";
+                    let c2 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"shiro-demo.plugin/index.js\\\"}\"}}]}}]}\n\n";
                     let _ = stream.write_all(c1.as_bytes());
                     let _ = stream.write_all(c2.as_bytes());
                     let _ = stream.write_all(b"data: [DONE]\n\n");
@@ -4787,7 +4802,7 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
                 2 => {
                     // Round 2: call edit_file to bump plugin version from 1.0.0 -> 2.0.0
                     let args = serde_json::json!({
-                        "path": ".floatsuite/plugins/shiro-demo.plugin",
+                        "path": ".floatsuite/plugins/shiro-demo.plugin/index.js",
                         "target": "version: \"1.0.0\"",
                         "replacement": "version: \"2.0.0\""
                     })
@@ -4839,12 +4854,14 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
         ),
     )
     .expect("write ai.toml");
-    let plugin_path = plugins_dir.join("shiro-demo.plugin");
+    let plugin_bundle = plugins_dir.join("shiro-demo.plugin");
+    fs::create_dir_all(&plugin_bundle).expect("shiro-demo bundle");
+    let plugin_path = plugin_bundle.join("index.js");
     fs::write(
         &plugin_path,
         "export const manifest = { id: \"shiro-demo\", name: \"Shiro Demo\", version: \"1.0.0\" };\n",
     )
-    .expect("write shiro-demo.plugin");
+    .expect("write shiro-demo.plugin/index.js");
 
     let mut h = Harness::with(
         Setup::new().size(1360, 860),
@@ -4897,7 +4914,7 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
             .last()
             .is_some_and(|m| m.tool_calls.len() == 2 && m.tool_calls.iter().all(|c| c.ok && c.done))
     );
-    assert!(h.find(Role::Label, "编辑 .floatsuite/plugins/shiro-demo.plugin").is_some());
+    assert!(h.find(Role::Label, "编辑 .floatsuite/plugins/shiro-demo.plugin/index.js").is_some());
 
     // Wait for Session 1 to persist to data.db
     pump_until(&mut h, Duration::from_secs(3), |h| {
@@ -5065,7 +5082,7 @@ fn plugin_render_error_one_click_ai_fix_loops_check_plugin_and_recovers() {
                     let s = emit_call(
                         "c1",
                         "read_file",
-                        serde_json::json!({ "path": ".floatsuite/plugins/broken-table.plugin" }),
+                        serde_json::json!({ "path": ".floatsuite/plugins/broken-table.plugin/index.js" }),
                     );
                     let _ = stream.write_all(s.as_bytes());
                 }
@@ -5082,7 +5099,7 @@ fn plugin_render_error_one_click_ai_fix_loops_check_plugin_and_recovers() {
                         "c3",
                         "edit_file",
                         serde_json::json!({
-                            "path": ".floatsuite/plugins/broken-table.plugin",
+                            "path": ".floatsuite/plugins/broken-table.plugin/index.js",
                             "target": "cells: [\"demo.local\"]",
                             "replacement": "cells: { host: \"demo.local\" }"
                         }),
@@ -5120,8 +5137,9 @@ fn plugin_render_error_one_click_ai_fix_loops_check_plugin_and_recovers() {
     )
     .expect("write ai.toml");
     let plugin_path = plugins_dir.join("broken-table.plugin");
+    fs::create_dir_all(&plugin_path).expect("broken-table bundle");
     fs::write(
-        &plugin_path,
+        plugin_path.join("index.js"),
         r#"
 export const manifest = {
   id: "broken-table",
@@ -5213,8 +5231,9 @@ fn plugin_free_layout_split_http_view_right_click_menu_and_cross_module_handoff(
     fs::create_dir_all(&plugins_dir).expect("plugins dir");
 
     let scanner_path = plugins_dir.join("shiro-workbench.plugin");
+    fs::create_dir_all(&scanner_path).expect("shiro-workbench bundle");
     fs::write(
-        &scanner_path,
+        scanner_path.join("index.js"),
         r#"
 export const manifest = {
   id: "shiro-workbench",
@@ -5333,8 +5352,9 @@ export function onEvent(eventId, payload) {
     .expect("write shiro-workbench.plugin");
 
     let helper_path = plugins_dir.join("exploit-helper.plugin");
+    fs::create_dir_all(&helper_path).expect("exploit-helper bundle");
     fs::write(
-        &helper_path,
+        helper_path.join("index.js"),
         r#"
 export const manifest = {
   id: "exploit-helper",

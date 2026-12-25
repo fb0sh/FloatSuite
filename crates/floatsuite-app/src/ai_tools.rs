@@ -102,7 +102,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的文件路径，例如 .floatsuite/plugins/shiro-detect.plugin"
+                            "description": "相对工作区根目录的文件路径，例如 .floatsuite/plugins/shiro-detect.plugin/index.js"
                         },
                         "start_line": {
                             "type": "integer",
@@ -144,7 +144,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "edit_file",
-                "description": "对工作区已有文本文件执行精确查找替换（修改 .floatsuite/plugins/*.plugin 后会自动热重载生效）。target 必须与现有文本完全一致。",
+                "description": "对工作区已有文本文件执行精确查找替换（修改 .floatsuite/plugins/<name>.plugin/ 内文件后会自动热重载生效）。target 必须与现有文本完全一致。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -174,7 +174,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "在当前工作区新建或覆写文本文件（如 .floatsuite/plugins/xxx.plugin、脚本或配置），会自动创建父目录并在修改插件时触发热重载。",
+                "description": "在当前工作区新建或覆写文本文件（新建插件必须使用目录包入口 .floatsuite/plugins/<name>.plugin/index.js 及包内资源如 .floatsuite/plugins/<name>.plugin/keys.txt，禁止单文件插件），会自动创建父目录并在修改插件时触发热重载。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -200,13 +200,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "check_plugin",
-                "description": "在独立隔离的 QuickJS + 内存 SQLite 沙箱中全面校验指定 .plugin/.js 文件：编译语法、manifest 与 actions 契约、render(ctx) 页面结构 Schema（含出错位置 JSON 片段），并支持传入模拟 test_request / test_response / test_event 进行无副作用 dry-run 及写入数据后的 render(ctx) 复测。每次新建或修改插件后必须调用此工具确认通过。",
+                "description": "在独立隔离的 QuickJS + 内存 SQLite 沙箱中全面校验指定的 .plugin/ 目录包（传 .floatsuite/plugins/<name>.plugin 目录或 .floatsuite/plugins/<name>.plugin/index.js，拒绝旧单文件格式）：编译语法、manifest 与 actions 契约、fs.bundle 资源读取、render(ctx) 页面结构 Schema（含出错位置 JSON 片段），并支持传入模拟 test_request / test_response / test_event 进行无副作用 dry-run 及写入数据后的 render(ctx) 复测。每次新建或修改插件后必须调用此工具确认通过。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的插件路径，例如 .floatsuite/plugins/shiro-detect.plugin"
+                            "description": "相对工作区根目录的 .plugin/ 目录包路径或其 index.js，例如 .floatsuite/plugins/shiro-detect.plugin 或 .floatsuite/plugins/shiro-detect.plugin/index.js"
                         },
                         "test_request": {
                             "type": "object",
@@ -1056,21 +1056,7 @@ fn tool_write_file(root: &Path, args: &serde_json::Value, summary: String) -> Ai
 }
 
 fn is_plugin_source_rel(rel: &Path) -> bool {
-    if bundle_dir_for_entry(rel).is_some() {
-        return true;
-    }
-    let ext = rel
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    if ext.as_deref() == Some("plugin") {
-        return true;
-    }
-    if ext.as_deref() == Some("js") {
-        let s = rel.to_string_lossy().replace('\\', "/");
-        return s.starts_with(".floatsuite/plugins/");
-    }
-    false
+    bundle_dir_for_entry(rel).is_some()
 }
 
 fn truncate_preview(s: &str, max_chars: usize) -> String {
@@ -1118,10 +1104,22 @@ fn tool_check_plugin(
                 };
             }
         }
-    } else if resolved_path.is_file() {
+    } else if resolved_path.is_file() && bundle_dir_for_entry(&resolved_path).is_some() {
         resolved_path
+    } else if resolved_path.is_file() {
+        let err = format!(
+            "'{}' is a standalone file; FloatSuite only supports .plugin/ directory bundles (e.g. .floatsuite/plugins/my-tool.plugin/index.js)",
+            clean_rel.display()
+        );
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: "仅支持 .plugin/ 目录包格式".to_owned(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        };
     } else {
-        let err = format!("plugin file '{}' does not exist", clean_rel.display());
+        let err = format!("plugin bundle '{}' does not exist", clean_rel.display());
         return AiToolOutcome {
             ok: false,
             summary,
@@ -1470,10 +1468,11 @@ mod tests {
     fn check_plugin_and_diagnostics_tools_validate_and_report_errors() {
         let dir = tempfile::tempdir().expect("tempdir");
         let plugins_dir = dir.path().join(".floatsuite/plugins");
-        fs::create_dir_all(&plugins_dir).expect("plugins dir");
-        let plugin_path = plugins_dir.join("broken.plugin");
+        let bundle_dir = plugins_dir.join("broken.plugin");
+        fs::create_dir_all(&bundle_dir).expect("bundle dir");
+        let plugin_entry = bundle_dir.join("index.js");
         fs::write(
-            &plugin_path,
+            &plugin_entry,
             r#"
 export const manifest = { id: "broken", name: "Broken", version: "1.0.0", scopes: ["*"] };
 export function render() {
@@ -1490,6 +1489,13 @@ export function render() {
         )
         .expect("write broken plugin");
 
+        // Legacy standalone single-file .plugin must be rejected by check_plugin!
+        fs::write(
+            plugins_dir.join("legacy-single.plugin"),
+            "export const manifest = { id: \"legacy\" };\n",
+        )
+        .expect("write legacy single");
+
         let pm = Arc::new(PluginManager::new(dir.path().join("global-plugins")));
         pm.reload(Some(&plugins_dir), &[]);
 
@@ -1500,12 +1506,22 @@ export function render() {
         );
         let ctx = AiWorkspaceContext {
             workspace_root: dir.path().to_path_buf(),
-            active_tab_summary: "active_tab: file (.floatsuite/plugins/broken.plugin)".to_owned(),
+            active_tab_summary: "active_tab: file (.floatsuite/plugins/broken.plugin/index.js)"
+                .to_owned(),
             plugin_manager: Some(pm),
             plugin_render_errors: render_errors,
         };
 
-        // 1) check_plugin catches the cells array schema bug
+        // 0) Legacy single-file .plugin is explicitly rejected
+        let legacy = execute_tool(
+            &ctx,
+            "check_plugin",
+            r#"{"path": ".floatsuite/plugins/legacy-single.plugin"}"#,
+        );
+        assert!(!legacy.ok);
+        assert!(legacy.tool_result.contains(".plugin/ directory bundles"));
+
+        // 1) check_plugin accepts .plugin/ directory bundle and catches the cells array schema bug
         let bad = execute_tool(
             &ctx,
             "check_plugin",
@@ -1520,16 +1536,16 @@ export function render() {
         assert!(diag.ok);
         assert!(diag.tool_result.contains("invalid type: sequence"));
 
-        // 3) edit_file fixes the plugin and reminds to call check_plugin
+        // 3) edit_file fixes index.js inside the bundle and reminds to call check_plugin
         let fixed = execute_tool(
             &ctx,
             "edit_file",
-            r#"{"path": ".floatsuite/plugins/broken.plugin", "target": "cells: [\"example.com\"]", "replacement": "cells: { host: \"example.com\" }"}"#,
+            r#"{"path": ".floatsuite/plugins/broken.plugin/index.js", "target": "cells: [\"example.com\"]", "replacement": "cells: { host: \"example.com\" }"}"#,
         );
         assert!(fixed.ok);
         assert!(fixed.tool_result.contains("check_plugin"));
 
-        // 4) check_plugin now passes!
+        // 4) check_plugin now passes (both directory path and index.js path)!
         let good = execute_tool(
             &ctx,
             "check_plugin",

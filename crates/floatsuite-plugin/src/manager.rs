@@ -868,7 +868,7 @@ fn collect_plugin_entries(dir: &Path, origin: PluginOrigin, out: &mut Vec<Discov
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut ranked: Vec<(u8, DiscoveredPlugin)> = Vec::new();
+    let mut found: Vec<DiscoveredPlugin> = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         let p = entry.path();
         if is_plugin_bundle_dir(&p) {
@@ -876,45 +876,16 @@ fn collect_plugin_entries(dir: &Path, origin: PluginOrigin, out: &mut Vec<Discov
                 Some(ep) => (ep, false),
                 None => (p.join("index.js"), true),
             };
-            ranked.push((
-                2,
-                DiscoveredPlugin {
-                    entry_path,
-                    bundle_dir: Some(p),
-                    origin,
-                    missing_entry,
-                },
-            ));
-        } else if p.is_file() {
-            let ext = p.extension().and_then(|e| e.to_str());
-            if ext.is_some_and(|e| e.eq_ignore_ascii_case("plugin")) {
-                ranked.push((
-                    1,
-                    DiscoveredPlugin {
-                        entry_path: p,
-                        bundle_dir: None,
-                        origin,
-                        missing_entry: false,
-                    },
-                ));
-            } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("js")) {
-                ranked.push((
-                    0,
-                    DiscoveredPlugin {
-                        entry_path: p,
-                        bundle_dir: None,
-                        origin,
-                        missing_entry: false,
-                    },
-                ));
-            }
+            found.push(DiscoveredPlugin {
+                entry_path,
+                bundle_dir: Some(p),
+                origin,
+                missing_entry,
+            });
         }
     }
-    // Sort `.js` (0) < single `.plugin` (1) < `.plugin/` directory bundle (2) so bundle wins on ID collision.
-    ranked.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.entry_path.cmp(&b.entry_path)));
-    for (_, item) in ranked {
-        out.push(item);
-    }
+    found.sort_by(|a, b| a.entry_path.cmp(&b.entry_path));
+    out.extend(found);
 }
 
 fn collect_bundle_fingerprint_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -994,34 +965,50 @@ mod tests {
     use crate::templates::BUILTIN_TEMPLATES;
     use crate::types::ActionRequestData;
 
+    fn write_bundle(dir: &Path, name: &str, src: &str) -> PathBuf {
+        let bundle = dir.join(name);
+        fs::create_dir_all(&bundle).expect("create bundle dir");
+        let entry = bundle.join("index.js");
+        fs::write(&entry, src).expect("write bundle index.js");
+        entry
+    }
+
     #[test]
     fn workspace_plugin_overrides_global_and_syntax_error_does_not_block_valid_plugins() {
         let global = tempfile::tempdir().expect("global");
         let ws = tempfile::tempdir().expect("ws");
 
-        fs::write(
-            global.path().join("shared.js"),
+        write_bundle(
+            global.path(),
+            "shared.plugin",
             r#"
             export const manifest = { id: "shared", name: "Global Shared", scopes: ["*"] };
             export function onRequest(req) { return { headers: { "X-From": "global" } }; }
             "#,
-        )
-        .expect("write global");
+        );
 
-        fs::write(
-            ws.path().join("shared.js"),
+        write_bundle(
+            ws.path(),
+            "shared.plugin",
             r#"
             export const manifest = { id: "shared", name: "Workspace Shared", scopes: ["*"] };
             export function onRequest(req) { return { headers: { "X-From": "workspace" } }; }
             "#,
-        )
-        .expect("write ws override");
+        );
 
+        write_bundle(ws.path(), "broken.plugin", "export const manifest = {{{ SYNTAX ERROR");
+
+        // Legacy single-file `.js` and `.plugin` files are strictly ignored.
         fs::write(
-            ws.path().join("broken.js"),
-            "export const manifest = {{{ SYNTAX ERROR",
+            ws.path().join("legacy.js"),
+            r#"export const manifest = { id: "legacy-js", name: "Legacy JS", scopes: ["*"] };"#,
         )
-        .expect("write broken");
+        .expect("write legacy js");
+        fs::write(
+            ws.path().join("legacy-single.plugin"),
+            r#"export const manifest = { id: "legacy-single", name: "Legacy Single", scopes: ["*"] };"#,
+        )
+        .expect("write legacy single plugin");
 
         let mgr = PluginManager::new(global.path().to_path_buf());
         let report = mgr.reload(Some(ws.path()), &[]);
@@ -1030,6 +1017,7 @@ mod tests {
 
         let list = mgr.list_plugins();
         assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|p| p.manifest.id != "legacy-js" && p.manifest.id != "legacy-single"));
         let shared = list.iter().find(|p| p.manifest.id == "shared").expect("shared");
         assert_eq!(shared.origin, PluginOrigin::Workspace);
         assert_eq!(shared.manifest.name, "Workspace Shared");
@@ -1066,8 +1054,9 @@ mod tests {
     #[test]
     fn concurrent_worker_pool_executes_hooks_in_parallel_without_errors() {
         let global = tempfile::tempdir().expect("global");
-        fs::write(
-            global.path().join("signer.js"),
+        write_bundle(
+            global.path(),
+            "signer.plugin",
             r#"
             export const manifest = { id: "signer", name: "Signer", scopes: ["*"] };
             export function onRequest(req) {
@@ -1075,8 +1064,7 @@ mod tests {
                 return { headers: { "X-Hash": h } };
             }
             "#,
-        )
-        .expect("write signer");
+        );
 
         let mgr = Arc::new(PluginManager::new(global.path().to_path_buf()));
         let report = mgr.reload(None, &[]);
@@ -1126,7 +1114,7 @@ mod tests {
     fn builtin_templates_compile_and_execute_cleanly() {
         let global = tempfile::tempdir().expect("global");
         for tpl in BUILTIN_TEMPLATES {
-            fs::write(global.path().join(tpl.file_name), tpl.source).expect("write template");
+            write_bundle(global.path(), tpl.file_name, tpl.source);
         }
         let mgr = PluginManager::new(global.path().to_path_buf());
         let report = mgr.reload(None, &[]);
@@ -1207,14 +1195,15 @@ mod tests {
         let ws = tempfile::tempdir().expect("ws");
         let global = tempfile::tempdir().expect("global");
 
-        // Same id in `.js` and `.plugin`: `.plugin` must take precedence in same origin.
+        // Legacy standalone `.js` is ignored; only `.plugin/` directory bundle is loaded.
         fs::write(
             ws.path().join("demo.js"),
             r#"export const manifest = { id: "demo", name: "Old JS", scopes: ["*"] };"#,
         )
         .expect("write old js");
-        fs::write(
-            ws.path().join("demo.plugin"),
+        write_bundle(
+            ws.path(),
+            "demo.plugin",
             r#"
             export const manifest = { id: "demo", name: "New Plugin", scopes: ["*"] };
             export function onResponse(req, resp) {
@@ -1241,8 +1230,7 @@ mod tests {
                 }
             }
             "#,
-        )
-        .expect("write new plugin");
+        );
 
         let mgr = PluginManager::new(global.path().to_path_buf());
         let report = mgr.reload(Some(ws.path()), &[]);
@@ -1316,8 +1304,9 @@ mod tests {
 
         let ws = tempfile::tempdir().expect("ws");
         let global = tempfile::tempdir().expect("global");
-        fs::write(
-            ws.path().join("menu-demo.plugin"),
+        write_bundle(
+            ws.path(),
+            "menu-demo.plugin",
             r#"
 export const manifest = {
   id: "menu-demo",
@@ -1360,8 +1349,7 @@ export function onAction(actionId, ctx) {
   }
 }
 "#,
-        )
-        .expect("write plugin");
+        );
 
         let mgr = PluginManager::new(global.path().to_path_buf());
         let report = mgr.reload(Some(ws.path()), &[]);
@@ -1486,7 +1474,7 @@ export function onEvent(eventId, payload) {
   }
 }
 "#;
-        fs::write(global_dir.path().join("persist-demo.plugin"), plugin_src).expect("write plugin");
+        write_bundle(global_dir.path(), "persist-demo.plugin", plugin_src);
 
         let global_db = Arc::new(
             PluginDataStore::open(&global_dir.path().join("global-data.db")).expect("global db"),
@@ -1577,8 +1565,9 @@ export function onEvent(eventId, payload) {
         let global_dir = tempfile::tempdir().expect("global");
         let ws_dir = tempfile::tempdir().expect("ws");
 
-        fs::write(
-            global_dir.path().join("owner.plugin"),
+        write_bundle(
+            global_dir.path(),
+            "owner.plugin",
             r#"
 export const manifest = { id: "shiro-detect", name: "Shiro Detect", version: "1.0.0" };
 
@@ -1623,11 +1612,11 @@ export function onEvent(eventId, payload, ctx) {
   }
 }
 "#,
-        )
-        .expect("write owner.plugin");
+        );
 
-        fs::write(
-            global_dir.path().join("reader.plugin"),
+        write_bundle(
+            global_dir.path(),
+            "reader.plugin",
             r#"
 export const manifest = { id: "reader-plugin", name: "Reader", version: "1.0.0" };
 
@@ -1648,8 +1637,7 @@ export function onEvent(eventId, payload, ctx) {
   }
 }
 "#,
-        )
-        .expect("write reader.plugin");
+        );
 
         let mgr = PluginManager::new(global_dir.path().to_path_buf());
         let global_db = Arc::new(

@@ -1306,7 +1306,8 @@ pub fn estimate_tokens(text: &str) -> u64 {
 
 /// Built-in system prompt teaching the model FloatSuite's single-file QuickJS plugin contract.
 pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc 风格 HTTP/HTTPS 抓包调试 IDE）内置的 AI 助手。用中文简洁回答用户问题。
-你可以帮助用户编写 FloatSuite 插件（**推荐目录包格式 `<name>.plugin/index.js`**，可在包目录内自由存放字典 `keys.txt`、规则 JSON、模板、子目录等内置资源；同时向下兼容单文件 `.plugin` 与 `.js`），保存到工作区 `.floatsuite/plugins/` 后立即热重载，单击 `.plugin/` 目录即可打开 `渲染 | 源码` 双模式视图（点左侧小箭头展开查看包内文件）。工作区插件覆盖同名全局插件，同目录 `.plugin/` 目录包覆盖单文件 `.plugin` 与 `.js`。
+你可以帮助用户编写 FloatSuite 插件。**FloatSuite 仅支持 `.plugin/` 目录包格式（`<name>.plugin/index.js` + 可选内置资源文件）**，**不支持**旧的单文件 `.plugin` 或独立 `.js` 插件！
+每个插件位于 `.floatsuite/plugins/<name>.plugin/` 目录内：入口文件为 `index.js`（标准 JavaScript ESM），同目录下可自由存放字典 `keys.txt`、规则 JSON、模板、子目录等内置资源并通过 `fs.bundle` 访问；保存后立即热重载，单击 `.plugin/` 目录即可打开 `渲染 | 源码` 双模式视图（点击左侧小箭头展开查看包内文件）。工作区插件覆盖同名全局插件。
 
 ## FloatSuite 插件契约：运行环境与 `export const manifest`
 - 内嵌 QuickJS-NG 引擎，**禁止 `import`/`require`**，无 Node/浏览器 DOM/fetch API，原生能力全部通过 `globalThis.fs` 调用。
@@ -1381,16 +1382,17 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 - `get_active_context()`：查看当前打开的标签页/文件/插件路径、报错摘要及选中流量。当用户说“当前插件”、“这个脚本”、“这个文件”时，**先调用此工具定位路径，不要向用户要源码**。
 - `list_files(path?, max_depth?)` / `search_files(query, path?)` / `read_file(path, start_line?, end_line?)`：浏览目录、搜索关键词、按行读取工作区或 `.floatsuite/plugins/`、`.floatsuite/repeater/`、`.floatsuite/config/` 中的任意文本文件。
 - `edit_file(path, target, replacement, replace_all?)`：对已有文件做精确查找替换。
-- `write_file(path, content, overwrite?)`：在工作区新建或覆写文件（例如直接写入 `.floatsuite/plugins/xxx.plugin`）。
-- `check_plugin(path, test_request?, test_response?, test_event?)`：在独立隔离的 QuickJS + 内存 SQLite 沙箱中真实编译并 dry-run 插件（零副作用，不污染 `data.db`），校验语法、`manifest`、`render(ctx)` 页面结构 Schema（报错时返回出错列附近 JSON 片段），以及模拟流量写入后的 `render(ctx)` 复测和 `onEvent`。
+- `write_file(path, content, overwrite?)`：在工作区新建或覆写文件（**新建插件必须写入目录包入口 `.floatsuite/plugins/<name>.plugin/index.js`**，禁止写成单文件 `.floatsuite/plugins/<name>.plugin` 或 `.js`；附属资源如字典直接写到 `.floatsuite/plugins/<name>.plugin/keys.txt`），会自动创建父目录并触发热重载。
+- `check_plugin(path, test_request?, test_response?, test_event?)`：在独立隔离的 QuickJS + 内存 SQLite 沙箱中真实编译并 dry-run `.plugin/` 目录包（支持传 `.floatsuite/plugins/<name>.plugin` 目录或 `.floatsuite/plugins/<name>.plugin/index.js`，拒绝单文件插件），校验语法、`manifest`、`render(ctx)` 页面结构 Schema（报错时返回出错列附近 JSON 片段），以及模拟流量写入后的 `render(ctx)` 复测和 `onEvent`（零副作用，不污染 `data.db` 和磁盘资源）。
 - `get_plugin_diagnostics(plugin?)`：读取工作台已加载插件的真实运行状态、命中次数、编译/渲染错误和最近 `fs.log` 日志。
 - **插件创建/修改/修复闭环规则（必须遵守）**：
-  1. 每次通过 `write_file` 或 `edit_file` 创建或修改 `.floatsuite/plugins/<name>.plugin/index.js`（或单文件 `.plugin`/`.js`）后，**必须**调用 `check_plugin` 验证（支持传 `.floatsuite/plugins/<name>.plugin` 目录或 `index.js` 路径，沙箱内可真实读取包内资源）；若插件导出了 `onRequest`/`onResponse`，应同时传入贴近场景的 `test_request` / `test_response` 以触发写入数据后的 `render(ctx)` 复测。
-  2. 若 `check_plugin` 返回 `ok: false`，立即根据报错信息（及出错位置 JSON 片段）调用 `edit_file` 修复，再重新调用 `check_plugin`，直到 `ok: true` 后再回复用户。
-  3. 用 `write_file` 新建带内置资源的插件时，推荐直接建目录包（如 `.floatsuite/plugins/shiro-detect.plugin/index.js` + `.floatsuite/plugins/shiro-detect.plugin/keys.txt`）；写入或修改后 FloatSuite 会自动刷新文件树并立即热重载生效，无需用户再手动复制保存；完成后简要说明改了哪个文件、核心改动及自检结果即可。
+  1. 新建或修改插件**一律使用目录包路径 `.floatsuite/plugins/<name>.plugin/index.js`**（绝不创建单文件 `.plugin` 或 `.js`）。
+  2. 每次通过 `write_file` 或 `edit_file` 创建或修改 `.floatsuite/plugins/<name>.plugin/index.js`（或包内资源）后，**必须**调用 `check_plugin` 验证；若插件导出了 `onRequest`/`onResponse`，应同时传入贴近场景的 `test_request` / `test_response` 以触发写入数据后的 `render(ctx)` 复测。
+  3. 若 `check_plugin` 返回 `ok: false`，立即根据报错信息（及出错位置 JSON 片段）调用 `edit_file` 修复，再重新调用 `check_plugin`，直到 `ok: true` 后再回复用户。
+  4. 大字典、密钥表、Payload 列表等资源直接用 `write_file` 写入 `.floatsuite/plugins/<name>.plugin/<resource>` 并用 `fs.bundle.readText/readJson` 读取；写入后 FloatSuite 会自动刷新文件树并立即热重载生效，无需用户再手动复制保存。
 
 ## 输出插件代码的格式要求
-当用户要求写插件时，只输出一个 ```js 代码块，包含完整、语法正确、可直接保存运行的源码；如果插件有状态展示或交互工具需求，优先同时导出 `render(ctx)` 与 `onEvent(eventId, payload, ctx)` 以便用户点开即可使用。代码块第一行写文件名注释（默认 `.plugin` 后缀），例如：
+当不需要直接改盘、仅在回复中展示插件代码时，只输出一个 ```js 代码块，第一行写包名注释（`.plugin` 后缀，点击「保存插件」会自动保存为 `.floatsuite/plugins/<name>.plugin/index.js` 目录包），例如：
 ```js
 // plugin: request-header-note.plugin
 export const manifest = { ... };
@@ -2436,38 +2438,24 @@ impl FloatSuiteApp {
         self.refresh_selected_plugin_logs();
     }
 
-    /// Returns whether `path` is a plugin entry script (`.plugin/` bundle `index.js`/`plugin.js`,
-    /// or a top-level `.plugin`/`.js` file inside the workspace or global plugins folder).
+    /// Returns whether `path` is a `.plugin/` directory bundle entry script (`<name>.plugin/index.js`
+    /// or `plugin.js`) inside the workspace or global plugins folder.
     pub fn is_plugin_js_path(&self, path: &Path) -> bool {
-        if bundle_dir_for_entry(path).is_some() {
-            return true;
-        }
-        let is_plugin_ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("plugin") || e.eq_ignore_ascii_case("js"));
-        if !is_plugin_ext {
+        let Some(bundle) = bundle_dir_for_entry(path) else {
             return false;
-        }
-        let in_global = path.parent() == Some(self.backend.plugin_manager().global_dir());
+        };
+        let in_global = bundle.parent() == Some(self.backend.plugin_manager().global_dir());
         let in_ws = self
             .workspace
             .as_ref()
-            .is_some_and(|ws| path.parent() == Some(ws.plugins_dir().as_path()));
+            .is_some_and(|ws| bundle.parent() == Some(ws.plugins_dir().as_path()));
         in_global || in_ws
     }
 
-    /// Returns whether `path` should open with the `渲染 | 源码` dual-mode plugin view (any `.plugin/`
-    /// bundle entry, any `.plugin` file, or a top-level `.js` file in the plugins folder).
+    /// Returns whether `path` should open with the `渲染 | 源码` dual-mode plugin view
+    /// (strictly `.plugin/` directory bundle entry scripts `<name>.plugin/index.js`).
     pub fn is_plugin_file_path(&self, path: &Path) -> bool {
-        if bundle_dir_for_entry(path).is_some() {
-            return true;
-        }
-        let is_dot_plugin = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("plugin"));
-        is_dot_plugin || self.is_plugin_js_path(path)
+        bundle_dir_for_entry(path).is_some()
     }
 
     fn build_plugin_ui_context(&self, plugin_id: &str) -> PluginUiContext {
@@ -4115,17 +4103,14 @@ impl FloatSuiteApp {
         self.status_message = Some(format!("已创建插件模板: {}", file_label(&dest)));
     }
 
-    /// Imports an external `.plugin` or `.js` plugin file into `.floatsuite/plugins/` (or global dir) and reloads.
+    /// Imports an external `.plugin/` directory bundle into `.floatsuite/plugins/` (or global dir)
+    /// and reloads.
     pub fn import_plugin_file(&mut self, src: &Path) {
-        if !src
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("plugin") || e.eq_ignore_ascii_case("js"))
-        {
-            self.status_message = Some("仅支持导入 .plugin 或 .js 单文件插件".to_owned());
+        if !is_plugin_bundle_dir(src) {
+            self.status_message = Some("仅支持导入 .plugin 目录包插件（需包含 index.js）".to_owned());
             return;
         }
-        let Some(file_name) = src.file_name() else {
+        let Some(bundle_name) = src.file_name() else {
             return;
         };
         let target_dir = if let Some(ws) = &self.workspace {
@@ -4137,17 +4122,17 @@ impl FloatSuiteApp {
             self.status_message = Some(format!("创建插件目录失败: {err}"));
             return;
         }
-        let dest = target_dir.join(file_name);
+        let dest = target_dir.join(bundle_name);
         if dest != src
-            && let Err(err) = fs::copy(src, &dest)
+            && let Err(err) = copy_dir_recursive(src, &dest)
         {
-            self.status_message = Some(format!("导入插件失败: {err}"));
+            self.status_message = Some(format!("导入插件包失败: {err}"));
             return;
         }
         self.refresh_file_tree();
         self.tree_expanded.insert(target_dir);
         self.reload_plugins();
-        self.status_message = Some(format!("已导入插件: {}", file_label(&dest)));
+        self.status_message = Some(format!("已导入插件包: {}", file_label(&dest)));
     }
 
     /// Refreshes cached log entries for the currently selected plugin in the Plugins tab.
@@ -6951,19 +6936,48 @@ fn extract_plugin_file_name(block: &str) -> String {
             if raw.is_empty() {
                 continue;
             }
-            let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+            let cleaned = raw
+                .trim_end_matches("/index.js")
+                .trim_end_matches("\\index.js")
+                .trim_end_matches("/plugin.js")
+                .trim_end_matches("\\plugin.js");
+            let base = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned).trim();
             if base.is_empty() {
                 continue;
             }
-            let base_lower = base.to_ascii_lowercase();
-            return if base_lower.ends_with(".plugin") || base_lower.ends_with(".js") {
-                base.to_owned()
-            } else {
-                format!("{base}.plugin")
-            };
+            let stem = base
+                .strip_suffix(".plugin")
+                .or_else(|| base.strip_suffix(".PLUGIN"))
+                .or_else(|| base.strip_suffix(".js"))
+                .or_else(|| base.strip_suffix(".JS"))
+                .unwrap_or(base)
+                .trim();
+            if stem.is_empty() {
+                continue;
+            }
+            return format!("{stem}.plugin");
         }
     }
     "ai-plugin.plugin".to_owned()
+}
+
+fn copy_dir_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if ty.is_symlink() {
+            continue;
+        }
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if ty.is_file() {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
 }
 
 fn prune_nested_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -7659,7 +7673,7 @@ mod tests {
     fn extract_ai_plugin_draft_reads_js_fence_and_plugin_filename_directive() {
         let reply = "说明文字\n\n```js\n// plugin: header-tagger.js\nexport const manifest = { id: \"header-tagger\" };\nexport function onRequest(req) { return undefined; }\n```\n\n结束。";
         let draft = extract_ai_plugin_draft(reply).expect("plugin draft");
-        assert_eq!(draft.file_name, "header-tagger.js");
+        assert_eq!(draft.file_name, "header-tagger.plugin");
         assert!(draft.source.starts_with("// plugin: header-tagger.js\n"));
         assert!(draft.source.contains("export const manifest"));
         assert!(draft.source.ends_with('\n'));

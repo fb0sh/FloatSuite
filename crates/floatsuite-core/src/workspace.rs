@@ -500,9 +500,9 @@ impl Workspace {
         Ok(())
     }
 
-    /// Writes a plugin into `<root>/.floatsuite/plugins/`, creating a `.plugin/` directory bundle
-    /// (`<stem>.plugin/index.js`) by default (or a single `<stem>.js` file when `.js` is explicitly
-    /// requested), sanitizing the name and avoiding overwrites (`name-2.plugin`, ...).
+    /// Writes a `.plugin/` directory bundle (`<stem>.plugin/index.js`) into
+    /// `<root>/.floatsuite/plugins/`, normalizing any `.js`/`.plugin`/bare input name to
+    /// `<stem>.plugin/index.js` and avoiding overwrites (`name-2.plugin/index.js`, ...).
     pub fn write_workspace_plugin(
         &self,
         file_name: &str,
@@ -512,19 +512,12 @@ impl Workspace {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("ai-plugin.plugin");
-        let (stem_raw, ext) = if let Some(s) = raw
+        let stem_raw = raw
             .strip_suffix(".plugin")
             .or_else(|| raw.strip_suffix(".PLUGIN"))
-        {
-            (s, "plugin")
-        } else if let Some(s) = raw
-            .strip_suffix(".js")
+            .or_else(|| raw.strip_suffix(".js"))
             .or_else(|| raw.strip_suffix(".JS"))
-        {
-            (s, "js")
-        } else {
-            (raw, "plugin")
-        };
+            .unwrap_or(raw);
         let stem: String = stem_raw
             .chars()
             .map(|c| {
@@ -540,25 +533,20 @@ impl Workspace {
         let stem = if stem.is_empty() { "ai-plugin" } else { stem };
         let dir = self.plugins_dir();
         fs::create_dir_all(&dir)?;
-        let mut dest = dir.join(format!("{stem}.{ext}"));
+        let mut dest = dir.join(format!("{stem}.plugin"));
         if dest.exists() {
             for idx in 2u32..=1000 {
-                let candidate = dir.join(format!("{stem}-{idx}.{ext}"));
+                let candidate = dir.join(format!("{stem}-{idx}.plugin"));
                 if !candidate.exists() {
                     dest = candidate;
                     break;
                 }
             }
         }
-        if ext == "plugin" {
-            fs::create_dir_all(&dest)?;
-            let entry = dest.join("index.js");
-            fs::write(&entry, source.as_bytes())?;
-            Ok(entry)
-        } else {
-            fs::write(&dest, source.as_bytes())?;
-            Ok(dest)
-        }
+        fs::create_dir_all(&dest)?;
+        let entry = dest.join("index.js");
+        fs::write(&entry, source.as_bytes())?;
+        Ok(entry)
     }
 
     /// Recursively scans `<root>/.floatsuite` as a single root node for the top sidebar section,
@@ -1638,17 +1626,16 @@ mod tests {
         let p1 = ws
             .write_workspace_plugin("../escape/evil name.js", "export const manifest = {};")
             .expect("write plugin");
-        assert!(p1.starts_with(ws.plugins_dir()));
-        assert_eq!(p1.file_name().and_then(|n| n.to_str()), Some("evil-name.js"));
+        assert_eq!(p1, ws.plugins_dir().join("evil-name.plugin/index.js"));
         let p2 = ws
             .write_workspace_plugin("../escape/evil name.js", "export const manifest = {};")
             .expect("write duplicate plugin");
-        assert_eq!(p2.file_name().and_then(|n| n.to_str()), Some("evil-name-2.js"));
+        assert_eq!(p2, ws.plugins_dir().join("evil-name-2.plugin/index.js"));
         let p3 = ws
             .write_workspace_plugin("中文 插件.js", "export const manifest = {};")
             .expect("write cjk plugin");
         assert!(p3.starts_with(ws.plugins_dir()));
-        assert!(p3.extension().and_then(|e| e.to_str()) == Some("js"));
+        assert_eq!(p3.file_name().and_then(|n| n.to_str()), Some("index.js"));
 
         let b1 = ws
             .write_workspace_plugin("shiro-detect.plugin", "export const manifest = {};")

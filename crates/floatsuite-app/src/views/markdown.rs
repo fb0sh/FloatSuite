@@ -60,8 +60,8 @@ fn lang_from_fence(lang: &str) -> SyntaxLang {
     }
 }
 
-/// Detects whether a fenced code block represents a saveable FloatSuite JS/Plugin file and
-/// returns its suggested `.plugin` (or explicit `.js`) file name.
+/// Detects whether a fenced code block represents a saveable FloatSuite `.plugin/` bundle entry
+/// and returns its normalized `<name>.plugin` bundle name.
 fn detect_plugin_file(lang: &str, code: &str) -> Option<String> {
     let l = lang.trim().to_ascii_lowercase();
     let is_js = matches!(l.as_str(), "js" | "javascript" | "mjs" | "plugin" | "");
@@ -77,15 +77,24 @@ fn detect_plugin_file(lang: &str, code: &str) -> Option<String> {
         .strip_prefix("// plugin:")
         .or_else(|| first_line.strip_prefix("//plugin:"))
     {
-        let raw = rest.trim();
-        if !raw.is_empty() {
-            let lower = raw.to_ascii_lowercase();
-            let name = if lower.ends_with(".plugin") || lower.ends_with(".js") {
-                raw.to_owned()
-            } else {
-                format!("{raw}.plugin")
-            };
-            return Some(name);
+        let raw = rest
+            .trim()
+            .trim_end_matches("/index.js")
+            .trim_end_matches("\\index.js")
+            .trim_end_matches("/plugin.js")
+            .trim_end_matches("\\plugin.js");
+        let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+        if !base.is_empty() {
+            let stem = base
+                .strip_suffix(".plugin")
+                .or_else(|| base.strip_suffix(".PLUGIN"))
+                .or_else(|| base.strip_suffix(".js"))
+                .or_else(|| base.strip_suffix(".JS"))
+                .unwrap_or(base)
+                .trim();
+            if !stem.is_empty() {
+                return Some(format!("{stem}.plugin"));
+            }
         }
     }
     if trimmed.contains("export const manifest") || trimmed.contains("export function render(") {
@@ -613,7 +622,7 @@ fn show_code_card(
                             .small()
                             .primary()
                             .aria_label("保存 AI 插件")
-                            .tooltip(format_args!("保存到 .floatsuite/plugins/{fname} 并热重载"))
+                            .tooltip(format_args!("保存到 .floatsuite/plugins/{fname}/index.js 并热重载"))
                             .clicked()
                     {
                         *out_action = Some(MarkdownAction::SavePlugin {
@@ -651,14 +660,14 @@ mod tests {
             } => {
                 assert_eq!(lang, "js");
                 assert!(code.contains("export const manifest"));
-                assert_eq!(plugin_file.as_deref(), Some("demo.js"));
+                assert_eq!(plugin_file.as_deref(), Some("demo.plugin"));
             }
             other => panic!("expected code block, got {other:?}"),
         }
     }
 
     #[test]
-    fn detect_plugin_file_defaults_to_dot_plugin_and_preserves_explicit_js() {
+    fn detect_plugin_file_normalizes_all_directives_to_dot_plugin_bundle() {
         assert_eq!(
             detect_plugin_file("js", "// plugin: signer.plugin\nexport const manifest = {};"),
             Some("signer.plugin".to_owned())
@@ -669,7 +678,14 @@ mod tests {
         );
         assert_eq!(
             detect_plugin_file("js", "// plugin: legacy.js\nexport const manifest = {};"),
-            Some("legacy.js".to_owned())
+            Some("legacy.plugin".to_owned())
+        );
+        assert_eq!(
+            detect_plugin_file(
+                "js",
+                "// plugin: .floatsuite/plugins/shiro.plugin/index.js\nexport const manifest = {};"
+            ),
+            Some("shiro.plugin".to_owned())
         );
         assert_eq!(
             detect_plugin_file("js", "export function render(ctx) { return { children: [] }; }"),
