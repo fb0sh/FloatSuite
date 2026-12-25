@@ -19,13 +19,136 @@ pub enum PluginOrigin {
     Workspace,
 }
 
+/// Maximum number of explicit `group` path segments accepted per plugin action.
+pub const MAX_ACTION_GROUP_DEPTH: usize = 3;
+
 /// UI context where a plugin right-click action can appear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum ActionTarget {
+    #[serde(rename = "history")]
     History,
+    #[serde(rename = "history.request")]
+    HistoryRequest,
+    #[serde(rename = "history.response")]
+    HistoryResponse,
+    #[serde(rename = "proxy")]
+    Proxy,
+    #[serde(rename = "proxy.request")]
+    ProxyRequest,
+    #[serde(rename = "repeater")]
     Repeater,
+    #[serde(rename = "repeater.response")]
+    RepeaterResponse,
+    #[serde(rename = "file")]
     File,
+    #[serde(rename = "folder")]
+    Folder,
+    #[serde(rename = "editor")]
+    Editor,
+}
+
+impl ActionTarget {
+    /// Parses a JS target identifier (case-insensitive), accepting `"repeater.request"` as an
+    /// alias for [`Self::Repeater`].
+    pub fn parse_js(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "history" => Some(Self::History),
+            "history.request" => Some(Self::HistoryRequest),
+            "history.response" => Some(Self::HistoryResponse),
+            "proxy" => Some(Self::Proxy),
+            "proxy.request" => Some(Self::ProxyRequest),
+            "repeater" | "repeater.request" => Some(Self::Repeater),
+            "repeater.response" => Some(Self::RepeaterResponse),
+            "file" => Some(Self::File),
+            "folder" => Some(Self::Folder),
+            "editor" => Some(Self::Editor),
+            _ => None,
+        }
+    }
+
+    /// Canonical JS identifier exposed in `onAction(actionId, ctx).target`.
+    pub const fn as_js_str(self) -> &'static str {
+        match self {
+            Self::History => "history",
+            Self::HistoryRequest => "history.request",
+            Self::HistoryResponse => "history.response",
+            Self::Proxy => "proxy",
+            Self::ProxyRequest => "proxy.request",
+            Self::Repeater => "repeater",
+            Self::RepeaterResponse => "repeater.response",
+            Self::File => "file",
+            Self::Folder => "folder",
+            Self::Editor => "editor",
+        }
+    }
+
+    /// Returns `true` when this target lives in a dense host menu (row/tree/editor) where
+    /// plugin actions default to folding under a single top-level `插件 ▸` submenu.
+    pub const fn is_dense_host_menu(self) -> bool {
+        matches!(
+            self,
+            Self::History | Self::Proxy | Self::File | Self::Folder | Self::Editor
+        )
+    }
+
+    /// Returns `true` when the UI target can carry a text selection (`ctx.selection`).
+    pub const fn supports_selection(self) -> bool {
+        matches!(
+            self,
+            Self::HistoryRequest
+                | Self::HistoryResponse
+                | Self::ProxyRequest
+                | Self::Repeater
+                | Self::RepeaterResponse
+                | Self::Editor
+        )
+    }
+}
+
+/// How a plugin action should be nested inside a host context menu.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionPlacement {
+    /// Follow host default: dense host menus fold under `插件 ▸`; payload/debug panes group
+    /// directly by plugin at the first level.
+    #[default]
+    Auto,
+    /// Force placement under the `插件 ▸` wrapper even in payload/debug panes.
+    PluginRoot,
+    /// Promote into the current menu's top level (subject to the per-plugin max-2 top slot cap).
+    Top,
+}
+
+impl ActionPlacement {
+    pub fn parse_js(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "plugin_root" | "pluginroot" | "submenu" => Some(Self::PluginRoot),
+            "top" | "root" => Some(Self::Top),
+            _ => None,
+        }
+    }
+}
+
+/// Optional per-target override inside `manifest.actions[].targets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionTargetBinding {
+    pub target: ActionTarget,
+    #[serde(default)]
+    pub group: Option<Vec<String>>,
+    #[serde(default)]
+    pub placement: Option<ActionPlacement>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub order: Option<i32>,
+}
+
+/// Default sort order for plugin actions within the same menu level.
+pub const DEFAULT_ACTION_ORDER: i32 = 100;
+
+fn default_action_order() -> i32 {
+    DEFAULT_ACTION_ORDER
 }
 
 /// Single context-menu action declared by a plugin's `manifest.actions`.
@@ -34,6 +157,89 @@ pub struct PluginActionSpec {
     pub id: String,
     pub title: String,
     pub targets: Vec<ActionTarget>,
+    #[serde(default)]
+    pub bindings: Vec<ActionTargetBinding>,
+    #[serde(default)]
+    pub group: Vec<String>,
+    #[serde(default)]
+    pub placement: ActionPlacement,
+    #[serde(default = "default_action_order")]
+    pub order: i32,
+    #[serde(default)]
+    pub danger: bool,
+    #[serde(default, rename = "separatorBefore")]
+    pub separator_before: bool,
+    #[serde(default, rename = "requiresSelection")]
+    pub requires_selection: bool,
+}
+
+/// Effective action metadata resolved for a specific [`ActionTarget`] (merging any per-target
+/// binding overrides with action-level defaults).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPluginMenuAction {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub action_id: String,
+    pub title: String,
+    pub group: Vec<String>,
+    pub placement: ActionPlacement,
+    pub order: i32,
+    pub danger: bool,
+    pub separator_before: bool,
+    pub requires_selection: bool,
+}
+
+impl PluginActionSpec {
+    /// Resolves this action for `target`, honoring explicit target bindings first and falling
+    /// back from [`ActionTarget::Proxy`] to [`ActionTarget::ProxyRequest`] when not explicitly
+    /// overridden.
+    pub fn resolve_for_target(
+        &self,
+        plugin_id: &str,
+        plugin_name: &str,
+        target: ActionTarget,
+    ) -> Option<ResolvedPluginMenuAction> {
+        let binding = self
+            .bindings
+            .iter()
+            .find(|b| b.target == target)
+            .or_else(|| {
+                if target == ActionTarget::ProxyRequest {
+                    self.bindings.iter().find(|b| b.target == ActionTarget::Proxy)
+                } else {
+                    None
+                }
+            });
+        let matched = binding.is_some()
+            || self.targets.contains(&target)
+            || (target == ActionTarget::ProxyRequest && self.targets.contains(&ActionTarget::Proxy));
+        if !matched {
+            return None;
+        }
+        let title = binding
+            .and_then(|b| b.title.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.title.clone());
+        let group = binding
+            .and_then(|b| b.group.clone())
+            .unwrap_or_else(|| self.group.clone());
+        let placement = binding
+            .and_then(|b| b.placement)
+            .unwrap_or(self.placement);
+        let order = binding.and_then(|b| b.order).unwrap_or(self.order);
+        Some(ResolvedPluginMenuAction {
+            plugin_id: plugin_id.to_owned(),
+            plugin_name: plugin_name.to_owned(),
+            action_id: self.id.clone(),
+            title,
+            group,
+            placement,
+            order,
+            danger: self.danger,
+            separator_before: self.separator_before,
+            requires_selection: self.requires_selection,
+        })
+    }
 }
 
 /// Parsed metadata exported as `export const manifest = { ... }`.
@@ -236,13 +442,21 @@ pub struct ActionResponseData {
     pub content_encoding: Option<String>,
 }
 
-/// Workspace file payload passed to `onAction(actionId, ctx)` for `ActionTarget::File`.
+/// Workspace file payload passed to `onAction(actionId, ctx)` for `ActionTarget::File` / `Editor`.
 #[derive(Debug, Clone)]
 pub struct ActionFileData {
     pub path: PathBuf,
     pub relative_path: String,
     pub name: String,
     pub bytes: Arc<[u8]>,
+}
+
+/// Workspace folder payload passed to `onAction(actionId, ctx)` for `ActionTarget::Folder`.
+#[derive(Debug, Clone)]
+pub struct ActionFolderData {
+    pub path: PathBuf,
+    pub relative_path: String,
+    pub name: String,
 }
 
 /// Context passed into `onAction(actionId, ctx)`.
@@ -252,6 +466,8 @@ pub struct ActionContext {
     pub request: Option<ActionRequestData>,
     pub response: Option<ActionResponseData>,
     pub file: Option<ActionFileData>,
+    pub folder: Option<ActionFolderData>,
+    pub selection: Option<String>,
 }
 
 /// In-place mutation applied to the active Repeater tab when `ActionEffects.replace_repeater` is set.
@@ -297,6 +513,7 @@ pub struct ActionEffects {
     pub notify: Option<String>,
     pub copy: Option<String>,
     pub replace_repeater: Option<RepeaterMutation>,
+    pub replace_proxy: Option<RepeaterMutation>,
     pub open_repeater: Option<NewRepeaterSpec>,
     pub save_file: Option<SaveFileSpec>,
 }

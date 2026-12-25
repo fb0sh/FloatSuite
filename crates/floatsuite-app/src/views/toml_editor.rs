@@ -5,13 +5,14 @@
 //! `file.content` bidirectionally synchronized with the Winc syntax-highlighted source editor.
 
 use cpui::{Color, IconName, Ui};
+use floatsuite_plugin::ResolvedPluginMenuAction;
 use toml::Value;
 
 use crate::actions::KeymapPreset;
 use crate::clipboard::Clipboard;
 use crate::state::{FileTabState, TomlEditMode};
 
-use super::file_editor::show_code_canvas;
+use super::file_editor::{EditorCanvasOutcome, show_code_canvas};
 use super::settings::AiProviderPreset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,19 +51,19 @@ fn detect_config_kind(file: &FileTabState) -> KnownConfigKind {
 }
 
 /// Renders a `.toml` file with a slim `可视化 | 源码` header strip and the selected editor mode.
-///
-/// Returns `(Option<new_dirty>, want_save)`.
 pub fn show_toml_editor(
     file: &mut FileTabState,
     title: &str,
     clipboard: &Clipboard,
+    editor_plugin_actions: &[ResolvedPluginMenuAction],
     ui: &mut Ui<'_>,
-) -> (Option<bool>, bool) {
+) -> EditorCanvasOutcome {
     let t = ui.theme();
     let is_dark = t.is_dark();
     let kind = detect_config_kind(file);
     let mut want_save = false;
     let mut dirty_update: Option<bool> = None;
+    let mut plugin_action = None;
 
     let bar_bg = if is_dark {
         Color::hex(0x1c2029)
@@ -172,12 +173,15 @@ pub fn show_toml_editor(
 
         match file.toml_mode {
             TomlEditMode::Source => {
-                let (changed_dirty, save_clicked) = show_code_canvas(file, title, clipboard, ui);
-                if changed_dirty.is_some() {
-                    dirty_update = changed_dirty;
+                let out = show_code_canvas(file, title, clipboard, editor_plugin_actions, ui);
+                if out.dirty_changed.is_some() {
+                    dirty_update = out.dirty_changed;
                 }
-                if save_clicked {
+                if out.save_clicked {
                     want_save = true;
+                }
+                if out.plugin_action.is_some() {
+                    plugin_action = out.plugin_action;
                 }
             }
             TomlEditMode::Visual => {
@@ -188,7 +192,11 @@ pub fn show_toml_editor(
         }
     });
 
-    (dirty_update, want_save)
+    EditorCanvasOutcome {
+        dirty_changed: dirty_update,
+        save_clicked: want_save,
+        plugin_action,
+    }
 }
 
 fn show_toml_visual_form(

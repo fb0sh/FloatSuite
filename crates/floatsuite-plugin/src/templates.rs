@@ -33,13 +33,20 @@ export const manifest = {
   actions: [
     {
       id: "sign_in_repeater",
-      title: "重新计算 HMAC 签名 (Repeater)",
-      targets: ["repeater"],
+      title: "重新计算 HMAC 签名",
+      group: ["签名"],
+      order: 10,
+      targets: [
+        { target: "repeater", title: "重新计算 HMAC 签名 (Repeater)" },
+        { target: "proxy", title: "重新计算 HMAC 签名 (Proxy)" },
+      ],
     },
     {
       id: "copy_signature",
       title: "复制当前请求 HMAC 签名",
-      targets: ["history", "repeater"],
+      group: ["签名"],
+      order: 20,
+      targets: ["history", "proxy", "repeater"],
     },
   ],
 };
@@ -93,13 +100,20 @@ export function onAction(actionId, ctx) {
   recordSigned(ctx.request.method, ctx.request.target, sign, "Action");
 
   if (actionId === "sign_in_repeater") {
-    return {
-      replaceRepeater: {
-        headers: {
-          "X-Timestamp": ts,
-          "X-Sign": sign,
-        },
+    const patch = {
+      headers: {
+        "X-Timestamp": ts,
+        "X-Sign": sign,
       },
+    };
+    if (ctx.target === "proxy" || ctx.target === "proxy.request") {
+      return {
+        replaceProxy: patch,
+        notify: `已更新拦截请求签名 X-Sign: ${sign.slice(0, 12)}...`,
+      };
+    }
+    return {
+      replaceRepeater: patch,
       notify: `已更新签名 X-Sign: ${sign.slice(0, 12)}...`,
     };
   }
@@ -306,17 +320,31 @@ export const manifest = {
     {
       id: "decode_b64_to_repeater",
       title: "Base64 解码 Body 并打开到 Repeater",
+      group: ["编解码"],
+      order: 10,
       targets: ["history", "repeater"],
+    },
+    {
+      id: "decode_selection_b64",
+      title: "Base64 解码选中文本并复制",
+      group: ["编解码"],
+      order: 20,
+      requiresSelection: true,
+      targets: ["history.request", "history.response", "proxy.request", "repeater", "repeater.response", "editor"],
     },
     {
       id: "to_python_requests",
       title: "复制为 Python requests 脚本",
-      targets: ["history", "repeater"],
+      group: ["导出脚本"],
+      order: 30,
+      targets: ["history", "proxy", "repeater"],
     },
     {
       id: "export_python_poc",
       title: "保存为工作区 Python PoC 文件",
-      targets: ["history", "repeater"],
+      group: ["导出脚本"],
+      order: 40,
+      targets: ["history", "proxy", "repeater"],
     },
   ],
 };
@@ -371,6 +399,13 @@ function buildPythonScript(req) {
 }
 
 export function onAction(actionId, ctx) {
+  if (actionId === "decode_selection_b64") {
+    const sel = (ctx.selection || "").trim();
+    if (!sel) return { notify: "请先选中待解码的 Base64 文本" };
+    const decoded = fs.encoding.utf8Decode(fs.encoding.base64Decode(sel));
+    return { copy: decoded, notify: "已解码选中 Base64 并复制到剪贴板" };
+  }
+
   const req = ctx.request;
   if (!req) {
     return { notify: "当前上下文没有请求报文" };

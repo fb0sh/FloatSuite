@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 
 use cpui::{FileDialog, IconName, Ui};
 use floatsuite_core::workspace::FileTreeNode;
-use floatsuite_plugin::{ActionTarget, PluginActionSpec};
+use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
 use crate::state::{CaExportFormat, FloatSuiteApp, SidebarModal, SidebarMode, TabKind};
+use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::{
     CARD_RADIUS, TopBarChrome, card_border, card_shadow, path_name_cow, sidebar_bg,
     with_chrome_icons, with_top_chrome_icons,
@@ -46,10 +47,11 @@ enum SidebarAction {
     OpenPlugins,
     RunFilePluginAction {
         path: PathBuf,
-        plugin_id: String,
-        plugin_name: String,
-        action_id: String,
-        action_title: String,
+        inv: PluginMenuInvocation,
+    },
+    RunFolderPluginAction {
+        path: PathBuf,
+        inv: PluginMenuInvocation,
     },
 }
 
@@ -78,6 +80,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let has_clipboard = app.file_clipboard.is_some();
     let selected_snapshot = app.tree_selection.clone();
     let file_plugin_actions = app.plugin_actions_for_target(ActionTarget::File);
+    let folder_plugin_actions = app.plugin_actions_for_target(ActionTarget::Folder);
 
     // Floating drag preview pill following cursor while dragging one or more sidebar entries.
     if let Some(DraggedTreePaths(dragged)) = ui.drag_payload::<DraggedTreePaths>().cloned()
@@ -411,6 +414,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             has_clipboard,
                             selected_paths: &selected_snapshot,
                             file_plugin_actions: &file_plugin_actions,
+                            folder_plugin_actions: &folder_plugin_actions,
                         };
                         ui.column().w_fill().gap(4).children(|ui| {
                             if !app.floatsuite_tree.is_empty() {
@@ -654,19 +658,21 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             SidebarAction::OpenProxy => app.open_proxy_tab(),
             SidebarAction::OpenHistory => app.open_history_tab(),
             SidebarAction::OpenPlugins => app.open_plugins_tab(),
-            SidebarAction::RunFilePluginAction {
+            SidebarAction::RunFilePluginAction { path, inv } => app.trigger_file_plugin_action(
                 path,
-                plugin_id,
-                plugin_name,
-                action_id,
-                action_title,
-            } => app.trigger_file_plugin_action(
-                path,
-                plugin_id,
-                plugin_name,
-                action_id,
-                action_title,
+                inv.plugin_id,
+                inv.plugin_name,
+                inv.action_id,
+                inv.action_title,
             ),
+            SidebarAction::RunFolderPluginAction { path, inv } => app
+                .trigger_folder_plugin_action(
+                    path,
+                    inv.plugin_id,
+                    inv.plugin_name,
+                    inv.action_id,
+                    inv.action_title,
+                ),
         }
     }
 }
@@ -799,7 +805,8 @@ struct TreeRenderCtx<'a> {
     history_db: Option<&'a Path>,
     has_clipboard: bool,
     selected_paths: &'a BTreeSet<PathBuf>,
-    file_plugin_actions: &'a [(String, String, PluginActionSpec)],
+    file_plugin_actions: &'a [ResolvedPluginMenuAction],
+    folder_plugin_actions: &'a [ResolvedPluginMenuAction],
 }
 
 impl TreeRenderCtx<'_> {
@@ -998,6 +1005,19 @@ fn render_dir_context_menu(
             });
         }
 
+        if let Some(inv) = show_plugin_menu_items(
+            ui,
+            ActionTarget::Folder,
+            ctx.folder_plugin_actions,
+            false,
+            true,
+        ) {
+            *action = Some(SidebarAction::RunFolderPluginAction {
+                path: dir_buf.clone(),
+                inv,
+            });
+        }
+
         if !batch.is_empty() {
             let del_label = if multi_count > 1 {
                 format!("删除 ({multi_count} 项)")
@@ -1129,23 +1149,17 @@ fn render_file_context_menu(
             });
         }
 
-        if !ctx.file_plugin_actions.is_empty() {
-            ui.menu_separator();
-            for (plugin_id, plugin_name, spec) in ctx.file_plugin_actions {
-                if ui
-                    .menu_item(format_args!("{}", spec.title))
-                    .icon(IconName::Plug)
-                    .clicked()
-                {
-                    *action = Some(SidebarAction::RunFilePluginAction {
-                        path: file_buf.clone(),
-                        plugin_id: plugin_id.clone(),
-                        plugin_name: plugin_name.clone(),
-                        action_id: spec.id.clone(),
-                        action_title: spec.title.clone(),
-                    });
-                }
-            }
+        if let Some(inv) = show_plugin_menu_items(
+            ui,
+            ActionTarget::File,
+            ctx.file_plugin_actions,
+            false,
+            true,
+        ) {
+            *action = Some(SidebarAction::RunFilePluginAction {
+                path: file_buf.clone(),
+                inv,
+            });
         }
 
         if !batch.is_empty() {

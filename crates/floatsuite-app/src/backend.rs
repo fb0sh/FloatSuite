@@ -129,6 +129,7 @@ pub enum BackendEvent {
         plugin_name: String,
         action_title: String,
         repeater_tab_id: Option<u64>,
+        proxy_req_id: Option<u64>,
         result: Result<Box<ActionEffects>, String>,
     },
     /// Async `render(ctx)` result for a `.plugin` declarative UI page.
@@ -1446,6 +1447,8 @@ impl BackendBridge {
                                 name,
                                 bytes: Arc::from(bytes.into_boxed_slice()),
                             }),
+                            folder: None,
+                            selection: None,
                         };
                         mgr.run_action(&plugin_id, &action_id, ctx).map(Box::new)
                     }
@@ -1458,6 +1461,7 @@ impl BackendBridge {
                     plugin_name,
                     action_title,
                     repeater_tab_id: None,
+                    proxy_req_id: None,
                     result,
                 },
             ));
@@ -1466,6 +1470,7 @@ impl BackendBridge {
     }
 
     /// Runs a plugin right-click `onAction` asynchronously on the background blocking pool.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_plugin_action(
         &self,
         plugin_id: String,
@@ -1473,6 +1478,7 @@ impl BackendBridge {
         action_id: String,
         action_title: String,
         repeater_tab_id: Option<u64>,
+        proxy_req_id: Option<u64>,
         ctx: ActionContext,
     ) {
         let mgr = Arc::clone(&self.plugin_manager);
@@ -1485,6 +1491,7 @@ impl BackendBridge {
                     plugin_name,
                     action_title,
                     repeater_tab_id,
+                    proxy_req_id,
                     result,
                 },
             ));

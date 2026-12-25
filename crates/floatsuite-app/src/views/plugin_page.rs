@@ -137,6 +137,15 @@ pub fn show_plugin_file_tab(
     let mut page_action: Option<PluginPageAction> = None;
     let mut dirty_update: Option<bool> = None;
     let mut want_save = false;
+    let mut editor_plugin_act: Option<(
+        crate::views::plugin_menu::PluginMenuInvocation,
+        Option<String>,
+    )> = None;
+    let editor_plugin_actions = if mode == PluginEditMode::Source {
+        app.plugin_actions_for_target(floatsuite_plugin::ActionTarget::Editor)
+    } else {
+        Vec::new()
+    };
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Slim Winc dual-mode header strip matching toml_editor.rs
@@ -292,13 +301,21 @@ pub fn show_plugin_file_tab(
         match mode {
             PluginEditMode::Source => {
                 if let Some(file) = app.files.get_mut(&file_id) {
-                    let (changed_dirty, save_clicked) =
-                        show_code_canvas(file, title, &app.clipboard, ui);
-                    if changed_dirty.is_some() {
-                        dirty_update = changed_dirty;
+                    let out = show_code_canvas(
+                        file,
+                        title,
+                        &app.clipboard,
+                        &editor_plugin_actions,
+                        ui,
+                    );
+                    if out.dirty_changed.is_some() {
+                        dirty_update = out.dirty_changed;
                     }
-                    if save_clicked {
+                    if out.save_clicked {
                         want_save = true;
+                    }
+                    if out.plugin_action.is_some() {
+                        editor_plugin_act = out.plugin_action;
                     }
                 }
             }
@@ -452,6 +469,16 @@ pub fn show_plugin_file_tab(
     }
     if want_save {
         app.save_active_tab();
+    }
+    if let Some((inv, selection)) = editor_plugin_act {
+        app.trigger_editor_plugin_action(
+            file_id,
+            selection,
+            inv.plugin_id,
+            inv.plugin_name,
+            inv.action_id,
+            inv.action_title,
+        );
     }
     if let Some(act) = page_action {
         match act {

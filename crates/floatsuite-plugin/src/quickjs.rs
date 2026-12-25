@@ -16,12 +16,13 @@ use rquickjs::{
 use crate::host_api::{ActivePluginTag, PluginStateStore, install_host_api, value_to_bytes};
 use crate::runtime::{CompiledPlugin, LogSink, PluginError};
 use crate::types::{
-    ActionContext, ActionEffects, ActionFileData, ActionRequestData, ActionResponseData,
-    ActionTarget, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY, HARD_MAX_BODY_BYTES, HeaderEdit,
-    NewRepeaterSpec, PluginActionSpec, PluginEventOutcome, PluginInfo, PluginLogEntry,
-    PluginLogLevel, PluginManifest, PluginOrigin, PluginUiContext, PluginUiPage, RepeaterMutation,
-    RequestHookInput, RequestMutation, RequestPatch, ResponseHookInput, ResponsePatch,
-    SaveFileSpec, combine_path_and_query, format_request_url,
+    ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionPlacement,
+    ActionRequestData, ActionResponseData, ActionTarget, ActionTargetBinding,
+    DEFAULT_ACTION_ORDER, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY, HARD_MAX_BODY_BYTES,
+    HeaderEdit, MAX_ACTION_GROUP_DEPTH, NewRepeaterSpec, PluginActionSpec, PluginEventOutcome,
+    PluginInfo, PluginLogEntry, PluginLogLevel, PluginManifest, PluginOrigin, PluginUiContext,
+    PluginUiPage, RepeaterMutation, RequestHookInput, RequestMutation, RequestPatch,
+    ResponseHookInput, ResponsePatch, SaveFileSpec, combine_path_and_query, format_request_url,
 };
 
 /// Single-VM memory ceiling (32 MiB) per spec §5.2.
@@ -468,6 +469,7 @@ impl WorkerVm {
                         .catch(&ctx)
                         .map_err(|e| format_caught(&e))?;
                     parsed.replace_repeater = None;
+                    parsed.replace_proxy = None;
                     effects = parsed;
                 }
             }
@@ -731,14 +733,62 @@ fn parse_manifest<'js>(
             let title = get_opt_string(aobj, "title")?
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| aid.clone());
-            let raw_targets = get_opt_string_vec(aobj, "targets")?;
+            let default_group = get_opt_group_path(aobj, "group")?.unwrap_or_default();
+            let default_placement = get_opt_string(aobj, "placement")?
+                .and_then(|s| ActionPlacement::parse_js(&s))
+                .unwrap_or(ActionPlacement::Auto);
+            let default_order = get_opt_i32(aobj, "order")?.unwrap_or(DEFAULT_ACTION_ORDER);
+            let danger = get_opt_bool(aobj, "danger")?.unwrap_or(false);
+            let separator_before = get_opt_bool(aobj, "separatorBefore")?.unwrap_or(false);
+            let requires_selection = get_opt_bool(aobj, "requiresSelection")?.unwrap_or(false);
+
             let mut targets = Vec::new();
-            for t in raw_targets {
-                match t.trim().to_ascii_lowercase().as_str() {
-                    "history" => targets.push(ActionTarget::History),
-                    "repeater" => targets.push(ActionTarget::Repeater),
-                    "file" => targets.push(ActionTarget::File),
-                    _ => {}
+            let mut bindings = Vec::new();
+            if let Ok(tval) = aobj.get::<_, Value>("targets")
+                && let Some(tarr) = tval.as_array()
+            {
+                for entry in tarr.iter::<Value>() {
+                    let entry = entry?;
+                    if let Some(s) = entry.as_string() {
+                        let raw = s.to_string()?;
+                        if let Some(target) = ActionTarget::parse_js(&raw) {
+                            if !targets.contains(&target) {
+                                targets.push(target);
+                            }
+                            if !bindings.iter().any(|b: &ActionTargetBinding| b.target == target) {
+                                bindings.push(ActionTargetBinding {
+                                    target,
+                                    group: None,
+                                    placement: None,
+                                    title: None,
+                                    order: None,
+                                });
+                            }
+                        }
+                    } else if let Some(bobj) = entry.as_object() {
+                        let Some(target) = get_opt_string(bobj, "target")?
+                            .and_then(|s| ActionTarget::parse_js(&s))
+                        else {
+                            continue;
+                        };
+                        if !targets.contains(&target) {
+                            targets.push(target);
+                        }
+                        let binding = ActionTargetBinding {
+                            target,
+                            group: get_opt_group_path(bobj, "group")?,
+                            placement: get_opt_string(bobj, "placement")?
+                                .and_then(|s| ActionPlacement::parse_js(&s)),
+                            title: get_opt_string(bobj, "title")?
+                                .filter(|s| !s.trim().is_empty()),
+                            order: get_opt_i32(bobj, "order")?,
+                        };
+                        if let Some(existing) = bindings.iter_mut().find(|b| b.target == target) {
+                            *existing = binding;
+                        } else {
+                            bindings.push(binding);
+                        }
+                    }
                 }
             }
             if !targets.is_empty() {
@@ -746,6 +796,13 @@ fn parse_manifest<'js>(
                     id: aid,
                     title,
                     targets,
+                    bindings,
+                    group: default_group,
+                    placement: default_placement,
+                    order: default_order,
+                    danger,
+                    separator_before,
+                    requires_selection,
                 });
             }
         }
@@ -968,12 +1025,7 @@ fn build_js_action_context<'js>(
     action_ctx: &ActionContext,
 ) -> rquickjs::Result<(Object<'js>, Option<(Object<'js>, BodyOverrideSlot)>)> {
     let obj = Object::new(ctx.clone())?;
-    let target_str = match action_ctx.target {
-        ActionTarget::History => "history",
-        ActionTarget::Repeater => "repeater",
-        ActionTarget::File => "file",
-    };
-    obj.set("target", target_str)?;
+    obj.set("target", action_ctx.target.as_js_str())?;
 
     let mut req_handle = None;
     if let Some(req) = &action_ctx.request {
@@ -988,7 +1040,25 @@ fn build_js_action_context<'js>(
     if let Some(file) = &action_ctx.file {
         obj.set("file", build_js_action_file(ctx, file)?)?;
     }
+    if let Some(folder) = &action_ctx.folder {
+        obj.set("folder", build_js_action_folder(ctx, folder)?)?;
+    }
+    match &action_ctx.selection {
+        Some(sel) => obj.set("selection", sel.as_str())?,
+        None => obj.set("selection", Value::new_null(ctx.clone()))?,
+    }
     Ok((obj, req_handle))
+}
+
+fn build_js_action_folder<'js>(
+    ctx: &Ctx<'js>,
+    folder: &ActionFolderData,
+) -> rquickjs::Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    obj.set("path", folder.path.to_string_lossy().as_ref())?;
+    obj.set("relativePath", folder.relative_path.as_str())?;
+    obj.set("name", folder.name.as_str())?;
+    Ok(obj)
 }
 
 fn build_js_action_request<'js>(
@@ -1143,35 +1213,20 @@ fn parse_action_effects<'js>(
     let notify = get_opt_string(obj, "notify")?;
     let copy = get_opt_string(obj, "copy")?;
 
-    let replace_repeater = if let Ok(v) = obj.get::<_, Value>("replaceRepeater")
-        && let Some(robj) = v.as_object()
-    {
-        let matched_slot = orig_action_req
-            .filter(|(orig, _)| robj == orig)
-            .map(|(_, slot)| slot);
-        let is_snap = matched_slot.is_some();
-        let path = get_opt_string(robj, "path")?;
-        let mut query = get_opt_string(robj, "query")?;
-        if is_snap
-            && path.as_deref().is_some_and(|p| p.contains('?'))
-            && fallback_req.is_some_and(|r| query.as_deref() == Some(r.query.as_str()))
-        {
-            query = None;
-        }
-        Some(RepeaterMutation {
-            scheme: get_opt_string(robj, "scheme")?,
-            host: get_opt_string(robj, "host")?,
-            port: get_opt_i32(robj, "port")?.and_then(|p| u16::try_from(p).ok()),
-            method: get_opt_string(robj, "method")?,
-            path,
-            query,
-            headers: extract_header_edit(ctx, robj, is_snap)?,
-            body: extract_body_edit(ctx, robj, matched_slot)?,
-            auto_content_length: get_opt_bool(robj, "autoContentLength")?,
-        })
-    } else {
-        None
-    };
+    let replace_repeater = extract_repeater_mutation(
+        ctx,
+        obj,
+        "replaceRepeater",
+        orig_action_req,
+        fallback_req,
+    )?;
+    let replace_proxy = extract_repeater_mutation(
+        ctx,
+        obj,
+        "replaceProxy",
+        orig_action_req,
+        fallback_req,
+    )?;
 
     let open_repeater = if let Ok(v) = obj.get::<_, Value>("openRepeater")
         && let Some(oobj) = v.as_object()
@@ -1259,9 +1314,87 @@ fn parse_action_effects<'js>(
         notify,
         copy,
         replace_repeater,
+        replace_proxy,
         open_repeater,
         save_file,
     })
+}
+
+fn extract_repeater_mutation<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    key: &str,
+    orig_action_req: Option<&(Object<'js>, BodyOverrideSlot)>,
+    fallback_req: Option<&ActionRequestData>,
+) -> rquickjs::Result<Option<RepeaterMutation>> {
+    let Ok(v) = obj.get::<_, Value>(key) else {
+        return Ok(None);
+    };
+    let Some(robj) = v.as_object() else {
+        return Ok(None);
+    };
+    let matched_slot = orig_action_req
+        .filter(|(orig, _)| robj == orig)
+        .map(|(_, slot)| slot);
+    let is_snap = matched_slot.is_some();
+    let path = get_opt_string(robj, "path")?;
+    let mut query = get_opt_string(robj, "query")?;
+    if is_snap
+        && path.as_deref().is_some_and(|p| p.contains('?'))
+        && fallback_req.is_some_and(|r| query.as_deref() == Some(r.query.as_str()))
+    {
+        query = None;
+    }
+    Ok(Some(RepeaterMutation {
+        scheme: get_opt_string(robj, "scheme")?,
+        host: get_opt_string(robj, "host")?,
+        port: get_opt_i32(robj, "port")?.and_then(|p| u16::try_from(p).ok()),
+        method: get_opt_string(robj, "method")?,
+        path,
+        query,
+        headers: extract_header_edit(ctx, robj, is_snap)?,
+        body: extract_body_edit(ctx, robj, matched_slot)?,
+        auto_content_length: get_opt_bool(robj, "autoContentLength")?,
+    }))
+}
+
+/// Parses an optional `group` field accepting either a string (`"编解码"`) or string array
+/// (`["编解码", "Base64"]`), trimming blanks and capping depth at [`MAX_ACTION_GROUP_DEPTH`].
+fn get_opt_group_path<'js>(
+    obj: &Object<'js>,
+    key: &str,
+) -> rquickjs::Result<Option<Vec<String>>> {
+    let Ok(v) = obj.get::<_, Value>(key) else {
+        return Ok(None);
+    };
+    if v.is_null() || v.is_undefined() {
+        return Ok(None);
+    }
+    if let Some(s) = v.as_string() {
+        let trimmed = s.to_string()?.trim().to_owned();
+        return Ok(Some(if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed]
+        }));
+    }
+    if let Some(arr) = v.as_array() {
+        let mut segments = Vec::new();
+        for item in arr.iter::<Value>() {
+            let item = item?;
+            if let Some(s) = item.as_string() {
+                let trimmed = s.to_string()?.trim().to_owned();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed);
+                    if segments.len() >= MAX_ACTION_GROUP_DEPTH {
+                        break;
+                    }
+                }
+            }
+        }
+        return Ok(Some(segments));
+    }
+    Ok(None)
 }
 
 fn extract_header_edit<'js>(

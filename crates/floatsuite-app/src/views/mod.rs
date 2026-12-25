@@ -4,6 +4,7 @@ pub mod ai_sidebar;
 pub mod file_editor;
 pub mod history;
 pub mod markdown;
+pub mod plugin_menu;
 pub mod plugin_page;
 pub mod plugins;
 pub mod proxy;
@@ -1515,19 +1516,41 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             if is_plugin_file {
                 plugin_page::show_plugin_file_tab(app, tab_id, file_id, &title, ui);
             } else {
+                let editor_plugin_actions =
+                    app.plugin_actions_for_target(floatsuite_plugin::ActionTarget::Editor);
                 let mut dirty_update: Option<bool> = None;
                 let mut want_save = false;
+                let mut editor_plugin_act: Option<(
+                    plugin_menu::PluginMenuInvocation,
+                    Option<String>,
+                )> = None;
                 if let Some(file) = app.files.get_mut(&file_id) {
-                    let (changed_dirty, save_clicked) =
-                        file_editor::show_file_editor(file, &title, &app.clipboard, ui);
-                    dirty_update = changed_dirty;
-                    want_save = save_clicked;
+                    let out = file_editor::show_file_editor(
+                        file,
+                        &title,
+                        &app.clipboard,
+                        &editor_plugin_actions,
+                        ui,
+                    );
+                    dirty_update = out.dirty_changed;
+                    want_save = out.save_clicked;
+                    editor_plugin_act = out.plugin_action;
                 }
                 if let Some(dirty) = dirty_update {
                     app.set_tab_dirty(tab_id, dirty);
                 }
                 if want_save {
                     app.save_active_tab();
+                }
+                if let Some((inv, selection)) = editor_plugin_act {
+                    app.trigger_editor_plugin_action(
+                        file_id,
+                        selection,
+                        inv.plugin_id,
+                        inv.plugin_name,
+                        inv.action_id,
+                        inv.action_title,
+                    );
                 }
             }
         }

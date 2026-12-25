@@ -4,10 +4,14 @@
 use cpui::{Color, FileDialog, IconName, Ui};
 use floatsuite_core::http_wire::RequestBody;
 use floatsuite_core::workspace::render_stream_proxy_content;
+use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 use floatsuite_proxy::InterceptedRequest;
 
 use crate::file_dialog::DialogPurpose;
 use crate::state::{CaExportFormat, FloatSuiteApp, ProxyRequestViewMode};
+use crate::views::plugin_menu::{
+    PluginMenuInvocation, show_plugin_menu_items, textarea_selection_text,
+};
 
 enum QueueRowAction {
     Select(u64),
@@ -15,6 +19,13 @@ enum QueueRowAction {
     Drop(u64),
     SendToRepeater(u64),
     CopyCurl(u64),
+    CopyText(String),
+    RunPluginAction {
+        req_id: u64,
+        target: ActionTarget,
+        selection: Option<String>,
+        inv: PluginMenuInvocation,
+    },
     ForwardAll,
     DropAll,
 }
@@ -37,6 +48,8 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut row_action: Option<QueueRowAction> = None;
 
     app.proxy.sync_proxy_cmd_display();
+    let proxy_row_plugin_actions = app.plugin_actions_for_target(ActionTarget::Proxy);
+    let proxy_req_plugin_actions = app.plugin_actions_for_target(ActionTarget::ProxyRequest);
     let running = app.proxy.running;
     let queue_len = app.proxy.queue.len();
     let queue_empty = queue_len == 0;
@@ -395,6 +408,20 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                             {
                                                 row_action = Some(QueueRowAction::CopyCurl(req_id));
                                             }
+                                            if let Some(inv) = show_plugin_menu_items(
+                                                ui,
+                                                ActionTarget::Proxy,
+                                                &proxy_row_plugin_actions,
+                                                false,
+                                                true,
+                                            ) {
+                                                row_action = Some(QueueRowAction::RunPluginAction {
+                                                    req_id,
+                                                    target: ActionTarget::Proxy,
+                                                    selection: None,
+                                                    inv,
+                                                });
+                                            }
                                             ui.menu_separator();
                                             if ui.menu_item("Forward All").clicked() {
                                                 row_action = Some(QueueRowAction::ForwardAll);
@@ -411,7 +438,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 });
             })
             .second(|ui| {
-                show_intercept_request_pane(app, ui);
+                show_intercept_request_pane(app, ui, &proxy_req_plugin_actions, &mut row_action);
             });
         app.proxy.queue_split_size = split;
     });
@@ -428,6 +455,26 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     app.clipboard.write_text(ui, &curl);
                     app.status_message = Some("已复制 cURL 命令到剪贴板".to_owned());
                 }
+            }
+            QueueRowAction::CopyText(text) => {
+                app.clipboard.write_text(ui, &text);
+                app.status_message = Some("已复制到剪贴板".to_owned());
+            }
+            QueueRowAction::RunPluginAction {
+                req_id,
+                target,
+                selection,
+                inv,
+            } => {
+                app.trigger_proxy_plugin_action(
+                    req_id,
+                    target,
+                    selection,
+                    inv.plugin_id,
+                    inv.plugin_name,
+                    inv.action_id,
+                    inv.action_title,
+                );
             }
             QueueRowAction::ForwardAll => app.forward_all_intercept(),
             QueueRowAction::DropAll => app.drop_all_intercept(),
@@ -475,7 +522,12 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn show_intercept_request_pane(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+fn show_intercept_request_pane(
+    app: &mut FloatSuiteApp,
+    ui: &mut Ui<'_>,
+    plugin_actions: &[ResolvedPluginMenuAction],
+    row_action: &mut Option<QueueRowAction>,
+) {
     let t = ui.theme();
     let Some(selected) = app.proxy.selected_request().cloned() else {
         ui.column().fill().center().bg(t.background).children(|ui| {
@@ -557,10 +609,37 @@ fn show_intercept_request_pane(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             .no_wrap()
                             .w_fill()
                             .h_fill()
-                            .aria_label("拦截请求报文");
+                            .aria_label("拦截请求报文")
+                            .response();
                         if resp.changed() {
                             app.proxy.editor_dirty = true;
                         }
+                        let sel = textarea_selection_text(ui, &resp, &app.proxy.editor_unified);
+                        let full_text = app.proxy.editor_unified.clone();
+                        ui.context_menu(&resp).children(|ui| {
+                            if let Some(s) = sel.as_ref() {
+                                if ui.menu_item("复制选中内容").icon(IconName::Copy).clicked() {
+                                    *row_action = Some(QueueRowAction::CopyText(s.clone()));
+                                }
+                            } else if ui.menu_item("复制请求报文").icon(IconName::Copy).clicked()
+                            {
+                                *row_action = Some(QueueRowAction::CopyText(full_text.clone()));
+                            }
+                            if let Some(inv) = show_plugin_menu_items(
+                                ui,
+                                ActionTarget::ProxyRequest,
+                                plugin_actions,
+                                sel.is_some(),
+                                true,
+                            ) {
+                                *row_action = Some(QueueRowAction::RunPluginAction {
+                                    req_id,
+                                    target: ActionTarget::ProxyRequest,
+                                    selection: sel.clone(),
+                                    inv,
+                                });
+                            }
+                        });
                     });
                 } else {
                     let alert_title = match &app.proxy.editor_body {
@@ -591,10 +670,50 @@ fn show_intercept_request_pane(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                         .no_wrap()
                                         .w_fill()
                                         .h_fill()
-                                        .aria_label("拦截请求头");
+                                        .aria_label("拦截请求头")
+                                        .response();
                                     if resp.changed() {
                                         app.proxy.editor_dirty = true;
                                     }
+                                    let sel = textarea_selection_text(
+                                        ui,
+                                        &resp,
+                                        &app.proxy.editor_head,
+                                    );
+                                    let head_copy = app.proxy.editor_head.clone();
+                                    ui.context_menu(&resp).children(|ui| {
+                                        if let Some(s) = sel.as_ref() {
+                                            if ui
+                                                .menu_item("复制选中内容")
+                                                .icon(IconName::Copy)
+                                                .clicked()
+                                            {
+                                                *row_action =
+                                                    Some(QueueRowAction::CopyText(s.clone()));
+                                            }
+                                        } else if ui
+                                            .menu_item("复制请求头")
+                                            .icon(IconName::Copy)
+                                            .clicked()
+                                        {
+                                            *row_action =
+                                                Some(QueueRowAction::CopyText(head_copy.clone()));
+                                        }
+                                        if let Some(inv) = show_plugin_menu_items(
+                                            ui,
+                                            ActionTarget::ProxyRequest,
+                                            plugin_actions,
+                                            sel.is_some(),
+                                            true,
+                                        ) {
+                                            *row_action = Some(QueueRowAction::RunPluginAction {
+                                                req_id,
+                                                target: ActionTarget::ProxyRequest,
+                                                selection: sel.clone(),
+                                                inv,
+                                            });
+                                        }
+                                    });
                                 });
                             })
                             .second(|ui| {

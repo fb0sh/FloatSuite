@@ -12,10 +12,10 @@
 
 每个 `.plugin` / `.js` 插件需导出 `manifest` 与一个或多个钩子函数：
 
-- `export const manifest`：`id`、`name`、`priority`（默认 `DEFAULT_PRIORITY`）、`scopes`（通配 Host / 端口 / 路径 / 方法 / Content-Type / `maxBodyBytes`）、`actions`（声明挂入 `history` / `repeater` / `file` 右键或工具栏的动作）。
+- `export const manifest`：`id`、`name`、`priority`（默认 `DEFAULT_PRIORITY`）、`scopes`（通配 Host / 端口 / 路径 / 方法 / Content-Type / `maxBodyBytes`）、`actions`（声明多级右键菜单动作，支持 `history`/`history.request`/`history.response`/`proxy`/`proxy.request`/`repeater`/`repeater.response`/`file`/`folder`/`editor` 共 10 处目标，以及 `group` 多级子菜单、`placement` (`auto`/`plugin_root`/`top`，单插件顶层槽位上限 2)、按目标覆写对象、`order`/`danger`/`separatorBefore`/`requiresSelection`）。
 - `export function onRequest(req)`：流经 Proxy 的请求钩子，先经 Rust 侧 `ScopeMatcher` 预过滤，未命中不进入 JS；请求体采用懒加载 getter，未读取时零拷贝/零解码；可返回 Header 增量 patch、完整改写或 `drop`。
 - `export function onResponse(req, res)`：流经 Proxy 的响应钩子，可改写响应并附加 History `tags` / `note`；超过 `maxBodyBytes` 且未命中 scope 的大响应自动跳过。
-- `export function onAction(actionId, ctx)`：在 History / Repeater / 文件右键触发，返回 `ActionEffects`（`openRepeater`、`replaceRepeater`、`saveFile`、`notify`、`copy` 等）。
+- `export function onAction(actionId, ctx)`：在右键菜单或 Repeater 工具栏触发（由 [plugin_menu.rs](../../crates/floatsuite-app/src/views/plugin_menu.rs) 按位置自适应收纳：列表/文件树/编辑器默认收进 `插件 ▸`，报文调试区直接按插件分组），接收 `ctx = { target, request?, response?, file?, folder?, selection }`，返回 `ActionEffects`（`openRepeater`、`replaceRepeater`、`replaceProxy`、`saveFile`、`notify`、`copy` 等）。
 - `export function render(ctx)`（可选）：返回声明式 Winc 页面对象 `{ title?, subtitle?, body: PluginUiNode[] }`（支持 `column`/`row`/`grid`/`card`/`divider`/`heading`/`text`/`badge`/`stat`/`alert`/`code`/`markdown`/`kv`/`table`/`empty`/`button`/`input`/`switch`/`select`/`segmented`），在工作线程池异步求值（200ms 超时、上限 1000 节点 / 12 层深度 / 单表 200 行）并由 [plugin_page.rs](../../crates/floatsuite-app/src/views/plugin_page.rs) 原生渲染；未导出 `render` 的插件在渲染模式展示内置概览页（指标、Scope、动作、实时日志）。
 - `export function onEvent(eventId, payload, ctx)`（可选）：响应页面按钮、输入框提交、开关、下拉/分段切换或表格行动作，返回 `{ notify?, copy?, openRepeater?, saveFile?, setValues? }`（不支持 `replaceRepeater`），执行完毕在同一 worker 回合内立即重渲染 `render(ctx)`。
 

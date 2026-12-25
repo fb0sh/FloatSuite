@@ -4,9 +4,10 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use cpui::{Align, IconName, TableColumn, Theme, Tone, Ui};
-use floatsuite_plugin::{ActionTarget, PluginActionSpec};
+use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
 use crate::state::{FloatSuiteApp, PayloadViewMode, format_history_url};
+use crate::views::plugin_menu::{show_plugin_menu_items, textarea_selection_text};
 use crate::views::{show_quiet_empty, status_tone, with_chrome_icons, with_toolbar_controls};
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -43,8 +44,11 @@ enum HistoryAction {
     ClearAllConfirmed,
     CopyInspectorReq,
     CopyInspectorResp,
+    CopyText(String),
     RunPluginAction {
         row_id: i64,
+        target: ActionTarget,
+        selection: Option<String>,
         plugin_id: String,
         plugin_name: String,
         action_id: String,
@@ -59,6 +63,8 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut req_view_changed = false;
     let mut resp_view_changed = false;
     let history_plugin_actions = app.plugin_actions_for_target(ActionTarget::History);
+    let history_req_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryRequest);
+    let history_resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryResponse);
 
     // Fire debounced search query once its virtual deadline elapses.
     if let Some(due) = app.history.search_due_at {
@@ -287,7 +293,15 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 }
             })
             .second(|ui| {
-                show_inspector(app, ui, &mut action, &mut req_view_changed, &mut resp_view_changed);
+                show_inspector(
+                    app,
+                    ui,
+                    &history_req_plugin_actions,
+                    &history_resp_plugin_actions,
+                    &mut action,
+                    &mut req_view_changed,
+                    &mut resp_view_changed,
+                );
             });
         app.history.split_size = split_h;
     });
@@ -342,8 +356,14 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .write_text(ui, &app.history.resp_inspector_text);
                 app.status_message = Some("已复制 Response 报文".to_owned());
             }
+            HistoryAction::CopyText(text) => {
+                app.clipboard.write_text(ui, &text);
+                app.status_message = Some("已复制到剪贴板".to_owned());
+            }
             HistoryAction::RunPluginAction {
                 row_id,
+                target,
+                selection,
                 plugin_id,
                 plugin_name,
                 action_id,
@@ -351,6 +371,8 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             } => {
                 app.trigger_history_plugin_action(
                     row_id,
+                    target,
+                    selection,
                     plugin_id,
                     plugin_name,
                     action_id,
@@ -366,7 +388,7 @@ fn render_row_context_menu(
     resp: &cpui::Response,
     row_id: i64,
     selected_ids: &BTreeSet<i64>,
-    plugin_actions: &[(String, String, PluginActionSpec)],
+    plugin_actions: &[ResolvedPluginMenuAction],
     action: &mut Option<HistoryAction>,
 ) {
     let delete_targets: Vec<i64> = if selected_ids.len() > 1 && selected_ids.contains(&row_id) {
@@ -397,23 +419,17 @@ fn render_row_context_menu(
         if ui.menu_item("复制 URL").icon(IconName::Link).clicked() {
             *action = Some(HistoryAction::CopyUrlById(row_id));
         }
-        if !plugin_actions.is_empty() {
-            ui.menu_separator();
-            for (plugin_id, plugin_name, spec) in plugin_actions {
-                if ui
-                    .menu_item(format_args!("{}", spec.title))
-                    .icon(IconName::Plug)
-                    .clicked()
-                {
-                    *action = Some(HistoryAction::RunPluginAction {
-                        row_id,
-                        plugin_id: plugin_id.clone(),
-                        plugin_name: plugin_name.clone(),
-                        action_id: spec.id.clone(),
-                        action_title: spec.title.clone(),
-                    });
-                }
-            }
+        if let Some(inv) = show_plugin_menu_items(ui, ActionTarget::History, plugin_actions, false, true)
+        {
+            *action = Some(HistoryAction::RunPluginAction {
+                row_id,
+                target: ActionTarget::History,
+                selection: None,
+                plugin_id: inv.plugin_id,
+                plugin_name: inv.plugin_name,
+                action_id: inv.action_id,
+                action_title: inv.action_title,
+            });
         }
         ui.menu_separator();
         if ui
@@ -430,6 +446,8 @@ fn render_row_context_menu(
 fn show_inspector(
     app: &mut FloatSuiteApp,
     ui: &mut Ui<'_>,
+    req_plugin_actions: &[ResolvedPluginMenuAction],
+    resp_plugin_actions: &[ResolvedPluginMenuAction],
     action: &mut Option<HistoryAction>,
     req_view_changed: &mut bool,
     resp_view_changed: &mut bool,
@@ -587,13 +605,43 @@ fn show_inspector(
                 if let Some(notice) = &app.history.req_inspector_notice {
                     ui.alert(format_args!("{notice}")).warning();
                 }
-                ui.textarea(&mut app.history.req_inspector_text)
+                let req_resp = ui
+                    .textarea(&mut app.history.req_inspector_text)
                     .mono()
                     .no_wrap()
                     .read_only()
                     .w_fill()
                     .h_fill()
-                    .aria_label("Request 报文");
+                    .aria_label("Request 报文")
+                    .response();
+                let req_sel =
+                    textarea_selection_text(ui, &req_resp, &app.history.req_inspector_text);
+                ui.context_menu(&req_resp).children(|ui| {
+                    if let Some(sel) = req_sel.as_ref() {
+                        if ui.menu_item("复制选中内容").icon(IconName::Copy).clicked() {
+                            *action = Some(HistoryAction::CopyText(sel.clone()));
+                        }
+                    } else if ui.menu_item("复制 Request").icon(IconName::Copy).clicked() {
+                        *action = Some(HistoryAction::CopyInspectorReq);
+                    }
+                    if let Some(inv) = show_plugin_menu_items(
+                        ui,
+                        ActionTarget::HistoryRequest,
+                        req_plugin_actions,
+                        req_sel.is_some(),
+                        true,
+                    ) {
+                        *action = Some(HistoryAction::RunPluginAction {
+                            row_id: selected_id,
+                            target: ActionTarget::HistoryRequest,
+                            selection: req_sel.clone(),
+                            plugin_id: inv.plugin_id,
+                            plugin_name: inv.plugin_name,
+                            action_id: inv.action_id,
+                            action_title: inv.action_title,
+                        });
+                    }
+                });
             });
 
             // Right: Response
@@ -632,13 +680,43 @@ fn show_inspector(
                 if let Some(notice) = &app.history.resp_inspector_notice {
                     ui.alert(format_args!("{notice}")).warning();
                 }
-                ui.textarea(&mut app.history.resp_inspector_text)
+                let resp_resp = ui
+                    .textarea(&mut app.history.resp_inspector_text)
                     .mono()
                     .no_wrap()
                     .read_only()
                     .w_fill()
                     .h_fill()
-                    .aria_label("Response 报文");
+                    .aria_label("Response 报文")
+                    .response();
+                let resp_sel =
+                    textarea_selection_text(ui, &resp_resp, &app.history.resp_inspector_text);
+                ui.context_menu(&resp_resp).children(|ui| {
+                    if let Some(sel) = resp_sel.as_ref() {
+                        if ui.menu_item("复制选中内容").icon(IconName::Copy).clicked() {
+                            *action = Some(HistoryAction::CopyText(sel.clone()));
+                        }
+                    } else if ui.menu_item("复制 Response").icon(IconName::Copy).clicked() {
+                        *action = Some(HistoryAction::CopyInspectorResp);
+                    }
+                    if let Some(inv) = show_plugin_menu_items(
+                        ui,
+                        ActionTarget::HistoryResponse,
+                        resp_plugin_actions,
+                        resp_sel.is_some(),
+                        true,
+                    ) {
+                        *action = Some(HistoryAction::RunPluginAction {
+                            row_id: selected_id,
+                            target: ActionTarget::HistoryResponse,
+                            selection: resp_sel.clone(),
+                            plugin_id: inv.plugin_id,
+                            plugin_name: inv.plugin_name,
+                            action_id: inv.action_id,
+                            action_title: inv.action_title,
+                        });
+                    }
+                });
             });
         });
     });

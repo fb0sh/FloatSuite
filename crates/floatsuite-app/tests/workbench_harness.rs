@@ -1585,10 +1585,12 @@ fn history_and_repeater_right_click_plugin_actions_execute_and_apply_effects() {
     });
     h.frame();
 
-    // Right-click the History row and invoke the plugin action
+    // Right-click the History row: dense host menu folds plugin actions under `插件 ▸`.
     h.secondary_click(Role::Label, "/v1/secret");
     h.frame();
-    h.click(Role::MenuItem, "Base64 解码打开");
+    h.click(Role::MenuItem, "插件");
+    h.frame();
+    h.click(Role::MenuItem, "Demo Actions · Base64 解码打开");
 
     pump_until(&mut h, Duration::from_secs(5), |h| {
         !h.app.repeaters.is_empty()
@@ -1603,10 +1605,10 @@ fn history_and_repeater_right_click_plugin_actions_execute_and_apply_effects() {
         assert!(rep.raw_editor.contains("Hello Plugin!"));
     }
 
-    // Invoke Repeater plugin action from toolbar dropdown
+    // Invoke Repeater plugin action from toolbar dropdown (debug pane omits outer `插件 ▸` wrapper).
     h.click(Role::Button, "Repeater 插件动作");
     h.frame();
-    h.click(Role::MenuItem, "一键加签");
+    h.click(Role::MenuItem, "Demo Actions · 一键加签");
 
     pump_until(&mut h, Duration::from_secs(5), |h| {
         h.app.status_message.as_deref() == Some("signed-ok")
@@ -3955,6 +3957,201 @@ export function render(ctx) {
         h.find(Role::Label, "JavaScript").is_some(),
         "status bar should show JavaScript indicator in plugin Source mode"
     );
+}
+
+#[test]
+fn plugin_multi_level_context_menus_work_across_proxy_folder_editor_and_selection() {
+    use floatsuite_core::http_wire::{RequestBody, TargetEndpoint};
+    use floatsuite_proxy::InterceptedRequest;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plugins_dir = dir.path().join(".floatsuite/plugins");
+    fs::create_dir_all(&plugins_dir).expect("plugins dir");
+    fs::create_dir_all(dir.path().join("src_dir")).expect("src_dir");
+    let sample_file = dir.path().join("src_dir/note.txt");
+    fs::write(&sample_file, "hello SGVsbG8= world").expect("write note.txt");
+
+    fs::write(
+        plugins_dir.join("multi-menu.plugin"),
+        r#"
+export const manifest = {
+  id: "multi-menu",
+  name: "安全工具箱",
+  version: "1.0.0",
+  actions: [
+    {
+      id: "proxy_sign",
+      title: "注入拦截签名头",
+      group: ["签名工具"],
+      targets: ["proxy"],
+    },
+    {
+      id: "folder_scan",
+      title: "记录目录路径",
+      group: ["目录工具"],
+      targets: ["folder"],
+    },
+    {
+      id: "editor_decode",
+      title: "解码选中文本",
+      group: ["编解码"],
+      requiresSelection: true,
+      targets: ["editor"],
+    },
+  ],
+};
+
+export function onAction(actionId, ctx) {
+  if (actionId === "proxy_sign") {
+    return {
+      replaceProxy: {
+        headers: { "X-Proxy-Plugin": "signed" },
+      },
+      notify: "proxy-signed-ok",
+    };
+  }
+  if (actionId === "folder_scan") {
+    return {
+      notify: `folder:${ctx.folder.name}:${ctx.folder.relativePath}`,
+    };
+  }
+  if (actionId === "editor_decode") {
+    const out = fs.encoding.utf8Decode(fs.encoding.base64Decode(ctx.selection.trim()));
+    return {
+      notify: `decoded:${out}`,
+    };
+  }
+}
+"#,
+    )
+    .expect("write multi-menu plugin");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "multi-menu")
+    });
+
+    // 1) Proxy queue row right-click -> `插件 ▸ 安全工具箱 ▸ 签名工具 ▸ 注入拦截签名头` -> replaceProxy
+    h.app.proxy.running = true;
+    h.app.proxy.intercept_enabled = true;
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 1,
+        received_at_ms: 1_700_000_000_000,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "pay.example.test".to_owned(),
+            port: 443,
+        },
+        head_text: "POST /v1/pay HTTP/1.1\r\nHost: pay.example.test".to_owned(),
+        body: RequestBody::Utf8("{\"a\":1}".to_owned()),
+        original_wire: b"POST /v1/pay HTTP/1.1\r\nHost: pay.example.test\r\n\r\n{\"a\":1}"
+            .to_vec(),
+        was_chunked: false,
+    });
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 2,
+        received_at_ms: 1_700_000_001_000,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "other.example.test".to_owned(),
+            port: 443,
+        },
+        head_text: "GET /v2/status HTTP/1.1\r\nHost: other.example.test".to_owned(),
+        body: RequestBody::Utf8(String::new()),
+        original_wire: b"GET /v2/status HTTP/1.1\r\nHost: other.example.test\r\n\r\n".to_vec(),
+        was_chunked: false,
+    });
+    h.app.open_proxy_tab();
+    h.app.select_intercept(1);
+    h.frame();
+
+    // Right-click unselected row #2 while row #1 is clean -> auto-selects #2 and applies replaceProxy
+    h.secondary_click(Role::Label, "https://other.example.test/v2/status");
+    h.frame();
+    h.click(Role::MenuItem, "插件");
+    h.frame();
+    h.click(Role::MenuItem, "安全工具箱");
+    h.frame();
+    h.click(Role::MenuItem, "签名工具");
+    h.frame();
+    h.click(Role::MenuItem, "注入拦截签名头");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.status_message.as_deref() == Some("proxy-signed-ok")
+    });
+    assert_eq!(h.app.proxy.editor_req_id, Some(2));
+    assert!(h.app.proxy.editor_dirty);
+    assert!(h.app.proxy.editor_head.contains("X-Proxy-Plugin: signed"));
+
+    // Dirty protection: row #2 is now dirty; right-clicking row #1 with replaceProxy must NOT clobber #2!
+    h.secondary_click(Role::Label, "https://pay.example.test/v1/pay");
+    h.frame();
+    h.click(Role::MenuItem, "插件");
+    h.frame();
+    h.click(Role::MenuItem, "安全工具箱");
+    h.frame();
+    h.click(Role::MenuItem, "签名工具");
+    h.frame();
+    h.click(Role::MenuItem, "注入拦截签名头");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.status_message.as_deref().is_some_and(|s| s.contains("proxy-signed-ok"))
+    });
+    assert_eq!(
+        h.app.proxy.editor_req_id,
+        Some(2),
+        "dirty editor on row #2 must not be overwritten by replaceProxy targeting row #1"
+    );
+
+    // 2) Sidebar Folder right-click -> `插件 ▸ 安全工具箱 ▸ 目录工具 ▸ 记录目录路径`
+    h.secondary_click(Role::TreeItem, "src_dir");
+    h.frame();
+    h.click(Role::MenuItem, "插件");
+    h.frame();
+    h.click(Role::MenuItem, "安全工具箱");
+    h.frame();
+    h.click(Role::MenuItem, "目录工具");
+    h.frame();
+    h.click(Role::MenuItem, "记录目录路径");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.status_message.as_deref() == Some("folder:src_dir:src_dir")
+    });
+
+    // 3) Code editor right-click with selection -> passes `ctx.selection` and decodes Base64
+    h.app.open_path(sample_file);
+    h.frame();
+    let file_id = match h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        Some(floatsuite_app::state::TabKind::File(fid)) => fid,
+        other => panic!("expected File tab, got {other:?}"),
+    };
+    if let Some(f) = h.app.files.get_mut(&file_id) {
+        // Select "SGVsbG8=" inside "hello SGVsbG8= world"
+        f.anchor = 6;
+        f.cursor = 14;
+    }
+    h.frame();
+    h.secondary_click(Role::MultilineTextInput, "文件内容 note.txt");
+    h.frame();
+    h.click(Role::MenuItem, "插件");
+    h.frame();
+    h.click(Role::MenuItem, "安全工具箱");
+    h.frame();
+    h.click(Role::MenuItem, "编解码");
+    h.frame();
+    h.click(Role::MenuItem, "解码选中文本");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.status_message.as_deref() == Some("decoded:Hello")
+    });
 }
 
 

@@ -22,14 +22,16 @@ pub use runtime::{CompiledPlugin, LogSink, PluginError, PluginRuntime};
 pub use scope::ScopeMatcher;
 pub use templates::{BUILTIN_TEMPLATES, PluginTemplate};
 pub use types::{
-    ActionContext, ActionEffects, ActionFileData, ActionRequestData, ActionResponseData,
-    ActionTarget, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY, HARD_MAX_BODY_BYTES, HeaderEdit,
-    MAX_PLUGIN_TABLE_ROWS, MAX_PLUGIN_UI_DEPTH, MAX_PLUGIN_UI_NODES, NewRepeaterSpec,
-    PluginActionSpec, PluginEventOutcome, PluginInfo, PluginLogEntry, PluginLogLevel,
-    PluginManifest, PluginOrigin, PluginStatus, PluginUiButtonVariant, PluginUiContext,
-    PluginUiJustify, PluginUiKvItem, PluginUiNode, PluginUiOption, PluginUiPage,
-    PluginUiRowAction, PluginUiTableColumn, PluginUiTableRow, PluginUiTone, ReloadReport,
-    RepeaterMutation, RequestHookInput, RequestHookMeta, RequestMutation, RequestPatch,
-    ResponseHookInput, ResponseHookMeta, ResponsePatch, SaveFileSpec, combine_path_and_query,
-    format_request_url, resolve_updated_target,
+    ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionPlacement,
+    ActionRequestData, ActionResponseData, ActionTarget, ActionTargetBinding,
+    DEFAULT_ACTION_ORDER, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY, HARD_MAX_BODY_BYTES,
+    HeaderEdit, MAX_ACTION_GROUP_DEPTH, MAX_PLUGIN_TABLE_ROWS, MAX_PLUGIN_UI_DEPTH,
+    MAX_PLUGIN_UI_NODES, NewRepeaterSpec, PluginActionSpec, PluginEventOutcome, PluginInfo,
+    PluginLogEntry, PluginLogLevel, PluginManifest, PluginOrigin, PluginStatus,
+    PluginUiButtonVariant, PluginUiContext, PluginUiJustify, PluginUiKvItem, PluginUiNode,
+    PluginUiOption, PluginUiPage, PluginUiRowAction, PluginUiTableColumn, PluginUiTableRow,
+    PluginUiTone, ReloadReport, RepeaterMutation, RequestHookInput, RequestHookMeta,
+    RequestMutation, RequestPatch, ResolvedPluginMenuAction, ResponseHookInput, ResponseHookMeta,
+    ResponsePatch, SaveFileSpec, combine_path_and_query, format_request_url,
+    resolve_updated_target,
 };

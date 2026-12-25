@@ -10,10 +10,20 @@ use std::ops::Range;
 
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, IconName, Key, KeyCode, Rect, Sizing, Ui};
+use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
 use crate::clipboard::Clipboard;
 use crate::state::{EditorSnapshot, FileTabState};
+use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::syntax::{HighlightSpan, SyntaxLang, highlight_line, token_style};
+
+/// Result emitted by [`show_file_editor`] and [`show_code_canvas`].
+#[derive(Debug, Default)]
+pub struct EditorCanvasOutcome {
+    pub dirty_changed: Option<bool>,
+    pub save_clicked: bool,
+    pub plugin_action: Option<(PluginMenuInvocation, Option<String>)>,
+}
 
 const EDITOR_FONT_SIZE: f32 = 13.0;
 const EDITOR_LINE_HEIGHT: f32 = 20.0;
@@ -26,14 +36,14 @@ const SCROLLBAR_TRACK_W: f32 = 12.0;
 const FALLBACK_CHAR_W: f32 = 7.8;
 const MAX_UNDO_HISTORY: usize = 200;
 
-/// Renders a Winc-style code/text file editor (or dual-mode visual/source editor for `.toml`),
-/// returning `(Option<new_dirty>, save_clicked)`.
+/// Renders a Winc-style code/text file editor (or dual-mode visual/source editor for `.toml`).
 pub fn show_file_editor(
     file: &mut FileTabState,
     title: &str,
     clipboard: &Clipboard,
+    editor_plugin_actions: &[ResolvedPluginMenuAction],
     ui: &mut Ui<'_>,
-) -> (Option<bool>, bool) {
+) -> EditorCanvasOutcome {
     let t = ui.theme();
     if file.load_failed {
         let msg = file
@@ -45,14 +55,20 @@ pub fn show_file_editor(
                 .title("无法读取文件")
                 .danger();
         });
-        return (None, false);
+        return EditorCanvasOutcome::default();
     }
 
     if file.is_toml() {
-        return super::toml_editor::show_toml_editor(file, title, clipboard, ui);
+        return super::toml_editor::show_toml_editor(
+            file,
+            title,
+            clipboard,
+            editor_plugin_actions,
+            ui,
+        );
     }
 
-    show_code_canvas(file, title, clipboard, ui)
+    show_code_canvas(file, title, clipboard, editor_plugin_actions, ui)
 }
 
 /// Renders the Winc-style frameless syntax-highlighted code canvas directly.
@@ -60,8 +76,9 @@ pub(crate) fn show_code_canvas(
     file: &mut FileTabState,
     title: &str,
     clipboard: &Clipboard,
+    editor_plugin_actions: &[ResolvedPluginMenuAction],
     ui: &mut Ui<'_>,
-) -> (Option<bool>, bool) {
+) -> EditorCanvasOutcome {
     let t = ui.theme();
     let is_dark = t.is_dark();
 
@@ -351,7 +368,7 @@ pub(crate) fn show_code_canvas(
     });
 
     let Some(res) = canvas_res else {
-        return (None, false);
+        return EditorCanvasOutcome::default();
     };
 
     if let Some(m) = measured_metrics {
@@ -751,9 +768,12 @@ pub(crate) fn show_code_canvas(
         }
     }
 
-    let has_sel = ordered_selection(file.anchor, file.cursor).is_some();
+    let selected_text =
+        ordered_selection(file.anchor, file.cursor).map(|r| file.content[r].to_owned());
+    let has_sel = selected_text.is_some();
     let can_undo = !file.undo_stack.is_empty();
     let can_redo = !file.redo_stack.is_empty();
+    let mut plugin_action: Option<(PluginMenuInvocation, Option<String>)> = None;
     ui.context_menu(&res).children(|ui| {
         if ui.menu_item("撤销").disabled(!can_undo).clicked() {
             want_undo = true;
@@ -778,6 +798,15 @@ pub(crate) fn show_code_canvas(
         }
         if ui.menu_item("全选").clicked() {
             want_select_all = true;
+        }
+        if let Some(inv) = show_plugin_menu_items(
+            ui,
+            ActionTarget::Editor,
+            editor_plugin_actions,
+            has_sel,
+            true,
+        ) {
+            plugin_action = Some((inv, selected_text.clone()));
         }
         ui.menu_separator();
         if ui
@@ -866,7 +895,11 @@ pub(crate) fn show_code_canvas(
         ensure_caret_visible(file, vw, vh, char_w, line_h);
     }
 
-    (dirty_update, save_clicked)
+    EditorCanvasOutcome {
+        dirty_changed: dirty_update,
+        save_clicked,
+        plugin_action,
+    }
 }
 
 fn gutter_width(digits: usize, char_w: f32) -> f32 {

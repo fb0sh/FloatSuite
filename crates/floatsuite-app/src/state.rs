@@ -17,9 +17,10 @@ use floatsuite_core::repeater::SendOptions;
 use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistorySummary};
 use floatsuite_core::workspace::{FileTreeNode, RecentWorkspaces, Workspace};
 use floatsuite_plugin::{
-    ActionContext, ActionEffects, ActionRequestData, ActionResponseData, ActionTarget,
-    BUILTIN_TEMPLATES, PluginActionSpec, PluginInfo, PluginLogEntry, PluginUiContext, PluginUiPage,
-    apply_header_edit, combine_path_and_query, resolve_updated_target,
+    ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionRequestData,
+    ActionResponseData, ActionTarget, BUILTIN_TEMPLATES, PluginInfo, PluginLogEntry,
+    PluginUiContext, PluginUiPage, ResolvedPluginMenuAction, apply_header_edit,
+    combine_path_and_query, resolve_updated_target,
 };
 use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent};
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
@@ -1010,6 +1011,8 @@ pub fn build_theme(mode: ThemeMode) -> Theme {
 #[derive(Debug, Clone)]
 pub struct PendingHistoryPluginAction {
     pub history_id: i64,
+    pub target: ActionTarget,
+    pub selection: Option<String>,
     pub plugin_id: String,
     pub plugin_name: String,
     pub action_id: String,
@@ -1163,11 +1166,14 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 每个插件必须 `export const manifest = { id, name, version, description, priority, scopes, methods, contentTypes, maxBodyBytes, actions: [{ id, title, targets }] }`：
 - `scopes`: 通配 Host 数组，例如 ["api.example.com", "*.target.local"] 或 ["*"]；留空则钩子不作用于代理流量。
 - `methods`: 例如 ["POST", "PUT"]，留空 `[]` 表示全部方法；`contentTypes`: 例如 ["application/json", "text/"] 或 ["text/*"]，留空 `[]`（或 `["*"]`）表示不限 Content-Type（包括无 Content-Type 的 GET 请求）；`maxBodyBytes` 默认 1048576。
-- `actions[].targets`: 可取 "history"、"repeater"、"file"（右键菜单动作）。
+- `actions`: 支持多级右键菜单注入，每项可配 `{ id, title, targets, group?, placement?, order?, danger?, separatorBefore?, requiresSelection? }`：
+  - `targets` 支持字符串或按位置覆写对象 `{ target, group?, placement?, title?, order? }`；可用目标：`"history"`、`"history.request"`、`"history.response"`、`"proxy"`（同时覆盖拦截行与请求编辑区）、`"proxy.request"`、`"repeater"`、`"repeater.response"`、`"file"`、`"folder"`、`"editor"`。
+  - 层级规则：列表/文件树/编辑器等高密度右键默认收进 `插件 ▸`，报文调试区默认按插件直接分组；`group` 支持字符串或最多 3 级数组（如 `["编解码", "Base64"]`）；`placement` 支持 `"auto"` / `"plugin_root"` / `"top"`（单插件顶层槽位上限 2 个）。
+  - `requiresSelection: true` 在支持选区的目标上无选中文本时置灰，在行/目录目标上自动隐藏。
 钩子函数（按需导出，不要用 import/require）：
 - `export function onRequest(req)`：`req = { scheme, host, port, method, path, query, headers (object), body (UTF-8 字符串) }`；返回 `{ headers: { ... }, method?, path?, query?, body? }` 修改请求，或 `{ drop: true }` 丢弃请求；不修改返回 undefined。
 - `export function onResponse(req, res)`：`res = { status, headers, body }`；返回 `{ status?, headers?, body?, tags?: ["..."], note?: "..." }` 可改写响应并附加 History 标签/备注。
-- `export function onAction(actionId, ctx)`：`ctx = { request?, response?, file? }`；返回 `{ notify?, copy?, replaceRepeater?: { headers?, body?, method?, path?, query?, ... }, openRepeater?: { scheme, host, port, method, path, query, headers, body, name }, saveFile?: { relativePath, content, open? } }`。
+- `export function onAction(actionId, ctx)`：`ctx = { target, request?, response?, file?, folder?: { path, relativePath, name }, selection: string | null }`；返回 `{ notify?, copy?, replaceRepeater?: { headers?, body?, method?, path?, query?, ... }, replaceProxy?: { ... }, openRepeater?: { scheme, host, port, method, path, query, headers, body, name }, saveFile?: { relativePath, content, open? } }`。
 - `export function render(ctx)`（可选，用于插件可视化页面）：`ctx = { workspace: { name } | null, plugin: { id, name, version, description, enabled, hits, avgUs, lastError }, values, logs }`，返回 `{ title?, subtitle?, body: [Node...] }`。
   - 支持节点 `type`：`column`（`gap?, children`）、`row`（`gap?, justify?: "start"|"between"|"end", children`）、`grid`（`cols: 1..4, gap?, children`）、`card`（`title?, subtitle?, children`）、`divider`、`heading`（`text, level?: 1..3`）、`text`（`text, muted?, mono?, tone?`）、`badge`（`text, tone?`）、`stat`（`label, value, hint?, tone?`）、`alert`（`title?, text, tone?`）、`code`（`code, lang?, title?, copyable?`）、`markdown`（`content`）、`kv`（`items: [{ key, value, mono?, copyable? }]`）、`table`（`id?, columns: [{ key, title, width?, mono? }], rows: [{ id?, cells, tone?, action?: { id, label, payload?, variant? } }], emptyText?`）、`empty`（`title, subtitle?`）、`button`（`id, label, variant?, payload?, disabled?`）、`input`（`id, label?, value?, placeholder?, multiline?: 行数, mono?, submitEvent?`）、`switch`（`id, label, checked?, event?`）、`select`（`id, label?, value?, options: [{ value, label }], event?`）、`segmented`（`id, value?, options: [{ value, label }], event?`）。
   - `tone`: `"default" | "neutral" | "accent" | "info" | "success" | "warning" | "danger"`；`variant`: `"primary" | "outline" | "ghost" | "danger"`。
@@ -3278,18 +3284,19 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Returns `(plugin_id, plugin_name, action_spec)` for enabled plugins targeting `target`.
-    pub fn plugin_actions_for_target(
-        &self,
-        target: ActionTarget,
-    ) -> Vec<(String, String, PluginActionSpec)> {
+    /// Returns resolved context-menu actions for enabled loaded plugins supporting `target`.
+    pub fn plugin_actions_for_target(&self, target: ActionTarget) -> Vec<ResolvedPluginMenuAction> {
         self.backend.plugin_manager().actions_for_target(target)
     }
 
-    /// Triggers a plugin right-click action on a History row, loading its detail asynchronously if needed.
+    /// Triggers a plugin right-click action on a History row or its Request/Response inspector,
+    /// loading its detail asynchronously if needed.
+    #[allow(clippy::too_many_arguments)]
     pub fn trigger_history_plugin_action(
         &mut self,
         history_id: i64,
+        target: ActionTarget,
+        selection: Option<String>,
         plugin_id: String,
         plugin_name: String,
         action_id: String,
@@ -3297,6 +3304,8 @@ impl FloatSuiteApp {
     ) {
         let pending = PendingHistoryPluginAction {
             history_id,
+            target,
+            selection,
             plugin_id,
             plugin_name,
             action_id,
@@ -3330,7 +3339,7 @@ impl FloatSuiteApp {
         let reason = parse_status_reason(resp_head_raw);
 
         let ctx = ActionContext {
-            target: ActionTarget::History,
+            target: pending.target,
             request: Some(ActionRequestData {
                 scheme: detail.summary.scheme.clone(),
                 host: detail.summary.host.clone(),
@@ -3349,6 +3358,8 @@ impl FloatSuiteApp {
                 content_encoding: detail.response_content_encoding.clone(),
             }),
             file: None,
+            folder: None,
+            selection: pending.selection,
         };
         self.backend.run_plugin_action(
             pending.plugin_id,
@@ -3356,15 +3367,19 @@ impl FloatSuiteApp {
             pending.action_id,
             pending.action_title,
             None,
+            None,
             ctx,
         );
     }
 
-    /// Triggers a plugin right-click / toolbar action on an open Repeater tab.
+    /// Triggers a plugin right-click / toolbar action on an open Repeater tab (request or response).
+    #[allow(clippy::too_many_arguments)]
     pub fn trigger_repeater_plugin_action(
         &mut self,
         tab_id: u64,
         rep_id: u64,
+        target: ActionTarget,
+        selection: Option<String>,
         plugin_id: String,
         plugin_name: String,
         action_id: String,
@@ -3398,7 +3413,7 @@ impl FloatSuiteApp {
             });
 
         let ctx = ActionContext {
-            target: ActionTarget::Repeater,
+            target,
             request: Some(ActionRequestData {
                 scheme: doc.target.scheme,
                 host: doc.target.host,
@@ -3411,6 +3426,8 @@ impl FloatSuiteApp {
             }),
             response,
             file: None,
+            folder: None,
+            selection,
         };
         self.backend.run_plugin_action(
             plugin_id,
@@ -3418,6 +3435,82 @@ impl FloatSuiteApp {
             action_id,
             action_title,
             Some(tab_id),
+            None,
+            ctx,
+        );
+    }
+
+    /// Triggers a plugin right-click action on a Proxy intercept queue row or its Request editor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trigger_proxy_plugin_action(
+        &mut self,
+        req_id: u64,
+        target: ActionTarget,
+        selection: Option<String>,
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+    ) {
+        let Some(queued) = self.proxy.queue.iter().find(|r| r.id == req_id) else {
+            return;
+        };
+        // If this request is currently loaded in the Proxy editor, pass the live edited buffer.
+        let (head_text, body_bytes): (String, std::sync::Arc<[u8]>) =
+            if self.proxy.editor_req_id == Some(req_id) && self.proxy.editor_dirty {
+                if self.proxy.is_inline_editable() {
+                    let normalized = self.proxy.editor_unified.replace("\r\n", "\n");
+                    let (h, b) = match normalized.split_once("\n\n") {
+                        Some((head, body)) => (head.to_owned(), body.as_bytes().to_vec()),
+                        None => (normalized, Vec::new()),
+                    };
+                    (h, std::sync::Arc::from(b.into_boxed_slice()))
+                } else {
+                    let b = match &self.proxy.editor_body {
+                        RequestBody::Utf8(s) => std::sync::Arc::from(s.as_bytes()),
+                        RequestBody::RawBytes(bytes) => std::sync::Arc::from(bytes.as_slice()),
+                    };
+                    (self.proxy.editor_head.clone(), b)
+                }
+            } else {
+                let b = match &queued.body {
+                    RequestBody::Utf8(s) => std::sync::Arc::from(s.as_bytes()),
+                    RequestBody::RawBytes(bytes) => std::sync::Arc::from(bytes.as_slice()),
+                };
+                (queued.head_text.clone(), b)
+            };
+
+        let (method, target_str) = parse_request_start_line(&head_text);
+        let (path, query) = match target_str.split_once('?') {
+            Some((p, q)) => (p.to_owned(), q.to_owned()),
+            None => (target_str, String::new()),
+        };
+        let headers = parse_raw_header_pairs(head_text.as_bytes());
+
+        let ctx = ActionContext {
+            target,
+            request: Some(ActionRequestData {
+                scheme: queued.target.scheme.clone(),
+                host: queued.target.host.clone(),
+                port: queued.target.port,
+                method,
+                path,
+                query,
+                headers,
+                body: body_bytes,
+            }),
+            response: None,
+            file: None,
+            folder: None,
+            selection,
+        };
+        self.backend.run_plugin_action(
+            plugin_id,
+            plugin_name,
+            action_id,
+            action_title,
+            None,
+            Some(req_id),
             ctx,
         );
     }
@@ -3450,12 +3543,99 @@ impl FloatSuiteApp {
             });
     }
 
+    /// Triggers a plugin right-click action on a workspace folder asynchronously.
+    pub fn trigger_folder_plugin_action(
+        &mut self,
+        path: PathBuf,
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+    ) {
+        let relative_path = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| path.strip_prefix(&ws.root).ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file_label(&path));
+        let name = file_label(&path);
+        let ctx = ActionContext {
+            target: ActionTarget::Folder,
+            request: None,
+            response: None,
+            file: None,
+            folder: Some(ActionFolderData {
+                path,
+                relative_path,
+                name,
+            }),
+            selection: None,
+        };
+        self.backend.run_plugin_action(
+            plugin_id,
+            plugin_name,
+            action_id,
+            action_title,
+            None,
+            None,
+            ctx,
+        );
+    }
+
+    /// Triggers a plugin right-click action from the Winc code editor canvas, passing the live
+    /// in-memory buffer and optional selected text (`ctx.selection`).
+    pub fn trigger_editor_plugin_action(
+        &mut self,
+        file_id: u64,
+        selection: Option<String>,
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+    ) {
+        let Some(file) = self.files.get(&file_id) else {
+            return;
+        };
+        let path = file.path.clone();
+        let relative_path = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| path.strip_prefix(&ws.root).ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file_label(&path));
+        let name = file_label(&path);
+        let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(file.content.as_bytes());
+        let ctx = ActionContext {
+            target: ActionTarget::Editor,
+            request: None,
+            response: None,
+            file: Some(ActionFileData {
+                path,
+                relative_path,
+                name,
+                bytes,
+            }),
+            folder: None,
+            selection,
+        };
+        self.backend.run_plugin_action(
+            plugin_id,
+            plugin_name,
+            action_id,
+            action_title,
+            None,
+            None,
+            ctx,
+        );
+    }
+
     /// Applies structured [`ActionEffects`] returned by a plugin action on the UI thread.
     pub fn apply_plugin_action_effects(
         &mut self,
         plugin_name: &str,
         action_title: &str,
         repeater_tab_id: Option<u64>,
+        proxy_req_id: Option<u64>,
         effects: ActionEffects,
     ) {
         let mut summary_parts: Vec<String> = Vec::new();
@@ -3463,6 +3643,89 @@ impl FloatSuiteApp {
         if let Some(copy_text) = effects.copy {
             self.plugins.pending_clipboard_text = Some(copy_text);
             summary_parts.push("已复制到剪贴板".to_owned());
+        }
+
+        if let Some(mutation) = effects.replace_proxy
+            && let Some(req_id) = proxy_req_id
+        {
+            let still_queued = self.proxy.queue.iter().any(|r| r.id == req_id);
+            if !still_queued {
+                summary_parts.push("目标拦截请求已放行或丢弃".to_owned());
+            } else if self.proxy.editor_req_id != Some(req_id) && self.proxy.editor_dirty {
+                summary_parts.push("当前拦截请求有未保存修改，已跳过 replaceProxy".to_owned());
+            } else {
+                if self.proxy.editor_req_id != Some(req_id) {
+                    self.select_intercept(req_id);
+                }
+                if self.proxy.editor_req_id == Some(req_id) {
+                    if let Some(auto_cl) = mutation.auto_content_length {
+                        self.proxy.auto_content_length = auto_cl;
+                    }
+                    let (cur_head, cur_body) = if self.proxy.is_inline_editable() {
+                        let normalized = self.proxy.editor_unified.replace("\r\n", "\n");
+                        match normalized.split_once("\n\n") {
+                            Some((h, b)) => (h.to_owned(), RequestBody::Utf8(b.to_owned())),
+                            None => (normalized, RequestBody::Utf8(String::new())),
+                        }
+                    } else {
+                        (self.proxy.editor_head.clone(), self.proxy.editor_body.clone())
+                    };
+                    let (cur_method, cur_target) = parse_request_start_line(&cur_head);
+                    let (cur_path, cur_query) = match cur_target.split_once('?') {
+                        Some((p, q)) => (p.to_owned(), q.to_owned()),
+                        None => (cur_target, String::new()),
+                    };
+                    let new_method = mutation.method.unwrap_or(cur_method);
+                    let (new_path, new_query) = resolve_updated_target(
+                        &cur_path,
+                        &cur_query,
+                        mutation.path.as_deref(),
+                        mutation.query.as_deref(),
+                    );
+                    let mut headers = parse_raw_header_pairs(cur_head.as_bytes());
+                    if let Some(hdr_edit) = mutation.headers {
+                        apply_header_edit(&mut headers, hdr_edit);
+                    }
+                    let target_combined = combine_path_and_query(&new_path, &new_query);
+                    let mut new_head = format!("{new_method} {target_combined} HTTP/1.1");
+                    for (k, v) in &headers {
+                        new_head.push_str("\r\n");
+                        new_head.push_str(k);
+                        new_head.push_str(": ");
+                        new_head.push_str(v);
+                    }
+                    self.proxy.editor_head = new_head;
+                    self.proxy.editor_body = if let Some(new_body_bytes) = mutation.body {
+                        match String::from_utf8(new_body_bytes) {
+                            Ok(text) => RequestBody::Utf8(text),
+                            Err(e) => RequestBody::RawBytes(e.into_bytes()),
+                        }
+                    } else {
+                        cur_body
+                    };
+                    let inline = self.proxy.is_inline_editable();
+                    self.proxy.editor_unified = match &self.proxy.editor_body {
+                        RequestBody::Utf8(b) if inline && b.is_empty() => {
+                            self.proxy.editor_head.clone()
+                        }
+                        RequestBody::Utf8(b) if inline => {
+                            format!("{}\n\n{b}", self.proxy.editor_head)
+                        }
+                        _ => self.proxy.editor_head.clone(),
+                    };
+                    if !inline {
+                        let (preview, notice) =
+                            format_body_protection_preview(&self.proxy.editor_body);
+                        self.proxy.editor_body_preview = preview;
+                        self.proxy.editor_body_notice = notice;
+                    } else {
+                        self.proxy.editor_body_preview.clear();
+                        self.proxy.editor_body_notice = None;
+                    }
+                    self.proxy.editor_dirty = true;
+                    summary_parts.push("已更新拦截请求".to_owned());
+                }
+            }
         }
 
         if let Some(mutation) = effects.replace_repeater
@@ -5126,6 +5389,7 @@ impl FloatSuiteApp {
                     plugin_name,
                     action_title,
                     repeater_tab_id,
+                    proxy_req_id,
                     result,
                 } => {
                     self.plugins.list = self.backend.plugin_manager().list_plugins();
@@ -5136,6 +5400,7 @@ impl FloatSuiteApp {
                                 &plugin_name,
                                 &action_title,
                                 repeater_tab_id,
+                                proxy_req_id,
                                 *effects,
                             );
                         }
@@ -5212,7 +5477,13 @@ impl FloatSuiteApp {
                         }
                     }
                     if let Some(effects) = pending_effects {
-                        self.apply_plugin_action_effects(&plugin_name, "页面交互", None, effects);
+                        self.apply_plugin_action_effects(
+                            &plugin_name,
+                            "页面交互",
+                            None,
+                            None,
+                            effects,
+                        );
                     }
                     self.ensure_active_plugin_page_fresh();
                 }
@@ -6315,10 +6586,12 @@ mod tests {
             "demo",
             "decode",
             None,
+            None,
             ActionEffects {
                 notify: Some("ok-decoded".to_owned()),
                 copy: Some("copied-code".to_owned()),
                 replace_repeater: None,
+                replace_proxy: None,
                 open_repeater: Some(floatsuite_plugin::NewRepeaterSpec {
                     scheme: "https".to_owned(),
                     host: "api.example.com".to_owned(),
@@ -6347,6 +6620,7 @@ mod tests {
             "demo",
             "resign",
             Some(rep_tab_id),
+            None,
             ActionEffects {
                 replace_repeater: Some(floatsuite_plugin::RepeaterMutation {
                     scheme: None,
@@ -6379,6 +6653,7 @@ mod tests {
             "demo",
             "evil",
             None,
+            None,
             ActionEffects {
                 save_file: Some(floatsuite_plugin::SaveFileSpec {
                     relative_path: ".floatsuite/plugins/pwn.js".to_owned(),
@@ -6396,6 +6671,7 @@ mod tests {
         app.apply_plugin_action_effects(
             "demo",
             "poc",
+            None,
             None,
             ActionEffects {
                 save_file: Some(floatsuite_plugin::SaveFileSpec {

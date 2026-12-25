@@ -13,9 +13,9 @@ use crate::runtime::{CompiledPlugin, LogSink, PluginError, PluginRuntime};
 use crate::scope::ScopeMatcher;
 use crate::types::{
     ActionContext, ActionEffects, ActionTarget, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY,
-    HeaderEdit, PluginActionSpec, PluginEventOutcome, PluginInfo, PluginLogEntry, PluginLogLevel,
-    PluginManifest, PluginOrigin, PluginStatus, PluginUiContext, PluginUiPage, ReloadReport,
-    RequestHookInput, RequestHookMeta, RequestMutation, RequestPatch, ResponseHookInput,
+    HeaderEdit, PluginEventOutcome, PluginInfo, PluginLogEntry, PluginLogLevel, PluginManifest,
+    PluginOrigin, PluginStatus, PluginUiContext, PluginUiPage, ReloadReport, RequestHookInput,
+    RequestHookMeta, RequestMutation, RequestPatch, ResolvedPluginMenuAction, ResponseHookInput,
     ResponseHookMeta, ResponsePatch, resolve_updated_target,
 };
 
@@ -683,20 +683,27 @@ impl PluginManager {
         reg.plugins.iter().map(plugin_info_from_registered).collect()
     }
 
-    /// Returns `(plugin_id, plugin_name, action_spec)` for all enabled loaded plugins supporting `target`.
-    pub fn actions_for_target(
-        &self,
-        target: ActionTarget,
-    ) -> Vec<(String, String, PluginActionSpec)> {
+    /// Returns resolved context-menu actions for all enabled loaded plugins supporting `target`.
+    ///
+    /// Actions with `requires_selection: true` are automatically omitted on non-selection targets
+    /// (`History`, `Proxy`, `File`, `Folder`). Actions targeting `Proxy` also apply to
+    /// `ProxyRequest` unless explicitly overridden on `ProxyRequest`.
+    pub fn actions_for_target(&self, target: ActionTarget) -> Vec<ResolvedPluginMenuAction> {
         let reg = self.snapshot();
+        let supports_sel = target.supports_selection();
         let mut out = Vec::new();
         for p in &reg.plugins {
             if !p.enabled || !p.compiled.as_ref().is_some_and(|c| c.has_action_hook) {
                 continue;
             }
             for act in &p.manifest.actions {
-                if act.targets.contains(&target) {
-                    out.push((p.manifest.id.clone(), p.manifest.name.clone(), act.clone()));
+                if let Some(resolved) =
+                    act.resolve_for_target(&p.manifest.id, &p.manifest.name, target)
+                {
+                    if resolved.requires_selection && !supports_sel {
+                        continue;
+                    }
+                    out.push(resolved);
                 }
             }
         }
@@ -1036,6 +1043,8 @@ mod tests {
                     }),
                     response: None,
                     file: None,
+                    folder: None,
+                    selection: None,
                 },
             )
             .expect("run template action");
@@ -1190,5 +1199,129 @@ mod tests {
             &after_page.body[0],
             crate::types::PluginUiNode::Stat { value, .. } if value == "0"
         ));
+    }
+
+    #[test]
+    fn context_menu_targets_bindings_selection_folder_and_replace_proxy_roundtrip() {
+        use crate::types::{ActionFolderData, ActionPlacement};
+
+        let ws = tempfile::tempdir().expect("ws");
+        let global = tempfile::tempdir().expect("global");
+        fs::write(
+            ws.path().join("menu-demo.plugin"),
+            r#"
+export const manifest = {
+  id: "menu-demo",
+  name: "菜单演示",
+  version: "1.0.0",
+  actions: [
+    {
+      id: "sign_proxy",
+      title: "默认标题",
+      group: ["L1", "L2", "L3", "L4-dropped"],
+      placement: "auto",
+      order: 50,
+      targets: [
+        "proxy",
+        { target: "proxy.request", title: "报文区覆盖标题", group: ["签名"], placement: "top", order: 10 },
+        { target: "folder", group: "目录操作" },
+      ],
+    },
+    {
+      id: "decode_sel",
+      title: "解码选中文本",
+      requiresSelection: true,
+      targets: ["proxy", "editor", "history.response", "repeater.response"],
+    },
+  ],
+};
+
+export function onAction(actionId, ctx) {
+  if (actionId === "sign_proxy" && ctx.target === "proxy.request") {
+    return {
+      replaceProxy: { headers: { "X-Proxy-Signed": ctx.selection || "none" } },
+      notify: `signed:${ctx.selection}`,
+    };
+  }
+  if (actionId === "sign_proxy" && ctx.target === "folder") {
+    return { copy: `${ctx.folder.name}:${ctx.folder.relativePath}` };
+  }
+  if (actionId === "decode_sel") {
+    return { copy: `${ctx.target}:${ctx.selection}` };
+  }
+}
+"#,
+        )
+        .expect("write plugin");
+
+        let mgr = PluginManager::new(global.path().to_path_buf());
+        let report = mgr.reload(Some(ws.path()), &[]);
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.errors, 0);
+
+        // Proxy queue row (non-selection): gets sign_proxy with group capped at 3; decode_sel is omitted!
+        let proxy_row_actions = mgr.actions_for_target(ActionTarget::Proxy);
+        assert_eq!(proxy_row_actions.len(), 1);
+        assert_eq!(proxy_row_actions[0].action_id, "sign_proxy");
+        assert_eq!(proxy_row_actions[0].title, "默认标题");
+        assert_eq!(proxy_row_actions[0].group, vec!["L1", "L2", "L3"]);
+
+        // ProxyRequest (selection-capable): sign_proxy uses explicit ProxyRequest binding (not duplicated),
+        // AND decode_sel (from "proxy" shorthand + requiresSelection) appears!
+        let proxy_req_actions = mgr.actions_for_target(ActionTarget::ProxyRequest);
+        assert_eq!(proxy_req_actions.len(), 2);
+        let sign = proxy_req_actions
+            .iter()
+            .find(|a| a.action_id == "sign_proxy")
+            .expect("sign_proxy");
+        assert_eq!(sign.title, "报文区覆盖标题");
+        assert_eq!(sign.group, vec!["签名"]);
+        assert_eq!(sign.placement, ActionPlacement::Top);
+        assert_eq!(sign.order, 10);
+        assert!(proxy_req_actions.iter().any(|a| a.action_id == "decode_sel"));
+
+        // Folder target receives string group parsed as 1-segment vec
+        let folder_actions = mgr.actions_for_target(ActionTarget::Folder);
+        assert_eq!(folder_actions.len(), 1);
+        assert_eq!(folder_actions[0].group, vec!["目录操作"]);
+
+        // Execute proxy.request action with selection -> replaceProxy returned
+        let fx = mgr
+            .run_action(
+                "menu-demo",
+                "sign_proxy",
+                ActionContext {
+                    target: ActionTarget::ProxyRequest,
+                    request: None,
+                    response: None,
+                    file: None,
+                    folder: None,
+                    selection: Some("token123".to_owned()),
+                },
+            )
+            .expect("run proxy action");
+        assert_eq!(fx.notify.as_deref(), Some("signed:token123"));
+        assert!(fx.replace_proxy.is_some());
+
+        // Execute folder action -> ctx.folder populated
+        let folder_fx = mgr
+            .run_action(
+                "menu-demo",
+                "sign_proxy",
+                ActionContext {
+                    target: ActionTarget::Folder,
+                    request: None,
+                    response: None,
+                    file: None,
+                    folder: Some(ActionFolderData {
+                        path: ws.path().join("sub"),
+                        relative_path: "sub".to_owned(),
+                        name: "sub".to_owned(),
+                    }),
+                    selection: None,
+                },
+            )
+            .expect("run folder action");
+        assert_eq!(folder_fx.copy.as_deref(), Some("sub:sub"));
     }
 }
