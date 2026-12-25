@@ -14,6 +14,7 @@ pub mod runtime;
 pub mod scope;
 pub mod templates;
 pub mod types;
+pub mod verify;
 
 pub use host_api::{MAX_PLUGIN_STATE_BYTES, PluginStateStore, StateChangeSink};
 pub use manager::{PluginManager, apply_header_edit};
@@ -21,6 +22,11 @@ pub use pool::QuickJsWorkerPool;
 pub use runtime::{CompiledPlugin, LogSink, PluginError, PluginRuntime};
 pub use scope::ScopeMatcher;
 pub use templates::{BUILTIN_TEMPLATES, PluginTemplate};
+pub use verify::{
+    EventCheckSummary, HookCheckSummary, PluginCheckEvent, PluginCheckHttpRequest,
+    PluginCheckHttpResponse, PluginCheckLogEntry, PluginCheckOptions, PluginCheckReport,
+    PluginHooksSummary, PluginManifestSummary, RenderCheckSummary, check_plugin_source,
+};
 pub use types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionPlacement,
     ActionRequestData, ActionResponseData, ActionTarget, ActionTargetBinding,

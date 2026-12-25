@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,7 +25,7 @@ use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistorySummary};
 use floatsuite_core::workspace::{FileTreeNode, RecentWorkspaces, Workspace};
 use floatsuite_plugin::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionRequestData,
-    ActionResponseData, ActionTarget, BUILTIN_TEMPLATES, PluginInfo, PluginLogEntry,
+    ActionResponseData, ActionTarget, BUILTIN_TEMPLATES, PluginInfo, PluginLogEntry, PluginStatus,
     PluginUiContext, PluginUiPage, ResolvedPluginMenuAction, apply_header_edit,
     combine_path_and_query, resolve_updated_target,
 };
@@ -1326,7 +1327,7 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
    - 返回 `{ notify?, copy?, replaceRepeater?: { scheme?, host?, port?, method?, path?, query?, headers?, body?, bodyBytes?, autoContentLength? }, replaceProxy?: { ... }, openRepeater?: { scheme?, host?, port?, method?, path?, query?, headers?, body?, bodyBytes?, name? }（缺省字段自动继承 ctx.request）, saveFile?: { relativePath, content?, bytes?, overwrite?, open? }（严格限工作区根目录内，禁止 .. 与 .floatsuite/） }`。
 4. `export function render(ctx)`（可选，声明式 Winc 插件页，上限 1000 节点 / 12 层深度 / 单表 200 行）：
    - `ctx = { workspace: { name } | null, plugin: { id, name, version, description, enabled, hits, avgUs, lastError }, values, logs: [{ timestampMs, level, message }] }`，返回 `{ title?, subtitle?, body: [Node...] }`。
-   - 节点 `type`：`column`（`gap?, children`）、`row`（`gap?, justify?: "start"|"between"|"end", children`）、`grid`（`cols: 1..4, gap?, children`）、`card`（`title?, subtitle?, children`）、`divider`、`heading`（`text, level?: 1..3`）、`text`（`text, muted?, mono?, tone?`）、`badge`（`text, tone?`）、`stat`（`label, value, hint?, tone?`）、`alert`（`title?, text, tone?`）、`code`（`code, lang?, title?, copyable?`）、`markdown`（`content`）、`kv`（`items: [{ key, value, mono?, copyable? }]`）、`table`（`id?, columns: [{ key, title, width?, mono? }], rows: [{ id?, cells, tone?, action?: { id, label, payload?, variant? } }], emptyText?`）、`empty`（`title, subtitle?`）、`button`（`id, label, variant?, payload?, disabled?`）、`input`（`id, label?, value?, placeholder?, multiline?: 行数, mono?, submitEvent?`）、`switch`（`id, label, checked?, event?`）、`select`（`id, label?, value?, options: [{ value, label }], event?`）、`segmented`（`id, value?, options: [{ value, label }], event?`）。
+   - 节点 `type`：`column`（`gap?, children`）、`row`（`gap?, justify?: "start"|"between"|"end", children`）、`grid`（`cols: 1..4, gap?, children`）、`card`（`title?, subtitle?, children`）、`divider`、`heading`（`text, level?: 1..3`）、`text`（`text, muted?, mono?, tone?`）、`badge`（`text, tone?`）、`stat`（`label, value, hint?, tone?`）、`alert`（`title?, text, tone?`）、`code`（`code, lang?, title?, copyable?`）、`markdown`（`content`）、`kv`（`items: [{ key, value, mono?, copyable? }]`）、`table`（`id?, columns: [{ key, title, width?, mono? }], rows: [{ id?, cells, tone?, action?: { id, label, payload?, variant? } }], emptyText?`；注意 `rows[].id` 须为字符串如 `String(r.id)`，`rows[].cells` 须为 `{ [colKey]: "字符串" }` 对象而非数组）、`empty`（`title, subtitle?`）、`button`（`id, label, variant?, payload?, disabled?`）、`input`（`id, label?, value?, placeholder?, multiline?: 行数, mono?, submitEvent?`）、`switch`（`id, label, checked?, event?`）、`select`（`id, label?, value?, options: [{ value, label }], event?`）、`segmented`（`id, value?, options: [{ value, label }], event?`）。
    - `tone`: `"default" | "neutral" | "accent" | "info" | "success" | "warning" | "danger"`；`variant`: `"primary" | "outline" | "ghost" | "danger"`。
 5. `export function onEvent(eventId, payload, ctx)`（可选，响应页面交互并自动重调 `render(ctx)`）：
    - 事件约定：`button` 触发 `eventId = id, payload = button.payload`；表格行 `action` 触发 `eventId = action.id, payload = action.payload`；单行 `input` 回车触发 `eventId = submitEvent, payload = { id, value }`；`switch` 触发 `eventId = event || id, payload = { id, value: boolean }`；`select`/`segmented` 触发 `eventId = event || id, payload = { id, value: string }`；所有输入控件实时值也同步在 `ctx.values[id]`。
@@ -1360,13 +1361,18 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 - `fs.compress`：`gzipCompress(data)` / `gzipDecompress(data)`（解压上限 32 MiB）→ `Uint8Array`。
 - `fs.log`：`info(msg)` / `warn(msg)` / `error(msg)`（实时输出到 Plugins 面板与插件页 `ctx.logs`）。
 
-## 工作区文件 Agent 工具（直接读写当前项目）
-你内置了 6 个工作区沙箱工具，可通过 Function Calling 直接操作当前工作区文件（禁止逃逸工作区或写入 `history.flow` / `data.db`）：
-- `get_active_context()`：查看当前打开的标签页/文件/插件路径及选中流量摘要。当用户说“当前插件”、“这个脚本”、“这个文件”时，**先调用此工具定位路径，不要向用户要源码**。
+## 工作区文件与插件自检 Agent 工具（直接读写 + 沙箱验证）
+你内置了 8 个工作区沙箱工具，可通过 Function Calling 直接操作当前工作区文件并验证插件（禁止逃逸工作区或写入 `history.flow` / `data.db`）：
+- `get_active_context()`：查看当前打开的标签页/文件/插件路径、报错摘要及选中流量。当用户说“当前插件”、“这个脚本”、“这个文件”时，**先调用此工具定位路径，不要向用户要源码**。
 - `list_files(path?, max_depth?)` / `search_files(query, path?)` / `read_file(path, start_line?, end_line?)`：浏览目录、搜索关键词、按行读取工作区或 `.floatsuite/plugins/`、`.floatsuite/repeater/`、`.floatsuite/config/` 中的任意文本文件。
 - `edit_file(path, target, replacement, replace_all?)`：对已有文件做精确查找替换。
 - `write_file(path, content, overwrite?)`：在工作区新建或覆写文件（例如直接写入 `.floatsuite/plugins/xxx.plugin`）。
-- 写入或修改 `.floatsuite/plugins/*.plugin` 后，FloatSuite 会自动刷新文件树并立即热重载插件生效，无需用户再手动复制保存；完成后简要说明改了哪个文件和核心改动即可。
+- `check_plugin(path, test_request?, test_response?, test_event?)`：在独立隔离的 QuickJS + 内存 SQLite 沙箱中真实编译并 dry-run 插件（零副作用，不污染 `data.db`），校验语法、`manifest`、`render(ctx)` 页面结构 Schema（报错时返回出错列附近 JSON 片段），以及模拟流量写入后的 `render(ctx)` 复测和 `onEvent`。
+- `get_plugin_diagnostics(plugin?)`：读取工作台已加载插件的真实运行状态、命中次数、编译/渲染错误和最近 `fs.log` 日志。
+- **插件创建/修改/修复闭环规则（必须遵守）**：
+  1. 每次通过 `write_file` 或 `edit_file` 创建或修改 `.floatsuite/plugins/*.plugin`（或 `.js`）后，**必须**调用 `check_plugin` 验证；若插件导出了 `onRequest`/`onResponse`，应同时传入贴近场景的 `test_request` / `test_response` 以触发写入数据后的 `render(ctx)` 复测。
+  2. 若 `check_plugin` 返回 `ok: false`，立即根据报错信息（及出错位置 JSON 片段）调用 `edit_file` 修复，再重新调用 `check_plugin`，直到 `ok: true` 后再回复用户。
+  3. 写入或修改 `.floatsuite/plugins/*.plugin` 后，FloatSuite 会自动刷新文件树并立即热重载插件生效，无需用户再手动复制保存；完成后简要说明改了哪个文件、核心改动及自检结果即可。
 
 ## 输出插件代码的格式要求
 当用户要求写插件时，只输出一个 ```js 代码块，包含完整、语法正确、可直接保存运行的源码；如果插件有状态展示或交互工具需求，优先同时导出 `render(ctx)` 与 `onEvent(eventId, payload, ctx)` 以便用户点开即可使用。代码块第一行写文件名注释（默认 `.plugin` 后缀），例如：
@@ -3505,6 +3511,16 @@ impl FloatSuiteApp {
                         lines.push(format!("active_tab: file ({rel})"));
                         if let Some(info) = self.plugin_info_for_path(&file.path) {
                             lines.push(format!("active_plugin_id: {}", info.manifest.id));
+                            if let PluginStatus::Error(err) = &info.status {
+                                lines.push(format!("active_plugin_compile_error: {err}"));
+                            }
+                            if let Some(render_err) = self
+                                .plugin_pages
+                                .get(&info.manifest.id)
+                                .and_then(|st| st.error.as_deref())
+                            {
+                                lines.push(format!("active_plugin_render_error: {render_err}"));
+                            }
                         }
                     }
                 }
@@ -3544,10 +3560,42 @@ impl FloatSuiteApp {
         if let Some(flow) = self.capture_active_ai_context() {
             lines.push(format!("active_flow: {}", flow.label));
         }
+        let plugin_render_errors = self
+            .plugin_pages
+            .iter()
+            .filter_map(|(id, st)| st.error.as_ref().map(|err| (id.clone(), err.clone())))
+            .collect();
         Some(AiWorkspaceContext {
             workspace_root: ws.root.clone(),
             active_tab_summary: lines.join("\n"),
+            plugin_manager: Some(Arc::clone(self.backend.plugin_manager())),
+            plugin_render_errors,
         })
+    }
+
+    /// Opens the AI assistant panel and dispatches a targeted repair request for a broken plugin
+    /// (compile error or `render(ctx)` error) so the agent can read, edit, and `check_plugin` it.
+    pub fn ask_ai_to_fix_plugin(&mut self, file_path: &Path, error: &str) {
+        self.ai_panel_visible = true;
+        let rel = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| file_path.strip_prefix(&ws.root).ok())
+            .unwrap_or(file_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let prompt = format!(
+            "请修复插件 `{rel}` 的报错：\n```\n{error}\n```\n请先读取该文件，定位问题后直接修改并用 check_plugin 校验通过。"
+        );
+        if self.ai.sending {
+            self.ai.input = prompt;
+            self.status_message = Some(
+                "AI 正在生成中，已将修复指令填入输入框（可按 Enter 排队或 ⌘Enter 打断插入）"
+                    .to_owned(),
+            );
+            return;
+        }
+        self.send_ai_prompt_with_images(prompt, None, Vec::new());
     }
 
     /// Starts a fresh empty AI conversation session while preserving all previous sessions.
@@ -7672,6 +7720,9 @@ mod tests {
             "fs.compress",
             "gzipDecompress",
             "fs.log",
+            // Agent plugin check & diagnostics tools
+            "check_plugin",
+            "get_plugin_diagnostics",
         ] {
             assert!(
                 AI_SYSTEM_PROMPT.contains(needle),

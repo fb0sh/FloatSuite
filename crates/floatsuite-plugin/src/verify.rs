@@ -1,0 +1,972 @@
+//! Isolated sandbox verifier for FloatSuite `.plugin` / `.js` files.
+//!
+//! Compiles and dry-runs a plugin inside an ephemeral QuickJS `WorkerVm` backed by in-memory
+//! SQLite stores (`PluginDataStore::open_in_memory`) so the AI assistant can verify syntax,
+//! `manifest`, `render(ctx)` JSON schema (both empty and populated states), `onRequest`,
+//! `onResponse`, and `onEvent` without touching workspace `data.db` or live proxy state.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use floatsuite_core::plugin_data::PluginDataStore;
+use serde::{Deserialize, Serialize};
+
+use crate::host_api::PluginStateStore;
+use crate::quickjs::{WorkerVm, inspect_esm_plugin};
+use crate::runtime::{LogSink, PluginError};
+use crate::scope::ScopeMatcher;
+use crate::types::{
+    HeaderEdit, PluginInfo, PluginLogEntry, PluginLogLevel, PluginOrigin, PluginStatus,
+    PluginUiContext, PluginUiNode, PluginUiPage, RequestHookInput, RequestHookMeta, RequestPatch,
+    ResponseHookInput, ResponseHookMeta,
+};
+
+/// Optional synthetic HTTP request used to dry-run `onRequest(req)` (and as request context for
+/// `onResponse(req, res)`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCheckHttpRequest {
+    #[serde(default)]
+    pub scheme: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// Optional synthetic HTTP response used to dry-run `onResponse(req, res)`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCheckHttpResponse {
+    #[serde(default)]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// Optional synthetic UI event used to dry-run `onEvent(eventId, payload, ctx)` + re-render.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCheckEvent {
+    pub event_id: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub values: HashMap<String, serde_json::Value>,
+}
+
+/// Options controlling one isolated [`check_plugin_source`] verification run.
+#[derive(Debug, Clone, Default)]
+pub struct PluginCheckOptions {
+    pub workspace_name: Option<String>,
+    pub test_request: Option<PluginCheckHttpRequest>,
+    pub test_response: Option<PluginCheckHttpResponse>,
+    pub test_event: Option<PluginCheckEvent>,
+    pub initial_values: HashMap<String, serde_json::Value>,
+}
+
+/// Compact summary of parsed `manifest` fields returned inside [`PluginCheckReport`].
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginManifestSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub scopes: Vec<String>,
+    pub methods: Vec<String>,
+    pub content_types: Vec<String>,
+    pub actions_count: usize,
+}
+
+/// Summary of which hook functions the plugin exports.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PluginHooksSummary {
+    pub on_request: bool,
+    pub on_response: bool,
+    pub on_action: bool,
+    pub render: bool,
+    pub on_event: bool,
+}
+
+/// Summary of validating `render(ctx)` output against `PluginUiPage`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RenderCheckSummary {
+    pub ok: bool,
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub node_count: usize,
+    pub table_count: usize,
+    pub table_row_counts: Vec<usize>,
+    pub error: Option<String>,
+}
+
+/// Summary of dry-running `onRequest(req)` or `onResponse(req, res)`.
+#[derive(Debug, Clone, Serialize)]
+pub struct HookCheckSummary {
+    pub ok: bool,
+    pub matched_scope: bool,
+    pub dropped: bool,
+    pub modified: bool,
+    pub tags: Vec<String>,
+    pub note: Option<String>,
+    pub patch_summary: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Summary of dry-running `onEvent(eventId, payload, ctx)` and its post-event `render(ctx)`.
+#[derive(Debug, Clone, Serialize)]
+pub struct EventCheckSummary {
+    pub ok: bool,
+    pub event_id: String,
+    pub notify: Option<String>,
+    pub has_open_repeater: bool,
+    pub has_save_file: bool,
+    pub rerender_ok: bool,
+    pub error: Option<String>,
+}
+
+/// Serializable log entry captured from `fs.log.*` during verification.
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginCheckLogEntry {
+    pub level: String,
+    pub message: String,
+}
+
+/// Structured verification result returned by [`check_plugin_source`].
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginCheckReport {
+    pub ok: bool,
+    pub stage_failed: Option<String>,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub manifest: Option<PluginManifestSummary>,
+    pub hooks: PluginHooksSummary,
+    pub render_check: Option<RenderCheckSummary>,
+    pub post_hook_render_check: Option<RenderCheckSummary>,
+    pub request_check: Option<HookCheckSummary>,
+    pub response_check: Option<HookCheckSummary>,
+    pub event_check: Option<EventCheckSummary>,
+    pub logs: Vec<PluginCheckLogEntry>,
+}
+
+/// Compiles and dry-runs a plugin source file inside a completely isolated QuickJS VM + in-memory
+/// SQLite sandbox (zero side effects on workspace `data.db` or live `PluginManager`).
+pub fn check_plugin_source(
+    path: PathBuf,
+    source: String,
+    opts: PluginCheckOptions,
+) -> PluginCheckReport {
+    let captured_logs: Arc<Mutex<Vec<PluginLogEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs_ref = Arc::clone(&captured_logs);
+    let log_sink: LogSink = Arc::new(move |_pid, level, message| {
+        if let Ok(mut guard) = logs_ref.lock()
+            && guard.len() < 100
+        {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+                .unwrap_or(0);
+            guard.push(PluginLogEntry {
+                timestamp_ms: ts,
+                level,
+                message,
+            });
+        }
+    });
+
+    let state_store = PluginStateStore::new();
+    if let Ok(mem_ws) = PluginDataStore::open_in_memory() {
+        state_store.attach_workspace_store(Some(Arc::new(mem_ws)));
+    }
+    if let Ok(mem_global) = PluginDataStore::open_in_memory() {
+        state_store.attach_global_store(Some(Arc::new(mem_global)));
+    }
+
+    let mut report = PluginCheckReport {
+        ok: true,
+        stage_failed: None,
+        errors: Vec::new(),
+        warnings: Vec::new(),
+        manifest: None,
+        hooks: PluginHooksSummary::default(),
+        render_check: None,
+        post_hook_render_check: None,
+        request_check: None,
+        response_check: None,
+        event_check: None,
+        logs: Vec::new(),
+    };
+
+    // 1. Compile ESM source & validate manifest + actions schema.
+    let compiled = match inspect_esm_plugin(
+        path.clone(),
+        PluginOrigin::Workspace,
+        source,
+        Arc::clone(&log_sink),
+        state_store.clone(),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            report.ok = false;
+            report.stage_failed = Some(
+                match &err {
+                    PluginError::InvalidManifest(_) => "manifest",
+                    _ => "compile",
+                }
+                .to_owned(),
+            );
+            report.errors.push(err.to_string());
+            report.logs = collect_logs(&captured_logs);
+            return report;
+        }
+    };
+
+    report.manifest = Some(PluginManifestSummary {
+        id: compiled.manifest.id.clone(),
+        name: compiled.manifest.name.clone(),
+        version: compiled.manifest.version.clone(),
+        scopes: compiled.manifest.scopes.clone(),
+        methods: compiled.manifest.methods.clone(),
+        content_types: compiled.manifest.content_types.clone(),
+        actions_count: compiled.manifest.actions.len(),
+    });
+    report.hooks = PluginHooksSummary {
+        on_request: compiled.has_request_hook,
+        on_response: compiled.has_response_hook,
+        on_action: compiled.has_action_hook,
+        render: compiled.has_render_hook,
+        on_event: compiled.has_event_hook,
+    };
+
+    let matcher = ScopeMatcher::from_manifest(&compiled.manifest);
+    if (compiled.has_request_hook || compiled.has_response_hook) && !matcher.has_any_scope() {
+        report.warnings.push(
+            "插件导出了 onRequest/onResponse，但 manifest.scopes 为空，代理流量不会触发该钩子（如需全量匹配请设为 [\"*\"]）".to_owned(),
+        );
+    }
+    if !compiled.manifest.actions.is_empty() && !compiled.has_action_hook {
+        report.warnings.push(
+            "manifest.actions 非空，但插件未导出 export function onAction(actionId, ctx)".to_owned(),
+        );
+    }
+
+    let mut vm = match WorkerVm::new(Arc::clone(&log_sink), state_store.clone()) {
+        Ok(v) => v,
+        Err(err) => {
+            report.ok = false;
+            report.stage_failed = Some("vm_init".to_owned());
+            report.errors.push(err.to_string());
+            report.logs = collect_logs(&captured_logs);
+            return report;
+        }
+    };
+
+    let mut info = PluginInfo {
+        manifest: compiled.manifest.clone(),
+        origin: PluginOrigin::Workspace,
+        path,
+        enabled: true,
+        status: PluginStatus::Loaded,
+        has_request_hook: compiled.has_request_hook,
+        has_response_hook: compiled.has_response_hook,
+        has_action_hook: compiled.has_action_hook,
+        has_render_hook: compiled.has_render_hook,
+        has_event_hook: compiled.has_event_hook,
+        hits: 0,
+        total_us: 0,
+        last_error: None,
+    };
+    let ui_ctx = PluginUiContext {
+        workspace_name: opts.workspace_name.or_else(|| Some("workspace".to_owned())),
+        values: opts.initial_values,
+    };
+
+    // 2. Empty-state render(ctx) check (always runs when render() is exported).
+    if compiled.has_render_hook {
+        let snap_logs = snapshot_logs(&captured_logs);
+        match vm.invoke_render(1, &compiled, &info, &snap_logs, &ui_ctx, &log_sink, &state_store) {
+            Ok(page) => {
+                let summary = summarize_page(&page);
+                if has_interactive_controls(&page) && !compiled.has_event_hook {
+                    report.warnings.push(
+                        "render(ctx) 包含交互控件（button/switch/select/input 等），但未导出 export function onEvent(eventId, payload, ctx)".to_owned(),
+                    );
+                }
+                report.render_check = Some(summary);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                report.ok = false;
+                report.stage_failed.get_or_insert_with(|| "render".to_owned());
+                report.errors.push(format!("render(ctx) 初始渲染失败: {msg}"));
+                report.render_check = Some(RenderCheckSummary {
+                    ok: false,
+                    title: None,
+                    subtitle: None,
+                    node_count: 0,
+                    table_count: 0,
+                    table_row_counts: Vec::new(),
+                    error: Some(msg),
+                });
+            }
+        }
+    }
+
+    // 3. Optional onRequest(req) dry-run.
+    let mut ran_traffic_hook = false;
+    let built_req = opts
+        .test_request
+        .as_ref()
+        .map(build_request_input)
+        .or_else(|| {
+            opts.test_response
+                .as_ref()
+                .map(|_| build_request_input(&PluginCheckHttpRequest::default()))
+        });
+
+    if let Some(req_input) = built_req.as_ref() {
+        if opts.test_request.is_some() {
+            if !compiled.has_request_hook {
+                report.warnings.push(
+                    "提供了 test_request，但插件未导出 onRequest(req)".to_owned(),
+                );
+            } else {
+                let matched = matcher.matches_request(&req_input.meta);
+                if !matched {
+                    report.warnings.push(format!(
+                        "test_request ({} {}://{}:{}{}) 未命中 manifest scopes/methods/contentTypes，仍已强制执行 onRequest(req) 以便验证逻辑",
+                        req_input.meta.method,
+                        req_input.meta.scheme,
+                        req_input.meta.host,
+                        req_input.meta.port,
+                        req_input.meta.path
+                    ));
+                }
+                ran_traffic_hook = true;
+                info.hits += 1;
+                match vm.invoke_request(1, &compiled, req_input, &log_sink, &state_store) {
+                    Ok(patch) => {
+                        let (dropped, modified, summary) = summarize_request_patch(&patch);
+                        report.request_check = Some(HookCheckSummary {
+                            ok: true,
+                            matched_scope: matched,
+                            dropped,
+                            modified,
+                            tags: Vec::new(),
+                            note: None,
+                            patch_summary: summary,
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        report.ok = false;
+                        report
+                            .stage_failed
+                            .get_or_insert_with(|| "onRequest".to_owned());
+                        report.errors.push(format!("onRequest(req) 执行失败: {msg}"));
+                        report.request_check = Some(HookCheckSummary {
+                            ok: false,
+                            matched_scope: matched,
+                            dropped: false,
+                            modified: false,
+                            tags: Vec::new(),
+                            note: None,
+                            patch_summary: None,
+                            error: Some(msg),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Optional onResponse(req, res) dry-run.
+        if let Some(test_resp) = opts.test_response.as_ref() {
+            if !compiled.has_response_hook {
+                report.warnings.push(
+                    "提供了 test_response，但插件未导出 onResponse(req, res)".to_owned(),
+                );
+            } else {
+                let resp_input = build_response_input(req_input, test_resp);
+                let resp_meta = ResponseHookMeta {
+                    scheme: resp_input.req_meta.scheme.clone(),
+                    host: resp_input.req_meta.host.clone(),
+                    port: resp_input.req_meta.port,
+                    method: resp_input.req_meta.method.clone(),
+                    path: resp_input.req_meta.path.clone(),
+                    query: resp_input.req_meta.query.clone(),
+                    status: resp_input.status,
+                    content_type: header_ci(&resp_input.resp_headers, "content-type"),
+                    content_length: Some(resp_input.resp_body.len()),
+                };
+                let matched = matcher.matches_response(&resp_meta);
+                if !matched {
+                    report.warnings.push(format!(
+                        "test_response (status={}) 未命中 manifest scopes/methods/contentTypes，仍已强制执行 onResponse(req, res) 以便验证逻辑",
+                        resp_input.status
+                    ));
+                }
+                ran_traffic_hook = true;
+                info.hits += 1;
+                match vm.invoke_response(1, &compiled, &resp_input, &log_sink, &state_store) {
+                    Ok(patch) => {
+                        let modified = patch.modifies_wire();
+                        let summary = summarize_response_patch(&patch);
+                        report.response_check = Some(HookCheckSummary {
+                            ok: true,
+                            matched_scope: matched,
+                            dropped: false,
+                            modified,
+                            tags: patch.tags,
+                            note: patch.note,
+                            patch_summary: summary,
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        report.ok = false;
+                        report
+                            .stage_failed
+                            .get_or_insert_with(|| "onResponse".to_owned());
+                        report
+                            .errors
+                            .push(format!("onResponse(req, res) 执行失败: {msg}"));
+                        report.response_check = Some(HookCheckSummary {
+                            ok: false,
+                            matched_scope: matched,
+                            dropped: false,
+                            modified: false,
+                            tags: Vec::new(),
+                            note: None,
+                            patch_summary: None,
+                            error: Some(msg),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Re-run render(ctx) AFTER onRequest/onResponse populated fs.state / fs.records / fs.db!
+    // This catches schema bugs that only happen when tables/cards have real rows (e.g. non-string
+    // row.id or sequence-typed cells).
+    if ran_traffic_hook && compiled.has_render_hook {
+        let snap_logs = snapshot_logs(&captured_logs);
+        match vm.invoke_render(1, &compiled, &info, &snap_logs, &ui_ctx, &log_sink, &state_store) {
+            Ok(page) => {
+                report.post_hook_render_check = Some(summarize_page(&page));
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                report.ok = false;
+                report.stage_failed.get_or_insert_with(|| "render".to_owned());
+                report.errors.push(format!(
+                    "render(ctx) 在写入流量数据后渲染失败: {msg}"
+                ));
+                report.post_hook_render_check = Some(RenderCheckSummary {
+                    ok: false,
+                    title: None,
+                    subtitle: None,
+                    node_count: 0,
+                    table_count: 0,
+                    table_row_counts: Vec::new(),
+                    error: Some(msg),
+                });
+            }
+        }
+    }
+
+    // 6. Optional onEvent(eventId, payload, ctx) + re-render dry-run.
+    if let Some(ev) = opts.test_event {
+        if !compiled.has_event_hook {
+            report.warnings.push(
+                "提供了 test_event，但插件未导出 onEvent(eventId, payload, ctx)".to_owned(),
+            );
+        } else {
+            let mut ev_ui_ctx = ui_ctx.clone();
+            for (k, v) in ev.values {
+                ev_ui_ctx.values.insert(k, v);
+            }
+            let snap_logs = snapshot_logs(&captured_logs);
+            match vm.invoke_event(
+                1,
+                &compiled,
+                &info,
+                &snap_logs,
+                &ev.event_id,
+                &ev.payload,
+                &ev_ui_ctx,
+                &log_sink,
+                &state_store,
+            ) {
+                Ok(outcome) => {
+                    report.event_check = Some(EventCheckSummary {
+                        ok: true,
+                        event_id: ev.event_id,
+                        notify: outcome.effects.notify,
+                        has_open_repeater: outcome.effects.open_repeater.is_some(),
+                        has_save_file: outcome.effects.save_file.is_some(),
+                        rerender_ok: !compiled.has_render_hook || outcome.page.is_some(),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    report.ok = false;
+                    report
+                        .stage_failed
+                        .get_or_insert_with(|| "onEvent".to_owned());
+                    report
+                        .errors
+                        .push(format!("onEvent('{}') 执行失败: {msg}", ev.event_id));
+                    report.event_check = Some(EventCheckSummary {
+                        ok: false,
+                        event_id: ev.event_id,
+                        notify: None,
+                        has_open_repeater: false,
+                        has_save_file: false,
+                        rerender_ok: false,
+                        error: Some(msg),
+                    });
+                }
+            }
+        }
+    }
+
+    report.logs = collect_logs(&captured_logs);
+    report
+}
+
+fn flatten_headers(map: &HashMap<String, serde_json::Value>) -> Vec<(String, String)> {
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort();
+    let mut out = Vec::new();
+    for k in keys {
+        match &map[k] {
+            serde_json::Value::String(s) => out.push((k.clone(), s.clone())),
+            serde_json::Value::Array(arr) => {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        out.push((k.clone(), s.to_owned()));
+                    } else if !v.is_null() {
+                        out.push((k.clone(), v.to_string()));
+                    }
+                }
+            }
+            serde_json::Value::Null => {}
+            other => out.push((k.clone(), other.to_string())),
+        }
+    }
+    out
+}
+
+fn header_ci(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.clone())
+}
+
+fn build_request_input(req: &PluginCheckHttpRequest) -> RequestHookInput {
+    let scheme = req
+        .scheme
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https")
+        .to_ascii_lowercase();
+    let host = req
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("example.com")
+        .to_owned();
+    let port = req
+        .port
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let method = req
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    let path = req
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/")
+        .to_owned();
+    let query = req.query.clone().unwrap_or_default();
+    let headers = flatten_headers(&req.headers);
+    let body_bytes: Vec<u8> = req.body.as_deref().unwrap_or("").as_bytes().to_vec();
+    let content_type = header_ci(&headers, "content-type");
+    let body_len = body_bytes.len();
+    RequestHookInput {
+        meta: RequestHookMeta {
+            scheme,
+            host,
+            port,
+            method,
+            path,
+            query,
+            content_type,
+            body_len,
+        },
+        headers,
+        body: Arc::from(body_bytes),
+    }
+}
+
+fn build_response_input(
+    req: &RequestHookInput,
+    resp: &PluginCheckHttpResponse,
+) -> ResponseHookInput {
+    let status = resp.status.unwrap_or(200);
+    let reason = resp
+        .reason
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "OK".to_owned());
+    let resp_headers = flatten_headers(&resp.headers);
+    let content_encoding = header_ci(&resp_headers, "content-encoding");
+    let resp_body: Vec<u8> = resp.body.as_deref().unwrap_or("").as_bytes().to_vec();
+    ResponseHookInput {
+        req_meta: req.meta.clone(),
+        req_headers: req.headers.clone(),
+        req_body: Arc::clone(&req.body),
+        status,
+        reason,
+        resp_headers,
+        resp_body: Arc::from(resp_body),
+        content_encoding,
+    }
+}
+
+fn summarize_request_patch(patch: &RequestPatch) -> (bool, bool, Option<String>) {
+    match patch {
+        RequestPatch::Pass => (false, false, None),
+        RequestPatch::Drop => (true, true, Some("dropped request".to_owned())),
+        RequestPatch::Modify(m) => {
+            let mut parts = Vec::new();
+            if let Some(method) = &m.method {
+                parts.push(format!("method={method}"));
+            }
+            if let Some(path) = &m.path {
+                parts.push(format!("path={path}"));
+            }
+            if let Some(query) = &m.query {
+                parts.push(format!("query={query}"));
+            }
+            if let Some(hdr) = &m.headers {
+                match hdr {
+                    HeaderEdit::FullReplace(list) => {
+                        parts.push(format!("headers=full({})", list.len()));
+                    }
+                    HeaderEdit::Patch(ops) => {
+                        parts.push(format!("headers=patch({})", ops.len()));
+                    }
+                }
+            }
+            if let Some(body) = &m.body {
+                parts.push(format!("body={}B", body.len()));
+            }
+            (false, true, Some(parts.join(", ")))
+        }
+    }
+}
+
+fn summarize_response_patch(patch: &crate::types::ResponsePatch) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(status) = patch.status {
+        parts.push(format!("status={status}"));
+    }
+    if let Some(hdr) = &patch.headers {
+        match hdr {
+            HeaderEdit::FullReplace(list) => parts.push(format!("headers=full({})", list.len())),
+            HeaderEdit::Patch(ops) => parts.push(format!("headers=patch({})", ops.len())),
+        }
+    }
+    if let Some(body) = &patch.body {
+        parts.push(format!("body={}B", body.len()));
+    }
+    if !patch.tags.is_empty() {
+        parts.push(format!("tags={:?}", patch.tags));
+    }
+    if patch.note.is_some() {
+        parts.push("note=set".to_owned());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+fn summarize_page(page: &PluginUiPage) -> RenderCheckSummary {
+    let mut node_count = 0usize;
+    let mut table_row_counts = Vec::new();
+    for node in &page.body {
+        walk_page_node(node, &mut node_count, &mut table_row_counts);
+    }
+    RenderCheckSummary {
+        ok: true,
+        title: page.title.clone(),
+        subtitle: page.subtitle.clone(),
+        node_count,
+        table_count: table_row_counts.len(),
+        table_row_counts,
+        error: None,
+    }
+}
+
+fn walk_page_node(
+    node: &PluginUiNode,
+    node_count: &mut usize,
+    table_row_counts: &mut Vec<usize>,
+) {
+    *node_count += 1;
+    match node {
+        PluginUiNode::Column { children, .. }
+        | PluginUiNode::Row { children, .. }
+        | PluginUiNode::Grid { children, .. }
+        | PluginUiNode::Card { children, .. } => {
+            for child in children {
+                walk_page_node(child, node_count, table_row_counts);
+            }
+        }
+        PluginUiNode::Table { rows, .. } => {
+            table_row_counts.push(rows.len());
+        }
+        _ => {}
+    }
+}
+
+fn has_interactive_controls(page: &PluginUiPage) -> bool {
+    fn check(node: &PluginUiNode) -> bool {
+        match node {
+            PluginUiNode::Button { .. }
+            | PluginUiNode::Input { .. }
+            | PluginUiNode::Switch { .. }
+            | PluginUiNode::Select { .. }
+            | PluginUiNode::Segmented { .. } => true,
+            PluginUiNode::Table { rows, .. } => rows.iter().any(|r| r.action.is_some()),
+            PluginUiNode::Column { children, .. }
+            | PluginUiNode::Row { children, .. }
+            | PluginUiNode::Grid { children, .. }
+            | PluginUiNode::Card { children, .. } => children.iter().any(check),
+            _ => false,
+        }
+    }
+    page.body.iter().any(check)
+}
+
+fn snapshot_logs(logs: &Arc<Mutex<Vec<PluginLogEntry>>>) -> Vec<PluginLogEntry> {
+    logs.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+fn collect_logs(logs: &Arc<Mutex<Vec<PluginLogEntry>>>) -> Vec<PluginCheckLogEntry> {
+    snapshot_logs(logs)
+        .into_iter()
+        .map(|entry| PluginCheckLogEntry {
+            level: match entry.level {
+                PluginLogLevel::Info => "info",
+                PluginLogLevel::Warn => "warn",
+                PluginLogLevel::Error => "error",
+            }
+            .to_owned(),
+            message: entry.message,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_plugin_catches_render_sequence_cells_with_json_excerpt() {
+        let src = r#"
+export const manifest = {
+  id: "bad-cells",
+  name: "Bad Cells",
+  version: "1.0.0",
+  scopes: ["*"]
+};
+export function render(ctx) {
+  return {
+    title: "Test",
+    body: [{
+      type: "table",
+      columns: [{ key: "host", title: "Host" }],
+      rows: [{ id: "1", cells: ["example.com"] }]
+    }]
+  };
+}
+"#;
+        let report = check_plugin_source(
+            PathBuf::from("bad-cells.plugin"),
+            src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(!report.ok);
+        assert_eq!(report.stage_failed.as_deref(), Some("render"));
+        let err = report.errors.join("\n");
+        assert!(err.contains("expected a map"), "err={err}");
+        assert!(err.contains("<<<"), "should include JSON column excerpt: {err}");
+        assert!(err.contains("cells"), "excerpt should show offending field: {err}");
+    }
+
+    #[test]
+    fn check_plugin_catches_post_hook_render_bug_when_records_populate_table() {
+        let src = r#"
+export const manifest = {
+  id: "shiro-int-id",
+  name: "Shiro Int Id",
+  version: "1.0.0",
+  scopes: ["*"],
+  methods: ["GET"]
+};
+export function onResponse(req, res) {
+  fs.records.append({ kind: "hit", host: req.host, path: req.path, summary: "found" });
+}
+export function render(ctx) {
+  const rows = fs.records.query({ kind: "hit", limit: 20 });
+  return {
+    title: "Hits",
+    body: [{
+      type: "table",
+      columns: [{ key: "host", title: "Host" }],
+      rows: rows.map(r => ({ id: r.id, cells: { host: r.host } }))
+    }]
+  };
+}
+"#;
+        let report = check_plugin_source(
+            PathBuf::from("shiro-int-id.plugin"),
+            src.to_owned(),
+            PluginCheckOptions {
+                test_request: Some(PluginCheckHttpRequest {
+                    host: Some("target.local".to_owned()),
+                    method: Some("GET".to_owned()),
+                    path: Some("/login".to_owned()),
+                    ..Default::default()
+                }),
+                test_response: Some(PluginCheckHttpResponse {
+                    status: Some(200),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        // Empty-state render passes (0 rows), but post-hook render FAILS because r.id is an integer!
+        assert!(report.render_check.as_ref().is_some_and(|r| r.ok));
+        assert!(!report.ok);
+        assert_eq!(report.stage_failed.as_deref(), Some("render"));
+        assert!(
+            report
+                .post_hook_render_check
+                .as_ref()
+                .is_some_and(|r| !r.ok)
+        );
+        assert!(
+            report.errors.join("\n").contains("expected a string"),
+            "errors={:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn check_plugin_passes_full_db_hooks_render_and_event_in_isolated_sandbox() {
+        let src = r#"
+export const manifest = {
+  id: "full-ok",
+  name: "Full OK",
+  version: "1.0.0",
+  scopes: ["*"],
+  methods: ["GET"]
+};
+function ensureTable() {
+  const t = fs.db.registerPluginTable("hosts", {
+    columns: { host: "TEXT PRIMARY KEY", hits: "INTEGER NOT NULL" }
+  });
+  return t.table;
+}
+export function onRequest(req) {
+  const tbl = ensureTable();
+  fs.db.exec(`INSERT INTO ${tbl}(host, hits) VALUES (?, 1) ON CONFLICT(host) DO UPDATE SET hits = hits + 1`, [req.host]);
+  fs.log.info("seen " + req.host);
+  return { headers: { "X-Probe": "1" } };
+}
+export function onResponse(req, res) {
+  return { tags: ["checked"], note: "ok" };
+}
+export function render(ctx) {
+  const tbl = ensureTable();
+  const rows = fs.db.query(`SELECT host, hits FROM ${tbl} ORDER BY hits DESC`);
+  return {
+    title: "Full OK",
+    body: [
+      { type: "button", id: "ping", label: "Ping" },
+      {
+        type: "table",
+        columns: [{ key: "host", title: "Host" }, { key: "hits", title: "Hits" }],
+        rows: rows.map(r => ({ id: String(r.host), cells: { host: String(r.host), hits: String(r.hits) } }))
+      }
+    ]
+  };
+}
+export function onEvent(eventId) {
+  if (eventId === "ping") return { notify: "pong" };
+}
+"#;
+        let report = check_plugin_source(
+            PathBuf::from("full-ok.plugin"),
+            src.to_owned(),
+            PluginCheckOptions {
+                test_request: Some(PluginCheckHttpRequest {
+                    host: Some("demo.test".to_owned()),
+                    method: Some("GET".to_owned()),
+                    path: Some("/".to_owned()),
+                    ..Default::default()
+                }),
+                test_response: Some(PluginCheckHttpResponse {
+                    status: Some(200),
+                    ..Default::default()
+                }),
+                test_event: Some(PluginCheckEvent {
+                    event_id: "ping".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(report.ok, "expected ok report, got: {report:?}");
+        assert!(report.request_check.as_ref().is_some_and(|r| r.ok && r.modified && r.matched_scope));
+        assert!(report.response_check.as_ref().is_some_and(|r| r.ok && r.tags == vec!["checked"]));
+        assert_eq!(
+            report.post_hook_render_check.as_ref().map(|r| r.table_row_counts.clone()),
+            Some(vec![1])
+        );
+        assert_eq!(
+            report.event_check.as_ref().and_then(|e| e.notify.as_deref()),
+            Some("pong")
+        );
+        assert!(report.logs.iter().any(|l| l.message == "seen demo.test"));
+    }
+}

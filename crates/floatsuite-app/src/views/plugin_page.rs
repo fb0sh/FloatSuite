@@ -26,6 +26,7 @@ enum PluginPageAction {
     ClearLogs(String),
     Save,
     SwitchMode(PluginEditMode),
+    FixWithAi(String),
     DispatchEvent {
         plugin_id: String,
         event_id: String,
@@ -376,14 +377,25 @@ pub fn show_plugin_file_tab(
                                         if ui
                                             .button("切换到源码修复")
                                             .icon(IconName::FileCode)
-                                            .primary()
                                             .small()
+                                            .outline()
                                             .aria_label("切换到源码修复插件")
                                             .clicked()
                                         {
                                             page_action = Some(PluginPageAction::SwitchMode(
                                                 PluginEditMode::Source,
                                             ));
+                                        }
+                                        if ui
+                                            .button("交给 AI 修复")
+                                            .icon(IconName::MessageSquare)
+                                            .primary()
+                                            .small()
+                                            .aria_label("交给 AI 修复插件")
+                                            .clicked()
+                                        {
+                                            page_action =
+                                                Some(PluginPageAction::FixWithAi(err.clone()));
                                         }
                                     });
                                 });
@@ -426,13 +438,27 @@ pub fn show_plugin_file_tab(
                                                         .button("切换到源码修复")
                                                         .icon(IconName::FileCode)
                                                         .small()
-                                                        .primary()
+                                                        .outline()
                                                         .clicked()
                                                     {
                                                         page_action =
                                                             Some(PluginPageAction::SwitchMode(
                                                                 PluginEditMode::Source,
                                                             ));
+                                                    }
+                                                    if ui
+                                                        .button("交给 AI 修复")
+                                                        .icon(IconName::MessageSquare)
+                                                        .small()
+                                                        .primary()
+                                                        .aria_label("交给 AI 修复插件")
+                                                        .clicked()
+                                                    {
+                                                        page_action = Some(
+                                                            PluginPageAction::FixWithAi(
+                                                                err.to_owned(),
+                                                            ),
+                                                        );
                                                     }
                                                 });
                                             });
@@ -507,6 +533,9 @@ pub fn show_plugin_file_tab(
                 if next_mode == PluginEditMode::Render {
                     app.ensure_active_plugin_page_fresh();
                 }
+            }
+            PluginPageAction::FixWithAi(err) => {
+                app.ask_ai_to_fix_plugin(&file_path, &err);
             }
             PluginPageAction::DispatchEvent {
                 plugin_id,

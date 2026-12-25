@@ -1,14 +1,37 @@
-//! Workspace-jailed file tools exposed to the built-in AI assistant via OpenAI Function Calling:
-//! `list_files`, `read_file`, `search_files`, `get_active_context`, `edit_file`, `write_file`.
+//! Workspace-jailed file and plugin-verification tools exposed to the built-in AI assistant via
+//! OpenAI Function Calling: `list_files`, `read_file`, `search_files`, `get_active_context`,
+//! `edit_file`, `write_file`, `check_plugin`, and `get_plugin_diagnostics`.
 
+use std::collections::HashMap;
+use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use floatsuite_plugin::{
+    PluginCheckEvent, PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckOptions,
+    PluginLogLevel, PluginManager, PluginStatus, check_plugin_source,
+};
 
 /// Workspace context snapshot passed into an AI agent turn.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AiWorkspaceContext {
     pub workspace_root: PathBuf,
     pub active_tab_summary: String,
+    pub plugin_manager: Option<Arc<PluginManager>>,
+    /// Latest `render(ctx)` error per plugin ID observed on open plugin pages.
+    pub plugin_render_errors: HashMap<String, String>,
+}
+
+impl fmt::Debug for AiWorkspaceContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AiWorkspaceContext")
+            .field("workspace_root", &self.workspace_root)
+            .field("active_tab_summary", &self.active_tab_summary)
+            .field("has_plugin_manager", &self.plugin_manager.is_some())
+            .field("plugin_render_errors", &self.plugin_render_errors)
+            .finish()
+    }
 }
 
 /// Result of executing one AI tool call against the workspace.
@@ -171,6 +194,75 @@ pub fn tool_definitions_json() -> serde_json::Value {
                     "additionalProperties": false
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "check_plugin",
+                "description": "在独立隔离的 QuickJS + 内存 SQLite 沙箱中全面校验指定 .plugin/.js 文件：编译语法、manifest 与 actions 契约、render(ctx) 页面结构 Schema（含出错位置 JSON 片段），并支持传入模拟 test_request / test_response / test_event 进行无副作用 dry-run 及写入数据后的 render(ctx) 复测。每次新建或修改插件后必须调用此工具确认通过。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "相对工作区根目录的插件路径，例如 .floatsuite/plugins/shiro-detect.plugin"
+                        },
+                        "test_request": {
+                            "type": "object",
+                            "description": "可选，模拟 HTTP 请求以测试 onRequest(req) 及流量写入后的 render(ctx)",
+                            "properties": {
+                                "scheme": { "type": "string" },
+                                "host": { "type": "string" },
+                                "port": { "type": "integer" },
+                                "method": { "type": "string" },
+                                "path": { "type": "string" },
+                                "query": { "type": "string" },
+                                "headers": { "type": "object" },
+                                "body": { "type": "string" }
+                            }
+                        },
+                        "test_response": {
+                            "type": "object",
+                            "description": "可选，模拟 HTTP 响应以测试 onResponse(req, res) 及流量写入后的 render(ctx)",
+                            "properties": {
+                                "status": { "type": "integer" },
+                                "reason": { "type": "string" },
+                                "headers": { "type": "object" },
+                                "body": { "type": "string" }
+                            }
+                        },
+                        "test_event": {
+                            "type": "object",
+                            "description": "可选，模拟页面交互事件以测试 onEvent(eventId, payload, ctx) 与重渲染",
+                            "properties": {
+                                "event_id": { "type": "string" },
+                                "payload": {},
+                                "values": { "type": "object" }
+                            },
+                            "required": ["event_id"]
+                        }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_plugin_diagnostics",
+                "description": "读取当前工作台已加载插件的真实运行状态、命中次数、编译/渲染报错及最近 fs.log 日志，用于排查线上插件问题。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "plugin": {
+                            "type": "string",
+                            "description": "可选，指定插件 ID 或相对文件路径；留空返回全部插件状态"
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            }
         }
     ])
 }
@@ -205,6 +297,21 @@ pub fn summarize_tool_call(name: &str, args_json: &str) -> String {
         "write_file" => {
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             format!("写入 {p}")
+        }
+        "check_plugin" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            format!("校验插件 {p}")
+        }
+        "get_plugin_diagnostics" => {
+            let target = args
+                .get("plugin")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match target {
+                Some(t) => format!("读取插件诊断 {t}"),
+                None => "读取全部插件运行诊断".to_owned(),
+            }
         }
         other => format!("调用 {other}"),
     }
@@ -256,6 +363,8 @@ pub fn execute_tool(
         "search_files" => tool_search_files(&ctx.workspace_root, &args, summary),
         "edit_file" => tool_edit_file(&ctx.workspace_root, &args, summary),
         "write_file" => tool_write_file(&ctx.workspace_root, &args, summary),
+        "check_plugin" => tool_check_plugin(ctx, &args, summary),
+        "get_plugin_diagnostics" => tool_get_plugin_diagnostics(ctx, &args, summary),
         other => AiToolOutcome {
             ok: false,
             summary,
@@ -843,11 +952,20 @@ fn tool_edit_file(root: &Path, args: &serde_json::Value, summary: String) -> AiT
     }
 
     let rel_display = clean_rel.to_string_lossy().replace('\\', "/");
+    let mut tool_result = format!(
+        "Edited '{rel_display}' ({matches} replacement(s), {} bytes).",
+        updated.len()
+    );
+    if is_plugin_source_rel(&clean_rel) {
+        tool_result.push_str(
+            "\nReminder: this is a plugin file. Call check_plugin on it (with test_request/test_response if it exports traffic hooks) to verify compile, manifest, and render(ctx) schema before finishing.",
+        );
+    }
     AiToolOutcome {
         ok: true,
         summary,
         output_preview: format!("已替换 {matches} 处 ({} B)", updated.len()),
-        tool_result: format!("Edited '{rel_display}' ({matches} replacement(s), {} bytes).", updated.len()),
+        tool_result,
         mutated_path: Some(full_path),
     }
 }
@@ -921,12 +1039,308 @@ fn tool_write_file(root: &Path, args: &serde_json::Value, summary: String) -> Ai
 
     let rel_display = clean_rel.to_string_lossy().replace('\\', "/");
     let lines = content.lines().count();
+    let mut tool_result = format!("Wrote '{rel_display}' ({lines} lines, {} bytes).", content.len());
+    if is_plugin_source_rel(&clean_rel) {
+        tool_result.push_str(
+            "\nReminder: this is a plugin file. Call check_plugin on it (with test_request/test_response if it exports traffic hooks) to verify compile, manifest, and render(ctx) schema before finishing.",
+        );
+    }
     AiToolOutcome {
         ok: true,
         summary,
         output_preview: format!("已写入 {lines} 行 ({} B)", content.len()),
-        tool_result: format!("Wrote '{rel_display}' ({lines} lines, {} bytes).", content.len()),
+        tool_result,
         mutated_path: Some(full_path),
+    }
+}
+
+fn is_plugin_source_rel(rel: &Path) -> bool {
+    let ext = rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if ext.as_deref() == Some("plugin") {
+        return true;
+    }
+    if ext.as_deref() == Some("js") {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        return s.starts_with(".floatsuite/plugins/");
+    }
+    false
+}
+
+fn truncate_preview(s: &str, max_chars: usize) -> String {
+    let first_line = s.lines().next().unwrap_or(s).trim();
+    let mut out: String = first_line.chars().take(max_chars).collect();
+    if first_line.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn tool_check_plugin(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let (full_path, clean_rel) = match resolve_workspace_path(&ctx.workspace_root, rel, false, false)
+    {
+        Ok(v) => v,
+        Err(err) => {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: err.clone(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            };
+        }
+    };
+    if !full_path.is_file() {
+        let err = format!("plugin file '{}' does not exist", clean_rel.display());
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: err.clone(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        };
+    }
+    let source = match fs::read_to_string(&full_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let err = format!("failed to read plugin file as UTF-8: {e}");
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: err.clone(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            };
+        }
+    };
+
+    let test_request: Option<PluginCheckHttpRequest> = match args.get("test_request") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                let err = format!("invalid test_request parameter: {e}");
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        },
+        _ => None,
+    };
+    let test_response: Option<PluginCheckHttpResponse> = match args.get("test_response") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                let err = format!("invalid test_response parameter: {e}");
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        },
+        _ => None,
+    };
+    let test_event: Option<PluginCheckEvent> = match args.get("test_event") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                let err = format!("invalid test_event parameter: {e}");
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        },
+        _ => None,
+    };
+
+    let workspace_name = ctx
+        .workspace_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned);
+    let report = check_plugin_source(
+        full_path,
+        source,
+        PluginCheckOptions {
+            workspace_name,
+            test_request,
+            test_response,
+            test_event,
+            initial_values: HashMap::new(),
+        },
+    );
+
+    let output_preview = if report.ok {
+        let mut parts = vec!["校验通过".to_owned()];
+        if let Some(rc) = report.post_hook_render_check.as_ref().or(report.render_check.as_ref()) {
+            parts.push(format!("render {} 节点", rc.node_count));
+            if !rc.table_row_counts.is_empty() {
+                let rows_sum: usize = rc.table_row_counts.iter().sum();
+                parts.push(format!("表格 {rows_sum} 行"));
+            }
+        }
+        if !report.warnings.is_empty() {
+            parts.push(format!("{} 条警告", report.warnings.len()));
+        }
+        parts.join(" · ")
+    } else {
+        let stage = report.stage_failed.as_deref().unwrap_or("error");
+        let first_err = report
+            .errors
+            .first()
+            .map(|e| truncate_preview(e, 96))
+            .unwrap_or_else(|| "未知错误".to_owned());
+        format!("校验失败 ({stage}): {first_err}")
+    };
+
+    let tool_result = serde_json::to_string_pretty(&report)
+        .unwrap_or_else(|e| format!("Error serializing check report: {e}"));
+    AiToolOutcome {
+        ok: report.ok,
+        summary,
+        output_preview,
+        tool_result,
+        mutated_path: None,
+    }
+}
+
+fn tool_get_plugin_diagnostics(
+    ctx: &AiWorkspaceContext,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
+    let Some(pm) = ctx.plugin_manager.as_ref() else {
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: "插件管理器不可用".to_owned(),
+            tool_result: "Error: plugin manager is not available in this context".to_owned(),
+            mutated_path: None,
+        };
+    };
+    let filter = args
+        .get("plugin")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches("./").replace('\\', "/"));
+
+    let canon_root = fs::canonicalize(&ctx.workspace_root).ok();
+    let plugins = pm.list_plugins();
+    let mut items = Vec::new();
+    for info in plugins {
+        let rel_path = info
+            .path
+            .strip_prefix(&ctx.workspace_root)
+            .ok()
+            .or_else(|| {
+                canon_root
+                    .as_deref()
+                    .and_then(|r| info.path.strip_prefix(r).ok())
+            })
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| info.path.to_string_lossy().replace('\\', "/"));
+        let file_name = info
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if let Some(f) = filter.as_deref() {
+            let matched = info.manifest.id.eq_ignore_ascii_case(f)
+                || rel_path.eq_ignore_ascii_case(f)
+                || file_name.eq_ignore_ascii_case(f)
+                || rel_path.ends_with(f);
+            if !matched {
+                continue;
+            }
+        }
+        let (status, compile_error) = match &info.status {
+            PluginStatus::Loaded => ("loaded", None),
+            PluginStatus::Error(err) => ("error", Some(err.clone())),
+        };
+        let render_error = ctx.plugin_render_errors.get(&info.manifest.id).cloned();
+        let logs: Vec<serde_json::Value> = pm
+            .logs_for_plugin(&info.manifest.id)
+            .into_iter()
+            .rev()
+            .take(30)
+            .map(|entry| {
+                let level = match entry.level {
+                    PluginLogLevel::Info => "info",
+                    PluginLogLevel::Warn => "warn",
+                    PluginLogLevel::Error => "error",
+                };
+                serde_json::json!({
+                    "timestampMs": entry.timestamp_ms,
+                    "level": level,
+                    "message": entry.message,
+                })
+            })
+            .collect();
+        items.push(serde_json::json!({
+            "id": info.manifest.id,
+            "name": info.manifest.name,
+            "version": info.manifest.version,
+            "path": rel_path,
+            "enabled": info.enabled,
+            "status": status,
+            "compile_error": compile_error,
+            "render_error": render_error,
+            "hits": info.hits,
+            "last_error": info.last_error,
+            "hooks": {
+                "onRequest": info.has_request_hook,
+                "onResponse": info.has_response_hook,
+                "onAction": info.has_action_hook,
+                "render": info.has_render_hook,
+                "onEvent": info.has_event_hook,
+            },
+            "recent_logs": logs,
+        }));
+    }
+
+    let err_count = items
+        .iter()
+        .filter(|it| {
+            it.get("status").and_then(|v| v.as_str()) == Some("error")
+                || !it.get("render_error").is_none_or(serde_json::Value::is_null)
+                || !it.get("last_error").is_none_or(serde_json::Value::is_null)
+        })
+        .count();
+    let output_preview = if items.is_empty() {
+        "未匹配到已加载插件".to_owned()
+    } else if err_count > 0 {
+        format!("共 {} 个插件（{} 个含错误）", items.len(), err_count)
+    } else {
+        format!("共 {} 个插件，状态正常", items.len())
+    };
+    let tool_result = serde_json::to_string_pretty(&serde_json::json!({
+        "plugins": items,
+    }))
+    .unwrap_or_else(|e| format!("Error serializing plugin diagnostics: {e}"));
+    AiToolOutcome {
+        ok: true,
+        summary,
+        output_preview,
+        tool_result,
+        mutated_path: None,
     }
 }
 
@@ -947,6 +1361,8 @@ mod tests {
         let ctx = AiWorkspaceContext {
             workspace_root: dir.path().to_path_buf(),
             active_tab_summary: "active_file: .floatsuite/plugins/demo.plugin".to_owned(),
+            plugin_manager: None,
+            plugin_render_errors: HashMap::new(),
         };
 
         // 1) list_files & read_file & search_files & get_active_context
@@ -1008,5 +1424,78 @@ mod tests {
             )
             .ok
         );
+    }
+
+    #[test]
+    fn check_plugin_and_diagnostics_tools_validate_and_report_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugins_dir = dir.path().join(".floatsuite/plugins");
+        fs::create_dir_all(&plugins_dir).expect("plugins dir");
+        let plugin_path = plugins_dir.join("broken.plugin");
+        fs::write(
+            &plugin_path,
+            r#"
+export const manifest = { id: "broken", name: "Broken", version: "1.0.0", scopes: ["*"] };
+export function render() {
+  return {
+    title: "Broken",
+    body: [{
+      type: "table",
+      columns: [{ key: "host", title: "Host" }],
+      rows: [{ id: "1", cells: ["example.com"] }]
+    }]
+  };
+}
+"#,
+        )
+        .expect("write broken plugin");
+
+        let pm = Arc::new(PluginManager::new(dir.path().join("global-plugins")));
+        pm.reload(Some(&plugins_dir), &[]);
+
+        let mut render_errors = HashMap::new();
+        render_errors.insert(
+            "broken".to_owned(),
+            "render() error: invalid type: sequence, expected a map".to_owned(),
+        );
+        let ctx = AiWorkspaceContext {
+            workspace_root: dir.path().to_path_buf(),
+            active_tab_summary: "active_tab: file (.floatsuite/plugins/broken.plugin)".to_owned(),
+            plugin_manager: Some(pm),
+            plugin_render_errors: render_errors,
+        };
+
+        // 1) check_plugin catches the cells array schema bug
+        let bad = execute_tool(
+            &ctx,
+            "check_plugin",
+            r#"{"path": ".floatsuite/plugins/broken.plugin"}"#,
+        );
+        assert!(!bad.ok);
+        assert!(bad.tool_result.contains("expected a map"));
+        assert!(bad.tool_result.contains("<<<"));
+
+        // 2) get_plugin_diagnostics reports the live render_error
+        let diag = execute_tool(&ctx, "get_plugin_diagnostics", r#"{"plugin": "broken"}"#);
+        assert!(diag.ok);
+        assert!(diag.tool_result.contains("invalid type: sequence"));
+
+        // 3) edit_file fixes the plugin and reminds to call check_plugin
+        let fixed = execute_tool(
+            &ctx,
+            "edit_file",
+            r#"{"path": ".floatsuite/plugins/broken.plugin", "target": "cells: [\"example.com\"]", "replacement": "cells: { host: \"example.com\" }"}"#,
+        );
+        assert!(fixed.ok);
+        assert!(fixed.tool_result.contains("check_plugin"));
+
+        // 4) check_plugin now passes!
+        let good = execute_tool(
+            &ctx,
+            "check_plugin",
+            r#"{"path": ".floatsuite/plugins/broken.plugin"}"#,
+        );
+        assert!(good.ok, "expected ok, got: {}", good.tool_result);
+        assert!(good.output_preview.contains("校验通过"));
     }
 }

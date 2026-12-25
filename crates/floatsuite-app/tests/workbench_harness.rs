@@ -4955,7 +4955,7 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
     // Verify wire requests included `tools` and the `tool` role outputs from read_file & edit_file
     let cap = captured.lock().expect("lock");
     assert_eq!(cap.len(), 4);
-    assert!(cap[0]["tools"].as_array().is_some_and(|t| t.len() == 6));
+    assert!(cap[0]["tools"].as_array().is_some_and(|t| t.len() == 8));
     assert!(
         cap[1]["messages"]
             .as_array()
@@ -4963,6 +4963,242 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
             .iter()
             .any(|m| m["role"] == "tool" && m["content"].as_str().is_some_and(|s| s.contains("version: \"1.0.0\"")))
     );
+}
+
+#[test]
+fn plugin_render_error_one_click_ai_fix_loops_check_plugin_and_recovers() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock fix ai");
+    let addr = listener.local_addr().expect("local addr");
+    let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_srv = Arc::clone(&captured);
+
+    let _server = std::thread::spawn(move || {
+        let mut post_count = 0usize;
+        // 5 rounds:
+        // 1: read_file -> 2: check_plugin (fails with expected a map) -> 3: edit_file (fixes cells)
+        // -> 4: check_plugin (passes!) -> 5: final summary
+        while post_count < 5 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut content_len = 0usize;
+            let mut header_end = None;
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let req_line = String::from_utf8_lossy(&raw)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            if req_line.starts_with("GET ") {
+                let body = r#"{"data":[{"id":"fix-model"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
+            post_count += 1;
+            if let Some(end) = header_end
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw[end..])
+            {
+                cap_srv.lock().expect("lock").push(val);
+            }
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes());
+            let emit_call = |id: &str, name: &str, args: serde_json::Value| -> String {
+                let ev = serde_json::json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": args.to_string()
+                                }
+                            }]
+                        }
+                    }]
+                });
+                format!("data: {ev}\n\ndata: [DONE]\n\n")
+            };
+            match post_count {
+                1 => {
+                    let s = emit_call(
+                        "c1",
+                        "read_file",
+                        serde_json::json!({ "path": ".floatsuite/plugins/broken-table.plugin" }),
+                    );
+                    let _ = stream.write_all(s.as_bytes());
+                }
+                2 => {
+                    let s = emit_call(
+                        "c2",
+                        "check_plugin",
+                        serde_json::json!({ "path": ".floatsuite/plugins/broken-table.plugin" }),
+                    );
+                    let _ = stream.write_all(s.as_bytes());
+                }
+                3 => {
+                    let s = emit_call(
+                        "c3",
+                        "edit_file",
+                        serde_json::json!({
+                            "path": ".floatsuite/plugins/broken-table.plugin",
+                            "target": "cells: [\"demo.local\"]",
+                            "replacement": "cells: { host: \"demo.local\" }"
+                        }),
+                    );
+                    let _ = stream.write_all(s.as_bytes());
+                }
+                4 => {
+                    let s = emit_call(
+                        "c4",
+                        "check_plugin",
+                        serde_json::json!({ "path": ".floatsuite/plugins/broken-table.plugin" }),
+                    );
+                    let _ = stream.write_all(s.as_bytes());
+                }
+                _ => {
+                    let _ = stream.write_all(
+                        b"data: {\"choices\":[{\"delta\":{\"content\":\"\xe5\xb7\xb2\xe4\xbf\xae\xe5\xa4\x8d table cells \xe6\xa0\xbc\xe5\xbc\x8f\xe5\xb9\xb6\xe9\x80\x9a\xe8\xbf\x87 check_plugin \xe6\xa0\xa1\xe9\xaa\x8c\"}}]}\n\ndata: [DONE]\n\n",
+                    );
+                }
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_dir = dir.path().join(".floatsuite/config");
+    let plugins_dir = dir.path().join(".floatsuite/plugins");
+    fs::create_dir_all(&config_dir).expect("config dir");
+    fs::create_dir_all(&plugins_dir).expect("plugins dir");
+    fs::write(
+        config_dir.join("ai.toml"),
+        format!(
+            "base_url = \"http://{addr}/v1\"\napi_key = \"sk-test\"\nmodel = \"fix-model\"\nmax_tokens = 2048\n"
+        ),
+    )
+    .expect("write ai.toml");
+    let plugin_path = plugins_dir.join("broken-table.plugin");
+    fs::write(
+        &plugin_path,
+        r#"
+export const manifest = {
+  id: "broken-table",
+  name: "Broken Table",
+  version: "1.0.0",
+  scopes: ["*"]
+};
+export function render() {
+  return {
+    title: "Broken Table",
+    body: [{
+      type: "table",
+      columns: [{ key: "host", title: "Host" }],
+      rows: [{ id: "1", cells: ["demo.local"] }]
+    }]
+  };
+}
+"#,
+    )
+    .expect("write broken-table.plugin");
+
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "broken-table")
+    });
+
+    // Open the broken plugin -> render mode shows the error card + "交给 AI 修复" button
+    h.app.open_path(plugin_path.clone());
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugin_pages
+            .get("broken-table")
+            .and_then(|st| st.error.as_deref())
+            .is_some_and(|e| e.contains("expected a map") && e.contains("<<<"))
+    });
+    assert!(
+        h.find(Role::Button, "交给 AI 修复插件").is_some(),
+        "render error banner should offer one-click AI fix button"
+    );
+
+    // Click "交给 AI 修复" -> opens AI panel, runs read_file -> check_plugin (fail) -> edit_file -> check_plugin (pass)
+    h.click(Role::Button, "交给 AI 修复插件");
+    pump_until(&mut h, Duration::from_secs(6), |h| {
+        !h.app.ai.sending
+            && h.app
+                .ai
+                .messages
+                .iter()
+                .any(|m| m.content.contains("通过 check_plugin 校验"))
+    });
+    assert!(h.app.ai_panel_visible);
+
+    // Hot-reload + re-render automatically recovers the plugin page with zero error!
+    pump_until(&mut h, Duration::from_secs(4), |h| {
+        h.app
+            .plugin_pages
+            .get("broken-table")
+            .is_some_and(|st| st.error.is_none() && st.page.is_some())
+    });
+
+    // Verify tool loop actually returned the failing check_plugin result to round 3 and passing result to round 5
+    let cap = captured.lock().expect("lock");
+    assert_eq!(cap.len(), 5);
+    assert!(cap[2]["messages"].as_array().unwrap().iter().any(|m| {
+        m["role"] == "tool"
+            && m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("\"ok\": false") && s.contains("expected a map"))
+    }));
+    assert!(cap[4]["messages"].as_array().unwrap().iter().any(|m| {
+        m["role"] == "tool"
+            && m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("\"ok\": true"))
+    }));
 }
 
 

@@ -571,9 +571,27 @@ fn call_render_on_ns<'js>(
     };
     let text = json_str.to_string().map_err(|e| e.to_string())?;
     let page: PluginUiPage = serde_json::from_str(&text)
-        .map_err(|e| format!("解析 render(ctx) 页面结构失败: {e}"))?;
+        .map_err(|e| format_render_json_error(&text, &e))?;
     page.validate()?;
     Ok(page)
+}
+
+fn format_render_json_error(json: &str, err: &serde_json::Error) -> String {
+    let col_1based = err.column();
+    let excerpt = if col_1based > 0 {
+        let chars: Vec<char> = json.chars().collect();
+        let idx = col_1based.saturating_sub(1).min(chars.len());
+        let start = idx.saturating_sub(64);
+        let end = (idx + 64).min(chars.len());
+        let before: String = chars[start..idx].iter().collect();
+        let after: String = chars[idx..end].iter().collect();
+        let prefix = if start > 0 { "…" } else { "" };
+        let suffix = if end < chars.len() { "…" } else { "" };
+        format!("\n出错位置附近 JSON: {prefix}{before}<<<{after}{suffix}")
+    } else {
+        String::new()
+    };
+    format!("解析 render(ctx) 页面结构失败: {err}{excerpt}")
 }
 
 /// Validates and inspects a single ESM plugin file inside an isolated short-lived VM.

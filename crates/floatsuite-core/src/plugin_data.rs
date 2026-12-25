@@ -415,6 +415,17 @@ impl PluginDataStore {
         })
     }
 
+    /// Opens an ephemeral in-memory SQLite database initialized with the full plugin schema.
+    /// Used for isolated sandbox plugin verification without touching workspace `data.db`.
+    pub fn open_in_memory() -> Result<Self, PluginDataError> {
+        let conn = Connection::open_in_memory()?;
+        conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
+        conn.execute_batch(INIT_SQL)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
     /// Loads every persisted KV entry grouped by `plugin_id` (`plugin_id -> key -> (value, size)`).
     #[allow(clippy::type_complexity)]
     pub fn load_all_kv(
