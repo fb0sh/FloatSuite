@@ -498,6 +498,10 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     if let Some(act) = ai_action {
         match act {
             ai_sidebar::AiSidebarAction::Send => app.send_ai_message(),
+            ai_sidebar::AiSidebarAction::Queue => app.queue_ai_message(),
+            ai_sidebar::AiSidebarAction::Steer => app.steer_ai_message(),
+            ai_sidebar::AiSidebarAction::SteerQueued(id) => app.steer_queued_ai_message(id),
+            ai_sidebar::AiSidebarAction::RemoveQueued(id) => app.remove_queued_ai_message(id),
             ai_sidebar::AiSidebarAction::SendStarter {
                 prompt,
                 attach_context,
@@ -516,6 +520,20 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             ai_sidebar::AiSidebarAction::RemoveContext => {
                 app.ai.attached_context = None;
             }
+            ai_sidebar::AiSidebarAction::PasteImage(img) => {
+                app.attach_ai_clipboard_image(img);
+            }
+            ai_sidebar::AiSidebarAction::PickImage => {
+                file_dialog::show_dialog(
+                    ui,
+                    &app.file_dialogs,
+                    DialogPurpose::AttachAiImage,
+                    FileDialog::open_file()
+                        .title("选择要发送的图片")
+                        .filter("图片文件", &["png", "jpg", "jpeg", "webp", "gif"]),
+                );
+            }
+            ai_sidebar::AiSidebarAction::RemoveImage(id) => app.remove_pending_ai_image(id),
             ai_sidebar::AiSidebarAction::SavePluginCode { file_name, source } => {
                 app.save_ai_plugin_code(&file_name, &source);
             }
@@ -589,6 +607,9 @@ fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             }
             DialogPurpose::ImportPlugin => {
                 app.import_plugin_file(&path);
+            }
+            DialogPurpose::AttachAiImage => {
+                app.attach_ai_image_file(&path);
             }
         }
     }

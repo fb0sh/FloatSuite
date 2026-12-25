@@ -29,7 +29,9 @@ use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, Proxy
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
 
 use crate::actions::{Cmd, KeymapPreset, build_keymap_for};
-use crate::backend::{AiChatConfig, AiModelInfo, BackendBridge, BackendEvent};
+use crate::backend::{
+    AiChatConfig, AiModelInfo, AiWireImage, AiWireMessage, BackendBridge, BackendEvent,
+};
 use crate::clipboard::Clipboard;
 use crate::file_dialog::{DialogPurpose, FileDialogChannel};
 use crate::views;
@@ -1089,6 +1091,62 @@ pub struct AiAttachedContext {
     pub payload: String,
 }
 
+/// Maximum number of images attached to a single AI message.
+pub const MAX_AI_MESSAGE_IMAGES: usize = 4;
+/// Maximum byte size of a single attached AI image (4 MiB).
+pub const MAX_AI_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Approximate token estimate per attached image for the context progress ring.
+const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1_000;
+
+/// One pasted or chosen image attached to the AI composer or a sent user message.
+#[derive(Clone)]
+pub struct AiImageAttachment {
+    pub id: u64,
+    pub label: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: usize,
+    pub data_url: String,
+    /// Decoded preview thumbnail bitmap (populated for PNG/clipboard images; reused across frames).
+    pub bitmap: Option<cpui::Bitmap>,
+}
+
+impl std::fmt::Debug for AiImageAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiImageAttachment")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("mime", &self.mime)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("size_bytes", &self.size_bytes)
+            .field("has_bitmap", &self.bitmap.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for AiImageAttachment {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.label == other.label
+            && self.mime == other.mime
+            && self.width == other.width
+            && self.height == other.height
+            && self.size_bytes == other.size_bytes
+            && self.data_url == other.data_url
+    }
+}
+
+/// One follow-up message queued while the AI assistant is still streaming a reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiQueuedPrompt {
+    pub id: u64,
+    pub prompt: String,
+    pub attached_context: Option<AiAttachedContext>,
+    pub images: Vec<AiImageAttachment>,
+}
+
 /// One message in the AI sidebar conversation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AiChatMessage {
@@ -1101,6 +1159,10 @@ pub struct AiChatMessage {
     pub context_label: Option<String>,
     /// Full text sent to the model (may include attached HTTP context prefix).
     pub wire_content: String,
+    /// Images attached to this user message (rendered as thumbnails and sent via `image_url`).
+    pub images: Vec<AiImageAttachment>,
+    /// Whether this assistant reply was manually stopped or interrupted by a steer message.
+    pub interrupted: bool,
 }
 
 /// A ready-to-save single-file plugin extracted from an AI assistant reply.
@@ -1150,6 +1212,9 @@ pub struct AiState {
     pub sending: bool,
     pub thinking_started_at: Option<std::time::Instant>,
     pub attached_context: Option<AiAttachedContext>,
+    pub pending_images: Vec<AiImageAttachment>,
+    pub queued_prompts: Vec<AiQueuedPrompt>,
+    pub next_attachment_id: u64,
     pub focus_input_requested: bool,
     pub scroll_to_bottom_requested: bool,
     pub input_focused: bool,
@@ -3031,14 +3096,28 @@ impl FloatSuiteApp {
             } else {
                 msg.content.as_str()
             };
-            history_tokens += estimate_tokens(body) + 4;
+            history_tokens +=
+                estimate_tokens(body) + (msg.images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE + 4;
         }
         let attached_tokens = self
             .ai
             .attached_context
             .as_ref()
-            .map_or(0, |c| estimate_tokens(&c.payload));
-        let draft_tokens = estimate_tokens(self.ai.input.trim());
+            .map_or(0, |c| estimate_tokens(&c.payload))
+            + (self.ai.pending_images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE;
+        let queued_tokens: u64 = self
+            .ai
+            .queued_prompts
+            .iter()
+            .map(|q| {
+                estimate_tokens(q.prompt.trim())
+                    + q.attached_context
+                        .as_ref()
+                        .map_or(0, |c| estimate_tokens(&c.payload))
+                    + (q.images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE
+            })
+            .sum();
+        let draft_tokens = estimate_tokens(self.ai.input.trim()) + queued_tokens;
         let (base_total, from_api) = match self.ai.last_usage_tokens {
             Some(api_total) if self.ai.last_usage_msg_count == self.ai.messages.len() => {
                 (api_total, true)
@@ -3167,22 +3246,224 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Sends the current AI sidebar input (with optional attached HTTP context) as a streaming
-    /// chat completion request.
+    /// Returns `true` when the AI composer has non-empty text or at least one attached image.
+    pub fn ai_composer_has_content(&self) -> bool {
+        !self.ai.input.trim().is_empty() || !self.ai.pending_images.is_empty()
+    }
+
+    /// Attaches a clipboard screenshot/image (PNG) to the AI composer draft.
+    pub fn attach_ai_clipboard_image(&mut self, image: cpui::ClipboardImage) -> bool {
+        if self.ai.pending_images.len() >= MAX_AI_MESSAGE_IMAGES {
+            self.ai.last_error = Some(format!("单条消息最多附带 {MAX_AI_MESSAGE_IMAGES} 张图片"));
+            return false;
+        }
+        let (width, height) = image.size();
+        let png = image.into_png();
+        if png.len() > MAX_AI_IMAGE_BYTES {
+            self.ai.last_error = Some(format!(
+                "粘贴的图片超过 {} MiB 上限",
+                MAX_AI_IMAGE_BYTES / (1024 * 1024)
+            ));
+            return false;
+        }
+        let bitmap = cpui::Bitmap::from_png(&png).ok();
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+        let size_bytes = png.len();
+        self.ai.next_attachment_id = self.ai.next_attachment_id.saturating_add(1);
+        let id = self.ai.next_attachment_id;
+        self.ai.pending_images.push(AiImageAttachment {
+            id,
+            label: format!("剪贴板图片 {width}×{height}"),
+            mime: "image/png".to_owned(),
+            width,
+            height,
+            size_bytes,
+            data_url: format!("data:image/png;base64,{encoded}"),
+            bitmap,
+        });
+        self.ai.last_error = None;
+        true
+    }
+
+    /// Attaches a local image file chosen from the system file dialog to the AI composer draft.
+    pub fn attach_ai_image_file(&mut self, path: &Path) {
+        if self.ai.pending_images.len() >= MAX_AI_MESSAGE_IMAGES {
+            self.ai.last_error = Some(format!("单条消息最多附带 {MAX_AI_MESSAGE_IMAGES} 张图片"));
+            return;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        let mime = match ext.as_deref() {
+            Some("png") => "image/png",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("webp") => "image/webp",
+            Some("gif") => "image/gif",
+            _ => {
+                self.ai.last_error = Some("仅支持 PNG / JPG / WebP / GIF 图片".to_owned());
+                return;
+            }
+        };
+        let meta = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(err) => {
+                self.ai.last_error = Some(format!("读取图片失败: {err}"));
+                return;
+            }
+        };
+        if meta.len() > MAX_AI_IMAGE_BYTES as u64 {
+            self.ai.last_error = Some(format!(
+                "所选图片超过 {} MiB 上限",
+                MAX_AI_IMAGE_BYTES / (1024 * 1024)
+            ));
+            return;
+        }
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(err) => {
+                self.ai.last_error = Some(format!("读取图片失败: {err}"));
+                return;
+            }
+        };
+        let bitmap = if mime == "image/png" {
+            cpui::Bitmap::from_png(&bytes).ok()
+        } else {
+            None
+        };
+        let (width, height) = bitmap.as_ref().map_or((0, 0), cpui::Bitmap::size);
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image")
+            .to_owned();
+        self.ai.next_attachment_id = self.ai.next_attachment_id.saturating_add(1);
+        let id = self.ai.next_attachment_id;
+        self.ai.pending_images.push(AiImageAttachment {
+            id,
+            label,
+            mime: mime.to_owned(),
+            width,
+            height,
+            size_bytes: bytes.len(),
+            data_url: format!("data:{mime};base64,{encoded}"),
+            bitmap,
+        });
+        self.ai.last_error = None;
+    }
+
+    /// Removes one pending image attachment from the AI composer.
+    pub fn remove_pending_ai_image(&mut self, image_id: u64) {
+        self.ai.pending_images.retain(|img| img.id != image_id);
+    }
+
+    /// Sends the current AI sidebar input (with optional attached HTTP context and images).
+    ///
+    /// While a reply is actively streaming, this queues the follow-up prompt so the current turn
+    /// finishes cleanly before automatically sending the queued prompt.
     pub fn send_ai_message(&mut self) {
         if self.ai.sending {
+            self.queue_ai_message();
             return;
         }
         let prompt = self.ai.input.trim().to_owned();
-        if prompt.is_empty() {
+        let images = std::mem::take(&mut self.ai.pending_images);
+        if prompt.is_empty() && images.is_empty() {
             return;
         }
         let attached = self.ai.attached_context.take();
-        self.send_ai_prompt(prompt, attached);
+        self.send_ai_prompt_with_images(prompt, attached, images);
+    }
+
+    /// Queues the current composer input (text/images/context) to run automatically after the
+    /// active streaming reply finishes.
+    pub fn queue_ai_message(&mut self) {
+        if !self.ai_composer_has_content() {
+            return;
+        }
+        if self.workspace.is_none() {
+            self.ai.last_error = Some("请先打开一个工作区，再使用 AI 助手".to_owned());
+            return;
+        }
+        if !self.ai.sending {
+            self.send_ai_message();
+            return;
+        }
+        let prompt = self.ai.input.trim().to_owned();
+        let attached = self.ai.attached_context.take();
+        let images = std::mem::take(&mut self.ai.pending_images);
+        self.ai.input.clear();
+        self.ai.next_attachment_id = self.ai.next_attachment_id.saturating_add(1);
+        let id = self.ai.next_attachment_id;
+        self.ai.queued_prompts.push(AiQueuedPrompt {
+            id,
+            prompt,
+            attached_context: attached,
+            images,
+        });
+        self.ai.last_error = None;
+    }
+
+    /// Immediately interrupts any in-flight AI stream (preserving partial output marked as
+    /// interrupted) and sends the current composer input — or the next queued prompt when the
+    /// composer is empty — to steer the conversation right away.
+    pub fn steer_ai_message(&mut self) {
+        if self.workspace.is_none() {
+            self.ai.last_error = Some("请先打开一个工作区，再使用 AI 助手".to_owned());
+            return;
+        }
+        if self.ai_composer_has_content() {
+            let prompt = self.ai.input.trim().to_owned();
+            let attached = self.ai.attached_context.take();
+            let images = std::mem::take(&mut self.ai.pending_images);
+            self.ai.input.clear();
+            if self.ai.sending {
+                self.stop_ai_chat();
+            }
+            self.send_ai_prompt_with_images(prompt, attached, images);
+        } else if !self.ai.queued_prompts.is_empty() {
+            let queued = self.ai.queued_prompts.remove(0);
+            if self.ai.sending {
+                self.stop_ai_chat();
+            }
+            self.send_ai_prompt_with_images(
+                queued.prompt,
+                queued.attached_context,
+                queued.images,
+            );
+        }
+    }
+
+    /// Interrupts any in-flight AI stream and immediately sends a specific queued follow-up item.
+    pub fn steer_queued_ai_message(&mut self, queued_id: u64) {
+        let Some(pos) = self.ai.queued_prompts.iter().position(|q| q.id == queued_id) else {
+            return;
+        };
+        let queued = self.ai.queued_prompts.remove(pos);
+        if self.ai.sending {
+            self.stop_ai_chat();
+        }
+        self.send_ai_prompt_with_images(queued.prompt, queued.attached_context, queued.images);
+    }
+
+    /// Removes a queued follow-up prompt without sending it.
+    pub fn remove_queued_ai_message(&mut self, queued_id: u64) {
+        self.ai.queued_prompts.retain(|q| q.id != queued_id);
     }
 
     /// Sends an explicit prompt (used by starter prompt chips and [`Self::send_ai_message`]).
     pub fn send_ai_prompt(&mut self, prompt: String, attached: Option<AiAttachedContext>) {
+        self.send_ai_prompt_with_images(prompt, attached, Vec::new());
+    }
+
+    /// Sends an explicit prompt with optional attached HTTP context and image attachments.
+    pub fn send_ai_prompt_with_images(
+        &mut self,
+        prompt: String,
+        attached: Option<AiAttachedContext>,
+        images: Vec<AiImageAttachment>,
+    ) {
         if self.ai.sending {
             return;
         }
@@ -3198,10 +3479,14 @@ impl FloatSuiteApp {
             reasoning_effort: ws.config.ai_reasoning_effort.clone(),
         };
         let (context_label, wire_content) = match attached {
-            Some(ctx) => (
-                Some(ctx.label),
-                format!("{}\n\n{}", ctx.payload, prompt),
-            ),
+            Some(ctx) => {
+                let wire = if prompt.is_empty() {
+                    ctx.payload
+                } else {
+                    format!("{}\n\n{}", ctx.payload, prompt)
+                };
+                (Some(ctx.label), wire)
+            }
             None => (None, prompt.clone()),
         };
         self.ai.next_msg_id = self.ai.next_msg_id.saturating_add(1);
@@ -3215,6 +3500,8 @@ impl FloatSuiteApp {
             reasoning_expanded: false,
             context_label,
             wire_content,
+            images,
+            interrupted: false,
         });
         self.ai.input.clear();
         self.dispatch_ai_stream(cfg);
@@ -3245,20 +3532,35 @@ impl FloatSuiteApp {
     }
 
     fn dispatch_ai_stream(&mut self, cfg: AiChatConfig) {
-        let mut api_messages: Vec<(String, String)> = Vec::new();
-        api_messages.push(("system".to_owned(), AI_SYSTEM_PROMPT.to_owned()));
+        let mut api_messages: Vec<AiWireMessage> = Vec::new();
+        api_messages.push(AiWireMessage {
+            role: "system".to_owned(),
+            text: AI_SYSTEM_PROMPT.to_owned(),
+            images: Vec::new(),
+        });
         let start = self.ai.messages.len().saturating_sub(24);
         for msg in &self.ai.messages[start..] {
             let role = match msg.role {
                 AiRole::User => "user",
                 AiRole::Assistant => "assistant",
             };
-            let body = if msg.role == AiRole::User && !msg.wire_content.is_empty() {
+            let text = if msg.role == AiRole::User && !msg.wire_content.is_empty() {
                 msg.wire_content.clone()
             } else {
                 msg.content.clone()
             };
-            api_messages.push((role.to_owned(), body));
+            let images = msg
+                .images
+                .iter()
+                .map(|img| AiWireImage {
+                    data_url: img.data_url.clone(),
+                })
+                .collect();
+            api_messages.push(AiWireMessage {
+                role: role.to_owned(),
+                text,
+                images,
+            });
         }
         self.ai.next_msg_id = self.ai.next_msg_id.saturating_add(1);
         let assistant_id = self.ai.next_msg_id;
@@ -3271,6 +3573,8 @@ impl FloatSuiteApp {
             reasoning_expanded: true,
             context_label: None,
             wire_content: String::new(),
+            images: Vec::new(),
+            interrupted: false,
         });
         self.ai.last_error = None;
         self.ai.plugin_draft = None;
@@ -3289,7 +3593,11 @@ impl FloatSuiteApp {
         }
         self.backend.cancel_ai_chat();
         self.ai.sending = false;
-        self.ai.thinking_started_at = None;
+        let thinking_elapsed = self
+            .ai
+            .thinking_started_at
+            .take()
+            .map(|t| t.elapsed().as_secs_f32());
         self.ai.request_id = self.ai.request_id.saturating_add(1);
         if let Some(last) = self.ai.messages.last()
             && last.role == AiRole::Assistant
@@ -3297,9 +3605,14 @@ impl FloatSuiteApp {
             && last.reasoning.trim().is_empty()
         {
             self.ai.messages.pop();
-        } else if let Some(last) = self.ai.messages.last()
+        } else if let Some(last) = self.ai.messages.last_mut()
             && last.role == AiRole::Assistant
         {
+            last.interrupted = true;
+            if !last.reasoning.is_empty() && last.thinking_secs.is_none() {
+                last.thinking_secs = thinking_elapsed;
+                last.reasoning_expanded = false;
+            }
             self.ai.plugin_draft = extract_ai_plugin_draft(&last.content);
         }
     }
@@ -3311,6 +3624,8 @@ impl FloatSuiteApp {
         self.ai.messages.clear();
         self.ai.input.clear();
         self.ai.attached_context = None;
+        self.ai.pending_images.clear();
+        self.ai.queued_prompts.clear();
         self.ai.last_error = None;
         self.ai.plugin_draft = None;
         self.ai.sending = false;
@@ -5476,6 +5791,7 @@ impl FloatSuiteApp {
                         }
                         match result {
                             Ok(()) => {
+                                let mut finished_cleanly = false;
                                 if let Some(msg) = self.ai.messages.last()
                                     && msg.role == AiRole::Assistant
                                 {
@@ -5490,7 +5806,16 @@ impl FloatSuiteApp {
                                     } else {
                                         self.ai.plugin_draft =
                                             extract_ai_plugin_draft(&msg.content);
+                                        finished_cleanly = !cancelled;
                                     }
+                                }
+                                if finished_cleanly && !self.ai.queued_prompts.is_empty() {
+                                    let next = self.ai.queued_prompts.remove(0);
+                                    self.send_ai_prompt_with_images(
+                                        next.prompt,
+                                        next.attached_context,
+                                        next.images,
+                                    );
                                 }
                             }
                             Err(err) => {

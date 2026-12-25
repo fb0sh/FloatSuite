@@ -8,7 +8,10 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use cpui::{Align, Color, IconName, LineCap, Path, Side, StrokeStyle, Ui};
 
 use crate::actions::{Cmd, cmd_shortcut_label};
-use crate::state::{AiRole, FloatSuiteApp, SettingsSection};
+use crate::state::{
+    AiImageAttachment, AiQueuedPrompt, AiRole, FloatSuiteApp, MAX_AI_MESSAGE_IMAGES,
+    SettingsSection,
+};
 use crate::views::markdown::{MarkdownAction, show_markdown};
 use crate::views::{
     CARD_RADIUS, TopBarChrome, card_border, card_shadow, show_quiet_empty, sidebar_bg,
@@ -19,12 +22,19 @@ use crate::views::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiSidebarAction {
     Send,
+    Queue,
+    Steer,
+    SteerQueued(u64),
+    RemoveQueued(u64),
     SendStarter { prompt: String, attach_context: bool },
     Stop,
     Clear,
     Regenerate,
     ToggleContext,
     RemoveContext,
+    PasteImage(cpui::ClipboardImage),
+    PickImage,
+    RemoveImage(u64),
     SavePluginCode { file_name: String, source: String },
     CopyText(String),
     ToggleReasoning(u64),
@@ -72,8 +82,8 @@ fn compact_model_label(model: &str) -> String {
         return "选择模型".to_owned();
     }
     let short = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    if short.chars().count() > 15 {
-        let mut s: String = short.chars().take(14).collect();
+    if short.chars().count() > 10 {
+        let mut s: String = short.chars().take(9).collect();
         s.push('…');
         s
     } else {
@@ -154,7 +164,9 @@ pub fn show_ai_panel(
         ),
     };
     let sending = app.ai.sending;
-    let input_ready = !app.ai.input.trim().is_empty();
+    let pending_images = app.ai.pending_images.clone();
+    let queued_prompts = app.ai.queued_prompts.clone();
+    let input_ready = !app.ai.input.trim().is_empty() || !pending_images.is_empty();
     let messages = app.ai.messages.clone();
     let last_error = app.ai.last_error.clone();
     let models = app.ai.models.clone();
@@ -420,12 +432,35 @@ pub fn show_ai_panel(
                                                                 .truncate();
                                                         });
                                                 }
-                                                ui.rich_text::<()>(|rt| {
-                                                    rt.text(&msg.content);
-                                                })
-                                                .text_size(12.5)
-                                                .line_height(19.0)
-                                                .selectable();
+                                                if !msg.images.is_empty() {
+                                                    ui.column().gap(6).children(|ui| {
+                                                        for chunk in msg.images.chunks(2) {
+                                                            ui.row().gap(6).items_center().children(
+                                                                |ui| {
+                                                                    for img in chunk {
+                                                                        ui.key(
+                                                                            ("ai-msg-img", img.id),
+                                                                            |ui| {
+                                                                                show_sent_image_thumb(
+                                                                                    ui, img,
+                                                                                    is_dark,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                },
+                                                            );
+                                                        }
+                                                    });
+                                                }
+                                                if !msg.content.is_empty() {
+                                                    ui.rich_text::<()>(|rt| {
+                                                        rt.text(&msg.content);
+                                                    })
+                                                    .text_size(12.5)
+                                                    .line_height(19.0)
+                                                    .selectable();
+                                                }
                                             });
                                     });
                                 }
@@ -533,19 +568,36 @@ pub fn show_ai_panel(
                                                 };
                                                 ui.text(hint).text_size(11.5).muted();
                                             });
-                                        } else if !msg.content.is_empty() {
+                                        } else if !msg.content.is_empty() || msg.interrupted {
                                             // Quiet turn action footer
                                             ui.row().w_fill().gap(4).items_center().children(|ui| {
+                                                if msg.interrupted {
+                                                    ui.row()
+                                                        .px(6)
+                                                        .py(1)
+                                                        .rounded(5)
+                                                        .bg(t.warning.alpha(if is_dark {
+                                                            0.18
+                                                        } else {
+                                                            0.12
+                                                        }))
+                                                        .children(|ui| {
+                                                            ui.text("已打断")
+                                                                .text_size(10.5)
+                                                                .text_color(t.warning);
+                                                        });
+                                                }
                                                 with_chrome_icons(ui, |ui| {
-                                                    if ui
-                                                        .button("复制")
-                                                        .icon(IconName::Copy)
-                                                        .icon_only()
-                                                        .small()
-                                                        .ghost()
-                                                        .aria_label("复制 AI 回复")
-                                                        .tooltip("复制回复全文")
-                                                        .clicked()
+                                                    if !msg.content.is_empty()
+                                                        && ui
+                                                            .button("复制")
+                                                            .icon(IconName::Copy)
+                                                            .icon_only()
+                                                            .small()
+                                                            .ghost()
+                                                            .aria_label("复制 AI 回复")
+                                                            .tooltip("复制回复全文")
+                                                            .clicked()
                                                     {
                                                         action = Some(AiSidebarAction::CopyText(
                                                             msg.content.clone(),
@@ -616,12 +668,22 @@ pub fn show_ai_panel(
                     });
             }
 
+            // 4.5) Pending Steer / Follow-up Queue strip (auto-sends when current reply finishes)
+            if !queued_prompts.is_empty() {
+                show_queued_prompts_strip(ui, &queued_prompts, sending, is_dark, &mut action);
+            }
+
             // 5) Unified seamless floating Composer dock (unframed multiline input + sleek bottom bar)
             let was_focused = app.ai.input_focused;
             let composer_border = if was_focused {
                 t.accent.alpha(if is_dark { 0.70 } else { 0.55 })
             } else {
                 t.border_strong
+            };
+            let mod_key = if cfg!(target_os = "macos") {
+                "⌘"
+            } else {
+                "Ctrl+"
             };
             ui.column().w_fill().px(10).pt(4).pb(10).children(|ui| {
                 ui.column()
@@ -666,28 +728,84 @@ pub fn show_ai_panel(
                                 });
                         }
 
-                        // Enter sends by default; Shift+Enter falls through to TextInput to insert a newline.
-                        // Never intercept Enter during IME preedit composition.
-                        if was_focused
-                            && !ui.input().shift
-                            && ui.input().preedit.is_empty()
-                            && ui.take_key(cpui::Key::Enter)
-                            && !sending
-                            && input_ready
-                            && has_workspace
-                        {
-                            action = Some(AiSidebarAction::Send);
+                        // Pending pasted / uploaded image thumbnail strip
+                        if !pending_images.is_empty() {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                for chunk in pending_images.chunks(2) {
+                                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                        for img in chunk {
+                                            ui.key(("ai-pend-img", img.id), |ui| {
+                                                show_pending_image_chip(
+                                                    ui,
+                                                    img,
+                                                    is_dark,
+                                                    &mut action,
+                                                );
+                                            });
+                                        }
+                                    });
+                                }
+                            });
                         }
+
+                        // Keyboard handling inside focused composer:
+                        // - Idle: Enter sends; Shift+Enter inserts newline.
+                        // - Streaming (Option 2):
+                        //     * Enter queues follow-up (auto-sends when current reply finishes);
+                        //     * Cmd/Ctrl+Enter interrupts immediately and steers with composer
+                        //       (or next queued item if composer is empty);
+                        //     * Esc stops current generation.
+                        // Never intercept Enter during IME preedit composition.
+                        if was_focused && has_workspace && ui.input().preedit.is_empty() {
+                            let is_mod_enter = ui.input().command && !ui.input().shift;
+                            let is_plain_enter = !ui.input().shift && !ui.input().command;
+                            if sending
+                                && is_mod_enter
+                                && (input_ready || !queued_prompts.is_empty())
+                                && ui.take_key(cpui::Key::Enter)
+                            {
+                                action = Some(AiSidebarAction::Steer);
+                            } else if !sending
+                                && (is_plain_enter || is_mod_enter)
+                                && input_ready
+                                && ui.take_key(cpui::Key::Enter)
+                            {
+                                action = Some(AiSidebarAction::Send);
+                            } else if sending
+                                && is_plain_enter
+                                && input_ready
+                                && ui.take_key(cpui::Key::Enter)
+                            {
+                                action = Some(AiSidebarAction::Queue);
+                            } else if sending && ui.take_key(cpui::Key::Escape) {
+                                action = Some(AiSidebarAction::Stop);
+                            }
+                        }
+
+                        let placeholder = if sending {
+                            format!(
+                                "继续输入…（Enter 排队，{mod_key}Enter 立即打断插入，{mod_key}V 贴图）"
+                            )
+                        } else {
+                            format!("问点什么…（Enter 发送，Shift+Enter 换行，{mod_key}V 贴图）")
+                        };
 
                         let input_resp = ui
                             .text_input(&mut app.ai.input)
                             .unframed()
-                            .placeholder("问点什么…（Enter 发送，Shift+Enter 换行）")
+                            .placeholder(placeholder.as_str())
                             .multiline(4)
                             .max_rows(9)
                             .w_fill()
                             .aria_label("AI 输入框")
                             .response();
+
+                        if has_workspace
+                            && input_resp.pasted()
+                            && let Some(img) = app.clipboard.read_image(ui)
+                        {
+                            action = Some(AiSidebarAction::PasteImage(img));
+                        }
 
                         if app.ai.focus_input_requested {
                             ui.focus(&input_resp);
@@ -695,8 +813,8 @@ pub fn show_ai_panel(
                         }
                         app.ai.input_focused = input_resp.focused();
 
-                        // Sleek composer bottom bar: [model ▾] [中 ▾]   [◔ 1.2K] [🔗] [➤]
-                        ui.row().w_fill().gap(4).items_center().children(|ui| {
+                        // Sleek composer bottom bar: [model ▾] [中 ▾]   [◔ 1.2K] [🔗] [🖼] [➤]
+                        ui.row().w_fill().min_w(0).gap(2).items_center().children(|ui| {
                             if has_workspace {
                                 // Model picker trigger (arrow on the right, subtle muted ink)
                                 let short_name = compact_model_label(&model);
@@ -952,9 +1070,66 @@ pub fn show_ai_panel(
                                             }
                                         });
                                     });
+
+                                // Pick local image file (also supports direct Cmd/Ctrl+V paste)
+                                ui.row()
+                                    .rounded(6)
+                                    .when(!pending_images.is_empty(), |r| {
+                                        r.bg(t.accent.alpha(if is_dark { 0.22 } else { 0.12 }))
+                                            .text_color(t.accent)
+                                    })
+                                    .children(|ui| {
+                                        with_chrome_icons(ui, |ui| {
+                                            if ui
+                                                .button("添加图片")
+                                                .icon(IconName::FileImage)
+                                                .icon_only()
+                                                .small()
+                                                .ghost()
+                                                .disabled(
+                                                    pending_images.len() >= MAX_AI_MESSAGE_IMAGES,
+                                                )
+                                                .aria_label("添加图片")
+                                                .tooltip(format_args!(
+                                                    "附带图片（最多 {MAX_AI_MESSAGE_IMAGES} 张，也可直接 {mod_key}V 粘贴截图）"
+                                                ))
+                                                .clicked()
+                                            {
+                                                action = Some(AiSidebarAction::PickImage);
+                                            }
+                                        });
+                                    });
                             }
 
                             if sending {
+                                if input_ready && has_workspace {
+                                    if ui
+                                        .button("打断发送")
+                                        .icon(IconName::Zap)
+                                        .icon_only()
+                                        .small()
+                                        .primary()
+                                        .aria_label("立即打断并插入发送")
+                                        .tooltip(format_args!(
+                                            "打断当前输出并立即发送（{mod_key}Enter）"
+                                        ))
+                                        .clicked()
+                                    {
+                                        action = Some(AiSidebarAction::Steer);
+                                    }
+                                    if ui
+                                        .button("排队")
+                                        .icon(IconName::Send)
+                                        .icon_only()
+                                        .small()
+                                        .outline()
+                                        .aria_label("加入待发送队列")
+                                        .tooltip("加入待发送队列，等本轮回答结束后自动发送（Enter）")
+                                        .clicked()
+                                    {
+                                        action = Some(AiSidebarAction::Queue);
+                                    }
+                                }
                                 if ui
                                     .button("停止")
                                     .icon(IconName::Pause)
@@ -962,7 +1137,7 @@ pub fn show_ai_panel(
                                     .small()
                                     .danger()
                                     .aria_label("停止 AI 生成")
-                                    .tooltip("停止当前流式输出")
+                                    .tooltip("停止当前流式输出（Esc）")
                                     .clicked()
                                 {
                                     action = Some(AiSidebarAction::Stop);
@@ -1263,4 +1438,230 @@ fn show_context_usage_popover(
         }
     });
 }
+
+fn format_image_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn queued_prompt_preview(q: &AiQueuedPrompt) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !q.images.is_empty() {
+        parts.push(format!("[图片 ×{}]", q.images.len()));
+    }
+    if q.attached_context.is_some() {
+        parts.push("[流量]".to_owned());
+    }
+    let trimmed = q.prompt.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.lines().next().unwrap_or(trimmed).to_owned());
+    }
+    if parts.is_empty() {
+        "(空消息)".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn show_queued_prompts_strip(
+    ui: &mut Ui<'_>,
+    queued: &[AiQueuedPrompt],
+    sending: bool,
+    is_dark: bool,
+    action: &mut Option<AiSidebarAction>,
+) {
+    let t = ui.theme();
+    let strip_bg = if is_dark {
+        Color::hex(0x1b2029)
+    } else {
+        Color::hex(0xf4f6fb)
+    };
+    ui.column().w_fill().px(10).pb(4).children(|ui| {
+        ui.column()
+            .w_fill()
+            .px(9)
+            .py(6)
+            .gap(4)
+            .rounded(9)
+            .bg(strip_bg)
+            .border(1, t.border)
+            .children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.icon(IconName::History)
+                        .size(11)
+                        .text_color(t.accent);
+                    ui.text(format_args!("待发送队列 ({})", queued.len()))
+                        .text_size(11.0)
+                        .text_color(t.accent);
+                    ui.spacer();
+                    let hint = if sending {
+                        "本轮结束后自动发送"
+                    } else {
+                        "点击闪电立即发送"
+                    };
+                    ui.text(hint).text_size(10.5).muted();
+                });
+
+                for q in queued {
+                    let preview = queued_prompt_preview(q);
+                    let qid = q.id;
+                    ui.key(("ai-queued", qid), |ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(6)
+                            .py(3)
+                            .gap(6)
+                            .rounded(6)
+                            .bg(t.background.alpha(if is_dark { 0.55 } else { 0.85 }))
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(preview.as_str())
+                                    .text_size(11.5)
+                                    .w_fill()
+                                    .truncate();
+                                with_chrome_icons(ui, |ui| {
+                                    if ui
+                                        .button("立即插队")
+                                        .icon(IconName::Zap)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label("立即打断发送排队消息")
+                                        .tooltip(if sending {
+                                            "打断当前输出并立即发送此条"
+                                        } else {
+                                            "立即发送此条"
+                                        })
+                                        .clicked()
+                                    {
+                                        *action = Some(AiSidebarAction::SteerQueued(qid));
+                                    }
+                                    if ui
+                                        .button("移除排队")
+                                        .icon(IconName::Close)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label("移除排队消息")
+                                        .tooltip("移除此排队消息")
+                                        .clicked()
+                                    {
+                                        *action = Some(AiSidebarAction::RemoveQueued(qid));
+                                    }
+                                });
+                            });
+                    });
+                }
+            });
+    });
+}
+
+fn show_pending_image_chip(
+    ui: &mut Ui<'_>,
+    img: &AiImageAttachment,
+    is_dark: bool,
+    action: &mut Option<AiSidebarAction>,
+) {
+    let t = ui.theme();
+    let chip_bg = if is_dark {
+        Color::hex(0x252b36)
+    } else {
+        Color::hex(0xf4f6fa)
+    };
+    let meta = if img.width > 0 && img.height > 0 {
+        format!("{}×{} · {}", img.width, img.height, format_image_bytes(img.size_bytes))
+    } else {
+        format_image_bytes(img.size_bytes)
+    };
+    ui.row()
+        .p(4)
+        .pr(6)
+        .gap(6)
+        .rounded(8)
+        .bg(chip_bg)
+        .border(1, t.border)
+        .items_center()
+        .children(|ui| {
+            if let Some(bmp) = img.bitmap.as_ref() {
+                ui.row()
+                    .rounded(5)
+                    .overflow_hidden()
+                    .children(|ui| {
+                        ui.image(bmp).w(34).h(34);
+                    });
+            } else {
+                ui.row()
+                    .w(34)
+                    .h(34)
+                    .rounded(5)
+                    .bg(t.muted)
+                    .center()
+                    .children(|ui| {
+                        ui.icon(IconName::FileImage)
+                            .size(16)
+                            .text_color(t.muted_foreground);
+                    });
+            }
+            ui.column().gap(1).max_w(130).children(|ui| {
+                ui.text(img.label.as_str()).text_size(11.0).truncate();
+                ui.text(meta.as_str()).text_size(10.0).muted().truncate();
+            });
+            with_chrome_icons(ui, |ui| {
+                if ui
+                    .button("移除图片")
+                    .icon(IconName::Close)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .aria_label("移除附带图片")
+                    .tooltip("移除此图片")
+                    .clicked()
+                {
+                    *action = Some(AiSidebarAction::RemoveImage(img.id));
+                }
+            });
+        });
+}
+
+fn show_sent_image_thumb(ui: &mut Ui<'_>, img: &AiImageAttachment, is_dark: bool) {
+    let t = ui.theme();
+    if let Some(bmp) = img.bitmap.as_ref() {
+        let (w, h) = if img.width > 0 && img.height > 0 {
+            let ratio = img.width as f32 / img.height as f32;
+            let th = 56.0_f32;
+            let tw = (th * ratio).clamp(42.0, 120.0);
+            (tw.round(), th)
+        } else {
+            (72.0, 56.0)
+        };
+        ui.row()
+            .rounded(7)
+            .overflow_hidden()
+            .border(1, t.border)
+            .children(|ui| {
+                ui.image(bmp).w(w).h(h);
+            });
+    } else {
+        ui.row()
+            .px(7)
+            .py(4)
+            .gap(5)
+            .rounded(6)
+            .bg(t.background.alpha(if is_dark { 0.4 } else { 0.7 }))
+            .border(1, t.border)
+            .items_center()
+            .children(|ui| {
+                ui.icon(IconName::FileImage)
+                    .size(13)
+                    .text_color(t.accent);
+                ui.text(img.label.as_str()).text_size(11.0).truncate();
+            });
+    }
+}
+
 

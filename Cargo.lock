@@ -1231,6 +1231,7 @@ name = "floatsuite-app"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "base64",
  "cpui",
  "cpui-test",
  "crossbeam-channel",

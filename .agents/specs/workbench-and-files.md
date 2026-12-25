@@ -38,7 +38,7 @@
   - 底部状态栏右侧 `切换 AI 面板` 按钮（位于底部终端与设置图标之间）、快捷键 `Mod+R`（macOS `⌘R` / Win·Linux `Ctrl+R`，终端聚焦时仅 macOS 生效以避免劫持 `Ctrl+R` 历史反查）或面板右上角 `收起 AI 面板` 控制显隐；打开时自动聚焦输入框；默认隐藏，默认宽度 `DEFAULT_AI_PANEL_WIDTH = 340pt`，最小 `280pt`，保底右侧主卡片 `320pt`。
   - 与左侧栏同款 Winc 浮岛卡片、`6px` 隐形分隔条（`ResizeHorizontal` 光标、拖拽改宽、越界自动折叠并保留宽度、同一次按住拖回可重现、双击重置默认宽度）与 `200ms ease-out` 横向滑入/滑出 + 淡入动画（`ai_panel_slide`）。
   - 极简单行顶栏（标题 + 清空 / AI 设置 / 收起）+ 居中空态快捷指令 + 开放式对话流（用户紧凑右对齐气泡，AI 回复无外框排版）：支持 **SSE 流式输出**（兼容自动降级普通 JSON）与随时 `[停止]` 取消、可折叠思考过程（`reasoning_content` / `reasoning` + 耗时）、轻量 Markdown 渲染（可划选复制）与复用 `syntax.rs` 的 Winc 语法高亮代码块卡片（顶栏内置 `[复制]` 与 FloatSuite JS 插件 `[保存插件]`）。
-  - 一体化底部浮动 Composer 卡片：支持 `[引用当前流量]` 附带当前 History / Proxy / Repeater 请求上下文、内置紧凑模型选择弹窗（含 `GET {base_url}/models` 筛选与 `models.dev` 参数摘要）、推理强度弹出选择器（`关闭/极低/低/中/高/最高`），以及 `[发送 / 停止]` 按钮。
+  - 一体化底部浮动 Composer 卡片：支持 `[引用当前流量]` 附带当前 History / Proxy / Repeater 请求上下文、剪贴板 `Mod+V` 贴图与 `[添加图片]` 选图（最多 4 张、单张上限 4 MiB，缩略图预览并以 OpenAI 多模态 `image_url` 发送）、流式生成期间支持 `Enter` 排队待发（输入框上方队列胶囊，本轮结束后自动续发，支持单条「立即插队」与撤销）与 `Mod+Enter` / `[打断发送]` 立即打断当前输出并保留「已打断」半截内容后发送纠偏、内置紧凑模型选择弹窗（含 `GET {base_url}/models` 筛选与 `models.dev` 参数摘要）、推理强度弹出选择器，以及 `[发送 / 停止]` 按钮。
 - **统一设置标签页与键位方案**（[settings.rs](../../crates/floatsuite-app/src/views/settings.rs)、[actions.rs](../../crates/floatsuite-app/src/actions.rs)）：
   - 底部状态栏齿轮按钮、AI 面板设置按钮或快捷键 `Mod+,` 打开单例两栏 Winc 设置页（`TabKind::Settings`），左侧分组导航涵盖 `AI 助手` / `代理与 TLS` / `工作台与快捷键` / `插件控制` 与源码直达，底层实时同步到 `.floatsuite/config/*.toml` 并在存在未保存 `.toml` 源码标签时提示防覆盖。
   - AI 设置页提供服务商快捷预设（仅更新连接草稿、不自动发 `/models` 防 API Key 误发）、原生 `.password()` 遮罩与显隐切换、`测试连接并拉取模型`（含延迟毫秒与模型计数）、可筛选/可输入的模型 `combobox`、紧凑 `models.dev` 能力条、分段推理强度选择与折叠高级项。

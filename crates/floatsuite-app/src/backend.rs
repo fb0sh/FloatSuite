@@ -579,9 +579,53 @@ fn parse_non_streaming_chat_json(text: &str) -> Result<(String, String, Option<u
     Ok((content.trim().to_owned(), reasoning.trim().to_owned(), usage))
 }
 
+/// One base64 data-URL image attached to an outgoing AI chat message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiWireImage {
+    pub data_url: String,
+}
+
+/// Outgoing OpenAI-compatible chat message (plain text or multimodal text + images).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiWireMessage {
+    pub role: String,
+    pub text: String,
+    pub images: Vec<AiWireImage>,
+}
+
+impl AiWireMessage {
+    pub fn to_json(&self) -> serde_json::Value {
+        if self.images.is_empty() {
+            return serde_json::json!({
+                "role": self.role,
+                "content": self.text,
+            });
+        }
+        let mut parts: Vec<serde_json::Value> = Vec::with_capacity(self.images.len() + 1);
+        if !self.text.trim().is_empty() {
+            parts.push(serde_json::json!({
+                "type": "text",
+                "text": self.text,
+            }));
+        }
+        for img in &self.images {
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": img.data_url,
+                },
+            }));
+        }
+        serde_json::json!({
+            "role": self.role,
+            "content": parts,
+        })
+    }
+}
+
 async fn send_ai_chat_stream_async<F, U>(
     cfg: &AiChatConfig,
-    messages: &[(String, String)],
+    messages: &[AiWireMessage],
     cancel_rx: watch::Receiver<bool>,
     mut on_delta: F,
     mut on_usage: U,
@@ -592,15 +636,8 @@ where
 {
     let (target, endpoint, host_header) =
         parse_ai_endpoint(&cfg.base_url).map_err(|e| (false, e))?;
-    let message_values: Vec<serde_json::Value> = messages
-        .iter()
-        .map(|(role, content)| {
-            serde_json::json!({
-                "role": role,
-                "content": content,
-            })
-        })
-        .collect();
+    let message_values: Vec<serde_json::Value> =
+        messages.iter().map(AiWireMessage::to_json).collect();
     let mut payload = serde_json::json!({
         "model": if cfg.model.trim().is_empty() { "gpt-4.1-mini" } else { cfg.model.trim() },
         "messages": message_values,
@@ -1645,7 +1682,7 @@ impl BackendBridge {
     /// Sends an OpenAI-compatible Chat Completions request (SSE streaming with JSON fallback) on
     /// the Tokio runtime, streaming token deltas via [`BackendEvent::AiChatDelta`] and completion
     /// via [`BackendEvent::AiChatFinished`].
-    pub fn send_ai_chat(&self, request_id: u64, cfg: AiChatConfig, messages: Vec<(String, String)>) {
+    pub fn send_ai_chat(&self, request_id: u64, cfg: AiChatConfig, messages: Vec<AiWireMessage>) {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
             let mut guard = self
@@ -2603,5 +2640,53 @@ mod tests {
         )
         .expect("synthesized explicit context limit");
         assert_eq!(unknown_with_suffix.limit_context, Some(1_000_000));
+    }
+
+    #[test]
+    fn ai_wire_message_serializes_plain_text_and_multimodal_images() {
+        let plain = AiWireMessage {
+            role: "user".to_owned(),
+            text: "hello".to_owned(),
+            images: Vec::new(),
+        };
+        assert_eq!(
+            plain.to_json(),
+            serde_json::json!({ "role": "user", "content": "hello" })
+        );
+
+        let multi = AiWireMessage {
+            role: "user".to_owned(),
+            text: "看这张图".to_owned(),
+            images: vec![AiWireImage {
+                data_url: "data:image/png;base64,AAAA".to_owned(),
+            }],
+        };
+        assert_eq!(
+            multi.to_json(),
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "看这张图" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+                ]
+            })
+        );
+
+        let image_only = AiWireMessage {
+            role: "user".to_owned(),
+            text: String::new(),
+            images: vec![AiWireImage {
+                data_url: "data:image/png;base64,BBBB".to_owned(),
+            }],
+        };
+        assert_eq!(
+            image_only.to_json(),
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,BBBB" } }
+                ]
+            })
+        );
     }
 }

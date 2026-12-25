@@ -5,6 +5,7 @@ use cpui::Ui;
 /// Clipboard adapter that avoids mutating the host desktop clipboard in headless tests.
 pub struct Clipboard {
     headless: bool,
+    headless_image: std::sync::Mutex<Option<cpui::ClipboardImage>>,
     #[cfg(target_os = "linux")]
     arboard: std::sync::Mutex<Option<arboard::Clipboard>>,
 }
@@ -37,6 +38,7 @@ impl Clipboard {
     pub fn new() -> Self {
         Self {
             headless: false,
+            headless_image: std::sync::Mutex::new(None),
             #[cfg(target_os = "linux")]
             arboard: std::sync::Mutex::new(None),
         }
@@ -46,9 +48,21 @@ impl Clipboard {
     pub fn new_headless() -> Self {
         Self {
             headless: true,
+            headless_image: std::sync::Mutex::new(None),
             #[cfg(target_os = "linux")]
             arboard: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Seeds a synthetic clipboard image for headless tests (no-op on live desktop clipboards).
+    pub fn set_headless_image(&self, image: Option<cpui::ClipboardImage>) {
+        if !self.headless {
+            return;
+        }
+        *self
+            .headless_image
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = image;
     }
 
     #[cfg(target_os = "linux")]
@@ -100,6 +114,37 @@ impl Clipboard {
 
         let _ = self.headless;
         ui.copy_text(text);
+    }
+
+    /// Reads an image from the clipboard as PNG bytes (call strictly inside user-action handlers).
+    ///
+    /// Checks `cpui`'s cross-platform clipboard first (which also supports `cpui-test::Harness`
+    /// synthetic clipboard images), then falls back to `arboard` on Linux desktop sessions.
+    pub fn read_image(&self, ui: &Ui<'_>) -> Option<cpui::ClipboardImage> {
+        if self.headless
+            && let Some(img) = self
+                .headless_image
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        {
+            return Some(img);
+        }
+
+        if let Some(img) = ui.clipboard_image() {
+            return Some(img);
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(img) = self.with_arboard(arboard::Clipboard::get_image) {
+            let width = u32::try_from(img.width).ok()?;
+            let height = u32::try_from(img.height).ok()?;
+            let bitmap = cpui::Bitmap::from_rgba(width, height, img.bytes.into_owned())?;
+            return cpui::ClipboardImage::from_bitmap(&bitmap);
+        }
+
+        let _ = self.headless;
+        None
     }
 }
 

@@ -3770,6 +3770,8 @@ fn ai_sidebar_auto_scrolls_to_bottom_and_bounds_reasoning_in_compact_scroll_box(
             reasoning_expanded: false,
             context_label: None,
             wire_content: String::new(),
+            images: Vec::new(),
+            interrupted: false,
         });
         h.app.ai.messages.push(AiChatMessage {
             id: i * 2,
@@ -3782,6 +3784,8 @@ fn ai_sidebar_auto_scrolls_to_bottom_and_bounds_reasoning_in_compact_scroll_box(
             reasoning_expanded: false,
             context_label: None,
             wire_content: String::new(),
+            images: Vec::new(),
+            interrupted: false,
         });
     }
     h.app.ai.next_msg_id = 13;
@@ -3800,6 +3804,8 @@ fn ai_sidebar_auto_scrolls_to_bottom_and_bounds_reasoning_in_compact_scroll_box(
         reasoning_expanded: true,
         context_label: None,
         wire_content: String::new(),
+        images: Vec::new(),
+        interrupted: false,
     });
     h.app.ai.sending = true;
     h.app.ai.scroll_to_bottom_requested = true;
@@ -4438,6 +4444,247 @@ export function onEvent(eventId, payload, ctx) {
         h.find(Role::Label, "state=;count=0;custom=0").is_some()
     });
 }
+
+#[test]
+fn ai_sidebar_supports_queue_follow_up_interrupt_steer_and_clipboard_image_paste() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    // Valid 1x1 opaque red PNG
+    const RED_1X1_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+        0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+        0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ai");
+    let addr = listener.local_addr().expect("local addr");
+    let captured_bodies: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_srv = Arc::clone(&captured_bodies);
+
+    let (release_req1_tx, release_req1_rx) = mpsc::channel::<()>();
+    let (release_req2_tx, release_req2_rx) = mpsc::channel::<()>();
+
+    let server_thread = std::thread::spawn(move || {
+        let mut turn = 0usize;
+        while turn < 3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut content_len = 0usize;
+            let mut header_end = None;
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let req_line = String::from_utf8_lossy(&raw)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            if req_line.starts_with("GET ") {
+                let body = r#"{"data":[{"id":"vision-demo"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
+            turn += 1;
+            if let Some(end) = header_end
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw[end..])
+            {
+                bodies_srv.lock().expect("lock").push(val);
+            }
+
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.flush();
+
+            match turn {
+                1 => {
+                    let c1 = "data: {\"choices\":[{\"delta\":{\"content\":\"收到图片分析\"}}]}\n\n";
+                    let _ = stream.write_all(c1.as_bytes());
+                    let _ = stream.flush();
+                    let _ = release_req1_rx.recv_timeout(Duration::from_secs(5));
+                    let _ = stream.write_all(b"data: [DONE]\n\n");
+                    let _ = stream.flush();
+                }
+                2 => {
+                    let c1 = "data: {\"choices\":[{\"delta\":{\"content\":\"旧方向半截回复\"}}]}\n\n";
+                    let _ = stream.write_all(c1.as_bytes());
+                    let _ = stream.flush();
+                    let _ = release_req2_rx.recv_timeout(Duration::from_secs(5));
+                    let _ = stream.write_all(b"data: [DONE]\n\n");
+                    let _ = stream.flush();
+                }
+                _ => {
+                    let c1 = "data: {\"choices\":[{\"delta\":{\"content\":\"已按表格重构完成\"}}]}\n\n";
+                    let _ = stream.write_all(c1.as_bytes());
+                    let _ = stream.write_all(b"data: [DONE]\n\n");
+                    let _ = stream.flush();
+                }
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_dir = dir.path().join(".floatsuite/config");
+    fs::create_dir_all(&config_dir).expect("config dir");
+    fs::write(
+        config_dir.join("ai.toml"),
+        format!(
+            "base_url = \"http://{addr}/v1\"\napi_key = \"sk-test\"\nmodel = \"vision-demo\"\nmax_tokens = 2048\n"
+        ),
+    )
+    .expect("write ai.toml");
+
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.click(Role::Button, "切换 AI 面板");
+    for _ in 0..25 {
+        h.advance(Duration::from_millis(20));
+        h.frame();
+    }
+
+    // 1) Paste a clipboard image via Cmd/Ctrl+V into the focused AI composer -> thumbnail chip appears.
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    h.app.clipboard.set_headless_image(Some(
+        cpui::ClipboardImage::from_png(RED_1X1_PNG.to_vec()).expect("valid png"),
+    ));
+    h.shortcut(Shortcut::command('v'));
+    h.frame();
+    assert_eq!(h.app.ai.pending_images.len(), 1);
+    assert!(h.find(Role::Label, "剪贴板图片 1×1").is_some());
+
+    // Type text and press Enter to send the multimodal message (turn 1).
+    h.type_text("分析这张报错图");
+    h.key(Key::Enter);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.ai.sending
+            && h.app
+                .ai
+                .messages
+                .last()
+                .is_some_and(|m| m.content.contains("收到图片分析"))
+    });
+    assert!(h.app.ai.pending_images.is_empty());
+
+    // 2) While turn 1 is streaming, type a follow-up and press Enter (Option 2: queues without interrupting).
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    h.type_text("排队补问：顺便给个示例");
+    h.key(Key::Enter);
+    h.frame();
+    assert!(h.app.ai.sending, "plain Enter during streaming must NOT interrupt turn 1");
+    assert_eq!(h.app.ai.queued_prompts.len(), 1);
+    assert!(h.find(Role::Label, "待发送队列 (1)").is_some());
+
+    // Let turn 1 finish -> queued follow-up automatically dispatches as turn 2!
+    let _ = release_req1_tx.send(());
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.ai.queued_prompts.is_empty()
+            && h.app.ai.sending
+            && h.app
+                .ai
+                .messages
+                .last()
+                .is_some_and(|m| m.content.contains("旧方向半截回复"))
+    });
+
+    // 3) While turn 2 is streaming partial output, type a steer prompt and click "立即打断并插入发送".
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    h.type_text("立即改为表格");
+    h.frame();
+    h.click(Role::Button, "立即打断并插入发送");
+    let _ = release_req2_tx.send(());
+
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        !h.app.ai.sending
+            && h.app
+                .ai
+                .messages
+                .last()
+                .is_some_and(|m| m.content.contains("已按表格重构完成"))
+    });
+    h.frame();
+
+    // Interrupted assistant turn keeps its partial content and displays the "已打断" badge.
+    assert!(
+        h.app
+            .ai
+            .messages
+            .iter()
+            .any(|m| m.content.contains("旧方向半截回复") && m.interrupted),
+        "steered partial assistant reply must be marked interrupted"
+    );
+    assert!(h.find(Role::Label, "已打断").is_some());
+
+    let _ = server_thread.join();
+
+    // Verify all 3 OpenAI wire payloads:
+    let bodies = captured_bodies.lock().expect("lock");
+    assert_eq!(bodies.len(), 3, "expected 3 AI chat requests");
+
+    // Turn 1 carried standard multimodal text + base64 PNG image_url
+    let t1_user = bodies[0]["messages"]
+        .as_array()
+        .expect("t1 messages")
+        .last()
+        .expect("t1 user");
+    let t1_parts = t1_user["content"].as_array().expect("multimodal content array");
+    assert_eq!(t1_parts[0]["type"], "text");
+    assert_eq!(t1_parts[0]["text"], "分析这张报错图");
+    assert_eq!(t1_parts[1]["type"], "image_url");
+    assert!(
+        t1_parts[1]["image_url"]["url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+    );
+
+    // Turn 2 carried the auto-drained queued prompt
+    let t2_user = bodies[1]["messages"]
+        .as_array()
+        .expect("t2 messages")
+        .last()
+        .expect("t2 user");
+    assert_eq!(t2_user["content"], "排队补问：顺便给个示例");
+
+    // Turn 3 carried both the partial interrupted assistant output and the new steer message
+    let t3_msgs = bodies[2]["messages"].as_array().expect("t3 messages");
+    assert!(t3_msgs.iter().any(|m| m["role"] == "assistant" && m["content"] == "旧方向半截回复"));
+    assert_eq!(t3_msgs.last().unwrap()["content"], "立即改为表格");
+}
+
 
 
 
