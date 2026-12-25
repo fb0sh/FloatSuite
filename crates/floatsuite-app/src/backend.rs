@@ -848,6 +848,81 @@ fn model_info_from_value(provider: &str, id: &str, model: &serde_json::Value) ->
     }
 }
 
+/// Parses an explicit context window suffix such as `@500k`, `@128K`, `@1m`, or `@200000`
+/// appended by local gateways (e.g. `grok/grok-4.5@500k`), returning `(stripped_id, context_limit)`.
+fn split_explicit_context_suffix(model_id: &str) -> (&str, Option<u64>) {
+    let Some((head, tail)) = model_id.rsplit_once('@') else {
+        return (model_id, None);
+    };
+    let t = tail.trim().to_ascii_lowercase();
+    if t.is_empty() || head.trim().is_empty() {
+        return (model_id, None);
+    }
+    let parsed = if let Some(num) = t.strip_suffix('k') {
+        num.parse::<f64>().ok().map(|v| (v * 1_000.0).round() as u64)
+    } else if let Some(num) = t.strip_suffix('m') {
+        num.parse::<f64>()
+            .ok()
+            .map(|v| (v * 1_000_000.0).round() as u64)
+    } else {
+        t.parse::<u64>().ok()
+    };
+    match parsed.filter(|&n| n >= 1000) {
+        Some(limit) => (head.trim(), Some(limit)),
+        None => (model_id, None),
+    }
+}
+
+/// Strips `:tag` gateway suffixes (e.g. `:thinking`, `:free`, `:beta`) from a model id.
+fn strip_colon_tag(model_id: &str) -> &str {
+    match model_id.rsplit_once(':') {
+        Some((head, tail))
+            if !head.is_empty()
+                && !tail.is_empty()
+                && tail
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) =>
+        {
+            head
+        }
+        _ => model_id,
+    }
+}
+
+/// Normalizes a model identifier for fuzzy version matching (lowercase, dots/underscores → hyphens).
+fn normalize_model_key(s: &str) -> String {
+    s.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| match c {
+            '.' | '_' => '-',
+            other => other,
+        })
+        .collect()
+}
+
+/// Maps common gateway vendor prefixes (e.g. `grok` → `xai`, `gemini` → `google`) to models.dev
+/// provider ids so routed models prefer their canonical provider entry.
+fn vendor_prefix_matches_provider(prefix: &str, provider_key: &str, provider_name: &str) -> bool {
+    let p = prefix.to_ascii_lowercase();
+    let pk = provider_key.to_ascii_lowercase();
+    let pn = provider_name.to_ascii_lowercase();
+    if p == pk || pn.contains(&p) {
+        return true;
+    }
+    matches!(
+        (p.as_str(), pk.as_str()),
+        ("grok", "xai")
+            | ("gemini", "google")
+            | ("claude", "anthropic")
+            | ("gpt", "openai")
+            | ("o1" | "o3" | "o4", "openai")
+            | ("glm", "zhipuai" | "zai")
+            | ("kimi", "moonshotai")
+            | ("qwen", "alibaba" | "qwen")
+    )
+}
+
 /// Scores how well a models.dev provider corresponds to the configured `base_url` host:
 /// `3` = provider `api` host matches exactly, `2` = provider id / name appears as a host label
 /// (covers providers like `openai` that omit `api` in the catalog), `0` = no signal.
@@ -881,63 +956,162 @@ fn provider_host_score(provider_key: &str, provider: &serde_json::Value, base_ho
     0
 }
 
-/// Matches `model_id` inside the models.dev catalog, preferring providers whose `api` host or
-/// id/name corresponds to the configured `base_url` host, then falling back to an exact/canonical
-/// id match in any provider.
+/// Matches `model_id` inside the models.dev catalog, supporting:
+/// - direct / `canonical_model_id` match
+/// - gateway prefix stripping (`auto/deepseek-v4.1-flash`, `commandcode/deepseek/...`, `grok/...`)
+/// - `@500k` / `@1m` explicit context overrides and `:thinking` / `:free` tag suffixes
+/// - provider preference by `base_url` host and model vendor prefix
 fn match_models_dev_model(
     catalog: &serde_json::Value,
     base_url: &str,
     model_id: &str,
 ) -> Option<AiModelInfo> {
-    let model_id = model_id.trim();
-    if model_id.is_empty() {
+    let raw_model = model_id.trim();
+    if raw_model.is_empty() {
         return None;
     }
+    let (without_ctx, explicit_ctx) = split_explicit_context_suffix(raw_model);
+    let clean_id = strip_colon_tag(without_ctx).trim();
+    let segments: Vec<&str> = clean_id.split('/').filter(|s| !s.is_empty()).collect();
+    let leaf = segments.last().copied().unwrap_or(clean_id);
+    let last_two = if segments.len() >= 2 {
+        Some(format!(
+            "{}/{}",
+            segments[segments.len() - 2],
+            segments[segments.len() - 1]
+        ))
+    } else {
+        None
+    };
+    let leaf_lower = leaf.to_ascii_lowercase();
+    let leaf_norm = normalize_model_key(leaf);
+
     let base_host = parse_http_endpoint(base_url, "AI 接口地址")
         .ok()
         .map(|(target, _, _)| target.host.trim_matches(['[', ']']).to_ascii_lowercase());
     let providers = catalog.as_object()?;
-    let mut best: Option<(u8, AiModelInfo)> = None;
+    let mut best: Option<(u16, AiModelInfo)> = None;
+
     for (provider_key, provider) in providers {
         let provider_name = provider
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or(provider_key.as_str());
-        let score = base_host
-            .as_deref()
-            .map_or(0, |host| provider_host_score(provider_key, provider, host));
+        let host_score = u16::from(
+            base_host
+                .as_deref()
+                .map_or(0, |host| provider_host_score(provider_key, provider, host)),
+        );
+        let vendor_bonus: u16 = if segments
+            .iter()
+            .take(segments.len().saturating_sub(1))
+            .any(|seg| vendor_prefix_matches_provider(seg, provider_key, provider_name))
+            || leaf
+                .split('-')
+                .next()
+                .is_some_and(|head| vendor_prefix_matches_provider(head, provider_key, provider_name))
+        {
+            2
+        } else {
+            0
+        };
         let Some(models) = provider.get("models").and_then(|v| v.as_object()) else {
             continue;
         };
-        let direct = models
-            .get(model_id)
-            .map(|meta| model_info_from_value(provider_name, model_id, meta));
-        let canonical = if direct.is_none() {
-            models
-                .iter()
-                .find(|(_, meta)| {
-                    meta.get("canonical_model_id")
+
+        // Rank match quality (higher is better):
+        // 60 = exact raw id, 55 = exact clean id, 50 = last-two `vendor/model` exact,
+        // 45 = leaf exact / canonical exact, 35 = catalog leaf exact (e.g. `deepseek/foo` vs `auto/foo`),
+        // 25 = normalized leaf (`4.5` vs `4-5`)
+        let matched: Option<(u16, &str, &serde_json::Value)> =
+            if let Some(meta) = models.get(raw_model) {
+                Some((60, raw_model, meta))
+            } else if clean_id != raw_model
+                && let Some(meta) = models.get(clean_id)
+            {
+                Some((55, clean_id, meta))
+            } else if let Some(ref two) = last_two
+                && let Some(meta) = models.get(two.as_str())
+            {
+                Some((50, two.as_str(), meta))
+            } else if let Some(meta) = models.get(leaf) {
+                Some((45, leaf, meta))
+            } else {
+                let mut fallback: Option<(u16, &str, &serde_json::Value)> = None;
+                for (key, meta) in models {
+                    let canonical = meta
+                        .get("canonical_model_id")
                         .and_then(|v| v.as_str())
-                        .is_some_and(|canonical| canonical == model_id)
-                })
-                .map(|(id, meta)| model_info_from_value(provider_name, id, meta))
-        } else {
-            None
-        };
-        if let Some(info) = direct.or(canonical) {
-            let replace = match &best {
-                Some((best_score, _)) => score > *best_score,
-                None => true,
+                        .unwrap_or("");
+                    let key_leaf = key.rsplit('/').next().unwrap_or(key);
+                    let canon_leaf = canonical.rsplit('/').next().unwrap_or(canonical);
+                    let rank = if canonical == raw_model || canonical == clean_id {
+                        48
+                    } else if key.eq_ignore_ascii_case(clean_id)
+                        || key.eq_ignore_ascii_case(leaf)
+                        || canonical.eq_ignore_ascii_case(leaf)
+                    {
+                        44
+                    } else if key_leaf.eq_ignore_ascii_case(&leaf_lower)
+                        || (!canon_leaf.is_empty() && canon_leaf.eq_ignore_ascii_case(&leaf_lower))
+                    {
+                        35
+                    } else if !leaf_norm.is_empty()
+                        && (normalize_model_key(key_leaf) == leaf_norm
+                            || (!canon_leaf.is_empty()
+                                && normalize_model_key(canon_leaf) == leaf_norm))
+                    {
+                        25
+                    } else {
+                        0
+                    };
+                    if rank > 0
+                        && fallback
+                            .as_ref()
+                            .is_none_or(|(best_r, _, _)| rank > *best_r)
+                    {
+                        fallback = Some((rank, key.as_str(), meta));
+                    }
+                }
+                fallback
             };
-            if replace {
-                best = Some((score, info));
+
+        if let Some((match_rank, id, meta)) = matched {
+            let mut info = model_info_from_value(provider_name, id, meta);
+            if let Some(ctx) = explicit_ctx {
+                info.limit_context = Some(ctx);
             }
-            if score == 3 {
-                break;
+            let has_ctx_bonus: u16 = u16::from(info.limit_context.is_some());
+            let total_score = match_rank * 10 + host_score * 15 + vendor_bonus * 4 + has_ctx_bonus;
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| total_score > *best_score)
+            {
+                best = Some((total_score, info));
             }
         }
     }
-    best.map(|(_, info)| info)
+
+    if let Some((_, info)) = best {
+        return Some(info);
+    }
+
+    // Even when a brand-new or private model is absent from models.dev, honor explicit `@500k`/`@1m`.
+    explicit_ctx.map(|ctx| AiModelInfo {
+        provider: "自定义".to_owned(),
+        id: raw_model.to_owned(),
+        name: leaf.to_owned(),
+        reasoning: false,
+        reasoning_options: Vec::new(),
+        temperature: true,
+        tool_call: false,
+        limit_context: Some(ctx),
+        limit_output: None,
+        cost_input: None,
+        cost_output: None,
+        modalities_input: Vec::new(),
+        modalities_output: Vec::new(),
+    })
 }
 
 /// Fetches (or reuses the cached) models.dev catalog and matches the selected model.
@@ -2195,5 +2369,72 @@ mod tests {
         assert_eq!(content, "最终回答");
         assert_eq!(reasoning, "先分析请求头");
         assert_eq!(usage, Some(165));
+    }
+
+    #[test]
+    fn match_models_dev_model_strips_gateway_prefixes_and_explicit_context_suffixes() {
+        let catalog = serde_json::json!({
+            "deepseek": {
+                "id": "deepseek",
+                "name": "DeepSeek",
+                "api": "https://api.deepseek.com/v1",
+                "models": {
+                    "deepseek-v4.1-flash": {
+                        "id": "deepseek-v4.1-flash",
+                        "name": "DeepSeek V4.1 Flash",
+                        "reasoning": true,
+                        "limit": {"context": 128000, "output": 16384}
+                    }
+                }
+            },
+            "xai": {
+                "id": "xai",
+                "name": "xAI",
+                "models": {
+                    "grok-4.5": {
+                        "id": "grok-4.5",
+                        "name": "Grok 4.5",
+                        "reasoning": true,
+                        "limit": {"context": 256000, "output": 32768}
+                    }
+                }
+            }
+        });
+
+        let routed = match_models_dev_model(
+            &catalog,
+            "http://10.66.66.6:3425/v1",
+            "auto/deepseek-v4.1-flash",
+        )
+        .expect("gateway prefix stripped");
+        assert_eq!(routed.provider, "DeepSeek");
+        assert_eq!(routed.limit_context, Some(128000));
+
+        let multi_prefix = match_models_dev_model(
+            &catalog,
+            "http://10.66.66.6:3425/v1",
+            "commandcode/deepseek/deepseek-v4.1-flash",
+        )
+        .expect("multi-segment prefix stripped");
+        assert_eq!(multi_prefix.provider, "DeepSeek");
+        assert_eq!(multi_prefix.limit_context, Some(128000));
+
+        let grok_override = match_models_dev_model(
+            &catalog,
+            "http://10.66.66.6:3425/v1",
+            "grok/grok-4.5@500k",
+        )
+        .expect("grok matched with @500k context override");
+        assert_eq!(grok_override.provider, "xAI");
+        assert_eq!(grok_override.limit_context, Some(500_000));
+        assert_eq!(grok_override.limit_output, Some(32768));
+
+        let unknown_with_suffix = match_models_dev_model(
+            &catalog,
+            "http://10.66.66.6:3425/v1",
+            "grok/grok-9.9@1m",
+        )
+        .expect("synthesized explicit context limit");
+        assert_eq!(unknown_with_suffix.limit_context, Some(1_000_000));
     }
 }

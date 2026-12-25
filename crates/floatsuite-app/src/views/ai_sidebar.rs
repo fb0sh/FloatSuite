@@ -688,8 +688,8 @@ pub fn show_ai_panel(
                                         });
                                     });
 
-                                // Direct reasoning tier trigger (shows current tier directly, opens
-                                // crisp native Winc dropdown menu instead of a bulky popover).
+                                // Direct reasoning tier trigger (shows current tier directly; opens
+                                // a compact 96pt left-aligned popover instead of a wide menu).
                                 let levels: Vec<(String, String)> = model_info
                                     .as_ref()
                                     .filter(|i| !i.reasoning_options.is_empty())
@@ -735,22 +735,64 @@ pub fn show_ai_panel(
                                             ))
                                             .response()
                                     });
-                                ui.dropdown_menu(&eff_trig).children(|ui| {
-                                    ui.menu_label("推理档位");
-                                    for (val, label) in &levels {
-                                        let active = reasoning_effort == *val;
-                                        let prefix = if active { "✓ " } else { "   " };
-                                        if ui
-                                            .menu_item(format_args!("{prefix}{label}"))
-                                            .aria_label(label.as_str())
-                                            .clicked()
-                                        {
-                                            action = Some(AiSidebarAction::SetReasoning(
-                                                val.clone(),
-                                            ));
-                                        }
-                                    }
-                                });
+                                ui.popover(&eff_trig)
+                                    .side(Side::Top)
+                                    .align(Align::Start)
+                                    .children(|ui| {
+                                        ui.with_theme(t, |ui| {
+                                            ui.column().w(96).p(4).gap(1).children(|ui| {
+                                                ui.text("推理档位")
+                                                    .text_size(10.5)
+                                                    .muted()
+                                                    .mx(7)
+                                                    .my(3);
+                                                for (val, label) in &levels {
+                                                    let active = reasoning_effort == *val;
+                                                    let active_bg = t.accent.alpha(if is_dark {
+                                                        0.20
+                                                    } else {
+                                                        0.10
+                                                    });
+                                                    let row_resp = ui
+                                                        .row()
+                                                        .w_fill()
+                                                        .h(26)
+                                                        .px(7)
+                                                        .gap(5)
+                                                        .items_center()
+                                                        .rounded(6)
+                                                        .when(active, |r| r.bg(active_bg))
+                                                        .when(!active, |r| {
+                                                            r.hover(|s| s.bg(t.muted))
+                                                        })
+                                                        .children_with_response(|ui| {
+                                                            ui.row().w(12).items_center().children(
+                                                                |ui| {
+                                                                    if active {
+                                                                        ui.text("✓")
+                                                                            .text_size(11.0)
+                                                                            .text_color(t.accent);
+                                                                    }
+                                                                },
+                                                            );
+                                                            ui.text(label.as_str())
+                                                                .text_size(12.0)
+                                                                .when(active, |txt| {
+                                                                    txt.text_color(t.accent)
+                                                                });
+                                                        })
+                                                        .1;
+                                                    if row_resp.clicked() {
+                                                        action =
+                                                            Some(AiSidebarAction::SetReasoning(
+                                                                val.clone(),
+                                                            ));
+                                                        ui.close_popover();
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    });
                             }
 
                             ui.spacer();
@@ -770,13 +812,11 @@ pub fn show_ai_panel(
                                 };
                                 let track_color = t.border_strong;
                                 let stat_text = if let Some(limit) = ctx_usage.limit_tokens {
-                                    let pct = (ctx_usage.total_tokens as f64 / limit.max(1) as f64)
-                                        * 100.0;
-                                    if pct > 0.0 && pct < 1.0 {
-                                        "<1%".to_owned()
-                                    } else {
-                                        format!("{}%", pct.round() as u64)
-                                    }
+                                    format!(
+                                        "{}/{}",
+                                        format_compact_tokens(ctx_usage.total_tokens),
+                                        format_token_count(limit)
+                                    )
                                 } else {
                                     format_compact_tokens(ctx_usage.total_tokens)
                                 };
@@ -987,31 +1027,44 @@ fn show_model_picker_popover(
                 .mx(4)
                 .my(6);
         } else {
-            ui.scroll().w_fill().max_h(200).children(|ui| {
+            let is_dark = t.is_dark();
+            ui.scroll().w_fill().max_h(210).pr(8).children(|ui| {
                 ui.column().w_fill().gap(1).children(|ui| {
                     for id in &items {
                         ui.key(("ai_model_opt", id.as_str()), |ui| {
                             let is_active = id == current_model;
-                            let marker = if is_active { "✓ " } else { "   " };
-                            ui.row()
+                            let active_bg =
+                                t.accent.alpha(if is_dark { 0.20 } else { 0.10 });
+                            let row_resp = ui
+                                .row()
                                 .w_fill()
+                                .h(26)
+                                .px(7)
+                                .gap(5)
+                                .items_center()
                                 .rounded(6)
-                                .when(is_active, |r| {
-                                    r.bg(t.accent.alpha(if t.is_dark() { 0.20 } else { 0.10 }))
-                                        .text_color(t.accent)
+                                .when(is_active, |r| r.bg(active_bg))
+                                .when(!is_active, |r| r.hover(|s| s.bg(t.muted)))
+                                .children_with_response(|ui| {
+                                    ui.row().w(12).items_center().children(|ui| {
+                                        if is_active {
+                                            ui.text("✓")
+                                                .text_size(11.0)
+                                                .text_color(t.accent);
+                                        }
+                                    });
+                                    ui.row().w_fill().min_w(0).children(|ui| {
+                                        ui.text(format_args!("{id}"))
+                                            .text_size(12.0)
+                                            .when(is_active, |txt| txt.text_color(t.accent))
+                                            .truncate();
+                                    });
                                 })
-                                .children(|ui| {
-                                    let btn = ui
-                                        .button(format_args!("{marker}{id}"))
-                                        .small()
-                                        .ghost()
-                                        .w_fill()
-                                        .aria_label(id.as_str());
-                                    if btn.clicked() {
-                                        *action = Some(AiSidebarAction::SelectModel(id.clone()));
-                                        ui.close_popover();
-                                    }
-                                });
+                                .1;
+                            if row_resp.clicked() {
+                                *action = Some(AiSidebarAction::SelectModel(id.clone()));
+                                ui.close_popover();
+                            }
                         });
                     }
                 });

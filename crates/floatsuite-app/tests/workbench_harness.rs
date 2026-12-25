@@ -2581,7 +2581,7 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
     h.click(Role::Button, "AI 模型选择");
     h.frame();
     assert!(h.find(Role::Button, "刷新模型列表").is_some());
-    h.click(Role::Button, "mock-reasoner");
+    h.click(Role::Label, "mock-reasoner");
     h.frame();
     pump_until(&mut h, Duration::from_secs(5), |h| {
         h.app.ai.model_info.as_ref().is_some_and(|i| i.name == "Mock Reasoner")
@@ -2592,13 +2592,13 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
             })
     });
     h.frame();
-    // Choosing another reasoning tier via the composer reasoning dropdown menu persists it into ai.toml.
+    // Choosing another reasoning tier via the compact left-aligned reasoning popover persists it.
     h.click(Role::Button, "AI 推理档位");
     h.frame();
-    assert!(h.find(Role::MenuItem, "中").is_some());
-    assert!(h.find(Role::MenuItem, "低").is_some());
-    assert!(h.find(Role::MenuItem, "高").is_some());
-    h.click(Role::MenuItem, "高");
+    assert!(h.find(Role::Label, "中").is_some());
+    assert!(h.find(Role::Label, "低").is_some());
+    assert!(h.find(Role::Label, "高").is_some());
+    h.click(Role::Label, "高");
     h.frame();
     assert_eq!(
         h.app.workspace.as_ref().map(|ws| ws.config.ai_reasoning_effort.clone()),
@@ -3410,13 +3410,13 @@ fn ai_composer_is_tall_allows_reasoning_without_models_dev_and_enter_sends_while
         input_rect.h
     );
 
-    // 2) Reasoning effort dropdown is always available even without models.dev metadata.
+    // 2) Reasoning effort popover is compact, left-aligned, and always available even without models.dev.
     assert!(h.find(Role::Button, "AI 推理档位").is_some());
     let before_usage = h.app.ai_context_usage();
     assert!(before_usage.total_tokens > 0 && !before_usage.from_api);
     h.click(Role::Button, "AI 推理档位");
     h.frame();
-    h.click(Role::MenuItem, "高");
+    h.click(Role::Label, "高");
     h.frame();
     assert_eq!(
         h.app
