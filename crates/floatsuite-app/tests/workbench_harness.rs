@@ -3468,8 +3468,6 @@ fn ai_composer_is_tall_allows_reasoning_without_models_dev_and_enter_sends_while
 
 #[test]
 fn dot_plugin_dual_mode_renders_interacts_hot_reloads_and_handles_default_and_error_pages() {
-    use floatsuite_app::state::PluginEditMode;
-
     let dir = tempfile::tempdir().expect("tempdir");
     let plugins_dir = dir.path().join(".floatsuite/plugins");
     fs::create_dir_all(&plugins_dir).expect("create plugins dir");
@@ -3632,18 +3630,19 @@ export function onRequest(req) {
     });
     h.frame();
 
-    let active_file_id = match h
+    let active_plugin_tab_id = match h
         .app
         .active_tab_id
         .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
         .map(|t| t.kind)
     {
-        Some(floatsuite_app::state::TabKind::File(id)) => id,
-        other => panic!("expected File tab, got {other:?}"),
+        Some(floatsuite_app::state::TabKind::Plugin(id)) => id,
+        other => panic!("expected dedicated Plugin render tab, got {other:?}"),
     };
-    assert_eq!(
-        h.app.files.get(&active_file_id).map(|f| f.plugin_mode),
-        Some(PluginEditMode::Render)
+    assert!(h.app.plugin_tabs.contains_key(&active_plugin_tab_id));
+    assert!(
+        h.find(Role::Button, "插件源码模式").is_none(),
+        "pure Render tab should not show redundant Render/Source toggle"
     );
     assert!(h.find(Role::Button, "立即编码").is_some());
 
@@ -3687,27 +3686,30 @@ export function onRequest(req) {
         h.app.repeaters.len() == repeater_before + 1
     });
 
-    // Switch back to jwt-tool tab, toggle to Source mode, edit, save -> hot-reload & re-render
-    h.app.open_path(interactive_path.clone());
+    // Open `jwt-tool.plugin/index.js` directly in the plain code editor, edit, save -> hot-reload updates Render tab!
+    let entry_path = interactive_path.join("index.js");
+    h.app.open_path(entry_path.clone());
     h.frame();
-    h.click(Role::Button, "插件源码模式");
-    h.frame();
-    assert_eq!(
-        h.app.files.get(&active_file_id).map(|f| f.plugin_mode),
-        Some(PluginEditMode::Source)
-    );
-    if let Some(f) = h.app.files.get_mut(&active_file_id) {
+    let source_file_id = match h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        Some(floatsuite_app::state::TabKind::File(id)) => id,
+        other => panic!("expected plain File editor tab for index.js, got {other:?}"),
+    };
+    if let Some(f) = h.app.files.get_mut(&source_file_id) {
         f.content = f.content.replace("立即编码", "重新编码 V2");
         f.dirty = true;
     }
-    h.frame();
-    h.click(Role::Button, "保存 jwt-tool.plugin");
-    h.click(Role::Button, "插件渲染模式");
+    h.app.save_active_tab();
+    h.app.open_path(interactive_path.clone());
     pump_until(&mut h, Duration::from_secs(3), |h| {
         h.find(Role::Button, "重新编码 V2").is_some()
     });
 
-    // Hook-only `.plugin` displays built-in overview (no render() required)
+    // Hook-only `.plugin/` bundle displays built-in overview (no render() required)
     h.app.open_path(hook_only_path);
     h.frame();
     assert!(
@@ -3717,13 +3719,19 @@ export function onRequest(req) {
             .iter()
             .any(|p| p.manifest.id == "hook-only" && !p.has_render_hook)
     );
-    assert!(h.find(Role::Button, "插件渲染模式").is_some());
+    assert!(matches!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind),
+        Some(floatsuite_app::state::TabKind::Plugin(_))
+    ));
 
-    // Broken `.plugin` shows error card and [切换到源码修复] switches to Source mode
-    h.app.open_path(broken_path);
+    // Broken `.plugin/` bundle shows error card and [打开源码修复] opens index.js in code editor
+    h.app.open_path(broken_path.clone());
     h.frame();
-    assert!(h.find(Role::Button, "切换到源码修复插件").is_some());
-    h.click(Role::Button, "切换到源码修复插件");
+    assert!(h.find(Role::Button, "打开源码修复插件").is_some());
+    h.click(Role::Button, "打开源码修复插件");
     h.frame();
     let broken_file_id = match h
         .app
@@ -3735,32 +3743,38 @@ export function onRequest(req) {
         other => panic!("expected File tab, got {other:?}"),
     };
     assert_eq!(
-        h.app.files.get(&broken_file_id).map(|f| f.plugin_mode),
-        Some(PluginEditMode::Source)
+        h.app.files.get(&broken_file_id).map(|f| f.path.clone()),
+        Some(broken_path.join("index.js"))
     );
 
-    // Unregistered `.plugin` outside plugin directories shows guidance and [切换到源码查看]
+    // Unregistered `.plugin/` outside plugin directories shows guidance and [打开源码查看]
     h.app.open_path(outside_path);
     h.frame();
-    assert!(h.find(Role::Button, "切换到源码查看").is_some());
+    assert!(h.find(Role::Button, "打开源码查看").is_some());
 
-    // Plugins management tab exposes both [打开页面] (Render) and [编辑源码] (Source)
+    // Plugins management tab exposes both [打开页面] (Plugin tab) and [编辑源码] (File editor tab)
     h.app.open_plugins_tab();
     h.app.plugins.selected_id = Some("jwt-tool".to_owned());
     h.frame();
     h.click(Role::Button, "编辑源码");
     h.frame();
     assert_eq!(
-        h.app.files.get(&active_file_id).map(|f| f.plugin_mode),
-        Some(PluginEditMode::Source)
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind),
+        Some(floatsuite_app::state::TabKind::File(source_file_id))
     );
     h.app.open_plugins_tab();
     h.frame();
     h.click(Role::Button, "打开页面");
     h.frame();
     assert_eq!(
-        h.app.files.get(&active_file_id).map(|f| f.plugin_mode),
-        Some(PluginEditMode::Render)
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind),
+        Some(floatsuite_app::state::TabKind::Plugin(active_plugin_tab_id))
     );
 }
 
@@ -3940,7 +3954,7 @@ export function render(ctx) {
             .iter()
             .any(|p| p.manifest.id == "framework-fingerprint")
     });
-    h.app.open_path(plugin_path);
+    h.app.open_path(plugin_path.clone());
     pump_until(&mut h, Duration::from_secs(3), |h| {
         h.app
             .plugin_pages
@@ -3973,16 +3987,16 @@ export function render(ctx) {
         "stat cards in the same grid row should be top-aligned: stat0={stat0:?}, stat3={stat3:?}"
     );
 
-    // 2) Status bar hides code-editor metrics (`JavaScript`) in Render mode and shows them in Source mode.
+    // 2) Status bar hides code-editor metrics (`JavaScript`) in Plugin Render tab and shows them when editing `index.js`.
     assert!(
         h.find(Role::Label, "JavaScript").is_none(),
-        "status bar should hide code-editor language indicator in plugin Render mode"
+        "status bar should hide code-editor language indicator in plugin Render tab"
     );
-    h.click(Role::Button, "插件源码模式");
+    h.app.open_path(plugin_path.join("index.js"));
     h.frame();
     assert!(
         h.find(Role::Label, "JavaScript").is_some(),
-        "status bar should show JavaScript indicator in plugin Source mode"
+        "status bar should show JavaScript indicator when editing index.js directly"
     );
 }
 

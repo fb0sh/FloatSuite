@@ -832,6 +832,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                         )
                                     })
                                     .unwrap_or(IconName::FileText),
+                                TabKind::Plugin(_) => IconName::Plug,
                                 TabKind::Terminal(_) => IconName::Terminal,
                                 TabKind::Database(_) => IconName::Database,
                             };
@@ -1535,50 +1536,45 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             repeater::show_repeater_view(app, tab_id, rep_id, &title, ui);
         }
         TabKind::File(file_id) => {
-            let is_plugin_file = app
-                .files
-                .get(&file_id)
-                .is_some_and(|f| app.is_plugin_file_path(&f.path));
-            if is_plugin_file {
-                plugin_page::show_plugin_file_tab(app, tab_id, file_id, &title, ui);
-            } else {
-                let editor_plugin_actions =
-                    app.plugin_actions_for_target(floatsuite_plugin::ActionTarget::Editor);
-                let mut dirty_update: Option<bool> = None;
-                let mut want_save = false;
-                let mut editor_plugin_act: Option<(
-                    plugin_menu::PluginMenuInvocation,
-                    Option<String>,
-                )> = None;
-                if let Some(file) = app.files.get_mut(&file_id) {
-                    let out = file_editor::show_file_editor(
-                        file,
-                        &title,
-                        &app.clipboard,
-                        &editor_plugin_actions,
-                        ui,
-                    );
-                    dirty_update = out.dirty_changed;
-                    want_save = out.save_clicked;
-                    editor_plugin_act = out.plugin_action;
-                }
-                if let Some(dirty) = dirty_update {
-                    app.set_tab_dirty(tab_id, dirty);
-                }
-                if want_save {
-                    app.save_active_tab();
-                }
-                if let Some((inv, selection)) = editor_plugin_act {
-                    app.trigger_editor_plugin_action(
-                        file_id,
-                        selection,
-                        inv.plugin_id,
-                        inv.plugin_name,
-                        inv.action_id,
-                        inv.action_title,
-                    );
-                }
+            let editor_plugin_actions =
+                app.plugin_actions_for_target(floatsuite_plugin::ActionTarget::Editor);
+            let mut dirty_update: Option<bool> = None;
+            let mut want_save = false;
+            let mut editor_plugin_act: Option<(
+                plugin_menu::PluginMenuInvocation,
+                Option<String>,
+            )> = None;
+            if let Some(file) = app.files.get_mut(&file_id) {
+                let out = file_editor::show_file_editor(
+                    file,
+                    &title,
+                    &app.clipboard,
+                    &editor_plugin_actions,
+                    ui,
+                );
+                dirty_update = out.dirty_changed;
+                want_save = out.save_clicked;
+                editor_plugin_act = out.plugin_action;
             }
+            if let Some(dirty) = dirty_update {
+                app.set_tab_dirty(tab_id, dirty);
+            }
+            if want_save {
+                app.save_active_tab();
+            }
+            if let Some((inv, selection)) = editor_plugin_act {
+                app.trigger_editor_plugin_action(
+                    file_id,
+                    selection,
+                    inv.plugin_id,
+                    inv.plugin_name,
+                    inv.action_id,
+                    inv.action_title,
+                );
+            }
+        }
+        TabKind::Plugin(plugin_tab_id) => {
+            plugin_page::show_plugin_bundle_tab(app, plugin_tab_id, &title, ui);
         }
         TabKind::Database(db_id) => {
             sqlite_viewer::show_sqlite_viewer(app, tab_id, db_id, &title, ui);
@@ -2007,9 +2003,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
-        let show_editor_metrics = !(app.is_plugin_file_path(&file.path)
-            && file.plugin_mode == crate::state::PluginEditMode::Render)
-            && !(is_toml && file.toml_mode == crate::state::TomlEditMode::Visual);
+        let show_editor_metrics = !(is_toml && file.toml_mode == crate::state::TomlEditMode::Visual);
         Some((line, col, eol, lang, breadcrumb, show_editor_metrics))
     });
 

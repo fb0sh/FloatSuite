@@ -151,8 +151,16 @@ pub enum TabKind {
     Settings,
     Repeater(u64),
     File(u64),
+    Plugin(u64),
     Database(u64),
     Terminal(u64),
+}
+
+/// State owned by one open `.plugin/` bundle render tab (`TabKind::Plugin`).
+#[derive(Debug, Clone)]
+pub struct PluginTabState {
+    pub bundle_dir: PathBuf,
+    pub entry_path: PathBuf,
 }
 
 /// Active view mode inside a read-only SQLite preview tab.
@@ -257,16 +265,6 @@ pub enum TomlEditMode {
     Source,
 }
 
-/// Active editor mode for `.plugin` / plugin-directory `.js` files (`渲染 | 源码`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PluginEditMode {
-    /// Declarative Winc plugin page rendered from `render(ctx)` (or built-in default overview).
-    #[default]
-    Render,
-    /// Raw Winc JavaScript syntax-highlighted source editor.
-    Source,
-}
-
 /// Cached asynchronous render snapshot & local interactive control values for one plugin page.
 #[derive(Debug, Clone, Default)]
 pub struct PluginPageState {
@@ -307,7 +305,6 @@ pub struct FileTabState {
     pub toml_array_drafts: HashMap<String, String>,
     pub toml_add_key: String,
     pub toml_add_val: String,
-    pub plugin_mode: PluginEditMode,
 }
 
 impl FileTabState {
@@ -347,7 +344,6 @@ impl FileTabState {
             toml_array_drafts: HashMap::new(),
             toml_add_key: String::new(),
             toml_add_val: String::new(),
-            plugin_mode: PluginEditMode::Render,
         }
     }
 
@@ -1307,7 +1303,7 @@ pub fn estimate_tokens(text: &str) -> u64 {
 /// Built-in system prompt teaching the model FloatSuite's single-file QuickJS plugin contract.
 pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc 风格 HTTP/HTTPS 抓包调试 IDE）内置的 AI 助手。用中文简洁回答用户问题。
 你可以帮助用户编写 FloatSuite 插件。**FloatSuite 仅支持 `.plugin/` 目录包格式（`<name>.plugin/index.js` + 可选内置资源文件）**，**不支持**旧的单文件 `.plugin` 或独立 `.js` 插件！
-每个插件位于 `.floatsuite/plugins/<name>.plugin/` 目录内：入口文件为 `index.js`（标准 JavaScript ESM），同目录下可自由存放字典 `keys.txt`、规则 JSON、模板、子目录等内置资源并通过 `fs.bundle` 访问；保存后立即热重载，单击 `.plugin/` 目录即可打开 `渲染 | 源码` 双模式视图（点击左侧小箭头展开查看包内文件）。工作区插件覆盖同名全局插件。
+每个插件位于 `.floatsuite/plugins/<name>.plugin/` 目录内：入口文件为 `index.js`（标准 JavaScript ESM），同目录下可自由存放字典 `keys.txt`、规则 JSON、模板、子目录等内置资源并通过 `fs.bundle` 访问；保存后立即热重载，单击 `.plugin/` 目录直接打开插件渲染页，点左侧小箭头展开后点击 `index.js` 或资源文件即可在代码编辑器中直接修改。工作区插件覆盖同名全局插件。
 
 ## FloatSuite 插件契约：运行环境与 `export const manifest`
 - 内嵌 QuickJS-NG 引擎，**禁止 `import`/`require`**，无 Node/浏览器 DOM/fetch API，原生能力全部通过 `globalThis.fs` 调用。
@@ -1443,6 +1439,7 @@ pub struct FloatSuiteApp {
     pub rename_tab_input: String,
     next_tab_id: u64,
     pub files: HashMap<u64, FileTabState>,
+    pub plugin_tabs: HashMap<u64, PluginTabState>,
     pub repeaters: HashMap<u64, RepeaterTabState>,
     pub databases: HashMap<u64, DatabaseTabState>,
     pub sqlite_req_seq: u64,
@@ -1567,6 +1564,7 @@ impl FloatSuiteApp {
             rename_tab_input: String::new(),
             next_tab_id: 1,
             files: HashMap::new(),
+            plugin_tabs: HashMap::new(),
             repeaters: HashMap::new(),
             databases: HashMap::new(),
             sqlite_req_seq: 0,
@@ -1654,6 +1652,7 @@ impl FloatSuiteApp {
         self.history = HistoryState::default();
         self.active_history_req_id = 0;
         self.files.clear();
+        self.plugin_tabs.clear();
         self.repeaters.clear();
         self.databases.clear();
         self.terminals.clear();
@@ -2163,6 +2162,11 @@ impl FloatSuiteApp {
                     .get(&fid)
                     .filter(|f| f.path == target || f.path.starts_with(target))
                     .map(|_| tab.id),
+                TabKind::Plugin(pid) => self
+                    .plugin_tabs
+                    .get(&pid)
+                    .filter(|p| p.bundle_dir == target || p.bundle_dir.starts_with(target))
+                    .map(|_| tab.id),
                 TabKind::Repeater(rid) => self
                     .repeaters
                     .get(&rid)
@@ -2261,9 +2265,7 @@ impl FloatSuiteApp {
             return;
         }
         if is_plugin_bundle_dir(&path) {
-            let entry = resolve_plugin_bundle_entry(&path).unwrap_or_else(|| path.join("index.js"));
-            self.open_file_tab(entry);
-            self.tree_selected = Some(path);
+            self.open_plugin_bundle_tab(path);
             return;
         }
         let is_http = path
@@ -2342,20 +2344,43 @@ impl FloatSuiteApp {
         self.backend.query_sqlite_page(db_id, req_id, path, query);
     }
 
-    /// Opens a plain-text file tab (or focuses it if already open).
-    pub fn open_file_tab(&mut self, path: PathBuf) {
-        self.tree_selected = Some(bundle_dir_for_entry(&path).unwrap_or_else(|| path.clone()));
-        let is_plugin = self.is_plugin_file_path(&path);
-        if let Some((&tab_id, _)) = self.files.iter().find(|(_, st)| st.path == path) {
+    /// Opens a `.plugin/` bundle directory in a dedicated pure-Render plugin tab (`TabKind::Plugin`).
+    pub fn open_plugin_bundle_tab(&mut self, bundle_dir: PathBuf) {
+        self.tree_selected = Some(bundle_dir.clone());
+        if let Some((&tab_id, _)) = self
+            .plugin_tabs
+            .iter()
+            .find(|(_, st)| st.bundle_dir == bundle_dir)
+        {
             self.active_tab_id = Some(tab_id);
-            if is_plugin {
-                self.ensure_active_plugin_page_fresh();
-            }
+            self.ensure_active_plugin_page_fresh();
             return;
         }
-        let title = bundle_dir_for_entry(&path)
-            .map(|b| file_label(&b))
-            .unwrap_or_else(|| file_label(&path));
+        let entry_path = resolve_plugin_bundle_entry(&bundle_dir)
+            .unwrap_or_else(|| bundle_dir.join("index.js"));
+        let title = file_label(&bundle_dir);
+        let id = self.alloc_tab_id();
+        self.plugin_tabs.insert(
+            id,
+            PluginTabState {
+                bundle_dir,
+                entry_path,
+            },
+        );
+        self.tabs
+            .push(TabEntry::new(id, TabKind::Plugin(id), title, false));
+        self.active_tab_id = Some(id);
+        self.ensure_active_plugin_page_fresh();
+    }
+
+    /// Opens a plain-text file tab (or focuses it if already open).
+    pub fn open_file_tab(&mut self, path: PathBuf) {
+        self.tree_selected = Some(path.clone());
+        if let Some((&tab_id, _)) = self.files.iter().find(|(_, st)| st.path == path) {
+            self.active_tab_id = Some(tab_id);
+            return;
+        }
+        let title = file_label(&path);
         let (content, error, load_failed) = match fs::read_to_string(&path) {
             Ok(text) => (text, None, false),
             Err(err) => (String::new(), Some(format!("读取文件失败: {err}")), true),
@@ -2368,23 +2393,6 @@ impl FloatSuiteApp {
         self.tabs
             .push(TabEntry::new(id, TabKind::File(id), title, false));
         self.active_tab_id = Some(id);
-        if is_plugin {
-            self.ensure_active_plugin_page_fresh();
-        }
-    }
-
-    /// Opens or focuses a `.plugin` / `.js` plugin file explicitly in either `Render` or `Source`
-    /// mode (used by the Plugins tab's "打开页面" and "编辑源码" actions).
-    pub fn open_plugin_file_with_mode(&mut self, path: PathBuf, mode: PluginEditMode) {
-        self.open_file_tab(path);
-        if let Some(active_id) = self.active_tab_id
-            && let Some(file_tab) = self.files.get_mut(&active_id)
-        {
-            file_tab.plugin_mode = mode;
-        }
-        if mode == PluginEditMode::Render {
-            self.ensure_active_plugin_page_fresh();
-        }
     }
 
     /// Focuses or opens the unified Winc Settings tab at `section`.
@@ -2518,25 +2526,22 @@ impl FloatSuiteApp {
             .find(|p| p.path == path || p.bundle_dir.as_deref() == Some(path))
     }
 
-    /// If the currently active tab is a plugin file in `Render` mode whose plugin exports `render`
-    /// and needs an initial or updated render, triggers one non-blocking background render.
+    /// If the currently active tab is a `.plugin/` bundle render tab (`TabKind::Plugin`) whose
+    /// plugin exports `render` and needs an initial or updated render, triggers one non-blocking
+    /// background render.
     pub fn ensure_active_plugin_page_fresh(&mut self) {
-        let active_path = self.active_tab_id.and_then(|tid| {
+        let active_bundle = self.active_tab_id.and_then(|tid| {
             let tab = self.tabs.iter().find(|t| t.id == tid)?;
-            let TabKind::File(fid) = tab.kind else {
+            let TabKind::Plugin(pid) = tab.kind else {
                 return None;
             };
-            let file = self.files.get(&fid)?;
-            (file.plugin_mode == PluginEditMode::Render).then(|| file.path.clone())
+            self.plugin_tabs.get(&pid).map(|pt| pt.bundle_dir.clone())
         });
-        let Some(path) = active_path else {
+        let Some(bundle_dir) = active_bundle else {
             return;
         };
         let Some((plugin_id, has_render)) = self
-            .plugins
-            .list
-            .iter()
-            .find(|p| p.path == path)
+            .plugin_info_for_path(&bundle_dir)
             .map(|p| (p.manifest.id.clone(), p.has_render_hook))
         else {
             return;
@@ -3544,6 +3549,30 @@ impl FloatSuiteApp {
                         }
                     }
                 }
+                TabKind::Plugin(pid) => {
+                    if let Some(pt) = self.plugin_tabs.get(&pid) {
+                        let rel = pt
+                            .entry_path
+                            .strip_prefix(&ws.root)
+                            .unwrap_or(&pt.entry_path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        lines.push(format!("active_tab: plugin ({rel})"));
+                        if let Some(info) = self.plugin_info_for_path(&pt.bundle_dir) {
+                            lines.push(format!("active_plugin_id: {}", info.manifest.id));
+                            if let PluginStatus::Error(err) = &info.status {
+                                lines.push(format!("active_plugin_compile_error: {err}"));
+                            }
+                            if let Some(render_err) = self
+                                .plugin_pages
+                                .get(&info.manifest.id)
+                                .and_then(|st| st.error.as_deref())
+                            {
+                                lines.push(format!("active_plugin_render_error: {render_err}"));
+                            }
+                        }
+                    }
+                }
                 TabKind::Repeater(rid) => {
                     if let Some(rep) = self.repeaters.get(&rid) {
                         if let Some(path) = rep.path.as_deref() {
@@ -4014,8 +4043,18 @@ impl FloatSuiteApp {
                 self.refresh_file_tree();
                 self.tree_expanded.insert(plugin_dir);
                 self.reload_plugins();
-                self.open_file_tab(path.clone());
-                self.status_message = Some(format!("已保存 AI 插件并热重载: {}", file_label(&path)));
+                if let Some(bundle) = bundle_dir_for_entry(&path) {
+                    self.open_plugin_bundle_tab(bundle);
+                } else {
+                    self.open_file_tab(path.clone());
+                }
+                self.status_message = Some(format!(
+                    "已保存 AI 插件并热重载: {}",
+                    bundle_dir_for_entry(&path)
+                        .as_deref()
+                        .map(file_label)
+                        .unwrap_or_else(|| file_label(&path))
+                ));
             }
             Err(err) => {
                 self.ai.last_error = Some(format!("保存 AI 插件失败: {err}"));
@@ -4905,16 +4944,10 @@ impl FloatSuiteApp {
             .cloned()?;
         let target_id = info.manifest.id.clone();
         let target_name = info.manifest.name.clone();
-        self.open_path(info.path.clone());
-        if let Some(active_id) = self.active_tab_id
-            && let Some(TabKind::File(fid)) = self
-                .tabs
-                .iter()
-                .find(|t| t.id == active_id)
-                .map(|t| t.kind)
-            && let Some(file) = self.files.get_mut(&fid)
-        {
-            file.plugin_mode = PluginEditMode::Render;
+        if let Some(bundle) = info.bundle_dir.clone().or_else(|| bundle_dir_for_entry(&info.path)) {
+            self.open_plugin_bundle_tab(bundle);
+        } else {
+            self.open_path(info.path.clone());
         }
         if let Some(event_id) = spec.event_id.filter(|s| !s.trim().is_empty()) {
             self.dispatch_plugin_page_event(&target_id, &event_id, spec.payload);
@@ -5279,6 +5312,12 @@ impl FloatSuiteApp {
                     self.tree_selected = Some(file.path.clone());
                 }
             }
+            Some(TabKind::Plugin(id)) => {
+                if let Some(pt) = self.plugin_tabs.get(&id) {
+                    self.tree_selected = Some(pt.bundle_dir.clone());
+                }
+                self.ensure_active_plugin_page_fresh();
+            }
             Some(TabKind::Repeater(id)) => {
                 if let Some(path) = self.repeaters.get(&id).and_then(|r| r.path.clone()) {
                     self.tree_selected = Some(path);
@@ -5329,10 +5368,15 @@ impl FloatSuiteApp {
                     self.status_message = Some(msg);
                 } else if let Some(label) = saved_label {
                     self.set_tab_dirty(active_id, false);
-                    if saved_path
-                        .as_deref()
-                        .is_some_and(|p| self.is_plugin_js_path(p))
-                    {
+                    let in_plugins = saved_path.as_deref().is_some_and(|p| {
+                        self.is_plugin_js_path(p)
+                            || self
+                                .workspace
+                                .as_ref()
+                                .is_some_and(|ws| p.starts_with(ws.plugins_dir()))
+                            || p.starts_with(self.backend.plugin_manager().global_dir())
+                    });
+                    if in_plugins {
                         self.reload_plugins();
                         self.status_message = Some(format!("已保存并热重载插件 {label}"));
                     } else if saved_path
@@ -5418,6 +5462,7 @@ impl FloatSuiteApp {
             TabKind::History
             | TabKind::Proxy
             | TabKind::Plugins
+            | TabKind::Plugin(_)
             | TabKind::Settings
             | TabKind::Database(_)
             | TabKind::Terminal(_) => {}
@@ -5445,6 +5490,9 @@ impl FloatSuiteApp {
         match removed.kind {
             TabKind::File(id) => {
                 self.files.remove(&id);
+            }
+            TabKind::Plugin(id) => {
+                self.plugin_tabs.remove(&id);
             }
             TabKind::Repeater(id) => {
                 self.backend.cancel_repeater(id);

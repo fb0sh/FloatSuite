@@ -1,9 +1,7 @@
-//! Dual-mode `渲染 | 源码` Winc host for `.plugin` (and plugin-directory `.js`) files.
+//! Pure declarative Winc Render host for `.plugin/` bundle tabs (`TabKind::Plugin`).
 //!
-//! - `源码` mode renders the full Winc JavaScript syntax-highlighted code editor.
-//! - `渲染` mode renders either the plugin's declarative `render(ctx)` component tree (evaluated
-//!   asynchronously on the QuickJS worker pool, never blocking `App::ui`) or a clean built-in
-//!   overview dashboard for hook-only plugins.
+//! Clicking a `.plugin/` directory in the sidebar opens this Render view directly; expanding its
+//! chevron and clicking `index.js` or bundled resources opens them in the standard code editor.
 
 use std::collections::HashMap;
 
@@ -16,10 +14,9 @@ use floatsuite_plugin::{
 };
 
 use crate::state::{
-    FloatSuiteApp, PluginEditMode, PluginPageState, build_curl_from_request_ref,
-    flatten_json_headers, url_from_request_ref,
+    FloatSuiteApp, PluginPageState, build_curl_from_request_ref, flatten_json_headers,
+    url_from_request_ref,
 };
-use crate::views::file_editor::show_code_canvas;
 use crate::views::markdown::{MarkdownAction, show_markdown};
 use crate::views::plugin_menu::show_plugin_menu_items;
 use crate::views::syntax::{HighlightSpan, SyntaxLang, highlight_line, token_style};
@@ -30,8 +27,7 @@ enum PluginPageAction {
     Refresh(String),
     ClearState(String),
     ClearLogs(String),
-    Save,
-    SwitchMode(PluginEditMode),
+    OpenSource,
     FixWithAi(String),
     DispatchEvent {
         plugin_id: String,
@@ -95,46 +91,24 @@ fn syntax_lang_from_str(lang: Option<&str>) -> SyntaxLang {
     }
 }
 
-/// Renders a `.plugin` (or plugin-directory `.js`) file tab with `渲染 | 源码` dual-mode chrome.
-pub fn show_plugin_file_tab(
+/// Renders a `.plugin/` bundle tab (`TabKind::Plugin`) directly in pure Render mode.
+pub fn show_plugin_bundle_tab(
     app: &mut FloatSuiteApp,
-    tab_id: u64,
-    file_id: u64,
+    plugin_tab_id: u64,
     title: &str,
     ui: &mut Ui<'_>,
 ) {
     let t = ui.theme();
     let is_dark = t.is_dark();
 
-    let (file_path, mode, is_dirty, load_failed, load_err) = match app.files.get(&file_id) {
-        Some(f) => (
-            f.path.clone(),
-            f.plugin_mode,
-            f.dirty,
-            f.load_failed,
-            f.error.clone(),
-        ),
+    let (bundle_dir, entry_path) = match app.plugin_tabs.get(&plugin_tab_id) {
+        Some(pt) => (pt.bundle_dir.clone(), pt.entry_path.clone()),
         None => return,
     };
 
-    if load_failed {
-        let msg = load_err
-            .as_deref()
-            .unwrap_or("文件读取失败，已阻止编辑与保存以避免覆盖原文件");
-        ui.column().fill().bg(t.background).p(16).children(|ui| {
-            ui.alert(format_args!("{msg}"))
-                .title("无法读取插件文件")
-                .danger();
-        });
-        return;
-    }
+    app.ensure_active_plugin_page_fresh();
 
-    // Ensure background render is kicked off whenever viewing a render-capable plugin.
-    if mode == PluginEditMode::Render {
-        app.ensure_active_plugin_page_fresh();
-    }
-
-    let plugin_info = app.plugin_info_for_path(&file_path).cloned();
+    let plugin_info = app.plugin_info_for_path(&bundle_dir).cloned();
     let plugin_id = plugin_info.as_ref().map(|p| p.manifest.id.clone());
 
     let bar_bg = if is_dark {
@@ -142,32 +116,11 @@ pub fn show_plugin_file_tab(
     } else {
         Color::hex(0xfafbfc)
     };
-    let seg_bg = if is_dark {
-        Color::hex(0x252a36)
-    } else {
-        Color::hex(0xedeff3)
-    };
-    let seg_active_bg = if is_dark {
-        Color::hex(0x323949)
-    } else {
-        Color::hex(0xffffff)
-    };
 
     let mut page_action: Option<PluginPageAction> = None;
-    let mut dirty_update: Option<bool> = None;
-    let mut want_save = false;
-    let mut editor_plugin_act: Option<(
-        crate::views::plugin_menu::PluginMenuInvocation,
-        Option<String>,
-    )> = None;
-    let editor_plugin_actions = if mode == PluginEditMode::Source {
-        app.plugin_actions_for_target(floatsuite_plugin::ActionTarget::Editor)
-    } else {
-        Vec::new()
-    };
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-        // Slim Winc dual-mode header strip matching toml_editor.rs
+        // Slim Winc plugin header strip (status + enable switch + refresh + clear state)
         ui.row()
             .w_fill()
             .min_w(0)
@@ -205,9 +158,6 @@ pub fn show_plugin_file_tab(
                             .muted();
                     }
                 }
-                if is_dirty {
-                    ui.badge("未保存").warning();
-                }
 
                 ui.spacer();
 
@@ -220,7 +170,7 @@ pub fn show_plugin_file_tab(
                     {
                         page_action = Some(PluginPageAction::ToggleEnabled(p.manifest.id.clone()));
                     }
-                    if mode == PluginEditMode::Render && p.has_render_hook {
+                    if p.has_render_hook {
                         with_chrome_icons(ui, |ui| {
                             if ui
                                 .button("刷新")
@@ -251,164 +201,116 @@ pub fn show_plugin_file_tab(
                         });
                     }
                 }
-
-                // Segmented pill: 渲染 | 源码
-                ui.row()
-                    .p(2)
-                    .gap(2)
-                    .rounded(7)
-                    .bg(seg_bg)
-                    .items_center()
-                    .children(|ui| {
-                        let render_active = mode == PluginEditMode::Render;
-                        let src_active = mode == PluginEditMode::Source;
-
-                        ui.row()
-                            .rounded(5)
-                            .when(render_active, |r| r.bg(seg_active_bg))
-                            .children(|ui| {
-                                if ui
-                                    .button("渲染")
-                                    .small()
-                                    .ghost()
-                                    .aria_label("插件渲染模式")
-                                    .clicked()
-                                {
-                                    page_action =
-                                        Some(PluginPageAction::SwitchMode(PluginEditMode::Render));
-                                }
-                            });
-
-                        ui.row()
-                            .rounded(5)
-                            .when(src_active, |r| r.bg(seg_active_bg))
-                            .children(|ui| {
-                                if ui
-                                    .button("源码")
-                                    .small()
-                                    .ghost()
-                                    .aria_label("插件源码模式")
-                                    .clicked()
-                                {
-                                    page_action =
-                                        Some(PluginPageAction::SwitchMode(PluginEditMode::Source));
-                                }
-                            });
-                    });
-
-                let save_btn = if is_dirty {
-                    ui.button("保存")
-                        .icon(IconName::Save)
-                        .small()
-                        .primary()
-                        .aria_label(format_args!("保存 {title}"))
-                } else {
-                    ui.button("保存")
-                        .icon(IconName::Save)
-                        .small()
-                        .ghost()
-                        .disabled(true)
-                        .aria_label(format_args!("保存 {title}"))
-                };
-                if save_btn.clicked() {
-                    want_save = true;
-                }
             });
 
         ui.separator();
 
-        match mode {
-            PluginEditMode::Source => {
-                if let Some(file) = app.files.get_mut(&file_id) {
-                    let out = show_code_canvas(
-                        file,
-                        title,
-                        &app.clipboard,
-                        &editor_plugin_actions,
+        match plugin_info.as_ref() {
+            None => {
+                ui.column().fill().center().p(24).gap(12).children(|ui| {
+                    show_quiet_empty(
                         ui,
+                        IconName::Plug,
+                        "仅 .floatsuite/plugins/ 或全局插件目录中的 .plugin/ 目录包会被自动加载运行",
                     );
-                    if out.dirty_changed.is_some() {
-                        dirty_update = out.dirty_changed;
+                    if ui
+                        .button("打开源码查看")
+                        .icon(IconName::FileCode)
+                        .small()
+                        .outline()
+                        .clicked()
+                    {
+                        page_action = Some(PluginPageAction::OpenSource);
                     }
-                    if out.save_clicked {
-                        want_save = true;
-                    }
-                    if out.plugin_action.is_some() {
-                        editor_plugin_act = out.plugin_action;
-                    }
-                }
+                });
             }
-            PluginEditMode::Render => {
-                if is_dirty {
-                    ui.row()
-                        .w_fill()
-                        .px(14)
-                        .py(6)
-                        .gap(8)
-                        .items_center()
-                        .bg(t.warning.alpha(if is_dark { 0.14 } else { 0.10 }))
-                        .children(|ui| {
-                            ui.text("源码存在未保存修改，保存 (⌘S / Ctrl+S) 后自动热重载并刷新页面")
-                                .text_size(11.5)
-                                .w_fill();
-                            if ui
-                                .button("保存并刷新")
-                                .small()
-                                .outline()
-                                .aria_label("保存并刷新插件")
-                                .clicked()
-                            {
-                                page_action = Some(PluginPageAction::Save);
-                            }
+            Some(info) => match &info.status {
+                PluginStatus::Error(err) => {
+                    ui.column().fill().center().p(24).gap(12).children(|ui| {
+                        ui.column().w_fill().max_w(540).gap(10).children(|ui| {
+                            ui.alert(format_args!("{err}"))
+                                .title("插件加载或编译失败")
+                                .danger();
+                            ui.row().gap(8).children(|ui| {
+                                if ui
+                                    .button("打开源码修复")
+                                    .icon(IconName::FileCode)
+                                    .small()
+                                    .outline()
+                                    .aria_label("打开源码修复插件")
+                                    .clicked()
+                                {
+                                    page_action = Some(PluginPageAction::OpenSource);
+                                }
+                                if ui
+                                    .button("交给 AI 修复")
+                                    .icon(IconName::MessageSquare)
+                                    .primary()
+                                    .small()
+                                    .aria_label("交给 AI 修复插件")
+                                    .clicked()
+                                {
+                                    page_action =
+                                        Some(PluginPageAction::FixWithAi(err.clone()));
+                                }
+                            });
                         });
-                    ui.separator();
+                    });
                 }
-
-                match plugin_info.as_ref() {
-                    None => {
-                        ui.column().fill().center().p(24).gap(12).children(|ui| {
-                            show_quiet_empty(
-                                ui,
-                                IconName::Plug,
-                                "仅 .floatsuite/plugins/ 或全局插件目录中的插件会被自动加载运行",
-                            );
-                            if ui
-                                .button("切换到源码查看")
-                                .icon(IconName::FileCode)
-                                .small()
-                                .outline()
-                                .clicked()
-                            {
-                                page_action =
-                                    Some(PluginPageAction::SwitchMode(PluginEditMode::Source));
-                            }
-                        });
-                    }
-                    Some(info) => match &info.status {
-                        PluginStatus::Error(err) => {
+                PluginStatus::Loaded => {
+                    if !info.has_render_hook {
+                        let logs = app
+                            .backend
+                            .plugin_manager()
+                            .logs_for_plugin(&info.manifest.id);
+                        show_default_plugin_overview(info, &logs, ui, &mut page_action);
+                    } else if let Some(pid) = plugin_id.as_deref() {
+                        let other_plugin_actions: Vec<ResolvedPluginMenuAction> = app
+                            .plugin_actions_for_target(ActionTarget::History)
+                            .into_iter()
+                            .filter(|a| a.plugin_id != pid)
+                            .collect();
+                        let page_error = app
+                            .plugin_pages
+                            .get(pid)
+                            .and_then(|st| st.error.clone());
+                        let page_snapshot = app
+                            .plugin_pages
+                            .get(pid)
+                            .and_then(|st| st.page.clone());
+                        if let Some(err) = page_error {
                             ui.column().fill().center().p(24).gap(12).children(|ui| {
                                 ui.column().w_fill().max_w(540).gap(10).children(|ui| {
                                     ui.alert(format_args!("{err}"))
-                                        .title("插件加载或编译失败")
+                                        .title("插件页面渲染失败")
                                         .danger();
                                     ui.row().gap(8).children(|ui| {
                                         if ui
-                                            .button("切换到源码修复")
+                                            .button("重试渲染")
+                                            .icon(IconName::Refresh)
+                                            .small()
+                                            .outline()
+                                            .clicked()
+                                        {
+                                            page_action = Some(PluginPageAction::Refresh(
+                                                pid.to_owned(),
+                                            ));
+                                        }
+                                        if ui
+                                            .button("打开源码修复")
                                             .icon(IconName::FileCode)
                                             .small()
                                             .outline()
-                                            .aria_label("切换到源码修复插件")
+                                            .aria_label("打开源码修复插件")
                                             .clicked()
                                         {
-                                            page_action = Some(PluginPageAction::SwitchMode(
-                                                PluginEditMode::Source,
-                                            ));
+                                            page_action = Some(PluginPageAction::OpenSource);
                                         }
                                         if ui
                                             .button("交给 AI 修复")
                                             .icon(IconName::MessageSquare)
-                                            .primary()
                                             .small()
+                                            .primary()
                                             .aria_label("交给 AI 修复插件")
                                             .clicked()
                                         {
@@ -418,114 +320,28 @@ pub fn show_plugin_file_tab(
                                     });
                                 });
                             });
+                        } else if let Some(page) = page_snapshot.as_ref() {
+                            let page_state = app.plugin_pages.entry(pid.to_owned()).or_default();
+                            show_declarative_page(
+                                pid,
+                                page,
+                                page_state,
+                                &other_plugin_actions,
+                                ui,
+                                &mut page_action,
+                            );
+                        } else {
+                            ui.column().fill().center().gap(8).children(|ui| {
+                                ui.spinner();
+                                ui.text("正在渲染插件页面…").text_sm().muted();
+                            });
                         }
-                        PluginStatus::Loaded => {
-                            if !info.has_render_hook {
-                                let logs = app
-                                    .backend
-                                    .plugin_manager()
-                                    .logs_for_plugin(&info.manifest.id);
-                                show_default_plugin_overview(info, &logs, ui, &mut page_action);
-                            } else if let Some(pid) = plugin_id.as_deref() {
-                                let other_plugin_actions: Vec<ResolvedPluginMenuAction> = app
-                                    .plugin_actions_for_target(ActionTarget::History)
-                                    .into_iter()
-                                    .filter(|a| a.plugin_id != pid)
-                                    .collect();
-                                let page_error = app
-                                    .plugin_pages
-                                    .get(pid)
-                                    .and_then(|st| st.error.clone());
-                                let page_snapshot = app
-                                    .plugin_pages
-                                    .get(pid)
-                                    .and_then(|st| st.page.clone());
-                                if let Some(err) = page_error {
-                                    ui.column().fill().center().p(24).gap(12).children(|ui| {
-                                        ui.column().w_fill().max_w(540).gap(10).children(|ui| {
-                                            ui.alert(format_args!("{err}"))
-                                                .title("插件页面渲染失败")
-                                                .danger();
-                                            ui.row().gap(8).children(|ui| {
-                                                if ui
-                                                    .button("重试渲染")
-                                                    .icon(IconName::Refresh)
-                                                    .small()
-                                                    .outline()
-                                                    .clicked()
-                                                {
-                                                    page_action = Some(PluginPageAction::Refresh(
-                                                        pid.to_owned(),
-                                                    ));
-                                                }
-                                                if ui
-                                                    .button("切换到源码修复")
-                                                    .icon(IconName::FileCode)
-                                                    .small()
-                                                    .outline()
-                                                    .clicked()
-                                                {
-                                                    page_action =
-                                                        Some(PluginPageAction::SwitchMode(
-                                                            PluginEditMode::Source,
-                                                        ));
-                                                }
-                                                if ui
-                                                    .button("交给 AI 修复")
-                                                    .icon(IconName::MessageSquare)
-                                                    .small()
-                                                    .primary()
-                                                    .aria_label("交给 AI 修复插件")
-                                                    .clicked()
-                                                {
-                                                    page_action = Some(
-                                                        PluginPageAction::FixWithAi(err.clone()),
-                                                    );
-                                                }
-                                            });
-                                        });
-                                    });
-                                } else if let Some(page) = page_snapshot.as_ref() {
-                                    let page_state =
-                                        app.plugin_pages.entry(pid.to_owned()).or_default();
-                                    show_declarative_page(
-                                        pid,
-                                        page,
-                                        page_state,
-                                        &other_plugin_actions,
-                                        ui,
-                                        &mut page_action,
-                                    );
-                                } else {
-                                    ui.column().fill().center().gap(8).children(|ui| {
-                                        ui.spinner();
-                                        ui.text("正在渲染插件页面…").text_sm().muted();
-                                    });
-                                }
-                            }
-                        }
-                    },
+                    }
                 }
-            }
+            },
         }
     });
 
-    if let Some(dirty) = dirty_update {
-        app.set_tab_dirty(tab_id, dirty);
-    }
-    if want_save {
-        app.save_active_tab();
-    }
-    if let Some((inv, selection)) = editor_plugin_act {
-        app.trigger_editor_plugin_action(
-            file_id,
-            selection,
-            inv.plugin_id,
-            inv.plugin_name,
-            inv.action_id,
-            inv.action_title,
-        );
-    }
     if let Some(act) = page_action {
         match act {
             PluginPageAction::ToggleEnabled(pid) => {
@@ -545,17 +361,11 @@ pub fn show_plugin_file_tab(
                 app.backend.clear_plugin_logs(&pid);
                 app.refresh_selected_plugin_logs();
             }
-            PluginPageAction::Save => app.save_active_tab(),
-            PluginPageAction::SwitchMode(next_mode) => {
-                if let Some(f) = app.files.get_mut(&file_id) {
-                    f.plugin_mode = next_mode;
-                }
-                if next_mode == PluginEditMode::Render {
-                    app.ensure_active_plugin_page_fresh();
-                }
+            PluginPageAction::OpenSource => {
+                app.open_file_tab(entry_path);
             }
             PluginPageAction::FixWithAi(err) => {
-                app.ask_ai_to_fix_plugin(&file_path, &err);
+                app.ask_ai_to_fix_plugin(&entry_path, &err);
             }
             PluginPageAction::DispatchEvent {
                 plugin_id,

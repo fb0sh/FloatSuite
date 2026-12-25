@@ -4,10 +4,10 @@
 use std::path::PathBuf;
 
 use cpui::{FileDialog, IconName, Tone, Ui};
-use floatsuite_plugin::{BUILTIN_TEMPLATES, PluginLogLevel, PluginOrigin, PluginStatus};
+use floatsuite_plugin::{BUILTIN_TEMPLATES, PluginLogLevel, PluginOrigin, PluginStatus, bundle_dir_for_entry};
 
 use crate::file_dialog::DialogPurpose;
-use crate::state::{FloatSuiteApp, PluginEditMode};
+use crate::state::FloatSuiteApp;
 use crate::views::{active_tab_bg, show_quiet_empty};
 
 enum PluginsUiAction {
@@ -374,9 +374,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.show_file_dialog(
                     ui,
                     DialogPurpose::ImportPlugin,
-                    FileDialog::open_file()
-                        .title("导入 FloatSuite 插件 (.plugin / .js)")
-                        .filter("FloatSuite Plugin", &["plugin", "js"]),
+                    FileDialog::open_folder().title("导入 FloatSuite 插件包 (.plugin)"),
                 );
             }
             PluginsUiAction::CreateTemplate(idx) => app.create_plugin_from_template(idx),
@@ -386,10 +384,14 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             }
             PluginsUiAction::ToggleEnabled(id) => app.toggle_plugin_enabled(&id),
             PluginsUiAction::OpenPage(path) => {
-                app.open_plugin_file_with_mode(path, PluginEditMode::Render);
+                if let Some(bundle) = bundle_dir_for_entry(&path) {
+                    app.open_plugin_bundle_tab(bundle);
+                } else {
+                    app.open_path(path);
+                }
             }
             PluginsUiAction::EditSource(path) => {
-                app.open_plugin_file_with_mode(path, PluginEditMode::Source);
+                app.open_file_tab(path);
             }
             PluginsUiAction::ClearLogs => app.clear_selected_plugin_logs(),
         }
