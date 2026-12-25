@@ -797,8 +797,9 @@ impl ProxyState {
         if self.proxy_cmd_addr != addr {
             self.proxy_cmd_addr.clear();
             self.proxy_cmd_addr.push_str(addr);
-            self.proxy_cmd_display =
-                format!("export HTTPS_PROXY=http://{addr} HTTP_PROXY=http://{addr}");
+            self.proxy_cmd_display = format!(
+                "export http_proxy=http://{addr} https_proxy=http://{addr} HTTP_PROXY=http://{addr} HTTPS_PROXY=http://{addr}"
+            );
         }
     }
 
@@ -828,8 +829,9 @@ impl ProxyState {
 impl Default for ProxyState {
     fn default() -> Self {
         let default_addr = "127.0.0.1:8080".to_owned();
-        let proxy_cmd_display =
-            format!("export HTTPS_PROXY=http://{default_addr} HTTP_PROXY=http://{default_addr}");
+        let proxy_cmd_display = format!(
+            "export http_proxy=http://{default_addr} https_proxy=http://{default_addr} HTTP_PROXY=http://{default_addr} HTTPS_PROXY=http://{default_addr}"
+        );
         Self {
             running: false,
             bound_addr: None,
