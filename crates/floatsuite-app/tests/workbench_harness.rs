@@ -3840,6 +3840,123 @@ fn ai_sidebar_auto_scrolls_to_bottom_and_bounds_reasoning_in_compact_scroll_box(
     );
 }
 
+#[test]
+fn plugin_page_with_wide_table_and_stats_never_clips_ai_panel() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plugins_dir = dir.path().join(".floatsuite/plugins");
+    fs::create_dir_all(&plugins_dir).expect("plugins dir");
+    let plugin_path = plugins_dir.join("framework-fingerprint.plugin");
+    fs::write(
+        &plugin_path,
+        r#"
+export const manifest = {
+  id: "framework-fingerprint",
+  name: "站点指纹 / 框架检测",
+  version: "1.0.0",
+  scopes: ["*"],
+};
+
+export function render(ctx) {
+  return {
+    title: "站点指纹",
+    subtitle: "按 Host 汇总的技术栈识别结果",
+    body: [
+      {
+        type: "grid",
+        cols: 4,
+        gap: 10,
+        children: [
+          { type: "stat", label: "已识别站点", value: "0", tone: "accent" },
+          { type: "stat", label: "总命中请求", value: "0" },
+          { type: "stat", label: "技术类型数", value: "0" },
+          { type: "stat", label: "最高置信站点", value: "-", hint: "暂无数据" },
+        ],
+      },
+      {
+        type: "card",
+        title: "站点指纹表",
+        subtitle: "站点 → 主指纹 / 类型 / 服务端 / 置信度 / 命中次数 / 最近活跃",
+        children: [
+          {
+            type: "table",
+            columns: [
+              { key: "host", title: "站点", width: 180 },
+              { key: "fp", title: "主指纹", width: 180 },
+              { key: "kind", title: "类型", width: 110 },
+              { key: "server", title: "服务端", width: 120 },
+              { key: "conf", title: "置信度", width: 90 },
+              { key: "hits", title: "命中", width: 80 },
+              { key: "last", title: "最近", width: 110 },
+            ],
+            rows: [],
+            emptyText: "还没有数据",
+          },
+        ],
+      },
+    ],
+  };
+}
+"#,
+    )
+    .expect("write plugin");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "framework-fingerprint")
+    });
+    h.app.open_path(plugin_path);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugin_pages
+            .get("framework-fingerprint")
+            .and_then(|st| st.page.as_ref())
+            .is_some()
+    });
+    // Open right AI panel while sidebar and wide plugin page are both visible.
+    h.click(Role::Button, "切换 AI 面板");
+    for _ in 0..25 {
+        h.advance(Duration::from_millis(20));
+        h.frame();
+    }
+
+    // 1) Right AI panel must remain completely inside the 1280px window with full width.
+    let close_ai = h.get(Role::Button, "收起 AI 面板").rect();
+    let ai_input = h.get(Role::MultilineTextInput, "AI 输入框").rect();
+    assert!(
+        close_ai.x + close_ai.w <= 1280.0,
+        "AI header close button must not be clipped off-screen: {close_ai:?}"
+    );
+    assert!(
+        ai_input.x + ai_input.w <= 1280.0 && ai_input.w >= 240.0,
+        "AI composer input must fit inside window with full panel width: {ai_input:?}"
+    );
+    let stat0 = h.get(Role::Label, "已识别站点").rect();
+    let stat3 = h.get(Role::Label, "最高置信站点").rect();
+    assert!(
+        (stat0.y - stat3.y).abs() < 1.0,
+        "stat cards in the same grid row should be top-aligned: stat0={stat0:?}, stat3={stat3:?}"
+    );
+
+    // 2) Status bar hides code-editor metrics (`JavaScript`) in Render mode and shows them in Source mode.
+    assert!(
+        h.find(Role::Label, "JavaScript").is_none(),
+        "status bar should hide code-editor language indicator in plugin Render mode"
+    );
+    h.click(Role::Button, "插件源码模式");
+    h.frame();
+    assert!(
+        h.find(Role::Label, "JavaScript").is_some(),
+        "status bar should show JavaScript indicator in plugin Source mode"
+    );
+}
+
 
 
 

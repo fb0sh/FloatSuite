@@ -421,7 +421,10 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     }
 
                     // Center workspace card always fills the space left between both side panels.
-                    ui.column().fill().children(|ui| {
+                    // `min_w(0)` is essential so wide content (e.g. plugin tables/grids or long
+                    // tab bars) shrinks inside the middle pane instead of pushing the right AI
+                    // panel past the window edge.
+                    ui.column().fill().min_w(0).children(|ui| {
                         show_right_pane(app, chrome, ui);
                     });
 
@@ -621,7 +624,7 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
 
     // Right column hosts either a single full-height floating card, a maximized floating terminal
     // card, or two stacked Winc floating cards separated by a clean 6px ISLAND_GAP drag bar.
-    ui.column().fill().children(|ui| {
+    ui.column().fill().min_w(0).children(|ui| {
         if app.bottom_terminal_open && app.bottom_terminal_maximized {
             show_bottom_terminal_card(app, true, ui);
             return;
@@ -630,6 +633,7 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
         let (_, pane_resp) = ui
             .column()
             .fill()
+            .min_w(0)
             .bg(t.background)
             .rounded(CARD_RADIUS)
             .shadow(3.0, 0.5, shadow)
@@ -744,6 +748,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
             let (_, strip_resp) = ui
                 .scroll()
                 .w_fill()
+                .min_w(0)
                 .h(32)
                 .flex_row()
                 .scrollbar(Scrollbar::Never)
@@ -1945,7 +1950,15 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 Err(_) => file.path.display().to_string(),
             }
         });
-        Some((line, col, eol, lang, breadcrumb))
+        let is_toml = file
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+        let show_editor_metrics = !(app.is_plugin_file_path(&file.path)
+            && file.plugin_mode == crate::state::PluginEditMode::Render)
+            && !(is_toml && file.toml_mode == crate::state::TomlEditMode::Visual);
+        Some((line, col, eol, lang, breadcrumb, show_editor_metrics))
     });
 
     // Seamless Winc footer sitting directly on the outer shell tray (no harsh divider line)
@@ -2010,7 +2023,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .text_size(11.5)
                         .muted()
                         .truncate();
-                } else if let Some((_, _, _, _, Some(ref crumb))) = active_file_meta {
+                } else if let Some((_, _, _, _, Some(ref crumb), _)) = active_file_meta {
                     ui.text(format_args!("{crumb}"))
                         .text_size(11.5)
                         .muted()
@@ -2018,7 +2031,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 }
             });
 
-            if let Some((line, col, eol, lang, _)) = &active_file_meta {
+            if let Some((line, col, eol, lang, _, true)) = &active_file_meta {
                 ui.row().gap(10).items_center().children(|ui| {
                     ui.text(format_args!("{line}:{col}"))
                         .text_size(11.5)

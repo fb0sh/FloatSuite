@@ -138,10 +138,11 @@ pub fn show_plugin_file_tab(
     let mut dirty_update: Option<bool> = None;
     let mut want_save = false;
 
-    ui.column().fill().bg(t.background).children(|ui| {
+    ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Slim Winc dual-mode header strip matching toml_editor.rs
         ui.row()
             .w_fill()
+            .min_w(0)
             .h(34)
             .px(12)
             .gap(8)
@@ -514,8 +515,14 @@ fn show_default_plugin_overview(
         info.manifest.scopes.join(", ")
     };
 
-    ui.scroll().fill().px(26).py(22).children(|ui| {
-        ui.column().w_fill().max_w(820).gap(16).children(|ui| {
+    ui.scroll()
+        .fill()
+        .min_w(0)
+        .px(24)
+        .py(20)
+        .scrollbar_gutter()
+        .children(|ui| {
+            ui.column().w_fill().min_w(0).max_w(980).gap(16).children(|ui| {
             ui.column().w_fill().gap(4).children(|ui| {
                 ui.row().gap(8).items_center().children(|ui| {
                     ui.text(format_args!("{}", info.manifest.name))
@@ -533,7 +540,12 @@ fn show_default_plugin_overview(
             });
 
             // 3 metric cards
-            ui.grid_cols(3).w_fill().gap(10).children(|ui| {
+            ui.grid_cols(3)
+                .w_fill()
+                .min_w(0)
+                .items_stretch()
+                .gap(10)
+                .children(|ui| {
                 show_stat_card(ui, "累计命中", &info.hits.to_string(), None, PluginUiTone::Accent);
                 show_stat_card(ui, "平均耗时", &format!("{avg_us} µs"), None, PluginUiTone::Default);
                 show_stat_card(
@@ -662,19 +674,22 @@ fn show_stat_card(
     let val_color = tone_color(tone, ui);
     ui.column()
         .w_fill()
+        .h_fill()
+        .min_w(0)
         .p(12)
         .gap(4)
         .rounded(9)
         .bg(t.surface)
         .border(1, t.border)
         .children(|ui| {
-            ui.text(label).text_size(11.5).muted();
+            ui.text(label).text_size(11.5).muted().truncate();
             ui.text(value)
                 .text_size(18.0)
                 .tabular_nums(true)
-                .text_color(val_color);
+                .text_color(val_color)
+                .truncate();
             if let Some(h) = hint {
-                ui.text(h).text_size(11.0).muted();
+                ui.text(h).text_size(11.0).muted().truncate();
             }
         });
 }
@@ -686,8 +701,14 @@ fn show_declarative_page(
     ui: &mut Ui<'_>,
     out_action: &mut Option<PluginPageAction>,
 ) {
-    ui.scroll().fill().px(26).py(20).children(|ui| {
-        ui.column().w_fill().max_w(860).gap(14).children(|ui| {
+    ui.scroll()
+        .fill()
+        .min_w(0)
+        .px(24)
+        .py(20)
+        .scrollbar_gutter()
+        .children(|ui| {
+            ui.column().w_fill().min_w(0).max_w(980).gap(14).children(|ui| {
             if page.title.is_some() || page.subtitle.is_some() {
                 ui.column().w_fill().gap(3).children(|ui| {
                     if let Some(title) = page.title.as_deref() {
@@ -766,6 +787,8 @@ fn render_node(
             let n = (*cols).clamp(1, 4) as u32;
             ui.grid_cols(n)
                 .w_fill()
+                .min_w(0)
+                .items_stretch()
                 .gap(gap.unwrap_or(10.0))
                 .children(|ui| {
                     for (i, child) in children.iter().enumerate() {
@@ -783,6 +806,7 @@ fn render_node(
         } => {
             ui.column()
                 .w_fill()
+                .min_w(0)
                 .p(14)
                 .gap(10)
                 .rounded(10)
@@ -1020,18 +1044,26 @@ fn render_node(
             let hdr_bg = if is_dark {
                 Color::hex(0x222733)
             } else {
-                Color::hex(0xf2f4f8)
+                Color::hex(0xf4f6fa)
             };
             let has_actions = rows.iter().any(|r| r.action.is_some());
+            // When a plugin declares many fixed-width columns whose sum could overflow a narrow
+            // split pane (e.g. sidebar + AI panel open), cap each fixed column with `max_w` +
+            // `w_fill().min_w(0)` so columns stay proportional without blowing out the pane width.
+            let fixed_sum: f32 = columns.iter().filter_map(|c| c.width).sum();
+            let compress_widths = fixed_sum > 420.0 || columns.len() >= 5;
             ui.column()
                 .w_fill()
+                .min_w(0)
                 .rounded(8)
+                .bg(t.background)
                 .border(1, t.border)
                 .children(|ui| {
                     // Header row
                     ui.row()
                         .w_fill()
-                        .h(28)
+                        .min_w(0)
+                        .h(30)
                         .px(10)
                         .gap(8)
                         .items_center()
@@ -1040,9 +1072,13 @@ fn render_node(
                         .children(|ui| {
                             for col in columns {
                                 let cell = if let Some(w) = col.width {
-                                    ui.row().w(w)
+                                    if compress_widths {
+                                        ui.row().w_fill().min_w(0).max_w(w).overflow_hidden()
+                                    } else {
+                                        ui.row().w(w).min_w(0).overflow_hidden()
+                                    }
                                 } else {
-                                    ui.row().w_fill().min_w(0)
+                                    ui.row().w_fill().min_w(0).overflow_hidden()
                                 };
                                 cell.children(|ui| {
                                     ui.text(col.title.as_str())
@@ -1052,14 +1088,15 @@ fn render_node(
                                 });
                             }
                             if has_actions {
-                                ui.row().w(108).justify_end().children(|ui| {
+                                ui.row().w(96).justify_end().children(|ui| {
                                     ui.text("操作").text_size(11.5).muted();
                                 });
                             }
                         });
 
                     if rows.is_empty() {
-                        ui.column().w_fill().py(22).items_center().children(|ui| {
+                        ui.separator();
+                        ui.column().w_fill().py(22).px(12).items_center().children(|ui| {
                             ui.text(empty_text.as_deref().unwrap_or("暂无记录"))
                                 .text_size(12.0)
                                 .muted();
@@ -1083,6 +1120,7 @@ fn render_node(
                                 };
                                 ui.row()
                                     .w_fill()
+                                    .min_w(0)
                                     .px(10)
                                     .py(7)
                                     .gap(8)
@@ -1096,9 +1134,17 @@ fn render_node(
                                                 .map(String::as_str)
                                                 .unwrap_or("");
                                             let cell = if let Some(w) = col.width {
-                                                ui.row().w(w)
+                                                if compress_widths {
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .min_w(0)
+                                                        .max_w(w)
+                                                        .overflow_hidden()
+                                                } else {
+                                                    ui.row().w(w).min_w(0).overflow_hidden()
+                                                }
                                             } else {
-                                                ui.row().w_fill().min_w(0)
+                                                ui.row().w_fill().min_w(0).overflow_hidden()
                                             };
                                             cell.children(|ui| {
                                                 let mut txt = ui
@@ -1112,7 +1158,7 @@ fn render_node(
                                             });
                                         }
                                         if has_actions {
-                                            ui.row().w(108).justify_end().children(|ui| {
+                                            ui.row().w(96).justify_end().children(|ui| {
                                                 if let Some(act) = row.action.as_ref() {
                                                     let btn = styled_plugin_button(
                                                         ui,
