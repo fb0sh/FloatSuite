@@ -1243,6 +1243,12 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
   - `get(id)` → 返回单条记录或 `null`；`delete(id)` → 返回 boolean；`clear(kind?)` → 返回删除条数。
   - **推荐分工**：配置/开关/汇总统计用 `fs.state`（或全局用 `fs.global`），持续累积的扫描命中/历史记录优先用 `fs.records` 而不要全塞进 `fs.state` 数组。
 - `fs.globalRecords`: 跨工作区共享的全局结构化记录存储（落盘至 `global-data.db`），API 与 `fs.records` 完全一致。
+- `fs.db` / `fs.globalDb`: 插件自定义 SQLite 业务表 API（工作区 `data.db` / 全局 `global-data.db`，由 SQLite 原生 `authorizer` 守卫，**表名必须以 `plugin_` 开头**且绑定当前 `plugin_id` 归属；读跨插件共享、写/改/删仅限所属插件，严格禁止访问系统表 `plugin_kv` / `plugin_records` / `plugin_tables` / `sqlite_*`）：
+  - `fs.db.registerPluginTable(name, schemaOrColumns)` → `{ table, pluginId, created }`：显式注册表并绑定 `plugin_id`（同一插件重复调用幂等）；第二参数支持列定义字符串（如 `"host TEXT PRIMARY KEY, hits INTEGER DEFAULT 0"`）、`{ columns: { ... }, indexes?: ["hits", ["shiro", "hits"]] }` 对象或完整 `CREATE TABLE` DDL。
+  - `fs.db.exec(sql, params?)` → `{ changes, lastInsertRowid }`：执行单条参数化写入或 DDL（支持 `?` 数组或 `{ name: val }` 命名参数，写入后自动刷新打开中的插件页）。
+  - `fs.db.query(sql, params?)` / `fs.db.queryOne(sql, params?)`：只读查询自定义 `plugin_*` 表（支持 `JOIN`/`GROUP BY`/CTE，建议加 `LIMIT`，单次上限 2000 行、500ms 超时）。
+  - `fs.db.tables()` → `[{ name, pluginId, own, createdAt }]`；`fs.db.dropTable(name)` → boolean。
+  - 注册后的 `plugin_*` 表会直接显示在侧栏 `.floatsuite/data.db` 内置只读 SQLite 预览器中，需要自由建模（如按站点聚合指纹/漏洞/接口清单）时优先使用 `fs.db.registerPluginTable`。
 - `fs.crypto`: `md5/sha1/sha256/sha512(data)`, `hmacSha1/hmacSha256/hmacSha512(key, data)`, `aesCbcEncrypt/Decrypt(key, iv, data)`, `aesEcbEncrypt/Decrypt(key, data)`, `aesGcmEncrypt/Decrypt(...)`, `randomBytes(n)`（*Bytes 变体返回字节串）。
 - `fs.encoding`: `base64Encode/Decode`, `base64UrlEncode/Decode`, `hexEncode/Decode`, `urlEncode/Decode`, `utf8Encode/Decode`。
 - `fs.compress`: `gzipCompress/gzipDecompress`。

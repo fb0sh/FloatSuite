@@ -15,13 +15,15 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use floatsuite_core::plugin_data::{
-    NewPluginRecord, PluginDataStore, PluginRecordFilter, PluginRecordOrder,
+    NewPluginRecord, PluginDataStore, PluginRecordFilter, PluginRecordOrder, PluginSqlExecResult,
+    PluginSqlParams, PluginSqlRow, PluginSqlValue, PluginTableIndexSpec, PluginTableInfo,
+    RegisterTableResult, validate_sql_column_name,
 };
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use rand::RngCore;
 use rquickjs::function::Opt;
-use rquickjs::{ArrayBuffer, Ctx, Error, Exception, Function, Object, Result, TypedArray, Value};
+use rquickjs::{Array, ArrayBuffer, Ctx, Error, Exception, Function, Object, Result, TypedArray, Value};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 
@@ -528,6 +530,84 @@ impl PluginStateStore {
         }
         Ok(removed)
     }
+
+    fn require_custom_db(
+        &self,
+        scope: StorageScope,
+    ) -> std::result::Result<Arc<PluginDataStore>, String> {
+        self.db_for(scope).ok_or_else(|| match scope {
+            StorageScope::Workspace => "fs.db requires an open workspace".to_owned(),
+            StorageScope::Global => "fs.globalDb store is unavailable".to_owned(),
+        })
+    }
+
+    pub fn register_plugin_table(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+        table_name: &str,
+        definition: &str,
+        indexes: &[PluginTableIndexSpec],
+    ) -> std::result::Result<RegisterTableResult, String> {
+        let db = self.require_custom_db(scope)?;
+        let res = db
+            .register_plugin_table(plugin_id, table_name, definition, indexes)
+            .map_err(|e| e.to_string())?;
+        if res.created {
+            self.bump_revision_and_notify(plugin_id);
+        }
+        Ok(res)
+    }
+
+    pub fn drop_plugin_table(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+        table_name: &str,
+    ) -> std::result::Result<bool, String> {
+        let db = self.require_custom_db(scope)?;
+        let dropped = db
+            .drop_plugin_table(plugin_id, table_name)
+            .map_err(|e| e.to_string())?;
+        if dropped {
+            self.bump_revision_and_notify(plugin_id);
+        }
+        Ok(dropped)
+    }
+
+    pub fn list_plugin_tables(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+    ) -> std::result::Result<Vec<PluginTableInfo>, String> {
+        let db = self.require_custom_db(scope)?;
+        db.list_plugin_tables(plugin_id).map_err(|e| e.to_string())
+    }
+
+    pub fn exec_plugin_sql(
+        &self,
+        scope: StorageScope,
+        plugin_id: &str,
+        sql: &str,
+        params: &PluginSqlParams,
+    ) -> std::result::Result<PluginSqlExecResult, String> {
+        let db = self.require_custom_db(scope)?;
+        let res = db
+            .exec_plugin_sql(plugin_id, sql, params)
+            .map_err(|e| e.to_string())?;
+        self.bump_revision_and_notify(plugin_id);
+        Ok(res)
+    }
+
+    pub fn query_plugin_sql(
+        &self,
+        scope: StorageScope,
+        sql: &str,
+        params: &PluginSqlParams,
+    ) -> std::result::Result<Vec<PluginSqlRow>, String> {
+        let db = self.require_custom_db(scope)?;
+        db.query_plugin_sql(sql, params).map_err(|e| e.to_string())
+    }
 }
 
 /// Shared active-plugin ID slot updated before each invocation so `fs.log.*` attributes logs
@@ -626,7 +706,25 @@ pub(crate) fn install_host_api<'js>(
     )?;
     fs_obj.set(
         "globalRecords",
-        build_records_obj(ctx, active_plugin, state_store, StorageScope::Global)?,
+        build_records_obj(
+            ctx,
+            active_plugin.clone(),
+            state_store.clone(),
+            StorageScope::Global,
+        )?,
+    )?;
+    fs_obj.set(
+        "db",
+        build_db_obj(
+            ctx,
+            active_plugin.clone(),
+            state_store.clone(),
+            StorageScope::Workspace,
+        )?,
+    )?;
+    fs_obj.set(
+        "globalDb",
+        build_db_obj(ctx, active_plugin, state_store, StorageScope::Global)?,
     )?;
     ctx.globals().set("fs", fs_obj)?;
     Ok(())
@@ -919,6 +1017,313 @@ fn build_records_obj<'js>(
                 .clear_records(scope, &tag_clr.get())
                 .map_err(|e| throw_err(&ctx, e))?;
             Ok(n as f64)
+        })?,
+    )?;
+
+    Ok(obj)
+}
+
+fn parse_register_table_def<'js>(
+    ctx: &Ctx<'js>,
+    val: Value<'js>,
+) -> Result<(String, Vec<PluginTableIndexSpec>)> {
+    if let Some(s) = val.as_string() {
+        return Ok((s.to_string()?, Vec::new()));
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(Exception::throw_type(
+            ctx,
+            "registerPluginTable expects a column-definition string, CREATE TABLE DDL, or { columns, indexes? } object",
+        ));
+    };
+
+    let cols_val: Value<'js> = obj.get("columns")?;
+    let Some(cols_obj) = cols_val.as_object() else {
+        return Err(Exception::throw_type(
+            ctx,
+            "registerPluginTable schema object requires a 'columns' map",
+        ));
+    };
+    let mut col_defs = Vec::new();
+    for entry in cols_obj.props::<String, String>() {
+        let (col_name, col_type) = entry?;
+        validate_sql_column_name(&col_name).map_err(|e| throw_err(ctx, e.to_string()))?;
+        let trimmed = col_type.trim();
+        if trimmed.is_empty()
+            || trimmed.contains(';')
+            || trimmed.contains("--")
+            || trimmed.contains("/*")
+        {
+            return Err(throw_err(
+                ctx,
+                format!("invalid SQL definition for column '{col_name}'"),
+            ));
+        }
+        col_defs.push(format!("\"{col_name}\" {trimmed}"));
+    }
+    if col_defs.is_empty() {
+        return Err(throw_err(
+            ctx,
+            "registerPluginTable schema requires at least one column",
+        ));
+    }
+
+    let mut indexes = Vec::new();
+    let idx_val: Value<'js> = obj.get("indexes")?;
+    if !idx_val.is_undefined() && !idx_val.is_null() {
+        let Some(arr) = idx_val.as_array() else {
+            return Err(Exception::throw_type(
+                ctx,
+                "registerPluginTable 'indexes' must be an array",
+            ));
+        };
+        for item in arr.iter::<Value<'js>>() {
+            let item = item?;
+            if let Some(col) = item.as_string() {
+                indexes.push(PluginTableIndexSpec {
+                    name: None,
+                    columns: vec![col.to_string()?],
+                    unique: false,
+                });
+            } else if let Some(col_arr) = item.as_array() {
+                let mut cols = Vec::new();
+                for c in col_arr.iter::<String>() {
+                    cols.push(c?);
+                }
+                indexes.push(PluginTableIndexSpec {
+                    name: None,
+                    columns: cols,
+                    unique: false,
+                });
+            } else if let Some(spec) = item.as_object() {
+                let name: Option<String> = spec.get("name")?;
+                let unique: Option<bool> = spec.get("unique")?;
+                let columns_val: Value<'js> = spec.get("columns")?;
+                let mut cols = Vec::new();
+                if let Some(single) = columns_val.as_string() {
+                    cols.push(single.to_string()?);
+                } else if let Some(col_arr) = columns_val.as_array() {
+                    for c in col_arr.iter::<String>() {
+                        cols.push(c?);
+                    }
+                } else {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "index object requires 'columns' (string or string[])",
+                    ));
+                }
+                indexes.push(PluginTableIndexSpec {
+                    name,
+                    columns: cols,
+                    unique: unique.unwrap_or(false),
+                });
+            } else {
+                return Err(Exception::throw_type(
+                    ctx,
+                    "each item in 'indexes' must be a column name, string[], or { name?, columns, unique? }",
+                ));
+            }
+        }
+    }
+
+    Ok((col_defs.join(", "), indexes))
+}
+
+fn js_val_to_sql_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<PluginSqlValue> {
+    if val.is_undefined() || val.is_null() {
+        return Ok(PluginSqlValue::Null);
+    }
+    if let Some(b) = val.as_bool() {
+        return Ok(PluginSqlValue::Integer(if b { 1 } else { 0 }));
+    }
+    if let Some(i) = val.as_int() {
+        return Ok(PluginSqlValue::Integer(i as i64));
+    }
+    if let Some(f) = val.as_float() {
+        if f.is_finite() && f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0 {
+            return Ok(PluginSqlValue::Integer(f as i64));
+        }
+        return Ok(PluginSqlValue::Real(f));
+    }
+    if let Some(s) = val.as_string() {
+        return Ok(PluginSqlValue::Text(s.to_string()?));
+    }
+    if let Some(obj) = val.as_object() {
+        if let Ok(ta) = TypedArray::<u8>::from_object(obj.clone()) {
+            // SAFETY: No JS executes while we copy bytes immediately into a `Vec`.
+            let bytes = unsafe { ta.as_bytes() }.map(|s| s.to_vec()).unwrap_or_default();
+            return Ok(PluginSqlValue::Blob(bytes));
+        }
+        if let Some(ab) = ArrayBuffer::from_object(obj.clone()) {
+            // SAFETY: No JS executes while we copy bytes immediately into a `Vec`.
+            let bytes = unsafe { ab.as_bytes() }.map(|s| s.to_vec()).unwrap_or_default();
+            return Ok(PluginSqlValue::Blob(bytes));
+        }
+    }
+    let json = js_val_to_json(ctx, val)?;
+    let text = serde_json::to_string(&json)
+        .map_err(|e| throw_err(ctx, format!("serialize SQL param error: {e}")))?;
+    Ok(PluginSqlValue::Text(text))
+}
+
+fn parse_sql_params<'js>(ctx: &Ctx<'js>, params: Opt<Value<'js>>) -> Result<PluginSqlParams> {
+    let Some(val) = params.0 else {
+        return Ok(PluginSqlParams::None);
+    };
+    if val.is_undefined() || val.is_null() {
+        return Ok(PluginSqlParams::None);
+    }
+    if let Some(arr) = val.as_array() {
+        let mut out = Vec::new();
+        for item in arr.iter::<Value<'js>>() {
+            out.push(js_val_to_sql_value(ctx, item?)?);
+        }
+        return Ok(PluginSqlParams::Positional(out));
+    }
+    if let Some(obj) = val.as_object() {
+        let mut out = Vec::new();
+        for entry in obj.props::<String, Value<'js>>() {
+            let (k, v) = entry?;
+            out.push((k, js_val_to_sql_value(ctx, v)?));
+        }
+        return Ok(PluginSqlParams::Named(out));
+    }
+    Err(Exception::throw_type(
+        ctx,
+        "SQL params must be an array (positional) or plain object (named)",
+    ))
+}
+
+fn sql_row_to_js<'js>(ctx: &Ctx<'js>, row: &PluginSqlRow) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    for (col, val) in row {
+        let js_val = match val {
+            PluginSqlValue::Null => Value::new_null(ctx.clone()),
+            PluginSqlValue::Integer(n) => {
+                if let Ok(i) = i32::try_from(*n) {
+                    Value::new_int(ctx.clone(), i)
+                } else {
+                    Value::new_float(ctx.clone(), *n as f64)
+                }
+            }
+            PluginSqlValue::Real(f) => Value::new_float(ctx.clone(), *f),
+            PluginSqlValue::Text(s) => rquickjs::String::from_str(ctx.clone(), s)?.into_value(),
+            PluginSqlValue::Blob(bytes) => bytes_to_js(ctx, bytes)?,
+        };
+        obj.set(col.as_str(), js_val)?;
+    }
+    Ok(obj)
+}
+
+fn build_db_obj<'js>(
+    ctx: &Ctx<'js>,
+    active_plugin: ActivePluginTag,
+    store: PluginStateStore,
+    scope: StorageScope,
+) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+
+    let make_register_fn = |active_plugin: ActivePluginTag, store: PluginStateStore| {
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, name: String, def: Value<'js>| -> Result<Value<'js>> {
+                let (definition, indexes) = parse_register_table_def(&ctx, def)?;
+                let res = store
+                    .register_plugin_table(scope, &active_plugin.get(), &name, &definition, &indexes)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let json = serde_json::to_value(&res)
+                    .map_err(|e| throw_err(&ctx, format!("serialize register result error: {e}")))?;
+                json_to_js_val(&ctx, &json)
+            },
+        )
+    };
+
+    obj.set(
+        "registerPluginTable",
+        make_register_fn(active_plugin.clone(), store.clone())?,
+    )?;
+    obj.set(
+        "registerTable",
+        make_register_fn(active_plugin.clone(), store.clone())?,
+    )?;
+
+    let tag_exec = active_plugin.clone();
+    let store_exec = store.clone();
+    obj.set(
+        "exec",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, sql: String, params: Opt<Value<'js>>| -> Result<Value<'js>> {
+                let bound = parse_sql_params(&ctx, params)?;
+                let res = store_exec
+                    .exec_plugin_sql(scope, &tag_exec.get(), &sql, &bound)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let json = serde_json::to_value(&res)
+                    .map_err(|e| throw_err(&ctx, format!("serialize exec result error: {e}")))?;
+                json_to_js_val(&ctx, &json)
+            },
+        )?,
+    )?;
+
+    let store_q = store.clone();
+    obj.set(
+        "query",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, sql: String, params: Opt<Value<'js>>| -> Result<Value<'js>> {
+                let bound = parse_sql_params(&ctx, params)?;
+                let rows = store_q
+                    .query_plugin_sql(scope, &sql, &bound)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let arr = Array::new(ctx.clone())?;
+                for (i, row) in rows.iter().enumerate() {
+                    arr.set(i, sql_row_to_js(&ctx, row)?)?;
+                }
+                Ok(arr.into_value())
+            },
+        )?,
+    )?;
+
+    let store_q1 = store.clone();
+    obj.set(
+        "queryOne",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, sql: String, params: Opt<Value<'js>>| -> Result<Value<'js>> {
+                let bound = parse_sql_params(&ctx, params)?;
+                let rows = store_q1
+                    .query_plugin_sql(scope, &sql, &bound)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                match rows.first() {
+                    Some(row) => Ok(sql_row_to_js(&ctx, row)?.into_value()),
+                    None => Ok(Value::new_null(ctx.clone())),
+                }
+            },
+        )?,
+    )?;
+
+    let tag_tables = active_plugin.clone();
+    let store_tables = store.clone();
+    obj.set(
+        "tables",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
+            let list = store_tables
+                .list_plugin_tables(scope, &tag_tables.get())
+                .map_err(|e| throw_err(&ctx, e))?;
+            let json = serde_json::to_value(&list)
+                .map_err(|e| throw_err(&ctx, format!("serialize tables error: {e}")))?;
+            json_to_js_val(&ctx, &json)
+        })?,
+    )?;
+
+    let tag_drop = active_plugin;
+    let store_drop = store;
+    obj.set(
+        "dropTable",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| -> Result<bool> {
+            store_drop
+                .drop_plugin_table(scope, &tag_drop.get(), &name)
+                .map_err(|e| throw_err(&ctx, e))
         })?,
     )?;
 

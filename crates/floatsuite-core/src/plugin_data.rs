@@ -4,12 +4,13 @@
 //! Backed by `<workspace>/.floatsuite/data.db` (workspace-isolated project data) and
 //! `<config_dir>/global-data.db` (cross-project user configuration/data).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -22,6 +23,18 @@ pub const MAX_PLUGIN_RECORDS_PER_PLUGIN: usize = 50_000;
 pub const DEFAULT_PLUGIN_RECORD_LIMIT: usize = 50;
 /// Hard maximum limit for a single `query_records` call.
 pub const MAX_PLUGIN_RECORD_LIMIT: usize = 500;
+/// Maximum number of custom `plugin_*` tables a single plugin may own per database.
+pub const MAX_CUSTOM_TABLES_PER_PLUGIN: usize = 32;
+/// Maximum number of rows returned by a single `query_plugin_sql` call.
+pub const MAX_PLUGIN_SQL_QUERY_ROWS: usize = 2000;
+/// Maximum size in bytes of a single SQLite TEXT or BLOB parameter/cell in `fs.db`.
+pub const MAX_PLUGIN_SQL_VALUE_BYTES: usize = 256 * 1024;
+/// Hard execution timeout for a single plugin SQL statement (guards against recursive CTE DoS).
+pub const PLUGIN_SQL_TIMEOUT: Duration = Duration::from_millis(500);
+/// Reserved system table names in `data.db` / `global-data.db` inaccessible to plugin SQL.
+const RESERVED_SYSTEM_TABLES: &[&str] = &["plugin_kv", "plugin_records", "plugin_tables"];
+/// Maximum identifier length for plugin tables, indexes, and columns.
+const MAX_SQL_IDENT_LEN: usize = 64;
 
 const BUSY_TIMEOUT_SECS: u64 = 5;
 
@@ -52,6 +65,12 @@ CREATE TABLE IF NOT EXISTS plugin_records (
     data_json   TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS plugin_tables (
+    table_name TEXT PRIMARY KEY COLLATE NOCASE,
+    plugin_id  TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_plugin_records_plugin_id
     ON plugin_records (plugin_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_plugin_records_plugin_kind
@@ -71,9 +90,102 @@ pub enum PluginDataError {
     Serde(#[from] serde_json::Error),
     #[error("{0}")]
     Limit(String),
+    #[error("{0}")]
+    Denied(String),
     #[error("plugin data store lock poisoned")]
     LockPoisoned,
 }
+
+/// Metadata for a registered custom `plugin_*` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginTableInfo {
+    pub name: String,
+    #[serde(rename = "pluginId")]
+    pub plugin_id: String,
+    pub own: bool,
+    #[serde(rename = "createdAt")]
+    pub created_at: i64,
+}
+
+/// Result returned from [`PluginDataStore::register_plugin_table`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterTableResult {
+    pub table: String,
+    #[serde(rename = "pluginId")]
+    pub plugin_id: String,
+    pub created: bool,
+}
+
+/// Result returned from [`PluginDataStore::exec_plugin_sql`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginSqlExecResult {
+    pub changes: u64,
+    #[serde(rename = "lastInsertRowid")]
+    pub last_insert_rowid: i64,
+}
+
+/// Index specification accepted by [`PluginDataStore::register_plugin_table`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginTableIndexSpec {
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub unique: bool,
+}
+
+/// Typed SQLite value used for parameter binding and query results in `fs.db`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PluginSqlValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl PluginSqlValue {
+    fn validate_size(&self) -> Result<(), PluginDataError> {
+        match self {
+            Self::Text(s) if s.len() > MAX_PLUGIN_SQL_VALUE_BYTES => Err(PluginDataError::Limit(
+                format!(
+                    "SQL text value exceeded {} KiB limit ({} bytes)",
+                    MAX_PLUGIN_SQL_VALUE_BYTES / 1024,
+                    s.len()
+                ),
+            )),
+            Self::Blob(b) if b.len() > MAX_PLUGIN_SQL_VALUE_BYTES => Err(PluginDataError::Limit(
+                format!(
+                    "SQL blob value exceeded {} KiB limit ({} bytes)",
+                    MAX_PLUGIN_SQL_VALUE_BYTES / 1024,
+                    b.len()
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn to_rusqlite(&self) -> rusqlite::types::Value {
+        match self {
+            Self::Null => rusqlite::types::Value::Null,
+            Self::Integer(v) => rusqlite::types::Value::Integer(*v),
+            Self::Real(v) => rusqlite::types::Value::Real(*v),
+            Self::Text(v) => rusqlite::types::Value::Text(v.clone()),
+            Self::Blob(v) => rusqlite::types::Value::Blob(v.clone()),
+        }
+    }
+}
+
+/// Positional or named parameters passed to [`PluginDataStore::exec_plugin_sql`] /
+/// [`PluginDataStore::query_plugin_sql`].
+#[derive(Debug, Clone, Default)]
+pub enum PluginSqlParams {
+    #[default]
+    None,
+    Positional(Vec<PluginSqlValue>),
+    Named(Vec<(String, PluginSqlValue)>),
+}
+
+/// One row returned from [`PluginDataStore::query_plugin_sql`] as `(column_name, value)` pairs.
+pub type PluginSqlRow = Vec<(String, PluginSqlValue)>;
 
 /// Sort order for `plugin_records` queries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +558,1015 @@ impl PluginDataStore {
         )?;
         Ok(changed as u64)
     }
+
+    /// Registers a custom `plugin_*` table owned by `plugin_id` in this database.
+    ///
+    /// `definition` may be either:
+    /// - A column-definition body (e.g. `"host TEXT PRIMARY KEY, hits INTEGER DEFAULT 0"`), or
+    /// - A full `CREATE TABLE [IF NOT EXISTS] plugin_xxx (...)` statement.
+    ///
+    /// Optional `indexes` are created atomically inside the same transaction.
+    /// Calling again from the same `plugin_id` is idempotent; calling from a different `plugin_id`
+    /// fails with [`PluginDataError::Denied`].
+    pub fn register_plugin_table(
+        &self,
+        plugin_id: &str,
+        table_name: &str,
+        definition: &str,
+        indexes: &[PluginTableIndexSpec],
+    ) -> Result<RegisterTableResult, PluginDataError> {
+        let table_name = table_name.trim();
+        validate_custom_table_name(table_name)?;
+        let def_trimmed = definition.trim().trim_end_matches(';').trim();
+        if def_trimmed.is_empty() {
+            return Err(PluginDataError::Denied(
+                "table definition cannot be empty".to_owned(),
+            ));
+        }
+
+        let create_sql = if starts_with_create_table(def_trimmed) {
+            def_trimmed.to_owned()
+        } else {
+            format!("CREATE TABLE IF NOT EXISTS \"{table_name}\" ({def_trimmed})")
+        };
+
+        let mut index_sqls = Vec::with_capacity(indexes.len());
+        for idx in indexes {
+            if idx.columns.is_empty() {
+                return Err(PluginDataError::Denied(
+                    "index must specify at least one column".to_owned(),
+                ));
+            }
+            for col in &idx.columns {
+                validate_sql_column_name(col)?;
+            }
+            let idx_name = match idx.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(explicit) => {
+                    validate_custom_index_name(explicit)?;
+                    explicit.to_owned()
+                }
+                None => {
+                    let mut auto = format!("idx_{table_name}_{}", idx.columns.join("_"));
+                    if auto.len() > MAX_SQL_IDENT_LEN {
+                        auto.truncate(MAX_SQL_IDENT_LEN);
+                    }
+                    validate_custom_index_name(&auto)?;
+                    auto
+                }
+            };
+            let cols_sql = idx
+                .columns
+                .iter()
+                .map(|c| format!("\"{c}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let unique_kw = if idx.unique { "UNIQUE " } else { "" };
+            index_sqls.push(format!(
+                "CREATE {unique_kw}INDEX IF NOT EXISTS \"{idx_name}\" ON \"{table_name}\" ({cols_sql})"
+            ));
+        }
+
+        let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+
+        let mut owners = load_table_owners(&tx)?;
+        let table_lower = table_name.to_ascii_lowercase();
+        let already_owned = match owners.get(&table_lower) {
+            Some(owner) if owner == plugin_id => true,
+            Some(owner) => {
+                return Err(PluginDataError::Denied(format!(
+                    "table '{table_name}' is already registered by plugin '{owner}'"
+                )));
+            }
+            None => false,
+        };
+        if !already_owned {
+            let owned_count = owners.values().filter(|p| p.as_str() == plugin_id).count();
+            if owned_count >= MAX_CUSTOM_TABLES_PER_PLUGIN {
+                return Err(PluginDataError::Limit(format!(
+                    "plugin '{plugin_id}' reached limit of {MAX_CUSTOM_TABLES_PER_PLUGIN} custom tables"
+                )));
+            }
+        }
+
+        let tables_before = load_user_table_names(&tx)?;
+
+        {
+            let guard = SqlHookGuard::install_read_write(
+                &tx,
+                plugin_id.to_owned(),
+                owners.clone(),
+                Some(table_lower.clone()),
+                PLUGIN_SQL_TIMEOUT,
+            );
+            let res = tx.prepare(&create_sql).and_then(|mut s| s.execute([]));
+            let deny = guard.take_deny_reason();
+            drop(guard);
+            map_guarded_sqlite_err(res, deny)?;
+        }
+
+        // Verify the statement actually created/kept `table_name` and did not create stray tables.
+        let tables_after = load_user_table_names(&tx)?;
+        for t in &tables_after {
+            let tl = t.to_ascii_lowercase();
+            if !tables_before.contains(&tl) && tl != table_lower {
+                return Err(PluginDataError::Denied(format!(
+                    "registerPluginTable('{table_name}') may only create table '{table_name}', got '{t}'"
+                )));
+            }
+        }
+        if !tables_after.contains(&table_lower) {
+            return Err(PluginDataError::Denied(format!(
+                "DDL did not create expected table '{table_name}'"
+            )));
+        }
+
+        if !already_owned {
+            tx.execute(
+                "INSERT INTO plugin_tables (table_name, plugin_id, created_at) VALUES (?1, ?2, ?3)",
+                params![table_name, plugin_id, now_epoch_ms()],
+            )?;
+            owners.insert(table_lower.clone(), plugin_id.to_owned());
+        }
+
+        for idx_sql in &index_sqls {
+            let guard = SqlHookGuard::install_read_write(
+                &tx,
+                plugin_id.to_owned(),
+                owners.clone(),
+                None,
+                PLUGIN_SQL_TIMEOUT,
+            );
+            let res = tx.prepare(idx_sql).and_then(|mut s| s.execute([]));
+            let deny = guard.take_deny_reason();
+            drop(guard);
+            map_guarded_sqlite_err(res, deny)?;
+        }
+
+        tx.commit()?;
+        Ok(RegisterTableResult {
+            table: table_name.to_owned(),
+            plugin_id: plugin_id.to_owned(),
+            created: !already_owned,
+        })
+    }
+
+    /// Drops a custom `plugin_*` table owned by `plugin_id` and removes its registry entry.
+    pub fn drop_plugin_table(
+        &self,
+        plugin_id: &str,
+        table_name: &str,
+    ) -> Result<bool, PluginDataError> {
+        let table_name = table_name.trim();
+        validate_custom_table_name(table_name)?;
+
+        let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let owners = load_table_owners(&tx)?;
+        let table_lower = table_name.to_ascii_lowercase();
+        match owners.get(&table_lower) {
+            Some(owner) if owner == plugin_id => {}
+            Some(owner) => {
+                return Err(PluginDataError::Denied(format!(
+                    "cannot drop table '{table_name}': owned by plugin '{owner}'"
+                )));
+            }
+            None => return Ok(false),
+        }
+
+        let drop_sql = format!("DROP TABLE IF EXISTS \"{table_name}\"");
+        {
+            let guard = SqlHookGuard::install_read_write(
+                &tx,
+                plugin_id.to_owned(),
+                owners,
+                None,
+                PLUGIN_SQL_TIMEOUT,
+            );
+            let res = tx.prepare(&drop_sql).and_then(|mut s| s.execute([]));
+            let deny = guard.take_deny_reason();
+            drop(guard);
+            map_guarded_sqlite_err(res, deny)?;
+        }
+
+        let deleted = tx.execute(
+            "DELETE FROM plugin_tables WHERE table_name = ?1 COLLATE NOCASE AND plugin_id = ?2",
+            params![table_name, plugin_id],
+        )?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    /// Lists all registered custom `plugin_*` tables, marking which ones belong to `plugin_id`.
+    pub fn list_plugin_tables(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Vec<PluginTableInfo>, PluginDataError> {
+        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT table_name, plugin_id, created_at
+             FROM plugin_tables
+             ORDER BY table_name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let name: String = row.get(0)?;
+            let owner: String = row.get(1)?;
+            let created_at: i64 = row.get(2)?;
+            Ok(PluginTableInfo {
+                own: owner == plugin_id,
+                name,
+                plugin_id: owner,
+                created_at,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Executes a single guarded write or DDL statement on custom `plugin_*` tables owned by
+    /// `plugin_id`. Never returns result rows.
+    pub fn exec_plugin_sql(
+        &self,
+        plugin_id: &str,
+        sql: &str,
+        params: &PluginSqlParams,
+    ) -> Result<PluginSqlExecResult, PluginDataError> {
+        let sql = sql.trim();
+        if sql.is_empty() {
+            return Err(PluginDataError::Denied("SQL statement cannot be empty".to_owned()));
+        }
+        validate_sql_params(params)?;
+
+        let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let owners = load_table_owners(&tx)?;
+        let tables_before = load_user_table_names_with_case(&tx)?;
+
+        let changes = {
+            let guard = SqlHookGuard::install_read_write(
+                &tx,
+                plugin_id.to_owned(),
+                owners.clone(),
+                None,
+                PLUGIN_SQL_TIMEOUT,
+            );
+            let res = tx
+                .prepare(sql)
+                .and_then(|mut stmt| execute_with_params(&mut stmt, params));
+            let deny = guard.take_deny_reason();
+            drop(guard);
+            map_guarded_sqlite_err(res, deny)?
+        };
+        let last_insert_rowid = tx.last_insert_rowid();
+
+        // Sync `plugin_tables` for any `CREATE TABLE` / `DROP TABLE` / `ALTER TABLE RENAME`
+        // executed via `exec`, and reject any table that escaped the `plugin_` prefix.
+        let tables_after = load_user_table_names_with_case(&tx)?;
+        let mut newly_created: Vec<String> = Vec::new();
+        for (lower, actual) in &tables_after {
+            if !tables_before.contains_key(lower) {
+                validate_custom_table_name(actual).map_err(|_| {
+                    PluginDataError::Denied(format!(
+                        "custom table name '{actual}' must start with 'plugin_' and not collide with system tables"
+                    ))
+                })?;
+                if let Some(existing_owner) = owners.get(lower)
+                    && existing_owner != plugin_id
+                {
+                    return Err(PluginDataError::Denied(format!(
+                        "table '{actual}' is owned by plugin '{existing_owner}'"
+                    )));
+                }
+                newly_created.push(actual.clone());
+            }
+        }
+        let mut newly_dropped: Vec<String> = Vec::new();
+        for lower in tables_before.keys() {
+            if !tables_after.contains_key(lower) {
+                newly_dropped.push(lower.clone());
+            }
+        }
+
+        let current_owned = owners.values().filter(|p| p.as_str() == plugin_id).count();
+        let projected_owned = current_owned
+            .saturating_sub(newly_dropped.len())
+            .saturating_add(newly_created.len());
+        if projected_owned > MAX_CUSTOM_TABLES_PER_PLUGIN {
+            return Err(PluginDataError::Limit(format!(
+                "plugin '{plugin_id}' reached limit of {MAX_CUSTOM_TABLES_PER_PLUGIN} custom tables"
+            )));
+        }
+
+        for lower in newly_dropped {
+            tx.execute(
+                "DELETE FROM plugin_tables WHERE table_name = ?1 COLLATE NOCASE AND plugin_id = ?2",
+                params![lower, plugin_id],
+            )?;
+        }
+        for actual in newly_created {
+            tx.execute(
+                "INSERT OR IGNORE INTO plugin_tables (table_name, plugin_id, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![actual, plugin_id, now_epoch_ms()],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(PluginSqlExecResult {
+            changes: changes as u64,
+            last_insert_rowid,
+        })
+    }
+
+    /// Executes a single read-only `SELECT` query against custom `plugin_*` tables (read-shared
+    /// across plugins, system tables `plugin_kv` / `plugin_records` / `plugin_tables` / `sqlite_*`
+    /// strictly denied).
+    pub fn query_plugin_sql(
+        &self,
+        sql: &str,
+        params: &PluginSqlParams,
+    ) -> Result<Vec<PluginSqlRow>, PluginDataError> {
+        let sql = sql.trim();
+        if sql.is_empty() {
+            return Err(PluginDataError::Denied("SQL query cannot be empty".to_owned()));
+        }
+        validate_sql_params(params)?;
+
+        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let guard = SqlHookGuard::install_read_only(&conn, PLUGIN_SQL_TIMEOUT);
+        let res = (|| -> Result<Vec<PluginSqlRow>, PluginDataError> {
+            let mut stmt = conn.prepare(sql)?;
+            if !stmt.readonly() {
+                return Err(PluginDataError::Denied(
+                    "fs.db.query only permits read-only SELECT statements".to_owned(),
+                ));
+            }
+            let col_names: Vec<String> = stmt
+                .column_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let mut rows = query_with_params(&mut stmt, params)?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                if out.len() >= MAX_PLUGIN_SQL_QUERY_ROWS {
+                    return Err(PluginDataError::Limit(format!(
+                        "query exceeded maximum of {MAX_PLUGIN_SQL_QUERY_ROWS} rows; add a LIMIT clause"
+                    )));
+                }
+                let mut record = Vec::with_capacity(col_names.len());
+                for (i, col) in col_names.iter().enumerate() {
+                    let raw = row.get_ref(i)?;
+                    let val = match raw {
+                        rusqlite::types::ValueRef::Null => PluginSqlValue::Null,
+                        rusqlite::types::ValueRef::Integer(n) => PluginSqlValue::Integer(n),
+                        rusqlite::types::ValueRef::Real(f) => PluginSqlValue::Real(f),
+                        rusqlite::types::ValueRef::Text(bytes) => {
+                            if bytes.len() > MAX_PLUGIN_SQL_VALUE_BYTES {
+                                return Err(PluginDataError::Limit(format!(
+                                    "column '{col}' exceeded {} KiB limit",
+                                    MAX_PLUGIN_SQL_VALUE_BYTES / 1024
+                                )));
+                            }
+                            PluginSqlValue::Text(String::from_utf8_lossy(bytes).into_owned())
+                        }
+                        rusqlite::types::ValueRef::Blob(bytes) => {
+                            if bytes.len() > MAX_PLUGIN_SQL_VALUE_BYTES {
+                                return Err(PluginDataError::Limit(format!(
+                                    "column '{col}' exceeded {} KiB limit",
+                                    MAX_PLUGIN_SQL_VALUE_BYTES / 1024
+                                )));
+                            }
+                            PluginSqlValue::Blob(bytes.to_vec())
+                        }
+                    };
+                    record.push((col.clone(), val));
+                }
+                out.push(record);
+            }
+            Ok(out)
+        })();
+        let deny = guard.take_deny_reason();
+        drop(guard);
+        match res {
+            Ok(rows) => Ok(rows),
+            Err(PluginDataError::Sqlite(err)) => {
+                if let Some(msg) = deny {
+                    Err(PluginDataError::Denied(msg))
+                } else if is_sqlite_interrupt(&err) {
+                    Err(PluginDataError::Limit(format!(
+                        "SQL query timed out after {} ms",
+                        PLUGIN_SQL_TIMEOUT.as_millis()
+                    )))
+                } else {
+                    Err(PluginDataError::Sqlite(err))
+                }
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+/// Validates that `name` is a safe custom plugin table name starting with `plugin_` and not
+/// colliding with reserved system tables (`plugin_kv`, `plugin_records`, `plugin_tables`).
+pub fn validate_custom_table_name(name: &str) -> Result<(), PluginDataError> {
+    if name.is_empty() || name.len() > MAX_SQL_IDENT_LEN {
+        return Err(PluginDataError::Denied(format!(
+            "table name must be 1..={MAX_SQL_IDENT_LEN} characters (got '{name}')"
+        )));
+    }
+    if !name.starts_with("plugin_") || name.len() <= "plugin_".len() {
+        return Err(PluginDataError::Denied(format!(
+            "plugin table name must start with 'plugin_' followed by identifier characters (got '{name}')"
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(PluginDataError::Denied(format!(
+            "plugin table name may only contain ASCII letters, digits, and '_' (got '{name}')"
+        )));
+    }
+    let lower = name.to_ascii_lowercase();
+    if RESERVED_SYSTEM_TABLES.iter().any(|r| *r == lower) {
+        return Err(PluginDataError::Denied(format!(
+            "table name '{name}' is reserved by FloatSuite"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_custom_index_name(name: &str) -> Result<(), PluginDataError> {
+    if name.is_empty() || name.len() > MAX_SQL_IDENT_LEN {
+        return Err(PluginDataError::Denied(format!(
+            "index name must be 1..={MAX_SQL_IDENT_LEN} characters (got '{name}')"
+        )));
+    }
+    let lower = name.to_ascii_lowercase();
+    if !(lower.starts_with("idx_plugin_") || lower.starts_with("plugin_")) {
+        return Err(PluginDataError::Denied(format!(
+            "plugin index name must start with 'idx_plugin_' or 'plugin_' (got '{name}')"
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(PluginDataError::Denied(format!(
+            "plugin index name may only contain ASCII letters, digits, and '_' (got '{name}')"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a SQL column identifier used in structured `registerPluginTable` schemas.
+pub fn validate_sql_column_name(name: &str) -> Result<(), PluginDataError> {
+    if name.is_empty() || name.len() > MAX_SQL_IDENT_LEN {
+        return Err(PluginDataError::Denied(format!(
+            "column name must be 1..={MAX_SQL_IDENT_LEN} characters (got '{name}')"
+        )));
+    }
+    let first = name.as_bytes()[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return Err(PluginDataError::Denied(format!(
+            "column name must start with an ASCII letter or '_' (got '{name}')"
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(PluginDataError::Denied(format!(
+            "column name may only contain ASCII letters, digits, and '_' (got '{name}')"
+        )));
+    }
+    Ok(())
+}
+
+fn is_custom_plugin_table_ci(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("plugin_")
+        && lower.len() > "plugin_".len()
+        && !RESERVED_SYSTEM_TABLES.iter().any(|r| *r == lower)
+}
+
+fn is_sqlite_catalog(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sqlite_master"
+            | "sqlite_schema"
+            | "sqlite_temp_master"
+            | "sqlite_temp_schema"
+            | "sqlite_sequence"
+    )
+}
+
+fn is_safe_sql_function(name: &str) -> bool {
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "load_extension" | "fts3_tokenizer"
+    )
+}
+
+fn starts_with_create_table(sql: &str) -> bool {
+    let mut parts = sql.split_whitespace();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(a), Some(b))
+            if a.eq_ignore_ascii_case("create") && b.eq_ignore_ascii_case("table")
+    )
+}
+
+fn validate_sql_params(params: &PluginSqlParams) -> Result<(), PluginDataError> {
+    match params {
+        PluginSqlParams::None => Ok(()),
+        PluginSqlParams::Positional(list) => {
+            for v in list {
+                v.validate_size()?;
+            }
+            Ok(())
+        }
+        PluginSqlParams::Named(pairs) => {
+            for (_, v) in pairs {
+                v.validate_size()?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn execute_with_params(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: &PluginSqlParams,
+) -> rusqlite::Result<usize> {
+    match params {
+        PluginSqlParams::None => stmt.execute([]),
+        PluginSqlParams::Positional(list) => {
+            let vals: Vec<rusqlite::types::Value> = list.iter().map(PluginSqlValue::to_rusqlite).collect();
+            stmt.execute(params_from_iter(vals))
+        }
+        PluginSqlParams::Named(pairs) => {
+            let owned: Vec<(String, rusqlite::types::Value)> = pairs
+                .iter()
+                .map(|(k, v)| {
+                    let key = if k.starts_with(':') || k.starts_with('@') || k.starts_with('$') {
+                        k.clone()
+                    } else {
+                        format!(":{k}")
+                    };
+                    (key, v.to_rusqlite())
+                })
+                .collect();
+            let refs: Vec<(&str, &dyn rusqlite::ToSql)> = owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v as &dyn rusqlite::ToSql))
+                .collect();
+            stmt.execute(refs.as_slice())
+        }
+    }
+}
+
+fn query_with_params<'stmt>(
+    stmt: &'stmt mut rusqlite::Statement<'_>,
+    params: &PluginSqlParams,
+) -> rusqlite::Result<rusqlite::Rows<'stmt>> {
+    match params {
+        PluginSqlParams::None => stmt.query([]),
+        PluginSqlParams::Positional(list) => {
+            let vals: Vec<rusqlite::types::Value> = list.iter().map(PluginSqlValue::to_rusqlite).collect();
+            stmt.query(params_from_iter(vals))
+        }
+        PluginSqlParams::Named(pairs) => {
+            let owned: Vec<(String, rusqlite::types::Value)> = pairs
+                .iter()
+                .map(|(k, v)| {
+                    let key = if k.starts_with(':') || k.starts_with('@') || k.starts_with('$') {
+                        k.clone()
+                    } else {
+                        format!(":{k}")
+                    };
+                    (key, v.to_rusqlite())
+                })
+                .collect();
+            let refs: Vec<(&str, &dyn rusqlite::ToSql)> = owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v as &dyn rusqlite::ToSql))
+                .collect();
+            stmt.query(refs.as_slice())
+        }
+    }
+}
+
+fn load_table_owners(conn: &Connection) -> Result<HashMap<String, String>, PluginDataError> {
+    let mut stmt = conn.prepare("SELECT table_name, plugin_id FROM plugin_tables")?;
+    let mut rows = stmt.query([])?;
+    let mut out = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        let pid: String = row.get(1)?;
+        out.insert(name.to_ascii_lowercase(), pid);
+    }
+    Ok(out)
+}
+
+fn load_user_table_names(conn: &Connection) -> Result<HashSet<String>, PluginDataError> {
+    Ok(load_user_table_names_with_case(conn)?.into_keys().collect())
+}
+
+fn load_user_table_names_with_case(
+    conn: &Connection,
+) -> Result<HashMap<String, String>, PluginDataError> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        out.insert(name.to_ascii_lowercase(), name);
+    }
+    Ok(out)
+}
+
+fn is_sqlite_interrupt(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if ffi_err.code == rusqlite::ErrorCode::OperationInterrupted
+    )
+}
+
+fn map_guarded_sqlite_err<T>(
+    res: rusqlite::Result<T>,
+    deny: Option<String>,
+) -> Result<T, PluginDataError> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(err) => {
+            if let Some(msg) = deny {
+                Err(PluginDataError::Denied(msg))
+            } else if is_sqlite_interrupt(&err) {
+                Err(PluginDataError::Limit(format!(
+                    "SQL statement timed out after {} ms",
+                    PLUGIN_SQL_TIMEOUT.as_millis()
+                )))
+            } else {
+                Err(PluginDataError::Sqlite(err))
+            }
+        }
+    }
+}
+
+/// RAII guard installing SQLite's `authorizer` and `progress_handler` hooks on `conn` and
+/// unconditionally clearing both on drop.
+struct SqlHookGuard<'a> {
+    conn: &'a Connection,
+    deny_reason: Arc<Mutex<Option<String>>>,
+}
+
+impl<'a> SqlHookGuard<'a> {
+    fn install_read_only(conn: &'a Connection, timeout: Duration) -> Self {
+        let deny_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let deny_ref = Arc::clone(&deny_reason);
+
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| -> Authorization {
+            if let Some(db) = ctx.database_name
+                && !db.eq_ignore_ascii_case("main")
+            {
+                record_deny(&deny_ref, format!("access to database '{db}' is denied"));
+                return Authorization::Deny;
+            }
+            match ctx.action {
+                AuthAction::Select | AuthAction::Recursive => Authorization::Allow,
+                AuthAction::Read { table_name, .. } => {
+                    let is_cte_or_tvf = ctx.database_name.is_none()
+                        && !is_sqlite_catalog(table_name)
+                        && !RESERVED_SYSTEM_TABLES
+                            .iter()
+                            .any(|r| r.eq_ignore_ascii_case(table_name));
+                    if table_name.is_empty()
+                        || is_custom_plugin_table_ci(table_name)
+                        || is_cte_or_tvf
+                    {
+                        Authorization::Allow
+                    } else {
+                        record_deny(
+                            &deny_ref,
+                            format!(
+                                "reading table '{table_name}' is denied (only custom 'plugin_*' tables may be queried)"
+                            ),
+                        );
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Function { function_name } => {
+                    if is_safe_sql_function(function_name) {
+                        Authorization::Allow
+                    } else {
+                        record_deny(
+                            &deny_ref,
+                            format!("SQL function '{function_name}' is denied"),
+                        );
+                        Authorization::Deny
+                    }
+                }
+                other => {
+                    record_deny(
+                        &deny_ref,
+                        format!("fs.db.query only permits read-only SELECT statements (denied {other:?})"),
+                    );
+                    Authorization::Deny
+                }
+            }
+        }));
+
+        let deadline = Instant::now() + timeout;
+        conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
+
+        Self { conn, deny_reason }
+    }
+
+    fn install_read_write(
+        conn: &'a Connection,
+        plugin_id: String,
+        owners: HashMap<String, String>,
+        expected_create_table: Option<String>,
+        timeout: Duration,
+    ) -> Self {
+        let deny_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let deny_ref = Arc::clone(&deny_reason);
+
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| -> Authorization {
+            if let Some(db) = ctx.database_name
+                && !db.eq_ignore_ascii_case("main")
+            {
+                record_deny(&deny_ref, format!("access to database '{db}' is denied"));
+                return Authorization::Deny;
+            }
+            match ctx.action {
+                AuthAction::Select | AuthAction::Recursive => Authorization::Allow,
+                AuthAction::Read { table_name, .. } => {
+                    let is_cte_or_tvf = ctx.database_name.is_none()
+                        && !is_sqlite_catalog(table_name)
+                        && !RESERVED_SYSTEM_TABLES
+                            .iter()
+                            .any(|r| r.eq_ignore_ascii_case(table_name));
+                    if table_name.is_empty()
+                        || is_custom_plugin_table_ci(table_name)
+                        || is_sqlite_catalog(table_name)
+                        || is_cte_or_tvf
+                    {
+                        Authorization::Allow
+                    } else {
+                        record_deny(
+                            &deny_ref,
+                            format!("reading table '{table_name}' is denied"),
+                        );
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Function { function_name } => {
+                    if is_safe_sql_function(function_name) {
+                        Authorization::Allow
+                    } else {
+                        record_deny(
+                            &deny_ref,
+                            format!("SQL function '{function_name}' is denied"),
+                        );
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::CreateTable { table_name } => {
+                    if let Err(err) = validate_custom_table_name(table_name) {
+                        record_deny(&deny_ref, err.to_string());
+                        return Authorization::Deny;
+                    }
+                    let lower = table_name.to_ascii_lowercase();
+                    if let Some(expected) = expected_create_table.as_deref()
+                        && lower != expected
+                    {
+                        record_deny(
+                            &deny_ref,
+                            format!(
+                                "DDL table name '{table_name}' does not match registered name '{expected}'"
+                            ),
+                        );
+                        return Authorization::Deny;
+                    }
+                    if let Some(owner) = owners.get(&lower)
+                        && owner != &plugin_id
+                    {
+                        record_deny(
+                            &deny_ref,
+                            format!("table '{table_name}' is already owned by plugin '{owner}'"),
+                        );
+                        return Authorization::Deny;
+                    }
+                    Authorization::Allow
+                }
+                AuthAction::Insert { table_name }
+                | AuthAction::Update { table_name, .. }
+                | AuthAction::Delete { table_name } => {
+                    if is_sqlite_catalog(table_name) {
+                        return Authorization::Allow;
+                    }
+                    if !is_custom_plugin_table_ci(table_name) {
+                        record_deny(
+                            &deny_ref,
+                            format!(
+                                "modifying table '{table_name}' is denied (only custom 'plugin_*' tables may be modified)"
+                            ),
+                        );
+                        return Authorization::Deny;
+                    }
+                    let lower = table_name.to_ascii_lowercase();
+                    match owners.get(&lower) {
+                        Some(owner) if owner == &plugin_id => Authorization::Allow,
+                        Some(owner) => {
+                            record_deny(
+                                &deny_ref,
+                                format!("table '{table_name}' is owned by plugin '{owner}'"),
+                            );
+                            Authorization::Deny
+                        }
+                        None => {
+                            record_deny(
+                                &deny_ref,
+                                format!(
+                                    "table '{table_name}' must be registered via fs.db.registerPluginTable first"
+                                ),
+                            );
+                            Authorization::Deny
+                        }
+                    }
+                }
+                AuthAction::DropTable { table_name } => {
+                    if !is_custom_plugin_table_ci(table_name) {
+                        record_deny(
+                            &deny_ref,
+                            format!("dropping table '{table_name}' is denied"),
+                        );
+                        return Authorization::Deny;
+                    }
+                    let lower = table_name.to_ascii_lowercase();
+                    match owners.get(&lower) {
+                        Some(owner) if owner == &plugin_id => Authorization::Allow,
+                        Some(owner) => {
+                            record_deny(
+                                &deny_ref,
+                                format!("cannot drop table '{table_name}': owned by plugin '{owner}'"),
+                            );
+                            Authorization::Deny
+                        }
+                        None => {
+                            record_deny(
+                                &deny_ref,
+                                format!("cannot drop unregistered table '{table_name}'"),
+                            );
+                            Authorization::Deny
+                        }
+                    }
+                }
+                AuthAction::AlterTable {
+                    database_name,
+                    table_name,
+                } => {
+                    if !database_name.eq_ignore_ascii_case("main")
+                        || !is_custom_plugin_table_ci(table_name)
+                    {
+                        record_deny(
+                            &deny_ref,
+                            format!("altering table '{table_name}' is denied"),
+                        );
+                        return Authorization::Deny;
+                    }
+                    let lower = table_name.to_ascii_lowercase();
+                    match owners.get(&lower) {
+                        Some(owner) if owner == &plugin_id => Authorization::Allow,
+                        Some(owner) => {
+                            record_deny(
+                                &deny_ref,
+                                format!("cannot alter table '{table_name}': owned by plugin '{owner}'"),
+                            );
+                            Authorization::Deny
+                        }
+                        None => {
+                            record_deny(
+                                &deny_ref,
+                                format!("cannot alter unregistered table '{table_name}'"),
+                            );
+                            Authorization::Deny
+                        }
+                    }
+                }
+                AuthAction::CreateIndex {
+                    index_name,
+                    table_name,
+                }
+                | AuthAction::DropIndex {
+                    index_name,
+                    table_name,
+                } => {
+                    if !is_custom_plugin_table_ci(table_name) {
+                        record_deny(
+                            &deny_ref,
+                            format!("index operation on table '{table_name}' is denied"),
+                        );
+                        return Authorization::Deny;
+                    }
+                    let lower = table_name.to_ascii_lowercase();
+                    let is_autoindex = index_name
+                        .to_ascii_lowercase()
+                        .starts_with("sqlite_autoindex_");
+                    if is_autoindex {
+                        // SQLite internally generates `sqlite_autoindex_<table>_N` for PRIMARY KEY
+                        // / UNIQUE constraints during CREATE TABLE and removes it on DROP TABLE.
+                        if let Some(owner) = owners.get(&lower)
+                            && owner != &plugin_id
+                        {
+                            record_deny(
+                                &deny_ref,
+                                format!("table '{table_name}' is owned by plugin '{owner}'"),
+                            );
+                            return Authorization::Deny;
+                        }
+                        return Authorization::Allow;
+                    }
+                    if let Err(err) = validate_custom_index_name(index_name) {
+                        record_deny(&deny_ref, err.to_string());
+                        return Authorization::Deny;
+                    }
+                    match owners.get(&lower) {
+                        Some(owner) if owner == &plugin_id => Authorization::Allow,
+                        Some(owner) => {
+                            record_deny(
+                                &deny_ref,
+                                format!("cannot modify index on '{table_name}': owned by plugin '{owner}'"),
+                            );
+                            Authorization::Deny
+                        }
+                        None => {
+                            record_deny(
+                                &deny_ref,
+                                format!("table '{table_name}' is not registered"),
+                            );
+                            Authorization::Deny
+                        }
+                    }
+                }
+                AuthAction::Reindex { index_name } => {
+                    if validate_custom_index_name(index_name).is_ok() {
+                        Authorization::Allow
+                    } else {
+                        record_deny(
+                            &deny_ref,
+                            format!("reindexing '{index_name}' is denied"),
+                        );
+                        Authorization::Deny
+                    }
+                }
+                other => {
+                    record_deny(
+                        &deny_ref,
+                        format!("SQL operation {other:?} is not permitted in fs.db"),
+                    );
+                    Authorization::Deny
+                }
+            }
+        }));
+
+        let deadline = Instant::now() + timeout;
+        conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
+
+        Self { conn, deny_reason }
+    }
+
+    fn take_deny_reason(&self) -> Option<String> {
+        self.deny_reason
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+}
+
+impl Drop for SqlHookGuard<'_> {
+    fn drop(&mut self) {
+        self.conn
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        self.conn.progress_handler(0, None::<fn() -> bool>);
+    }
+}
+
+fn record_deny(slot: &Arc<Mutex<Option<String>>>, msg: String) {
+    if let Ok(mut guard) = slot.lock()
+        && guard.is_none()
+    {
+        *guard = Some(msg);
+    }
 }
 
 #[cfg(test)]
@@ -572,6 +1693,210 @@ mod tests {
                 .count_records("p1", &PluginRecordFilter::default())
                 .expect("count after clear"),
             0
+        );
+    }
+
+    #[test]
+    fn custom_plugin_tables_enforce_prefix_ownership_and_sqlite_authorizer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join(".floatsuite/data.db");
+        let store = PluginDataStore::open(&db_path).expect("open");
+
+        // 1) Prefix & reserved table checks
+        assert!(
+            store
+                .register_plugin_table("shiro", "shiro_hosts", "host TEXT PRIMARY KEY", &[])
+                .is_err()
+        );
+        assert!(
+            store
+                .register_plugin_table("shiro", "plugin_kv", "id INT", &[])
+                .is_err()
+        );
+        assert!(
+            store
+                .register_plugin_table("shiro", "plugin_records", "id INT", &[])
+                .is_err()
+        );
+        assert!(
+            store
+                .register_plugin_table("shiro", "plugin_tables", "id INT", &[])
+                .is_err()
+        );
+
+        // 2) Register custom table with columns + index (idempotent on repeat from same plugin)
+        let reg1 = store
+            .register_plugin_table(
+                "shiro",
+                "plugin_shiro_hosts",
+                "host TEXT PRIMARY KEY, vuln INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0",
+                &[PluginTableIndexSpec {
+                    name: None,
+                    columns: vec!["vuln".to_owned(), "hits".to_owned()],
+                    unique: false,
+                }],
+            )
+            .expect("register plugin_shiro_hosts");
+        assert!(reg1.created);
+        assert_eq!(reg1.plugin_id, "shiro");
+
+        let reg_again = store
+            .register_plugin_table(
+                "shiro",
+                "plugin_shiro_hosts",
+                "host TEXT PRIMARY KEY, vuln INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0",
+                &[],
+            )
+            .expect("idempotent re-register");
+        assert!(!reg_again.created);
+
+        // Another plugin cannot re-register the same table name
+        assert!(
+            store
+                .register_plugin_table("other", "plugin_shiro_hosts", "id INT", &[])
+                .is_err()
+        );
+
+        // 3) Owner can INSERT / UPDATE / query with positional & named params
+        let exec_res = store
+            .exec_plugin_sql(
+                "shiro",
+                "INSERT INTO plugin_shiro_hosts (host, vuln, hits) VALUES (?, ?, ?)",
+                &PluginSqlParams::Positional(vec![
+                    PluginSqlValue::Text("a.target.local".to_owned()),
+                    PluginSqlValue::Integer(1),
+                    PluginSqlValue::Integer(5),
+                ]),
+            )
+            .expect("insert positional");
+        assert_eq!(exec_res.changes, 1);
+
+        store
+            .exec_plugin_sql(
+                "shiro",
+                "INSERT INTO plugin_shiro_hosts (host, vuln, hits) VALUES (:host, :vuln, :hits)",
+                &PluginSqlParams::Named(vec![
+                    ("host".to_owned(), PluginSqlValue::Text("b.target.local".to_owned())),
+                    ("vuln".to_owned(), PluginSqlValue::Integer(0)),
+                    ("hits".to_owned(), PluginSqlValue::Integer(2)),
+                ]),
+            )
+            .expect("insert named");
+
+        // 4) Read-shared across plugins; write/alter/drop strictly owned by creator
+        let rows = store
+            .query_plugin_sql(
+                "SELECT host, vuln, hits FROM plugin_shiro_hosts ORDER BY hits DESC",
+                &PluginSqlParams::None,
+            )
+            .expect("query custom table");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0][0],
+            ("host".to_owned(), PluginSqlValue::Text("a.target.local".to_owned()))
+        );
+
+        assert!(
+            store
+                .exec_plugin_sql(
+                    "other",
+                    "DELETE FROM plugin_shiro_hosts",
+                    &PluginSqlParams::None
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .exec_plugin_sql(
+                    "other",
+                    "DROP TABLE plugin_shiro_hosts",
+                    &PluginSqlParams::None
+                )
+                .is_err()
+        );
+        assert!(store.drop_plugin_table("other", "plugin_shiro_hosts").is_err());
+
+        // 5) System tables, catalog, and dangerous SQL are strictly blocked
+        assert!(
+            store
+                .query_plugin_sql("SELECT * FROM plugin_kv", &PluginSqlParams::None)
+                .is_err()
+        );
+        assert!(
+            store
+                .query_plugin_sql("SELECT * FROM plugin_records", &PluginSqlParams::None)
+                .is_err()
+        );
+        assert!(
+            store
+                .query_plugin_sql("SELECT * FROM plugin_tables", &PluginSqlParams::None)
+                .is_err()
+        );
+        assert!(
+            store
+                .query_plugin_sql("SELECT * FROM sqlite_master", &PluginSqlParams::None)
+                .is_err()
+        );
+        assert!(
+            store
+                .exec_plugin_sql("shiro", "PRAGMA journal_mode = DELETE", &PluginSqlParams::None)
+                .is_err()
+        );
+        assert!(
+            store
+                .exec_plugin_sql(
+                    "shiro",
+                    "ATTACH DATABASE ':memory:' AS evil",
+                    &PluginSqlParams::None
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .exec_plugin_sql(
+                    "shiro",
+                    "ALTER TABLE plugin_shiro_hosts RENAME TO escaped_name",
+                    &PluginSqlParams::None
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .query_plugin_sql(
+                    "INSERT INTO plugin_shiro_hosts (host) VALUES ('x')",
+                    &PluginSqlParams::None
+                )
+                .is_err()
+        );
+
+        // 6) Recursive CTE DoS times out cleanly via progress_handler
+        let timeout_res = store.query_plugin_sql(
+            "WITH RECURSIVE inf(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM inf) SELECT COUNT(*) FROM inf",
+            &PluginSqlParams::None,
+        );
+        assert!(
+            matches!(timeout_res, Err(PluginDataError::Limit(_))),
+            "expected Limit timeout error, got: {timeout_res:?}"
+        );
+
+        // 7) Listing and dropping custom table
+        let list_for_shiro = store.list_plugin_tables("shiro").expect("list shiro");
+        assert_eq!(list_for_shiro.len(), 1);
+        assert!(list_for_shiro[0].own);
+        let list_for_other = store.list_plugin_tables("other").expect("list other");
+        assert_eq!(list_for_other.len(), 1);
+        assert!(!list_for_other[0].own);
+
+        assert!(
+            store
+                .drop_plugin_table("shiro", "plugin_shiro_hosts")
+                .expect("drop own table")
+        );
+        assert!(
+            store
+                .list_plugin_tables("shiro")
+                .expect("list after drop")
+                .is_empty()
         );
     }
 }

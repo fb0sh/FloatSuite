@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | `.floatsuite/stream.proxy` | 代理拦截流入口（文件内容保存空闲态使用说明模板，`{{HTTPS_PROXY_CMD}}` / `{{ROOT_CA_PATH}}` 由 Proxy 视图替换为实时值；旧占位注释自动升级） | `TabKind::Proxy`（Burp 风格拦截队列） | 是 |
 | `.floatsuite/history.flow` | SQLite WAL 流量历史库（自动迁移旧版 `history.db`） | `TabKind::History` | 是 |
-| `.floatsuite/data.db` | SQLite WAL 插件数据与历史记录库（`plugin_kv` + `plugin_records`，对应 `fs.state` / `fs.records`；全局数据位于 `<config_dir>/global-data.db`） | `TabKind::Database`（只读 Winc SQLite 预览器） | 是 |
+| `.floatsuite/data.db` | SQLite WAL 插件数据与历史记录库（`plugin_kv`、`plugin_records`、`plugin_tables` 及插件注册的自定义 `plugin_*` 业务表，对应 `fs.state` / `fs.records` / `fs.db`；全局数据位于 `<config_dir>/global-data.db`） | `TabKind::Database`（只读 Winc SQLite 预览器） | 是 |
 | `.floatsuite/config/proxy.toml` | 代理监听、拦截开关与 TLS 校验配置 | `.toml` 可视化 / 源码双模式，保存或外部改写后热加载 | 目录受保护 |
 | `.floatsuite/config/plugins.toml` | 禁用插件 ID 列表 | `.toml` 可视化 / 源码双模式，热加载 | 目录受保护 |
 | `.floatsuite/config/workbench.toml` | 键位预设与恢复标签页（自动迁移旧版 `config.toml`） | `.toml` 可视化 / 源码双模式，热加载 | 目录受保护 |

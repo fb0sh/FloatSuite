@@ -4170,10 +4170,14 @@ export function render(ctx) {
   const token = fs.state.get("token") || "";
   const count = fs.records.count({ kind: "finding" });
   const rows = fs.records.query({ kind: "finding", limit: 20 });
+  const hasCustom = fs.db.tables().some((t) => t.name === "plugin_shiro_hosts");
+  const customCount = hasCustom
+    ? (fs.db.queryOne("SELECT COUNT(*) AS c FROM plugin_shiro_hosts")?.c || 0)
+    : 0;
   return {
     title: "SQLite 持久化测试",
     body: [
-      { type: "text", text: `state=${token};count=${count}` },
+      { type: "text", text: `state=${token};count=${count};custom=${customCount}` },
       { type: "button", id: "write_sample", label: "写入测试数据", variant: "primary" },
       {
         type: "table",
@@ -4203,6 +4207,18 @@ export function onEvent(eventId, payload, ctx) {
       tags: ["shiro", "high"],
       data: { severity: "high", cookie: "rememberMe=deleteMe" },
     });
+    fs.db.registerPluginTable("plugin_shiro_hosts", {
+      columns: {
+        host: "TEXT PRIMARY KEY",
+        vuln: "INTEGER NOT NULL DEFAULT 0",
+        hits: "INTEGER NOT NULL DEFAULT 0",
+      },
+      indexes: ["hits"],
+    });
+    fs.db.exec(
+      "INSERT OR REPLACE INTO plugin_shiro_hosts (host, vuln, hits) VALUES (?, ?, ?)",
+      ["custom-shiro.example.test", 1, 9]
+    );
     return { notify: "sqlite-demo-written" };
   }
 }
@@ -4246,7 +4262,7 @@ export function onEvent(eventId, payload, ctx) {
     h.click(Role::Button, "写入测试数据");
     pump_until(&mut h, Duration::from_secs(3), |h| {
         h.app.status_message.as_deref() == Some("sqlite-demo-written")
-            && h.find(Role::Label, "state=ws-a-secret;count=1").is_some()
+            && h.find(Role::Label, "state=ws-a-secret;count=1;custom=1").is_some()
     });
 
     // 3) Click `data.db` in sidebar -> opens read-only Winc SQLite viewer (`TabKind::Database`).
@@ -4275,6 +4291,27 @@ export function onEvent(eventId, payload, ctx) {
         h.all(Role::Label)
             .into_iter()
             .any(|el| el.name() == Some("plugin_records"))
+    );
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name() == Some("plugin_shiro_hosts")),
+        "custom registered plugin_shiro_hosts table should appear in SQLite viewer"
+    );
+
+    // Click custom table `plugin_shiro_hosts` and verify its row renders in SQLite viewer.
+    h.click(Role::Label, "plugin_shiro_hosts");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.databases.get(&db_id).is_some_and(|db| {
+            db.selected_table.as_deref() == Some("plugin_shiro_hosts")
+                && !db.page_loading
+                && db.page.as_ref().is_some_and(|p| p.total_rows == 1)
+        })
+    });
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name() == Some("custom-shiro.example.test"))
     );
 
     // Switch to `plugin_records` table and verify persisted row renders.
@@ -4379,11 +4416,11 @@ export function onEvent(eventId, payload, ctx) {
     });
     h_reopen.app.open_path(plugin_a_path);
     pump_until(&mut h_reopen, Duration::from_secs(3), |h| {
-        h.find(Role::Label, "state=ws-a-secret;count=1").is_some()
+        h.find(Role::Label, "state=ws-a-secret;count=1;custom=1").is_some()
     });
     assert!(h_reopen.find(Role::Label, "shiro.example.test").is_some());
 
-    // 6) Switch to workspace B -> workspace data is cleanly isolated (`state=;count=0`).
+    // 6) Switch to workspace B -> workspace data is cleanly isolated (`state=;count=0;custom=0`).
     h_reopen
         .app
         .open_workspace(ws_b.path().to_path_buf())
@@ -4397,7 +4434,7 @@ export function onEvent(eventId, payload, ctx) {
     });
     h_reopen.app.open_path(plugin_b_path);
     pump_until(&mut h_reopen, Duration::from_secs(3), |h| {
-        h.find(Role::Label, "state=;count=0").is_some()
+        h.find(Role::Label, "state=;count=0;custom=0").is_some()
     });
 }
 
