@@ -3351,6 +3351,105 @@ fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_a
     assert!(h.find(Role::Button, "跳转到未保存配置标签").is_some());
 }
 
+#[test]
+fn ai_composer_is_tall_allows_reasoning_without_models_dev_and_enter_sends_while_shift_enter_wraps() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let mock_port = listener.local_addr().expect("addr").port();
+    let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_bg = Arc::clone(&recorded);
+    thread::spawn(move || {
+        for stream in listener.incoming().take(4) {
+            let Ok(mut stream) = stream else { break };
+            let req = read_http_request_blocking(&mut stream);
+            let req_text = String::from_utf8_lossy(&req).into_owned();
+            let first_line = req_text.lines().next().unwrap_or("").to_owned();
+            if first_line.starts_with("GET /v1/models") {
+                let body = r#"{"data":[{"id":"auto/deepseek-v4.1-flash"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
+            recorded_bg.lock().expect("lock").push(req_text);
+            let body = r#"{"choices":[{"message":{"content":"收到两行消息"}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join(".floatsuite/config")).expect("config dir");
+    let ai_toml_path = dir.path().join(".floatsuite/config/ai.toml");
+    fs::write(
+        &ai_toml_path,
+        format!(
+            "base_url = \"http://127.0.0.1:{mock_port}/v1\"\napi_key = \"\"\nmodel = \"auto/deepseek-v4.1-flash\"\nmax_tokens = 0\nreasoning_effort = \"\"\nmodels_dev_url = \"\"\n"
+        ),
+    )
+    .expect("write ai.toml");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.click(Role::Button, "切换 AI 面板");
+    h.frame();
+
+    // 1) Taller 4-row composer input (>= 70pt tall).
+    let input_rect = h.get(Role::MultilineTextInput, "AI 输入框").rect();
+    assert!(
+        input_rect.h >= 70.0,
+        "AI composer input should be taller (~4 rows), got h={}",
+        input_rect.h
+    );
+
+    // 2) Reasoning effort selector is always available even without models.dev metadata.
+    assert!(h.find(Role::Button, "AI 推理档位").is_some());
+    h.click(Role::Button, "AI 推理档位");
+    h.frame();
+    h.click(Role::Button, "高");
+    h.frame();
+    assert_eq!(
+        h.app
+            .workspace
+            .as_ref()
+            .map(|ws| ws.config.ai_reasoning_effort.as_str()),
+        Some("high")
+    );
+    assert!(
+        fs::read_to_string(&ai_toml_path)
+            .expect("read ai.toml")
+            .contains("reasoning_effort = \"high\"")
+    );
+
+    // 3) Shift+Enter inserts a newline without sending; plain Enter sends immediately.
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    h.type_text("第一行");
+    h.shortcut(Shortcut::parse("shift-enter").expect("shift-enter"));
+    h.type_text("第二行");
+    h.frame();
+    assert!(!h.app.ai.sending, "Shift+Enter must not send");
+    assert_eq!(h.app.ai.input, "第一行\n第二行");
+
+    h.key(Key::Enter);
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        !h.app.ai.sending && h.app.ai.messages.len() == 2
+    });
+    assert_eq!(h.app.ai.messages[0].content, "第一行\n第二行");
+    assert_eq!(h.app.ai.messages[1].content, "收到两行消息");
+    assert!(h.app.ai.input.is_empty());
+    let req_sent = recorded.lock().expect("lock")[0].clone();
+    assert!(req_sent.contains("\"reasoning_effort\":\"high\""));
+}
+
+
 
 
 

@@ -70,8 +70,8 @@ fn compact_model_label(model: &str) -> String {
         return "选择模型".to_owned();
     }
     let short = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    if short.chars().count() > 22 {
-        let mut s: String = short.chars().take(21).collect();
+    if short.chars().count() > 16 {
+        let mut s: String = short.chars().take(15).collect();
         s.push('…');
         s
     } else {
@@ -602,11 +602,25 @@ pub fn show_ai_panel(
                                 });
                         }
 
+                        // Enter sends by default; Shift+Enter falls through to TextInput to insert a newline.
+                        // Never intercept Enter during IME preedit composition.
+                        let was_focused = ui.local("ai_composer_was_focused", || false);
+                        if was_focused
+                            && !ui.input().shift
+                            && ui.input().preedit.is_empty()
+                            && ui.take_key(cpui::Key::Enter)
+                            && !sending
+                            && input_ready
+                            && has_workspace
+                        {
+                            action = Some(AiSidebarAction::Send);
+                        }
+
                         let input_resp = ui
                             .text_input(&mut app.ai.input)
-                            .placeholder("和 AI 聊聊，或让它写个插件…")
-                            .multiline(2)
-                            .max_rows(6)
+                            .placeholder("和 AI 聊聊，或让它写个插件…（Enter 发送，Shift+Enter 换行）")
+                            .multiline(4)
+                            .max_rows(9)
                             .w_fill()
                             .aria_label("AI 输入框")
                             .response();
@@ -615,16 +629,10 @@ pub fn show_ai_panel(
                             ui.focus(&input_resp);
                             app.ai.focus_input_requested = false;
                         }
-                        if input_resp.focused()
-                            && !sending
-                            && input_ready
-                            && has_workspace
-                            && ui.shortcut_pressed(cpui::Shortcut::command(cpui::Key::Enter))
-                        {
-                            action = Some(AiSidebarAction::Send);
-                        }
+                        let now_focused = input_resp.focused();
+                        ui.local_mut("ai_composer_was_focused", || false, |f| *f = now_focused);
 
-                        // Inline composer bottom toolbar: [Model ⌄] [推理: 中] [+] ... [发送 / 停止]
+                        // Inline composer bottom toolbar: [Model ⌄] [推理: 中] [🔗] ... [发送 / 停止]
                         ui.row().w_fill().gap(4).items_center().children(|ui| {
                             if has_workspace {
                                 // Model picker popover trigger
@@ -661,70 +669,90 @@ pub fn show_ai_panel(
                                         });
                                     });
 
-                                // Compact reasoning effort trigger (only when relevant)
-                                let has_reasoning_opts = model_info
+                                // Always-available compact reasoning effort selector (works even for
+                                // uncatalogued / custom gateway models not listed in models.dev).
+                                let levels: Vec<(String, String)> = model_info
                                     .as_ref()
-                                    .is_some_and(|i| !i.reasoning_options.is_empty());
-                                if has_reasoning_opts || !reasoning_effort.is_empty() {
-                                    let levels: Vec<String> = model_info
-                                        .as_ref()
-                                        .filter(|i| !i.reasoning_options.is_empty())
-                                        .map(|i| i.reasoning_options.clone())
-                                        .unwrap_or_else(|| {
-                                            vec![
-                                                "none".to_owned(),
-                                                "low".to_owned(),
-                                                "medium".to_owned(),
-                                                "high".to_owned(),
-                                            ]
-                                        });
-                                    let eff_trig = ui
-                                        .button(format_args!(
-                                            "推理: {}",
-                                            reasoning_label(&reasoning_effort)
-                                        ))
-                                        .small()
-                                        .ghost()
-                                        .aria_label("AI 推理档位")
-                                        .tooltip("调整模型推理强度")
-                                        .response();
-                                    ui.popover(&eff_trig)
-                                        .side(Side::Top)
-                                        .align(Align::Start)
-                                        .children(|ui| {
-                                            ui.with_theme(t, |ui| {
-                                                ui.column().w(140).p(6).gap(2).children(|ui| {
-                                                    ui.text("推理强度")
-                                                        .text_size(11.0)
-                                                        .muted()
-                                                        .mx(6)
-                                                        .my(2);
-                                                    for level in &levels {
-                                                        let active = reasoning_effort == *level;
-                                                        let label = reasoning_label(level);
-                                                        let btn = if active {
-                                                            ui.button(label)
-                                                                .small()
-                                                                .outline()
-                                                                .w_fill()
-                                                        } else {
-                                                            ui.button(label)
-                                                                .small()
-                                                                .ghost()
-                                                                .w_fill()
-                                                        };
-                                                        if btn.clicked() {
-                                                            action =
-                                                                Some(AiSidebarAction::SetReasoning(
-                                                                    level.clone(),
-                                                                ));
-                                                            ui.close_popover();
-                                                        }
+                                    .filter(|i| !i.reasoning_options.is_empty())
+                                    .map(|i| {
+                                        let mut opts = vec![(String::new(), "默认".to_owned())];
+                                        for lvl in &i.reasoning_options {
+                                            if !lvl.is_empty() {
+                                                opts.push((
+                                                    lvl.clone(),
+                                                    reasoning_label(lvl).to_owned(),
+                                                ));
+                                            }
+                                        }
+                                        opts
+                                    })
+                                    .unwrap_or_else(|| {
+                                        vec![
+                                            (String::new(), "默认".to_owned()),
+                                            ("none".to_owned(), "关闭".to_owned()),
+                                            ("low".to_owned(), "低".to_owned()),
+                                            ("medium".to_owned(), "中".to_owned()),
+                                            ("high".to_owned(), "高".to_owned()),
+                                            ("max".to_owned(), "最高".to_owned()),
+                                        ]
+                                    });
+                                let eff_label = if reasoning_effort.is_empty() {
+                                    "推理".to_owned()
+                                } else {
+                                    format!("推理: {}", reasoning_label(&reasoning_effort))
+                                };
+                                let eff_active =
+                                    !reasoning_effort.is_empty() && reasoning_effort != "none";
+                                let eff_trig = ui
+                                    .row()
+                                    .rounded(5)
+                                    .when(eff_active, |r| {
+                                        r.bg(t.accent.alpha(if is_dark { 0.22 } else { 0.11 }))
+                                            .text_color(t.accent)
+                                    })
+                                    .children(|ui| {
+                                        ui.button(format_args!("{eff_label}"))
+                                            .small()
+                                            .ghost()
+                                            .aria_label("AI 推理档位")
+                                            .tooltip("设置模型推理档位 (reasoning_effort)")
+                                            .response()
+                                    });
+                                ui.popover(&eff_trig)
+                                    .side(Side::Top)
+                                    .align(Align::Start)
+                                    .children(|ui| {
+                                        ui.with_theme(t, |ui| {
+                                            ui.column().w(148).p(6).gap(2).children(|ui| {
+                                                ui.text("推理档位")
+                                                    .text_size(11.0)
+                                                    .muted()
+                                                    .mx(6)
+                                                    .my(2);
+                                                for (val, label) in &levels {
+                                                    let active = reasoning_effort == *val;
+                                                    let btn = if active {
+                                                        ui.button(label.as_str())
+                                                            .small()
+                                                            .outline()
+                                                            .w_fill()
+                                                    } else {
+                                                        ui.button(label.as_str())
+                                                            .small()
+                                                            .ghost()
+                                                            .w_fill()
+                                                    };
+                                                    if btn.clicked() {
+                                                        action =
+                                                            Some(AiSidebarAction::SetReasoning(
+                                                                val.clone(),
+                                                            ));
+                                                        ui.close_popover();
                                                     }
-                                                });
+                                                }
                                             });
                                         });
-                                }
+                                    });
 
                                 // Attach active HTTP flow / Repeater context toggle
                                 ui.row()
@@ -772,7 +800,7 @@ pub fn show_ai_panel(
                                 .primary()
                                 .disabled(!input_ready || !has_workspace)
                                 .aria_label("发送 AI 消息")
-                                .tooltip("发送消息 (Mod+Enter)")
+                                .tooltip("发送消息 (Enter 发送，Shift+Enter 换行)")
                                 .clicked()
                             {
                                 action = Some(AiSidebarAction::Send);
