@@ -169,16 +169,10 @@ impl ScopeMatcher {
         if meta.body_len > self.max_body_bytes {
             return false;
         }
-        if !self.methods.is_empty()
-            && !self
-                .methods
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(&meta.method))
-        {
+        if !self.matches_method(&meta.method) {
             return false;
         }
-        if !self.content_types.is_empty() && !self.matches_content_type(meta.content_type.as_deref())
-        {
+        if !self.matches_content_type(meta.content_type.as_deref()) {
             return false;
         }
         let host_lower = meta.host.to_ascii_lowercase();
@@ -196,16 +190,10 @@ impl ScopeMatcher {
         {
             return false;
         }
-        if !self.methods.is_empty()
-            && !self
-                .methods
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(&meta.method))
-        {
+        if !self.matches_method(&meta.method) {
             return false;
         }
-        if !self.content_types.is_empty() && !self.matches_content_type(meta.content_type.as_deref())
-        {
+        if !self.matches_content_type(meta.content_type.as_deref()) {
             return false;
         }
         let host_lower = meta.host.to_ascii_lowercase();
@@ -214,7 +202,20 @@ impl ScopeMatcher {
             .any(|rule| rule.matches(&host_lower, meta.port, &meta.path))
     }
 
+    fn matches_method(&self, method: &str) -> bool {
+        self.methods.is_empty()
+            || self
+                .methods
+                .iter()
+                .any(|m| m == "*" || m.eq_ignore_ascii_case(method))
+    }
+
     fn matches_content_type(&self, ct: Option<&str>) -> bool {
+        if self.content_types.is_empty()
+            || self.content_types.iter().any(|p| p == "*" || p == "*/*")
+        {
+            return true;
+        }
         let Some(raw) = ct else {
             return false;
         };
@@ -224,9 +225,13 @@ impl ScopeMatcher {
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        self.content_types
-            .iter()
-            .any(|prefix| mime.starts_with(prefix.as_str()))
+        self.content_types.iter().any(|pat| {
+            if pat.contains('*') {
+                glob_match(pat.as_str(), &mime)
+            } else {
+                mime.starts_with(pat.as_str())
+            }
+        })
     }
 }
 
@@ -347,5 +352,43 @@ mod tests {
         let mut too_big = ok_req;
         too_big.body_len = 513;
         assert!(!m.matches_request(&too_big));
+    }
+
+    #[test]
+    fn wildcard_content_types_and_methods_match_missing_content_type_and_globs() {
+        let star = ScopeMatcher::from_manifest(&manifest_with(&["*"], &["*"], &["*"], 1024));
+        let get_no_ct = RequestHookMeta {
+            scheme: "http".to_string(),
+            host: "10.66.66.2".to_string(),
+            port: 32772,
+            method: "GET".to_string(),
+            path: "/login".to_string(),
+            query: String::new(),
+            content_type: None,
+            body_len: 0,
+        };
+        assert!(star.matches_request(&get_no_ct));
+
+        let resp_html = ResponseHookMeta {
+            scheme: "http".to_string(),
+            host: "10.66.66.2".to_string(),
+            port: 32772,
+            method: "GET".to_string(),
+            path: "/login".to_string(),
+            query: String::new(),
+            status: 200,
+            content_type: Some("text/html; charset=UTF-8".to_string()),
+            content_length: Some(120),
+        };
+        assert!(star.matches_response(&resp_html));
+
+        let star_slash_star =
+            ScopeMatcher::from_manifest(&manifest_with(&["*"], &[], &["*/*"], 1024));
+        assert!(star_slash_star.matches_request(&get_no_ct));
+
+        let text_glob =
+            ScopeMatcher::from_manifest(&manifest_with(&["*"], &[], &["text/*"], 1024));
+        assert!(!text_glob.matches_request(&get_no_ct));
+        assert!(text_glob.matches_response(&resp_html));
     }
 }

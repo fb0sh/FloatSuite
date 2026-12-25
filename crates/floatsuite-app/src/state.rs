@@ -1162,7 +1162,7 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 ## FloatSuite 插件契约
 每个插件必须 `export const manifest = { id, name, version, description, priority, scopes, methods, contentTypes, maxBodyBytes, actions: [{ id, title, targets }] }`：
 - `scopes`: 通配 Host 数组，例如 ["api.example.com", "*.target.local"] 或 ["*"]；留空则钩子不作用于代理流量。
-- `methods`: 例如 ["POST", "PUT"]；`contentTypes`: 例如 ["application/json", "text/"]；`maxBodyBytes` 默认 1048576。
+- `methods`: 例如 ["POST", "PUT"]，留空 `[]` 表示全部方法；`contentTypes`: 例如 ["application/json", "text/"] 或 ["text/*"]，留空 `[]`（或 `["*"]`）表示不限 Content-Type（包括无 Content-Type 的 GET 请求）；`maxBodyBytes` 默认 1048576。
 - `actions[].targets`: 可取 "history"、"repeater"、"file"（右键菜单动作）。
 钩子函数（按需导出，不要用 import/require）：
 - `export function onRequest(req)`：`req = { scheme, host, port, method, path, query, headers (object), body (UTF-8 字符串) }`；返回 `{ headers: { ... }, method?, path?, query?, body? }` 修改请求，或 `{ drop: true }` 丢弃请求；不修改返回 undefined。
