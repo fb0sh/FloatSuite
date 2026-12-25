@@ -13,6 +13,9 @@ use floatsuite_core::http_wire::{
     decompress_body_prefix, format_pretty_message, parse_request_head, split_head_and_body,
     to_curl_command,
 };
+use floatsuite_core::plugin_data::{
+    AiSessionSummary, PersistedAiImage, PersistedAiMessage, PersistedAiToolCall,
+};
 use floatsuite_core::repeater::SendOptions;
 use floatsuite_core::sqlite_viewer::{
     DEFAULT_SQLITE_PAGE_LIMIT, SqlitePageQuery, SqlitePageResult, SqliteSchemaSummary,
@@ -29,6 +32,7 @@ use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, Proxy
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
 
 use crate::actions::{Cmd, KeymapPreset, build_keymap_for};
+use crate::ai_tools::AiWorkspaceContext;
 use crate::backend::{
     AiChatConfig, AiModelInfo, AiWireImage, AiWireMessage, BackendBridge, BackendEvent,
 };
@@ -1147,6 +1151,17 @@ pub struct AiQueuedPrompt {
     pub images: Vec<AiImageAttachment>,
 }
 
+/// One workspace tool call executed inside an AI assistant turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiToolCallStep {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub output_preview: String,
+    pub ok: bool,
+    pub done: bool,
+}
+
 /// One message in the AI sidebar conversation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AiChatMessage {
@@ -1161,6 +1176,8 @@ pub struct AiChatMessage {
     pub wire_content: String,
     /// Images attached to this user message (rendered as thumbnails and sent via `image_url`).
     pub images: Vec<AiImageAttachment>,
+    /// Workspace tool calls executed while producing this assistant reply.
+    pub tool_calls: Vec<AiToolCallStep>,
     /// Whether this assistant reply was manually stopped or interrupted by a steer message.
     pub interrupted: bool,
 }
@@ -1203,11 +1220,13 @@ pub struct AiSettingsDraft {
     pub save_notice: Option<String>,
 }
 
-/// State for the AI assistant sidebar (session-only chat history).
+/// State for the AI assistant sidebar (persisted per workspace in `.floatsuite/data.db`).
 #[derive(Debug, Clone, Default)]
 pub struct AiState {
     pub input: String,
     pub messages: Vec<AiChatMessage>,
+    pub sessions: Vec<AiSessionSummary>,
+    pub active_session_id: Option<i64>,
     pub next_msg_id: u64,
     pub sending: bool,
     pub thinking_started_at: Option<std::time::Instant>,
@@ -1340,6 +1359,14 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 - `fs.encoding`：`base64Encode` / `base64UrlEncode` / `hexEncode(data)` → `string`；`base64Decode` / `base64UrlDecode` / `hexDecode(str)` → `Uint8Array`；`utf8Encode(str)` → `Uint8Array`；`utf8Decode(bytes)` → `string`；`urlEncode` / `urlDecode(str)` → `string`。
 - `fs.compress`：`gzipCompress(data)` / `gzipDecompress(data)`（解压上限 32 MiB）→ `Uint8Array`。
 - `fs.log`：`info(msg)` / `warn(msg)` / `error(msg)`（实时输出到 Plugins 面板与插件页 `ctx.logs`）。
+
+## 工作区文件 Agent 工具（直接读写当前项目）
+你内置了 6 个工作区沙箱工具，可通过 Function Calling 直接操作当前工作区文件（禁止逃逸工作区或写入 `history.flow` / `data.db`）：
+- `get_active_context()`：查看当前打开的标签页/文件/插件路径及选中流量摘要。当用户说“当前插件”、“这个脚本”、“这个文件”时，**先调用此工具定位路径，不要向用户要源码**。
+- `list_files(path?, max_depth?)` / `search_files(query, path?)` / `read_file(path, start_line?, end_line?)`：浏览目录、搜索关键词、按行读取工作区或 `.floatsuite/plugins/`、`.floatsuite/repeater/`、`.floatsuite/config/` 中的任意文本文件。
+- `edit_file(path, target, replacement, replace_all?)`：对已有文件做精确查找替换。
+- `write_file(path, content, overwrite?)`：在工作区新建或覆写文件（例如直接写入 `.floatsuite/plugins/xxx.plugin`）。
+- 写入或修改 `.floatsuite/plugins/*.plugin` 后，FloatSuite 会自动刷新文件树并立即热重载插件生效，无需用户再手动复制保存；完成后简要说明改了哪个文件和核心改动即可。
 
 ## 输出插件代码的格式要求
 当用户要求写插件时，只输出一个 ```js 代码块，包含完整、语法正确、可直接保存运行的源码；如果插件有状态展示或交互工具需求，优先同时导出 `render(ctx)` 与 `onEvent(eventId, payload, ctx)` 以便用户点开即可使用。代码块第一行写文件名注释（默认 `.plugin` 后缀），例如：
@@ -1598,6 +1625,7 @@ impl FloatSuiteApp {
         self.proxy.last_error = None;
         self.proxy.stream_proxy_template = stream_proxy_template;
         self.ai = AiState::default();
+        self.backend.load_ai_sessions(true);
         self.plugin_pages.clear();
 
         self.history = HistoryState::default();
@@ -3457,6 +3485,275 @@ impl FloatSuiteApp {
         self.send_ai_prompt_with_images(prompt, attached, Vec::new());
     }
 
+    /// Builds a workspace context snapshot for AI agent tools (`get_active_context` + file jail).
+    pub fn build_ai_workspace_context(&self) -> Option<AiWorkspaceContext> {
+        let ws = self.workspace.as_ref()?;
+        let mut lines = Vec::new();
+        if let Some(tab) = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+        {
+            match tab.kind {
+                TabKind::File(fid) => {
+                    if let Some(file) = self.files.get(&fid) {
+                        let rel = file
+                            .path
+                            .strip_prefix(&ws.root)
+                            .unwrap_or(&file.path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        lines.push(format!("active_tab: file ({rel})"));
+                        if let Some(info) = self.plugin_info_for_path(&file.path) {
+                            lines.push(format!("active_plugin_id: {}", info.manifest.id));
+                        }
+                    }
+                }
+                TabKind::Repeater(rid) => {
+                    if let Some(rep) = self.repeaters.get(&rid) {
+                        if let Some(path) = rep.path.as_deref() {
+                            let rel = path
+                                .strip_prefix(&ws.root)
+                                .unwrap_or(path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            lines.push(format!("active_tab: repeater ({rel})"));
+                        } else {
+                            lines.push("active_tab: repeater (unsaved)".to_owned());
+                        }
+                    }
+                }
+                TabKind::Database(did) => {
+                    if let Some(db) = self.databases.get(&did) {
+                        let rel = db
+                            .path
+                            .strip_prefix(&ws.root)
+                            .unwrap_or(&db.path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let tbl = db.selected_table.as_deref().unwrap_or("(none)");
+                        lines.push(format!("active_tab: sqlite ({rel}, table={tbl})"));
+                    }
+                }
+                TabKind::History => lines.push("active_tab: history.flow".to_owned()),
+                TabKind::Proxy => lines.push("active_tab: stream.proxy".to_owned()),
+                TabKind::Plugins => lines.push("active_tab: plugins".to_owned()),
+                TabKind::Settings => lines.push("active_tab: settings".to_owned()),
+                TabKind::Terminal(_) => lines.push("active_tab: terminal".to_owned()),
+            }
+        }
+        if let Some(flow) = self.capture_active_ai_context() {
+            lines.push(format!("active_flow: {}", flow.label));
+        }
+        Some(AiWorkspaceContext {
+            workspace_root: ws.root.clone(),
+            active_tab_summary: lines.join("\n"),
+        })
+    }
+
+    /// Starts a fresh empty AI conversation session while preserving all previous sessions.
+    pub fn new_ai_session(&mut self) {
+        self.backend.cancel_ai_chat();
+        self.ai.active_session_id = None;
+        self.ai.messages.clear();
+        self.ai.input.clear();
+        self.ai.attached_context = None;
+        self.ai.pending_images.clear();
+        self.ai.queued_prompts.clear();
+        self.ai.last_error = None;
+        self.ai.plugin_draft = None;
+        self.ai.sending = false;
+        self.ai.thinking_started_at = None;
+        self.ai.last_usage_tokens = None;
+        self.ai.last_usage_msg_count = 0;
+        self.ai.focus_input_requested = true;
+        self.ai.request_id = self.ai.request_id.saturating_add(1);
+    }
+
+    /// Switches to a persisted historical AI session by ID, loading its messages asynchronously.
+    pub fn select_ai_session(&mut self, session_id: i64) {
+        if self.ai.active_session_id == Some(session_id) && !self.ai.messages.is_empty() {
+            return;
+        }
+        self.backend.cancel_ai_chat();
+        self.ai.active_session_id = Some(session_id);
+        self.ai.messages.clear();
+        self.ai.attached_context = None;
+        self.ai.pending_images.clear();
+        self.ai.queued_prompts.clear();
+        self.ai.last_error = None;
+        self.ai.plugin_draft = None;
+        self.ai.sending = false;
+        self.ai.thinking_started_at = None;
+        self.ai.last_usage_tokens = None;
+        self.ai.last_usage_msg_count = 0;
+        self.ai.request_id = self.ai.request_id.saturating_add(1);
+        self.backend.load_ai_session_messages(session_id);
+    }
+
+    /// Deletes a persisted AI session from `<workspace>/.floatsuite/data.db`.
+    pub fn delete_ai_session(&mut self, session_id: i64) {
+        if self.ai.active_session_id == Some(session_id) {
+            self.new_ai_session();
+        }
+        self.ai.sessions.retain(|s| s.id != session_id);
+        self.backend.delete_ai_session(session_id);
+    }
+
+    fn derive_ai_session_title(&self) -> String {
+        if let Some(first_user) = self.ai.messages.iter().find(|m| m.role == AiRole::User) {
+            let clean = first_user
+                .content
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            if !clean.is_empty() {
+                let mut title: String = clean.chars().take(28).collect();
+                if clean.chars().count() > 28 {
+                    title.push('…');
+                }
+                return title;
+            }
+            if !first_user.images.is_empty() {
+                return "图片对话".to_owned();
+            }
+        }
+        "新会话".to_owned()
+    }
+
+    fn persist_current_ai_session(&self) {
+        if self.workspace.is_none() || self.ai.messages.is_empty() {
+            return;
+        }
+        let persisted: Vec<PersistedAiMessage> = self
+            .ai
+            .messages
+            .iter()
+            .filter(|m| {
+                m.role == AiRole::User
+                    || !m.content.trim().is_empty()
+                    || !m.reasoning.trim().is_empty()
+                    || !m.tool_calls.is_empty()
+            })
+            .map(|m| PersistedAiMessage {
+                role: match m.role {
+                    AiRole::User => "user".to_owned(),
+                    AiRole::Assistant => "assistant".to_owned(),
+                },
+                content: m.content.clone(),
+                reasoning: m.reasoning.clone(),
+                thinking_secs: m.thinking_secs,
+                context_label: m.context_label.clone(),
+                wire_content: m.wire_content.clone(),
+                images: m
+                    .images
+                    .iter()
+                    .map(|img| PersistedAiImage {
+                        id: img.id,
+                        label: img.label.clone(),
+                        mime: img.mime.clone(),
+                        width: img.width,
+                        height: img.height,
+                        size_bytes: img.size_bytes,
+                        data_url: img.data_url.clone(),
+                    })
+                    .collect(),
+                tool_calls: m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| PersistedAiToolCall {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        summary: tc.summary.clone(),
+                        output_preview: tc.output_preview.clone(),
+                        ok: tc.ok,
+                        done: tc.done,
+                    })
+                    .collect(),
+                interrupted: m.interrupted,
+            })
+            .collect();
+        if persisted.is_empty() {
+            return;
+        }
+        let title = self.derive_ai_session_title();
+        self.backend
+            .save_ai_session(self.ai.active_session_id, title, persisted);
+    }
+
+    fn hydrate_persisted_ai_messages(&mut self, rows: Vec<PersistedAiMessage>) {
+        self.ai.messages.clear();
+        let mut next_id = self.ai.next_msg_id;
+        let mut next_att = self.ai.next_attachment_id;
+        for row in rows {
+            next_id = next_id.saturating_add(1);
+            let role = if row.role.eq_ignore_ascii_case("user") {
+                AiRole::User
+            } else {
+                AiRole::Assistant
+            };
+            let images: Vec<AiImageAttachment> = row
+                .images
+                .into_iter()
+                .map(|img| {
+                    next_att = next_att.max(img.id).saturating_add(1);
+                    let bitmap = if img.mime == "image/png" {
+                        img.data_url
+                            .strip_prefix("data:image/png;base64,")
+                            .and_then(|b64| {
+                                base64::Engine::decode(
+                                    &base64::engine::general_purpose::STANDARD,
+                                    b64,
+                                )
+                                .ok()
+                            })
+                            .and_then(|bytes| cpui::Bitmap::from_png(&bytes).ok())
+                    } else {
+                        None
+                    };
+                    AiImageAttachment {
+                        id: img.id,
+                        label: img.label,
+                        mime: img.mime,
+                        width: img.width,
+                        height: img.height,
+                        size_bytes: img.size_bytes,
+                        data_url: img.data_url,
+                        bitmap,
+                    }
+                })
+                .collect();
+            let tool_calls: Vec<AiToolCallStep> = row
+                .tool_calls
+                .into_iter()
+                .map(|tc| AiToolCallStep {
+                    id: tc.id,
+                    name: tc.name,
+                    summary: tc.summary,
+                    output_preview: tc.output_preview,
+                    ok: tc.ok,
+                    done: tc.done,
+                })
+                .collect();
+            self.ai.messages.push(AiChatMessage {
+                id: next_id,
+                role,
+                content: row.content,
+                reasoning: row.reasoning,
+                thinking_secs: row.thinking_secs,
+                reasoning_expanded: false,
+                context_label: row.context_label,
+                wire_content: row.wire_content,
+                images,
+                tool_calls,
+                interrupted: row.interrupted,
+            });
+        }
+        self.ai.next_msg_id = next_id;
+        self.ai.next_attachment_id = next_att;
+        self.ai.scroll_to_bottom_requested = true;
+    }
+
     /// Sends an explicit prompt with optional attached HTTP context and image attachments.
     pub fn send_ai_prompt_with_images(
         &mut self,
@@ -3501,9 +3798,11 @@ impl FloatSuiteApp {
             context_label,
             wire_content,
             images,
+            tool_calls: Vec::new(),
             interrupted: false,
         });
         self.ai.input.clear();
+        self.persist_current_ai_session();
         self.dispatch_ai_stream(cfg);
     }
 
@@ -3574,6 +3873,7 @@ impl FloatSuiteApp {
             context_label: None,
             wire_content: String::new(),
             images: Vec::new(),
+            tool_calls: Vec::new(),
             interrupted: false,
         });
         self.ai.last_error = None;
@@ -3583,7 +3883,9 @@ impl FloatSuiteApp {
         self.ai.thinking_started_at = Some(std::time::Instant::now());
         self.ai.request_id = self.ai.request_id.saturating_add(1);
         let request_id = self.ai.request_id;
-        self.backend.send_ai_chat(request_id, cfg, api_messages);
+        let workspace_ctx = self.build_ai_workspace_context();
+        self.backend
+            .send_ai_chat(request_id, cfg, api_messages, workspace_ctx);
     }
 
     /// Stops an in-flight AI streaming response immediately, keeping any partial output received.
@@ -3603,6 +3905,7 @@ impl FloatSuiteApp {
             && last.role == AiRole::Assistant
             && last.content.trim().is_empty()
             && last.reasoning.trim().is_empty()
+            && last.tool_calls.is_empty()
         {
             self.ai.messages.pop();
         } else if let Some(last) = self.ai.messages.last_mut()
@@ -3615,24 +3918,13 @@ impl FloatSuiteApp {
             }
             self.ai.plugin_draft = extract_ai_plugin_draft(&last.content);
         }
+        self.persist_current_ai_session();
     }
 
-    /// Clears the AI conversation and cancels any in-flight reply, keeping fetched model lists
-    /// and models.dev metadata cached for the active panel.
+    /// Clears the current AI conversation (starts a fresh unsaved session while preserving older
+    /// saved sessions unless explicitly deleted in the history popover).
     pub fn clear_ai_chat(&mut self) {
-        self.backend.cancel_ai_chat();
-        self.ai.messages.clear();
-        self.ai.input.clear();
-        self.ai.attached_context = None;
-        self.ai.pending_images.clear();
-        self.ai.queued_prompts.clear();
-        self.ai.last_error = None;
-        self.ai.plugin_draft = None;
-        self.ai.sending = false;
-        self.ai.thinking_started_at = None;
-        self.ai.last_usage_tokens = None;
-        self.ai.last_usage_msg_count = 0;
-        self.ai.request_id = self.ai.request_id.saturating_add(1);
+        self.new_ai_session();
     }
 
     /// Saves a specific AI-generated plugin file into `.floatsuite/plugins/`, opens it in the
@@ -5764,6 +6056,79 @@ impl FloatSuiteApp {
                         }
                     }
                 }
+                BackendEvent::AiToolCallEvent {
+                    request_id,
+                    call_id,
+                    name,
+                    summary,
+                    output_preview,
+                    ok,
+                    done,
+                } => {
+                    if request_id == self.ai.request_id
+                        && let Some(msg) = self.ai.messages.last_mut()
+                        && msg.role == AiRole::Assistant
+                    {
+                        if let Some(started) = self.ai.thinking_started_at.take()
+                            && !msg.reasoning.is_empty()
+                            && msg.thinking_secs.is_none()
+                        {
+                            msg.thinking_secs = Some(started.elapsed().as_secs_f32());
+                            msg.reasoning_expanded = false;
+                        }
+                        if let Some(existing) = msg.tool_calls.iter_mut().find(|c| c.id == call_id)
+                        {
+                            existing.summary = summary;
+                            existing.output_preview = output_preview;
+                            existing.ok = ok;
+                            existing.done = done;
+                        } else {
+                            msg.tool_calls.push(AiToolCallStep {
+                                id: call_id,
+                                name,
+                                summary,
+                                output_preview,
+                                ok,
+                                done,
+                            });
+                        }
+                    }
+                }
+                BackendEvent::AiWorkspaceMutated { paths } => {
+                    self.sync_workspace_files_changed(&paths);
+                }
+                BackendEvent::AiSessionsLoaded {
+                    sessions,
+                    auto_select,
+                } => {
+                    self.ai.sessions = sessions;
+                    if let Some((sid, rows)) = auto_select
+                        && self.ai.messages.is_empty()
+                        && !self.ai.sending
+                        && self.ai.active_session_id.is_none()
+                        && !rows.is_empty()
+                    {
+                        self.ai.active_session_id = Some(sid);
+                        self.hydrate_persisted_ai_messages(rows);
+                    }
+                }
+                BackendEvent::AiSessionMessagesLoaded {
+                    session_id,
+                    messages,
+                } => {
+                    if self.ai.active_session_id == Some(session_id) {
+                        self.hydrate_persisted_ai_messages(messages);
+                    }
+                }
+                BackendEvent::AiSessionSaved {
+                    session_id,
+                    sessions,
+                } => {
+                    self.ai.sessions = sessions;
+                    if self.ai.active_session_id.is_none() && !self.ai.messages.is_empty() {
+                        self.ai.active_session_id = Some(session_id);
+                    }
+                }
                 BackendEvent::AiChatUsage {
                     request_id,
                     total_tokens,
@@ -5797,6 +6162,7 @@ impl FloatSuiteApp {
                                 {
                                     if msg.content.trim().is_empty()
                                         && msg.reasoning.trim().is_empty()
+                                        && msg.tool_calls.is_empty()
                                     {
                                         self.ai.messages.pop();
                                         if !cancelled {
@@ -5809,6 +6175,7 @@ impl FloatSuiteApp {
                                         finished_cleanly = !cancelled;
                                     }
                                 }
+                                self.persist_current_ai_session();
                                 if finished_cleanly && !self.ai.queued_prompts.is_empty() {
                                     let next = self.ai.queued_prompts.remove(0);
                                     self.send_ai_prompt_with_images(
@@ -5823,10 +6190,12 @@ impl FloatSuiteApp {
                                     && msg.role == AiRole::Assistant
                                     && msg.content.trim().is_empty()
                                     && msg.reasoning.trim().is_empty()
+                                    && msg.tool_calls.is_empty()
                                 {
                                     self.ai.messages.pop();
                                 }
                                 self.ai.last_error = Some(err);
+                                self.persist_current_ai_session();
                             }
                         }
                     }

@@ -3771,6 +3771,7 @@ fn ai_sidebar_auto_scrolls_to_bottom_and_bounds_reasoning_in_compact_scroll_box(
             context_label: None,
             wire_content: String::new(),
             images: Vec::new(),
+            tool_calls: Vec::new(),
             interrupted: false,
         });
         h.app.ai.messages.push(AiChatMessage {
@@ -3785,6 +3786,7 @@ fn ai_sidebar_auto_scrolls_to_bottom_and_bounds_reasoning_in_compact_scroll_box(
             context_label: None,
             wire_content: String::new(),
             images: Vec::new(),
+            tool_calls: Vec::new(),
             interrupted: false,
         });
     }
@@ -3805,6 +3807,7 @@ fn ai_sidebar_auto_scrolls_to_bottom_and_bounds_reasoning_in_compact_scroll_box(
         context_label: None,
         wire_content: String::new(),
         images: Vec::new(),
+        tool_calls: Vec::new(),
         interrupted: false,
     });
     h.app.ai.sending = true;
@@ -4586,6 +4589,11 @@ fn ai_sidebar_supports_queue_follow_up_interrupt_steer_and_clipboard_image_paste
     h.frame();
     assert_eq!(h.app.ai.pending_images.len(), 1);
     assert!(h.find(Role::Label, "剪贴板图片 1×1").is_some());
+    let pending_thumb = h.get(Role::Image, "待发图片缩略图").rect();
+    assert!(
+        pending_thumb.w >= 33.0 && pending_thumb.h >= 33.0,
+        "pending image thumbnail must have non-zero clipped width/height: {pending_thumb:?}"
+    );
 
     // Type text and press Enter to send the multimodal message (turn 1).
     h.type_text("分析这张报错图");
@@ -4599,6 +4607,11 @@ fn ai_sidebar_supports_queue_follow_up_interrupt_steer_and_clipboard_image_paste
                 .is_some_and(|m| m.content.contains("收到图片分析"))
     });
     assert!(h.app.ai.pending_images.is_empty());
+    let sent_thumb = h.get(Role::Image, "消息图片缩略图").rect();
+    assert!(
+        sent_thumb.w >= 40.0 && sent_thumb.h >= 50.0,
+        "sent user bubble image thumbnail must render with non-zero width/height: {sent_thumb:?}"
+    );
 
     // 2) While turn 1 is streaming, type a follow-up and press Enter (Option 2: queues without interrupting).
     h.click(Role::MultilineTextInput, "AI 输入框");
@@ -4684,6 +4697,274 @@ fn ai_sidebar_supports_queue_follow_up_interrupt_steer_and_clipboard_image_paste
     assert!(t3_msgs.iter().any(|m| m["role"] == "assistant" && m["content"] == "旧方向半截回复"));
     assert_eq!(t3_msgs.last().unwrap()["content"], "立即改为表格");
 }
+
+#[test]
+fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock agent ai");
+    let addr = listener.local_addr().expect("local addr");
+    let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_srv = Arc::clone(&captured);
+
+    let server_thread = std::thread::spawn(move || {
+        let mut post_count = 0usize;
+        // Session 1: 3 POST rounds (read_file -> edit_file -> final summary)
+        // Session 2: 1 POST round (plain reply)
+        while post_count < 4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut content_len = 0usize;
+            let mut header_end = None;
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let req_line = String::from_utf8_lossy(&raw)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            if req_line.starts_with("GET ") {
+                let body = r#"{"data":[{"id":"agent-model"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
+            post_count += 1;
+            if let Some(end) = header_end
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw[end..])
+            {
+                cap_srv.lock().expect("lock").push(val);
+            }
+
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes());
+            match post_count {
+                1 => {
+                    // Round 1: stream a split tool_call to read_file
+                    let c1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_r1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\".floatsuite/plugins/\"}}]}}]}\n\n";
+                    let c2 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"shiro-demo.plugin\\\"}\"}}]}}]}\n\n";
+                    let _ = stream.write_all(c1.as_bytes());
+                    let _ = stream.write_all(c2.as_bytes());
+                    let _ = stream.write_all(b"data: [DONE]\n\n");
+                }
+                2 => {
+                    // Round 2: call edit_file to bump plugin version from 1.0.0 -> 2.0.0
+                    let args = serde_json::json!({
+                        "path": ".floatsuite/plugins/shiro-demo.plugin",
+                        "target": "version: \"1.0.0\"",
+                        "replacement": "version: \"2.0.0\""
+                    })
+                    .to_string();
+                    let ev = serde_json::json!({
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_e1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "edit_file",
+                                        "arguments": args
+                                    }
+                                }]
+                            }
+                        }]
+                    });
+                    let line = format!("data: {ev}\n\ndata: [DONE]\n\n");
+                    let _ = stream.write_all(line.as_bytes());
+                }
+                3 => {
+                    // Round 3: final assistant text
+                    let _ = stream.write_all(
+                        b"data: {\"choices\":[{\"delta\":{\"content\":\"\xe5\xb7\xb2\xe5\xb0\x86 shiro-demo.plugin \xe5\x8d\x87\xe7\xba\xa7\xe5\x88\xb0 2.0.0\"}}]}\n\ndata: [DONE]\n\n",
+                    );
+                }
+                _ => {
+                    // Session 2 reply
+                    let _ = stream.write_all(
+                        b"data: {\"choices\":[{\"delta\":{\"content\":\"\xe7\xac\xac\xe4\xba\x8c\xe4\xb8\xaa\xe4\xbc\x9a\xe8\xaf\x9d\xe5\xb7\xb2\xe5\x9b\x9e\xe5\xa4\x8d\"}}]}\n\ndata: [DONE]\n\n",
+                    );
+                }
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_dir = dir.path().join(".floatsuite/config");
+    let plugins_dir = dir.path().join(".floatsuite/plugins");
+    fs::create_dir_all(&config_dir).expect("config dir");
+    fs::create_dir_all(&plugins_dir).expect("plugins dir");
+    fs::write(
+        config_dir.join("ai.toml"),
+        format!(
+            "base_url = \"http://{addr}/v1\"\napi_key = \"sk-test\"\nmodel = \"agent-model\"\nmax_tokens = 2048\n"
+        ),
+    )
+    .expect("write ai.toml");
+    let plugin_path = plugins_dir.join("shiro-demo.plugin");
+    fs::write(
+        &plugin_path,
+        "export const manifest = { id: \"shiro-demo\", name: \"Shiro Demo\", version: \"1.0.0\" };\n",
+    )
+    .expect("write shiro-demo.plugin");
+
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "shiro-demo" && p.manifest.version == "1.0.0")
+    });
+
+    h.click(Role::Button, "切换 AI 面板");
+    for _ in 0..25 {
+        h.advance(Duration::from_millis(20));
+        h.frame();
+    }
+
+    // 1) Ask AI to update the workspace plugin -> triggers read_file -> edit_file -> hot reload!
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    h.type_text("把 shiro-demo 插件升级到 2.0.0");
+    h.key(Key::Enter);
+
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        !h.app.ai.sending
+            && h.app
+                .ai
+                .messages
+                .last()
+                .is_some_and(|m| m.content.contains("2.0.0"))
+            && h.app
+                .plugins
+                .list
+                .iter()
+                .any(|p| p.manifest.id == "shiro-demo" && p.manifest.version == "2.0.0")
+    });
+    h.frame();
+
+    // Verify tool calls are shown and file on disk was edited
+    assert!(
+        fs::read_to_string(&plugin_path)
+            .expect("read updated plugin")
+            .contains("version: \"2.0.0\"")
+    );
+    assert!(
+        h.app
+            .ai
+            .messages
+            .last()
+            .is_some_and(|m| m.tool_calls.len() == 2 && m.tool_calls.iter().all(|c| c.ok && c.done))
+    );
+    assert!(h.find(Role::Label, "编辑 .floatsuite/plugins/shiro-demo.plugin").is_some());
+
+    // Wait for Session 1 to persist to data.db
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.ai.active_session_id.is_some() && !h.app.ai.sessions.is_empty()
+    });
+    let session1_id = h.app.ai.active_session_id.expect("session 1 id");
+
+    // 2) Click "+ 新建会话" and start Session 2
+    h.click(Role::Button, "新建 AI 会话");
+    h.frame();
+    assert!(h.app.ai.messages.is_empty());
+    assert!(h.app.ai.active_session_id.is_none());
+
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    h.type_text("第二个新会话测试");
+    h.key(Key::Enter);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        !h.app.ai.sending
+            && h.app
+                .ai
+                .messages
+                .last()
+                .is_some_and(|m| m.content.contains("第二个会话已回复"))
+            && h.app.ai.sessions.len() >= 2
+    });
+    let session2_id = h.app.ai.active_session_id.expect("session 2 id");
+    assert_ne!(session1_id, session2_id);
+
+    // 3) Open History Sessions popover and switch back to Session 1
+    h.click(Role::Button, "AI 历史会话");
+    h.frame();
+    h.click(Role::Label, "把 shiro-demo 插件升级到 2.0.0");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.ai.active_session_id == Some(session1_id)
+            && h.app
+                .ai
+                .messages
+                .iter()
+                .any(|m| m.content.contains("升级到 2.0.0") && m.tool_calls.len() == 2)
+    });
+
+    let _ = server_thread.join();
+    drop(h);
+
+    // 4) Reopen workspace in a fresh app instance -> automatically resumes the latest session (Session 2)!
+    let mut h_reopen = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h_reopen, Duration::from_secs(3), |h| {
+        h.app.ai.active_session_id == Some(session2_id)
+            && h.app
+                .ai
+                .messages
+                .iter()
+                .any(|m| m.content.contains("第二个会话已回复"))
+    });
+    assert_eq!(h_reopen.app.ai.sessions.len(), 2);
+
+    // Verify wire requests included `tools` and the `tool` role outputs from read_file & edit_file
+    let cap = captured.lock().expect("lock");
+    assert_eq!(cap.len(), 4);
+    assert!(cap[0]["tools"].as_array().is_some_and(|t| t.len() == 6));
+    assert!(
+        cap[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m["content"].as_str().is_some_and(|s| s.contains("version: \"1.0.0\"")))
+    );
+}
+
 
 
 

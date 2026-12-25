@@ -1,6 +1,7 @@
 //! Winc-style FloatSuite desktop workbench crate.
 
 pub mod actions;
+pub mod ai_tools;
 pub mod backend;
 pub mod clipboard;
 pub mod file_dialog;

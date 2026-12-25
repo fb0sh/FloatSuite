@@ -508,16 +508,17 @@ fn show_code_card(
         "code".to_owned()
     };
 
+    let line_count = code.lines().count().max(1);
     ui.column()
         .w_fill()
         .rounded(8)
         .bg(code_bg)
         .border(1, t.border)
         .children(|ui| {
-            // Slim code block header with language/plugin label + save/copy actions.
+            // Slim code block top header: file/language badge + line count.
             ui.row()
                 .w_fill()
-                .h(30)
+                .h(26)
                 .px(9)
                 .gap(6)
                 .items_center()
@@ -534,35 +535,10 @@ fn show_code_card(
                             .muted()
                             .truncate();
                     });
-                    if let Some(fname) = plugin_file
-                        && ui
-                            .button("保存插件")
-                            .icon(IconName::Plug)
-                            .small()
-                            .primary()
-                            .aria_label("保存 AI 插件")
-                            .tooltip(format_args!("保存到 .floatsuite/plugins/{fname} 并热重载"))
-                            .clicked()
-                    {
-                        *out_action = Some(MarkdownAction::SavePlugin {
-                            file_name: fname.to_owned(),
-                            source: code.to_owned(),
-                        });
-                    }
-                    with_chrome_icons(ui, |ui| {
-                        if ui
-                            .button("复制")
-                            .icon(IconName::Copy)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .aria_label("复制代码")
-                            .tooltip("复制代码块")
-                            .clicked()
-                        {
-                            *out_action = Some(MarkdownAction::CopyCode(code.to_owned()));
-                        }
-                    });
+                    ui.text(format_args!("{line_count} 行"))
+                        .text_size(10.5)
+                        .tabular_nums(true)
+                        .muted();
                 });
 
             // Highlighted code body using views::syntax Winc palette
@@ -605,6 +581,47 @@ fn show_code_card(
                 .line_height(17.5)
                 .selectable();
             });
+
+            // Bottom action footer bar: right where the user finishes reading the code.
+            ui.row()
+                .w_fill()
+                .h(32)
+                .px(9)
+                .gap(6)
+                .items_center()
+                .rounded(7)
+                .bg(header_bg)
+                .children(|ui| {
+                    ui.spacer();
+                    with_chrome_icons(ui, |ui| {
+                        if ui
+                            .button("复制")
+                            .icon(IconName::Copy)
+                            .small()
+                            .ghost()
+                            .aria_label("复制代码")
+                            .tooltip("复制代码块")
+                            .clicked()
+                        {
+                            *out_action = Some(MarkdownAction::CopyCode(code.to_owned()));
+                        }
+                    });
+                    if let Some(fname) = plugin_file
+                        && ui
+                            .button("保存插件")
+                            .icon(IconName::Plug)
+                            .small()
+                            .primary()
+                            .aria_label("保存 AI 插件")
+                            .tooltip(format_args!("保存到 .floatsuite/plugins/{fname} 并热重载"))
+                            .clicked()
+                    {
+                        *out_action = Some(MarkdownAction::SavePlugin {
+                            file_name: fname.to_owned(),
+                            source: code.to_owned(),
+                        });
+                    }
+                });
         });
 }
 

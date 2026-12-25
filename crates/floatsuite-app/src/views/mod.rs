@@ -502,6 +502,9 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             ai_sidebar::AiSidebarAction::Steer => app.steer_ai_message(),
             ai_sidebar::AiSidebarAction::SteerQueued(id) => app.steer_queued_ai_message(id),
             ai_sidebar::AiSidebarAction::RemoveQueued(id) => app.remove_queued_ai_message(id),
+            ai_sidebar::AiSidebarAction::NewSession => app.new_ai_session(),
+            ai_sidebar::AiSidebarAction::SelectSession(id) => app.select_ai_session(id),
+            ai_sidebar::AiSidebarAction::DeleteSession(id) => app.delete_ai_session(id),
             ai_sidebar::AiSidebarAction::SendStarter {
                 prompt,
                 attach_context,

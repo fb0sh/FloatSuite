@@ -9,8 +9,8 @@ use cpui::{Align, Color, IconName, LineCap, Path, Side, StrokeStyle, Ui};
 
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{
-    AiImageAttachment, AiQueuedPrompt, AiRole, FloatSuiteApp, MAX_AI_MESSAGE_IMAGES,
-    SettingsSection,
+    AiImageAttachment, AiQueuedPrompt, AiRole, AiToolCallStep, FloatSuiteApp,
+    MAX_AI_MESSAGE_IMAGES, SettingsSection,
 };
 use crate::views::markdown::{MarkdownAction, show_markdown};
 use crate::views::{
@@ -26,6 +26,9 @@ pub enum AiSidebarAction {
     Steer,
     SteerQueued(u64),
     RemoveQueued(u64),
+    NewSession,
+    SelectSession(i64),
+    DeleteSession(i64),
     SendStarter { prompt: String, attach_context: bool },
     Stop,
     Clear,
@@ -166,6 +169,8 @@ pub fn show_ai_panel(
     let sending = app.ai.sending;
     let pending_images = app.ai.pending_images.clone();
     let queued_prompts = app.ai.queued_prompts.clone();
+    let sessions = app.ai.sessions.clone();
+    let active_session_id = app.ai.active_session_id;
     let input_ready = !app.ai.input.trim().is_empty() || !pending_images.is_empty();
     let messages = app.ai.messages.clone();
     let last_error = app.ai.last_error.clone();
@@ -210,13 +215,51 @@ pub fn show_ai_panel(
                 .h(chrome.height)
                 .pl(12)
                 .pr(8)
-                .gap(6)
+                .gap(4)
                 .items_center()
                 .children(|ui| {
                     ui.icon(IconName::MessageSquare).size(14).text_color(t.accent);
                     ui.text("AI 助手").text_size(12.5);
                     ui.spacer();
                     with_chrome_icons(ui, |ui| {
+                        if has_workspace
+                            && ui
+                                .button("新建会话")
+                                .icon(IconName::Plus)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("新建 AI 会话")
+                                .tooltip("开启新会话（自动保留当前历史）")
+                                .clicked()
+                        {
+                            action = Some(AiSidebarAction::NewSession);
+                        }
+                        if has_workspace {
+                            let hist_trig = ui
+                                .button("历史会话")
+                                .icon(IconName::History)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("AI 历史会话")
+                                .tooltip(format_args!("历史会话 ({})", sessions.len()))
+                                .response();
+                            ui.popover(&hist_trig)
+                                .side(Side::Bottom)
+                                .align(Align::End)
+                                .children(|ui| {
+                                    ui.with_theme(t, |ui| {
+                                        show_sessions_popover(
+                                            ui,
+                                            &sessions,
+                                            active_session_id,
+                                            is_dark,
+                                            &mut action,
+                                        );
+                                    });
+                                });
+                        }
                         if ui
                             .button("清空 AI 对话")
                             .icon(IconName::Trash)
@@ -225,7 +268,7 @@ pub fn show_ai_panel(
                             .ghost()
                             .disabled(messages.is_empty() && !sending)
                             .aria_label("清空 AI 对话")
-                            .tooltip("新对话 / 清空记录")
+                            .tooltip("清空当前对话")
                             .clicked()
                         {
                             action = Some(AiSidebarAction::Clear);
@@ -530,6 +573,17 @@ pub fn show_ai_panel(
                                                     .selectable();
                                                 });
                                             }
+                                        }
+
+                                        // Workspace Agent tool calls executed in this turn
+                                        if !msg.tool_calls.is_empty() {
+                                            ui.column().w_fill().gap(4).children(|ui| {
+                                                for tc in &msg.tool_calls {
+                                                    ui.key(("ai_tc", msg.id, tc.id.as_str()), |ui| {
+                                                        show_tool_call_card(ui, tc, is_dark);
+                                                    });
+                                                }
+                                            });
                                         }
 
                                         // Markdown editorial body + syntax-highlighted code cards
@@ -1589,10 +1643,12 @@ fn show_pending_image_chip(
         .children(|ui| {
             if let Some(bmp) = img.bitmap.as_ref() {
                 ui.row()
+                    .w(34)
+                    .h(34)
                     .rounded(5)
                     .overflow_hidden()
                     .children(|ui| {
-                        ui.image(bmp).w(34).h(34);
+                        ui.image(bmp).w(34).h(34).alt("待发图片缩略图");
                     });
             } else {
                 ui.row()
@@ -1640,11 +1696,13 @@ fn show_sent_image_thumb(ui: &mut Ui<'_>, img: &AiImageAttachment, is_dark: bool
             (72.0, 56.0)
         };
         ui.row()
+            .w(w)
+            .h(h)
             .rounded(7)
             .overflow_hidden()
             .border(1, t.border)
             .children(|ui| {
-                ui.image(bmp).w(w).h(h);
+                ui.image(bmp).w(w).h(h).alt("消息图片缩略图");
             });
     } else {
         ui.row()
@@ -1662,6 +1720,175 @@ fn show_sent_image_thumb(ui: &mut Ui<'_>, img: &AiImageAttachment, is_dark: bool
                 ui.text(img.label.as_str()).text_size(11.0).truncate();
             });
     }
+}
+
+fn show_tool_call_card(ui: &mut Ui<'_>, tc: &AiToolCallStep, is_dark: bool) {
+    let t = ui.theme();
+    let card_bg = if !tc.done {
+        t.accent.alpha(if is_dark { 0.14 } else { 0.07 })
+    } else if tc.ok {
+        if is_dark {
+            Color::hex(0x1b222c)
+        } else {
+            Color::hex(0xf4f6fa)
+        }
+    } else {
+        t.danger.alpha(if is_dark { 0.16 } else { 0.08 })
+    };
+    let icon = match tc.name.as_str() {
+        "list_files" | "search_files" => IconName::Search,
+        "edit_file" | "write_file" => IconName::FileCode,
+        "get_active_context" => IconName::Zap,
+        _ => IconName::FileText,
+    };
+    ui.row()
+        .w_fill()
+        .px(8)
+        .py(5)
+        .gap(6)
+        .rounded(7)
+        .bg(card_bg)
+        .border(1, t.border)
+        .items_center()
+        .children(|ui| {
+            if !tc.done {
+                ui.spinner();
+            } else {
+                ui.icon(icon).size(12).text_color(if tc.ok {
+                    t.accent
+                } else {
+                    t.danger
+                });
+            }
+            ui.row().w_fill().min_w(0).children(|ui| {
+                ui.text(tc.summary.as_str())
+                    .text_size(11.0)
+                    .mono()
+                    .truncate();
+            });
+            if tc.done && !tc.output_preview.is_empty() {
+                ui.text(tc.output_preview.as_str())
+                    .text_size(10.5)
+                    .text_color(if tc.ok {
+                        t.muted_foreground
+                    } else {
+                        t.danger
+                    });
+            }
+        });
+}
+
+fn show_sessions_popover(
+    ui: &mut Ui<'_>,
+    sessions: &[floatsuite_core::plugin_data::AiSessionSummary],
+    active_session_id: Option<i64>,
+    is_dark: bool,
+    action: &mut Option<AiSidebarAction>,
+) {
+    let t = ui.theme();
+    ui.column().w(268).p(8).gap(6).children(|ui| {
+        ui.row().w_fill().gap(4).items_center().children(|ui| {
+            ui.text(format_args!("历史会话 ({})", sessions.len()))
+                .text_size(12.0);
+            ui.spacer();
+            if ui
+                .button("新会话")
+                .icon(IconName::Plus)
+                .small()
+                .ghost()
+                .aria_label("从历史弹窗新建会话")
+                .clicked()
+            {
+                *action = Some(AiSidebarAction::NewSession);
+                ui.close_popover();
+            }
+        });
+
+        if sessions.is_empty() {
+            ui.text("暂无历史会话，发送消息后会自动保存")
+                .text_size(11.0)
+                .muted()
+                .mx(4)
+                .my(6);
+        } else {
+            ui.scroll()
+                .w_fill()
+                .max_h(260)
+                .scrollbar_gutter()
+                .children(|ui| {
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        let active_bg = t.accent.alpha(if is_dark { 0.22 } else { 0.11 });
+                        for sess in sessions {
+                            let is_active = active_session_id == Some(sess.id);
+                            let sid = sess.id;
+                            ui.key(("ai-sess-item", sid), |ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .h(30)
+                                    .px(6)
+                                    .gap(4)
+                                    .rounded(6)
+                                    .items_center()
+                                    .when(is_active, |r| r.bg(active_bg))
+                                    .when(!is_active, |r| r.hover(|s| s.bg(t.muted)))
+                                    .children(|ui| {
+                                        let pick = ui
+                                            .row()
+                                            .w_fill()
+                                            .min_w(0)
+                                            .h_fill()
+                                            .gap(5)
+                                            .items_center()
+                                            .children_with_response(|ui| {
+                                                ui.text(if is_active { "✓" } else { " " })
+                                                    .text_size(11.0)
+                                                    .text_color(t.accent);
+                                                ui.row()
+                                                    .w_fill()
+                                                    .min_w(0)
+                                                    .overflow_hidden()
+                                                    .children(|ui| {
+                                                        ui.text(sess.title.as_str())
+                                                            .text_size(11.5)
+                                                            .when(is_active, |tx| {
+                                                                tx.text_color(t.accent)
+                                                            })
+                                                            .truncate();
+                                                    });
+                                                ui.text(format_args!("{} 条", sess.message_count))
+                                                    .text_size(10.0)
+                                                    .tabular_nums(true)
+                                                    .muted();
+                                            })
+                                            .1;
+                                        if pick.clicked() {
+                                            *action = Some(AiSidebarAction::SelectSession(sid));
+                                            ui.close_popover();
+                                        }
+                                        with_chrome_icons(ui, |ui| {
+                                            if ui
+                                                .button("删除会话")
+                                                .icon(IconName::Close)
+                                                .icon_only()
+                                                .small()
+                                                .ghost()
+                                                .aria_label(format_args!(
+                                                    "删除历史会话 {}",
+                                                    sess.title
+                                                ))
+                                                .tooltip("删除此历史会话")
+                                                .clicked()
+                                            {
+                                                *action = Some(AiSidebarAction::DeleteSession(sid));
+                                            }
+                                        });
+                                    });
+                            });
+                        }
+                    });
+                });
+        }
+    });
 }
 
 

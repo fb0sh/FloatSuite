@@ -32,7 +32,13 @@ pub const MAX_PLUGIN_SQL_VALUE_BYTES: usize = 256 * 1024;
 /// Hard execution timeout for a single plugin SQL statement (guards against recursive CTE DoS).
 pub const PLUGIN_SQL_TIMEOUT: Duration = Duration::from_millis(500);
 /// Reserved system table names in `data.db` / `global-data.db` inaccessible to plugin SQL.
-const RESERVED_SYSTEM_TABLES: &[&str] = &["plugin_kv", "plugin_records", "plugin_tables"];
+const RESERVED_SYSTEM_TABLES: &[&str] = &[
+    "plugin_kv",
+    "plugin_records",
+    "plugin_tables",
+    "ai_sessions",
+    "ai_messages",
+];
 /// Maximum identifier length for plugin tables, indexes, and columns.
 const MAX_SQL_IDENT_LEN: usize = 64;
 
@@ -70,6 +76,31 @@ CREATE TABLE IF NOT EXISTS plugin_tables (
     plugin_id  TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ai_sessions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    title       TEXT NOT NULL DEFAULT '新会话',
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_messages (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id    INTEGER NOT NULL,
+    seq           INTEGER NOT NULL,
+    role          TEXT NOT NULL,
+    content       TEXT NOT NULL DEFAULT '',
+    reasoning     TEXT NOT NULL DEFAULT '',
+    thinking_secs REAL,
+    context_label TEXT,
+    wire_content  TEXT NOT NULL DEFAULT '',
+    images_json   TEXT NOT NULL DEFAULT '[]',
+    tools_json    TEXT NOT NULL DEFAULT '[]',
+    interrupted   INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_ai_messages_session_seq
+    ON ai_messages (session_id, seq ASC);
 
 CREATE INDEX IF NOT EXISTS idx_plugin_records_plugin_id
     ON plugin_records (plugin_id, id DESC);
@@ -186,6 +217,56 @@ pub enum PluginSqlParams {
 
 /// One row returned from [`PluginDataStore::query_plugin_sql`] as `(column_name, value)` pairs.
 pub type PluginSqlRow = Vec<(String, PluginSqlValue)>;
+
+/// Metadata summary for one persisted AI assistant conversation session in `data.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiSessionSummary {
+    pub id: i64,
+    pub title: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub message_count: u64,
+}
+
+/// Serializable image attachment stored inside `ai_messages.images_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedAiImage {
+    pub id: u64,
+    pub label: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: usize,
+    pub data_url: String,
+}
+
+/// Serializable tool-call step stored inside `ai_messages.tools_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedAiToolCall {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub output_preview: String,
+    pub ok: bool,
+    pub done: bool,
+}
+
+/// Persisted AI chat message row in `ai_messages`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedAiMessage {
+    pub role: String,
+    pub content: String,
+    pub reasoning: String,
+    pub thinking_secs: Option<f32>,
+    pub context_label: Option<String>,
+    pub wire_content: String,
+    #[serde(default)]
+    pub images: Vec<PersistedAiImage>,
+    #[serde(default)]
+    pub tool_calls: Vec<PersistedAiToolCall>,
+    #[serde(default)]
+    pub interrupted: bool,
+}
 
 /// Sort order for `plugin_records` queries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -910,6 +991,170 @@ impl PluginDataStore {
             changes: changes as u64,
             last_insert_rowid,
         })
+    }
+
+    /// Lists persisted AI chat sessions ordered by most recently updated first.
+    pub fn list_ai_sessions(&self, limit: usize) -> Result<Vec<AiSessionSummary>, PluginDataError> {
+        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let cap = limit.clamp(1, 200) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.title, s.created_at, s.updated_at,
+                    (SELECT COUNT(*) FROM ai_messages m WHERE m.session_id = s.id) AS msg_cnt
+             FROM ai_sessions s
+             ORDER BY s.updated_at DESC, s.id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![cap], |r| {
+            let cnt: i64 = r.get(4)?;
+            Ok(AiSessionSummary {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                created_at: r.get(2)?,
+                updated_at: r.get(3)?,
+                message_count: cnt.max(0) as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Creates a new AI chat session row and returns its summary.
+    pub fn create_ai_session(&self, title: &str) -> Result<AiSessionSummary, PluginDataError> {
+        let now = now_epoch_ms();
+        let trimmed = title.trim();
+        let title = if trimmed.is_empty() { "新会话" } else { trimmed };
+        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO ai_sessions (title, created_at, updated_at) VALUES (?1, ?2, ?3)",
+            params![title, now, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(AiSessionSummary {
+            id,
+            title: title.to_owned(),
+            created_at: now,
+            updated_at: now,
+            message_count: 0,
+        })
+    }
+
+    /// Atomically replaces all messages belonging to `session_id` and bumps its `updated_at`
+    /// timestamp (optionally updating its title).
+    pub fn save_ai_session_messages(
+        &self,
+        session_id: i64,
+        title: Option<&str>,
+        messages: &[PersistedAiMessage],
+    ) -> Result<(), PluginDataError> {
+        let now = now_epoch_ms();
+        let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let max_existing: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(updated_at), 0) FROM ai_sessions",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let bumped = now.max(max_existing.saturating_add(1));
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            tx.execute(
+                "UPDATE ai_sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                params![t, bumped, session_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE ai_sessions SET updated_at = ?1 WHERE id = ?2",
+                params![bumped, session_id],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM ai_messages WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO ai_messages
+                 (session_id, seq, role, content, reasoning, thinking_secs, context_label,
+                  wire_content, images_json, tools_json, interrupted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for (seq, m) in messages.iter().enumerate() {
+                let images_json = serde_json::to_string(&m.images)?;
+                let tools_json = serde_json::to_string(&m.tool_calls)?;
+                stmt.execute(params![
+                    session_id,
+                    seq as i64,
+                    m.role,
+                    m.content,
+                    m.reasoning,
+                    m.thinking_secs.map(f64::from),
+                    m.context_label,
+                    m.wire_content,
+                    images_json,
+                    tools_json,
+                    if m.interrupted { 1i64 } else { 0i64 },
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads all persisted messages for `session_id` in chronological order.
+    pub fn load_ai_session_messages(
+        &self,
+        session_id: i64,
+    ) -> Result<Vec<PersistedAiMessage>, PluginDataError> {
+        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT role, content, reasoning, thinking_secs, context_label,
+                    wire_content, images_json, tools_json, interrupted
+             FROM ai_messages
+             WHERE session_id = ?1
+             ORDER BY seq ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            let thinking_secs: Option<f64> = r.get(3)?;
+            let images_raw: String = r.get(6)?;
+            let tools_raw: String = r.get(7)?;
+            let interrupted: i64 = r.get(8)?;
+            Ok(PersistedAiMessage {
+                role: r.get(0)?,
+                content: r.get(1)?,
+                reasoning: r.get(2)?,
+                thinking_secs: thinking_secs.map(|v| v as f32),
+                context_label: r.get(4)?,
+                wire_content: r.get(5)?,
+                images: serde_json::from_str(&images_raw).unwrap_or_default(),
+                tool_calls: serde_json::from_str(&tools_raw).unwrap_or_default(),
+                interrupted: interrupted != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Deletes an AI chat session and all of its messages.
+    pub fn delete_ai_session(&self, session_id: i64) -> Result<bool, PluginDataError> {
+        let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM ai_messages WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        let changed = tx.execute(
+            "DELETE FROM ai_sessions WHERE id = ?1",
+            params![session_id],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
     /// Executes a single read-only `SELECT` query against custom `plugin_*` tables (read-shared
@@ -2050,5 +2295,88 @@ mod tests {
                 .expect("list after drop")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn ai_sessions_and_messages_persist_and_are_blocked_from_plugin_sql() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join(".floatsuite/data.db");
+        let store = PluginDataStore::open(&db_path).expect("open");
+
+        let s1 = store.create_ai_session("排查 Shiro 插件").expect("create s1");
+        let s2 = store.create_ai_session("新会话").expect("create s2");
+        assert!(s2.id > s1.id);
+
+        store
+            .save_ai_session_messages(
+                s1.id,
+                Some("排查 Shiro 插件"),
+                &[
+                    PersistedAiMessage {
+                        role: "user".to_owned(),
+                        content: "帮我改一下 shiro 插件".to_owned(),
+                        reasoning: String::new(),
+                        thinking_secs: None,
+                        context_label: Some("GET target/login".to_owned()),
+                        wire_content: "帮我改一下 shiro 插件".to_owned(),
+                        images: vec![PersistedAiImage {
+                            id: 1,
+                            label: "shot.png".to_owned(),
+                            mime: "image/png".to_owned(),
+                            width: 100,
+                            height: 50,
+                            size_bytes: 120,
+                            data_url: "data:image/png;base64,AAAA".to_owned(),
+                        }],
+                        tool_calls: Vec::new(),
+                        interrupted: false,
+                    },
+                    PersistedAiMessage {
+                        role: "assistant".to_owned(),
+                        content: "已修改完成".to_owned(),
+                        reasoning: "先读取文件".to_owned(),
+                        thinking_secs: Some(1.5),
+                        context_label: None,
+                        wire_content: String::new(),
+                        images: Vec::new(),
+                        tool_calls: vec![PersistedAiToolCall {
+                            id: "call_1".to_owned(),
+                            name: "edit_file".to_owned(),
+                            summary: "edit_file .floatsuite/plugins/shiro.plugin".to_owned(),
+                            output_preview: "ok".to_owned(),
+                            ok: true,
+                            done: true,
+                        }],
+                        interrupted: false,
+                    },
+                ],
+            )
+            .expect("save s1");
+
+        let sessions = store.list_ai_sessions(20).expect("list");
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].id, s1.id); // s1 updated most recently
+        assert_eq!(sessions[0].message_count, 2);
+
+        let loaded = store.load_ai_session_messages(s1.id).expect("load s1");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].images[0].label, "shot.png");
+        assert_eq!(loaded[1].tool_calls[0].name, "edit_file");
+
+        // Plugins cannot read ai_sessions or ai_messages via fs.db.query
+        assert!(
+            store
+                .query_plugin_sql("SELECT * FROM ai_sessions", &PluginSqlParams::None)
+                .is_err()
+        );
+        assert!(
+            store
+                .query_plugin_sql("SELECT * FROM ai_messages", &PluginSqlParams::None)
+                .is_err()
+        );
+
+        assert!(store.delete_ai_session(s1.id).expect("delete s1"));
+        assert!(store.load_ai_session_messages(s1.id).expect("load after del").is_empty());
+        assert_eq!(store.list_ai_sessions(20).expect("list after del").len(), 1);
     }
 }

@@ -1,7 +1,7 @@
 //! Non-blocking bridge owning the Tokio runtime, proxy handle, CA authority,
 //! `HistoryStore`, and background dispatchers for History, Repeater, and Terminal.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,7 +11,7 @@ use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use floatsuite_core::ca::{CA_CERT_FILENAME, CaAuthority};
 use floatsuite_core::http_wire::{TargetEndpoint, decompress_body};
-use floatsuite_core::plugin_data::PluginDataStore;
+use floatsuite_core::plugin_data::{AiSessionSummary, PersistedAiMessage, PluginDataStore};
 use floatsuite_core::repeater::{
     RepeaterError, RepeaterOutcome, SendOptions, send_raw_request, send_raw_request_streaming,
 };
@@ -34,6 +34,8 @@ use floatsuite_proxy::{
 use floatsuite_terminal::{TerminalConfig, TerminalSession};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
+
+use crate::ai_tools::{self, AiWorkspaceContext};
 
 /// Endpoint credentials + model parameters for one AI chat completion call
 /// (`.floatsuite/config/ai.toml`).
@@ -101,6 +103,35 @@ pub enum BackendEvent {
         request_id: u64,
         content: String,
         reasoning: String,
+    },
+    /// Live start/completion event for one workspace tool call inside an AI agent turn.
+    AiToolCallEvent {
+        request_id: u64,
+        call_id: String,
+        name: String,
+        summary: String,
+        output_preview: String,
+        ok: bool,
+        done: bool,
+    },
+    /// Emitted when an AI tool (`edit_file` / `write_file`) mutates workspace files on disk.
+    AiWorkspaceMutated {
+        paths: Vec<PathBuf>,
+    },
+    /// Persisted AI session list loaded (with optional newest session messages for auto-resume).
+    AiSessionsLoaded {
+        sessions: Vec<AiSessionSummary>,
+        auto_select: Option<(i64, Vec<PersistedAiMessage>)>,
+    },
+    /// Messages loaded for one selected historical AI session.
+    AiSessionMessagesLoaded {
+        session_id: i64,
+        messages: Vec<PersistedAiMessage>,
+    },
+    /// Persisted AI session save completed on the background pool.
+    AiSessionSaved {
+        session_id: i64,
+        sessions: Vec<AiSessionSummary>,
     },
     /// Token usage metadata reported by the AI endpoint for the active chat completion.
     AiChatUsage {
@@ -500,10 +531,35 @@ fn extract_usage_tokens(json: &serde_json::Value) -> Option<u64> {
     (sum > 0).then_some(sum)
 }
 
-/// Parses one SSE `data: ...` line from an OpenAI-compatible streaming response.
-/// Returns `Ok(None)` for `[DONE]` or empty keepalive chunks, `Ok(Some((content, reasoning, usage)))`
-/// for token/usage frames, or `Err(msg)` for embedded API error objects.
-fn parse_sse_data_line(line: &str) -> Result<Option<(String, String, Option<u64>)>, String> {
+/// Incremental tool-call fragment parsed from one OpenAI SSE `delta.tool_calls[]` item.
+#[derive(Debug, Clone, Default)]
+struct SseToolCallDelta {
+    index: usize,
+    id: Option<String>,
+    name: Option<String>,
+    arguments_chunk: String,
+}
+
+/// Complete reassembled OpenAI tool call ready for execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AiToolCallRequest {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// Parsed fields from one OpenAI SSE `data: ...` frame.
+#[derive(Debug, Default)]
+struct SseParsedFrame {
+    content: String,
+    reasoning: String,
+    usage: Option<u64>,
+    tool_calls: Vec<SseToolCallDelta>,
+}
+
+/// Parses one SSE `data: ...` line from an OpenAI-compatible streaming response, including
+/// incremental `delta.tool_calls` fragments.
+fn parse_sse_event_line(line: &str) -> Result<Option<SseParsedFrame>, String> {
     let trimmed = line.trim();
     let Some(payload) = trimmed.strip_prefix("data:") else {
         return Ok(None);
@@ -537,15 +593,112 @@ fn parse_sse_data_line(line: &str) -> Result<Option<(String, String, Option<u64>
         .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
         .map(extract_text_from_value)
         .unwrap_or_default();
-    if content.is_empty() && reasoning.is_empty() && usage.is_none() {
+    let mut tool_calls = Vec::new();
+    if let Some(arr) = delta
+        .and_then(|d| d.get("tool_calls"))
+        .and_then(|v| v.as_array())
+    {
+        for (fallback_idx, item) in arr.iter().enumerate() {
+            let index = item
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(fallback_idx);
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let func = item.get("function");
+            let name = func
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let arguments_chunk = func
+                .and_then(|f| f.get("arguments"))
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other if !other.is_null() => other.to_string(),
+                    _ => String::new(),
+                })
+                .unwrap_or_default();
+            if id.is_some() || name.is_some() || !arguments_chunk.is_empty() {
+                tool_calls.push(SseToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments_chunk,
+                });
+            }
+        }
+    }
+    if content.is_empty() && reasoning.is_empty() && usage.is_none() && tool_calls.is_empty() {
         Ok(None)
     } else {
-        Ok(Some((content, reasoning, usage)))
+        Ok(Some(SseParsedFrame {
+            content,
+            reasoning,
+            usage,
+            tool_calls,
+        }))
     }
 }
 
-/// Parses a non-streaming OpenAI-compatible JSON completion body into `(content, reasoning, usage)`.
-fn parse_non_streaming_chat_json(text: &str) -> Result<(String, String, Option<u64>), String> {
+/// Legacy helper kept for existing unit tests.
+#[cfg(test)]
+fn parse_sse_data_line(line: &str) -> Result<Option<(String, String, Option<u64>)>, String> {
+    Ok(parse_sse_event_line(line)?.map(|f| (f.content, f.reasoning, f.usage)))
+}
+
+fn merge_tool_call_deltas(
+    acc: &mut BTreeMap<usize, AiToolCallRequest>,
+    deltas: Vec<SseToolCallDelta>,
+) {
+    for d in deltas {
+        let entry = acc.entry(d.index).or_default();
+        if let Some(id) = d.id {
+            entry.id = id;
+        }
+        if let Some(name) = d.name {
+            entry.name.push_str(&name);
+        }
+        if !d.arguments_chunk.is_empty() {
+            entry.arguments.push_str(&d.arguments_chunk);
+        }
+    }
+}
+
+fn finalize_tool_calls(acc: BTreeMap<usize, AiToolCallRequest>) -> Vec<AiToolCallRequest> {
+    acc.into_iter()
+        .enumerate()
+        .filter_map(|(pos, (_, mut call))| {
+            if call.name.trim().is_empty() {
+                return None;
+            }
+            if call.id.trim().is_empty() {
+                call.id = format!("call_{}", pos + 1);
+            }
+            if call.arguments.trim().is_empty() {
+                call.arguments = "{}".to_owned();
+            }
+            Some(call)
+        })
+        .collect()
+}
+
+/// Outcome of a single OpenAI chat completions round (streaming or non-streaming).
+#[derive(Debug, Default)]
+struct AiSingleRoundOutcome {
+    content: String,
+    tool_calls: Vec<AiToolCallRequest>,
+}
+
+/// Parses a non-streaming OpenAI-compatible JSON completion body into
+/// `(content, reasoning, usage, tool_calls)`.
+fn parse_non_streaming_chat_round(
+    text: &str,
+) -> Result<(String, String, Option<u64>, Vec<AiToolCallRequest>), String> {
     let json: serde_json::Value = serde_json::from_str(text).map_err(|err| {
         format!(
             "解析 AI 响应 JSON 失败: {err}; 响应: {}",
@@ -573,10 +726,55 @@ fn parse_non_streaming_chat_json(text: &str) -> Result<(String, String, Option<u
         .or_else(|| msg.get("reasoning"))
         .map(extract_text_from_value)
         .unwrap_or_default();
-    if content.trim().is_empty() && reasoning.trim().is_empty() {
+    let mut tool_calls = Vec::new();
+    if let Some(arr) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+        for (idx, item) in arr.iter().enumerate() {
+            let func = item.get("function");
+            let name = func
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if name.is_empty() {
+                continue;
+            }
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("call_{}", idx + 1));
+            let arguments = func
+                .and_then(|f| f.get("arguments"))
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other if !other.is_null() => other.to_string(),
+                    _ => "{}".to_owned(),
+                })
+                .unwrap_or_else(|| "{}".to_owned());
+            tool_calls.push(AiToolCallRequest {
+                id,
+                name,
+                arguments,
+            });
+        }
+    }
+    if content.trim().is_empty() && reasoning.trim().is_empty() && tool_calls.is_empty() {
         return Err("AI 返回了空回复".to_owned());
     }
-    Ok((content.trim().to_owned(), reasoning.trim().to_owned(), usage))
+    Ok((
+        content.trim().to_owned(),
+        reasoning.trim().to_owned(),
+        usage,
+        tool_calls,
+    ))
+}
+
+/// Legacy helper kept for existing unit tests.
+#[cfg(test)]
+fn parse_non_streaming_chat_json(text: &str) -> Result<(String, String, Option<u64>), String> {
+    let (c, r, u, _) = parse_non_streaming_chat_round(text)?;
+    Ok((c, r, u))
 }
 
 /// One base64 data-URL image attached to an outgoing AI chat message.
@@ -623,26 +821,39 @@ impl AiWireMessage {
     }
 }
 
-async fn send_ai_chat_stream_async<F, U>(
+const MAX_AI_TOOL_ROUNDS: usize = 12;
+
+fn looks_like_tools_unsupported_400(status: u16, detail: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("tool") || lower.contains("function")
+}
+
+async fn send_ai_chat_round_async<F, U>(
     cfg: &AiChatConfig,
-    messages: &[AiWireMessage],
+    message_values: &[serde_json::Value],
+    include_tools: bool,
     cancel_rx: watch::Receiver<bool>,
-    mut on_delta: F,
-    mut on_usage: U,
-) -> Result<(), (bool, String)>
+    on_delta: &mut F,
+    on_usage: &mut U,
+) -> Result<AiSingleRoundOutcome, (bool, Option<u16>, String)>
 where
     F: FnMut(String, String),
     U: FnMut(u64),
 {
     let (target, endpoint, host_header) =
-        parse_ai_endpoint(&cfg.base_url).map_err(|e| (false, e))?;
-    let message_values: Vec<serde_json::Value> =
-        messages.iter().map(AiWireMessage::to_json).collect();
+        parse_ai_endpoint(&cfg.base_url).map_err(|e| (false, None, e))?;
     let mut payload = serde_json::json!({
         "model": if cfg.model.trim().is_empty() { "gpt-4.1-mini" } else { cfg.model.trim() },
         "messages": message_values,
         "stream": true,
     });
+    if include_tools {
+        payload["tools"] = ai_tools::tool_definitions_json();
+        payload["tool_choice"] = serde_json::json!("auto");
+    }
     if cfg.max_tokens > 0 {
         payload["max_tokens"] = serde_json::json!(cfg.max_tokens);
     }
@@ -651,7 +862,7 @@ where
         payload["reasoning_effort"] = serde_json::json!(effort);
     }
     let body = serde_json::to_string(&payload)
-        .map_err(|err| (false, format!("序列化 AI 请求失败: {err}")))?;
+        .map_err(|err| (false, None, format!("序列化 AI 请求失败: {err}")))?;
 
     let mut raw = format!(
         "POST {endpoint} HTTP/1.1\r\nHost: {host_header}\r\nAccept: text/event-stream, application/json\r\nContent-Type: application/json\r\nConnection: close\r\n"
@@ -667,6 +878,8 @@ where
     let mut is_sse_mode = false;
     let mut saw_any_delta = false;
     let mut stream_err: Option<String> = None;
+    let mut round_content = String::new();
+    let mut tool_acc: BTreeMap<usize, AiToolCallRequest> = BTreeMap::new();
 
     let header = send_raw_request_streaming(
         &target,
@@ -684,14 +897,19 @@ where
             if (200..300).contains(&hdr.status_code) && ct_is_sse && hdr.content_encoding.is_none() {
                 is_sse_mode = true;
                 for line in decoder.push_bytes(chunk) {
-                    match parse_sse_data_line(&line) {
-                        Ok(Some((c, r, u))) => {
-                            if let Some(total) = u {
+                    match parse_sse_event_line(&line) {
+                        Ok(Some(frame)) => {
+                            if let Some(total) = frame.usage {
                                 on_usage(total);
                             }
-                            if !c.is_empty() || !r.is_empty() {
+                            if !frame.tool_calls.is_empty() {
                                 saw_any_delta = true;
-                                on_delta(c, r);
+                                merge_tool_call_deltas(&mut tool_acc, frame.tool_calls);
+                            }
+                            if !frame.content.is_empty() || !frame.reasoning.is_empty() {
+                                saw_any_delta = true;
+                                round_content.push_str(&frame.content);
+                                on_delta(frame.content, frame.reasoning);
                             }
                         }
                         Ok(None) => {}
@@ -709,12 +927,12 @@ where
     )
     .await
     .map_err(|err| match err {
-        RepeaterError::Cancelled => (true, String::new()),
-        other => (false, format!("AI 请求失败: {other}")),
+        RepeaterError::Cancelled => (true, None, String::new()),
+        other => (false, None, format!("AI 请求失败: {other}")),
     })?;
 
     if let Some(err) = stream_err {
-        return Err((false, err));
+        return Err((false, None, err));
     }
 
     if !(200..300).contains(&header.status_code) {
@@ -725,36 +943,43 @@ where
             buffered_non_sse
         };
         let text = String::from_utf8_lossy(&decoded);
+        let detail = json_error_detail(&text).trim().to_owned();
         return Err((
             false,
-            format!(
-                "AI 接口返回 HTTP {}: {}",
-                header.status_code,
-                json_error_detail(&text).trim()
-            ),
+            Some(header.status_code),
+            format!("AI 接口返回 HTTP {}: {detail}", header.status_code),
         ));
     }
 
     if is_sse_mode {
         if let Some(last_line) = decoder.finish() {
-            match parse_sse_data_line(&last_line) {
-                Ok(Some((c, r, u))) => {
-                    if let Some(total) = u {
+            match parse_sse_event_line(&last_line) {
+                Ok(Some(frame)) => {
+                    if let Some(total) = frame.usage {
                         on_usage(total);
                     }
-                    if !c.is_empty() || !r.is_empty() {
+                    if !frame.tool_calls.is_empty() {
                         saw_any_delta = true;
-                        on_delta(c, r);
+                        merge_tool_call_deltas(&mut tool_acc, frame.tool_calls);
+                    }
+                    if !frame.content.is_empty() || !frame.reasoning.is_empty() {
+                        saw_any_delta = true;
+                        round_content.push_str(&frame.content);
+                        on_delta(frame.content, frame.reasoning);
                     }
                 }
                 Ok(None) => {}
-                Err(err) => return Err((false, err)),
+                Err(err) => return Err((false, None, err)),
             }
         }
-        if !saw_any_delta {
-            return Err((false, "AI 流式接口未返回有效内容".to_owned()));
+        let tool_calls = finalize_tool_calls(tool_acc);
+        if !saw_any_delta && tool_calls.is_empty() {
+            return Err((false, None, "AI 流式接口未返回有效内容".to_owned()));
         }
-        return Ok(());
+        return Ok(AiSingleRoundOutcome {
+            content: round_content,
+            tool_calls,
+        });
     }
 
     // Fallback: upstream ignored `"stream": true` and returned a plain JSON body (or compressed SSE).
@@ -768,30 +993,196 @@ where
     if text.trim_start().starts_with("data:") {
         let mut any = false;
         for line in text.lines() {
-            match parse_sse_data_line(line) {
-                Ok(Some((c, r, u))) => {
-                    if let Some(total) = u {
+            match parse_sse_event_line(line) {
+                Ok(Some(frame)) => {
+                    if let Some(total) = frame.usage {
                         on_usage(total);
                     }
-                    if !c.is_empty() || !r.is_empty() {
+                    if !frame.tool_calls.is_empty() {
                         any = true;
-                        on_delta(c, r);
+                        merge_tool_call_deltas(&mut tool_acc, frame.tool_calls);
+                    }
+                    if !frame.content.is_empty() || !frame.reasoning.is_empty() {
+                        any = true;
+                        round_content.push_str(&frame.content);
+                        on_delta(frame.content, frame.reasoning);
                     }
                 }
                 Ok(None) => {}
-                Err(err) => return Err((false, err)),
+                Err(err) => return Err((false, None, err)),
             }
         }
-        if any {
-            return Ok(());
+        let tool_calls = finalize_tool_calls(tool_acc);
+        if any || !tool_calls.is_empty() {
+            return Ok(AiSingleRoundOutcome {
+                content: round_content,
+                tool_calls,
+            });
         }
     }
-    let (content, reasoning, usage) =
-        parse_non_streaming_chat_json(&text).map_err(|err| (false, err))?;
+    let (content, reasoning, usage, tool_calls) =
+        parse_non_streaming_chat_round(&text).map_err(|err| (false, None, err))?;
     if let Some(total) = usage {
         on_usage(total);
     }
-    on_delta(content, reasoning);
+    if !content.is_empty() || !reasoning.is_empty() {
+        on_delta(content.clone(), reasoning);
+    }
+    Ok(AiSingleRoundOutcome {
+        content,
+        tool_calls,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_ai_chat_agent_loop_async<F, U, T, M>(
+    cfg: &AiChatConfig,
+    messages: &[AiWireMessage],
+    workspace_ctx: Option<AiWorkspaceContext>,
+    cancel_rx: watch::Receiver<bool>,
+    mut on_delta: F,
+    mut on_usage: U,
+    mut on_tool: T,
+    mut on_mutated: M,
+) -> Result<(), (bool, String)>
+where
+    F: FnMut(String, String),
+    U: FnMut(u64),
+    T: FnMut(String, String, String, String, bool, bool),
+    M: FnMut(PathBuf),
+{
+    let mut wire_messages: Vec<serde_json::Value> =
+        messages.iter().map(AiWireMessage::to_json).collect();
+    let mut tools_enabled = workspace_ctx.is_some();
+    let mut emitted_content_before = false;
+
+    for round in 0..MAX_AI_TOOL_ROUNDS {
+        if *cancel_rx.borrow() {
+            return Err((true, String::new()));
+        }
+        let mut need_separator = emitted_content_before;
+        let mut wrapped_delta = |content: String, reasoning: String| {
+            let out_content = if !content.is_empty() && need_separator {
+                need_separator = false;
+                format!("\n\n{content}")
+            } else {
+                content
+            };
+            if !out_content.is_empty() {
+                emitted_content_before = true;
+            }
+            on_delta(out_content, reasoning);
+        };
+
+        let round_res = send_ai_chat_round_async(
+            cfg,
+            &wire_messages,
+            tools_enabled,
+            cancel_rx.clone(),
+            &mut wrapped_delta,
+            &mut on_usage,
+        )
+        .await;
+
+        let outcome = match round_res {
+            Ok(o) => o,
+            Err((true, _, _)) => return Err((true, String::new())),
+            Err((false, Some(status), msg))
+                if round == 0 && tools_enabled && looks_like_tools_unsupported_400(status, &msg) =>
+            {
+                tools_enabled = false;
+                send_ai_chat_round_async(
+                    cfg,
+                    &wire_messages,
+                    false,
+                    cancel_rx.clone(),
+                    &mut wrapped_delta,
+                    &mut on_usage,
+                )
+                .await
+                .map_err(|(c, _, e)| (c, e))?
+            }
+            Err((false, _, msg)) => return Err((false, msg)),
+        };
+
+        if outcome.tool_calls.is_empty() {
+            return Ok(());
+        }
+        let Some(ws_ctx) = workspace_ctx.as_ref() else {
+            return Ok(());
+        };
+
+        // Append assistant tool-call turn to conversation history for the next round.
+        let tc_json: Vec<serde_json::Value> = outcome
+            .tool_calls
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "id": c.id,
+                    "type": "function",
+                    "function": {
+                        "name": c.name,
+                        "arguments": c.arguments,
+                    }
+                })
+            })
+            .collect();
+        wire_messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": if outcome.content.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(outcome.content.clone())
+            },
+            "tool_calls": tc_json,
+        }));
+
+        for call in outcome.tool_calls {
+            if *cancel_rx.borrow() {
+                return Err((true, String::new()));
+            }
+            let summary = ai_tools::summarize_tool_call(&call.name, &call.arguments);
+            on_tool(
+                call.id.clone(),
+                call.name.clone(),
+                summary.clone(),
+                String::new(),
+                true,
+                false,
+            );
+            let ctx_clone = ws_ctx.clone();
+            let name_clone = call.name.clone();
+            let args_clone = call.arguments.clone();
+            let tool_out = tokio::task::spawn_blocking(move || {
+                ai_tools::execute_tool(&ctx_clone, &name_clone, &args_clone)
+            })
+            .await
+            .unwrap_or_else(|e| ai_tools::AiToolOutcome {
+                ok: false,
+                summary: summary.clone(),
+                output_preview: format!("工具执行异常: {e}"),
+                tool_result: format!("Error: tool execution panicked: {e}"),
+                mutated_path: None,
+            });
+            if let Some(mutated) = tool_out.mutated_path {
+                on_mutated(mutated);
+            }
+            on_tool(
+                call.id.clone(),
+                call.name.clone(),
+                tool_out.summary,
+                tool_out.output_preview,
+                tool_out.ok,
+                true,
+            );
+            wire_messages.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": tool_out.tool_result,
+            }));
+        }
+    }
+
     Ok(())
 }
 
@@ -1323,6 +1714,7 @@ pub struct BackendBridge {
     waker: Arc<Mutex<Option<Waker>>>,
     ca: Option<Arc<CaAuthority>>,
     history_store: Option<Arc<HistoryStore>>,
+    workspace_data_store: Option<Arc<PluginDataStore>>,
     proxy_handle: Option<ProxyHandle>,
     proxy_intercept: Option<InterceptController>,
     desired_intercept: bool,
@@ -1389,6 +1781,7 @@ impl BackendBridge {
             waker,
             ca: None,
             history_store: None,
+            workspace_data_store: None,
             proxy_handle: None,
             proxy_intercept: None,
             desired_intercept: false,
@@ -1679,10 +2072,15 @@ impl BackendBridge {
     ///
     /// Opens the new database before tearing down the previous workspace so a failure
     /// preserves the currently active workspace store and proxy state.
-    /// Sends an OpenAI-compatible Chat Completions request (SSE streaming with JSON fallback) on
-    /// the Tokio runtime, streaming token deltas via [`BackendEvent::AiChatDelta`] and completion
-    /// via [`BackendEvent::AiChatFinished`].
-    pub fn send_ai_chat(&self, request_id: u64, cfg: AiChatConfig, messages: Vec<AiWireMessage>) {
+    /// Sends an OpenAI-compatible Chat Completions request (SSE streaming with JSON fallback and
+    /// optional multi-round workspace tool calling) on the Tokio runtime.
+    pub fn send_ai_chat(
+        &self,
+        request_id: u64,
+        cfg: AiChatConfig,
+        messages: Vec<AiWireMessage>,
+        workspace_ctx: Option<AiWorkspaceContext>,
+    ) {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
             let mut guard = self
@@ -1700,9 +2098,14 @@ impl BackendBridge {
             let delta_wake = Arc::clone(&wake);
             let usage_tx = event_tx.clone();
             let usage_wake = Arc::clone(&wake);
-            let outcome = send_ai_chat_stream_async(
+            let tool_tx = event_tx.clone();
+            let tool_wake = Arc::clone(&wake);
+            let mut_tx = event_tx.clone();
+            let mut_wake = Arc::clone(&wake);
+            let outcome = send_ai_chat_agent_loop_async(
                 &cfg,
                 &messages,
+                workspace_ctx,
                 cancel_rx,
                 move |content, reasoning| {
                     let _ = delta_tx.send(RawBackendEvent::Other(BackendEvent::AiChatDelta {
@@ -1719,6 +2122,24 @@ impl BackendBridge {
                     }));
                     usage_wake();
                 },
+                move |call_id, name, summary, output_preview, ok, done| {
+                    let _ = tool_tx.send(RawBackendEvent::Other(BackendEvent::AiToolCallEvent {
+                        request_id,
+                        call_id,
+                        name,
+                        summary,
+                        output_preview,
+                        ok,
+                        done,
+                    }));
+                    tool_wake();
+                },
+                move |path| {
+                    let _ = mut_tx.send(RawBackendEvent::Other(BackendEvent::AiWorkspaceMutated {
+                        paths: vec![path],
+                    }));
+                    mut_wake();
+                },
             )
             .await;
             let (cancelled, result) = match outcome {
@@ -1732,6 +2153,114 @@ impl BackendBridge {
                 result,
             }));
             wake();
+        });
+    }
+
+    /// Loads persisted AI session summaries for the current workspace on the background pool,
+    /// optionally hydrating the newest session's messages for automatic resume.
+    pub fn load_ai_sessions(&self, auto_select_latest: bool) {
+        let Some(store) = self.workspace_data_store.clone() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let Ok(sessions) = store.list_ai_sessions(50) else {
+                return;
+            };
+            let auto_select = if auto_select_latest {
+                sessions.first().and_then(|s| {
+                    store
+                        .load_ai_session_messages(s.id)
+                        .ok()
+                        .map(|msgs| (s.id, msgs))
+                })
+            } else {
+                None
+            };
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionsLoaded {
+                sessions,
+                auto_select,
+            }));
+            wake();
+        });
+    }
+
+    /// Loads all persisted messages for a specific historical AI session on the background pool.
+    pub fn load_ai_session_messages(&self, session_id: i64) {
+        let Some(store) = self.workspace_data_store.clone() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            if let Ok(messages) = store.load_ai_session_messages(session_id) {
+                let _ = event_tx.send(RawBackendEvent::Other(
+                    BackendEvent::AiSessionMessagesLoaded {
+                        session_id,
+                        messages,
+                    },
+                ));
+                wake();
+            }
+        });
+    }
+
+    /// Persists an AI session's messages to `<workspace>/.floatsuite/data.db` on the background
+    /// pool, creating a new session row first when `session_id` is `None`.
+    pub fn save_ai_session(
+        &self,
+        session_id: Option<i64>,
+        title: String,
+        messages: Vec<PersistedAiMessage>,
+    ) {
+        let Some(store) = self.workspace_data_store.clone() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let sid = match session_id {
+                Some(id) => id,
+                None => match store.create_ai_session(&title) {
+                    Ok(created) => created.id,
+                    Err(_) => return,
+                },
+            };
+            let title_opt = if title.trim().is_empty() {
+                None
+            } else {
+                Some(title.as_str())
+            };
+            if store.save_ai_session_messages(sid, title_opt, &messages).is_ok()
+                && let Ok(sessions) = store.list_ai_sessions(50)
+            {
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionSaved {
+                    session_id: sid,
+                    sessions,
+                }));
+                wake();
+            }
+        });
+    }
+
+    /// Deletes a persisted AI session on the background pool and refreshes the session list.
+    pub fn delete_ai_session(&self, session_id: i64) {
+        let Some(store) = self.workspace_data_store.clone() else {
+            return;
+        };
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            if store.delete_ai_session(session_id).is_ok()
+                && let Ok(sessions) = store.list_ai_sessions(50)
+            {
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionsLoaded {
+                    sessions,
+                    auto_select: None,
+                }));
+                wake();
+            }
         });
     }
 
@@ -1850,11 +2379,13 @@ impl BackendBridge {
         self.history_store = Some(Arc::clone(&store));
         let plugin_db_warning = match PluginDataStore::open(&workspace.data_db_path()) {
             Ok(data_store) => {
-                self.plugin_manager
-                    .set_workspace_data_store(Some(Arc::new(data_store)));
+                let arc = Arc::new(data_store);
+                self.workspace_data_store = Some(Arc::clone(&arc));
+                self.plugin_manager.set_workspace_data_store(Some(arc));
                 None
             }
             Err(err) => {
+                self.workspace_data_store = None;
                 self.plugin_manager.set_workspace_data_store(None);
                 Some(format!(
                     "打开工作区 data.db 失败，插件存储已降级为内存模式: {err}"
@@ -1926,6 +2457,7 @@ impl BackendBridge {
             let _ = cancel_tx.send(true);
         }
         self.plugin_manager.set_workspace_data_store(None);
+        self.workspace_data_store = None;
         self.history_store = None;
     }
 
