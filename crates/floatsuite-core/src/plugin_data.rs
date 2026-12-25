@@ -561,13 +561,16 @@ impl PluginDataStore {
 
     /// Registers a custom `plugin_*` table owned by `plugin_id` in this database.
     ///
+    /// `table_name` is automatically prefixed with `plugin_<sanitized_plugin_id>_` (or
+    /// `plugin_<sanitized_plugin_id>` when empty) unless it already carries that prefix.
+    ///
     /// `definition` may be either:
     /// - A column-definition body (e.g. `"host TEXT PRIMARY KEY, hits INTEGER DEFAULT 0"`), or
-    /// - A full `CREATE TABLE [IF NOT EXISTS] plugin_xxx (...)` statement.
+    /// - A full `CREATE TABLE [IF NOT EXISTS] <resolved_table> (...)` statement.
     ///
     /// Optional `indexes` are created atomically inside the same transaction.
-    /// Calling again from the same `plugin_id` is idempotent; calling from a different `plugin_id`
-    /// fails with [`PluginDataError::Denied`].
+    /// Calling again from the same `plugin_id` is idempotent; attempting to claim a table owned by
+    /// another plugin fails with [`PluginDataError::Denied`].
     pub fn register_plugin_table(
         &self,
         plugin_id: &str,
@@ -575,14 +578,36 @@ impl PluginDataStore {
         definition: &str,
         indexes: &[PluginTableIndexSpec],
     ) -> Result<RegisterTableResult, PluginDataError> {
-        let table_name = table_name.trim();
-        validate_custom_table_name(table_name)?;
+        let raw_name = table_name.trim();
         let def_trimmed = definition.trim().trim_end_matches(';').trim();
         if def_trimmed.is_empty() {
             return Err(PluginDataError::Denied(
                 "table definition cannot be empty".to_owned(),
             ));
         }
+
+        let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+
+        let mut owners = load_table_owners(&tx)?;
+        if !raw_name.is_empty() {
+            let raw_lower = raw_name.to_ascii_lowercase();
+            if RESERVED_SYSTEM_TABLES.iter().any(|r| *r == raw_lower) {
+                return Err(PluginDataError::Denied(format!(
+                    "table name '{raw_name}' is reserved by FloatSuite"
+                )));
+            }
+            if let Some(owner) = owners.get(&raw_lower)
+                && owner != plugin_id
+            {
+                return Err(PluginDataError::Denied(format!(
+                    "table '{raw_name}' is already registered by plugin '{owner}'"
+                )));
+            }
+        }
+
+        let table_name = resolve_plugin_table_name(plugin_id, Some(raw_name))?;
+        let table_lower = table_name.to_ascii_lowercase();
 
         let create_sql = if starts_with_create_table(def_trimmed) {
             def_trimmed.to_owned()
@@ -626,11 +651,6 @@ impl PluginDataStore {
             ));
         }
 
-        let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let tx = conn.transaction()?;
-
-        let mut owners = load_table_owners(&tx)?;
-        let table_lower = table_name.to_ascii_lowercase();
         let already_owned = match owners.get(&table_lower) {
             Some(owner) if owner == plugin_id => true,
             Some(owner) => {
@@ -705,36 +725,47 @@ impl PluginDataStore {
 
         tx.commit()?;
         Ok(RegisterTableResult {
-            table: table_name.to_owned(),
+            table: table_name,
             plugin_id: plugin_id.to_owned(),
             created: !already_owned,
         })
     }
 
     /// Drops a custom `plugin_*` table owned by `plugin_id` and removes its registry entry.
+    ///
+    /// Accepts either the short name passed to [`Self::register_plugin_table`] (e.g. `"hosts"` or
+    /// `""`) or the full prefixed table name (e.g. `"plugin_shiro_detect_hosts"`).
     pub fn drop_plugin_table(
         &self,
         plugin_id: &str,
         table_name: &str,
     ) -> Result<bool, PluginDataError> {
-        let table_name = table_name.trim();
-        validate_custom_table_name(table_name)?;
+        let raw_name = table_name.trim();
 
         let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
         let tx = conn.transaction()?;
         let owners = load_table_owners(&tx)?;
-        let table_lower = table_name.to_ascii_lowercase();
+
+        let resolved = if !raw_name.is_empty() && owners.contains_key(&raw_name.to_ascii_lowercase())
+        {
+            raw_name.to_owned()
+        } else {
+            resolve_plugin_table_name(plugin_id, Some(raw_name))?
+        };
+        validate_custom_table_name(&resolved)?;
+
+        let table_lower = resolved.to_ascii_lowercase();
         match owners.get(&table_lower) {
             Some(owner) if owner == plugin_id => {}
             Some(owner) => {
                 return Err(PluginDataError::Denied(format!(
-                    "cannot drop table '{table_name}': owned by plugin '{owner}'"
+                    "cannot drop table '{resolved}': owned by plugin '{owner}'"
                 )));
             }
             None => return Ok(false),
         }
 
-        let drop_sql = format!("DROP TABLE IF EXISTS \"{table_name}\"");
+        let drop_sql = format!("DROP TABLE IF EXISTS \"{resolved}\"");
         {
             let guard = SqlHookGuard::install_read_write(
                 &tx,
@@ -751,7 +782,7 @@ impl PluginDataStore {
 
         let deleted = tx.execute(
             "DELETE FROM plugin_tables WHERE table_name = ?1 COLLATE NOCASE AND plugin_id = ?2",
-            params![table_name, plugin_id],
+            params![resolved, plugin_id],
         )?;
         tx.commit()?;
         Ok(deleted > 0)
@@ -968,6 +999,82 @@ impl PluginDataStore {
             Err(other) => Err(other),
         }
     }
+}
+
+/// Sanitizes an arbitrary identifier fragment (such as a kebab-case `manifest.id` like
+/// `"shiro-detect"`) into lowercase SQL-safe `a-z0-9_` characters (`"shiro_detect"`).
+fn sanitize_plugin_id_prefix(plugin_id: &str) -> String {
+    let mut out = String::with_capacity(plugin_id.len());
+    let mut prev_underscore = false;
+    for ch in plugin_id.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_owned();
+    if trimmed.is_empty() {
+        "unnamed".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+/// Resolves a short table name (or empty string) for `plugin_id` into the canonical
+/// `plugin_<sanitized_plugin_id>[_<short_name>]` SQLite table name.
+///
+/// Examples for `plugin_id = "shiro-detect"`:
+/// - `None` / `Some("")` -> `"plugin_shiro_detect"`
+/// - `Some("hosts")` -> `"plugin_shiro_detect_hosts"`
+/// - `Some("scan-logs")` -> `"plugin_shiro_detect_scan_logs"`
+/// - `Some("plugin_shiro_detect_hosts")` -> `"plugin_shiro_detect_hosts"` (no double prefix)
+pub fn resolve_plugin_table_name(
+    plugin_id: &str,
+    name: Option<&str>,
+) -> Result<String, PluginDataError> {
+    let prefix = format!("plugin_{}", sanitize_plugin_id_prefix(plugin_id));
+    let raw = name.unwrap_or("").trim();
+    let resolved = if raw.is_empty() {
+        prefix
+    } else {
+        if !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(PluginDataError::Denied(format!(
+                "plugin table name may only contain ASCII letters, digits, '_', or '-' (got '{raw}')"
+            )));
+        }
+        let norm: String = raw
+            .chars()
+            .map(|c| {
+                if c == '-' {
+                    '_'
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        let prefix_with_sep = format!("{prefix}_");
+        if norm == prefix || norm.starts_with(&prefix_with_sep) {
+            norm
+        } else {
+            let suffix = norm
+                .strip_prefix("plugin_")
+                .unwrap_or(&norm)
+                .trim_matches('_');
+            if suffix.is_empty() {
+                prefix
+            } else {
+                format!("{prefix}_{suffix}")
+            }
+        }
+    };
+    validate_custom_table_name(&resolved)?;
+    Ok(resolved)
 }
 
 /// Validates that `name` is a safe custom plugin table name starting with `plugin_` and not
@@ -1702,33 +1809,47 @@ mod tests {
         let db_path = dir.path().join(".floatsuite/data.db");
         let store = PluginDataStore::open(&db_path).expect("open");
 
-        // 1) Prefix & reserved table checks
+        // 1) Auto-prefix resolution from plugin_id + reserved / invalid name checks
+        assert_eq!(
+            resolve_plugin_table_name("shiro-detect", Some("hosts")).expect("resolve hosts"),
+            "plugin_shiro_detect_hosts"
+        );
+        assert_eq!(
+            resolve_plugin_table_name("shiro-detect", Some("")).expect("resolve default"),
+            "plugin_shiro_detect"
+        );
+        assert_eq!(
+            resolve_plugin_table_name("shiro-detect", Some("plugin_shiro_detect_hosts"))
+                .expect("no double prefix"),
+            "plugin_shiro_detect_hosts"
+        );
+        assert_eq!(
+            resolve_plugin_table_name("shiro-detect", Some("scan-logs")).expect("kebab suffix"),
+            "plugin_shiro_detect_scan_logs"
+        );
+        assert!(resolve_plugin_table_name("shiro-detect", Some("bad;name")).is_err());
+
         assert!(
             store
-                .register_plugin_table("shiro", "shiro_hosts", "host TEXT PRIMARY KEY", &[])
+                .register_plugin_table("shiro-detect", "plugin_kv", "id INT", &[])
                 .is_err()
         );
         assert!(
             store
-                .register_plugin_table("shiro", "plugin_kv", "id INT", &[])
+                .register_plugin_table("shiro-detect", "plugin_records", "id INT", &[])
                 .is_err()
         );
         assert!(
             store
-                .register_plugin_table("shiro", "plugin_records", "id INT", &[])
-                .is_err()
-        );
-        assert!(
-            store
-                .register_plugin_table("shiro", "plugin_tables", "id INT", &[])
+                .register_plugin_table("shiro-detect", "plugin_tables", "id INT", &[])
                 .is_err()
         );
 
-        // 2) Register custom table with columns + index (idempotent on repeat from same plugin)
+        // 2) Register custom table using short name ("hosts") -> auto-prefixed `plugin_shiro_detect_hosts`
         let reg1 = store
             .register_plugin_table(
-                "shiro",
-                "plugin_shiro_hosts",
+                "shiro-detect",
+                "hosts",
                 "host TEXT PRIMARY KEY, vuln INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0",
                 &[PluginTableIndexSpec {
                     name: None,
@@ -1736,32 +1857,48 @@ mod tests {
                     unique: false,
                 }],
             )
-            .expect("register plugin_shiro_hosts");
+            .expect("register plugin_shiro_detect_hosts");
         assert!(reg1.created);
-        assert_eq!(reg1.plugin_id, "shiro");
+        assert_eq!(reg1.table, "plugin_shiro_detect_hosts");
+        assert_eq!(reg1.plugin_id, "shiro-detect");
 
+        // Idempotent repeat with either short name or full prefixed name
         let reg_again = store
             .register_plugin_table(
-                "shiro",
-                "plugin_shiro_hosts",
+                "shiro-detect",
+                "plugin_shiro_detect_hosts",
                 "host TEXT PRIMARY KEY, vuln INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0",
                 &[],
             )
             .expect("idempotent re-register");
         assert!(!reg_again.created);
+        assert_eq!(reg_again.table, "plugin_shiro_detect_hosts");
 
-        // Another plugin cannot re-register the same table name
+        // Empty short name creates `plugin_shiro_detect`
+        let reg_default = store
+            .register_plugin_table("shiro-detect", "", "id INTEGER PRIMARY KEY", &[])
+            .expect("register default table");
+        assert!(reg_default.created);
+        assert_eq!(reg_default.table, "plugin_shiro_detect");
+
+        // Another plugin calling short name "hosts" gets its own isolated `plugin_other_hosts`
+        let reg_other = store
+            .register_plugin_table("other", "hosts", "host TEXT PRIMARY KEY", &[])
+            .expect("other hosts");
+        assert_eq!(reg_other.table, "plugin_other_hosts");
+
+        // Another plugin CANNOT hijack `plugin_shiro_detect_hosts` by passing its full name
         assert!(
             store
-                .register_plugin_table("other", "plugin_shiro_hosts", "id INT", &[])
+                .register_plugin_table("other", "plugin_shiro_detect_hosts", "id INT", &[])
                 .is_err()
         );
 
         // 3) Owner can INSERT / UPDATE / query with positional & named params
         let exec_res = store
             .exec_plugin_sql(
-                "shiro",
-                "INSERT INTO plugin_shiro_hosts (host, vuln, hits) VALUES (?, ?, ?)",
+                "shiro-detect",
+                "INSERT INTO plugin_shiro_detect_hosts (host, vuln, hits) VALUES (?, ?, ?)",
                 &PluginSqlParams::Positional(vec![
                     PluginSqlValue::Text("a.target.local".to_owned()),
                     PluginSqlValue::Integer(1),
@@ -1773,8 +1910,8 @@ mod tests {
 
         store
             .exec_plugin_sql(
-                "shiro",
-                "INSERT INTO plugin_shiro_hosts (host, vuln, hits) VALUES (:host, :vuln, :hits)",
+                "shiro-detect",
+                "INSERT INTO plugin_shiro_detect_hosts (host, vuln, hits) VALUES (:host, :vuln, :hits)",
                 &PluginSqlParams::Named(vec![
                     ("host".to_owned(), PluginSqlValue::Text("b.target.local".to_owned())),
                     ("vuln".to_owned(), PluginSqlValue::Integer(0)),
@@ -1786,7 +1923,7 @@ mod tests {
         // 4) Read-shared across plugins; write/alter/drop strictly owned by creator
         let rows = store
             .query_plugin_sql(
-                "SELECT host, vuln, hits FROM plugin_shiro_hosts ORDER BY hits DESC",
+                "SELECT host, vuln, hits FROM plugin_shiro_detect_hosts ORDER BY hits DESC",
                 &PluginSqlParams::None,
             )
             .expect("query custom table");
@@ -1800,7 +1937,7 @@ mod tests {
             store
                 .exec_plugin_sql(
                     "other",
-                    "DELETE FROM plugin_shiro_hosts",
+                    "DELETE FROM plugin_shiro_detect_hosts",
                     &PluginSqlParams::None
                 )
                 .is_err()
@@ -1809,12 +1946,16 @@ mod tests {
             store
                 .exec_plugin_sql(
                     "other",
-                    "DROP TABLE plugin_shiro_hosts",
+                    "DROP TABLE plugin_shiro_detect_hosts",
                     &PluginSqlParams::None
                 )
                 .is_err()
         );
-        assert!(store.drop_plugin_table("other", "plugin_shiro_hosts").is_err());
+        assert!(
+            store
+                .drop_plugin_table("other", "plugin_shiro_detect_hosts")
+                .is_err()
+        );
 
         // 5) System tables, catalog, and dangerous SQL are strictly blocked
         assert!(
@@ -1839,13 +1980,17 @@ mod tests {
         );
         assert!(
             store
-                .exec_plugin_sql("shiro", "PRAGMA journal_mode = DELETE", &PluginSqlParams::None)
+                .exec_plugin_sql(
+                    "shiro-detect",
+                    "PRAGMA journal_mode = DELETE",
+                    &PluginSqlParams::None
+                )
                 .is_err()
         );
         assert!(
             store
                 .exec_plugin_sql(
-                    "shiro",
+                    "shiro-detect",
                     "ATTACH DATABASE ':memory:' AS evil",
                     &PluginSqlParams::None
                 )
@@ -1854,8 +1999,8 @@ mod tests {
         assert!(
             store
                 .exec_plugin_sql(
-                    "shiro",
-                    "ALTER TABLE plugin_shiro_hosts RENAME TO escaped_name",
+                    "shiro-detect",
+                    "ALTER TABLE plugin_shiro_detect_hosts RENAME TO escaped_name",
                     &PluginSqlParams::None
                 )
                 .is_err()
@@ -1863,7 +2008,7 @@ mod tests {
         assert!(
             store
                 .query_plugin_sql(
-                    "INSERT INTO plugin_shiro_hosts (host) VALUES ('x')",
+                    "INSERT INTO plugin_shiro_detect_hosts (host) VALUES ('x')",
                     &PluginSqlParams::None
                 )
                 .is_err()
@@ -1879,22 +2024,29 @@ mod tests {
             "expected Limit timeout error, got: {timeout_res:?}"
         );
 
-        // 7) Listing and dropping custom table
-        let list_for_shiro = store.list_plugin_tables("shiro").expect("list shiro");
-        assert_eq!(list_for_shiro.len(), 1);
-        assert!(list_for_shiro[0].own);
-        let list_for_other = store.list_plugin_tables("other").expect("list other");
-        assert_eq!(list_for_other.len(), 1);
-        assert!(!list_for_other[0].own);
+        // 7) Listing and dropping custom tables (short name works!)
+        let list_for_shiro = store.list_plugin_tables("shiro-detect").expect("list shiro");
+        assert_eq!(list_for_shiro.len(), 3);
+        assert_eq!(list_for_shiro.iter().filter(|t| t.own).count(), 2);
 
         assert!(
             store
-                .drop_plugin_table("shiro", "plugin_shiro_hosts")
-                .expect("drop own table")
+                .drop_plugin_table("shiro-detect", "hosts")
+                .expect("drop by short name")
         );
         assert!(
             store
-                .list_plugin_tables("shiro")
+                .drop_plugin_table("shiro-detect", "")
+                .expect("drop default table")
+        );
+        assert!(
+            store
+                .drop_plugin_table("other", "hosts")
+                .expect("drop other hosts")
+        );
+        assert!(
+            store
+                .list_plugin_tables("shiro-detect")
                 .expect("list after drop")
                 .is_empty()
         );

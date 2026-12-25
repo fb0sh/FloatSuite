@@ -1489,11 +1489,12 @@ export function onEvent(eventId, payload) {
         fs::write(
             global_dir.path().join("owner.plugin"),
             r#"
-export const manifest = { id: "owner-plugin", name: "Owner", version: "1.0.0" };
+export const manifest = { id: "shiro-detect", name: "Shiro Detect", version: "1.0.0" };
 
 export function onEvent(eventId, payload, ctx) {
   if (eventId === "setup") {
-    const r = fs.db.registerPluginTable("plugin_shiro_hosts", {
+    // Auto-prefixes `plugin_shiro_detect_hosts` from manifest.id ("shiro-detect") + "hosts"
+    const r = fs.db.registerPluginTable("hosts", {
       columns: {
         host: "TEXT PRIMARY KEY",
         shiro: "INTEGER NOT NULL DEFAULT 0",
@@ -1502,16 +1503,31 @@ export function onEvent(eventId, payload, ctx) {
       },
       indexes: ["hits", ["shiro", "hits"]]
     });
+    // Single-argument form creates default table `plugin_shiro_detect`
+    const defTbl = fs.db.registerPluginTable({
+      columns: { id: "INTEGER PRIMARY KEY AUTOINCREMENT", note: "TEXT" }
+    });
+    const hostTable = fs.db.tableName("hosts");
     fs.db.exec(
-      "INSERT OR REPLACE INTO plugin_shiro_hosts (host, shiro, hits, tags) VALUES (?, ?, ?, ?)",
+      `INSERT OR REPLACE INTO ${hostTable} (host, shiro, hits, tags) VALUES (?, ?, ?, ?)`,
       ["app.example.test", true, 7, ["shiro", "cookie"]]
     );
-    fs.globalDb.registerPluginTable("plugin_global_notes", "id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT NOT NULL");
-    fs.globalDb.exec("INSERT INTO plugin_global_notes (note) VALUES (:note)", { note: "hello-global" });
-    return { copy: JSON.stringify({ created: r.created, owner: r.pluginId, tables: fs.db.tables() }) };
+    const gReg = fs.globalDb.registerPluginTable("notes", "id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT NOT NULL");
+    fs.globalDb.exec(`INSERT INTO ${gReg.table} (note) VALUES (:note)`, { note: "hello-global" });
+    return {
+      copy: JSON.stringify({
+        table: r.table,
+        defaultTable: defTbl.table,
+        helperName: hostTable,
+        globalTable: gReg.table,
+        created: r.created,
+        owner: r.pluginId,
+        tables: fs.db.tables(),
+      })
+    };
   }
-  if (eventId === "bad_prefix") {
-    fs.db.registerPluginTable("no_prefix_table", "id INTEGER PRIMARY KEY");
+  if (eventId === "bad_name") {
+    fs.db.registerPluginTable("bad;drop", "id INTEGER PRIMARY KEY");
     return {};
   }
 }
@@ -1526,12 +1542,14 @@ export const manifest = { id: "reader-plugin", name: "Reader", version: "1.0.0" 
 
 export function onEvent(eventId, payload, ctx) {
   if (eventId === "read_owner_table") {
-    const row = fs.db.queryOne("SELECT host, shiro, hits, tags FROM plugin_shiro_hosts WHERE host = ?", ["app.example.test"]);
-    const g = fs.globalDb.queryOne("SELECT note FROM plugin_global_notes LIMIT 1");
-    return { copy: JSON.stringify({ row, g, tables: fs.db.tables() }) };
+    const row = fs.db.queryOne("SELECT host, shiro, hits, tags FROM plugin_shiro_detect_hosts WHERE host = ?", ["app.example.test"]);
+    const g = fs.globalDb.queryOne("SELECT note FROM plugin_shiro_detect_notes LIMIT 1");
+    // Reader can also register its own "hosts" table without colliding!
+    const own = fs.db.registerPluginTable("hosts", "host TEXT PRIMARY KEY");
+    return { copy: JSON.stringify({ row, g, ownTable: own.table, tables: fs.db.tables() }) };
   }
   if (eventId === "try_write_owner_table") {
-    fs.db.exec("DELETE FROM plugin_shiro_hosts");
+    fs.db.exec("DELETE FROM plugin_shiro_detect_hosts");
     return {};
   }
   if (eventId === "try_read_plugin_kv") {
@@ -1553,10 +1571,10 @@ export function onEvent(eventId, payload, ctx) {
         let report = mgr.reload(None, &[]);
         assert_eq!(report.errors, 0);
 
-        // 1) Owner registers `plugin_shiro_hosts` + `plugin_global_notes` and inserts rows.
+        // 1) Owner registers `plugin_shiro_detect_hosts`, `plugin_shiro_detect`, and `plugin_shiro_detect_notes`
         let setup = mgr
             .dispatch_plugin_event(
-                "owner-plugin",
+                "shiro-detect",
                 "setup",
                 serde_json::Value::Null,
                 PluginUiContext::default(),
@@ -1565,22 +1583,24 @@ export function onEvent(eventId, payload, ctx) {
         let setup_json: serde_json::Value =
             serde_json::from_str(setup.effects.copy.as_deref().unwrap()).expect("json");
         assert_eq!(setup_json["created"], true);
-        assert_eq!(setup_json["owner"], "owner-plugin");
-        assert_eq!(setup_json["tables"][0]["name"], "plugin_shiro_hosts");
-        assert_eq!(setup_json["tables"][0]["own"], true);
+        assert_eq!(setup_json["owner"], "shiro-detect");
+        assert_eq!(setup_json["table"], "plugin_shiro_detect_hosts");
+        assert_eq!(setup_json["helperName"], "plugin_shiro_detect_hosts");
+        assert_eq!(setup_json["defaultTable"], "plugin_shiro_detect");
+        assert_eq!(setup_json["globalTable"], "plugin_shiro_detect_notes");
 
-        // 2) Prefix rule enforced
-        let prefix_err = mgr
+        // 2) Invalid characters rejected
+        let bad_err = mgr
             .dispatch_plugin_event(
-                "owner-plugin",
-                "bad_prefix",
+                "shiro-detect",
+                "bad_name",
                 serde_json::Value::Null,
                 PluginUiContext::default(),
             )
-            .expect_err("must reject table without plugin_ prefix");
-        assert!(prefix_err.contains("plugin_"), "unexpected err: {prefix_err}");
+            .expect_err("must reject invalid table name characters");
+        assert!(bad_err.contains("ASCII"), "unexpected err: {bad_err}");
 
-        // 3) Reader plugin can SELECT from owner's custom table (read-shared), sees own=false
+        // 3) Reader plugin can SELECT from owner's custom table AND register its own `hosts` table cleanly
         let read = mgr
             .dispatch_plugin_event(
                 "reader-plugin",
@@ -1595,7 +1615,7 @@ export function onEvent(eventId, payload, ctx) {
         assert_eq!(read_json["row"]["shiro"], 1);
         assert_eq!(read_json["row"]["hits"], 7);
         assert_eq!(read_json["g"]["note"], "hello-global");
-        assert_eq!(read_json["tables"][0]["own"], false);
+        assert_eq!(read_json["ownTable"], "plugin_reader_plugin_hosts");
 
         // 4) Reader plugin CANNOT write/delete owner's table or read system `plugin_kv`
         let write_err = mgr
@@ -1606,7 +1626,7 @@ export function onEvent(eventId, payload, ctx) {
                 PluginUiContext::default(),
             )
             .expect_err("reader cannot delete owner table");
-        assert!(write_err.contains("owner-plugin"), "unexpected err: {write_err}");
+        assert!(write_err.contains("shiro-detect"), "unexpected err: {write_err}");
 
         let kv_err = mgr
             .dispatch_plugin_event(

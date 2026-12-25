@@ -40,7 +40,12 @@ CREATE TABLE IF NOT EXISTS plugin_tables (
 );
 ```
 
-- **合法自定义表名**：必须匹配 `^plugin_[a-zA-Z0-9_]{1,57}$`（即以 `plugin_` 开头，总长 `<= 64`），且不得与保留表 `plugin_kv`、`plugin_records`、`plugin_tables`（不区分大小写）冲突。
+- **合法自定义表名与自动前缀**：
+  - `fs.db.registerPluginTable(name, schema)`（或单参数 `fs.db.registerPluginTable(schema)`）会根据当前插件的 `manifest.id`（例如 `"shiro-detect"` → `"shiro_detect"`）自动生成表名：
+    - `registerPluginTable("hosts", ...)` → `plugin_shiro_detect_hosts`
+    - `registerPluginTable(schema)` / `registerPluginTable("", schema)` → `plugin_shiro_detect`
+    - 若已带 `plugin_<id>` 前缀则自动去重，不重复拼接；配套提供 `fs.db.tableName(shortName?)` 获取完整表名。
+  - 最终表名必须匹配 `^plugin_[a-zA-Z0-9_]{1,57}$`（总长 `<= 64`），且不得与保留表 `plugin_kv`、`plugin_records`、`plugin_tables`（不区分大小写）冲突。
 - **索引名规则**：通过 `registerTable` 的 `indexes` 或 `exec("CREATE INDEX ...")` 创建索引时，索引名必须以 `idx_plugin_` 或 `plugin_` 开头，且目标表必须归属当前 `plugin_id`。
 
 ### 2. JS API 契约（`fs.db` 与 `fs.globalDb`）

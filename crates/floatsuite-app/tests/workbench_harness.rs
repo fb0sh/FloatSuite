@@ -4170,9 +4170,10 @@ export function render(ctx) {
   const token = fs.state.get("token") || "";
   const count = fs.records.count({ kind: "finding" });
   const rows = fs.records.query({ kind: "finding", limit: 20 });
-  const hasCustom = fs.db.tables().some((t) => t.name === "plugin_shiro_hosts");
+  const hostsTable = fs.db.tableName("hosts");
+  const hasCustom = fs.db.tables().some((t) => t.name === hostsTable);
   const customCount = hasCustom
-    ? (fs.db.queryOne("SELECT COUNT(*) AS c FROM plugin_shiro_hosts")?.c || 0)
+    ? (fs.db.queryOne(`SELECT COUNT(*) AS c FROM ${hostsTable}`)?.c || 0)
     : 0;
   return {
     title: "SQLite 持久化测试",
@@ -4207,7 +4208,7 @@ export function onEvent(eventId, payload, ctx) {
       tags: ["shiro", "high"],
       data: { severity: "high", cookie: "rememberMe=deleteMe" },
     });
-    fs.db.registerPluginTable("plugin_shiro_hosts", {
+    const { table: hostsTable } = fs.db.registerPluginTable("hosts", {
       columns: {
         host: "TEXT PRIMARY KEY",
         vuln: "INTEGER NOT NULL DEFAULT 0",
@@ -4216,7 +4217,7 @@ export function onEvent(eventId, payload, ctx) {
       indexes: ["hits"],
     });
     fs.db.exec(
-      "INSERT OR REPLACE INTO plugin_shiro_hosts (host, vuln, hits) VALUES (?, ?, ?)",
+      `INSERT OR REPLACE INTO ${hostsTable} (host, vuln, hits) VALUES (?, ?, ?)`,
       ["custom-shiro.example.test", 1, 9]
     );
     return { notify: "sqlite-demo-written" };
@@ -4295,15 +4296,15 @@ export function onEvent(eventId, payload, ctx) {
     assert!(
         h.all(Role::Label)
             .into_iter()
-            .any(|el| el.name() == Some("plugin_shiro_hosts")),
-        "custom registered plugin_shiro_hosts table should appear in SQLite viewer"
+            .any(|el| el.name() == Some("plugin_sqlite_demo_hosts")),
+        "auto-prefixed plugin_sqlite_demo_hosts table should appear in SQLite viewer"
     );
 
-    // Click custom table `plugin_shiro_hosts` and verify its row renders in SQLite viewer.
-    h.click(Role::Label, "plugin_shiro_hosts");
+    // Click custom table `plugin_sqlite_demo_hosts` and verify its row renders in SQLite viewer.
+    h.click(Role::Label, "plugin_sqlite_demo_hosts");
     pump_until(&mut h, Duration::from_secs(3), |h| {
         h.app.databases.get(&db_id).is_some_and(|db| {
-            db.selected_table.as_deref() == Some("plugin_shiro_hosts")
+            db.selected_table.as_deref() == Some("plugin_sqlite_demo_hosts")
                 && !db.page_loading
                 && db.page.as_ref().is_some_and(|p| p.total_rows == 1)
         })

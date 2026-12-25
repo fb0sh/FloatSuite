@@ -17,7 +17,7 @@ use flate2::write::GzEncoder;
 use floatsuite_core::plugin_data::{
     NewPluginRecord, PluginDataStore, PluginRecordFilter, PluginRecordOrder, PluginSqlExecResult,
     PluginSqlParams, PluginSqlRow, PluginSqlValue, PluginTableIndexSpec, PluginTableInfo,
-    RegisterTableResult, validate_sql_column_name,
+    RegisterTableResult, resolve_plugin_table_name, validate_sql_column_name,
 };
 use hmac::{Hmac, Mac};
 use md5::Md5;
@@ -1226,8 +1226,29 @@ fn build_db_obj<'js>(
     let make_register_fn = |active_plugin: ActivePluginTag, store: PluginStateStore| {
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, name: String, def: Value<'js>| -> Result<Value<'js>> {
-                let (definition, indexes) = parse_register_table_def(&ctx, def)?;
+            move |ctx: Ctx<'js>, first: Value<'js>, second: Opt<Value<'js>>| -> Result<Value<'js>> {
+                let (name, def_val) = match second.0 {
+                    Some(v) if !v.is_undefined() => {
+                        let name = if v.is_null() {
+                            return Err(Exception::throw_type(
+                                &ctx,
+                                "registerPluginTable requires a table definition as the second argument",
+                            ));
+                        } else if first.is_null() || first.is_undefined() {
+                            String::new()
+                        } else if let Some(s) = first.as_string() {
+                            s.to_string()?
+                        } else {
+                            return Err(Exception::throw_type(
+                                &ctx,
+                                "registerPluginTable table name must be a string",
+                            ));
+                        };
+                        (name, v)
+                    }
+                    _ => (String::new(), first),
+                };
+                let (definition, indexes) = parse_register_table_def(&ctx, def_val)?;
                 let res = store
                     .register_plugin_table(scope, &active_plugin.get(), &name, &definition, &indexes)
                     .map_err(|e| throw_err(&ctx, e))?;
@@ -1245,6 +1266,18 @@ fn build_db_obj<'js>(
     obj.set(
         "registerTable",
         make_register_fn(active_plugin.clone(), store.clone())?,
+    )?;
+
+    let tag_tname = active_plugin.clone();
+    obj.set(
+        "tableName",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, short_name: Opt<String>| -> Result<String> {
+                resolve_plugin_table_name(&tag_tname.get(), short_name.0.as_deref())
+                    .map_err(|e| throw_err(&ctx, e.to_string()))
+            },
+        )?,
     )?;
 
     let tag_exec = active_plugin.clone();
@@ -1320,11 +1353,14 @@ fn build_db_obj<'js>(
     let store_drop = store;
     obj.set(
         "dropTable",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| -> Result<bool> {
-            store_drop
-                .drop_plugin_table(scope, &tag_drop.get(), &name)
-                .map_err(|e| throw_err(&ctx, e))
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, name: Opt<String>| -> Result<bool> {
+                store_drop
+                    .drop_plugin_table(scope, &tag_drop.get(), name.0.as_deref().unwrap_or(""))
+                    .map_err(|e| throw_err(&ctx, e))
+            },
+        )?,
     )?;
 
     Ok(obj)
