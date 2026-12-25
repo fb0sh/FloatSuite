@@ -6,7 +6,7 @@
 
 - 插件目录：全局用户插件目录与 `<workspace>/.floatsuite/plugins/*.js`；同 `manifest.id` 时工作区插件覆盖全局插件。
 - 禁用状态持久化在 `<workspace>/.floatsuite/config/plugins.toml` 的 `disabled` 数组。
-- 单个插件语法或运行报错只将该插件标记为 `PluginStatus::Error`，不影响其余有效插件加载与执行；在编辑器内保存 `.js` 插件或点击“重新加载”立即热重载。
+- 单个插件语法或运行报错只将该插件标记为 `PluginStatus::Error`，不影响其余有效插件加载与执行；在编辑器内保存 `.js` 插件或点击“重新加载”立即热重载；左侧 AI 助手模式内置插件契约 System Prompt，可将 AI 生成的 ` ```js ` 代码块（首行 `// plugin: name.js`）一键保存到 `.floatsuite/plugins/` 并热重载。
 
 ## 插件契约
 

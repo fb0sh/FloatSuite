@@ -20,6 +20,7 @@ const LEGACY_CONFIG_FILENAME: &str = "config.toml";
 const PROXY_CONFIG_FILENAME: &str = "proxy.toml";
 const PLUGINS_CONFIG_FILENAME: &str = "plugins.toml";
 const WORKBENCH_CONFIG_FILENAME: &str = "workbench.toml";
+const AI_CONFIG_FILENAME: &str = "ai.toml";
 const HISTORY_DB_FILENAME: &str = "history.flow";
 const LEGACY_HISTORY_DB_FILENAME: &str = "history.db";
 const STREAM_PROXY_FILENAME: &str = "stream.proxy";
@@ -47,6 +48,18 @@ const SKIPPED_DIRS: &[&str] = &[".git", ".floatsuite", "target", "node_modules"]
 
 fn default_listen_addr() -> String {
     "127.0.0.1:8080".to_string()
+}
+
+fn default_ai_base_url() -> String {
+    "https://api.openai.com/v1".to_string()
+}
+
+fn default_ai_model() -> String {
+    "gpt-4.1-mini".to_string()
+}
+
+fn default_models_dev_url() -> String {
+    "https://models.dev/api.json".to_string()
 }
 
 /// Substitutes the live export command and Root CA path into raw `stream.proxy` content.
@@ -110,6 +123,40 @@ impl Default for WorkbenchFileConfig {
     }
 }
 
+/// AI assistant settings persisted in `<root>/.floatsuite/config/ai.toml`.
+///
+/// Talks to any OpenAI-compatible Chat Completions endpoint (`POST {base_url}/chat/completions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiFileConfig {
+    #[serde(default = "default_ai_base_url")]
+    pub base_url: String,
+    pub api_key: String,
+    #[serde(default = "default_ai_model")]
+    pub model: String,
+    /// `0` omits `max_tokens` from chat requests (auto-filled from models.dev output limit).
+    pub max_tokens: u64,
+    /// Empty omits `reasoning_effort` from chat requests (auto-filled from models.dev levels).
+    pub reasoning_effort: String,
+    /// models.dev catalog endpoint used to auto-fill model metadata / reasoning levels;
+    /// set to an empty string to disable.
+    #[serde(default = "default_models_dev_url")]
+    pub models_dev_url: String,
+}
+
+impl Default for AiFileConfig {
+    fn default() -> Self {
+        Self {
+            base_url: default_ai_base_url(),
+            api_key: String::new(),
+            model: default_ai_model(),
+            max_tokens: 0,
+            reasoning_effort: String::new(),
+            models_dev_url: default_models_dev_url(),
+        }
+    }
+}
+
 /// Unified workspace configuration loaded from `<root>/.floatsuite/config/*.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -122,6 +169,18 @@ pub struct WorkspaceConfig {
     pub disabled_plugins: Vec<String>,
     #[serde(default = "default_keymap_preset")]
     pub keymap_preset: String,
+    #[serde(default = "default_ai_base_url")]
+    pub ai_base_url: String,
+    #[serde(default)]
+    pub ai_api_key: String,
+    #[serde(default = "default_ai_model")]
+    pub ai_model: String,
+    #[serde(default)]
+    pub ai_max_tokens: u64,
+    #[serde(default)]
+    pub ai_reasoning_effort: String,
+    #[serde(default = "default_models_dev_url")]
+    pub ai_models_dev_url: String,
 }
 
 impl Default for WorkspaceConfig {
@@ -133,6 +192,12 @@ impl Default for WorkspaceConfig {
             open_tabs: Vec::new(),
             disabled_plugins: Vec::new(),
             keymap_preset: default_keymap_preset(),
+            ai_base_url: default_ai_base_url(),
+            ai_api_key: String::new(),
+            ai_model: default_ai_model(),
+            ai_max_tokens: 0,
+            ai_reasoning_effort: String::new(),
+            ai_models_dev_url: default_models_dev_url(),
         }
     }
 }
@@ -159,10 +224,22 @@ impl WorkspaceConfig {
         }
     }
 
+    fn ai_file(&self) -> AiFileConfig {
+        AiFileConfig {
+            base_url: self.ai_base_url.clone(),
+            api_key: self.ai_api_key.clone(),
+            model: self.ai_model.clone(),
+            max_tokens: self.ai_max_tokens,
+            reasoning_effort: self.ai_reasoning_effort.clone(),
+            models_dev_url: self.ai_models_dev_url.clone(),
+        }
+    }
+
     fn from_parts(
         proxy: ProxyFileConfig,
         plugins: PluginsFileConfig,
         workbench: WorkbenchFileConfig,
+        ai: AiFileConfig,
     ) -> Self {
         Self {
             listen_addr: proxy.listen_addr,
@@ -171,6 +248,12 @@ impl WorkspaceConfig {
             open_tabs: workbench.open_tabs,
             disabled_plugins: plugins.disabled,
             keymap_preset: workbench.keymap_preset,
+            ai_base_url: ai.base_url,
+            ai_api_key: ai.api_key,
+            ai_model: ai.model,
+            ai_max_tokens: ai.max_tokens,
+            ai_reasoning_effort: ai.reasoning_effort,
+            ai_models_dev_url: ai.models_dev_url,
         }
     }
 }
@@ -245,11 +328,13 @@ impl Workspace {
         let proxy_path = cfg_dir.join(PROXY_CONFIG_FILENAME);
         let plugins_path = cfg_dir.join(PLUGINS_CONFIG_FILENAME);
         let workbench_path = cfg_dir.join(WORKBENCH_CONFIG_FILENAME);
+        let ai_path = cfg_dir.join(AI_CONFIG_FILENAME);
 
         let proxy: ProxyFileConfig = read_or_create_toml(&proxy_path)?;
         let plugins: PluginsFileConfig = read_or_create_toml(&plugins_path)?;
         let workbench: WorkbenchFileConfig = read_or_create_toml(&workbench_path)?;
-        let config = WorkspaceConfig::from_parts(proxy, plugins, workbench);
+        let ai: AiFileConfig = read_or_create_toml(&ai_path)?;
+        let config = WorkspaceConfig::from_parts(proxy, plugins, workbench, ai);
 
         let stream_proxy_path = meta_dir.join(STREAM_PROXY_FILENAME);
         if !stream_proxy_path.exists() {
@@ -295,6 +380,11 @@ impl Workspace {
         self.config_dir().join(WORKBENCH_CONFIG_FILENAME)
     }
 
+    /// Returns the path to `<root>/.floatsuite/config/ai.toml`.
+    pub fn ai_config_path(&self) -> PathBuf {
+        self.config_dir().join(AI_CONFIG_FILENAME)
+    }
+
     /// Returns the path to `<root>/.floatsuite/repeater`.
     pub fn repeater_dir(&self) -> PathBuf {
         self.floatsuite_dir().join(REPEATER_DIR)
@@ -330,7 +420,8 @@ impl Workspace {
         let proxy: ProxyFileConfig = read_or_default_toml(&self.proxy_config_path())?;
         let plugins: PluginsFileConfig = read_or_default_toml(&self.plugins_config_path())?;
         let workbench: WorkbenchFileConfig = read_or_default_toml(&self.workbench_config_path())?;
-        let next = WorkspaceConfig::from_parts(proxy, plugins, workbench);
+        let ai: AiFileConfig = read_or_default_toml(&self.ai_config_path())?;
+        let next = WorkspaceConfig::from_parts(proxy, plugins, workbench, ai);
         self.config = next.clone();
         Ok(next)
     }
@@ -342,6 +433,7 @@ impl Workspace {
             self.proxy_config_path(),
             self.plugins_config_path(),
             self.workbench_config_path(),
+            self.ai_config_path(),
         ] {
             path.hash(&mut hasher);
             if let Ok(meta) = fs::metadata(&path) {
@@ -384,12 +476,66 @@ impl Workspace {
         Ok(())
     }
 
+    /// Persists only `<root>/.floatsuite/config/ai.toml` atomically.
+    pub fn save_ai_config(&self) -> Result<(), WorkspaceError> {
+        let cfg_dir = self.config_dir();
+        fs::create_dir_all(&cfg_dir)?;
+        let serialized = toml::to_string_pretty(&self.config.ai_file())?;
+        atomic_write(&self.ai_config_path(), serialized.as_bytes())?;
+        Ok(())
+    }
+
     /// Persists all modular config files under `<root>/.floatsuite/config/` atomically.
     pub fn save_config(&self) -> Result<(), WorkspaceError> {
         self.save_proxy_config()?;
         self.save_plugins_config()?;
         self.save_workbench_config()?;
+        self.save_ai_config()?;
         Ok(())
+    }
+
+    /// Writes a single-file AI-generated plugin into `<root>/.floatsuite/plugins/`, sanitizing
+    /// the file name and avoiding overwrites (`name-2.js`, `name-3.js`, ...).
+    pub fn write_workspace_plugin(
+        &self,
+        file_name: &str,
+        source: &str,
+    ) -> Result<PathBuf, WorkspaceError> {
+        let raw = Path::new(file_name.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ai-plugin.js");
+        let stem_raw = raw
+            .strip_suffix(".js")
+            .or_else(|| raw.strip_suffix(".JS"))
+            .unwrap_or(raw);
+        let stem: String = stem_raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(MAX_SLUG_LEN)
+            .collect();
+        let stem = stem.trim_matches('-');
+        let stem = if stem.is_empty() { "ai-plugin" } else { stem };
+        let dir = self.plugins_dir();
+        fs::create_dir_all(&dir)?;
+        let mut dest = dir.join(format!("{stem}.js"));
+        if dest.exists() {
+            for idx in 2u32..=1000 {
+                let candidate = dir.join(format!("{stem}-{idx}.js"));
+                if !candidate.exists() {
+                    dest = candidate;
+                    break;
+                }
+            }
+        }
+        fs::write(&dest, source.as_bytes())?;
+        Ok(dest)
     }
 
     /// Recursively scans `<root>/.floatsuite` as a single root node for the top sidebar section,
@@ -1149,7 +1295,10 @@ mod tests {
             .iter()
             .map(|n| n.name.as_str())
             .collect();
-        assert_eq!(cfg_names, vec!["plugins.toml", "proxy.toml", "workbench.toml"]);
+        assert_eq!(
+            cfg_names,
+            vec!["ai.toml", "plugins.toml", "proxy.toml", "workbench.toml"]
+        );
         assert_eq!(fs_tree[0].children[2].children.len(), 2);
 
         // RecentWorkspaces round-trip and deduplication.
@@ -1198,6 +1347,7 @@ mod tests {
         assert_eq!(
             cfg_entries,
             vec![
+                AI_CONFIG_FILENAME.to_string(),
                 PLUGINS_CONFIG_FILENAME.to_string(),
                 PROXY_CONFIG_FILENAME.to_string(),
                 WORKBENCH_CONFIG_FILENAME.to_string(),
@@ -1426,6 +1576,54 @@ mod tests {
             fs::read(meta.join("history.flow")).expect("flow preserved"),
             b"legacy-db-bytes"
         );
+    }
+
+    #[test]
+    fn ai_config_round_trips_and_write_workspace_plugin_sanitizes_and_avoids_overwrites() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ws = Workspace::open(dir.path().to_path_buf()).expect("open");
+        assert!(ws.ai_config_path().is_file());
+        assert_eq!(ws.config.ai_base_url, "https://api.openai.com/v1");
+        assert_eq!(ws.config.ai_model, "gpt-4.1-mini");
+        assert!(ws.config.ai_api_key.is_empty());
+        assert_eq!(ws.config.ai_max_tokens, 0);
+        assert!(ws.config.ai_reasoning_effort.is_empty());
+        assert_eq!(ws.config.ai_models_dev_url, "https://models.dev/api.json");
+
+        ws.config.ai_base_url = "http://127.0.0.1:9000/v1".to_string();
+        ws.config.ai_api_key = "sk-test".to_string();
+        ws.config.ai_model = "local-model".to_string();
+        ws.config.ai_max_tokens = 65536;
+        ws.config.ai_reasoning_effort = "high".to_string();
+        ws.config.ai_models_dev_url = "http://127.0.0.1:9000/api.json".to_string();
+        ws.save_config().expect("save config");
+
+        let mut reopened = Workspace::open(dir.path().to_path_buf()).expect("reopen");
+        assert_eq!(reopened.config.ai_base_url, "http://127.0.0.1:9000/v1");
+        assert_eq!(reopened.config.ai_api_key, "sk-test");
+        assert_eq!(reopened.config.ai_model, "local-model");
+        assert_eq!(reopened.config.ai_max_tokens, 65536);
+        assert_eq!(reopened.config.ai_reasoning_effort, "high");
+        assert_eq!(reopened.config.ai_models_dev_url, "http://127.0.0.1:9000/api.json");
+        let reloaded = reopened.load_config().expect("reload config");
+        assert_eq!(reloaded.ai_model, "local-model");
+        assert_eq!(reloaded.ai_max_tokens, 65536);
+        assert_eq!(reloaded.ai_reasoning_effort, "high");
+
+        let p1 = ws
+            .write_workspace_plugin("../escape/evil name.js", "export const manifest = {};")
+            .expect("write plugin");
+        assert!(p1.starts_with(ws.plugins_dir()));
+        assert_eq!(p1.file_name().and_then(|n| n.to_str()), Some("evil-name.js"));
+        let p2 = ws
+            .write_workspace_plugin("../escape/evil name.js", "export const manifest = {};")
+            .expect("write duplicate plugin");
+        assert_eq!(p2.file_name().and_then(|n| n.to_str()), Some("evil-name-2.js"));
+        let p3 = ws
+            .write_workspace_plugin("中文 插件.js", "export const manifest = {};")
+            .expect("write cjk plugin");
+        assert!(p3.starts_with(ws.plugins_dir()));
+        assert!(p3.extension().and_then(|e| e.to_str()) == Some("js"));
     }
 
     #[test]

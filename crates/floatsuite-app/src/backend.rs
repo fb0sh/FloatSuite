@@ -10,7 +10,7 @@ use std::time::Duration;
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use floatsuite_core::ca::{CA_CERT_FILENAME, CaAuthority};
-use floatsuite_core::http_wire::TargetEndpoint;
+use floatsuite_core::http_wire::{TargetEndpoint, decompress_body};
 use floatsuite_core::repeater::{RepeaterOutcome, SendOptions, send_raw_request};
 use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistoryStore, HistorySummary};
 use floatsuite_core::workspace::Workspace;
@@ -27,6 +27,38 @@ use floatsuite_proxy::{
 use floatsuite_terminal::{TerminalConfig, TerminalSession};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
+
+/// Endpoint credentials + model parameters for one AI chat completion call
+/// (`.floatsuite/config/ai.toml`).
+#[derive(Debug, Clone)]
+pub struct AiChatConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    /// `0` omits `max_tokens` from the request.
+    pub max_tokens: u64,
+    /// Empty omits `reasoning_effort` from the request.
+    pub reasoning_effort: String,
+}
+
+/// Compact metadata matched from the models.dev catalog for the selected model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiModelInfo {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
+    pub reasoning: bool,
+    /// Effort levels advertised by models.dev `reasoning_options` (e.g. low / high / max).
+    pub reasoning_options: Vec<String>,
+    pub temperature: bool,
+    pub tool_call: bool,
+    pub limit_context: Option<u64>,
+    pub limit_output: Option<u64>,
+    pub cost_input: Option<f64>,
+    pub cost_output: Option<f64>,
+    pub modalities_input: Vec<String>,
+    pub modalities_output: Vec<String>,
+}
 
 /// Events delivered asynchronously from background tasks to [`crate::FloatSuiteApp`].
 #[derive(Debug)]
@@ -56,6 +88,22 @@ pub enum BackendEvent {
     /// One or more workspace files were added, modified, or removed on disk (background watcher).
     WorkspaceFilesChanged {
         paths: Vec<PathBuf>,
+    },
+    /// A chat completion request to the configured OpenAI-compatible AI endpoint finished.
+    AiChatFinished {
+        request_id: u64,
+        /// Assistant reply text on success, or a user-facing error message.
+        result: Result<String, String>,
+    },
+    /// `GET {base_url}/models` returned the list of models exposed by the configured endpoint.
+    AiModelsFetched {
+        request_id: u64,
+        result: Result<Vec<String>, String>,
+    },
+    /// models.dev lookup for the selected model finished (`Ok(None)` when not listed).
+    AiModelInfoFetched {
+        request_id: u64,
+        result: Result<Option<AiModelInfo>, String>,
     },
     PluginActionFinished {
         plugin_name: String,
@@ -177,6 +225,514 @@ enum RawBackendEvent {
     Other(BackendEvent),
 }
 
+/// Parses an OpenAI-compatible `base_url` into a target endpoint (`scheme://host[:port]`) plus
+/// the `.../chat/completions` request path (appending it only when not already present).
+/// Parses an `http://` / `https://` URL into a connect target, absolute request path and Host
+/// header value (including `:port` for non-default ports).
+fn parse_http_endpoint(
+    url: &str,
+    what: &str,
+) -> Result<(TargetEndpoint, String, String), String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("{what}为空"));
+    }
+    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
+        return Err(format!("{what}需以 http:// 或 https:// 开头"));
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("不支持的协议: {scheme}"));
+    }
+    let default_port: u16 = if scheme == "https" { 443 } else { 80 };
+    let (authority, path_part) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() {
+        return Err(format!("{what}缺少主机名"));
+    }
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        // IPv6 literal: `[::1]` or `[::1]:8080`.
+        match after_bracket.split_once(']') {
+            Some((host, rest)) => {
+                let port = if let Some(p) = rest.strip_prefix(':') {
+                    p.parse::<u16>()
+                        .map_err(|_| format!("{what}端口无效: {p}"))?
+                } else {
+                    default_port
+                };
+                (format!("[{host}]"), port)
+            }
+            None => return Err(format!("{what}的 IPv6 字面量缺少 ]")),
+        }
+    } else if let Some((host, p)) = authority.rsplit_once(':') {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| format!("{what}端口无效: {p}"))?;
+        (host.to_owned(), port)
+    } else {
+        (authority.to_owned(), default_port)
+    };
+    if host.is_empty() {
+        return Err(format!("{what}缺少主机名"));
+    }
+    let path_part = path_part.trim_end_matches('/').to_owned();
+    let host_header = if port == default_port {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let target = TargetEndpoint { scheme, host, port };
+    Ok((target, path_part, host_header))
+}
+
+/// Parses an OpenAI-compatible `base_url` into a target plus the `/chat/completions` path.
+fn parse_ai_endpoint(base_url: &str) -> Result<(TargetEndpoint, String, String), String> {
+    let (target, base_path, host_header) = parse_http_endpoint(base_url, "AI 接口地址")?;
+    let endpoint = if base_path.ends_with("/chat/completions") {
+        base_path
+    } else if base_path.is_empty() {
+        "/chat/completions".to_owned()
+    } else {
+        format!("{base_path}/chat/completions")
+    };
+    Ok((target, endpoint, host_header))
+}
+
+/// Derives the `/models` listing path from a base URL path (or a full chat path).
+fn ai_models_path(base_path: &str) -> String {
+    let trimmed = base_path.strip_suffix("/chat/completions").unwrap_or(base_path);
+    if trimmed.is_empty() {
+        "/models".to_owned()
+    } else {
+        format!("{trimmed}/models")
+    }
+}
+
+/// Sends one JSON HTTP/1.1 request to an AI/models.dev endpoint and returns `(status, body)`.
+async fn send_json_http(
+    target: &TargetEndpoint,
+    method: &str,
+    endpoint: &str,
+    host_header: &str,
+    api_key: &str,
+    body: Option<&str>,
+    timeout_secs: u64,
+) -> Result<(u16, String), String> {
+    let mut raw = format!(
+        "{method} {endpoint} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n"
+    );
+    if body.is_some() {
+        raw.push_str("Content-Type: application/json\r\n");
+    }
+    let api_key = api_key.trim();
+    if !api_key.is_empty() {
+        raw.push_str(&format!("Authorization: Bearer {api_key}\r\n"));
+    }
+    if let Some(body) = body {
+        raw.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    raw.push_str("\r\n");
+    if let Some(body) = body {
+        raw.push_str(body);
+    }
+
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let outcome = send_raw_request(
+        target,
+        raw.as_bytes(),
+        method,
+        SendOptions {
+            timeout: Duration::from_secs(timeout_secs),
+            strict_tls: true,
+        },
+        cancel_rx,
+    )
+    .await
+    .map_err(|err| format!("请求失败: {err}"))?;
+    let resp = outcome.response;
+    let decoded = if resp.content_encoding.is_some() {
+        decompress_body(&resp.body, resp.content_encoding.as_deref())
+            .unwrap_or_else(|| resp.body.clone())
+    } else {
+        resp.body.clone()
+    };
+    Ok((
+        resp.status_code,
+        String::from_utf8_lossy(&decoded).into_owned(),
+    ))
+}
+
+/// Extracts a user-facing error detail from a non-2xx JSON response body.
+fn json_error_detail(text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message").and_then(|m| m.as_str()))
+                .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| truncate_chars(text, 400))
+}
+
+async fn send_ai_chat_async(
+    cfg: &AiChatConfig,
+    messages: &[(String, String)],
+) -> Result<String, String> {
+    let (target, endpoint, host_header) = parse_ai_endpoint(&cfg.base_url)?;
+    let message_values: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|(role, content)| {
+            serde_json::json!({
+                "role": role,
+                "content": content,
+            })
+        })
+        .collect();
+    let mut payload = serde_json::json!({
+        "model": if cfg.model.trim().is_empty() { "gpt-4.1-mini" } else { cfg.model.trim() },
+        "messages": message_values,
+        "stream": false,
+    });
+    if cfg.max_tokens > 0 {
+        payload["max_tokens"] = serde_json::json!(cfg.max_tokens);
+    }
+    let effort = cfg.reasoning_effort.trim();
+    if !effort.is_empty() {
+        payload["reasoning_effort"] = serde_json::json!(effort);
+    }
+    let body = serde_json::to_string(&payload).map_err(|err| format!("序列化 AI 请求失败: {err}"))?;
+
+    let (status, text) = send_json_http(
+        &target,
+        "POST",
+        &endpoint,
+        &host_header,
+        &cfg.api_key,
+        Some(&body),
+        90,
+    )
+    .await
+    .map_err(|err| format!("AI {err}"))?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "AI 接口返回 HTTP {status}: {}",
+            json_error_detail(&text).trim()
+        ));
+    }
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
+        format!(
+            "解析 AI 响应 JSON 失败: {err}; 响应: {}",
+            truncate_chars(&text, 300)
+        )
+    })?;
+    let content = json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|msg| msg.get("content"))
+        .and_then(|content| match content {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Array(parts) => {
+                let joined: String = parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("");
+                (!joined.is_empty()).then_some(joined)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            format!(
+                "AI 响应缺少 choices[0].message.content: {}",
+                truncate_chars(&text, 300)
+            )
+        })?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err("AI 返回了空回复".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+async fn fetch_ai_models_async(cfg: &AiChatConfig) -> Result<Vec<String>, String> {
+    let (target, base_path, host_header) = parse_http_endpoint(&cfg.base_url, "AI 接口地址")?;
+    let endpoint = ai_models_path(&base_path);
+    let (status, text) = send_json_http(
+        &target,
+        "GET",
+        &endpoint,
+        &host_header,
+        &cfg.api_key,
+        None,
+        30,
+    )
+    .await
+    .map_err(|err| format!("获取 AI 模型列表{err}"))?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "AI 模型列表返回 HTTP {status}: {}",
+            json_error_detail(&text).trim()
+        ));
+    }
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
+        format!(
+            "解析 AI 模型列表 JSON 失败: {err}; 响应: {}",
+            truncate_chars(&text, 300)
+        )
+    })?;
+    let entries = json
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| json.get("models").and_then(|v| v.as_array()))
+        .or_else(|| json.as_array())
+        .ok_or_else(|| {
+            format!(
+                "AI 模型列表响应缺少 data 数组: {}",
+                truncate_chars(&text, 300)
+            )
+        })?;
+    let mut models: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| {
+            entry.as_str().map(str::to_owned).or_else(|| {
+                entry
+                    .get("id")
+                    .or_else(|| entry.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
+        })
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .collect();
+    models.sort();
+    models.dedup();
+    if models.is_empty() {
+        return Err("AI 模型列表为空".to_owned());
+    }
+    Ok(models)
+}
+
+fn value_u64(value: Option<&serde_json::Value>) -> Option<u64> {
+    value.and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+}
+
+fn value_f64(value: Option<&serde_json::Value>) -> Option<f64> {
+    value.and_then(|v| v.as_f64())
+}
+
+fn value_string_list(value: Option<&serde_json::Value>) -> Vec<String> {
+    value
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn model_info_from_value(provider: &str, id: &str, model: &serde_json::Value) -> AiModelInfo {
+    let mut reasoning_options: Vec<String> = Vec::new();
+    if let Some(options) = model.get("reasoning_options").and_then(|v| v.as_array()) {
+        for option in options {
+            let kind = option.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if !kind.is_empty() && kind != "effort" {
+                continue;
+            }
+            for value in value_string_list(option.get("values")) {
+                if !reasoning_options.contains(&value) {
+                    reasoning_options.push(value);
+                }
+            }
+        }
+    }
+    AiModelInfo {
+        provider: provider.to_owned(),
+        id: id.to_owned(),
+        name: model
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(id)
+            .to_owned(),
+        reasoning: model
+            .get("reasoning")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        reasoning_options,
+        temperature: model
+            .get("temperature")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        tool_call: model
+            .get("tool_call")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        limit_context: value_u64(model.get("limit").and_then(|v| v.get("context"))),
+        limit_output: value_u64(model.get("limit").and_then(|v| v.get("output"))),
+        cost_input: value_f64(model.get("cost").and_then(|v| v.get("input"))),
+        cost_output: value_f64(model.get("cost").and_then(|v| v.get("output"))),
+        modalities_input: value_string_list(
+            model.get("modalities").and_then(|v| v.get("input")),
+        ),
+        modalities_output: value_string_list(
+            model.get("modalities").and_then(|v| v.get("output")),
+        ),
+    }
+}
+
+/// Scores how well a models.dev provider corresponds to the configured `base_url` host:
+/// `3` = provider `api` host matches exactly, `2` = provider id / name appears as a host label
+/// (covers providers like `openai` that omit `api` in the catalog), `0` = no signal.
+fn provider_host_score(provider_key: &str, provider: &serde_json::Value, base_host: &str) -> u8 {
+    if let Some(api) = provider.get("api").and_then(|v| v.as_str())
+        && let Ok((target, _, _)) = parse_http_endpoint(api, "provider api")
+    {
+        let api_host = target.host.trim_matches(['[', ']']).to_ascii_lowercase();
+        if api_host == base_host {
+            return 3;
+        }
+    }
+    let id_lower = provider_key.to_ascii_lowercase();
+    if !id_lower.is_empty()
+        && (base_host == id_lower
+            || base_host.split('.').any(|label| label == id_lower)
+            || base_host.contains(&id_lower))
+    {
+        return 2;
+    }
+    if let Some(name) = provider.get("name").and_then(|v| v.as_str()) {
+        let name_lower: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        if !name_lower.is_empty() && base_host.contains(&name_lower) {
+            return 2;
+        }
+    }
+    0
+}
+
+/// Matches `model_id` inside the models.dev catalog, preferring providers whose `api` host or
+/// id/name corresponds to the configured `base_url` host, then falling back to an exact/canonical
+/// id match in any provider.
+fn match_models_dev_model(
+    catalog: &serde_json::Value,
+    base_url: &str,
+    model_id: &str,
+) -> Option<AiModelInfo> {
+    let model_id = model_id.trim();
+    if model_id.is_empty() {
+        return None;
+    }
+    let base_host = parse_http_endpoint(base_url, "AI 接口地址")
+        .ok()
+        .map(|(target, _, _)| target.host.trim_matches(['[', ']']).to_ascii_lowercase());
+    let providers = catalog.as_object()?;
+    let mut best: Option<(u8, AiModelInfo)> = None;
+    for (provider_key, provider) in providers {
+        let provider_name = provider
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(provider_key.as_str());
+        let score = base_host
+            .as_deref()
+            .map_or(0, |host| provider_host_score(provider_key, provider, host));
+        let Some(models) = provider.get("models").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let direct = models
+            .get(model_id)
+            .map(|meta| model_info_from_value(provider_name, model_id, meta));
+        let canonical = if direct.is_none() {
+            models
+                .iter()
+                .find(|(_, meta)| {
+                    meta.get("canonical_model_id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|canonical| canonical == model_id)
+                })
+                .map(|(id, meta)| model_info_from_value(provider_name, id, meta))
+        } else {
+            None
+        };
+        if let Some(info) = direct.or(canonical) {
+            let replace = match &best {
+                Some((best_score, _)) => score > *best_score,
+                None => true,
+            };
+            if replace {
+                best = Some((score, info));
+            }
+            if score == 3 {
+                break;
+            }
+        }
+    }
+    best.map(|(_, info)| info)
+}
+
+/// Fetches (or reuses the cached) models.dev catalog and matches the selected model.
+async fn lookup_ai_model_info_async(
+    cache: ModelsDevCache,
+    models_dev_url: &str,
+    base_url: &str,
+    model_id: &str,
+) -> Result<Option<AiModelInfo>, String> {
+    let url = models_dev_url.trim();
+    if url.is_empty() || model_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let cached = {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .filter(|(cached_url, _)| cached_url == url)
+            .map(|(_, value)| Arc::clone(value))
+    };
+    let catalog = match cached {
+        Some(value) => value,
+        None => {
+            let (target, endpoint, host_header) = parse_http_endpoint(url, "models.dev 地址")?;
+            let (status, text) =
+                send_json_http(&target, "GET", &endpoint, &host_header, "", None, 30)
+                    .await
+                    .map_err(|err| format!("获取 models.dev 目录{err}"))?;
+            if !(200..300).contains(&status) {
+                return Err(format!(
+                    "models.dev 返回 HTTP {status}: {}",
+                    json_error_detail(&text).trim()
+                ));
+            }
+            let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
+                format!(
+                    "解析 models.dev 目录 JSON 失败: {err}; 响应: {}",
+                    truncate_chars(&text, 300)
+                )
+            })?;
+            let value = Arc::new(value);
+            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = Some((url.to_owned(), Arc::clone(&value)));
+            value
+        }
+    };
+    Ok(match_models_dev_model(&catalog, base_url, model_id))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
 enum ProxyControlMsg {
     Started {
         generation: u64,
@@ -187,6 +743,9 @@ enum ProxyControlMsg {
         error: String,
     },
 }
+
+/// Process-wide cached models.dev catalog keyed by its source URL.
+type ModelsDevCache = Arc<Mutex<Option<(String, Arc<serde_json::Value>)>>>;
 
 /// Snapshot of `(mtime_nanos, len)` for every watched workspace file.
 type WorkspaceFileStamps = HashMap<PathBuf, (u128, u64)>;
@@ -266,6 +825,7 @@ pub struct BackendBridge {
     plugin_manager: Arc<PluginManager>,
     plugin_reload_seq: std::sync::atomic::AtomicU64,
     workspace_watch_cancel: Option<Arc<AtomicBool>>,
+    models_dev_cache: ModelsDevCache,
 }
 
 impl BackendBridge {
@@ -309,6 +869,7 @@ impl BackendBridge {
             plugin_manager,
             plugin_reload_seq: std::sync::atomic::AtomicU64::new(0),
             workspace_watch_cancel: None,
+            models_dev_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -531,6 +1092,56 @@ impl BackendBridge {
     ///
     /// Opens the new database before tearing down the previous workspace so a failure
     /// preserves the currently active workspace store and proxy state.
+    /// Sends an OpenAI-compatible Chat Completions request on the Tokio runtime and reports the
+    /// assistant reply through [`BackendEvent::AiChatFinished`].
+    pub fn send_ai_chat(&self, request_id: u64, cfg: AiChatConfig, messages: Vec<(String, String)>) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let outcome = send_ai_chat_async(&cfg, &messages).await;
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiChatFinished {
+                request_id,
+                result: outcome,
+            }));
+            wake();
+        });
+    }
+
+    /// Fetches the available model ids from `GET {base_url}/models` asynchronously.
+    pub fn fetch_ai_models(&self, request_id: u64, cfg: AiChatConfig) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let outcome = fetch_ai_models_async(&cfg).await;
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiModelsFetched {
+                request_id,
+                result: outcome,
+            }));
+            wake();
+        });
+    }
+
+    /// Fetches (with process-wide per-URL caching) the models.dev catalog and matches the model.
+    pub fn lookup_ai_model_info(
+        &self,
+        request_id: u64,
+        models_dev_url: String,
+        base_url: String,
+        model: String,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        let cache = Arc::clone(&self.models_dev_cache);
+        self.runtime.spawn(async move {
+            let outcome = lookup_ai_model_info_async(cache, &models_dev_url, &base_url, &model).await;
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiModelInfoFetched {
+                request_id,
+                result: outcome,
+            }));
+            wake();
+        });
+    }
+
     pub fn open_workspace_store(
         &mut self,
         workspace: &Workspace,
@@ -974,6 +1585,132 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
     use std::time::Instant;
+
+    #[test]
+    fn parse_ai_endpoint_handles_paths_ports_and_rejects_invalid_urls() {
+        let (target, endpoint, host) =
+            parse_ai_endpoint("https://api.openai.com/v1").expect("default endpoint");
+        assert_eq!(target.scheme, "https");
+        assert_eq!(target.host, "api.openai.com");
+        assert_eq!(target.port, 443);
+        assert_eq!(endpoint, "/v1/chat/completions");
+        assert_eq!(host, "api.openai.com");
+
+        let (target, endpoint, host) =
+            parse_ai_endpoint("http://127.0.0.1:9000/").expect("local endpoint");
+        assert_eq!(target.scheme, "http");
+        assert_eq!(target.host, "127.0.0.1");
+        assert_eq!(target.port, 9000);
+        assert_eq!(endpoint, "/chat/completions");
+        assert_eq!(host, "127.0.0.1:9000");
+
+        let (_, endpoint, _) =
+            parse_ai_endpoint("https://proxy.local/openai/v1/chat/completions")
+                .expect("full chat path kept as-is");
+        assert_eq!(endpoint, "/openai/v1/chat/completions");
+
+        let (target, endpoint, host) =
+            parse_ai_endpoint("http://[::1]:8080/v1").expect("ipv6 endpoint");
+        assert_eq!(target.host, "[::1]");
+        assert_eq!(target.port, 8080);
+        assert_eq!(endpoint, "/v1/chat/completions");
+        assert_eq!(host, "[::1]:8080");
+
+        assert!(parse_ai_endpoint("").is_err());
+        assert!(parse_ai_endpoint("api.openai.com/v1").is_err());
+        assert!(parse_ai_endpoint("ftp://api.openai.com/v1").is_err());
+        assert!(parse_ai_endpoint("http://127.0.0.1:notaport/v1").is_err());
+
+        // /models path derivation works for both base URLs and full chat completion URLs.
+        let (_, base, _) = parse_http_endpoint("https://api.openai.com/v1", "AI").expect("base");
+        assert_eq!(ai_models_path(&base), "/v1/models");
+        let (_, full, _) =
+            parse_http_endpoint("https://api.openai.com/v1/chat/completions", "AI").expect("full");
+        assert_eq!(ai_models_path(&full), "/v1/models");
+    }
+
+    #[test]
+    fn match_models_dev_model_prefers_same_host_and_extracts_reasoning_levels() {
+        let catalog = serde_json::json!({
+            "gateway": {
+                "id": "gateway",
+                "name": "Gateway",
+                "api": "https://gateway.example.com/v1",
+                "models": {
+                    "shared-model": {
+                        "id": "shared-model",
+                        "name": "Shared (Gateway)",
+                        "reasoning": false,
+                        "limit": {"context": 8000, "output": 1000}
+                    }
+                }
+            },
+            "direct": {
+                "id": "direct",
+                "name": "Direct Provider",
+                "api": "https://api.example.com/v1",
+                "models": {
+                    "shared-model": {
+                        "id": "shared-model",
+                        "name": "Shared (Direct)",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high"]}],
+                        "temperature": true,
+                        "tool_call": true,
+                        "limit": {"context": 128000, "output": 16384},
+                        "cost": {"input": 0.1, "output": 0.4},
+                        "modalities": {"input": ["text", "image"], "output": ["text"]}
+                    },
+                    "alias-model": {
+                        "id": "canonical-model",
+                        "name": "Canonical",
+                        "canonical_model_id": "alias-model",
+                        "reasoning": false,
+                        "limit": {"context": 32000, "output": 4096}
+                    }
+                }
+            }
+        });
+        let info = match_models_dev_model(&catalog, "https://api.example.com/v1", "shared-model")
+            .expect("host-matched model");
+        assert_eq!(info.provider, "Direct Provider");
+        assert_eq!(info.name, "Shared (Direct)");
+        assert_eq!(info.reasoning_options, vec!["low", "medium", "high"]);
+        assert_eq!(info.limit_context, Some(128000));
+        assert_eq!(info.limit_output, Some(16384));
+        assert_eq!(info.cost_input, Some(0.1));
+        assert_eq!(info.modalities_input, vec!["text", "image"]);
+
+        let fallback = match_models_dev_model(&catalog, "https://other.example/v1", "alias-model")
+            .expect("canonical fallback");
+        assert_eq!(fallback.id, "alias-model");
+        assert_eq!(fallback.name, "Canonical");
+        assert_eq!(fallback.limit_output, Some(4096));
+        assert!(
+            match_models_dev_model(&catalog, "https://api.example.com/v1", "missing").is_none()
+        );
+
+        // Providers such as OpenAI omit `api` in models.dev; id/name host-label matching covers them.
+        let api_less = serde_json::json!({
+            "openai": {
+                "id": "openai",
+                "name": "OpenAI",
+                "models": {
+                    "gpt-4.1-mini": {
+                        "id": "gpt-4.1-mini",
+                        "name": "GPT-4.1 mini",
+                        "reasoning": false,
+                        "temperature": true,
+                        "limit": {"context": 1047576, "output": 32768}
+                    }
+                }
+            }
+        });
+        let matched = match_models_dev_model(&api_less, "https://api.openai.com/v1", "gpt-4.1-mini")
+            .expect("api-less provider host-label match");
+        assert_eq!(matched.provider, "OpenAI");
+        assert_eq!(matched.limit_output, Some(32768));
+    }
 
     #[test]
     fn stale_proxy_generation_events_are_dropped_and_started_is_single() {

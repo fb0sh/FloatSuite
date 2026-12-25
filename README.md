@@ -15,7 +15,7 @@
   - 打开任意本地目录即进入工作区，FloatSuite 产生的数据全部集中落在 `<workspace>/.floatsuite/` 内，左侧树上部默认展开 `.floatsuite`，细横线分隔下方项目目录（单击目录展开/折叠，单击文件直接打开，支持 `Shift` / `Cmd(Ctrl)` 多选批量复制、拖拽与删除）：
     - `.floatsuite/stream.proxy`：Burp 风格实时代理拦截流入口。
     - `.floatsuite/history.flow`：SQLite WAL 抓包历史流（自动迁移旧版 `history.db`）。
-    - `.floatsuite/config/`：模块化配置（`proxy.toml`、`plugins.toml`、`workbench.toml`，兼容迁移旧版 `config.toml`，保存或外部改写自动热加载）。
+    - `.floatsuite/config/`：模块化配置（`proxy.toml`、`plugins.toml`、`workbench.toml`、`ai.toml`，兼容迁移旧版 `config.toml`，保存或外部改写自动热加载）。
     - `.floatsuite/repeater/*.http`：纯文本 Repeater 请求文件（工作区任意位置的 `.http` 均以可交互 Repeater 渲染，二进制 Body 自动 `# @body-encoding base64` 无损保存）。
     - `.floatsuite/plugins/*.js`：零外部运行时依赖的嵌入式 QuickJS-NG 单文件插件。
 - **Burp 风格 HTTP/HTTPS MITM Proxy（`stream.proxy`）**
@@ -28,6 +28,9 @@
 - **Winc 无边框代码编辑器 + `.toml` 可视化编辑**
   - 任意 `.toml` 文件默认进入**可视化表单模式**（内置 `.floatsuite/config/*.toml` 专用表单 + 通用 `.toml` 递归节/字段编辑），顶部一键在 `可视化 | 源码` 之间双向切换。
   - 源码/普通文件采用 Winc 风格无边框代码编辑器：右对齐行号槽、圆角当前行高亮、Light/Dark 语法高亮（TOML / JSON / JS / TS / Rust / Python / YAML / Shell / Markdown / HTTP）、Undo/Redo、自动缩进与底部状态栏 `行:列 · EOL · UTF-8 · 空格: 2 · 语言` 指标。
+- **右侧 AI 助手面板（`ai.toml` OpenAI 兼容接口 + models.dev 元数据）**
+  - 顶栏 `AI` 按钮呼出右侧浮动卡片（与左侧栏同款滑入动画、可拖拽分隔条与双击重置，支持拖拽折叠），可直接与任意 OpenAI 兼容 Chat Completions 接口对话；内置 FloatSuite 插件契约 System Prompt，可让 AI 生成单文件 `.js` 插件，一键保存到 `.floatsuite/plugins/` 并自动热重载。
+  - 打开面板自动调用 `GET {base_url}/models` 填充模型下拉选择（支持手动刷新）；按所选模型从 `models.dev` 自动匹配上下文/输出上限、价格、模态与工具调用/推理能力，并自动填写 `max_tokens` 与推理档位（`reasoning_effort`），面板内可直接切换档位（低/中/高等）并同步写回 `ai.toml`。
 - **嵌入式 QuickJS-NG 插件系统**
   - 单文件 `.js`（ESM）即可编写 `onRequest` / `onResponse` / `onAction` 钩子；Rust 侧 `ScopeMatcher` 预过滤 + 懒加载 Body + 多核 worker 池超时熔断 + 原生 `fs.crypto` / `fs.encoding` / `fs.compress` / `fs.log` 加速 API。
 - **Winc 风格浮动多标签终端**

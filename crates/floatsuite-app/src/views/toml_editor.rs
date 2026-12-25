@@ -1,6 +1,6 @@
 //! Visual TOML form editor with live `可视化 | 源码` dual-mode toggle.
 //!
-//! Renders specialized Winc-style forms for `.floatsuite/config/{proxy,plugins,workbench}.toml`
+//! Renders specialized Winc-style forms for `.floatsuite/config/{proxy,plugins,workbench,ai}.toml`
 //! and a clean recursive table/section editor for any `.toml` file in the workspace, keeping
 //! `file.content` bidirectionally synchronized with the Winc syntax-highlighted source editor.
 
@@ -18,6 +18,7 @@ enum KnownConfigKind {
     Proxy,
     Plugins,
     Workbench,
+    Ai,
     Generic,
 }
 
@@ -40,6 +41,7 @@ fn detect_config_kind(file: &FileTabState) -> KnownConfigKind {
             "proxy.toml" => return KnownConfigKind::Proxy,
             "plugins.toml" => return KnownConfigKind::Plugins,
             "workbench.toml" => return KnownConfigKind::Workbench,
+            "ai.toml" => return KnownConfigKind::Ai,
             _ => {}
         }
     }
@@ -81,6 +83,7 @@ pub fn show_toml_editor(
         KnownConfigKind::Proxy => "代理配置 · 保存后自动热重载",
         KnownConfigKind::Plugins => "插件配置 · 保存后自动热重载",
         KnownConfigKind::Workbench => "工作台配置 · 保存后自动热重载",
+        KnownConfigKind::Ai => "AI 助手配置 · OpenAI 兼容接口，保存后自动热重载",
         KnownConfigKind::Generic => "TOML 配置文档",
     };
 
@@ -437,6 +440,199 @@ fn show_toml_visual_form(
                                 {
                                     changed = true;
                                 }
+                            });
+                    }
+                    KnownConfigKind::Ai => {
+                        handled_keys.extend([
+                            "base_url",
+                            "api_key",
+                            "model",
+                            "max_tokens",
+                            "reasoning_effort",
+                            "models_dev_url",
+                        ]);
+                        ui.column()
+                            .w_fill()
+                            .p(16)
+                            .gap(14)
+                            .rounded(10)
+                            .bg(card_bg)
+                            .border(1, card_border)
+                            .children(|ui| {
+                                ui.text("AI 对话接口（OpenAI 兼容 Chat Completions）")
+                                    .text_size(13.5);
+
+                                let mut base_url = table
+                                    .get("base_url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("https://api.openai.com/v1")
+                                    .to_owned();
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.text("接口地址 (base_url)").text_sm();
+                                    ui.text("请求会发往 {base_url}/chat/completions，可指向任意 OpenAI 兼容服务或本地网关")
+                                        .text_size(11.5)
+                                        .muted();
+                                    if ui
+                                        .text_input(&mut base_url)
+                                        .mono()
+                                        .small()
+                                        .w_fill()
+                                        .placeholder("https://api.openai.com/v1")
+                                        .aria_label("TOML base_url")
+                                        .changed()
+                                    {
+                                        table.insert(
+                                            "base_url".to_owned(),
+                                            Value::String(base_url),
+                                        );
+                                        changed = true;
+                                    }
+                                });
+
+                                ui.separator();
+
+                                let mut model = table
+                                    .get("model")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("gpt-4.1-mini")
+                                    .to_owned();
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.text("模型名称 (model)").text_sm();
+                                    ui.text("例如 gpt-4.1-mini、deepseek-chat 或本地模型 ID")
+                                        .text_size(11.5)
+                                        .muted();
+                                    if ui
+                                        .text_input(&mut model)
+                                        .mono()
+                                        .small()
+                                        .w_fill()
+                                        .placeholder("gpt-4.1-mini")
+                                        .aria_label("TOML model")
+                                        .changed()
+                                    {
+                                        table.insert("model".to_owned(), Value::String(model));
+                                        changed = true;
+                                    }
+                                });
+
+                                ui.separator();
+
+                                let mut api_key = table
+                                    .get("api_key")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.text("API Key (api_key)").text_sm();
+                                    ui.text("仅保存在当前工作区的 ai.toml；本地无鉴权网关可留空")
+                                        .text_size(11.5)
+                                        .muted();
+                                    if ui
+                                        .text_input(&mut api_key)
+                                        .mono()
+                                        .small()
+                                        .w_fill()
+                                        .placeholder("sk-...")
+                                        .aria_label("TOML api_key")
+                                        .changed()
+                                    {
+                                        table.insert("api_key".to_owned(), Value::String(api_key));
+                                        changed = true;
+                                    }
+                                });
+
+                                ui.separator();
+
+                                let mut max_tokens_text = table
+                                    .get("max_tokens")
+                                    .and_then(Value::as_integer)
+                                    .map(|v| v.max(0).to_string())
+                                    .unwrap_or_else(|| "0".to_owned());
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.text("最大输出 Tokens (max_tokens)").text_sm();
+                                    ui.text("0 表示不传该参数；选择模型后会按 models.dev 输出上限自动填写")
+                                        .text_size(11.5)
+                                        .muted();
+                                    if ui
+                                        .text_input(&mut max_tokens_text)
+                                        .mono()
+                                        .small()
+                                        .w(180)
+                                        .placeholder("0")
+                                        .aria_label("TOML max_tokens")
+                                        .changed()
+                                    {
+                                        let parsed = max_tokens_text
+                                            .trim()
+                                            .parse::<i64>()
+                                            .ok()
+                                            .filter(|v| *v >= 0)
+                                            .unwrap_or(0);
+                                        table.insert(
+                                            "max_tokens".to_owned(),
+                                            Value::Integer(parsed),
+                                        );
+                                        changed = true;
+                                    }
+                                });
+
+                                ui.separator();
+
+                                let mut reasoning_effort = table
+                                    .get("reasoning_effort")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.text("推理档位 (reasoning_effort)").text_sm();
+                                    ui.text("例如 low / medium / high / max；留空不传，选择模型后按 models.dev 自动填写")
+                                        .text_size(11.5)
+                                        .muted();
+                                    if ui
+                                        .text_input(&mut reasoning_effort)
+                                        .mono()
+                                        .small()
+                                        .w(180)
+                                        .placeholder("留空 = 不传")
+                                        .aria_label("TOML reasoning_effort")
+                                        .changed()
+                                    {
+                                        table.insert(
+                                            "reasoning_effort".to_owned(),
+                                            Value::String(reasoning_effort),
+                                        );
+                                        changed = true;
+                                    }
+                                });
+
+                                ui.separator();
+
+                                let mut models_dev_url = table
+                                    .get("models_dev_url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("https://models.dev/api.json")
+                                    .to_owned();
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.text("模型元数据目录 (models_dev_url)").text_sm();
+                                    ui.text("用于自动匹配上下文/输出上限与推理档位；留空可关闭 models.dev 查询")
+                                        .text_size(11.5)
+                                        .muted();
+                                    if ui
+                                        .text_input(&mut models_dev_url)
+                                        .mono()
+                                        .small()
+                                        .w_fill()
+                                        .placeholder("https://models.dev/api.json")
+                                        .aria_label("TOML models_dev_url")
+                                        .changed()
+                                    {
+                                        table.insert(
+                                            "models_dev_url".to_owned(),
+                                            Value::String(models_dev_url),
+                                        );
+                                        changed = true;
+                                    }
+                                });
                             });
                     }
                     KnownConfigKind::Generic => {}

@@ -1,5 +1,6 @@
 //! Workbench shell, Winc-style floating cards, tab bar, shortcut welcome launcher, and status bar.
 
+pub mod ai_sidebar;
 pub mod file_editor;
 pub mod history;
 pub mod plugins;
@@ -14,7 +15,8 @@ use std::path::PathBuf;
 
 use cpui::accesskit::Role;
 use cpui::{
-    Align, Color, CursorIcon, FileDialog, IconName, Motion, Rect, Scrollbar, Side, Sizing, Tone, Ui,
+    Align, ButtonVariant, Color, CursorIcon, FileDialog, IconName, Motion, Rect, Scrollbar, Side,
+    Sizing, Tone, Ui,
 };
 
 use crate::actions::{Cmd, KeymapPreset, build_keymap_for, cmd_shortcut_label};
@@ -33,6 +35,8 @@ const ISLAND_MARGIN: f32 = 5.0;
 const ISLAND_GAP: f32 = 6.0;
 /// Minimum right-pane width preserved while widening the sidebar, matching Winc's `320pt`.
 const MIN_RIGHT_PANE_WIDTH: f32 = 320.0;
+/// Minimum width of the right-side AI assistant panel in logical pixels.
+const MIN_AI_PANEL_WIDTH: f32 = 280.0;
 
 fn min_sidebar_width(chrome: TopBarChrome) -> f32 {
     // Base minimum keeps `[FS] name ∨` and toolbar icons legible; on macOS / left-button chrome
@@ -234,6 +238,7 @@ enum TabBarAction {
     ToggleIntercept,
     ToggleSidebar,
     ToggleBottomTerminal,
+    ToggleAiPanel,
 }
 
 /// Renders the entire Winc-style FloatSuite workbench (floating sidebar + main card + shell footer).
@@ -294,6 +299,38 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
     }
 
+    // Right-side AI assistant panel: mirrors the left sidebar's drag/collapse/animation model.
+    let ai_min_w = MIN_AI_PANEL_WIDTH;
+    let left_taken = if app.sidebar_visible {
+        app.sidebar_width.clamp(min_w, max_w).round() + ISLAND_GAP
+    } else {
+        0.0
+    };
+    let ai_max_w = (win_w - 2.0 * ISLAND_MARGIN - left_taken - ISLAND_GAP - MIN_RIGHT_PANE_WIDTH)
+        .max(ai_min_w);
+    if let Some(drag) = app.ai_panel_drag {
+        let input = ui.input();
+        if !input.down || input.released || input.cancel {
+            app.ai_panel_drag = None;
+        } else {
+            ui.set_cursor(CursorIcon::ResizeHorizontal);
+            if let Some((px, _)) = ui.pointer() {
+                let wanted = drag.start_width + (drag.start_x - px);
+                if wanted < ai_min_w / 2.0 {
+                    if app.ai_panel_visible {
+                        app.ai_panel_width = drag.start_width;
+                        app.ai_panel_visible = false;
+                    }
+                } else {
+                    app.ai_panel_width = wanted.clamp(ai_min_w, ai_max_w).round();
+                    if !app.ai_panel_visible {
+                        app.ai_panel_visible = true;
+                    }
+                }
+            }
+        }
+    }
+
     let sidebar_target = if app.sidebar_visible { 1.0 } else { 0.0 };
     let sidebar_progress = ui
         .animate_with(
@@ -303,6 +340,16 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         )
         .clamp(0.0, 1.0);
     let clamped_w = app.sidebar_width.clamp(min_w, max_w).round();
+    let ai_target = if app.ai_panel_visible { 1.0 } else { 0.0 };
+    let ai_progress = ui
+        .animate_with(
+            "ai_panel_slide",
+            ai_target,
+            Motion::new(SIDEBAR_MOTION_SECS).ease_out(),
+        )
+        .clamp(0.0, 1.0);
+    let ai_clamped_w = app.ai_panel_width.clamp(ai_min_w, ai_max_w).round();
+    let mut ai_action: Option<ai_sidebar::AiSidebarAction> = None;
 
     let linux_border = cfg!(target_os = "linux") && !ui.window_maximized();
     ui.column()
@@ -347,10 +394,6 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 start_width: clamped_w,
                             });
                         }
-
-                        ui.column().fill().children(|ui| {
-                            show_right_pane(app, chrome, ui);
-                        });
                     } else if sidebar_progress > 0.001 {
                         // Winc-style horizontal slide: full-width sidebar card translates out
                         // to the left (`side_x = visible_w - full_w`) inside a clipping slot,
@@ -360,27 +403,111 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         let slide_x = visible_w - full_w;
                         let card_gap = (ISLAND_GAP * sidebar_progress).round();
                         let card_alpha = (sidebar_progress * 1.15).clamp(0.0, 1.0);
-                        ui.row().fill().gap(card_gap).children(|ui| {
-                            ui.row()
-                                .w(visible_w)
-                                .h_fill()
-                                .overflow_hidden()
-                                .translate(slide_x, 0.0)
-                                .opacity(card_alpha)
-                                .children(|ui| {
-                                    ui.column().w(full_w).h_fill().children(|ui| {
-                                        sidebar::show_sidebar(app, chrome, ui);
-                                    });
+                        ui.row()
+                            .w(visible_w)
+                            .h_fill()
+                            .overflow_hidden()
+                            .translate(slide_x, 0.0)
+                            .opacity(card_alpha)
+                            .children(|ui| {
+                                ui.column().w(full_w).h_fill().children(|ui| {
+                                    sidebar::show_sidebar(app, chrome, ui);
                                 });
-                            show_right_pane(app, chrome, ui);
-                        });
-                    } else {
+                            });
+                        ui.canvas(card_gap, Sizing::FILL)
+                            .pointer_events_none()
+                            .paint(|_| {});
+                    }
+
+                    // Center workspace card always fills the space left between both side panels.
+                    ui.column().fill().children(|ui| {
                         show_right_pane(app, chrome, ui);
+                    });
+
+                    let ai_full = app.ai_panel_visible && ai_progress >= 0.999;
+                    let ai_anim = !ai_full && ai_progress > 0.001;
+                    if ai_full {
+                        // Clean invisible 6px splitter mirroring the left sidebar separator.
+                        let splitter = ui
+                            .canvas(ISLAND_GAP, Sizing::FILL)
+                            .aria_role(Role::Splitter)
+                            .aria_label("AI 面板宽度分隔条")
+                            .aria_range(
+                                f64::from(ai_clamped_w),
+                                f64::from(ai_min_w),
+                                f64::from(ai_max_w),
+                            )
+                            .track_pointer()
+                            .paint(|_| {});
+                        ui.grab(&splitter);
+                        if splitter.hovered() || app.ai_panel_drag.is_some() {
+                            ui.set_cursor(CursorIcon::ResizeHorizontal);
+                        }
+                        if splitter.double_clicked() {
+                            app.ai_panel_drag = None;
+                            app.ai_panel_width =
+                                crate::state::DEFAULT_AI_PANEL_WIDTH
+                                    .clamp(ai_min_w, ai_max_w)
+                                    .round();
+                        } else if splitter.pressed()
+                            && app.ai_panel_drag.is_none()
+                            && let Some((px, _)) = ui.pointer()
+                        {
+                            app.ai_panel_drag = Some(SidebarDrag {
+                                start_x: px,
+                                start_width: ai_clamped_w,
+                            });
+                        }
+                        ui.column().w(ai_clamped_w).h_fill().children(|ui| {
+                            ai_action = ai_sidebar::show_ai_panel(app, chrome, ui);
+                        });
+                    } else if ai_anim {
+                        // Mirror of the left sidebar slide: the card translates in from the
+                        // right edge (`slide_x = full_w - visible_w`) inside a clipping slot.
+                        let full_w = ai_clamped_w;
+                        let visible_w = (full_w * ai_progress).round().max(1.0);
+                        let slide_x = full_w - visible_w;
+                        let card_gap = (ISLAND_GAP * ai_progress).round();
+                        let card_alpha = (ai_progress * 1.15).clamp(0.0, 1.0);
+                        ui.canvas(card_gap, Sizing::FILL)
+                            .pointer_events_none()
+                            .paint(|_| {});
+                        ui.row()
+                            .w(visible_w)
+                            .h_fill()
+                            .overflow_hidden()
+                            .translate(slide_x, 0.0)
+                            .opacity(card_alpha)
+                            .children(|ui| {
+                                ui.column().w(full_w).h_fill().children(|ui| {
+                                    ai_action = ai_sidebar::show_ai_panel(app, chrome, ui);
+                                });
+                            });
                     }
                 });
 
             show_status_bar(app, ui);
         });
+
+    if let Some(act) = ai_action {
+        match act {
+            ai_sidebar::AiSidebarAction::Send => app.send_ai_message(),
+            ai_sidebar::AiSidebarAction::Clear => app.clear_ai_chat(),
+            ai_sidebar::AiSidebarAction::SavePlugin => app.save_ai_plugin_draft(),
+            ai_sidebar::AiSidebarAction::OpenConfig => {
+                if let Some(path) = app.workspace.as_ref().map(|ws| ws.ai_config_path()) {
+                    app.open_path(path);
+                }
+            }
+            ai_sidebar::AiSidebarAction::Close => app.ai_panel_visible = false,
+            ai_sidebar::AiSidebarAction::RefreshModels => app.refresh_ai_models(),
+            ai_sidebar::AiSidebarAction::RefreshModelInfo => app.lookup_ai_model_info(),
+            ai_sidebar::AiSidebarAction::SelectModel(model) => app.select_ai_model(model),
+            ai_sidebar::AiSidebarAction::SetReasoning(level) => {
+                app.set_ai_reasoning_effort(level);
+            }
+        }
+    }
 }
 
 fn dispatch_actions(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
@@ -931,6 +1058,25 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                 }
             });
 
+            let ai_variant = if app.ai_panel_visible {
+                ButtonVariant::Secondary
+            } else {
+                ButtonVariant::Ghost
+            };
+            with_top_chrome_icons(ui, |ui| {
+                let ai_toggle = ui
+                    .button("切换 AI 面板")
+                    .icon(IconName::MessageSquare)
+                    .icon_only()
+                    .small()
+                    .variant(ai_variant)
+                    .aria_label("切换 AI 面板")
+                    .tooltip("AI 助手面板");
+                if ai_toggle.clicked() {
+                    action = Some(TabBarAction::ToggleAiPanel);
+                }
+            });
+
             let term_icon = if bottom_open {
                 IconName::PanelBottom
             } else {
@@ -986,6 +1132,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
             TabBarAction::ToggleIntercept => app.toggle_intercept(),
             TabBarAction::ToggleSidebar => app.sidebar_visible = !app.sidebar_visible,
             TabBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
+            TabBarAction::ToggleAiPanel => app.toggle_ai_panel(),
         }
     }
 
@@ -1319,6 +1466,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 TabBarAction::ToggleIntercept => app.toggle_intercept(),
                 TabBarAction::ToggleSidebar => app.sidebar_visible = !app.sidebar_visible,
                 TabBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
+                TabBarAction::ToggleAiPanel => app.toggle_ai_panel(),
                 TabBarAction::Activate(_)
                 | TabBarAction::Close(_)
                 | TabBarAction::CloseOthers(_)

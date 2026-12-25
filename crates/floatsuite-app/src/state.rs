@@ -25,13 +25,15 @@ use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, Proxy
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
 
 use crate::actions::{Cmd, KeymapPreset, build_keymap_for};
-use crate::backend::{BackendBridge, BackendEvent};
+use crate::backend::{AiChatConfig, AiModelInfo, BackendBridge, BackendEvent};
 use crate::clipboard::Clipboard;
 use crate::file_dialog::{DialogPurpose, FileDialogChannel};
 use crate::views;
 
 /// Default sidebar width in logical pixels (also restored by double-clicking the splitter).
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 240.0;
+/// Default width of the right-side AI assistant panel in logical pixels.
+pub const DEFAULT_AI_PANEL_WIDTH: f32 = 340.0;
 /// Default height of the Winc-style floating bottom terminal card.
 pub const DEFAULT_BOTTOM_TERMINAL_HEIGHT: f32 = 260.0;
 
@@ -968,6 +970,84 @@ pub struct PendingHistoryPluginAction {
     pub action_title: String,
 }
 
+/// Role of one AI sidebar chat message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiRole {
+    User,
+    Assistant,
+}
+
+/// One message in the AI sidebar conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiChatMessage {
+    pub role: AiRole,
+    pub content: String,
+}
+
+/// A ready-to-save single-file plugin extracted from an AI assistant reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiPluginDraft {
+    pub file_name: String,
+    pub source: String,
+}
+
+/// State for the AI assistant sidebar (session-only chat history).
+#[derive(Debug, Clone, Default)]
+pub struct AiState {
+    pub input: String,
+    pub messages: Vec<AiChatMessage>,
+    pub sending: bool,
+    pub last_error: Option<String>,
+    pub plugin_draft: Option<AiPluginDraft>,
+    pub request_id: u64,
+    /// Model ids returned by `GET {base_url}/models`.
+    pub models: Vec<String>,
+    pub models_loading: bool,
+    pub models_error: Option<String>,
+    pub models_request_id: u64,
+    /// Cache key (`base_url|api_key`) for the last `/models` fetch.
+    pub models_key: Option<String>,
+    /// models.dev metadata for the currently selected model.
+    pub model_info: Option<AiModelInfo>,
+    pub model_info_loading: bool,
+    pub model_info_error: Option<String>,
+    pub model_info_not_found: bool,
+    pub model_info_request_id: u64,
+    /// Cache key (`base_url|model|models_dev_url`) for the last models.dev lookup.
+    pub model_info_key: Option<String>,
+    /// Last `max_tokens` value auto-filled from models.dev (so switching models re-fills it
+    /// without clobbering a manually customized value).
+    pub auto_max_tokens: Option<u64>,
+}
+
+/// Built-in system prompt teaching the model FloatSuite's single-file QuickJS plugin contract.
+pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc 风格 HTTP/HTTPS 抓包调试 IDE）内置的 AI 助手。用中文简洁回答用户问题。
+你可以帮助用户编写 FloatSuite 单文件 ESM 插件（`.js`），插件保存到工作区 `.floatsuite/plugins/` 后会立即热重载。
+
+## FloatSuite 插件契约
+每个插件必须 `export const manifest = { id, name, version, description, priority, scopes, methods, contentTypes, maxBodyBytes, actions: [{ id, title, targets }] }`：
+- `scopes`: 通配 Host 数组，例如 ["api.example.com", "*.target.local"] 或 ["*"]；留空则钩子不作用于代理流量。
+- `methods`: 例如 ["POST", "PUT"]；`contentTypes`: 例如 ["application/json", "text/"]；`maxBodyBytes` 默认 1048576。
+- `actions[].targets`: 可取 "history"、"repeater"、"file"（右键菜单动作）。
+钩子函数（按需导出，不要用 import/require）：
+- `export function onRequest(req)`：`req = { scheme, host, port, method, path, query, headers (object), body (UTF-8 字符串) }`；返回 `{ headers: { ... }, method?, path?, query?, body? }` 修改请求，或 `{ drop: true }` 丢弃请求；不修改返回 undefined。
+- `export function onResponse(req, res)`：`res = { status, headers, body }`；返回 `{ status?, headers?, body?, tags?: ["..."], note?: "..." }` 可改写响应并附加 History 标签/备注。
+- `export function onAction(actionId, ctx)`：`ctx = { request?, response?, file? }`；返回 `{ notify?, copy?, replaceRepeater?: { headers?, body?, method?, path?, query?, ... }, openRepeater?: { scheme, host, port, method, path, query, headers, body, name }, saveFile?: { relativePath, content, open? } }`。
+## 原生 API `globalThis.fs`
+- `fs.crypto`: `md5/sha1/sha256/sha512(key)`, `hmacSha1/hmacSha256/hmacSha512(key, data)`, `aesCbcEncrypt/Decrypt(key, iv, data)`, `aesEcbEncrypt/Decrypt(key, data)`, `aesGcmEncrypt/Decrypt(...)`, `randomBytes(n)`（*Bytes 变体返回字节串）。
+- `fs.encoding`: `base64Encode/Decode`, `base64UrlEncode/Decode`, `hexEncode/Decode`, `urlEncode/Decode`, `utf8Encode/Decode`。
+- `fs.compress`: `gzipCompress/gzipDecompress`。
+- `fs.log`: `info/warn/error(msg)`（日志会显示在 Plugins 面板）。
+
+## 输出插件代码的格式要求
+当用户要求写插件时，只输出一个 ```js 代码块，包含完整、语法正确、可直接保存运行的源码；代码块第一行写文件名注释，例如：
+```js
+// plugin: request-header-note.js
+export const manifest = { ... };
+...
+```
+其余说明放在代码块外，简短即可。"#;
+
 /// State for the embedded QuickJS plugin system and Plugins management tab.
 #[derive(Debug, Clone, Default)]
 pub struct PluginsState {
@@ -1001,6 +1081,9 @@ pub struct FloatSuiteApp {
     pub sidebar_width: f32,
     pub sidebar_drag: Option<SidebarDrag>,
     pub sidebar_mode: SidebarMode,
+    pub ai_panel_visible: bool,
+    pub ai_panel_width: f32,
+    pub ai_panel_drag: Option<SidebarDrag>,
     pub tabs: Vec<TabEntry>,
     pub active_tab_id: Option<u64>,
     pub rename_tab_id: Option<u64>,
@@ -1019,6 +1102,7 @@ pub struct FloatSuiteApp {
     pub proxy: ProxyState,
     pub history: HistoryState,
     pub plugins: PluginsState,
+    pub ai: AiState,
     pub active_history_req_id: u64,
     pub theme_mode: ThemeMode,
     pub keymap_preset: KeymapPreset,
@@ -1116,6 +1200,9 @@ impl FloatSuiteApp {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_drag: None,
             sidebar_mode: SidebarMode::Files,
+            ai_panel_visible: false,
+            ai_panel_width: DEFAULT_AI_PANEL_WIDTH,
+            ai_panel_drag: None,
             tabs: Vec::new(),
             active_tab_id: None,
             rename_tab_id: None,
@@ -1134,6 +1221,7 @@ impl FloatSuiteApp {
             proxy: ProxyState::default(),
             history: HistoryState::default(),
             plugins: PluginsState::default(),
+            ai: AiState::default(),
             active_history_req_id: 0,
             theme_mode: ThemeMode::Light,
             keymap_preset: KeymapPreset::default(),
@@ -1197,6 +1285,7 @@ impl FloatSuiteApp {
         self.proxy.clear_editor();
         self.proxy.last_error = None;
         self.proxy.stream_proxy_template = stream_proxy_template;
+        self.ai = AiState::default();
 
         self.history = HistoryState::default();
         self.active_history_req_id = 0;
@@ -1231,6 +1320,10 @@ impl FloatSuiteApp {
         self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
         self.backend.refresh_history_count();
         self.reload_plugins_with_workspace_config();
+        if self.ai_panel_visible {
+            self.refresh_ai_models();
+            self.lookup_ai_model_info();
+        }
         self.status_message = Some("工作区已打开".to_owned());
         Ok(())
     }
@@ -1914,6 +2007,10 @@ impl FloatSuiteApp {
         let intercept_changed = prev.intercept_on_start != next.intercept_on_start;
         let plugins_changed = prev.disabled_plugins != next.disabled_plugins;
         let keymap_changed = prev.keymap_preset != next.keymap_preset;
+        let ai_source_changed = prev.ai_base_url != next.ai_base_url
+            || prev.ai_api_key != next.ai_api_key
+            || prev.ai_models_dev_url != next.ai_models_dev_url;
+        let ai_model_changed = prev.ai_model != next.ai_model;
 
         self.proxy.listen_addr_input = next.listen_addr.clone();
         self.proxy.strict_upstream_tls = next.strict_upstream_tls;
@@ -1949,6 +2046,15 @@ impl FloatSuiteApp {
             if self.keymap_preset != preset {
                 self.keymap_preset = preset;
                 self.keymap_needs_sync = true;
+            }
+        }
+        if self.ai_panel_visible {
+            if ai_source_changed {
+                self.refresh_ai_models();
+            }
+            if ai_source_changed || ai_model_changed {
+                self.ai.model_info = None;
+                self.lookup_ai_model_info();
             }
         }
         Ok(())
@@ -2126,6 +2232,277 @@ impl FloatSuiteApp {
             list
         };
         self.plugins.list = self.backend.set_disabled_plugins(&disabled);
+    }
+
+    /// Persists the mutated `workspace.config.ai_*` fields into `.floatsuite/config/ai.toml`.
+    fn persist_ai_config(&mut self) -> Result<(), String> {
+        let Some(ws) = self.workspace.as_ref() else {
+            return Err("请先打开一个工作区".to_owned());
+        };
+        ws.save_ai_config()
+            .map_err(|err| format!("保存 ai.toml 失败: {err}"))?;
+        self.config_fingerprint = ws.config_mtime_fingerprint();
+        Ok(())
+    }
+
+    /// Fetches the selectable model ids from `GET {base_url}/models`.
+    pub fn refresh_ai_models(&mut self) {
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        let cfg = AiChatConfig {
+            base_url: ws.config.ai_base_url.clone(),
+            api_key: ws.config.ai_api_key.clone(),
+            model: ws.config.ai_model.clone(),
+            max_tokens: ws.config.ai_max_tokens,
+            reasoning_effort: ws.config.ai_reasoning_effort.clone(),
+        };
+        let key = format!("{}|{}", cfg.base_url.trim(), cfg.api_key.trim());
+        self.ai.models_key = Some(key);
+        self.ai.models_loading = true;
+        self.ai.models_error = None;
+        self.ai.models_request_id = self.ai.models_request_id.saturating_add(1);
+        let request_id = self.ai.models_request_id;
+        self.backend.fetch_ai_models(request_id, cfg);
+    }
+
+    /// Fetches models.dev metadata for the configured `base_url` + `model` (cached per URL in
+    /// backend) to auto-fill `max_tokens` / `reasoning_effort` and show parameter hints.
+    pub fn lookup_ai_model_info(&mut self) {
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        let models_dev_url = ws.config.ai_models_dev_url.trim().to_owned();
+        let base_url = ws.config.ai_base_url.trim().to_owned();
+        let model = ws.config.ai_model.trim().to_owned();
+        self.ai.model_info_error = None;
+        self.ai.model_info_not_found = false;
+        if models_dev_url.is_empty() || model.is_empty() {
+            self.ai.model_info = None;
+            self.ai.model_info_loading = false;
+            self.ai.model_info_key = None;
+            return;
+        }
+        self.ai.model_info_key = Some(format!("{base_url}|{model}|{models_dev_url}"));
+        self.ai.model_info_loading = true;
+        self.ai.model_info_request_id = self.ai.model_info_request_id.saturating_add(1);
+        let request_id = self.ai.model_info_request_id;
+        self.backend
+            .lookup_ai_model_info(request_id, models_dev_url, base_url, model);
+    }
+
+    /// Toggles the right-side AI panel; opening it lazily refreshes models + models.dev info.
+    pub fn toggle_ai_panel(&mut self) {
+        self.ai_panel_visible = !self.ai_panel_visible;
+        if self.ai_panel_visible {
+            self.on_ai_panel_opened();
+        }
+    }
+
+    /// Called when the AI panel becomes visible: lazily fetches models / model metadata if the
+    /// current config changed since the last fetch.
+    pub fn on_ai_panel_opened(&mut self) {
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        let models_key = format!(
+            "{}|{}",
+            ws.config.ai_base_url.trim(),
+            ws.config.ai_api_key.trim()
+        );
+        let info_key = format!(
+            "{}|{}|{}",
+            ws.config.ai_base_url.trim(),
+            ws.config.ai_model.trim(),
+            ws.config.ai_models_dev_url.trim()
+        );
+        if self.ai.models_key.as_deref() != Some(models_key.as_str()) {
+            self.refresh_ai_models();
+        }
+        if self.ai.model_info_key.as_deref() != Some(info_key.as_str()) {
+            self.lookup_ai_model_info();
+        }
+    }
+
+    /// Selects a model returned by the API listing, persists `ai.toml`, and looks up its
+    /// models.dev metadata + auto-fills reasoning levels / output limit.
+    pub fn select_ai_model(&mut self, model: String) {
+        let model = model.trim().to_owned();
+        if model.is_empty() {
+            return;
+        }
+        let Some(ws) = self.workspace.as_mut() else {
+            self.ai.last_error = Some("请先打开一个工作区，再选择模型".to_owned());
+            return;
+        };
+        if ws.config.ai_model == model {
+            return;
+        }
+        ws.config.ai_model = model;
+        self.ai.model_info = None;
+        self.ai.model_info_not_found = false;
+        self.ai.model_info_error = None;
+        if let Err(err) = self.persist_ai_config() {
+            self.ai.last_error = Some(err);
+            return;
+        }
+        self.lookup_ai_model_info();
+    }
+
+    /// Selects a reasoning effort level (advertised by models.dev) and persists `ai.toml`.
+    pub fn set_ai_reasoning_effort(&mut self, effort: String) {
+        let Some(ws) = self.workspace.as_mut() else {
+            return;
+        };
+        if ws.config.ai_reasoning_effort == effort {
+            return;
+        }
+        ws.config.ai_reasoning_effort = effort;
+        if let Err(err) = self.persist_ai_config() {
+            self.ai.last_error = Some(err);
+        }
+    }
+
+    /// Applies models.dev metadata: stores the info card and auto-fills `max_tokens` (from
+    /// `limit.output`) and `reasoning_effort` (default reasoning level) when unset/incompatible.
+    fn apply_ai_model_info(&mut self, info: AiModelInfo) {
+        let mut config_changed = false;
+        if let Some(ws) = self.workspace.as_mut() {
+            if info.reasoning_options.is_empty() {
+                if !info.reasoning && !ws.config.ai_reasoning_effort.is_empty() {
+                    ws.config.ai_reasoning_effort.clear();
+                    config_changed = true;
+                }
+            } else if !info
+                .reasoning_options
+                .iter()
+                .any(|level| level == &ws.config.ai_reasoning_effort)
+            {
+                let default_level = info
+                    .reasoning_options
+                    .iter()
+                    .find(|level| level.as_str() == "medium")
+                    .or_else(|| {
+                        info.reasoning_options
+                            .iter()
+                            .find(|level| level.as_str() == "high")
+                    })
+                    .or_else(|| {
+                        info.reasoning_options
+                            .iter()
+                            .find(|level| level.as_str() != "none")
+                    })
+                    .or_else(|| info.reasoning_options.first());
+                if let Some(level) = default_level {
+                    ws.config.ai_reasoning_effort = level.clone();
+                    config_changed = true;
+                }
+            }
+            if let Some(limit_output) = info.limit_output {
+                let limit = limit_output.clamp(1, 1_000_000);
+                let previous_auto = self.ai.auto_max_tokens;
+                if ws.config.ai_max_tokens == 0
+                    || Some(ws.config.ai_max_tokens) == previous_auto
+                    || ws.config.ai_max_tokens > limit
+                {
+                    ws.config.ai_max_tokens = limit;
+                    config_changed = true;
+                }
+                self.ai.auto_max_tokens = Some(limit);
+            }
+        }
+        self.ai.model_info = Some(info);
+        self.ai.model_info_loading = false;
+        self.ai.model_info_not_found = false;
+        self.ai.model_info_error = None;
+        if config_changed && let Err(err) = self.persist_ai_config() {
+            self.ai.last_error = Some(err);
+        }
+    }
+
+    /// Sends the current AI sidebar input to the configured OpenAI-compatible chat endpoint.
+    pub fn send_ai_message(&mut self) {
+        if self.ai.sending {
+            return;
+        }
+        let prompt = self.ai.input.trim().to_owned();
+        if prompt.is_empty() {
+            return;
+        }
+        let Some(ws) = self.workspace.as_ref() else {
+            self.ai.last_error = Some("请先打开一个工作区，再使用 AI 助手".to_owned());
+            return;
+        };
+        let cfg = AiChatConfig {
+            base_url: ws.config.ai_base_url.clone(),
+            api_key: ws.config.ai_api_key.clone(),
+            model: ws.config.ai_model.clone(),
+            max_tokens: ws.config.ai_max_tokens,
+            reasoning_effort: ws.config.ai_reasoning_effort.clone(),
+        };
+        self.ai.messages.push(AiChatMessage {
+            role: AiRole::User,
+            content: prompt,
+        });
+        self.ai.input.clear();
+        self.ai.last_error = None;
+        self.ai.plugin_draft = None;
+        self.ai.sending = true;
+        self.ai.request_id = self.ai.request_id.saturating_add(1);
+        let request_id = self.ai.request_id;
+        let mut api_messages: Vec<(String, String)> = Vec::new();
+        api_messages.push(("system".to_owned(), AI_SYSTEM_PROMPT.to_owned()));
+        let start = self.ai.messages.len().saturating_sub(24);
+        for msg in &self.ai.messages[start..] {
+            let role = match msg.role {
+                AiRole::User => "user",
+                AiRole::Assistant => "assistant",
+            };
+            api_messages.push((role.to_owned(), msg.content.clone()));
+        }
+        self.backend.send_ai_chat(request_id, cfg, api_messages);
+    }
+
+    /// Clears the AI conversation and ignores any in-flight reply, keeping fetched model lists
+    /// and models.dev metadata cached for the active panel.
+    pub fn clear_ai_chat(&mut self) {
+        self.ai.messages.clear();
+        self.ai.input.clear();
+        self.ai.last_error = None;
+        self.ai.plugin_draft = None;
+        self.ai.sending = false;
+        self.ai.request_id = self.ai.request_id.saturating_add(1);
+    }
+
+    /// Saves the plugin code block from the latest AI reply into `.floatsuite/plugins/`, opens it
+    /// in the editor, and hot-reloads workspace plugins.
+    pub fn save_ai_plugin_draft(&mut self) {
+        let Some(draft) = self.ai.plugin_draft.clone() else {
+            return;
+        };
+        let result = match self.workspace.as_ref() {
+            Some(ws) => ws
+                .write_workspace_plugin(&draft.file_name, &draft.source)
+                .map(|path| (path, ws.plugins_dir())),
+            None => {
+                self.ai.last_error = Some("请先打开一个工作区，再保存插件".to_owned());
+                return;
+            }
+        };
+        match result {
+            Ok((path, plugin_dir)) => {
+                self.ai.plugin_draft = None;
+                self.ai.last_error = None;
+                self.refresh_file_tree();
+                self.tree_expanded.insert(plugin_dir);
+                self.reload_plugins();
+                self.open_file_tab(path.clone());
+                self.status_message = Some(format!("已保存 AI 插件并热重载: {}", file_label(&path)));
+            }
+            Err(err) => {
+                self.ai.last_error = Some(format!("保存 AI 插件失败: {err}"));
+            }
+        }
     }
 
     /// Creates a new `.js` plugin from `BUILTIN_TEMPLATES[template_idx]` inside `.floatsuite/plugins/`,
@@ -3919,6 +4296,54 @@ impl FloatSuiteApp {
                         format!("已加载 {} 个插件", report.loaded)
                     });
                 }
+                BackendEvent::AiChatFinished { request_id, result } => {
+                    if request_id == self.ai.request_id {
+                        self.ai.sending = false;
+                        match result {
+                            Ok(content) => {
+                                self.ai.plugin_draft = extract_ai_plugin_draft(&content);
+                                self.ai.messages.push(AiChatMessage {
+                                    role: AiRole::Assistant,
+                                    content,
+                                });
+                            }
+                            Err(err) => {
+                                self.ai.last_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                BackendEvent::AiModelsFetched { request_id, result } => {
+                    if request_id == self.ai.models_request_id {
+                        self.ai.models_loading = false;
+                        match result {
+                            Ok(models) => {
+                                self.ai.models = models;
+                                self.ai.models_error = None;
+                            }
+                            Err(err) => {
+                                self.ai.models_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                BackendEvent::AiModelInfoFetched { request_id, result } => {
+                    if request_id == self.ai.model_info_request_id {
+                        self.ai.model_info_loading = false;
+                        match result {
+                            Ok(Some(info)) => self.apply_ai_model_info(info),
+                            Ok(None) => {
+                                self.ai.model_info = None;
+                                self.ai.model_info_not_found = true;
+                                self.ai.model_info_error = None;
+                            }
+                            Err(err) => {
+                                self.ai.model_info = None;
+                                self.ai.model_info_error = Some(err);
+                            }
+                        }
+                    }
+                }
                 BackendEvent::WorkspaceFilesChanged { paths } => {
                     self.sync_workspace_files_changed(&paths);
                 }
@@ -4032,6 +4457,76 @@ impl App for FloatSuiteApp {
         }
         views::show_workbench(self, ui);
     }
+}
+
+/// Extracts the first JavaScript plugin code block from an AI assistant reply.
+///
+/// Recognizes ```` ```js ```` / ```` ```javascript ```` / ```` ```mjs ```` / bare fences whose body
+/// exports `manifest` or a hook function, and reads an optional first-line `// plugin: name.js`
+/// directive for the target filename (defaults to `ai-plugin.js`).
+pub fn extract_ai_plugin_draft(content: &str) -> Option<AiPluginDraft> {
+    let mut rest = content;
+    while let Some(open) = rest.find("```") {
+        let after_open = &rest[open + 3..];
+        let Some(newline_rel) = after_open.find('\n') else {
+            break;
+        };
+        let lang = after_open[..newline_rel].trim().to_ascii_lowercase();
+        let is_js = matches!(lang.as_str(), "" | "js" | "javascript" | "mjs" | "jsx");
+        let body_start = open + 3 + newline_rel + 1;
+        let tail = &rest[body_start..];
+        let Some(close_rel) = tail.find("```") else {
+            break;
+        };
+        let block = tail[..close_rel].trim_end_matches(['\r', '\n']);
+        if is_js
+            && (block.contains("export const manifest") || block.contains("export function"))
+        {
+            let file_name = extract_plugin_file_name(block);
+            return Some(AiPluginDraft {
+                file_name,
+                source: format!("{block}\n"),
+            });
+        }
+        rest = &rest[body_start + close_rel + 3..];
+    }
+    None
+}
+
+fn extract_plugin_file_name(block: &str) -> String {
+    for line in block.lines().take(6) {
+        let trimmed = line.trim();
+        let Some(comment) = trimmed.strip_prefix("//") else {
+            continue;
+        };
+        let inner = comment.trim();
+        let lower = inner.to_ascii_lowercase();
+        let candidate = if lower.starts_with("plugin:") {
+            inner.get(7..)
+        } else if lower.starts_with("@plugin:") {
+            inner.get(8..)
+        } else if lower.starts_with("file:") {
+            inner.get(5..)
+        } else {
+            None
+        };
+        if let Some(raw) = candidate {
+            let raw = raw.trim().trim_matches(['`', '"', '\'']).trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+            if base.is_empty() {
+                continue;
+            }
+            return if base.to_ascii_lowercase().ends_with(".js") {
+                base.to_owned()
+            } else {
+                format!("{base}.js")
+            };
+        }
+    }
+    "ai-plugin.js".to_owned()
 }
 
 fn prune_nested_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -4463,6 +4958,31 @@ fn parse_status_reason(raw_head: &[u8]) -> String {
 mod tests {
     use super::*;
     use floatsuite_core::storage::HistorySummary;
+
+    #[test]
+    fn extract_ai_plugin_draft_reads_js_fence_and_plugin_filename_directive() {
+        let reply = "说明文字\n\n```js\n// plugin: header-tagger.js\nexport const manifest = { id: \"header-tagger\" };\nexport function onRequest(req) { return undefined; }\n```\n\n结束。";
+        let draft = extract_ai_plugin_draft(reply).expect("plugin draft");
+        assert_eq!(draft.file_name, "header-tagger.js");
+        assert!(draft.source.starts_with("// plugin: header-tagger.js\n"));
+        assert!(draft.source.contains("export const manifest"));
+        assert!(draft.source.ends_with('\n'));
+
+        let no_directive = "```javascript\nexport function onResponse(req, res) { return { tags: [\"ai\"] }; }\n```";
+        let draft = extract_ai_plugin_draft(no_directive).expect("default file name");
+        assert_eq!(draft.file_name, "ai-plugin.js");
+
+        let with_path = "```js\n// @plugin: ../evil/../my-plugin\nimport x from 'y';\nexport const manifest = {};\n```";
+        let draft = extract_ai_plugin_draft(with_path).expect("sanitized path directive");
+        assert_eq!(draft.file_name, "my-plugin.js");
+
+        assert!(extract_ai_plugin_draft("只有普通文字，没有代码块").is_none());
+        assert!(extract_ai_plugin_draft("```python\nprint('export const manifest')\n```").is_none());
+        assert!(
+            extract_ai_plugin_draft("```js\nconst notAPlugin = 1;\n```").is_none(),
+            "plain JS without manifest/hook exports is not treated as a plugin"
+        );
+    }
 
     fn sample_summary(id: i64, host: &str) -> HistorySummary {
         HistorySummary {

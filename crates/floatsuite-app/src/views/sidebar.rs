@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use cpui::{ButtonVariant, FileDialog, IconName, Ui};
+use cpui::{FileDialog, IconName, Ui};
 use floatsuite_core::workspace::FileTreeNode;
 use floatsuite_plugin::{ActionTarget, PluginActionSpec};
 
@@ -66,10 +66,8 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         .active_tab_id
         .and_then(|id| app.tabs.iter().find(|tab| tab.id == id))
         .map(|tab| tab.kind);
-    let active_repeater_path = match active_tab_kind {
-        Some(TabKind::Repeater(rep_id)) => {
-            app.repeaters.get(&rep_id).and_then(|r| r.path.as_deref())
-        }
+    let active_repeater_path: Option<PathBuf> = match active_tab_kind {
+        Some(TabKind::Repeater(rep_id)) => app.repeaters.get(&rep_id).and_then(|r| r.path.clone()),
         _ => None,
     };
 
@@ -198,6 +196,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                 Some(SidebarAction::SetMode(SidebarMode::Modules));
                                         }
                                     });
+
                             });
                     });
                 });
@@ -445,73 +444,48 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         });
                     }
                     SidebarMode::Modules => {
-                        let queue_len = app.proxy.queue.len();
-                        let history_count = app.history.total_count;
-                        let plugins_count = app.plugins.list.len();
-                        let proxy_variant = if active_tab_kind == Some(TabKind::Proxy) {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        };
-                        let history_variant = if active_tab_kind == Some(TabKind::History) {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        };
-                        let plugins_variant = if active_tab_kind == Some(TabKind::Plugins) {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
+                        // Selection mirrors the active tab so the left list stays in sync with
+                        // the workspace, just like the Files tree tracks the active file.
+                        let mut selected_module: Option<String> = match active_tab_kind {
+                            Some(TabKind::Proxy) => Some("module:proxy".to_owned()),
+                            Some(TabKind::History) => Some("module:history".to_owned()),
+                            Some(TabKind::Plugins) => Some("module:plugins".to_owned()),
+                            _ => None,
                         };
 
-                        ui.column().w_fill().gap(2).children(|ui| {
-                            let proxy_clicked = if queue_len > 0 {
-                                ui.button(format_args!("Proxy •{queue_len}"))
-                                    .icon(IconName::Zap)
-                                    .variant(proxy_variant)
-                                    .small()
-                                    .w_fill()
-                                    .aria_label("Proxy 模块")
-                                    .clicked()
-                            } else {
-                                ui.button("Proxy")
-                                    .icon(IconName::Zap)
-                                    .variant(proxy_variant)
-                                    .small()
-                                    .w_fill()
-                                    .aria_label("Proxy 模块")
-                                    .clicked()
-                            };
-                            if proxy_clicked {
-                                action = Some(SidebarAction::OpenProxy);
-                            }
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            // Flat Winc-style left-aligned rows (same visual language as the file
+                            // tree): icon + label, hover/selection fill, full-row hit target.
+                            ui.key("sidebar_modules_tree", |ui| {
+                                ui.tree(&mut selected_module).children(|tree| {
+                                    let resp = tree
+                                        .item("module:proxy".to_owned(), "Proxy")
+                                        .icon(IconName::Zap)
+                                        .show();
+                                    if resp.clicked() || resp.submitted() {
+                                        action = Some(SidebarAction::OpenProxy);
+                                    }
 
-                            if ui
-                                .button(format_args!("History ({history_count})"))
-                                .icon(IconName::History)
-                                .variant(history_variant)
-                                .small()
-                                .w_fill()
-                                .aria_label("History 模块")
-                                .clicked()
-                            {
-                                action = Some(SidebarAction::OpenHistory);
-                            }
+                                    let resp = tree
+                                        .item("module:history".to_owned(), "History")
+                                        .icon(IconName::History)
+                                        .show();
+                                    if resp.clicked() || resp.submitted() {
+                                        action = Some(SidebarAction::OpenHistory);
+                                    }
 
-                            if ui
-                                .button(format_args!("Plugins ({plugins_count})"))
-                                .icon(IconName::Plug)
-                                .variant(plugins_variant)
-                                .small()
-                                .w_fill()
-                                .aria_label("Plugins 模块")
-                                .clicked()
-                            {
-                                action = Some(SidebarAction::OpenPlugins);
-                            }
+                                    let resp = tree
+                                        .item("module:plugins".to_owned(), "Plugins")
+                                        .icon(IconName::Plug)
+                                        .show();
+                                    if resp.clicked() || resp.submitted() {
+                                        action = Some(SidebarAction::OpenPlugins);
+                                    }
+                                });
+                            });
 
                             ui.separator();
-                            ui.row().w_fill().px(6).py(2).items_center().children(|ui| {
+                            ui.row().w_fill().px(8).py(2).items_center().children(|ui| {
                                 ui.text("Repeater 请求").text_size(11.5).muted();
                                 ui.spacer();
                                 ui.text(format_args!("{}", app.http_files_cache.len()))
@@ -520,54 +494,37 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     .tabular_nums(true);
                             });
                             if app.http_files_cache.is_empty() {
-                                ui.column().w_fill().px(6).py(4).gap(6).children(|ui| {
+                                ui.column().w_fill().px(8).py(4).gap(6).children(|ui| {
                                     ui.text("暂无 .http 请求文件").text_size(11.5).muted();
                                     if ui
                                         .button("新建 Repeater")
                                         .icon(IconName::Plus)
                                         .small()
                                         .outline()
-                                        .w_fill()
                                         .clicked()
                                     {
                                         action = Some(SidebarAction::NewRepeater);
                                     }
                                 });
                             } else {
-                                for path in &app.http_files_cache {
-                                    let label = path_name_cow(path);
-                                    let item_variant =
-                                        if active_repeater_path == Some(path.as_path()) {
-                                            ButtonVariant::Secondary
-                                        } else {
-                                            ButtonVariant::Ghost
-                                        };
-                                    ui.key(path, |ui| {
-                                        if ui
-                                            .button(format_args!("{label}"))
-                                            .icon(IconName::Send)
-                                            .variant(item_variant)
-                                            .small()
-                                            .w_fill()
-                                            .aria_label(format_args!("打开 Repeater {label}"))
-                                            .clicked()
-                                        {
-                                            action = Some(SidebarAction::OpenPath(path.clone()));
+                                let mut selected_http: Option<String> = active_repeater_path
+                                    .as_deref()
+                                    .map(|path| format!("http:{}", path.display()));
+                                ui.key("sidebar_http_tree", |ui| {
+                                    ui.tree(&mut selected_http).children(|tree| {
+                                        for path in &app.http_files_cache {
+                                            let label = path_name_cow(path);
+                                            let key = format!("http:{}", path.display());
+                                            let resp = tree
+                                                .item(key, format_args!("{label}"))
+                                                .icon(IconName::Send)
+                                                .show();
+                                            if resp.clicked() || resp.submitted() {
+                                                action = Some(SidebarAction::OpenPath(path.clone()));
+                                            }
                                         }
                                     });
-                                }
-                            }
-
-                            ui.separator();
-                            if ui
-                                .button("导出 CA 证书 (PEM)")
-                                .icon(IconName::Shield)
-                                .ghost()
-                                .small()
-                                .w_fill()
-                                .clicked()
-                            {
-                                action = Some(SidebarAction::ExportCa(CaExportFormat::Pem));
+                                });
                             }
                         });
                     }

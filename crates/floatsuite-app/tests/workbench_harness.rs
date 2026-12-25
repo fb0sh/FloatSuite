@@ -65,10 +65,11 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
     h.shortcut(Shortcut::parse("ctrl-`").expect("parse ctrl-`"));
     assert!(h.find(Role::Document, "终端画布").is_none());
 
-    // 4) Switch Sidebar to Modules mode -> Proxy/History entries visible
+    // 4) Switch Sidebar to Modules mode -> Winc-style left-aligned Proxy/History rows visible
     h.click(Role::Button, "功能模块模式");
-    assert!(h.find(Role::Button, "Proxy 模块").is_some());
-    assert!(h.find(Role::Button, "History 模块").is_some());
+    assert!(h.find(Role::TreeItem, "Proxy").is_some());
+    assert!(h.find(Role::TreeItem, "History").is_some());
+    assert!(h.find(Role::TreeItem, "Plugins").is_some());
 }
 
 #[test]
@@ -1427,7 +1428,7 @@ fn plugins_tab_creates_template_toggles_and_reloads() {
     // Open Plugins tab via sidebar Modules view
     h.click(Role::Button, "功能模块模式");
     h.frame();
-    h.click(Role::Button, "Plugins 模块");
+    h.click(Role::TreeItem, "Plugins");
     h.frame();
     assert!(
         h.app
@@ -2414,6 +2415,394 @@ fn stream_proxy_idle_view_renders_file_template_and_sidebar_has_no_proxy_footer(
 }
 
 #[test]
+fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin() {
+    use std::io::Write;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock AI server");
+    let mock_port = listener.local_addr().expect("mock AI addr").port();
+    let recorded: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_srv = Arc::clone(&recorded);
+    let plugin_reply = "好的，这是一个给请求加时间戳头的插件：\n\n```js\n// plugin: header-tagger.js\nexport const manifest = {\n  id: \"header-tagger\",\n  name: \"Header Tagger\",\n  version: \"0.1.0\",\n  description: \"由 AI 生成的示例插件\",\n  priority: 100,\n  scopes: [\"api.example.com\"],\n  actions: [{ id: \"noop\", title: \"无操作\", targets: [\"history\"] }],\n};\n\nexport function onRequest(req) {\n  return { headers: { \"X-AI-Tag\": \"1\" } };\n}\n```\n";
+    let models_body = serde_json::to_string(&serde_json::json!({
+        "object": "list",
+        "data": [
+            {"id": "mock-model", "object": "model"},
+            {"id": "mock-reasoner", "object": "model"}
+        ]
+    }))
+    .expect("serialize models");
+    let models_dev_body = serde_json::to_string(&serde_json::json!({
+        "mock": {
+            "id": "mock",
+            "name": "Mock Provider",
+            "api": format!("http://127.0.0.1:{mock_port}/v1"),
+            "models": {
+                "mock-model": {
+                    "id": "mock-model",
+                    "name": "Mock Model",
+                    "reasoning": false,
+                    "reasoning_options": [],
+                    "temperature": true,
+                    "tool_call": true,
+                    "limit": {"context": 128000, "output": 16384},
+                    "cost": {"input": 0.1, "output": 0.4},
+                    "modalities": {"input": ["text", "image"], "output": ["text"]}
+                },
+                "mock-reasoner": {
+                    "id": "mock-reasoner",
+                    "name": "Mock Reasoner",
+                    "reasoning": true,
+                    "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high"]}],
+                    "temperature": false,
+                    "tool_call": true,
+                    "limit": {"context": 1000000, "output": 131072},
+                    "cost": {"input": 0.5, "output": 1.5},
+                    "modalities": {"input": ["text"], "output": ["text"]}
+                }
+            }
+        }
+    }))
+    .expect("serialize models.dev catalog");
+    let _server = thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let req = read_http_request_blocking(&mut stream);
+            if req.is_empty() {
+                continue;
+            }
+            recorded_srv.lock().expect("lock").push(req.clone());
+            let req_text = String::from_utf8_lossy(&req);
+            let first_line = req_text.lines().next().unwrap_or("");
+            let (status, content_type, body) = if first_line.starts_with("GET /v1/models ") {
+                ("200 OK", "application/json", models_body.clone())
+            } else if first_line.starts_with("GET /models-dev/api.json ") {
+                (
+                    "200 OK",
+                    "application/json",
+                    models_dev_body.clone(),
+                )
+            } else if first_line.starts_with("POST /v1/chat/completions ") {
+                (
+                    "200 OK",
+                    "application/json",
+                    serde_json::to_string(&serde_json::json!({
+                        "id": "chatcmpl-test",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": plugin_reply},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                    .expect("serialize chat response"),
+                )
+            } else {
+                ("404 Not Found", "application/json", "{\"error\":{\"message\":\"not found\"}}".to_owned())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join(".floatsuite/config")).expect("config dir");
+    fs::write(
+        dir.path().join(".floatsuite/config/ai.toml"),
+        format!(
+            "base_url = \"http://127.0.0.1:{mock_port}/v1\"\napi_key = \"test-key\"\nmodel = \"mock-model\"\nmax_tokens = 0\nreasoning_effort = \"\"\nmodels_dev_url = \"http://127.0.0.1:{mock_port}/models-dev/api.json\"\n"
+        ),
+    )
+    .expect("write ai.toml");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) ai.toml opens in the visual TOML editor with dedicated AI fields.
+    h.click(Role::TreeItem, "ai.toml");
+    h.frame();
+    assert!(h.find(Role::TextInput, "TOML base_url").is_some());
+    assert!(h.find(Role::TextInput, "TOML model").is_some());
+    assert!(h.find(Role::TextInput, "TOML api_key").is_some());
+    assert!(h.find(Role::TextInput, "TOML max_tokens").is_some());
+    assert!(h.find(Role::TextInput, "TOML reasoning_effort").is_some());
+    assert!(h.find(Role::TextInput, "TOML models_dev_url").is_some());
+
+    // 2) Right-side AI panel opens via the top-bar toggle as a floating card on the right.
+    h.click(Role::Button, "切换 AI 面板");
+    h.frame();
+    assert!(h.app.ai_panel_visible);
+    assert_eq!(
+        h.app.ai_panel_width,
+        floatsuite_app::state::DEFAULT_AI_PANEL_WIDTH
+    );
+    assert!(h.find(Role::Splitter, "AI 面板宽度分隔条").is_some());
+    assert!(h.find(Role::Button, "发送 AI 消息").is_some());
+    assert!(h.find(Role::MultilineTextInput, "AI 输入框").is_some());
+
+    // 3) Opening the panel fetches GET /models and matches models.dev metadata, auto-filling
+    //    max_tokens (limit.output 16384) in ai.toml.
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app.ai.models.len() == 2
+            && h.app.ai.model_info.is_some()
+            && h.app.workspace.as_ref().is_some_and(|ws| ws.config.ai_max_tokens == 16384)
+    });
+    assert_eq!(h.app.ai.models, vec!["mock-model", "mock-reasoner"]);
+    let info = h.app.ai.model_info.clone().expect("models.dev info");
+    assert_eq!(info.provider, "Mock Provider");
+    assert_eq!(info.name, "Mock Model");
+    assert_eq!(info.limit_context, Some(128000));
+    assert_eq!(info.limit_output, Some(16384));
+    assert!(info.temperature && info.tool_call && !info.reasoning);
+    assert!(h.find(Role::ComboBox, "AI 模型选择").is_some());
+    assert!(h.find(Role::Button, "刷新模型列表").is_some());
+    let ai_toml_after_autofill = fs::read_to_string(dir.path().join(".floatsuite/config/ai.toml"))
+        .expect("read ai.toml");
+    assert!(ai_toml_after_autofill.contains("max_tokens = 16384"));
+    let initial_reqs = recorded
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|req| String::from_utf8_lossy(req).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(initial_reqs.contains("GET /v1/models HTTP/1.1\r\n"));
+    assert!(initial_reqs.contains("Authorization: Bearer test-key\r\n"));
+    assert!(initial_reqs.contains("GET /models-dev/api.json HTTP/1.1\r\n"));
+
+    // 4) Switching to a reasoning model persists the model and auto-fills reasoning_effort +
+    //    max_tokens from that model's models.dev entry.
+    h.click(Role::ComboBox, "AI 模型选择");
+    h.click(Role::ListBoxOption, "mock-reasoner");
+    h.frame();
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app.ai.model_info.as_ref().is_some_and(|i| i.name == "Mock Reasoner")
+            && h.app.workspace.as_ref().is_some_and(|ws| {
+                ws.config.ai_model == "mock-reasoner"
+                    && ws.config.ai_reasoning_effort == "medium"
+                    && ws.config.ai_max_tokens == 131072
+            })
+    });
+    h.frame();
+    assert!(h.find(Role::Button, "中").is_some());
+    assert!(h.find(Role::Button, "低").is_some());
+    assert!(h.find(Role::Button, "高").is_some());
+    // Choosing another reasoning tier persists it into ai.toml.
+    h.click(Role::Button, "高");
+    h.frame();
+    assert_eq!(
+        h.app.workspace.as_ref().map(|ws| ws.config.ai_reasoning_effort.clone()),
+        Some("high".to_owned())
+    );
+    let ai_toml_after_model_switch =
+        fs::read_to_string(dir.path().join(".floatsuite/config/ai.toml")).expect("read ai.toml");
+    assert!(ai_toml_after_model_switch.contains("model = \"mock-reasoner\""));
+    assert!(ai_toml_after_model_switch.contains("max_tokens = 131072"));
+    assert!(ai_toml_after_model_switch.contains("reasoning_effort = \"high\""));
+
+    // 5) Send a message -> POST /v1/chat/completions carries Bearer auth, model, max_tokens and
+    //    reasoning_effort.
+    recorded.lock().expect("lock").clear();
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    h.type_text("帮我写一个给请求加时间戳头的插件");
+    h.frame();
+    h.click(Role::Button, "发送 AI 消息");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        !h.app.ai.sending && h.app.ai.messages.len() == 2
+    });
+    h.frame();
+
+    let raw = recorded
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|req| String::from_utf8_lossy(req).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(raw.contains("POST /v1/chat/completions HTTP/1.1\r\n"));
+    assert!(raw.contains("Authorization: Bearer test-key\r\n"));
+    assert!(raw.contains("\"model\":\"mock-reasoner\""));
+    assert!(raw.contains("\"max_tokens\":131072"));
+    assert!(raw.contains("\"reasoning_effort\":\"high\""));
+    assert!(raw.contains("帮我写一个给请求加时间戳头的插件"));
+    assert!(raw.contains("FloatSuite 插件契约"));
+    assert_eq!(h.app.ai.messages[0].role, floatsuite_app::state::AiRole::User);
+    assert_eq!(h.app.ai.messages[1].role, floatsuite_app::state::AiRole::Assistant);
+    assert!(h.app.ai.last_error.is_none());
+
+    // 6) Assistant reply with a ```js block yields a save button + draft file name.
+    let draft = h.app.ai.plugin_draft.clone().expect("extracted plugin draft");
+    assert_eq!(draft.file_name, "header-tagger.js");
+    assert!(draft.source.contains("export function onRequest(req)"));
+    assert!(draft.source.starts_with("// plugin: header-tagger.js\n"));
+    assert!(h.find(Role::Button, "保存 AI 插件").is_some());
+
+    // 7) Saving writes .floatsuite/plugins/header-tagger.js, opens it, and hot-reloads plugins.
+    h.click(Role::Button, "保存 AI 插件");
+    h.frame();
+    let saved_path = dir.path().join(".floatsuite/plugins/header-tagger.js");
+    assert!(saved_path.is_file());
+    let saved_src = fs::read_to_string(&saved_path).expect("read saved plugin");
+    assert!(saved_src.contains("id: \"header-tagger\""));
+    assert!(h.app.ai.plugin_draft.is_none());
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "header-tagger")
+    });
+    assert!(
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("已保存 AI 插件"))
+    );
+
+    // 8) Clearing the chat resets messages/input.
+    h.click(Role::Button, "清空 AI 对话");
+    h.frame();
+    assert!(h.app.ai.messages.is_empty());
+    assert!(h.app.ai.plugin_draft.is_none());
+}
+
+#[test]
+fn ai_right_panel_slides_resizes_and_collapses_like_left_sidebar() {
+    use cpui::CursorIcon;
+    use floatsuite_app::state::DEFAULT_AI_PANEL_WIDTH;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800).motion(true),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    // Keep this animation/splitter test offline: point endpoints at a closed local port.
+    if let Some(ws) = h.app.workspace.as_mut() {
+        ws.config.ai_base_url = "http://127.0.0.1:1/v1".to_owned();
+        ws.config.ai_models_dev_url = String::new();
+    }
+
+    // 1) Toggle open -> slides in from the right like the left sidebar.
+    h.click(Role::Button, "切换 AI 面板");
+    assert!(h.app.ai_panel_visible);
+    h.advance(Duration::from_millis(80));
+    let mid_open = h.find(Role::MultilineTextInput, "AI 输入框");
+    assert!(mid_open.is_some(), "AI panel should be visible mid slide-in");
+    h.advance(Duration::from_millis(220));
+    assert!(h.find(Role::Splitter, "AI 面板宽度分隔条").is_some());
+    let settled_x = h.get(Role::MultilineTextInput, "AI 输入框").rect().x;
+
+    // 2) Splitter is a clean 6px Winc island gap with ResizeHorizontal hover cursor.
+    let splitter = h.get(Role::Splitter, "AI 面板宽度分隔条");
+    let rect = splitter.rect();
+    assert!((rect.w - 6.0).abs() < 0.5, "expected 6px gap, got {}", rect.w);
+    let start = splitter.center();
+    let hover_out = h.move_to(start);
+    assert_eq!(hover_out.cursor, CursorIcon::ResizeHorizontal);
+
+    // 3) Dragging left widens the right panel dynamically (mirrored from the left sidebar).
+    h.drag_at(start, (start.0 - 60.0, start.1));
+    assert!(
+        (h.app.ai_panel_width - (DEFAULT_AI_PANEL_WIDTH + 60.0)).abs() <= 1.0,
+        "expected widened AI panel (~{}), got {}",
+        DEFAULT_AI_PANEL_WIDTH + 60.0,
+        h.app.ai_panel_width
+    );
+    assert!(h.app.ai_panel_visible);
+
+    // 4) Double-clicking resets to the default width.
+    h.double_click(Role::Splitter, "AI 面板宽度分隔条");
+    assert_eq!(h.app.ai_panel_width, DEFAULT_AI_PANEL_WIDTH);
+
+    // 5) Dragging right past min_w/2 auto-collapses while preserving pre-drag width; dragging
+    //    back left in the same hold reopens seamlessly.
+    let start2 = h.get(Role::Splitter, "AI 面板宽度分隔条").center();
+    let pre_drag_w = h.app.ai_panel_width;
+    h.press_at(start2);
+    let collapse_out = h.move_to((start2.0 + pre_drag_w, start2.1));
+    assert_eq!(collapse_out.cursor, CursorIcon::ResizeHorizontal);
+    assert!(!h.app.ai_panel_visible, "dragging past min/2 must auto-collapse AI panel");
+    assert_eq!(h.app.ai_panel_width, pre_drag_w);
+    h.move_to((start2.0 - 40.0, start2.1));
+    assert!(h.app.ai_panel_visible, "dragging back must reopen AI panel");
+    assert!((h.app.ai_panel_width - (pre_drag_w + 40.0)).abs() <= 1.0);
+    h.release_at((start2.0 - 40.0, start2.1));
+    assert!(h.app.ai_panel_drag.is_none());
+    h.advance(Duration::from_millis(240));
+
+    // 6) Collapsing via top-bar toggle slides the card out to the right (mirrored animation).
+    let settled_x2 = h.get(Role::MultilineTextInput, "AI 输入框").rect().x;
+    h.click(Role::Button, "切换 AI 面板");
+    assert!(!h.app.ai_panel_visible);
+    h.advance(Duration::from_millis(80));
+    let mid_close = h.find(Role::MultilineTextInput, "AI 输入框");
+    assert!(
+        mid_close.is_some_and(|el| el.rect().x >= settled_x2 - 0.5),
+        "AI panel should slide out to the right mid-animation"
+    );
+    h.advance(Duration::from_millis(240));
+    assert!(h.find(Role::MultilineTextInput, "AI 输入框").is_none());
+    assert!(h.find(Role::Splitter, "AI 面板宽度分隔条").is_none());
+    assert!(settled_x >= 0.0);
+}
+
+#[test]
+fn sidebar_modules_mode_uses_flat_winc_rows_syncs_active_tab_and_drops_export_ca() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("demo.http"),
+        "# @target https://api.example.com:443\n# @auto-content-length true\nGET / HTTP/1.1\nHost: api.example.com\n\n",
+    )
+    .expect("write http");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.click(Role::Button, "功能模块模式");
+    h.frame();
+
+    // Flat Winc-style left-aligned rows (TreeItem, full-row hit target) instead of centered buttons.
+    assert!(h.find(Role::TreeItem, "Proxy").is_some());
+    assert!(h.find(Role::TreeItem, "History").is_some());
+    assert!(h.find(Role::TreeItem, "Plugins").is_some());
+    assert!(h.find(Role::TreeItem, "demo.http").is_some());
+    let proxy_rect = h.get(Role::TreeItem, "Proxy").rect();
+    let history_rect = h.get(Role::TreeItem, "History").rect();
+    assert!((proxy_rect.x - history_rect.x).abs() < 1.0);
+    assert!(history_rect.y > proxy_rect.y);
+
+    // Export CA was removed from the sidebar Modules layout (status bar button remains).
+    assert!(h.find(Role::Button, "导出 CA 证书 (PEM)").is_none());
+    assert!(h.find(Role::Button, "导出 CA 证书").is_some());
+
+    // Rows open their corresponding workspace views.
+    h.click(Role::TreeItem, "demo.http");
+    h.frame();
+    assert!(h.app.tabs.iter().any(|t| t.title == "demo.http"));
+
+    h.click(Role::TreeItem, "History");
+    h.frame();
+    assert!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == floatsuite_app::state::TabKind::History)
+    );
+
+    h.click(Role::TreeItem, "Proxy");
+    h.frame();
+    assert!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == floatsuite_app::state::TabKind::Proxy)
+    );
+}
+
+#[test]
 fn tab_bar_winc_style_hides_inactive_close_reveals_active_tab_and_overflow_menu() {
     let dir = tempfile::tempdir().expect("create temp workspace");
     for n in 1..=8 {
@@ -2653,4 +3042,8 @@ fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_
     assert!(saved_mise.contains("enabled = true"));
     assert!(saved_mise.contains("rust = \"1.97.1\""));
 }
+
+
+
+
 
