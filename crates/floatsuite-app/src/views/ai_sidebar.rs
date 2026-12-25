@@ -104,6 +104,26 @@ fn looks_like_cloud_without_key(base_url: &str, api_key: &str) -> bool {
         || lower.contains("api.anthropic.com")
 }
 
+fn estimate_reasoning_box_height(text: &str, streaming: bool) -> f32 {
+    let est_lines: usize = text
+        .lines()
+        .map(|line| {
+            let units: usize = line
+                .chars()
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum();
+            (units.max(1)).div_ceil(36)
+        })
+        .sum::<usize>()
+        .max(1);
+    let raw = est_lines as f32 * 17.5 + 16.0;
+    if streaming {
+        raw.clamp(56.0, 128.0)
+    } else {
+        raw.clamp(48.0, 220.0)
+    }
+}
+
 /// Renders the right-side Winc AI assistant floating card.
 pub fn show_ai_panel(
     app: &mut FloatSuiteApp,
@@ -251,7 +271,16 @@ pub fn show_ai_panel(
             }
 
             // 3) Main scrollable conversation / centered empty state.
-            ui.scroll().w_fill().h_fill().px(12).py(12).children(|ui| {
+            let (_, chat_scroll) = ui
+                .scroll()
+                .w_fill()
+                .h_fill()
+                .pl(12)
+                .pr(6)
+                .py(12)
+                .stick_to_end()
+                .scrollbar_gutter()
+                .children_with_response(|ui| {
                 if !has_workspace {
                     ui.column().w_fill().py(48).center().children(|ui| {
                         show_quiet_empty(
@@ -430,31 +459,41 @@ pub fn show_ai_panel(
                                                     Some(AiSidebarAction::ToggleReasoning(msg.id));
                                             }
                                             if msg.reasoning_expanded {
-                                                ui.row()
+                                                let is_thinking_live =
+                                                    is_streaming_here && msg.content.is_empty();
+                                                let box_h = estimate_reasoning_box_height(
+                                                    &msg.reasoning,
+                                                    is_thinking_live,
+                                                );
+                                                let box_bg = if is_dark {
+                                                    Color::hex(0x1a1f28)
+                                                } else {
+                                                    Color::hex(0xf6f7fa)
+                                                };
+                                                let mut r_scroll = ui
+                                                    .scroll()
                                                     .w_fill()
-                                                    .pl(6)
-                                                    .gap(8)
-                                                    .items_stretch()
-                                                    .children(|ui| {
-                                                        ui.column()
-                                                            .w(2)
-                                                            .rounded(1)
-                                                            .bg(t.border_strong)
-                                                            .children(|_| {});
-                                                        ui.column()
-                                                            .w_fill()
-                                                            .min_w(0)
-                                                            .children(|ui| {
-                                                                ui.rich_text::<()>(|rt| {
-                                                                    rt.text(&msg.reasoning);
-                                                                })
-                                                                .w_fill()
-                                                                .text_size(11.5)
-                                                                .line_height(17.5)
-                                                                .muted()
-                                                                .selectable();
-                                                            });
-                                                    });
+                                                    .h(box_h)
+                                                    .pl(10)
+                                                    .pr(6)
+                                                    .py(7)
+                                                    .rounded(8)
+                                                    .bg(box_bg)
+                                                    .border(1, t.border)
+                                                    .scrollbar_gutter();
+                                                if is_thinking_live {
+                                                    r_scroll = r_scroll.stick_to_end();
+                                                }
+                                                r_scroll.children(|ui| {
+                                                    ui.rich_text::<()>(|rt| {
+                                                        rt.text(&msg.reasoning);
+                                                    })
+                                                    .w_fill()
+                                                    .text_size(11.5)
+                                                    .line_height(17.5)
+                                                    .muted()
+                                                    .selectable();
+                                                });
                                             }
                                         }
 
@@ -537,6 +576,10 @@ pub fn show_ai_panel(
                     });
                 }
             });
+            if app.ai.scroll_to_bottom_requested {
+                ui.scroll_to_end(&chat_scroll);
+                app.ai.scroll_to_bottom_requested = false;
+            }
 
             // 4) Inline error strip (if last request failed)
             if let Some(err) = last_error.as_deref() {

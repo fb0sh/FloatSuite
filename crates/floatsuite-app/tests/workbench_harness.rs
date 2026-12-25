@@ -3745,6 +3745,101 @@ export function onRequest(req) {
     );
 }
 
+#[test]
+fn ai_sidebar_auto_scrolls_to_bottom_and_bounds_reasoning_in_compact_scroll_box() {
+    use floatsuite_app::state::{AiChatMessage, AiRole};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 760),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.click(Role::Button, "切换 AI 面板");
+    h.frame();
+
+    // Seed several historical turns so the outer conversation scroll area overflows.
+    for i in 1..=6u64 {
+        h.app.ai.messages.push(AiChatMessage {
+            id: i * 2 - 1,
+            role: AiRole::User,
+            content: format!("历史问题 #{i}：请分析这段抓包响应"),
+            reasoning: String::new(),
+            thinking_secs: None,
+            reasoning_expanded: false,
+            context_label: None,
+            wire_content: String::new(),
+        });
+        h.app.ai.messages.push(AiChatMessage {
+            id: i * 2,
+            role: AiRole::Assistant,
+            content: format!(
+                "历史回复 #{i}\n\n第一段详细分析内容，用于占满聊天视口以验证自动滚动到底部行为。\n\n第二段补充建议与排查步骤。"
+            ),
+            reasoning: String::new(),
+            thinking_secs: None,
+            reasoning_expanded: false,
+            context_label: None,
+            wire_content: String::new(),
+        });
+    }
+    h.app.ai.next_msg_id = 13;
+
+    // Simulate an active streaming turn with very long reasoning (~35 lines).
+    let long_reasoning = (1..=35)
+        .map(|n| format!("思考步骤 {n}：分析请求头、指纹特征、响应体结构与插件表格列定义。"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    h.app.ai.messages.push(AiChatMessage {
+        id: 13,
+        role: AiRole::Assistant,
+        content: String::new(),
+        reasoning: long_reasoning,
+        thinking_secs: None,
+        reasoning_expanded: true,
+        context_label: None,
+        wire_content: String::new(),
+    });
+    h.app.ai.sending = true;
+    h.app.ai.scroll_to_bottom_requested = true;
+    h.frame();
+    h.frame();
+
+    // 1) Reasoning box must be compact (capped <= 128pt), so the toggle header and the streaming
+    //    spinner stay close together instead of the reasoning blowing out the entire sidebar.
+    let toggle_rect = h.get(Role::Button, "切换思考过程").rect();
+    let input_rect = h.get(Role::MultilineTextInput, "AI 输入框").rect();
+    assert!(
+        toggle_rect.y >= 0.0 && toggle_rect.y + toggle_rect.h < input_rect.y,
+        "streaming reasoning header should be scrolled into view above composer: toggle={toggle_rect:?}, input={input_rect:?}"
+    );
+    // The gap from the toggle button bottom to the composer top includes the compact <=128pt
+    // reasoning box + spinner row; the toggle must not be pushed far off-screen by 35 lines.
+    assert!(
+        input_rect.y - (toggle_rect.y + toggle_rect.h) <= 220.0,
+        "compact reasoning scroll box should keep toggle near bottom above composer: toggle={toggle_rect:?}, input={input_rect:?}"
+    );
+
+    // 2) Once the final answer finishes streaming, the outer chat auto-scrolls so the newest
+    //    assistant reply's copy button is visible above the composer.
+    if let Some(last) = h.app.ai.messages.last_mut() {
+        last.reasoning_expanded = false;
+        last.thinking_secs = Some(2.4);
+        last.content = (1..=12)
+            .map(|n| format!("最终结论段落 {n}：已将框架检测脚本改为表格展示站点指纹。"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
+    h.app.ai.sending = false;
+    h.frame();
+    h.frame();
+
+    let regen_rect = h.get(Role::Button, "重新生成回复").rect();
+    assert!(
+        regen_rect.y > 0.0 && regen_rect.y + regen_rect.h <= input_rect.y,
+        "outer chat should auto-scroll to keep latest reply footer visible above composer: regen={regen_rect:?}, input={input_rect:?}"
+    );
+}
+
 
 
 

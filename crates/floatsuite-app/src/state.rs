@@ -1092,6 +1092,7 @@ pub struct AiState {
     pub thinking_started_at: Option<std::time::Instant>,
     pub attached_context: Option<AiAttachedContext>,
     pub focus_input_requested: bool,
+    pub scroll_to_bottom_requested: bool,
     pub input_focused: bool,
     pub model_filter: String,
     pub last_error: Option<String>,
@@ -3087,6 +3088,7 @@ impl FloatSuiteApp {
         self.ai.last_error = None;
         self.ai.plugin_draft = None;
         self.ai.sending = true;
+        self.ai.scroll_to_bottom_requested = true;
         self.ai.thinking_started_at = Some(std::time::Instant::now());
         self.ai.request_id = self.ai.request_id.saturating_add(1);
         let request_id = self.ai.request_id;
