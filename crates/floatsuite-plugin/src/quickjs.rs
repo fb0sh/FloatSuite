@@ -23,8 +23,8 @@ use crate::types::{
     OpenHistorySpec, OpenPluginSpec, PluginActionSpec, PluginEventOutcome, PluginInfo,
     PluginLogEntry, PluginLogLevel, PluginManifest, PluginOrigin, PluginUiContext, PluginUiPage,
     RepeaterMutation, RequestHookInput, RequestMutation, RequestPatch, ResponseHookInput,
-    ResponsePatch, SaveFileSpec, SendToAiSpec, SendToTerminalSpec, combine_path_and_query,
-    format_request_url,
+    ResponsePatch, SaveFileSpec, SendToAiSpec, SendToTerminalSpec, bundle_dir_for_entry,
+    combine_path_and_query, format_request_url,
 };
 
 /// Single-VM memory ceiling (32 MiB) per spec §5.2.
@@ -620,7 +620,10 @@ pub(crate) fn inspect_esm_plugin(
     })));
 
     let context = Context::full(&runtime).map_err(|e| PluginError::Compile(e.to_string()))?;
-    let default_id = path
+    let bundle_dir = bundle_dir_for_entry(&path);
+    let default_id = bundle_dir
+        .as_deref()
+        .unwrap_or(path.as_path())
         .file_stem()
         .and_then(|s| s.to_str())
         .map(sanitize_id)
@@ -628,9 +631,12 @@ pub(crate) fn inspect_esm_plugin(
         .unwrap_or_else(|| "plugin".to_string());
     let active_tag = ActivePluginTag::default();
     active_tag.set(&default_id);
+    if let Some(dir) = bundle_dir.as_ref() {
+        state_store.set_bundle_root(&default_id, Some(dir.clone()));
+    }
 
     let inspect_res = context.with(|ctx| {
-        install_host_api(&ctx, active_tag, log_sink, state_store)
+        install_host_api(&ctx, active_tag, log_sink, state_store.clone())
             .catch(&ctx)
             .map_err(|e| PluginError::Compile(format_caught(&e)))?;
         let module_name = path.display().to_string();
@@ -686,10 +692,14 @@ pub(crate) fn inspect_esm_plugin(
         has_render_hook,
         has_event_hook,
     ) = inspect_res?;
+    if let Some(dir) = bundle_dir.as_ref() {
+        state_store.set_bundle_root(&manifest.id, Some(dir.clone()));
+    }
     Ok(CompiledPlugin {
         manifest,
         origin,
         path,
+        bundle_dir,
         source,
         has_request_hook,
         has_response_hook,

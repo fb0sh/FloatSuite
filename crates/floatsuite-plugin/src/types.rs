@@ -302,6 +302,8 @@ pub struct PluginInfo {
     pub manifest: PluginManifest,
     pub origin: PluginOrigin,
     pub path: PathBuf,
+    /// Root `.plugin/` directory when loaded as a directory bundle (`None` for legacy single files).
+    pub bundle_dir: Option<PathBuf>,
     pub enabled: bool,
     pub status: PluginStatus,
     pub has_request_hook: bool,
@@ -1274,6 +1276,50 @@ pub fn resolve_updated_target(
         None => derived_query.unwrap_or_else(|| orig_query.to_string()),
     };
     (base_path, final_query)
+}
+
+/// Default entry file names recognized inside a `.plugin/` directory bundle.
+pub const PLUGIN_BUNDLE_ENTRY_FILES: &[&str] = &["index.js", "plugin.js"];
+
+/// Returns `true` when `path` is a `.plugin/` directory bundle on disk.
+pub fn is_plugin_bundle_dir(path: &std::path::Path) -> bool {
+    path.is_dir()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("plugin"))
+}
+
+/// Resolves the entry script (`index.js`, falling back to `plugin.js`) inside a `.plugin/` bundle.
+pub fn resolve_plugin_bundle_entry(bundle_dir: &std::path::Path) -> Option<PathBuf> {
+    if !is_plugin_bundle_dir(bundle_dir) {
+        return None;
+    }
+    for name in PLUGIN_BUNDLE_ENTRY_FILES {
+        let candidate = bundle_dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Returns the enclosing `.plugin/` bundle root when `entry_path` is a bundle entry script
+/// (`<dir>.plugin/index.js` or `<dir>.plugin/plugin.js`).
+pub fn bundle_dir_for_entry(entry_path: &std::path::Path) -> Option<PathBuf> {
+    let fname = entry_path.file_name().and_then(|n| n.to_str())?;
+    if !PLUGIN_BUNDLE_ENTRY_FILES
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(fname))
+    {
+        return None;
+    }
+    let parent = entry_path.parent()?;
+    let is_dot_plugin_dir = parent
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("plugin"));
+    is_dot_plugin_dir.then(|| parent.to_path_buf())
 }
 
 /// Builds a full URL string (`scheme://host[:port]/path[?query]`) for JS `req.url`.

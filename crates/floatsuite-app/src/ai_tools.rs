@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use floatsuite_plugin::{
     PluginCheckEvent, PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckOptions,
-    PluginLogLevel, PluginManager, PluginStatus, check_plugin_source,
+    PluginLogLevel, PluginManager, PluginStatus, bundle_dir_for_entry, check_plugin_source,
+    is_plugin_bundle_dir, resolve_plugin_bundle_entry,
 };
 
 /// Workspace context snapshot passed into an AI agent turn.
@@ -1055,6 +1056,9 @@ fn tool_write_file(root: &Path, args: &serde_json::Value, summary: String) -> Ai
 }
 
 fn is_plugin_source_rel(rel: &Path) -> bool {
+    if bundle_dir_for_entry(rel).is_some() {
+        return true;
+    }
     let ext = rel
         .extension()
         .and_then(|e| e.to_str())
@@ -1084,7 +1088,7 @@ fn tool_check_plugin(
     summary: String,
 ) -> AiToolOutcome {
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let (full_path, clean_rel) = match resolve_workspace_path(&ctx.workspace_root, rel, false, false)
+    let (resolved_path, clean_rel) = match resolve_workspace_path(&ctx.workspace_root, rel, false, false)
     {
         Ok(v) => v,
         Err(err) => {
@@ -1097,7 +1101,26 @@ fn tool_check_plugin(
             };
         }
     };
-    if !full_path.is_file() {
+    let full_path = if is_plugin_bundle_dir(&resolved_path) {
+        match resolve_plugin_bundle_entry(&resolved_path) {
+            Some(entry) => entry,
+            None => {
+                let err = format!(
+                    "plugin bundle '{}' is missing entry file index.js",
+                    clean_rel.display()
+                );
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        }
+    } else if resolved_path.is_file() {
+        resolved_path
+    } else {
         let err = format!("plugin file '{}' does not exist", clean_rel.display());
         return AiToolOutcome {
             ok: false,
@@ -1106,7 +1129,7 @@ fn tool_check_plugin(
             tool_result: format!("Error: {err}"),
             mutated_path: None,
         };
-    }
+    };
     let source = match fs::read_to_string(&full_path) {
         Ok(s) => s,
         Err(e) => {
@@ -1257,6 +1280,19 @@ fn tool_get_plugin_diagnostics(
             })
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|| info.path.to_string_lossy().replace('\\', "/"));
+        let bundle_rel = info.bundle_dir.as_ref().map(|b| {
+            b.strip_prefix(&ctx.workspace_root)
+                .ok()
+                .or_else(|| canon_root.as_deref().and_then(|r| b.strip_prefix(r).ok()))
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| b.to_string_lossy().replace('\\', "/"))
+        });
+        let bundle_name = info
+            .bundle_dir
+            .as_ref()
+            .and_then(|b| b.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
         let file_name = info
             .path
             .file_name()
@@ -1266,7 +1302,11 @@ fn tool_get_plugin_diagnostics(
             let matched = info.manifest.id.eq_ignore_ascii_case(f)
                 || rel_path.eq_ignore_ascii_case(f)
                 || file_name.eq_ignore_ascii_case(f)
-                || rel_path.ends_with(f);
+                || rel_path.ends_with(f)
+                || (!bundle_name.is_empty() && bundle_name.eq_ignore_ascii_case(f))
+                || bundle_rel
+                    .as_deref()
+                    .is_some_and(|b| b.eq_ignore_ascii_case(f) || b.ends_with(f));
             if !matched {
                 continue;
             }

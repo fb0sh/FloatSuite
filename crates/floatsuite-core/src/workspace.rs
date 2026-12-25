@@ -500,9 +500,9 @@ impl Workspace {
         Ok(())
     }
 
-    /// Writes a single-file plugin into `<root>/.floatsuite/plugins/`, preserving `.plugin` or
-    /// `.js` extension (defaulting extensionless names to `.plugin`), sanitizing the file name,
-    /// and avoiding overwrites (`name-2.plugin`, `name-3.plugin`, ...).
+    /// Writes a plugin into `<root>/.floatsuite/plugins/`, creating a `.plugin/` directory bundle
+    /// (`<stem>.plugin/index.js`) by default (or a single `<stem>.js` file when `.js` is explicitly
+    /// requested), sanitizing the name and avoiding overwrites (`name-2.plugin`, ...).
     pub fn write_workspace_plugin(
         &self,
         file_name: &str,
@@ -550,8 +550,15 @@ impl Workspace {
                 }
             }
         }
-        fs::write(&dest, source.as_bytes())?;
-        Ok(dest)
+        if ext == "plugin" {
+            fs::create_dir_all(&dest)?;
+            let entry = dest.join("index.js");
+            fs::write(&entry, source.as_bytes())?;
+            Ok(entry)
+        } else {
+            fs::write(&dest, source.as_bytes())?;
+            Ok(dest)
+        }
     }
 
     /// Recursively scans `<root>/.floatsuite` as a single root node for the top sidebar section,
@@ -1642,6 +1649,17 @@ mod tests {
             .expect("write cjk plugin");
         assert!(p3.starts_with(ws.plugins_dir()));
         assert!(p3.extension().and_then(|e| e.to_str()) == Some("js"));
+
+        let b1 = ws
+            .write_workspace_plugin("shiro-detect.plugin", "export const manifest = {};")
+            .expect("write bundle plugin");
+        assert_eq!(b1, ws.plugins_dir().join("shiro-detect.plugin/index.js"));
+        assert!(b1.is_file());
+        let b2 = ws
+            .write_workspace_plugin("shiro-detect", "export const manifest = {};")
+            .expect("write duplicate bundle plugin");
+        assert_eq!(b2, ws.plugins_dir().join("shiro-detect-2.plugin/index.js"));
+        assert!(b2.is_file());
     }
 
     #[test]

@@ -29,7 +29,8 @@ use floatsuite_plugin::{
     OpenHistorySpec, OpenPluginSpec, PluginInfo, PluginLogEntry, PluginStatus, PluginUiContext,
     PluginUiHttpMode, PluginUiItemContext, PluginUiPage, PluginUiRequestRef,
     ResolvedPluginMenuAction, SendToAiSpec, SendToTerminalSpec, apply_header_edit,
-    combine_path_and_query, format_request_url, resolve_updated_target,
+    bundle_dir_for_entry, combine_path_and_query, format_request_url, is_plugin_bundle_dir,
+    resolve_plugin_bundle_entry, resolve_updated_target,
 };
 use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent};
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
@@ -1305,7 +1306,7 @@ pub fn estimate_tokens(text: &str) -> u64 {
 
 /// Built-in system prompt teaching the model FloatSuite's single-file QuickJS plugin contract.
 pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc 风格 HTTP/HTTPS 抓包调试 IDE）内置的 AI 助手。用中文简洁回答用户问题。
-你可以帮助用户编写 FloatSuite 单文件 ESM 插件（推荐后缀 `.plugin`，同样兼容 `.js`，内部为标准 JavaScript ESM），保存到工作区 `.floatsuite/plugins/` 后立即热重载，并在编辑器中默认展示 `渲染 | 源码` 双模式视图。工作区插件覆盖同名全局插件，同目录 `.plugin` 覆盖 `.js`。
+你可以帮助用户编写 FloatSuite 插件（**推荐目录包格式 `<name>.plugin/index.js`**，可在包目录内自由存放字典 `keys.txt`、规则 JSON、模板、子目录等内置资源；同时向下兼容单文件 `.plugin` 与 `.js`），保存到工作区 `.floatsuite/plugins/` 后立即热重载，单击 `.plugin/` 目录即可打开 `渲染 | 源码` 双模式视图（点左侧小箭头展开查看包内文件）。工作区插件覆盖同名全局插件，同目录 `.plugin/` 目录包覆盖单文件 `.plugin` 与 `.js`。
 
 ## FloatSuite 插件契约：运行环境与 `export const manifest`
 - 内嵌 QuickJS-NG 引擎，**禁止 `import`/`require`**，无 Node/浏览器 DOM/fetch API，原生能力全部通过 `globalThis.fs` 调用。
@@ -1360,6 +1361,9 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
   - `query(sql, params?)` / `queryOne(sql, params?)` → 只读查询自定义 `plugin_*` 表（支持 `JOIN`/`GROUP BY`/CTE，建议加 `LIMIT`，上限 2000 行、500ms 超时）。
   - `tables()` → `[{ name, pluginId, own, createdAt }]`；`dropTable(name?)` → boolean（支持短名或完整表名）。
 - **存储选型建议**：配置/开关用 `fs.state`（跨项目默认项用 `fs.global`）；通用时间线日志/命中流用 `fs.records`；需要自定义列、主键去重、索引或 SQL 聚合分析（如按 Host 汇总指纹/漏洞/接口表）优先用 `fs.db.registerPluginTable`。
+- `fs.bundle`（`.plugin/` 目录包内置资源访问 API，严格沙箱在当前 `.plugin/` 目录内，禁止 `..`/符号链接逃逸，单文件上限 2 MiB，禁止覆写入口 `index.js`；**大字典、密钥表、Payload 列表、静态模板优先放包内资源文件并用 `fs.bundle` 读取**，顶层模块加载与各钩子均可调用）：
+  - `readText(rel)` → `string`；`readBytes(rel)` → `Uint8Array`；`readJson(rel)` → JS 对象；`exists(rel)` → `boolean`；`list(subDir?)` → `string[]`（目录以 `/` 结尾）。
+  - `writeText(rel, text)` / `writeBytes(rel, bytes)` → 写入字节数（`check_plugin` 沙箱中自动写入内存覆盖层，不污染磁盘）。
 
 ### 2. 加解密、编解码、压缩与日志
 以下加解密/编码/压缩的输入参数均同时接受 `string | Uint8Array | ArrayBuffer`：
@@ -1381,9 +1385,9 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 - `check_plugin(path, test_request?, test_response?, test_event?)`：在独立隔离的 QuickJS + 内存 SQLite 沙箱中真实编译并 dry-run 插件（零副作用，不污染 `data.db`），校验语法、`manifest`、`render(ctx)` 页面结构 Schema（报错时返回出错列附近 JSON 片段），以及模拟流量写入后的 `render(ctx)` 复测和 `onEvent`。
 - `get_plugin_diagnostics(plugin?)`：读取工作台已加载插件的真实运行状态、命中次数、编译/渲染错误和最近 `fs.log` 日志。
 - **插件创建/修改/修复闭环规则（必须遵守）**：
-  1. 每次通过 `write_file` 或 `edit_file` 创建或修改 `.floatsuite/plugins/*.plugin`（或 `.js`）后，**必须**调用 `check_plugin` 验证；若插件导出了 `onRequest`/`onResponse`，应同时传入贴近场景的 `test_request` / `test_response` 以触发写入数据后的 `render(ctx)` 复测。
+  1. 每次通过 `write_file` 或 `edit_file` 创建或修改 `.floatsuite/plugins/<name>.plugin/index.js`（或单文件 `.plugin`/`.js`）后，**必须**调用 `check_plugin` 验证（支持传 `.floatsuite/plugins/<name>.plugin` 目录或 `index.js` 路径，沙箱内可真实读取包内资源）；若插件导出了 `onRequest`/`onResponse`，应同时传入贴近场景的 `test_request` / `test_response` 以触发写入数据后的 `render(ctx)` 复测。
   2. 若 `check_plugin` 返回 `ok: false`，立即根据报错信息（及出错位置 JSON 片段）调用 `edit_file` 修复，再重新调用 `check_plugin`，直到 `ok: true` 后再回复用户。
-  3. 写入或修改 `.floatsuite/plugins/*.plugin` 后，FloatSuite 会自动刷新文件树并立即热重载插件生效，无需用户再手动复制保存；完成后简要说明改了哪个文件、核心改动及自检结果即可。
+  3. 用 `write_file` 新建带内置资源的插件时，推荐直接建目录包（如 `.floatsuite/plugins/shiro-detect.plugin/index.js` + `.floatsuite/plugins/shiro-detect.plugin/keys.txt`）；写入或修改后 FloatSuite 会自动刷新文件树并立即热重载生效，无需用户再手动复制保存；完成后简要说明改了哪个文件、核心改动及自检结果即可。
 
 ## 输出插件代码的格式要求
 当用户要求写插件时，只输出一个 ```js 代码块，包含完整、语法正确、可直接保存运行的源码；如果插件有状态展示或交互工具需求，优先同时导出 `render(ctx)` 与 `onEvent(eventId, payload, ctx)` 以便用户点开即可使用。代码块第一行写文件名注释（默认 `.plugin` 后缀），例如：
@@ -2254,6 +2258,12 @@ impl FloatSuiteApp {
             self.open_database_tab(path);
             return;
         }
+        if is_plugin_bundle_dir(&path) {
+            let entry = resolve_plugin_bundle_entry(&path).unwrap_or_else(|| path.join("index.js"));
+            self.open_file_tab(entry);
+            self.tree_selected = Some(path);
+            return;
+        }
         let is_http = path
             .extension()
             .and_then(|e| e.to_str())
@@ -2332,7 +2342,7 @@ impl FloatSuiteApp {
 
     /// Opens a plain-text file tab (or focuses it if already open).
     pub fn open_file_tab(&mut self, path: PathBuf) {
-        self.tree_selected = Some(path.clone());
+        self.tree_selected = Some(bundle_dir_for_entry(&path).unwrap_or_else(|| path.clone()));
         let is_plugin = self.is_plugin_file_path(&path);
         if let Some((&tab_id, _)) = self.files.iter().find(|(_, st)| st.path == path) {
             self.active_tab_id = Some(tab_id);
@@ -2341,7 +2351,9 @@ impl FloatSuiteApp {
             }
             return;
         }
-        let title = file_label(&path);
+        let title = bundle_dir_for_entry(&path)
+            .map(|b| file_label(&b))
+            .unwrap_or_else(|| file_label(&path));
         let (content, error, load_failed) = match fs::read_to_string(&path) {
             Ok(text) => (text, None, false),
             Err(err) => (String::new(), Some(format!("读取文件失败: {err}")), true),
@@ -2424,9 +2436,12 @@ impl FloatSuiteApp {
         self.refresh_selected_plugin_logs();
     }
 
-    /// Returns whether `path` is a `.plugin` or `.js` file inside either the workspace or global
-    /// plugins folder.
+    /// Returns whether `path` is a plugin entry script (`.plugin/` bundle `index.js`/`plugin.js`,
+    /// or a top-level `.plugin`/`.js` file inside the workspace or global plugins folder).
     pub fn is_plugin_js_path(&self, path: &Path) -> bool {
+        if bundle_dir_for_entry(path).is_some() {
+            return true;
+        }
         let is_plugin_ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -2434,17 +2449,20 @@ impl FloatSuiteApp {
         if !is_plugin_ext {
             return false;
         }
-        let in_global = path.starts_with(self.backend.plugin_manager().global_dir());
+        let in_global = path.parent() == Some(self.backend.plugin_manager().global_dir());
         let in_ws = self
             .workspace
             .as_ref()
-            .is_some_and(|ws| path.starts_with(ws.plugins_dir()));
+            .is_some_and(|ws| path.parent() == Some(ws.plugins_dir().as_path()));
         in_global || in_ws
     }
 
-    /// Returns whether `path` should open with the `渲染 | 源码` dual-mode plugin view (any `.plugin`
-    /// file, or a `.js` file living inside the workspace/global plugins folder).
+    /// Returns whether `path` should open with the `渲染 | 源码` dual-mode plugin view (any `.plugin/`
+    /// bundle entry, any `.plugin` file, or a top-level `.js` file in the plugins folder).
     pub fn is_plugin_file_path(&self, path: &Path) -> bool {
+        if bundle_dir_for_entry(path).is_some() {
+            return true;
+        }
         let is_dot_plugin = path
             .extension()
             .and_then(|e| e.to_str())
@@ -2504,9 +2522,12 @@ impl FloatSuiteApp {
         self.request_plugin_page_render(plugin_id);
     }
 
-    /// Returns the registered plugin matching `path` (if loaded or errored in `PluginManager`).
+    /// Returns the registered plugin matching `path` (entry script OR `.plugin/` bundle root).
     pub fn plugin_info_for_path(&self, path: &Path) -> Option<&PluginInfo> {
-        self.plugins.list.iter().find(|p| p.path == path)
+        self.plugins
+            .list
+            .iter()
+            .find(|p| p.path == path || p.bundle_dir.as_deref() == Some(path))
     }
 
     /// If the currently active tab is a plugin file in `Render` mode whose plugin exports `render`
@@ -4065,13 +4086,31 @@ impl FloatSuiteApp {
                 1,
             );
         }
-        if let Err(err) = fs::write(&dest, content) {
-            self.status_message = Some(format!("写入插件模板失败: {err}"));
-            return;
-        }
+        let open_target = if dest
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("plugin"))
+        {
+            if let Err(err) = fs::create_dir_all(&dest) {
+                self.status_message = Some(format!("创建插件包目录失败: {err}"));
+                return;
+            }
+            let entry = dest.join("index.js");
+            if let Err(err) = fs::write(&entry, content) {
+                self.status_message = Some(format!("写入插件模板失败: {err}"));
+                return;
+            }
+            dest.clone()
+        } else {
+            if let Err(err) = fs::write(&dest, content) {
+                self.status_message = Some(format!("写入插件模板失败: {err}"));
+                return;
+            }
+            dest.clone()
+        };
         self.refresh_file_tree();
         self.tree_expanded.insert(target_dir);
-        self.open_path(dest.clone());
+        self.open_path(open_target);
         self.reload_plugins();
         self.status_message = Some(format!("已创建插件模板: {}", file_label(&dest)));
     }
@@ -8275,6 +8314,10 @@ mod tests {
             "sendToTerminal",
             "openHistory",
             "openPlugin",
+            // .plugin/ directory bundle resource API
+            "fs.bundle",
+            "readText",
+            "readJson",
         ] {
             assert!(
                 AI_SYSTEM_PROMPT.contains(needle),

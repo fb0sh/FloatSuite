@@ -2,7 +2,9 @@
 //! `fs.crypto`, `fs.encoding`, `fs.compress`, and `fs.log`.
 
 use std::collections::HashMap;
+use std::fs;
 use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyInit, KeyIvInit, block_padding::Pkcs7};
@@ -28,12 +30,14 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::runtime::LogSink;
-use crate::types::PluginLogLevel;
+use crate::types::{PLUGIN_BUNDLE_ENTRY_FILES, PluginLogLevel};
 
 /// Maximum decompressed size allowed for `fs.compress.gzipDecompress` (32 MiB) to prevent zip bombs.
 const MAX_GZIP_DECOMPRESS_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum size allowed for `fs.crypto.randomBytes` (1 MiB).
 const MAX_RANDOM_BYTES: usize = 1024 * 1024;
+/// Maximum size allowed for a single `fs.bundle` read/write file (2 MiB).
+pub const MAX_PLUGIN_BUNDLE_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum serialized JSON state size per plugin (2 MiB) to prevent unbounded memory growth.
 pub const MAX_PLUGIN_STATE_BYTES: usize = 2 * 1024 * 1024;
 /// Default and hard ceiling for `fs.state.push(key, item, maxItems?)`.
@@ -60,6 +64,8 @@ struct PluginStateBucket {
     revision: u64,
 }
 
+type SandboxBundleOverlay = HashMap<(String, PathBuf), Vec<u8>>;
+
 /// Thread-safe per-plugin KV + structured records store shared across all QuickJS workers and
 /// proxy hooks, backed by write-through SQLite WAL databases for both workspace (`data.db`) and
 /// global (`global-data.db`) scopes.
@@ -70,6 +76,10 @@ pub struct PluginStateStore {
     workspace_db: Arc<RwLock<Option<Arc<PluginDataStore>>>>,
     global_db: Arc<RwLock<Option<Arc<PluginDataStore>>>>,
     on_change: Arc<RwLock<Option<StateChangeSink>>>,
+    bundle_roots: Arc<RwLock<HashMap<String, PathBuf>>>,
+    /// When `Some`, `fs.bundle.write*` writes into this in-memory overlay instead of disk
+    /// (used by isolated `check_plugin` sandbox dry-runs).
+    sandbox_bundle_overlay: Arc<RwLock<Option<SandboxBundleOverlay>>>,
 }
 
 impl PluginStateStore {
@@ -608,6 +618,264 @@ impl PluginStateStore {
         let db = self.require_custom_db(scope)?;
         db.query_plugin_sql(sql, params).map_err(|e| e.to_string())
     }
+
+    /// Replaces the authoritative `plugin_id -> .plugin/ bundle root` map after a plugin reload.
+    pub fn set_bundle_roots(&self, roots: HashMap<String, PathBuf>) {
+        let mut guard = self.bundle_roots.write().unwrap_or_else(|e| e.into_inner());
+        *guard = roots;
+    }
+
+    /// Sets (or clears) a single plugin's `.plugin/` bundle root (used during module inspect/check).
+    pub fn set_bundle_root(&self, plugin_id: &str, root: Option<PathBuf>) {
+        let mut guard = self.bundle_roots.write().unwrap_or_else(|e| e.into_inner());
+        match root {
+            Some(dir) => {
+                guard.insert(plugin_id.to_owned(), dir);
+            }
+            None => {
+                guard.remove(plugin_id);
+            }
+        }
+    }
+
+    /// Enables an ephemeral in-memory write overlay for `fs.bundle.write*` so sandbox checks
+    /// never mutate real files on disk.
+    pub fn enable_sandbox_bundle_overlay(&self) {
+        let mut guard = self
+            .sandbox_bundle_overlay
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(HashMap::new());
+    }
+
+    fn bundle_root_for(&self, plugin_id: &str) -> std::result::Result<PathBuf, String> {
+        self.bundle_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(plugin_id)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "fs.bundle requires a .plugin/ directory bundle (plugin '{plugin_id}' is loaded as a single file)"
+                )
+            })
+    }
+
+    fn bundle_read_bytes(
+        &self,
+        plugin_id: &str,
+        rel: &str,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let root = self.bundle_root_for(plugin_id)?;
+        let (full, clean_rel) = resolve_bundle_path(&root, rel, false, false)?;
+        if let Some(overlay) = self
+            .sandbox_bundle_overlay
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && let Some(bytes) = overlay.get(&(plugin_id.to_owned(), clean_rel.clone()))
+        {
+            return Ok(bytes.clone());
+        }
+        let meta = fs::metadata(&full)
+            .map_err(|e| format!("fs.bundle: cannot read '{}': {e}", clean_rel.display()))?;
+        if !meta.is_file() {
+            return Err(format!("fs.bundle: '{}' is not a file", clean_rel.display()));
+        }
+        if meta.len() > MAX_PLUGIN_BUNDLE_FILE_BYTES as u64 {
+            return Err(format!(
+                "fs.bundle: '{}' exceeds {} MiB limit",
+                clean_rel.display(),
+                MAX_PLUGIN_BUNDLE_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        fs::read(&full)
+            .map_err(|e| format!("fs.bundle: failed to read '{}': {e}", clean_rel.display()))
+    }
+
+    fn bundle_exists(&self, plugin_id: &str, rel: &str) -> std::result::Result<bool, String> {
+        let root = self.bundle_root_for(plugin_id)?;
+        let (full, clean_rel) = resolve_bundle_path(&root, rel, false, false)?;
+        if let Some(overlay) = self
+            .sandbox_bundle_overlay
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && overlay.contains_key(&(plugin_id.to_owned(), clean_rel))
+        {
+            return Ok(true);
+        }
+        Ok(full.exists())
+    }
+
+    fn bundle_list(
+        &self,
+        plugin_id: &str,
+        sub_dir: Option<&str>,
+    ) -> std::result::Result<Vec<String>, String> {
+        let root = self.bundle_root_for(plugin_id)?;
+        let (target, clean_rel) =
+            resolve_bundle_path(&root, sub_dir.unwrap_or(""), true, false)?;
+        let mut out: Vec<String> = Vec::new();
+        if target.is_dir() {
+            let entries = fs::read_dir(&target).map_err(|e| {
+                format!(
+                    "fs.bundle.list: failed to read '{}': {e}",
+                    clean_rel.display()
+                )
+            })?;
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let item_rel = if clean_rel.as_os_str().is_empty() {
+                    name.clone()
+                } else {
+                    format!("{}/{}", clean_rel.to_string_lossy().replace('\\', "/"), name)
+                };
+                let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                out.push(if is_dir {
+                    format!("{item_rel}/")
+                } else {
+                    item_rel
+                });
+            }
+        }
+        if let Some(overlay) = self
+            .sandbox_bundle_overlay
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            for (pid, rel_path) in overlay.keys() {
+                if pid != plugin_id {
+                    continue;
+                }
+                if rel_path.parent().unwrap_or(Path::new("")) == clean_rel.as_path() {
+                    let s = rel_path.to_string_lossy().replace('\\', "/");
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn bundle_write_bytes(
+        &self,
+        plugin_id: &str,
+        rel: &str,
+        bytes: &[u8],
+    ) -> std::result::Result<usize, String> {
+        if bytes.len() > MAX_PLUGIN_BUNDLE_FILE_BYTES {
+            return Err(format!(
+                "fs.bundle: write exceeds {} MiB limit",
+                MAX_PLUGIN_BUNDLE_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+        let root = self.bundle_root_for(plugin_id)?;
+        let (full, clean_rel) = resolve_bundle_path(&root, rel, false, true)?;
+        {
+            let mut overlay_guard = self
+                .sandbox_bundle_overlay
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(overlay) = overlay_guard.as_mut() {
+                overlay.insert((plugin_id.to_owned(), clean_rel), bytes.to_vec());
+                return Ok(bytes.len());
+            }
+        }
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("fs.bundle: failed to create parent directory: {e}"))?;
+        }
+        fs::write(&full, bytes)
+            .map_err(|e| format!("fs.bundle: failed to write '{}': {e}", clean_rel.display()))?;
+        self.bump_revision_and_notify(plugin_id);
+        Ok(bytes.len())
+    }
+}
+
+fn resolve_bundle_path(
+    bundle_root: &Path,
+    raw_rel: &str,
+    allow_empty: bool,
+    for_write: bool,
+) -> std::result::Result<(PathBuf, PathBuf), String> {
+    let trimmed = raw_rel.trim();
+    if trimmed.contains('\0') {
+        return Err("fs.bundle: path cannot contain NUL bytes".to_owned());
+    }
+    let rel_str = if trimmed.is_empty() || trimmed == "." {
+        if allow_empty {
+            ""
+        } else {
+            return Err("fs.bundle: path cannot be empty".to_owned());
+        }
+    } else {
+        trimmed.trim_start_matches("./")
+    };
+    let mut clean_rel = PathBuf::new();
+    for comp in Path::new(rel_str).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => clean_rel.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "fs.bundle: path '{raw_rel}' must stay inside the .plugin/ bundle directory"
+                ));
+            }
+        }
+    }
+    if for_write {
+        if clean_rel.as_os_str().is_empty() {
+            return Err("fs.bundle: write path cannot be empty".to_owned());
+        }
+        if clean_rel.components().count() == 1
+            && let Some(name) = clean_rel.file_name().and_then(|s| s.to_str())
+            && PLUGIN_BUNDLE_ENTRY_FILES
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(name))
+        {
+            return Err(format!(
+                "fs.bundle: overwriting plugin entry script '{name}' is not permitted"
+            ));
+        }
+    }
+    let canon_root = fs::canonicalize(bundle_root)
+        .map_err(|e| format!("fs.bundle: failed to resolve bundle root: {e}"))?;
+    let full = if clean_rel.as_os_str().is_empty() {
+        canon_root.clone()
+    } else {
+        canon_root.join(&clean_rel)
+    };
+    let mut probe = full.as_path();
+    while !probe.exists() {
+        let Some(parent) = probe.parent() else {
+            return Err("fs.bundle: invalid target path".to_owned());
+        };
+        probe = parent;
+    }
+    let canon_existing =
+        fs::canonicalize(probe).map_err(|e| format!("fs.bundle: failed to resolve path: {e}"))?;
+    if !canon_existing.starts_with(&canon_root) {
+        return Err(format!(
+            "fs.bundle: path '{raw_rel}' escapes the .plugin/ bundle via symlink"
+        ));
+    }
+    if full.exists() {
+        let canon_full = fs::canonicalize(&full)
+            .map_err(|e| format!("fs.bundle: failed to resolve target: {e}"))?;
+        if !canon_full.starts_with(&canon_root) {
+            return Err(format!(
+                "fs.bundle: path '{raw_rel}' escapes the .plugin/ bundle via symlink"
+            ));
+        }
+    }
+    Ok((full, clean_rel))
 }
 
 /// Shared active-plugin ID slot updated before each invocation so `fs.log.*` attributes logs
@@ -724,10 +992,151 @@ pub(crate) fn install_host_api<'js>(
     )?;
     fs_obj.set(
         "globalDb",
-        build_db_obj(ctx, active_plugin, state_store, StorageScope::Global)?,
+        build_db_obj(
+            ctx,
+            active_plugin.clone(),
+            state_store.clone(),
+            StorageScope::Global,
+        )?,
+    )?;
+    fs_obj.set(
+        "bundle",
+        build_bundle_obj(ctx, active_plugin, state_store)?,
     )?;
     ctx.globals().set("fs", fs_obj)?;
     Ok(())
+}
+
+fn build_bundle_obj<'js>(
+    ctx: &Ctx<'js>,
+    active_plugin: ActivePluginTag,
+    store: PluginStateStore,
+) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "readText",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, rel: String| -> Result<String> {
+                let pid = tag.get();
+                let bytes = st
+                    .bundle_read_bytes(&pid, &rel)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                String::from_utf8(bytes)
+                    .map_err(|e| throw_err(&ctx, format!("fs.bundle.readText invalid UTF-8: {e}")))
+            })?,
+        )?;
+    }
+
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "readBytes",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, rel: String| -> Result<TypedArray<'js, u8>> {
+                    let pid = tag.get();
+                    let bytes = st
+                        .bundle_read_bytes(&pid, &rel)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    TypedArray::new(ctx.clone(), bytes)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "readJson",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, rel: String| -> Result<Value<'js>> {
+                let pid = tag.get();
+                let bytes = st
+                    .bundle_read_bytes(&pid, &rel)
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let text = String::from_utf8(bytes)
+                    .map_err(|e| throw_err(&ctx, format!("fs.bundle.readJson invalid UTF-8: {e}")))?;
+                ctx.json_parse(text)
+            })?,
+        )?;
+    }
+
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "exists",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, rel: String| -> Result<bool> {
+                let pid = tag.get();
+                st.bundle_exists(&pid, &rel).map_err(|e| throw_err(&ctx, e))
+            })?,
+        )?;
+    }
+
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "list",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, sub_dir: Opt<String>| -> Result<Array<'js>> {
+                    let pid = tag.get();
+                    let entries = st
+                        .bundle_list(&pid, sub_dir.0.as_deref())
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (idx, item) in entries.into_iter().enumerate() {
+                        arr.set(idx, item)?;
+                    }
+                    Ok(arr)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "writeText",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, rel: String, text: String| -> Result<u32> {
+                    let pid = tag.get();
+                    let n = st
+                        .bundle_write_bytes(&pid, &rel, text.as_bytes())
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    Ok(n.min(u32::MAX as usize) as u32)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let tag = active_plugin;
+        let st = store;
+        obj.set(
+            "writeBytes",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, rel: String, data: Value<'js>| -> Result<u32> {
+                    let pid = tag.get();
+                    let bytes = value_to_bytes(&ctx, data)?;
+                    let n = st
+                        .bundle_write_bytes(&pid, &rel, &bytes)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    Ok(n.min(u32::MAX as usize) as u32)
+                },
+            )?,
+        )?;
+    }
+
+    Ok(obj)
 }
 
 fn js_val_to_json<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<serde_json::Value> {

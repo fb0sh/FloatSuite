@@ -38,6 +38,7 @@ pub struct CompiledPlugin {
     pub manifest: PluginManifest,
     pub origin: PluginOrigin,
     pub path: PathBuf,
+    pub bundle_dir: Option<PathBuf>,
     pub source: String,
     pub has_request_hook: bool,
     pub has_response_hook: bool,

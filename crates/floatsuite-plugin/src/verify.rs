@@ -191,6 +191,7 @@ pub fn check_plugin_source(
     });
 
     let state_store = PluginStateStore::new();
+    state_store.enable_sandbox_bundle_overlay();
     if let Ok(mem_ws) = PluginDataStore::open_in_memory() {
         state_store.attach_workspace_store(Some(Arc::new(mem_ws)));
     }
@@ -281,6 +282,7 @@ pub fn check_plugin_source(
         manifest: compiled.manifest.clone(),
         origin: PluginOrigin::Workspace,
         path,
+        bundle_dir: compiled.bundle_dir.clone(),
         enabled: true,
         status: PluginStatus::Loaded,
         has_request_hook: compiled.has_request_hook,
@@ -1130,5 +1132,55 @@ export function onEvent(eventId, payload) {
         assert!(ev.has_send_to_terminal);
         assert!(ev.has_open_history);
         assert!(ev.has_open_plugin);
+    }
+
+    #[test]
+    fn check_plugin_supports_bundle_dir_reads_resources_and_isolates_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bundle = dir.path().join("shiro-pack.plugin");
+        std::fs::create_dir_all(&bundle).expect("bundle dir");
+        std::fs::write(bundle.join("keys.txt"), "keyA\nkeyB\n").expect("keys.txt");
+        let entry = bundle.join("index.js");
+        let src = r#"
+const KEYS = fs.bundle.readText("keys.txt").trim().split("\n");
+export const manifest = {
+  id: "shiro-pack",
+  name: "Shiro Pack",
+  version: "1.0.0",
+  scopes: ["*"]
+};
+export function render() {
+  return {
+    title: "Shiro Pack",
+    body: [{ type: "text", text: "keys=" + KEYS.length }]
+  };
+}
+export function onEvent(id) {
+  if (id === "save") {
+    fs.bundle.writeText("cache.txt", "temp-only");
+    return { notify: fs.bundle.readText("cache.txt") };
+  }
+}
+"#;
+        std::fs::write(&entry, src).expect("write index.js");
+
+        let report = check_plugin_source(
+            entry,
+            src.to_owned(),
+            PluginCheckOptions {
+                test_event: Some(PluginCheckEvent {
+                    event_id: "save".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(report.ok, "expected ok report, got: {report:?}");
+        assert_eq!(
+            report.event_check.as_ref().and_then(|e| e.notify.as_deref()),
+            Some("temp-only")
+        );
+        // Sandbox overlay must NEVER write cache.txt to real disk!
+        assert!(!bundle.join("cache.txt").exists());
     }
 }

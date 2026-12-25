@@ -16,7 +16,8 @@ use crate::types::{
     HeaderEdit, PluginEventOutcome, PluginInfo, PluginLogEntry, PluginLogLevel, PluginManifest,
     PluginOrigin, PluginStatus, PluginUiContext, PluginUiPage, ReloadReport, RequestHookInput,
     RequestHookMeta, RequestMutation, RequestPatch, ResolvedPluginMenuAction, ResponseHookInput,
-    ResponseHookMeta, ResponsePatch, resolve_updated_target,
+    ResponseHookMeta, ResponsePatch, is_plugin_bundle_dir, resolve_plugin_bundle_entry,
+    resolve_updated_target,
 };
 
 const MAX_LOGS_PER_PLUGIN: usize = 200;
@@ -42,10 +43,18 @@ struct RegisteredPlugin {
     manifest: PluginManifest,
     origin: PluginOrigin,
     path: PathBuf,
+    bundle_dir: Option<PathBuf>,
     enabled: bool,
     status: PluginStatus,
     matcher: ScopeMatcher,
     metrics: Arc<PluginMetrics>,
+}
+
+struct DiscoveredPlugin {
+    entry_path: PathBuf,
+    bundle_dir: Option<PathBuf>,
+    origin: PluginOrigin,
+    missing_entry: bool,
 }
 
 struct CompiledRegistry {
@@ -189,11 +198,11 @@ impl PluginManager {
             dguard.clone()
         };
 
-        let mut candidates: Vec<(PathBuf, PluginOrigin)> = Vec::new();
+        let mut candidates: Vec<DiscoveredPlugin> = Vec::new();
 
-        collect_js_files(&self.global_dir, PluginOrigin::Global, &mut candidates);
+        collect_plugin_entries(&self.global_dir, PluginOrigin::Global, &mut candidates);
         if let Some(ws_dir) = workspace_dir {
-            collect_js_files(ws_dir, PluginOrigin::Workspace, &mut candidates);
+            collect_plugin_entries(ws_dir, PluginOrigin::Workspace, &mut candidates);
         }
 
         let fingerprint = compute_fingerprint(&candidates);
@@ -206,13 +215,27 @@ impl PluginManager {
         let mut ordered_ids: Vec<String> = Vec::new();
         let mut report = ReloadReport::default();
 
-        for (path, origin) in candidates {
-            let loaded = match fs::read_to_string(&path) {
-                Ok(source) => self.runtime.inspect_plugin(path.clone(), origin, source),
-                Err(source) => Err(PluginError::Io {
-                    path: path.clone(),
-                    source,
-                }),
+        for cand in candidates {
+            let path = cand.entry_path;
+            let bundle_dir = cand.bundle_dir;
+            let origin = cand.origin;
+            let loaded = if cand.missing_entry {
+                Err(PluginError::Compile(format!(
+                    "插件目录 '{}' 缺少入口文件 index.js",
+                    bundle_dir
+                        .as_deref()
+                        .and_then(|d| d.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string())
+                )))
+            } else {
+                match fs::read_to_string(&path) {
+                    Ok(source) => self.runtime.inspect_plugin(path.clone(), origin, source),
+                    Err(source) => Err(PluginError::Io {
+                        path: path.clone(),
+                        source,
+                    }),
+                }
             };
 
             let entry = match loaded {
@@ -221,11 +244,13 @@ impl PluginManager {
                     let matcher = ScopeMatcher::from_manifest(&compiled.manifest);
                     let enabled = !disabled.contains(compiled.manifest.id.as_str());
                     let manifest = compiled.manifest.clone();
+                    let resolved_bundle = compiled.bundle_dir.clone().or(bundle_dir);
                     RegisteredPlugin {
                         compiled: Some(compiled),
                         manifest,
                         origin,
                         path,
+                        bundle_dir: resolved_bundle,
                         enabled,
                         status: PluginStatus::Loaded,
                         matcher,
@@ -234,7 +259,8 @@ impl PluginManager {
                 }
                 Err(err) => {
                     report.errors += 1;
-                    let fallback_id = path
+                    let id_source = bundle_dir.as_deref().unwrap_or(path.as_path());
+                    let fallback_id = id_source
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or("invalid-plugin")
@@ -243,7 +269,7 @@ impl PluginManager {
                     push_log(&self.logs, &fallback_id, PluginLogLevel::Error, err_msg.clone());
                     let manifest = PluginManifest {
                         id: fallback_id.clone(),
-                        name: path
+                        name: id_source
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or(fallback_id),
@@ -266,6 +292,7 @@ impl PluginManager {
                         manifest,
                         origin,
                         path,
+                        bundle_dir,
                         enabled,
                         status: PluginStatus::Error(err_msg),
                         matcher: ScopeMatcher::from_manifest(&PluginManifest {
@@ -304,6 +331,14 @@ impl PluginManager {
                 .then_with(|| a.manifest.id.cmp(&b.manifest.id))
         });
 
+        let mut bundle_map = HashMap::new();
+        for p in &plugins {
+            if let Some(dir) = p.bundle_dir.as_ref() {
+                bundle_map.insert(p.manifest.id.clone(), dir.clone());
+            }
+        }
+        self.state_store.set_bundle_roots(bundle_map);
+
         let generation = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let snapshot = Arc::new(CompiledRegistry {
             generation,
@@ -332,6 +367,7 @@ impl PluginManager {
                 manifest: p.manifest.clone(),
                 origin: p.origin,
                 path: p.path.clone(),
+                bundle_dir: p.bundle_dir.clone(),
                 enabled: !disabled.contains(p.manifest.id.as_str()),
                 status: p.status.clone(),
                 matcher: p.matcher.clone(),
@@ -345,12 +381,12 @@ impl PluginManager {
         self.publish_snapshot(snapshot);
     }
 
-    /// Lightweight `mtime` + size check over top-level `.js` files in both plugin directories.
+    /// Lightweight `mtime` + size check over plugin files and `.plugin/` bundle resources.
     pub fn check_mtime_changed(&self, workspace_dir: Option<&Path>) -> bool {
         let mut candidates = Vec::new();
-        collect_js_files(&self.global_dir, PluginOrigin::Global, &mut candidates);
+        collect_plugin_entries(&self.global_dir, PluginOrigin::Global, &mut candidates);
         if let Some(ws_dir) = workspace_dir {
-            collect_js_files(ws_dir, PluginOrigin::Workspace, &mut candidates);
+            collect_plugin_entries(ws_dir, PluginOrigin::Workspace, &mut candidates);
         }
         let current = compute_fingerprint(&candidates);
         self.last_fingerprint
@@ -814,6 +850,7 @@ fn plugin_info_from_registered(p: &RegisteredPlugin) -> PluginInfo {
         manifest: p.manifest.clone(),
         origin: p.origin,
         path: p.path.clone(),
+        bundle_dir: p.bundle_dir.clone(),
         enabled: p.enabled,
         status: p.status.clone(),
         has_request_hook: p.compiled.as_ref().is_some_and(|c| c.has_request_hook),
@@ -827,49 +864,103 @@ fn plugin_info_from_registered(p: &RegisteredPlugin) -> PluginInfo {
     }
 }
 
-fn collect_js_files(dir: &Path, origin: PluginOrigin, out: &mut Vec<(PathBuf, PluginOrigin)>) {
+fn collect_plugin_entries(dir: &Path, origin: PluginOrigin, out: &mut Vec<DiscoveredPlugin>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("js") || e.eq_ignore_ascii_case("plugin"))
-        })
-        .collect();
-    // Sort `.js` before `.plugin` so within the same origin `.plugin` overrides `.js` on ID collision.
-    paths.sort_by(|a, b| {
-        let a_is_plugin = a
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("plugin"));
-        let b_is_plugin = b
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("plugin"));
-        a_is_plugin.cmp(&b_is_plugin).then_with(|| a.cmp(b))
-    });
-    for p in paths {
-        out.push((p, origin));
+    let mut ranked: Vec<(u8, DiscoveredPlugin)> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let p = entry.path();
+        if is_plugin_bundle_dir(&p) {
+            let (entry_path, missing_entry) = match resolve_plugin_bundle_entry(&p) {
+                Some(ep) => (ep, false),
+                None => (p.join("index.js"), true),
+            };
+            ranked.push((
+                2,
+                DiscoveredPlugin {
+                    entry_path,
+                    bundle_dir: Some(p),
+                    origin,
+                    missing_entry,
+                },
+            ));
+        } else if p.is_file() {
+            let ext = p.extension().and_then(|e| e.to_str());
+            if ext.is_some_and(|e| e.eq_ignore_ascii_case("plugin")) {
+                ranked.push((
+                    1,
+                    DiscoveredPlugin {
+                        entry_path: p,
+                        bundle_dir: None,
+                        origin,
+                        missing_entry: false,
+                    },
+                ));
+            } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("js")) {
+                ranked.push((
+                    0,
+                    DiscoveredPlugin {
+                        entry_path: p,
+                        bundle_dir: None,
+                        origin,
+                        missing_entry: false,
+                    },
+                ));
+            }
+        }
+    }
+    // Sort `.js` (0) < single `.plugin` (1) < `.plugin/` directory bundle (2) so bundle wins on ID collision.
+    ranked.sort_by(|(ra, a), (rb, b)| ra.cmp(rb).then_with(|| a.entry_path.cmp(&b.entry_path)));
+    for (_, item) in ranked {
+        out.push(item);
     }
 }
 
-fn compute_fingerprint(candidates: &[(PathBuf, PluginOrigin)]) -> Vec<(PathBuf, u64, u64)> {
-    candidates
-        .iter()
-        .map(|(path, _)| {
-            let meta = fs::metadata(path).ok();
+fn collect_bundle_fingerprint_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+    children.sort();
+    for p in children {
+        if p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'))
+        {
+            continue;
+        }
+        if p.is_dir() {
+            collect_bundle_fingerprint_files(&p, depth + 1, out);
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+}
+
+fn compute_fingerprint(candidates: &[DiscoveredPlugin]) -> Vec<(PathBuf, u64, u64)> {
+    let mut files = Vec::new();
+    for cand in candidates {
+        if let Some(dir) = cand.bundle_dir.as_ref() {
+            collect_bundle_fingerprint_files(dir, 0, &mut files);
+        } else {
+            files.push(cand.entry_path.clone());
+        }
+    }
+    files
+        .into_iter()
+        .map(|path| {
+            let meta = fs::metadata(&path).ok();
             let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
             let mtime = meta
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0);
-            (path.clone(), len, mtime)
+            (path, len, mtime)
         })
         .collect()
 }
@@ -1637,5 +1728,116 @@ export function onEvent(eventId, payload, ctx) {
             )
             .expect_err("reader cannot query plugin_kv");
         assert!(kv_err.contains("denied"), "unexpected err: {kv_err}");
+    }
+
+    #[test]
+    fn plugin_bundle_dir_loads_resources_via_fs_bundle_and_enforces_sandbox() {
+        let global = tempfile::tempdir().expect("global");
+        let ws = tempfile::tempdir().expect("ws");
+
+        // Legacy single-file plugin with same ID should be overridden by .plugin/ directory bundle.
+        fs::write(
+            ws.path().join("dict-scan.plugin"),
+            r#"export const manifest = { id: "dict-scan", name: "Old Single", version: "0.1.0", scopes: [] };"#,
+        )
+        .expect("single file");
+
+        let bundle = ws.path().join("dict-scan-dir.plugin");
+        fs::create_dir_all(bundle.join("dicts")).expect("dicts dir");
+        fs::write(bundle.join("dicts/keys.txt"), "k1\nk2\nk3\n").expect("keys.txt");
+        fs::write(bundle.join("meta.json"), r#"{"tag":"shiro"}"#).expect("meta.json");
+        fs::write(
+            bundle.join("index.js"),
+            r#"
+const KEYS = fs.bundle.readText("dicts/keys.txt").trim().split("\n");
+const META = fs.bundle.readJson("meta.json");
+export const manifest = {
+  id: "dict-scan",
+  name: "Dict Scan Bundle",
+  version: "2.0.0",
+  scopes: ["*"]
+};
+export function render() {
+  const files = fs.bundle.list();
+  return {
+    title: META.tag + ":" + KEYS.length,
+    subtitle: files.join(","),
+    body: [{ type: "text", text: "ok" }]
+  };
+}
+export function onEvent(id) {
+  if (id === "write-ok") {
+    fs.bundle.writeText("notes.txt", "saved-note");
+    return { notify: fs.bundle.readText("notes.txt") };
+  }
+  if (id === "escape") {
+    return { notify: fs.bundle.readText("../dict-scan.plugin") };
+  }
+  if (id === "overwrite-entry") {
+    fs.bundle.writeText("index.js", "pwned");
+    return { notify: "bad" };
+  }
+}
+"#,
+        )
+        .expect("write bundle index.js");
+
+        let mgr = PluginManager::new(global.path().to_path_buf());
+        let report = mgr.reload(Some(ws.path()), &[]);
+        assert_eq!(report.errors, 0);
+        let list = mgr.list_plugins();
+        let info = list
+            .iter()
+            .find(|p| p.manifest.id == "dict-scan")
+            .expect("dict-scan loaded");
+        assert_eq!(info.manifest.version, "2.0.0");
+        assert_eq!(info.bundle_dir.as_deref(), Some(bundle.as_path()));
+        assert_eq!(info.path, bundle.join("index.js"));
+
+        let page = mgr
+            .render_plugin("dict-scan", PluginUiContext::default())
+            .expect("render")
+            .expect("page");
+        assert_eq!(page.title.as_deref(), Some("shiro:3"));
+        assert!(page.subtitle.as_deref().unwrap_or("").contains("dicts/"));
+
+        // Safe write inside bundle persists to disk
+        let ev = mgr
+            .dispatch_plugin_event(
+                "dict-scan",
+                "write-ok",
+                serde_json::Value::Null,
+                PluginUiContext::default(),
+            )
+            .expect("write-ok");
+        assert_eq!(ev.effects.notify.as_deref(), Some("saved-note"));
+        assert_eq!(
+            fs::read_to_string(bundle.join("notes.txt")).unwrap(),
+            "saved-note"
+        );
+
+        // Path traversal and overwriting index.js are both blocked!
+        assert!(
+            mgr.dispatch_plugin_event(
+                "dict-scan",
+                "escape",
+                serde_json::Value::Null,
+                PluginUiContext::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            mgr.dispatch_plugin_event(
+                "dict-scan",
+                "overwrite-entry",
+                serde_json::Value::Null,
+                PluginUiContext::default(),
+            )
+            .is_err()
+        );
+
+        // Modifying a bundled resource file changes the manager's fingerprint!
+        fs::write(bundle.join("dicts/keys.txt"), "k1\nk2\nk3\nk4\n").expect("update keys");
+        assert!(mgr.check_mtime_changed(Some(ws.path())));
     }
 }

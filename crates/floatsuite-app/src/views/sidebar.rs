@@ -42,6 +42,7 @@ enum SidebarAction {
     RefreshTree,
     ExportCa(CaExportFormat),
     OpenPath(PathBuf),
+    RestoreDirExpanded(PathBuf, bool),
     OpenProxy,
     OpenHistory,
     OpenPlugins,
@@ -95,7 +96,11 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         let icon = if dragged.len() > 1 {
             IconName::Files
         } else if first.is_dir() {
-            IconName::Folder
+            if is_package_dir(first) {
+                package_dir_icon(first)
+            } else {
+                IconName::Folder
+            }
         } else {
             icon_for_file(first, ws_history_db.as_deref())
         };
@@ -407,6 +412,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             });
                             return;
                         }
+                        let expanded_snapshot = app.tree_expanded.clone();
                         let ctx = TreeRenderCtx {
                             ws_root: ws_root.as_deref(),
                             floatsuite_dir: ws_floatsuite_dir.as_deref(),
@@ -415,6 +421,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             data_db: ws_data_db.as_deref(),
                             has_clipboard,
                             selected_paths: &selected_snapshot,
+                            expanded_paths: &expanded_snapshot,
                             file_plugin_actions: &file_plugin_actions,
                             folder_plugin_actions: &folder_plugin_actions,
                         };
@@ -657,6 +664,13 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 );
             }
             SidebarAction::OpenPath(path) => app.open_path(path),
+            SidebarAction::RestoreDirExpanded(dir_path, was_open) => {
+                if was_open {
+                    app.tree_expanded.insert(dir_path);
+                } else {
+                    app.tree_expanded.remove(&dir_path);
+                }
+            }
             SidebarAction::OpenProxy => app.open_proxy_tab(),
             SidebarAction::OpenHistory => app.open_history_tab(),
             SidebarAction::OpenPlugins => app.open_plugins_tab(),
@@ -800,6 +814,20 @@ fn show_sidebar_dialogs(
     }
 }
 
+/// Designated directory suffixes treated as self-contained packages/bundles in the sidebar.
+/// Clicking the row selects & opens the package without expanding; only clicking the leading
+/// disclosure chevron arrow (or Left/Right keys) expands/collapses it.
+/// All other directories keep standard click-to-expand folder behavior.
+fn is_package_dir(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("plugin"))
+}
+
+fn package_dir_icon(_path: &Path) -> IconName {
+    IconName::Plug
+}
+
 struct TreeRenderCtx<'a> {
     ws_root: Option<&'a Path>,
     floatsuite_dir: Option<&'a Path>,
@@ -808,6 +836,7 @@ struct TreeRenderCtx<'a> {
     data_db: Option<&'a Path>,
     has_clipboard: bool,
     selected_paths: &'a BTreeSet<PathBuf>,
+    expanded_paths: &'a BTreeSet<PathBuf>,
     file_plugin_actions: &'a [ResolvedPluginMenuAction],
     folder_plugin_actions: &'a [ResolvedPluginMenuAction],
 }
@@ -854,18 +883,52 @@ fn render_tree_nodes(
         let protected = ctx.is_protected(&path);
         if node.is_dir {
             let dir_path = path.clone();
+            let is_pkg = is_package_dir(&dir_path);
+            let was_expanded = ctx.expanded_paths.contains(&dir_path);
+            let icon = if is_pkg {
+                package_dir_icon(&dir_path)
+            } else {
+                IconName::Folder
+            };
             let resp = tree
                 .item(path.clone(), format_args!("{}", node.name))
-                .icon(IconName::Folder)
+                .icon(icon)
                 .children(|child_tree| {
                     render_tree_nodes(child_tree, &node.children, ctx, action);
                 });
             let ui = tree.ui();
-            // Single-clicking anywhere on a folder row (without Shift/Cmd multi-select modifiers)
-            // toggles expand/collapse directly, matching the leading chevron arrow and Winc.
             let mods = ui.input().shift || ui.input().command;
-            if resp.clicked() && !resp.double_clicked() && !mods {
-                *action = Some(SidebarAction::ToggleDir(dir_path.clone()));
+            if is_pkg {
+                // Undo any pending double-click/Enter auto-toggle scheduled by cpui::Tree on the
+                // previous frame so ONLY the leading chevron arrow (or Left/Right) expands a
+                // package directory.
+                let mut restore_target: Option<bool> = None;
+                ui.local_mut(
+                    ("pkg_expand_lock", dir_path.clone()),
+                    || None::<bool>,
+                    |slot| {
+                        restore_target = slot.take();
+                    },
+                );
+                if let Some(prev_open) = restore_target {
+                    *action = Some(SidebarAction::RestoreDirExpanded(dir_path.clone(), prev_open));
+                }
+                if resp.submitted() {
+                    ui.local_mut(
+                        ("pkg_expand_lock", dir_path.clone()),
+                        || None::<bool>,
+                        |slot| *slot = Some(was_expanded),
+                    );
+                }
+                // Clicking a package dir row selects & opens it directly without expanding.
+                if (resp.clicked() && !mods) || resp.submitted() {
+                    *action = Some(SidebarAction::OpenPath(dir_path.clone()));
+                }
+            } else {
+                // Ordinary folders keep single-click expand/collapse matching Winc.
+                if resp.clicked() && !resp.double_clicked() && !mods {
+                    *action = Some(SidebarAction::ToggleDir(dir_path.clone()));
+                }
             }
             let drag_batch = ctx.mutable_batch_for(&dir_path);
             if !drag_batch.is_empty() {

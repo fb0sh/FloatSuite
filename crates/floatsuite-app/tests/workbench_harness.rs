@@ -1451,7 +1451,12 @@ fn plugins_tab_creates_template_toggles_and_reloads() {
             .iter()
             .any(|p| p.manifest.id == "api-signer")
     });
-    assert!(dir.path().join(".floatsuite/plugins/api-signer.plugin").is_file());
+    assert!(dir.path().join(".floatsuite/plugins/api-signer.plugin").is_dir());
+    assert!(
+        dir.path()
+            .join(".floatsuite/plugins/api-signer.plugin/index.js")
+            .is_file()
+    );
 
     // Switch back to Plugins tab and disable api-signer via its Switch
     h.click(Role::Button, "Plugins");
@@ -5494,6 +5499,130 @@ export function onEvent(eventId, payload) {
     pump_until(&mut h, Duration::from_secs(2), |h| {
         h.app.history.filter.search == "10.66.66.2"
     });
+}
+
+#[test]
+fn plugin_bundle_dir_resources_and_chevron_only_expand_in_sidebar() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plugins_dir = dir.path().join(".floatsuite/plugins");
+    let bundle_dir = plugins_dir.join("shiro-pack.plugin");
+    fs::create_dir_all(&bundle_dir).expect("bundle dir");
+    fs::write(bundle_dir.join("keys.txt"), "default-key-1\ndefault-key-2\n").expect("keys.txt");
+    fs::write(
+        bundle_dir.join("index.js"),
+        r#"
+const KEYS = fs.bundle.readText("keys.txt").trim().split("\n");
+export const manifest = {
+  id: "shiro-pack",
+  name: "Shiro 资源包",
+  version: "1.0.0",
+  scopes: ["*"]
+};
+export function render() {
+  return {
+    title: "Shiro 资源包",
+    body: [{ type: "text", text: "已加载密钥 " + KEYS.length + " 条" }]
+  };
+}
+"#,
+    )
+    .expect("index.js");
+
+    let docs_dir = dir.path().join("docs");
+    fs::create_dir_all(&docs_dir).expect("docs dir");
+    fs::write(docs_dir.join("readme.md"), "# hello\n").expect("readme");
+
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "shiro-pack")
+    });
+
+    // Expand .floatsuite/plugins so shiro-pack.plugin is visible in the sidebar
+    h.app.tree_expanded.insert(plugins_dir.clone());
+    h.frame();
+    assert!(!h.app.tree_expanded.contains(&bundle_dir));
+    assert!(!h.app.tree_expanded.contains(&docs_dir));
+
+    // 1) Ordinary folder `docs`: clicking the row still toggles expand (unchanged behavior!)
+    h.click(Role::TreeItem, "docs");
+    h.frame();
+    assert!(
+        h.app.tree_expanded.contains(&docs_dir),
+        "ordinary folder single-click should still expand as before"
+    );
+
+    // 2) Designated package directory `shiro-pack.plugin`:
+    //    Clicking the row selects & opens the plugin Render page WITHOUT expanding the directory!
+    let pkg_node = h
+        .find(Role::TreeItem, "shiro-pack.plugin")
+        .expect("shiro-pack.plugin tree item");
+    let pkg_rect = pkg_node.rect();
+    // Click near the right/center of the row (away from the leading disclosure chevron)
+    h.click_at((
+        pkg_rect.x + pkg_rect.w * 0.6,
+        pkg_rect.y + pkg_rect.h * 0.5,
+    ));
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "已加载密钥 2 条").is_some()
+    });
+    assert!(
+        !h.app.tree_expanded.contains(&bundle_dir),
+        "clicking .plugin/ bundle row must NOT expand the directory"
+    );
+    assert!(
+        h.find(Role::TreeItem, "keys.txt").is_none(),
+        "bundle internal files should stay hidden until chevron is clicked"
+    );
+    // Active tab title uses bundle folder name `shiro-pack.plugin`, not `index.js`
+    let active_title = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.title.clone());
+    assert_eq!(active_title.as_deref(), Some("shiro-pack.plugin"));
+
+    // 3) Clicking ONLY the leading chevron arrow expands `shiro-pack.plugin` to reveal `keys.txt`!
+    // Depth of `shiro-pack.plugin` is 2 (.floatsuite -> plugins -> shiro-pack.plugin).
+    // Arrow sits after PAD(6) + depth(2)*INDENT(16) = 38px from the row's left edge.
+    let pkg_rect = h
+        .find(Role::TreeItem, "shiro-pack.plugin")
+        .expect("shiro-pack.plugin")
+        .rect();
+    h.click_at((
+        pkg_rect.x + 6.0 + 32.0 + 8.0,
+        pkg_rect.y + pkg_rect.h * 0.5,
+    ));
+    h.frame();
+    h.frame();
+    assert!(
+        h.app.tree_expanded.contains(&bundle_dir),
+        "clicking leading chevron arrow must expand .plugin/ bundle"
+    );
+    assert!(
+        h.find(Role::TreeItem, "keys.txt").is_some(),
+        "bundled resource keys.txt should now be visible in sidebar"
+    );
+
+    // 4) Clicking bundled resource `keys.txt` opens it as a plain text file tab (not plugin Render view)
+    h.click(Role::TreeItem, "keys.txt");
+    h.frame();
+    let active_file_path = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .and_then(|t| match t.kind {
+            TabKind::File(fid) => h.app.files.get(&fid).map(|f| f.path.clone()),
+            _ => None,
+        });
+    assert_eq!(active_file_path, Some(bundle_dir.join("keys.txt")));
+    assert!(!h.app.is_plugin_file_path(&bundle_dir.join("keys.txt")));
 }
 
 
