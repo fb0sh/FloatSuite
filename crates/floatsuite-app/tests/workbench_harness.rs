@@ -5659,6 +5659,62 @@ export function render() {
     assert!(!h.app.is_plugin_file_path(&bundle_dir.join("keys.txt")));
 }
 
+#[test]
+fn bottom_terminal_popup_and_hide_animate_smoothly() {
+    let dir = tempfile::tempdir().expect("create temp workspace");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800).motion(true),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    assert!(!h.app.bottom_terminal_open);
+    assert!(h.find(Role::Button, "关闭底部终端").is_none());
+
+    // 1) Opening bottom terminal slides smoothly up from the bottom edge rather than snapping.
+    h.shortcut(Shortcut::parse("mod-j").expect("parse mod-j"));
+    assert!(h.app.bottom_terminal_open);
+    h.advance(Duration::from_millis(60));
+    let mid_open_y = h
+        .find(Role::Button, "关闭底部终端")
+        .expect("terminal header should be visible mid-popup")
+        .rect()
+        .y;
+    assert!(
+        h.find(Role::Splitter, "终端高度分隔条").is_none(),
+        "interactive splitter waits until slide-up settles"
+    );
+
+    // After full 200ms motion, terminal settles higher at its target height with splitter active.
+    h.advance(Duration::from_millis(200));
+    let settled_y = h.get(Role::Button, "关闭底部终端").rect().y;
+    assert!(
+        mid_open_y > settled_y + 10.0,
+        "terminal header should rise upward during pop-up (mid={mid_open_y}, settled={settled_y})"
+    );
+    assert!(h.find(Role::Splitter, "终端高度分隔条").is_some());
+
+    // 2) Hiding bottom terminal slides smoothly back down before disappearing.
+    h.click(Role::Button, "关闭底部终端");
+    assert!(!h.app.bottom_terminal_open);
+    h.advance(Duration::from_millis(80));
+    let mid_close_y = h
+        .find(Role::Button, "关闭底部终端")
+        .expect("terminal header should still be sliding down mid-collapse")
+        .rect()
+        .y;
+    assert!(
+        mid_close_y > settled_y + 10.0,
+        "terminal header should glide downward during collapse (mid={mid_close_y}, settled={settled_y})"
+    );
+    assert!(
+        !h.app.terminal_focused,
+        "closing terminal must not claim focus during slide-down"
+    );
+
+    h.advance(Duration::from_millis(200));
+    assert!(h.find(Role::Button, "关闭底部终端").is_none());
+}
+
+
 
 
 

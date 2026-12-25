@@ -647,6 +647,16 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
         .bottom_terminal_height
         .clamp(min_term_h, max_term_h)
         .round();
+    let term_target = if app.bottom_terminal_open { 1.0 } else { 0.0 };
+    let term_progress = ui
+        .animate_with(
+            "bottom_terminal_slide",
+            term_target,
+            Motion::new(SIDEBAR_MOTION_SECS).ease_out(),
+        )
+        .clamp(0.0, 1.0);
+    let term_full = app.bottom_terminal_open && term_progress >= 0.999;
+    let term_anim = !term_full && term_progress > 0.001;
 
     // Right column hosts either a single full-height floating card, a maximized floating terminal
     // card, or two stacked Winc floating cards separated by a clean 6px ISLAND_GAP drag bar.
@@ -682,45 +692,69 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
             }
         }
 
-        if app.bottom_terminal_open {
-            // Clean invisible 6px Winc island gap between main card and floating terminal card:
-            // vertical resize cursor on hover/drag, double-click resets to default height.
-            let splitter = ui
-                .canvas(Sizing::FILL, ISLAND_GAP)
-                .aria_role(Role::Splitter)
-                .aria_label("终端高度分隔条")
-                .aria_range(
-                    f64::from(clamped_term_h),
-                    f64::from(min_term_h),
-                    f64::from(max_term_h),
-                )
-                .track_pointer()
-                .paint(|_| {});
-            ui.grab(&splitter);
-            if splitter.hovered() || app.bottom_terminal_drag.is_some() {
-                ui.set_cursor(CursorIcon::ResizeVertical);
-            }
-            if splitter.double_clicked() {
-                app.bottom_terminal_drag = None;
-                app.bottom_terminal_height = DEFAULT_BOTTOM_TERMINAL_HEIGHT
-                    .clamp(min_term_h, max_term_h)
-                    .round();
-            } else if splitter.pressed()
-                && app.bottom_terminal_drag.is_none()
-                && let Some((_, py)) = ui.pointer()
-            {
-                app.bottom_terminal_drag = Some(BottomTerminalDrag {
-                    start_y: py,
-                    start_height: clamped_term_h,
-                });
+        if term_full || term_anim {
+            if term_full {
+                // Clean invisible 6px Winc island gap between main card and floating terminal card:
+                // vertical resize cursor on hover/drag, double-click resets to default height.
+                let splitter = ui
+                    .canvas(Sizing::FILL, ISLAND_GAP)
+                    .aria_role(Role::Splitter)
+                    .aria_label("终端高度分隔条")
+                    .aria_range(
+                        f64::from(clamped_term_h),
+                        f64::from(min_term_h),
+                        f64::from(max_term_h),
+                    )
+                    .track_pointer()
+                    .paint(|_| {});
+                ui.grab(&splitter);
+                if splitter.hovered() || app.bottom_terminal_drag.is_some() {
+                    ui.set_cursor(CursorIcon::ResizeVertical);
+                }
+                if splitter.double_clicked() {
+                    app.bottom_terminal_drag = None;
+                    app.bottom_terminal_height = DEFAULT_BOTTOM_TERMINAL_HEIGHT
+                        .clamp(min_term_h, max_term_h)
+                        .round();
+                } else if splitter.pressed()
+                    && app.bottom_terminal_drag.is_none()
+                    && let Some((_, py)) = ui.pointer()
+                {
+                    app.bottom_terminal_drag = Some(BottomTerminalDrag {
+                        start_y: py,
+                        start_height: clamped_term_h,
+                    });
+                }
+            } else {
+                let card_gap = (ISLAND_GAP * term_progress).round();
+                ui.canvas(Sizing::FILL, card_gap)
+                    .pointer_events_none()
+                    .paint(|_| {});
             }
 
-            ui.column()
-                .w_fill()
-                .h(clamped_term_h)
-                .children(|ui| {
-                    show_bottom_terminal_card(app, false, ui);
-                });
+            // Winc-style vertical slide-up/slide-down: keep the terminal card at its full target
+            // height inside a clipping slot so opening/closing glides smoothly without squishing
+            // text or thrashing PTY resize dimensions, while preserving widget key/focus.
+            let visible_h = if term_full {
+                clamped_term_h
+            } else {
+                (clamped_term_h * term_progress).round().max(1.0)
+            };
+            let card_alpha = (term_progress * 1.15).clamp(0.0, 1.0);
+            ui.key("bottom_terminal_slot", |ui| {
+                ui.column()
+                    .w_fill()
+                    .h(visible_h)
+                    .when(term_anim, |c| c.overflow_hidden().opacity(card_alpha))
+                    .children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .h(clamped_term_h)
+                            .children(|ui| {
+                                show_bottom_terminal_card(app, false, ui);
+                            });
+                    });
+            });
         }
     });
 
@@ -1917,7 +1951,7 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
             }
         });
 
-    if term_ev.focused {
+    if term_ev.focused && app.bottom_terminal_open {
         app.terminal_focused = true;
     }
     if term_ev.respawn && active_idx < app.bottom_terminals.len() {
