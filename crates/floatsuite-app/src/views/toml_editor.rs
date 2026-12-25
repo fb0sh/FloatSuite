@@ -12,6 +12,7 @@ use crate::clipboard::Clipboard;
 use crate::state::{FileTabState, TomlEditMode};
 
 use super::file_editor::show_code_canvas;
+use super::settings::AiProviderPreset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KnownConfigKind {
@@ -453,7 +454,7 @@ fn show_toml_visual_form(
                         ]);
                         ui.column()
                             .w_fill()
-                            .p(16)
+                            .p(18)
                             .gap(14)
                             .rounded(10)
                             .bg(card_bg)
@@ -467,6 +468,30 @@ fn show_toml_visual_form(
                                     .and_then(Value::as_str)
                                     .unwrap_or("https://api.openai.com/v1")
                                     .to_owned();
+
+                                // Quick provider preset segmented selector
+                                ui.column().w_fill().gap(5).children(|ui| {
+                                    ui.text("服务商预设").text_size(11.5).muted();
+                                    let mut preset = AiProviderPreset::from_base_url(&base_url);
+                                    let picked = ui
+                                        .segmented(&mut preset)
+                                        .small()
+                                        .aria_label("TOML AI 服务商预设")
+                                        .children(|s| {
+                                            for (val, label) in AiProviderPreset::ALL {
+                                                s.item(val, label);
+                                            }
+                                        });
+                                    if picked && let Some(url) = preset.default_base_url() {
+                                        base_url = url.to_owned();
+                                        table.insert(
+                                            "base_url".to_owned(),
+                                            Value::String(base_url.clone()),
+                                        );
+                                        changed = true;
+                                    }
+                                });
+
                                 ui.column().w_fill().gap(4).children(|ui| {
                                     ui.text("接口地址 (base_url)").text_sm();
                                     ui.text("请求会发往 {base_url}/chat/completions，可指向任意 OpenAI 兼容服务或本地网关")
@@ -487,6 +512,53 @@ fn show_toml_visual_form(
                                         );
                                         changed = true;
                                     }
+                                });
+
+                                ui.separator();
+
+                                let mut api_key = table
+                                    .get("api_key")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let show_key = ui.local("toml_ai_show_api_key", || false);
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.text("API Key (api_key)").text_sm();
+                                    ui.text("仅保存在当前工作区的 ai.toml；本地无鉴权网关可留空")
+                                        .text_size(11.5)
+                                        .muted();
+                                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                        let mut inp = ui
+                                            .text_input(&mut api_key)
+                                            .mono()
+                                            .small()
+                                            .w_fill()
+                                            .placeholder("sk-...")
+                                            .aria_label("TOML api_key");
+                                        if !show_key {
+                                            inp = inp.password();
+                                        }
+                                        if inp.changed() {
+                                            table.insert(
+                                                "api_key".to_owned(),
+                                                Value::String(api_key),
+                                            );
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .button(if show_key { "隐藏" } else { "显示" })
+                                            .small()
+                                            .outline()
+                                            .aria_label("TOML 切换 API Key 显隐")
+                                            .clicked()
+                                        {
+                                            ui.local_mut(
+                                                "toml_ai_show_api_key",
+                                                || false,
+                                                |v| *v = !*v,
+                                            );
+                                        }
+                                    });
                                 });
 
                                 ui.separator();
@@ -517,28 +589,52 @@ fn show_toml_visual_form(
 
                                 ui.separator();
 
-                                let mut api_key = table
-                                    .get("api_key")
+                                let mut reasoning_effort = table
+                                    .get("reasoning_effort")
                                     .and_then(Value::as_str)
                                     .unwrap_or("")
                                     .to_owned();
-                                ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.text("API Key (api_key)").text_sm();
-                                    ui.text("仅保存在当前工作区的 ai.toml；本地无鉴权网关可留空")
+                                ui.column().w_fill().gap(6).children(|ui| {
+                                    ui.text("推理档位 (reasoning_effort)").text_sm();
+                                    ui.text("留空不传；可点选常用档位或手动输入自定义档位名")
                                         .text_size(11.5)
                                         .muted();
-                                    if ui
-                                        .text_input(&mut api_key)
-                                        .mono()
-                                        .small()
-                                        .w_fill()
-                                        .placeholder("sk-...")
-                                        .aria_label("TOML api_key")
-                                        .changed()
-                                    {
-                                        table.insert("api_key".to_owned(), Value::String(api_key));
-                                        changed = true;
-                                    }
+                                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                        let mut seg_val = reasoning_effort.clone();
+                                        if ui
+                                            .segmented(&mut seg_val)
+                                            .small()
+                                            .aria_label("TOML 推理档位快捷选择")
+                                            .children(|s| {
+                                                s.item(String::new(), "不传");
+                                                s.item("low".to_owned(), "低");
+                                                s.item("medium".to_owned(), "中");
+                                                s.item("high".to_owned(), "高");
+                                            })
+                                        {
+                                            reasoning_effort = seg_val;
+                                            table.insert(
+                                                "reasoning_effort".to_owned(),
+                                                Value::String(reasoning_effort.clone()),
+                                            );
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .text_input(&mut reasoning_effort)
+                                            .mono()
+                                            .small()
+                                            .w(140)
+                                            .placeholder("自定义 / 留空")
+                                            .aria_label("TOML reasoning_effort")
+                                            .changed()
+                                        {
+                                            table.insert(
+                                                "reasoning_effort".to_owned(),
+                                                Value::String(reasoning_effort),
+                                            );
+                                            changed = true;
+                                        }
+                                    });
                                 });
 
                                 ui.separator();
@@ -548,62 +644,40 @@ fn show_toml_visual_form(
                                     .and_then(Value::as_integer)
                                     .map(|v| v.max(0).to_string())
                                     .unwrap_or_else(|| "0".to_owned());
-                                ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.text("最大输出 Tokens (max_tokens)").text_sm();
-                                    ui.text("0 表示不传该参数；选择模型后会按 models.dev 输出上限自动填写")
-                                        .text_size(11.5)
-                                        .muted();
-                                    if ui
-                                        .text_input(&mut max_tokens_text)
-                                        .mono()
-                                        .small()
-                                        .w(180)
-                                        .placeholder("0")
-                                        .aria_label("TOML max_tokens")
-                                        .changed()
-                                    {
-                                        let parsed = max_tokens_text
-                                            .trim()
-                                            .parse::<i64>()
-                                            .ok()
-                                            .filter(|v| *v >= 0)
-                                            .unwrap_or(0);
-                                        table.insert(
-                                            "max_tokens".to_owned(),
-                                            Value::Integer(parsed),
-                                        );
-                                        changed = true;
-                                    }
-                                });
-
-                                ui.separator();
-
-                                let mut reasoning_effort = table
-                                    .get("reasoning_effort")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned();
-                                ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.text("推理档位 (reasoning_effort)").text_sm();
-                                    ui.text("例如 low / medium / high / max；留空不传，选择模型后按 models.dev 自动填写")
-                                        .text_size(11.5)
-                                        .muted();
-                                    if ui
-                                        .text_input(&mut reasoning_effort)
-                                        .mono()
-                                        .small()
-                                        .w(180)
-                                        .placeholder("留空 = 不传")
-                                        .aria_label("TOML reasoning_effort")
-                                        .changed()
-                                    {
-                                        table.insert(
-                                            "reasoning_effort".to_owned(),
-                                            Value::String(reasoning_effort),
-                                        );
-                                        changed = true;
-                                    }
-                                });
+                                ui.row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(12)
+                                    .children(|ui| {
+                                        ui.column().gap(2).children(|ui| {
+                                            ui.text("最大输出 Tokens (max_tokens)").text_sm();
+                                            ui.text("0 表示不传；选择模型后会按 models.dev 输出上限自动填写")
+                                                .text_size(11.5)
+                                                .muted();
+                                        });
+                                        if ui
+                                            .text_input(&mut max_tokens_text)
+                                            .mono()
+                                            .small()
+                                            .w(140)
+                                            .placeholder("0")
+                                            .aria_label("TOML max_tokens")
+                                            .changed()
+                                        {
+                                            let parsed = max_tokens_text
+                                                .trim()
+                                                .parse::<i64>()
+                                                .ok()
+                                                .filter(|v| *v >= 0)
+                                                .unwrap_or(0);
+                                            table.insert(
+                                                "max_tokens".to_owned(),
+                                                Value::Integer(parsed),
+                                            );
+                                            changed = true;
+                                        }
+                                    });
 
                                 ui.separator();
 
@@ -701,48 +775,51 @@ fn show_toml_visual_form(
                     }
                 }
 
-                // 4) Inline "Add Key" bar for adding new TOML fields visually
-                ui.column()
-                    .w_fill()
-                    .p(14)
-                    .gap(8)
-                    .rounded(10)
-                    .bg(card_bg)
-                    .border(1, card_border)
-                    .children(|ui| {
-                        ui.text("添加配置项").text_size(12.0).muted();
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text_input(&mut file.toml_add_key)
-                                .placeholder("键名 (例如 timeout)")
-                                .mono()
-                                .small()
-                                .w(180)
-                                .aria_label("新增 TOML 键名");
-                            ui.text_input(&mut file.toml_add_val)
-                                .placeholder("值 (自动识别 true/false/数字/字符串)")
-                                .mono()
-                                .small()
-                                .w_fill()
-                                .aria_label("新增 TOML 值");
-                            let can_add = !file.toml_add_key.trim().is_empty();
-                            if ui
-                                .button("添加")
-                                .icon(IconName::Plus)
-                                .small()
-                                .outline()
-                                .disabled(!can_add)
-                                .aria_label("添加 TOML 配置项")
-                                .clicked()
-                            {
-                                let k = file.toml_add_key.trim().to_owned();
-                                let v = parse_scalar_guess(file.toml_add_val.trim());
-                                table.insert(k, v);
-                                file.toml_add_key.clear();
-                                file.toml_add_val.clear();
-                                changed = true;
-                            }
+                // 4) Inline "Add Key" bar only for generic user TOML files (omitted on built-in
+                //    `.floatsuite/config/*.toml` files to keep dedicated forms clean).
+                if kind == KnownConfigKind::Generic {
+                    ui.column()
+                        .w_fill()
+                        .p(14)
+                        .gap(8)
+                        .rounded(10)
+                        .bg(card_bg)
+                        .border(1, card_border)
+                        .children(|ui| {
+                            ui.text("添加配置项").text_size(12.0).muted();
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text_input(&mut file.toml_add_key)
+                                    .placeholder("键名 (例如 timeout)")
+                                    .mono()
+                                    .small()
+                                    .w(180)
+                                    .aria_label("新增 TOML 键名");
+                                ui.text_input(&mut file.toml_add_val)
+                                    .placeholder("值 (自动识别 true/false/数字/字符串)")
+                                    .mono()
+                                    .small()
+                                    .w_fill()
+                                    .aria_label("新增 TOML 值");
+                                let can_add = !file.toml_add_key.trim().is_empty();
+                                if ui
+                                    .button("添加")
+                                    .icon(IconName::Plus)
+                                    .small()
+                                    .outline()
+                                    .disabled(!can_add)
+                                    .aria_label("添加 TOML 配置项")
+                                    .clicked()
+                                {
+                                    let k = file.toml_add_key.trim().to_owned();
+                                    let v = parse_scalar_guess(file.toml_add_val.trim());
+                                    table.insert(k, v);
+                                    file.toml_add_key.clear();
+                                    file.toml_add_val.clear();
+                                    changed = true;
+                                }
+                            });
                         });
-                    });
+                }
             });
         });
     });

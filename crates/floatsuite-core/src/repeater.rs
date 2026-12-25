@@ -13,7 +13,7 @@ use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_t
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
@@ -254,6 +254,348 @@ pub async fn send_raw_request(
         response,
         duration_ms,
     })
+}
+
+/// Parsed HTTP/1.1 response header returned by [`send_raw_request_streaming`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamingResponseHeader {
+    pub status_code: u16,
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub is_chunked: bool,
+    pub content_length: Option<u64>,
+}
+
+const MAX_STREAM_HEADER_BYTES: usize = 64 * 1024;
+
+async fn read_header_bytes<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> Result<Vec<u8>, RepeaterError> {
+    let mut raw = Vec::with_capacity(512);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).await?;
+        if n == 0 {
+            return Err(RepeaterError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "EOF while reading HTTP response headers",
+            )));
+        }
+        raw.extend_from_slice(&line);
+        if raw.len() > MAX_STREAM_HEADER_BYTES {
+            return Err(RepeaterError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP response headers exceed 64 KiB",
+            )));
+        }
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
+    }
+    Ok(raw)
+}
+
+fn parse_streaming_header(raw: &[u8]) -> Result<StreamingResponseHeader, RepeaterError> {
+    let text = String::from_utf8_lossy(raw);
+    let mut lines = text.lines();
+    let status_line = lines.next().ok_or_else(|| {
+        RepeaterError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "missing HTTP status line",
+        ))
+    })?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| {
+            RepeaterError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid HTTP status line: {status_line}"),
+            ))
+        })?;
+
+    let mut content_type = None;
+    let mut content_encoding = None;
+    let mut is_chunked = false;
+    let mut content_length = None;
+
+    for line in lines {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-type") {
+                content_type = Some(value.to_owned());
+            } else if name.eq_ignore_ascii_case("content-encoding") {
+                content_encoding = Some(value.to_owned());
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+            {
+                is_chunked = true;
+            } else if name.eq_ignore_ascii_case("content-length")
+                && let Ok(len) = value.parse::<u64>()
+            {
+                content_length = Some(len);
+            }
+        }
+    }
+
+    Ok(StreamingResponseHeader {
+        status_code,
+        content_type,
+        content_encoding,
+        is_chunked,
+        content_length,
+    })
+}
+
+async fn stream_body_raw<S, F>(
+    mut stream: S,
+    raw_wire_bytes: &[u8],
+    idle_timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    on_chunk: &mut F,
+) -> Result<StreamingResponseHeader, RepeaterError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut(&StreamingResponseHeader, &[u8]),
+{
+    tokio::select! {
+        biased;
+        () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
+        res = tokio::time::timeout(idle_timeout, async {
+            stream.write_all(raw_wire_bytes).await?;
+            stream.flush().await
+        }) => match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(RepeaterError::Io(e)),
+            Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+        },
+    }
+
+    let mut reader = BufReader::new(stream);
+    let raw_header = tokio::select! {
+        biased;
+        () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
+        res = tokio::time::timeout(idle_timeout, read_header_bytes(&mut reader)) => match res {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+        },
+    };
+    let header = parse_streaming_header(&raw_header)?;
+
+    let mut buf = [0u8; 8192];
+    if header.is_chunked {
+        let mut size_line = Vec::new();
+        loop {
+            size_line.clear();
+            let n = tokio::select! {
+                biased;
+                () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
+                res = tokio::time::timeout(idle_timeout, reader.read_until(b'\n', &mut size_line)) => match res {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(RepeaterError::Io(e)),
+                    Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+                },
+            };
+            if n == 0 {
+                break;
+            }
+            let size_str = String::from_utf8_lossy(&size_line);
+            let hex_part = size_str
+                .trim()
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if hex_part.is_empty() {
+                continue;
+            }
+            let mut remaining = usize::from_str_radix(hex_part, 16).map_err(|_| {
+                RepeaterError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid chunk size: {hex_part:?}"),
+                ))
+            })?;
+            if remaining == 0 {
+                // Drain trailing CRLF / trailer lines.
+                loop {
+                    size_line.clear();
+                    let tn = tokio::select! {
+                        biased;
+                        () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
+                        res = tokio::time::timeout(idle_timeout, reader.read_until(b'\n', &mut size_line)) => match res {
+                            Ok(Ok(n)) => n,
+                            Ok(Err(e)) => return Err(RepeaterError::Io(e)),
+                            Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+                        },
+                    };
+                    if tn == 0 || size_line == b"\r\n" || size_line == b"\n" {
+                        break;
+                    }
+                }
+                break;
+            }
+            while remaining > 0 {
+                let to_read = remaining.min(buf.len());
+                let read_n = tokio::select! {
+                    biased;
+                    () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
+                    res = tokio::time::timeout(idle_timeout, reader.read(&mut buf[..to_read])) => match res {
+                        Ok(Ok(n)) => n,
+                        Ok(Err(e)) => return Err(RepeaterError::Io(e)),
+                        Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+                    },
+                };
+                if read_n == 0 {
+                    return Err(RepeaterError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF inside HTTP chunk",
+                    )));
+                }
+                on_chunk(&header, &buf[..read_n]);
+                remaining -= read_n;
+            }
+            // Consume chunk trailing CRLF.
+            size_line.clear();
+            let _ = tokio::select! {
+                biased;
+                () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
+                res = tokio::time::timeout(idle_timeout, reader.read_until(b'\n', &mut size_line)) => match res {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(RepeaterError::Io(e)),
+                    Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+                },
+            };
+        }
+    } else if let Some(mut remaining) = header.content_length {
+        while remaining > 0 {
+            let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+            let read_n = tokio::select! {
+                biased;
+                () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
+                res = tokio::time::timeout(idle_timeout, reader.read(&mut buf[..to_read])) => match res {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(RepeaterError::Io(e)),
+                    Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+                },
+            };
+            if read_n == 0 {
+                break;
+            }
+            on_chunk(&header, &buf[..read_n]);
+            remaining -= read_n as u64;
+        }
+    } else {
+        loop {
+            let read_n = tokio::select! {
+                biased;
+                () = wait_for_cancel(cancel) => return Err(RepeaterError::Cancelled),
+                res = tokio::time::timeout(idle_timeout, reader.read(&mut buf)) => match res {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => return Err(RepeaterError::Io(e)),
+                    Err(_) => return Err(RepeaterError::Timeout(idle_timeout)),
+                },
+            };
+            if read_n == 0 {
+                break;
+            }
+            on_chunk(&header, &buf[..read_n]);
+        }
+    }
+
+    Ok(header)
+}
+
+/// Sends `raw_wire_bytes` to `target` over HTTP/1.1 or HTTPS and streams decoded body bytes
+/// incrementally via `on_chunk` (handling both `Transfer-Encoding: chunked` and plain bodies).
+///
+/// Each network operation races against `cancel` and an idle `opts.timeout`.
+pub async fn send_raw_request_streaming<F>(
+    target: &TargetEndpoint,
+    raw_wire_bytes: &[u8],
+    opts: SendOptions,
+    mut cancel: watch::Receiver<bool>,
+    mut on_chunk: F,
+) -> Result<StreamingResponseHeader, RepeaterError>
+where
+    F: FnMut(&StreamingResponseHeader, &[u8]),
+{
+    if *cancel.borrow() {
+        return Err(RepeaterError::Cancelled);
+    }
+
+    let use_tls = if target.scheme.eq_ignore_ascii_case("http") {
+        false
+    } else if target.scheme.eq_ignore_ascii_case("https") {
+        true
+    } else {
+        return Err(RepeaterError::UnsupportedScheme(target.scheme.clone()));
+    };
+
+    let host = strip_ipv6_brackets(&target.host);
+    let server_name = if use_tls {
+        Some(
+            ServerName::try_from(host.to_string()).map_err(|source| {
+                RepeaterError::InvalidServerName {
+                    host: target.host.clone(),
+                    source,
+                }
+            })?,
+        )
+    } else {
+        None
+    };
+
+    let port = target.port;
+    let tcp = tokio::select! {
+        biased;
+        () = wait_for_cancel(&mut cancel) => return Err(RepeaterError::Cancelled),
+        res = tokio::time::timeout(opts.timeout, TcpStream::connect((host, port))) => match res {
+            Ok(Ok(tcp)) => tcp,
+            Ok(Err(e)) => return Err(RepeaterError::Io(e)),
+            Err(_) => return Err(RepeaterError::Timeout(opts.timeout)),
+        },
+    };
+    let _ = tcp.set_nodelay(true);
+
+    if let Some(name) = server_name {
+        let connector = TlsConnector::from(build_tls_client_config(opts.strict_tls));
+        let tls_stream = tokio::select! {
+            biased;
+            () = wait_for_cancel(&mut cancel) => return Err(RepeaterError::Cancelled),
+            res = tokio::time::timeout(opts.timeout, connector.connect(name, tcp)) => match res {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => return Err(RepeaterError::Tls(e)),
+                Err(_) => return Err(RepeaterError::Timeout(opts.timeout)),
+            },
+        };
+        stream_body_raw(
+            tls_stream,
+            raw_wire_bytes,
+            opts.timeout,
+            &mut cancel,
+            &mut on_chunk,
+        )
+        .await
+    } else {
+        stream_body_raw(
+            tcp,
+            raw_wire_bytes,
+            opts.timeout,
+            &mut cancel,
+            &mut on_chunk,
+        )
+        .await
+    }
 }
 
 #[cfg(test)]

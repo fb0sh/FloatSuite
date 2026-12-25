@@ -53,6 +53,8 @@ cpui::actions! {
         ShowSidebarFiles = "show_sidebar_files",
         ShowSidebarModules = "show_sidebar_modules",
         ToggleBottomTerminal = "toggle_bottom_terminal",
+        ToggleAiPanel = "toggle_ai_panel",
+        OpenSettings = "open_settings",
         SaveActiveTab = "save_active_tab",
         CloseActiveTab = "close_active_tab",
         NextTab = "next_tab",
@@ -77,11 +79,13 @@ cpui::actions! {
 
 impl Cmd {
     /// All commands polled by the workbench dispatcher each frame.
-    pub const DISPATCH_ALL: [Cmd; 23] = [
+    pub const DISPATCH_ALL: [Cmd; 25] = [
         Cmd::ToggleSidebar,
         Cmd::ShowSidebarFiles,
         Cmd::ShowSidebarModules,
         Cmd::ToggleBottomTerminal,
+        Cmd::ToggleAiPanel,
+        Cmd::OpenSettings,
         Cmd::SaveActiveTab,
         Cmd::CloseActiveTab,
         Cmd::NextTab,
@@ -106,24 +110,28 @@ impl Cmd {
     /// Whether this command is always active inside a focused terminal (matching Winc's
     /// `When::Everywhere` vs `When::Global` terminal focus arbitration).
     pub const fn active_in_terminal(self) -> bool {
-        matches!(
-            self,
+        match self {
             Cmd::ToggleSidebar
-                | Cmd::ToggleBottomTerminal
-                | Cmd::NextTab
-                | Cmd::PrevTab
-                | Cmd::FocusTab1
-                | Cmd::FocusTab2
-                | Cmd::FocusTab3
-                | Cmd::FocusTab4
-                | Cmd::FocusTab5
-                | Cmd::FocusTab6
-                | Cmd::FocusTab7
-                | Cmd::FocusTab8
-                | Cmd::FocusTab9
-                | Cmd::NewTerminal
-                | Cmd::ToggleIntercept
-        )
+            | Cmd::ToggleBottomTerminal
+            | Cmd::OpenSettings
+            | Cmd::NextTab
+            | Cmd::PrevTab
+            | Cmd::FocusTab1
+            | Cmd::FocusTab2
+            | Cmd::FocusTab3
+            | Cmd::FocusTab4
+            | Cmd::FocusTab5
+            | Cmd::FocusTab6
+            | Cmd::FocusTab7
+            | Cmd::FocusTab8
+            | Cmd::FocusTab9
+            | Cmd::NewTerminal
+            | Cmd::ToggleIntercept => true,
+            // macOS `⌘R` does not conflict with shell `Ctrl+R` reverse-i-search; on Linux/Windows
+            // `mod-r` is `Ctrl+R`, so let the focused terminal handle it.
+            Cmd::ToggleAiPanel => cfg!(target_os = "macos"),
+            _ => false,
+        }
     }
 
     /// Maps `FocusTab1..=FocusTab9` to a 0-based tab index.
@@ -152,6 +160,8 @@ pub fn build_keymap() -> Keymap {
 pub fn build_keymap_for(preset: KeymapPreset) -> Keymap {
     let common = Keymap::new()
         .bind("mod-s", Cmd::SaveActiveTab)
+        .bind("mod-r", Cmd::ToggleAiPanel)
+        .bind("mod-,", Cmd::OpenSettings)
         .bind("mod-enter", Cmd::SendRepeater)
         .bind("mod-shift-i", Cmd::ToggleIntercept)
         .bind("mod-o", Cmd::OpenFolder)

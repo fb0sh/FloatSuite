@@ -3,9 +3,11 @@
 pub mod ai_sidebar;
 pub mod file_editor;
 pub mod history;
+pub mod markdown;
 pub mod plugins;
 pub mod proxy;
 pub mod repeater;
+pub mod settings;
 pub mod sidebar;
 pub mod syntax;
 pub mod terminal;
@@ -15,15 +17,14 @@ use std::path::PathBuf;
 
 use cpui::accesskit::Role;
 use cpui::{
-    Align, ButtonVariant, Color, CursorIcon, FileDialog, IconName, Motion, Rect, Scrollbar, Side,
-    Sizing, Tone, Ui,
+    Color, CursorIcon, FileDialog, IconName, Motion, Rect, Scrollbar, Sizing, Tone, Ui,
 };
 
-use crate::actions::{Cmd, KeymapPreset, build_keymap_for, cmd_shortcut_label};
+use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::file_dialog::{self, DialogPurpose};
 use crate::state::{
     BottomTerminalDrag, CaExportFormat, DEFAULT_BOTTOM_TERMINAL_HEIGHT, DEFAULT_SIDEBAR_WIDTH,
-    FloatSuiteApp, SidebarDrag, TabKind, ThemeMode, build_theme,
+    FloatSuiteApp, SidebarDrag, TabKind, ThemeMode,
 };
 
 /// Sidebar expand/collapse slide duration matching Winc (`SIDEBAR_ANIMATION = 200ms`).
@@ -238,7 +239,6 @@ enum TabBarAction {
     ToggleIntercept,
     ToggleSidebar,
     ToggleBottomTerminal,
-    ToggleAiPanel,
 }
 
 /// Renders the entire Winc-style FloatSuite workbench (floating sidebar + main card + shell footer).
@@ -492,12 +492,38 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     if let Some(act) = ai_action {
         match act {
             ai_sidebar::AiSidebarAction::Send => app.send_ai_message(),
+            ai_sidebar::AiSidebarAction::SendStarter {
+                prompt,
+                attach_context,
+            } => {
+                let ctx = if attach_context {
+                    app.capture_active_ai_context()
+                } else {
+                    None
+                };
+                app.send_ai_prompt(prompt, ctx);
+            }
+            ai_sidebar::AiSidebarAction::Stop => app.stop_ai_chat(),
             ai_sidebar::AiSidebarAction::Clear => app.clear_ai_chat(),
-            ai_sidebar::AiSidebarAction::SavePlugin => app.save_ai_plugin_draft(),
-            ai_sidebar::AiSidebarAction::OpenConfig => {
-                if let Some(path) = app.workspace.as_ref().map(|ws| ws.ai_config_path()) {
-                    app.open_path(path);
+            ai_sidebar::AiSidebarAction::Regenerate => app.regenerate_last_ai_message(),
+            ai_sidebar::AiSidebarAction::ToggleContext => app.toggle_attach_ai_context(),
+            ai_sidebar::AiSidebarAction::RemoveContext => {
+                app.ai.attached_context = None;
+            }
+            ai_sidebar::AiSidebarAction::SavePluginCode { file_name, source } => {
+                app.save_ai_plugin_code(&file_name, &source);
+            }
+            ai_sidebar::AiSidebarAction::CopyText(text) => {
+                app.clipboard.write_text(ui, &text);
+                app.status_message = Some("已复制到剪贴板".to_owned());
+            }
+            ai_sidebar::AiSidebarAction::ToggleReasoning(msg_id) => {
+                if let Some(msg) = app.ai.messages.iter_mut().find(|m| m.id == msg_id) {
+                    msg.reasoning_expanded = !msg.reasoning_expanded;
                 }
+            }
+            ai_sidebar::AiSidebarAction::OpenSettings(section) => {
+                app.open_settings_tab(section);
             }
             ai_sidebar::AiSidebarAction::Close => app.ai_panel_visible = false,
             ai_sidebar::AiSidebarAction::RefreshModels => app.refresh_ai_models(),
@@ -755,6 +781,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                 TabKind::History => IconName::History,
                                 TabKind::Proxy => IconName::Zap,
                                 TabKind::Plugins => IconName::Plug,
+                                TabKind::Settings => IconName::Settings,
                                 TabKind::Repeater(id) => app
                                     .repeaters
                                     .get(&id)
@@ -1058,25 +1085,6 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                 }
             });
 
-            let ai_variant = if app.ai_panel_visible {
-                ButtonVariant::Secondary
-            } else {
-                ButtonVariant::Ghost
-            };
-            with_top_chrome_icons(ui, |ui| {
-                let ai_toggle = ui
-                    .button("切换 AI 面板")
-                    .icon(IconName::MessageSquare)
-                    .icon_only()
-                    .small()
-                    .variant(ai_variant)
-                    .aria_label("切换 AI 面板")
-                    .tooltip("AI 助手面板");
-                if ai_toggle.clicked() {
-                    action = Some(TabBarAction::ToggleAiPanel);
-                }
-            });
-
             let term_icon = if bottom_open {
                 IconName::PanelBottom
             } else {
@@ -1132,7 +1140,6 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
             TabBarAction::ToggleIntercept => app.toggle_intercept(),
             TabBarAction::ToggleSidebar => app.sidebar_visible = !app.sidebar_visible,
             TabBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
-            TabBarAction::ToggleAiPanel => app.toggle_ai_panel(),
         }
     }
 
@@ -1466,7 +1473,6 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 TabBarAction::ToggleIntercept => app.toggle_intercept(),
                 TabBarAction::ToggleSidebar => app.sidebar_visible = !app.sidebar_visible,
                 TabBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
-                TabBarAction::ToggleAiPanel => app.toggle_ai_panel(),
                 TabBarAction::Activate(_)
                 | TabBarAction::Close(_)
                 | TabBarAction::CloseOthers(_)
@@ -1488,6 +1494,9 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
         TabKind::Plugins => {
             plugins::show_plugins_view(app, ui);
+        }
+        TabKind::Settings => {
+            settings::show_settings_tab(app, ui);
         }
         TabKind::Repeater(rep_id) => {
             repeater::show_repeater_view(app, tab_id, rep_id, &title, ui);
@@ -1890,9 +1899,11 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut export_ca_pem = false;
     let mut toggle_theme = false;
     let mut toggle_bottom = false;
-    let mut config_changed = false;
-    let mut new_preset: Option<KeymapPreset> = None;
+    let mut toggle_ai = false;
+    let mut open_settings = false;
     let bottom_term_key = cmd_shortcut_label(ui, Cmd::ToggleBottomTerminal);
+    let toggle_ai_key = cmd_shortcut_label(ui, Cmd::ToggleAiPanel);
+    let open_settings_key = cmd_shortcut_label(ui, Cmd::OpenSettings);
 
     let active_file_meta = app.active_tab_id.and_then(|tid| {
         let tab = app.tabs.iter().find(|tb| tb.id == tid)?;
@@ -2055,64 +2066,48 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     toggle_bottom = true;
                 }
 
-                let settings_btn = ui
-                    .button("设置")
-                    .icon(IconName::Settings)
-                    .icon_only()
-                    .small()
-                    .ghost()
-                    .aria_label("设置")
-                    .tooltip("工作台与代理设置")
-                    .response();
-                ui.popover(&settings_btn)
-                    .side(Side::Top)
-                    .align(Align::End)
+                ui.row()
+                    .rounded(5)
+                    .when(app.ai_panel_visible, |r| {
+                        r.bg(t.accent.alpha(if t.is_dark() { 0.24 } else { 0.14 }))
+                            .text_color(t.accent)
+                    })
                     .children(|ui| {
-                        ui.with_theme(t, |ui| {
-                            ui.column().w(272).p(12).gap(10).children(|ui| {
-                                ui.text("工作台设置").text_sm();
-                                ui.field("键位方案").children(|ui| {
-                                    let mut preset = app.keymap_preset;
-                                    if ui
-                                        .select(&mut preset, &KeymapPreset::OPTIONS)
-                                        .small()
-                                        .changed()
-                                    {
-                                        new_preset = Some(preset);
-                                    }
-                                });
-                                ui.separator();
-                                ui.text("代理设置").text_sm();
-                                ui.field("默认监听地址").children(|ui| {
-                                    let saved_addr = app
-                                        .workspace
-                                        .as_ref()
-                                        .map(|ws| ws.config.listen_addr.as_str());
-                                    let input = ui
-                                        .text_input(&mut app.proxy.listen_addr_input)
-                                        .placeholder("127.0.0.1:8080")
-                                        .mono()
-                                        .small()
-                                        .response();
-                                    if (input.submitted() || input.lost_focus())
-                                        && saved_addr.is_some_and(|saved| {
-                                            saved != app.proxy.listen_addr_input.trim()
-                                        })
-                                    {
-                                        config_changed = true;
-                                    }
-                                });
-                                if ui
-                                    .switch(
-                                        &mut app.proxy.strict_upstream_tls,
-                                        "严格校验上游 TLS 证书",
-                                    )
-                                    .changed()
-                                {
-                                    config_changed = true;
-                                }
-                            });
-                        });
+                        let ai_btn = ui
+                            .button("切换 AI 面板")
+                            .icon(IconName::MessageSquare)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .aria_label("切换 AI 面板")
+                            .tooltip(format_args!("AI 助手 ({toggle_ai_key})"));
+                        if ai_btn.clicked() {
+                            toggle_ai = true;
+                        }
+                    });
+
+                let settings_active = app
+                    .active_tab_id
+                    .and_then(|id| app.tabs.iter().find(|tb| tb.id == id))
+                    .is_some_and(|tb| tb.kind == TabKind::Settings);
+                ui.row()
+                    .rounded(5)
+                    .when(settings_active, |r| {
+                        r.bg(t.accent.alpha(if t.is_dark() { 0.24 } else { 0.14 }))
+                            .text_color(t.accent)
+                    })
+                    .children(|ui| {
+                        let settings_btn = ui
+                            .button("设置")
+                            .icon(IconName::Settings)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .aria_label("设置")
+                            .tooltip(format_args!("工作台与 AI 设置 ({open_settings_key})"));
+                        if settings_btn.clicked() {
+                            open_settings = true;
+                        }
                     });
             });
         });
@@ -2135,30 +2130,20 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         );
     }
     if toggle_theme {
-        app.theme_mode = match app.theme_mode {
+        let next = match app.theme_mode {
             ThemeMode::Light => ThemeMode::Dark,
             ThemeMode::Dark => ThemeMode::Light,
         };
-        let motion = ui.theme().motion;
-        let mut light = build_theme(ThemeMode::Light);
-        let mut dark = build_theme(ThemeMode::Dark);
-        light.motion = motion;
-        dark.motion = motion;
-        ui.set_themes(light, dark);
-        ui.set_appearance(match app.theme_mode {
-            ThemeMode::Light => cpui::Appearance::Light,
-            ThemeMode::Dark => cpui::Appearance::Dark,
-        });
+        settings::apply_theme_mode(app, next, ui);
     }
     if toggle_bottom {
         app.toggle_bottom_terminal();
     }
-    if let Some(preset) = new_preset {
-        app.set_keymap_preset(preset);
-        ui.set_keymap(build_keymap_for(preset));
+    if toggle_ai {
+        app.toggle_ai_panel();
     }
-    if config_changed {
-        app.persist_workspace_config();
+    if open_settings {
+        app.open_settings_tab(app.settings_section);
     }
 }
 

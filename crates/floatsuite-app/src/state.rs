@@ -134,9 +134,20 @@ pub enum TabKind {
     History,
     Proxy,
     Plugins,
+    Settings,
     Repeater(u64),
     File(u64),
     Terminal(u64),
+}
+
+/// Active left-rail section in the unified Winc Settings tab (`TabKind::Settings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SettingsSection {
+    #[default]
+    Ai,
+    Proxy,
+    Workbench,
+    Plugins,
 }
 
 /// Metadata for a single tab displayed in the unified tab bar.
@@ -977,11 +988,27 @@ pub enum AiRole {
     Assistant,
 }
 
-/// One message in the AI sidebar conversation.
+/// Optional HTTP flow or Repeater snapshot attached to the next AI prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiAttachedContext {
+    /// Short chip label shown in the composer and user bubble (e.g. `GET example.com/api · 200`).
+    pub label: String,
+    /// Structured text payload prepended to the prompt sent to the model.
+    pub payload: String,
+}
+
+/// One message in the AI sidebar conversation.
+#[derive(Debug, Clone, PartialEq)]
 pub struct AiChatMessage {
+    pub id: u64,
     pub role: AiRole,
     pub content: String,
+    pub reasoning: String,
+    pub thinking_secs: Option<f32>,
+    pub reasoning_expanded: bool,
+    pub context_label: Option<String>,
+    /// Full text sent to the model (may include attached HTTP context prefix).
+    pub wire_content: String,
 }
 
 /// A ready-to-save single-file plugin extracted from an AI assistant reply.
@@ -991,12 +1018,48 @@ pub struct AiPluginDraft {
     pub source: String,
 }
 
+/// Live status of the Settings page's explicit `测试连接并拉取模型` action.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AiConnectionTestStatus {
+    #[default]
+    Idle,
+    Testing,
+    Ok {
+        model_count: usize,
+        latency_ms: u64,
+    },
+    Err(String),
+}
+
+/// Uncommitted connection draft for the AI Settings section (prevents sending an existing
+/// API key to a newly-clicked provider preset before the user explicitly tests or saves).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiSettingsDraft {
+    pub synced_workspace: Option<PathBuf>,
+    pub base_url: String,
+    pub api_key: String,
+    pub models_dev_url: String,
+    pub max_tokens_text: String,
+    pub show_api_key: bool,
+    pub advanced_open: bool,
+    pub dirty_connection: bool,
+    pub host_changed_since_save: bool,
+    pub test_request_id: u64,
+    pub test_status: AiConnectionTestStatus,
+    pub save_notice: Option<String>,
+}
+
 /// State for the AI assistant sidebar (session-only chat history).
 #[derive(Debug, Clone, Default)]
 pub struct AiState {
     pub input: String,
     pub messages: Vec<AiChatMessage>,
+    pub next_msg_id: u64,
     pub sending: bool,
+    pub thinking_started_at: Option<std::time::Instant>,
+    pub attached_context: Option<AiAttachedContext>,
+    pub focus_input_requested: bool,
+    pub model_filter: String,
     pub last_error: Option<String>,
     pub plugin_draft: Option<AiPluginDraft>,
     pub request_id: u64,
@@ -1018,6 +1081,8 @@ pub struct AiState {
     /// Last `max_tokens` value auto-filled from models.dev (so switching models re-fills it
     /// without clobbering a manually customized value).
     pub auto_max_tokens: Option<u64>,
+    /// Uncommitted AI Settings form draft state.
+    pub settings_draft: AiSettingsDraft,
 }
 
 /// Built-in system prompt teaching the model FloatSuite's single-file QuickJS plugin contract.
@@ -1084,6 +1149,7 @@ pub struct FloatSuiteApp {
     pub ai_panel_visible: bool,
     pub ai_panel_width: f32,
     pub ai_panel_drag: Option<SidebarDrag>,
+    pub settings_section: SettingsSection,
     pub tabs: Vec<TabEntry>,
     pub active_tab_id: Option<u64>,
     pub rename_tab_id: Option<u64>,
@@ -1203,6 +1269,7 @@ impl FloatSuiteApp {
             ai_panel_visible: false,
             ai_panel_width: DEFAULT_AI_PANEL_WIDTH,
             ai_panel_drag: None,
+            settings_section: SettingsSection::Ai,
             tabs: Vec::new(),
             active_tab_id: None,
             rename_tab_id: None,
@@ -1908,6 +1975,33 @@ impl FloatSuiteApp {
         self.active_tab_id = Some(id);
     }
 
+    /// Focuses or opens the unified Winc Settings tab at `section`.
+    pub fn open_settings_tab(&mut self, section: SettingsSection) {
+        self.settings_section = section;
+        if let Some(existing) = self
+            .tabs
+            .iter()
+            .find(|t| t.kind == TabKind::Settings)
+            .map(|t| t.id)
+        {
+            self.active_tab_id = Some(existing);
+        } else {
+            let id = self.alloc_tab_id();
+            self.tabs.push(TabEntry::new(
+                id,
+                TabKind::Settings,
+                "设置".to_owned(),
+                false,
+            ));
+            self.active_tab_id = Some(id);
+        }
+        if section == SettingsSection::Ai {
+            self.on_ai_panel_opened();
+        } else if section == SettingsSection::Plugins {
+            self.plugins.list = self.backend.plugin_manager().list_plugins();
+        }
+    }
+
     /// Focuses or opens the Plugins management tab.
     pub fn open_plugins_tab(&mut self) {
         if let Some(existing) = self
@@ -2235,7 +2329,7 @@ impl FloatSuiteApp {
     }
 
     /// Persists the mutated `workspace.config.ai_*` fields into `.floatsuite/config/ai.toml`.
-    fn persist_ai_config(&mut self) -> Result<(), String> {
+    pub(crate) fn persist_ai_config(&mut self) -> Result<(), String> {
         let Some(ws) = self.workspace.as_ref() else {
             return Err("请先打开一个工作区".to_owned());
         };
@@ -2291,10 +2385,12 @@ impl FloatSuiteApp {
             .lookup_ai_model_info(request_id, models_dev_url, base_url, model);
     }
 
-    /// Toggles the right-side AI panel; opening it lazily refreshes models + models.dev info.
+    /// Toggles the right-side AI panel; opening it lazily refreshes models + models.dev info
+    /// and schedules focus on the composer input.
     pub fn toggle_ai_panel(&mut self) {
         self.ai_panel_visible = !self.ai_panel_visible;
         if self.ai_panel_visible {
+            self.ai.focus_input_requested = true;
             self.on_ai_panel_opened();
         }
     }
@@ -2420,13 +2516,233 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Sends the current AI sidebar input to the configured OpenAI-compatible chat endpoint.
+    /// Synchronizes `ai.settings_draft` from the active workspace config when switching workspaces
+    /// or discarding uncommitted edits.
+    pub fn sync_ai_settings_draft_from_workspace(&mut self, force: bool) {
+        let Some(ws) = self.workspace.as_ref() else {
+            self.ai.settings_draft = AiSettingsDraft::default();
+            return;
+        };
+        if !force
+            && self.ai.settings_draft.synced_workspace.as_deref() == Some(ws.root.as_path())
+            && self.ai.settings_draft.dirty_connection
+        {
+            return;
+        }
+        let d = &mut self.ai.settings_draft;
+        d.synced_workspace = Some(ws.root.clone());
+        d.base_url = ws.config.ai_base_url.clone();
+        d.api_key = ws.config.ai_api_key.clone();
+        d.models_dev_url = ws.config.ai_models_dev_url.clone();
+        d.max_tokens_text = ws.config.ai_max_tokens.to_string();
+        d.dirty_connection = false;
+        d.host_changed_since_save = false;
+    }
+
+    /// Commits the uncommitted AI Settings connection draft (`base_url` / `api_key` / `models_dev_url`)
+    /// to `ai.toml` and refreshes `/models` + `models.dev` metadata.
+    pub fn commit_ai_settings_draft(&mut self, fetch_models: bool) {
+        let (base_url, api_key, models_dev_url) = (
+            self.ai.settings_draft.base_url.trim().to_owned(),
+            self.ai.settings_draft.api_key.trim().to_owned(),
+            self.ai.settings_draft.models_dev_url.trim().to_owned(),
+        );
+        let Some(ws) = self.workspace.as_mut() else {
+            return;
+        };
+        ws.config.ai_base_url = base_url;
+        ws.config.ai_api_key = api_key;
+        ws.config.ai_models_dev_url = models_dev_url;
+        let ai_path = ws.ai_config_path();
+        match self.persist_ai_config() {
+            Ok(()) => {
+                self.ai.settings_draft.dirty_connection = false;
+                self.ai.settings_draft.host_changed_since_save = false;
+                self.ai.settings_draft.save_notice = Some("已同步到 ai.toml".to_owned());
+                self.sync_open_config_file_tab(&ai_path);
+                if fetch_models {
+                    self.refresh_ai_models();
+                }
+                self.lookup_ai_model_info();
+            }
+            Err(err) => {
+                self.ai.last_error = Some(err.clone());
+                self.ai.settings_draft.save_notice = Some(err);
+            }
+        }
+    }
+
+    /// Tests connectivity using the current Settings form draft (`base_url` + `api_key`) without
+    /// mutating `ai.toml` until the test succeeds.
+    pub fn test_ai_connection_from_draft(&mut self) {
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        let cfg = AiChatConfig {
+            base_url: self.ai.settings_draft.base_url.trim().to_owned(),
+            api_key: self.ai.settings_draft.api_key.trim().to_owned(),
+            model: ws.config.ai_model.clone(),
+            max_tokens: ws.config.ai_max_tokens,
+            reasoning_effort: ws.config.ai_reasoning_effort.clone(),
+        };
+        self.ai.settings_draft.test_request_id =
+            self.ai.settings_draft.test_request_id.saturating_add(1);
+        self.ai.settings_draft.test_status = AiConnectionTestStatus::Testing;
+        let req_id = self.ai.settings_draft.test_request_id;
+        self.backend.test_ai_connection(req_id, cfg);
+    }
+
+    /// Refreshes an already-open, unmodified `TabKind::File` tab if Settings wrote `path` to disk.
+    pub fn sync_open_config_file_tab(&mut self, path: &Path) {
+        let Ok(disk) = fs::read_to_string(path) else {
+            return;
+        };
+        for file in self.files.values_mut() {
+            if file.path == path && !file.dirty {
+                file.content = disk.clone();
+                file.saved_content = disk.clone();
+                file.clamp_offsets();
+            }
+        }
+    }
+
+    /// Returns the tab ID of an open, dirty `TabKind::File` tab for `path`, if any.
+    pub fn find_dirty_file_tab(&self, path: &Path) -> Option<u64> {
+        self.tabs.iter().find_map(|tab| {
+            let TabKind::File(fid) = tab.kind else {
+                return None;
+            };
+            let file = self.files.get(&fid)?;
+            (file.path == path && file.dirty).then_some(tab.id)
+        })
+    }
+
+    /// Builds an [`AiAttachedContext`] from the active Repeater, Proxy, or History selection.
+    pub fn capture_active_ai_context(&self) -> Option<AiAttachedContext> {
+        const MAX_CTX_CHARS: usize = 6000;
+        let active_kind = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind);
+
+        let truncate_ctx = |s: String| -> String {
+            if s.chars().count() <= MAX_CTX_CHARS {
+                s
+            } else {
+                let mut out: String = s.chars().take(MAX_CTX_CHARS).collect();
+                out.push_str("\n... (上下文已截断)");
+                out
+            }
+        };
+
+        let truncate_label = |s: &str, max_chars: usize| -> String {
+            if s.chars().count() <= max_chars {
+                s.to_owned()
+            } else {
+                let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+                out.push('…');
+                out
+            }
+        };
+
+        // 1) Active Repeater tab
+        if let Some(TabKind::Repeater(rep_id)) = active_kind
+            && let Some(rep) = self.repeaters.get(&rep_id)
+        {
+            let first_line = rep.head_text.lines().next().unwrap_or("REQUEST").trim();
+            let label = format!("Repeater · {} {}", rep.host, first_line);
+            let mut payload = format!(
+                "[当前 Repeater 请求]\nTarget: {}://{}:{}\n\n{}\n",
+                rep.scheme, rep.host, rep.port, rep.raw_editor
+            );
+            if !rep.resp_view_text.is_empty() {
+                payload.push_str("\n[最近响应]\n");
+                payload.push_str(&rep.resp_view_text);
+            }
+            return Some(AiAttachedContext {
+                label: truncate_label(&label, 42),
+                payload: truncate_ctx(payload),
+            });
+        }
+
+        // 2) Active Proxy intercept item
+        if let Some(TabKind::Proxy) = active_kind
+            && let Some(item) = self
+                .proxy
+                .selected_id
+                .and_then(|sid| self.proxy.queue.iter().find(|q| q.id == sid))
+        {
+            let first_line = item.head_text.lines().next().unwrap_or("REQUEST").trim();
+            let label = format!("Proxy · {} {}", item.target.host, first_line);
+            let body_preview = if !self.proxy.editor_unified.is_empty() {
+                self.proxy.editor_unified.clone()
+            } else {
+                item.head_text.clone()
+            };
+            let payload = format!(
+                "[当前 Proxy 拦截请求]\nTarget: {}://{}:{}\n\n{}",
+                item.target.scheme, item.target.host, item.target.port, body_preview
+            );
+            return Some(AiAttachedContext {
+                label: truncate_label(&label, 42),
+                payload: truncate_ctx(payload),
+            });
+        }
+
+        // 3) Selected History record (works from any tab as fallback)
+        if let Some(detail) = self.history.selected_detail.as_ref() {
+            let s = &detail.summary;
+            let status_part = if s.status_code > 0 {
+                format!(" · {}", s.status_code)
+            } else {
+                String::new()
+            };
+            let label = format!("{} {}{}{}", s.method, s.host, s.path, status_part);
+            let req_text = String::from_utf8_lossy(&detail.request_raw);
+            let resp_text = String::from_utf8_lossy(&detail.response_raw);
+            let payload = format!(
+                "[当前 History 流量]\nURL: {}://{}:{}{}\nStatus: {}\n\n--- Request ---\n{}\n\n--- Response ---\n{}",
+                s.scheme, s.host, s.port, s.path, s.status_code, req_text, resp_text
+            );
+            return Some(AiAttachedContext {
+                label: truncate_label(&label, 42),
+                payload: truncate_ctx(payload),
+            });
+        }
+
+        None
+    }
+
+    /// Toggles attaching the active HTTP flow / Repeater context to the next AI message.
+    pub fn toggle_attach_ai_context(&mut self) {
+        if self.ai.attached_context.is_some() {
+            self.ai.attached_context = None;
+            return;
+        }
+        if let Some(ctx) = self.capture_active_ai_context() {
+            self.ai.attached_context = Some(ctx);
+        } else {
+            self.status_message = Some("请先在 History / Proxy / Repeater 中选中一条请求".to_owned());
+        }
+    }
+
+    /// Sends the current AI sidebar input (with optional attached HTTP context) as a streaming
+    /// chat completion request.
     pub fn send_ai_message(&mut self) {
         if self.ai.sending {
             return;
         }
         let prompt = self.ai.input.trim().to_owned();
         if prompt.is_empty() {
+            return;
+        }
+        let attached = self.ai.attached_context.take();
+        self.send_ai_prompt(prompt, attached);
+    }
+
+    /// Sends an explicit prompt (used by starter prompt chips and [`Self::send_ai_message`]).
+    pub fn send_ai_prompt(&mut self, prompt: String, attached: Option<AiAttachedContext>) {
+        if self.ai.sending {
             return;
         }
         let Some(ws) = self.workspace.as_ref() else {
@@ -2440,16 +2756,54 @@ impl FloatSuiteApp {
             max_tokens: ws.config.ai_max_tokens,
             reasoning_effort: ws.config.ai_reasoning_effort.clone(),
         };
+        let (context_label, wire_content) = match attached {
+            Some(ctx) => (
+                Some(ctx.label),
+                format!("{}\n\n{}", ctx.payload, prompt),
+            ),
+            None => (None, prompt.clone()),
+        };
+        self.ai.next_msg_id = self.ai.next_msg_id.saturating_add(1);
+        let user_id = self.ai.next_msg_id;
         self.ai.messages.push(AiChatMessage {
+            id: user_id,
             role: AiRole::User,
             content: prompt,
+            reasoning: String::new(),
+            thinking_secs: None,
+            reasoning_expanded: false,
+            context_label,
+            wire_content,
         });
         self.ai.input.clear();
-        self.ai.last_error = None;
-        self.ai.plugin_draft = None;
-        self.ai.sending = true;
-        self.ai.request_id = self.ai.request_id.saturating_add(1);
-        let request_id = self.ai.request_id;
+        self.dispatch_ai_stream(cfg);
+    }
+
+    /// Regenerates the last assistant turn using the preceding conversation history.
+    pub fn regenerate_last_ai_message(&mut self) {
+        if self.ai.sending {
+            return;
+        }
+        if matches!(self.ai.messages.last(), Some(m) if m.role == AiRole::Assistant) {
+            self.ai.messages.pop();
+        }
+        if !matches!(self.ai.messages.last(), Some(m) if m.role == AiRole::User) {
+            return;
+        }
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        let cfg = AiChatConfig {
+            base_url: ws.config.ai_base_url.clone(),
+            api_key: ws.config.ai_api_key.clone(),
+            model: ws.config.ai_model.clone(),
+            max_tokens: ws.config.ai_max_tokens,
+            reasoning_effort: ws.config.ai_reasoning_effort.clone(),
+        };
+        self.dispatch_ai_stream(cfg);
+    }
+
+    fn dispatch_ai_stream(&mut self, cfg: AiChatConfig) {
         let mut api_messages: Vec<(String, String)> = Vec::new();
         api_messages.push(("system".to_owned(), AI_SYSTEM_PROMPT.to_owned()));
         let start = self.ai.messages.len().saturating_sub(24);
@@ -2458,31 +2812,76 @@ impl FloatSuiteApp {
                 AiRole::User => "user",
                 AiRole::Assistant => "assistant",
             };
-            api_messages.push((role.to_owned(), msg.content.clone()));
+            let body = if msg.role == AiRole::User && !msg.wire_content.is_empty() {
+                msg.wire_content.clone()
+            } else {
+                msg.content.clone()
+            };
+            api_messages.push((role.to_owned(), body));
         }
+        self.ai.next_msg_id = self.ai.next_msg_id.saturating_add(1);
+        let assistant_id = self.ai.next_msg_id;
+        self.ai.messages.push(AiChatMessage {
+            id: assistant_id,
+            role: AiRole::Assistant,
+            content: String::new(),
+            reasoning: String::new(),
+            thinking_secs: None,
+            reasoning_expanded: true,
+            context_label: None,
+            wire_content: String::new(),
+        });
+        self.ai.last_error = None;
+        self.ai.plugin_draft = None;
+        self.ai.sending = true;
+        self.ai.thinking_started_at = Some(std::time::Instant::now());
+        self.ai.request_id = self.ai.request_id.saturating_add(1);
+        let request_id = self.ai.request_id;
         self.backend.send_ai_chat(request_id, cfg, api_messages);
     }
 
-    /// Clears the AI conversation and ignores any in-flight reply, keeping fetched model lists
+    /// Stops an in-flight AI streaming response immediately, keeping any partial output received.
+    pub fn stop_ai_chat(&mut self) {
+        if !self.ai.sending {
+            return;
+        }
+        self.backend.cancel_ai_chat();
+        self.ai.sending = false;
+        self.ai.thinking_started_at = None;
+        self.ai.request_id = self.ai.request_id.saturating_add(1);
+        if let Some(last) = self.ai.messages.last()
+            && last.role == AiRole::Assistant
+            && last.content.trim().is_empty()
+            && last.reasoning.trim().is_empty()
+        {
+            self.ai.messages.pop();
+        } else if let Some(last) = self.ai.messages.last()
+            && last.role == AiRole::Assistant
+        {
+            self.ai.plugin_draft = extract_ai_plugin_draft(&last.content);
+        }
+    }
+
+    /// Clears the AI conversation and cancels any in-flight reply, keeping fetched model lists
     /// and models.dev metadata cached for the active panel.
     pub fn clear_ai_chat(&mut self) {
+        self.backend.cancel_ai_chat();
         self.ai.messages.clear();
         self.ai.input.clear();
+        self.ai.attached_context = None;
         self.ai.last_error = None;
         self.ai.plugin_draft = None;
         self.ai.sending = false;
+        self.ai.thinking_started_at = None;
         self.ai.request_id = self.ai.request_id.saturating_add(1);
     }
 
-    /// Saves the plugin code block from the latest AI reply into `.floatsuite/plugins/`, opens it
-    /// in the editor, and hot-reloads workspace plugins.
-    pub fn save_ai_plugin_draft(&mut self) {
-        let Some(draft) = self.ai.plugin_draft.clone() else {
-            return;
-        };
+    /// Saves a specific AI-generated plugin file into `.floatsuite/plugins/`, opens it in the
+    /// editor, and hot-reloads workspace plugins.
+    pub fn save_ai_plugin_code(&mut self, file_name: &str, source: &str) {
         let result = match self.workspace.as_ref() {
             Some(ws) => ws
-                .write_workspace_plugin(&draft.file_name, &draft.source)
+                .write_workspace_plugin(file_name, source)
                 .map(|path| (path, ws.plugins_dir())),
             None => {
                 self.ai.last_error = Some("请先打开一个工作区，再保存插件".to_owned());
@@ -2503,6 +2902,15 @@ impl FloatSuiteApp {
                 self.ai.last_error = Some(format!("保存 AI 插件失败: {err}"));
             }
         }
+    }
+
+    /// Saves the plugin code block from the latest AI reply into `.floatsuite/plugins/`, opens it
+    /// in the editor, and hot-reloads workspace plugins.
+    pub fn save_ai_plugin_draft(&mut self) {
+        let Some(draft) = self.ai.plugin_draft.clone() else {
+            return;
+        };
+        self.save_ai_plugin_code(&draft.file_name, &draft.source);
     }
 
     /// Creates a new `.js` plugin from `BUILTIN_TEMPLATES[template_idx]` inside `.floatsuite/plugins/`,
@@ -3336,7 +3744,11 @@ impl FloatSuiteApp {
                     self.status_message = Some(format!("已保存 {label}"));
                 }
             }
-            TabKind::History | TabKind::Proxy | TabKind::Plugins | TabKind::Terminal(_) => {}
+            TabKind::History
+            | TabKind::Proxy
+            | TabKind::Plugins
+            | TabKind::Settings
+            | TabKind::Terminal(_) => {}
         }
     }
 
@@ -3369,7 +3781,7 @@ impl FloatSuiteApp {
             TabKind::Terminal(id) => {
                 self.terminals.remove(&id);
             }
-            TabKind::History | TabKind::Proxy | TabKind::Plugins => {}
+            TabKind::History | TabKind::Proxy | TabKind::Plugins | TabKind::Settings => {}
         }
         if self.active_tab_id == Some(tab_id) {
             self.active_tab_id = self
@@ -4125,6 +4537,8 @@ impl FloatSuiteApp {
                 self.sidebar_mode = SidebarMode::Modules;
             }
             Cmd::ToggleBottomTerminal => self.toggle_bottom_terminal(),
+            Cmd::ToggleAiPanel => self.toggle_ai_panel(),
+            Cmd::OpenSettings => self.open_settings_tab(self.settings_section),
             Cmd::SaveActiveTab => self.save_active_tab(),
             Cmd::CloseActiveTab => {
                 if let Some(id) = self.active_tab_id {
@@ -4296,19 +4710,105 @@ impl FloatSuiteApp {
                         format!("已加载 {} 个插件", report.loaded)
                     });
                 }
-                BackendEvent::AiChatFinished { request_id, result } => {
+                BackendEvent::AiChatDelta {
+                    request_id,
+                    content,
+                    reasoning,
+                } => {
+                    if request_id == self.ai.request_id
+                        && let Some(msg) = self.ai.messages.last_mut()
+                        && msg.role == AiRole::Assistant
+                    {
+                        if !reasoning.is_empty() {
+                            msg.reasoning.push_str(&reasoning);
+                            if self.ai.thinking_started_at.is_none() {
+                                self.ai.thinking_started_at = Some(std::time::Instant::now());
+                            }
+                        }
+                        if !content.is_empty() {
+                            if msg.content.is_empty()
+                                && !msg.reasoning.is_empty()
+                                && let Some(started) = self.ai.thinking_started_at.take()
+                            {
+                                msg.thinking_secs = Some(started.elapsed().as_secs_f32());
+                                msg.reasoning_expanded = false;
+                            }
+                            msg.content.push_str(&content);
+                        }
+                    }
+                }
+                BackendEvent::AiChatFinished {
+                    request_id,
+                    cancelled,
+                    result,
+                } => {
                     if request_id == self.ai.request_id {
                         self.ai.sending = false;
+                        if let Some(started) = self.ai.thinking_started_at.take()
+                            && let Some(msg) = self.ai.messages.last_mut()
+                            && msg.role == AiRole::Assistant
+                            && !msg.reasoning.is_empty()
+                            && msg.thinking_secs.is_none()
+                        {
+                            msg.thinking_secs = Some(started.elapsed().as_secs_f32());
+                            msg.reasoning_expanded = false;
+                        }
                         match result {
-                            Ok(content) => {
-                                self.ai.plugin_draft = extract_ai_plugin_draft(&content);
-                                self.ai.messages.push(AiChatMessage {
-                                    role: AiRole::Assistant,
-                                    content,
-                                });
+                            Ok(()) => {
+                                if let Some(msg) = self.ai.messages.last()
+                                    && msg.role == AiRole::Assistant
+                                {
+                                    if msg.content.trim().is_empty()
+                                        && msg.reasoning.trim().is_empty()
+                                    {
+                                        self.ai.messages.pop();
+                                        if !cancelled {
+                                            self.ai.last_error =
+                                                Some("AI 返回了空回复".to_owned());
+                                        }
+                                    } else {
+                                        self.ai.plugin_draft =
+                                            extract_ai_plugin_draft(&msg.content);
+                                    }
+                                }
                             }
                             Err(err) => {
+                                if let Some(msg) = self.ai.messages.last()
+                                    && msg.role == AiRole::Assistant
+                                    && msg.content.trim().is_empty()
+                                    && msg.reasoning.trim().is_empty()
+                                {
+                                    self.ai.messages.pop();
+                                }
                                 self.ai.last_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                BackendEvent::AiConnectionTested { request_id, result } => {
+                    if request_id == self.ai.settings_draft.test_request_id {
+                        match result {
+                            Ok((models, latency_ms)) => {
+                                let count = models.len();
+                                self.ai.models = models;
+                                self.ai.models_error = None;
+                                self.ai.settings_draft.test_status = AiConnectionTestStatus::Ok {
+                                    model_count: count,
+                                    latency_ms,
+                                };
+                                // Commit the verified connection draft to ai.toml and update cache key.
+                                self.commit_ai_settings_draft(false);
+                                if let Some(ws) = self.workspace.as_ref() {
+                                    self.ai.models_key = Some(format!(
+                                        "{}|{}",
+                                        ws.config.ai_base_url.trim(),
+                                        ws.config.ai_api_key.trim()
+                                    ));
+                                }
+                            }
+                            Err(err) => {
+                                self.ai.settings_draft.test_status =
+                                    AiConnectionTestStatus::Err(err);
                             }
                         }
                     }

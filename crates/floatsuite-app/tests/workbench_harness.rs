@@ -95,10 +95,11 @@ fn terminal_tab_keeps_focus_and_settings_listen_addr_saves_on_submit() {
         Some("终端画布".to_owned())
     );
 
-    // Typing listen_addr in Settings popover must not flush config.toml until submit/blur.
+    // Typing listen_addr in Settings tab must not flush proxy.toml until submit/blur.
     let initial_cfg = fs::read_to_string(&config_path).expect("read initial config.toml");
     assert!(initial_cfg.contains("127.0.0.1:8080"));
     h.click(Role::Button, "设置");
+    h.click(Role::Button, "代理与 TLS");
     h.click(Role::TextInput, "默认监听地址");
     h.shortcut(Shortcut::command('a'));
     h.type_text("127.0.0.1:9090");
@@ -819,8 +820,9 @@ fn listen_addr_blur_without_change_skips_persisting_config_toml() {
         "Proxy blur/submit without edit must not rewrite config.toml"
     );
 
-    // Same check in Settings popover.
+    // Same check in Settings tab.
     h.click(Role::Button, "设置");
+    h.click(Role::Button, "代理与 TLS");
     h.click(Role::TextInput, "默认监听地址");
     h.key(Key::Enter);
     let after_settings_submit =
@@ -2521,17 +2523,19 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) ai.toml opens in the visual TOML editor with dedicated AI fields.
+    // 1) ai.toml opens in the visual TOML editor with dedicated AI fields (api_key masked by default,
+    //    and no stray generic "Add Key" bar on built-in config files).
     h.click(Role::TreeItem, "ai.toml");
     h.frame();
     assert!(h.find(Role::TextInput, "TOML base_url").is_some());
     assert!(h.find(Role::TextInput, "TOML model").is_some());
-    assert!(h.find(Role::TextInput, "TOML api_key").is_some());
+    assert!(h.find(Role::PasswordInput, "TOML api_key").is_some());
     assert!(h.find(Role::TextInput, "TOML max_tokens").is_some());
     assert!(h.find(Role::TextInput, "TOML reasoning_effort").is_some());
     assert!(h.find(Role::TextInput, "TOML models_dev_url").is_some());
+    assert!(h.find(Role::TextInput, "新增 TOML 键名").is_none());
 
-    // 2) Right-side AI panel opens via the top-bar toggle as a floating card on the right.
+    // 2) Right-side AI panel opens via the status-bar toggle as a floating card on the right.
     h.click(Role::Button, "切换 AI 面板");
     h.frame();
     assert!(h.app.ai_panel_visible);
@@ -2557,8 +2561,7 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
     assert_eq!(info.limit_context, Some(128000));
     assert_eq!(info.limit_output, Some(16384));
     assert!(info.temperature && info.tool_call && !info.reasoning);
-    assert!(h.find(Role::ComboBox, "AI 模型选择").is_some());
-    assert!(h.find(Role::Button, "刷新模型列表").is_some());
+    assert!(h.find(Role::Button, "AI 模型选择").is_some());
     let ai_toml_after_autofill = fs::read_to_string(dir.path().join(".floatsuite/config/ai.toml"))
         .expect("read ai.toml");
     assert!(ai_toml_after_autofill.contains("max_tokens = 16384"));
@@ -2573,10 +2576,12 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
     assert!(initial_reqs.contains("Authorization: Bearer test-key\r\n"));
     assert!(initial_reqs.contains("GET /models-dev/api.json HTTP/1.1\r\n"));
 
-    // 4) Switching to a reasoning model persists the model and auto-fills reasoning_effort +
-    //    max_tokens from that model's models.dev entry.
-    h.click(Role::ComboBox, "AI 模型选择");
-    h.click(Role::ListBoxOption, "mock-reasoner");
+    // 4) Switching to a reasoning model via the composer model popover persists the model and
+    //    auto-fills reasoning_effort + max_tokens from that model's models.dev entry.
+    h.click(Role::Button, "AI 模型选择");
+    h.frame();
+    assert!(h.find(Role::Button, "刷新模型列表").is_some());
+    h.click(Role::Button, "mock-reasoner");
     h.frame();
     pump_until(&mut h, Duration::from_secs(5), |h| {
         h.app.ai.model_info.as_ref().is_some_and(|i| i.name == "Mock Reasoner")
@@ -2587,10 +2592,12 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
             })
     });
     h.frame();
+    // Choosing another reasoning tier via the composer reasoning popover persists it into ai.toml.
+    h.click(Role::Button, "AI 推理档位");
+    h.frame();
     assert!(h.find(Role::Button, "中").is_some());
     assert!(h.find(Role::Button, "低").is_some());
     assert!(h.find(Role::Button, "高").is_some());
-    // Choosing another reasoning tier persists it into ai.toml.
     h.click(Role::Button, "高");
     h.frame();
     assert_eq!(
@@ -3042,6 +3049,308 @@ fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_
     assert!(saved_mise.contains("enabled = true"));
     assert!(saved_mise.contains("rust = \"1.97.1\""));
 }
+
+#[test]
+fn ai_toggle_lives_in_status_bar_and_mod_r_mod_comma_shortcuts_work() {
+    use floatsuite_app::actions::Cmd;
+    use floatsuite_app::state::TabKind;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    if let Some(ws) = h.app.workspace.as_mut() {
+        ws.config.ai_base_url = "http://127.0.0.1:1/v1".to_owned();
+        ws.config.ai_models_dev_url = String::new();
+    }
+
+    // 1) AI toggle button sits in the bottom-right status bar (y > 760 in 800px window), not top tab bar.
+    let ai_btn_rect = h.get(Role::Button, "切换 AI 面板").rect();
+    assert!(
+        ai_btn_rect.y > 760.0,
+        "AI toggle should live in the bottom status bar, got y={}",
+        ai_btn_rect.y
+    );
+
+    // 2) Cross-platform terminal focus arbitration: macOS Cmd+R works in terminal, Linux/Win Ctrl+R yields.
+    assert_eq!(Cmd::ToggleAiPanel.active_in_terminal(), cfg!(target_os = "macos"));
+    assert!(Cmd::OpenSettings.active_in_terminal());
+
+    // 3) Mod+R opens AI panel and focuses the composer input; pressing Mod+R again collapses it.
+    assert!(!h.app.ai_panel_visible);
+    h.shortcut(Shortcut::command('r'));
+    h.frame();
+    assert!(h.app.ai_panel_visible);
+    assert_eq!(
+        h.focused().and_then(|e| e.name().map(str::to_owned)),
+        Some("AI 输入框".to_owned())
+    );
+    h.shortcut(Shortcut::command('r'));
+    h.frame();
+    assert!(!h.app.ai_panel_visible);
+
+    // 4) Mod+, opens the unified Settings tab.
+    h.shortcut(Shortcut::command(','));
+    h.frame();
+    assert!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == TabKind::Settings)
+    );
+    assert!(h.find(Role::Button, "AI 助手").is_some());
+    assert!(h.find(Role::Button, "代理与 TLS").is_some());
+    assert!(h.find(Role::Button, "工作台与快捷键").is_some());
+    assert!(h.find(Role::Button, "插件控制").is_some());
+}
+
+#[test]
+fn ai_sidebar_streams_sse_reasoning_markdown_stops_and_attaches_flow_context() {
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind sse mock");
+    let mock_port = listener.local_addr().expect("addr").port();
+    let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_bg = Arc::clone(&recorded);
+    let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_count_bg = Arc::clone(&call_count);
+
+    thread::spawn(move || {
+        for stream in listener.incoming().take(6) {
+            let Ok(mut stream) = stream else { break };
+            let req = read_http_request_blocking(&mut stream);
+            let req_text = String::from_utf8_lossy(&req).into_owned();
+            let first_line = req_text.lines().next().unwrap_or("").to_owned();
+            if first_line.starts_with("GET /v1/models") {
+                let body = r#"{"data":[{"id":"sse-reasoner"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                continue;
+            }
+            recorded_bg.lock().expect("lock").push(req_text);
+            let n = call_count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.flush();
+
+            let write_chunk = |s: &mut TcpStream, data: &str| {
+                let frame = format!("{:x}\r\n{data}\r\n", data.len());
+                let _ = s.write_all(frame.as_bytes());
+                let _ = s.flush();
+            };
+
+            if n == 0 {
+                // First request: stream reasoning + markdown heading + JS plugin code block.
+                write_chunk(
+                    &mut stream,
+                    "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"分析请求头中的 Token\"}}]}\n\n",
+                );
+                thread::sleep(Duration::from_millis(20));
+                write_chunk(
+                    &mut stream,
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"## 分析结论\\n\\n使用 `onRequest` 注入头：\\n\\n```js\\n// plugin: sse-demo.js\\nexport const manifest = { id: \\\"sse-demo\\\", name: \\\"SSE Demo\\\", version: \\\"1.0.0\\\", scopes: [\\\"*\\\"] };\\n```\"}}]}\n\n",
+                );
+                write_chunk(&mut stream, "data: [DONE]\n\n");
+                let _ = stream.write_all(b"0\r\n\r\n");
+                let _ = stream.flush();
+            } else {
+                // Second request: emit one token then hold open so the Stop button can cancel it.
+                write_chunk(
+                    &mut stream,
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"部分输出\"}}]}\n\n",
+                );
+                thread::sleep(Duration::from_secs(3));
+                let _ = stream.write_all(b"0\r\n\r\n");
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join(".floatsuite/config")).expect("config dir");
+    fs::write(
+        dir.path().join(".floatsuite/config/ai.toml"),
+        format!(
+            "base_url = \"http://127.0.0.1:{mock_port}/v1\"\napi_key = \"\"\nmodel = \"sse-reasoner\"\nmax_tokens = 0\nreasoning_effort = \"\"\nmodels_dev_url = \"\"\n"
+        ),
+    )
+    .expect("write ai.toml");
+    let http_path = dir.path().join(".floatsuite/repeater/demo.http");
+    fs::create_dir_all(http_path.parent().unwrap()).expect("rep dir");
+    fs::write(
+        &http_path,
+        "# @target https://api.target.local:443\nGET /v1/secret HTTP/1.1\nHost: api.target.local\nX-Debug: 1\n\n",
+    )
+    .expect("write repeater");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.open_repeater_file(http_path);
+    h.frame();
+
+    // Open AI panel, attach active Repeater context, send message -> streams SSE + reasoning + Markdown code block.
+    h.click(Role::Button, "切换 AI 面板");
+    h.frame();
+    h.click(Role::Button, "引用当前流量");
+    h.frame();
+    assert!(h.app.ai.attached_context.is_some());
+    assert!(h.find(Role::Button, "移除流量上下文").is_some());
+
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    h.type_text("帮我分析这个请求");
+    h.click(Role::Button, "发送 AI 消息");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        !h.app.ai.sending && h.app.ai.messages.len() == 2
+    });
+    h.frame();
+
+    let sent_body = recorded.lock().expect("lock")[0].clone();
+    assert!(sent_body.contains("\"stream\":true"));
+    assert!(sent_body.contains("GET /v1/secret HTTP/1.1"));
+    assert!(sent_body.contains("X-Debug: 1"));
+
+    let assistant_msg = &h.app.ai.messages[1];
+    assert_eq!(assistant_msg.reasoning, "分析请求头中的 Token");
+    assert!(!assistant_msg.reasoning_expanded, "reasoning auto-collapses once answer streams");
+    assert!(assistant_msg.content.contains("## 分析结论"));
+    assert!(h.find(Role::Button, "切换思考过程").is_some());
+    assert!(h.find(Role::Button, "保存 AI 插件").is_some());
+    assert!(h.find(Role::Button, "复制 AI 回复").is_some());
+
+    // Toggle reasoning disclosure open
+    h.click(Role::Button, "切换思考过程");
+    h.frame();
+    assert!(h.app.ai.messages[1].reasoning_expanded);
+
+    // Second request: verify Stop button cancels streaming cleanly and keeps partial text.
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    h.type_text("继续长输出");
+    h.click(Role::Button, "发送 AI 消息");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.ai.sending
+            && h.app
+                .ai
+                .messages
+                .last()
+                .is_some_and(|m| m.content.contains("部分输出"))
+    });
+    h.frame();
+    assert!(h.find(Role::Button, "停止 AI 生成").is_some());
+    h.click(Role::Button, "停止 AI 生成");
+    h.frame();
+    assert!(!h.app.ai.sending);
+    assert!(h.app.ai.last_error.is_none());
+    assert!(
+        h.app
+            .ai
+            .messages
+            .last()
+            .is_some_and(|m| m.content.contains("部分输出"))
+    );
+}
+
+#[test]
+fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_and_no_workspace() {
+    use floatsuite_app::state::{AiConnectionTestStatus, SettingsSection, ThemeMode};
+
+    // 1) Without an open workspace, Settings still opens cleanly, theme toggle works, and AI asks for workspace.
+    let mut h_empty = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(None),
+    );
+    h_empty.click(Role::Button, "设置");
+    h_empty.frame();
+    assert!(h_empty.find(Role::Button, "打开工作区文件夹").is_some());
+    h_empty.click(Role::Button, "工作台与快捷键");
+    h_empty.frame();
+    assert_eq!(h_empty.app.theme_mode, ThemeMode::Light);
+    h_empty.click(Role::RadioButton, "深色");
+    h_empty.frame();
+    assert_eq!(h_empty.app.theme_mode, ThemeMode::Dark);
+
+    // 2) With a workspace + local mock /models server: test provider preset key-safety,
+    //    password masking toggle, connection test, and dirty .toml warning banner.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let mock_port = listener.local_addr().expect("addr").port();
+    thread::spawn(move || {
+        for stream in listener.incoming().take(4) {
+            let Ok(mut stream) = stream else { break };
+            let _ = read_http_request_blocking(&mut stream);
+            let body = r#"{"data":[{"id":"gpt-test-1"},{"id":"gpt-test-2"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join(".floatsuite/config")).expect("config dir");
+    let ai_toml_path = dir.path().join(".floatsuite/config/ai.toml");
+    let initial_ai_toml = format!(
+        "base_url = \"http://127.0.0.1:{mock_port}/v1\"\napi_key = \"sk-secret-key\"\nmodel = \"gpt-test-1\"\nmax_tokens = 0\nreasoning_effort = \"\"\nmodels_dev_url = \"\"\n"
+    );
+    fs::write(&ai_toml_path, &initial_ai_toml).expect("write ai.toml");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.click(Role::Button, "切换 AI 面板");
+    h.frame();
+    h.click(Role::Button, "打开 AI 配置");
+    h.frame();
+    assert_eq!(h.app.settings_section, SettingsSection::Ai);
+
+    // API key is password-masked by default; toggling shows plaintext input.
+    assert!(h.find(Role::PasswordInput, "AI API Key").is_some());
+    h.click(Role::Button, "切换 API Key 显隐");
+    h.frame();
+    assert!(h.find(Role::TextInput, "AI API Key").is_some());
+
+    // Clicking DeepSeek provider preset ONLY edits the uncommitted draft (must NOT overwrite ai.toml or leak key).
+    h.click(Role::RadioButton, "DeepSeek");
+    h.frame();
+    assert!(h.app.ai.settings_draft.dirty_connection);
+    assert!(h.app.ai.settings_draft.host_changed_since_save);
+    assert_eq!(
+        fs::read_to_string(&ai_toml_path).expect("read ai.toml"),
+        initial_ai_toml,
+        "switching provider preset must not write ai.toml before explicit save/test"
+    );
+    assert!(h.find(Role::Button, "保存 AI 连接配置").is_some());
+
+    // Revert restores the mock endpoint draft, then explicit connection test succeeds with 2 models.
+    h.click(Role::Button, "撤销 AI 连接修改");
+    h.frame();
+    assert!(!h.app.ai.settings_draft.dirty_connection);
+    h.click(Role::Button, "测试 AI 连接");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        matches!(
+            h.app.ai.settings_draft.test_status,
+            AiConnectionTestStatus::Ok { model_count: 2, .. }
+        )
+    });
+
+    // Making an unsaved edit in ai.toml file tab surfaces a dirty conflict warning in Settings.
+    h.click(Role::TreeItem, "ai.toml");
+    h.frame();
+    h.click(Role::TextInput, "TOML model");
+    h.type_text("-dirty");
+    h.frame();
+    h.shortcut(Shortcut::command(','));
+    h.frame();
+    assert!(h.find(Role::Button, "跳转到未保存配置标签").is_some());
+}
+
 
 
 

@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use floatsuite_core::ca::{CA_CERT_FILENAME, CaAuthority};
 use floatsuite_core::http_wire::{TargetEndpoint, decompress_body};
-use floatsuite_core::repeater::{RepeaterOutcome, SendOptions, send_raw_request};
+use floatsuite_core::repeater::{
+    RepeaterError, RepeaterOutcome, SendOptions, send_raw_request, send_raw_request_streaming,
+};
 use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistoryStore, HistorySummary};
 use floatsuite_core::workspace::Workspace;
 use floatsuite_plugin::{
@@ -89,11 +91,23 @@ pub enum BackendEvent {
     WorkspaceFilesChanged {
         paths: Vec<PathBuf>,
     },
+    /// Incremental streamed token/reasoning delta from an active AI chat completion.
+    AiChatDelta {
+        request_id: u64,
+        content: String,
+        reasoning: String,
+    },
     /// A chat completion request to the configured OpenAI-compatible AI endpoint finished.
     AiChatFinished {
         request_id: u64,
-        /// Assistant reply text on success, or a user-facing error message.
-        result: Result<String, String>,
+        cancelled: bool,
+        /// `Ok(())` on success (content delivered via [`Self::AiChatDelta`]), or a user-facing error.
+        result: Result<(), String>,
+    },
+    /// Explicit connection test from Settings (`GET {base_url}/models` + wall-clock latency in ms).
+    AiConnectionTested {
+        request_id: u64,
+        result: Result<(Vec<String>, u64), String>,
     },
     /// `GET {base_url}/models` returned the list of models exposed by the configured endpoint.
     AiModelsFetched {
@@ -377,11 +391,149 @@ fn json_error_detail(text: &str) -> String {
         .unwrap_or_else(|| truncate_chars(text, 400))
 }
 
-async fn send_ai_chat_async(
+/// Incremental SSE line decoder that safely buffers partial lines and split UTF-8 sequences
+/// across arbitrary TCP/chunk reads.
+#[derive(Default)]
+struct SseLineDecoder {
+    buf: Vec<u8>,
+}
+
+impl SseLineDecoder {
+    fn push_bytes(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(bytes);
+        let mut lines = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut line = self.buf.drain(..=pos).collect::<Vec<u8>>();
+            while matches!(line.last(), Some(b'\n' | b'\r')) {
+                line.pop();
+            }
+            lines.push(String::from_utf8_lossy(&line).into_owned());
+        }
+        lines
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        while matches!(self.buf.last(), Some(b'\n' | b'\r')) {
+            self.buf.pop();
+        }
+        let line = String::from_utf8_lossy(&self.buf).into_owned();
+        self.buf.clear();
+        Some(line)
+    }
+}
+
+fn extract_text_from_value(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+/// Parses one SSE `data: ...` line from an OpenAI-compatible streaming response.
+/// Returns `Ok(None)` for `[DONE]` or empty keepalive chunks, `Ok(Some((content, reasoning)))`
+/// for token deltas, or `Err(msg)` for embedded API error objects.
+fn parse_sse_data_line(line: &str) -> Result<Option<(String, String)>, String> {
+    let trimmed = line.trim();
+    let Some(payload) = trimmed.strip_prefix("data:") else {
+        return Ok(None);
+    };
+    let payload = payload.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return Ok(None);
+    }
+    let json: serde_json::Value = match serde_json::from_str(payload) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    if let Some(err) = json.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("AI 流式接口返回错误");
+        return Err(msg.to_owned());
+    }
+    let Some(choice) = json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+    else {
+        return Ok(None);
+    };
+    let delta = choice
+        .get("delta")
+        .or_else(|| choice.get("message"));
+    let Some(delta) = delta else {
+        return Ok(None);
+    };
+    let content = delta
+        .get("content")
+        .map(extract_text_from_value)
+        .unwrap_or_default();
+    let reasoning = delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
+        .map(extract_text_from_value)
+        .unwrap_or_default();
+    if content.is_empty() && reasoning.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some((content, reasoning)))
+    }
+}
+
+/// Parses a non-streaming OpenAI-compatible JSON completion body into `(content, reasoning)`.
+fn parse_non_streaming_chat_json(text: &str) -> Result<(String, String), String> {
+    let json: serde_json::Value = serde_json::from_str(text).map_err(|err| {
+        format!(
+            "解析 AI 响应 JSON 失败: {err}; 响应: {}",
+            truncate_chars(text, 300)
+        )
+    })?;
+    let msg = json
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|choice| choice.get("message"))
+        .ok_or_else(|| {
+            format!(
+                "AI 响应缺少 choices[0].message: {}",
+                truncate_chars(text, 300)
+            )
+        })?;
+    let content = msg
+        .get("content")
+        .map(extract_text_from_value)
+        .unwrap_or_default();
+    let reasoning = msg
+        .get("reasoning_content")
+        .or_else(|| msg.get("reasoning"))
+        .map(extract_text_from_value)
+        .unwrap_or_default();
+    if content.trim().is_empty() && reasoning.trim().is_empty() {
+        return Err("AI 返回了空回复".to_owned());
+    }
+    Ok((content.trim().to_owned(), reasoning.trim().to_owned()))
+}
+
+async fn send_ai_chat_stream_async<F>(
     cfg: &AiChatConfig,
     messages: &[(String, String)],
-) -> Result<String, String> {
-    let (target, endpoint, host_header) = parse_ai_endpoint(&cfg.base_url)?;
+    cancel_rx: watch::Receiver<bool>,
+    mut on_delta: F,
+) -> Result<(), (bool, String)>
+where
+    F: FnMut(String, String),
+{
+    let (target, endpoint, host_header) =
+        parse_ai_endpoint(&cfg.base_url).map_err(|e| (false, e))?;
     let message_values: Vec<serde_json::Value> = messages
         .iter()
         .map(|(role, content)| {
@@ -394,7 +546,7 @@ async fn send_ai_chat_async(
     let mut payload = serde_json::json!({
         "model": if cfg.model.trim().is_empty() { "gpt-4.1-mini" } else { cfg.model.trim() },
         "messages": message_values,
-        "stream": false,
+        "stream": true,
     });
     if cfg.max_tokens > 0 {
         payload["max_tokens"] = serde_json::json!(cfg.max_tokens);
@@ -403,60 +555,131 @@ async fn send_ai_chat_async(
     if !effort.is_empty() {
         payload["reasoning_effort"] = serde_json::json!(effort);
     }
-    let body = serde_json::to_string(&payload).map_err(|err| format!("序列化 AI 请求失败: {err}"))?;
+    let body = serde_json::to_string(&payload)
+        .map_err(|err| (false, format!("序列化 AI 请求失败: {err}")))?;
 
-    let (status, text) = send_json_http(
+    let mut raw = format!(
+        "POST {endpoint} HTTP/1.1\r\nHost: {host_header}\r\nAccept: text/event-stream, application/json\r\nContent-Type: application/json\r\nConnection: close\r\n"
+    );
+    let api_key = cfg.api_key.trim();
+    if !api_key.is_empty() {
+        raw.push_str(&format!("Authorization: Bearer {api_key}\r\n"));
+    }
+    raw.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+
+    let mut decoder = SseLineDecoder::default();
+    let mut buffered_non_sse: Vec<u8> = Vec::new();
+    let mut is_sse_mode = false;
+    let mut saw_any_delta = false;
+    let mut stream_err: Option<String> = None;
+
+    let header = send_raw_request_streaming(
         &target,
-        "POST",
-        &endpoint,
-        &host_header,
-        &cfg.api_key,
-        Some(&body),
-        90,
+        raw.as_bytes(),
+        SendOptions {
+            timeout: Duration::from_secs(90),
+            strict_tls: true,
+        },
+        cancel_rx,
+        |hdr, chunk| {
+            let ct_is_sse = hdr
+                .content_type
+                .as_deref()
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+            if (200..300).contains(&hdr.status_code) && ct_is_sse && hdr.content_encoding.is_none() {
+                is_sse_mode = true;
+                for line in decoder.push_bytes(chunk) {
+                    match parse_sse_data_line(&line) {
+                        Ok(Some((c, r))) => {
+                            saw_any_delta = true;
+                            on_delta(c, r);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            if stream_err.is_none() {
+                                stream_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            } else {
+                buffered_non_sse.extend_from_slice(chunk);
+            }
+        },
     )
     .await
-    .map_err(|err| format!("AI {err}"))?;
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "AI 接口返回 HTTP {status}: {}",
-            json_error_detail(&text).trim()
+    .map_err(|err| match err {
+        RepeaterError::Cancelled => (true, String::new()),
+        other => (false, format!("AI 请求失败: {other}")),
+    })?;
+
+    if let Some(err) = stream_err {
+        return Err((false, err));
+    }
+
+    if !(200..300).contains(&header.status_code) {
+        let decoded = if header.content_encoding.is_some() {
+            decompress_body(&buffered_non_sse, header.content_encoding.as_deref())
+                .unwrap_or(buffered_non_sse)
+        } else {
+            buffered_non_sse
+        };
+        let text = String::from_utf8_lossy(&decoded);
+        return Err((
+            false,
+            format!(
+                "AI 接口返回 HTTP {}: {}",
+                header.status_code,
+                json_error_detail(&text).trim()
+            ),
         ));
     }
-    let json: serde_json::Value = serde_json::from_str(&text).map_err(|err| {
-        format!(
-            "解析 AI 响应 JSON 失败: {err}; 响应: {}",
-            truncate_chars(&text, 300)
-        )
-    })?;
-    let content = json
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|choice| choice.get("message"))
-        .and_then(|msg| msg.get("content"))
-        .and_then(|content| match content {
-            serde_json::Value::String(s) => Some(s.clone()),
-            serde_json::Value::Array(parts) => {
-                let joined: String = parts
-                    .iter()
-                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("");
-                (!joined.is_empty()).then_some(joined)
+
+    if is_sse_mode {
+        if let Some(last_line) = decoder.finish() {
+            match parse_sse_data_line(&last_line) {
+                Ok(Some((c, r))) => {
+                    saw_any_delta = true;
+                    on_delta(c, r);
+                }
+                Ok(None) => {}
+                Err(err) => return Err((false, err)),
             }
-            _ => None,
-        })
-        .ok_or_else(|| {
-            format!(
-                "AI 响应缺少 choices[0].message.content: {}",
-                truncate_chars(&text, 300)
-            )
-        })?;
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return Err("AI 返回了空回复".to_owned());
+        }
+        if !saw_any_delta {
+            return Err((false, "AI 流式接口未返回有效内容".to_owned()));
+        }
+        return Ok(());
     }
-    Ok(trimmed.to_owned())
+
+    // Fallback: upstream ignored `"stream": true` and returned a plain JSON body (or compressed SSE).
+    let decoded = if header.content_encoding.is_some() {
+        decompress_body(&buffered_non_sse, header.content_encoding.as_deref())
+            .unwrap_or(buffered_non_sse)
+    } else {
+        buffered_non_sse
+    };
+    let text = String::from_utf8_lossy(&decoded);
+    if text.trim_start().starts_with("data:") {
+        let mut any = false;
+        for line in text.lines() {
+            match parse_sse_data_line(line) {
+                Ok(Some((c, r))) => {
+                    any = true;
+                    on_delta(c, r);
+                }
+                Ok(None) => {}
+                Err(err) => return Err((false, err)),
+            }
+        }
+        if any {
+            return Ok(());
+        }
+    }
+    let (content, reasoning) =
+        parse_non_streaming_chat_json(&text).map_err(|err| (false, err))?;
+    on_delta(content, reasoning);
+    Ok(())
 }
 
 async fn fetch_ai_models_async(cfg: &AiChatConfig) -> Result<Vec<String>, String> {
@@ -826,6 +1049,7 @@ pub struct BackendBridge {
     plugin_reload_seq: std::sync::atomic::AtomicU64,
     workspace_watch_cancel: Option<Arc<AtomicBool>>,
     models_dev_cache: ModelsDevCache,
+    ai_cancel_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
 }
 
 impl BackendBridge {
@@ -870,6 +1094,7 @@ impl BackendBridge {
             plugin_reload_seq: std::sync::atomic::AtomicU64::new(0),
             workspace_watch_cancel: None,
             models_dev_cache: Arc::new(Mutex::new(None)),
+            ai_cancel_tx: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1092,14 +1317,69 @@ impl BackendBridge {
     ///
     /// Opens the new database before tearing down the previous workspace so a failure
     /// preserves the currently active workspace store and proxy state.
-    /// Sends an OpenAI-compatible Chat Completions request on the Tokio runtime and reports the
-    /// assistant reply through [`BackendEvent::AiChatFinished`].
+    /// Sends an OpenAI-compatible Chat Completions request (SSE streaming with JSON fallback) on
+    /// the Tokio runtime, streaming token deltas via [`BackendEvent::AiChatDelta`] and completion
+    /// via [`BackendEvent::AiChatFinished`].
     pub fn send_ai_chat(&self, request_id: u64, cfg: AiChatConfig, messages: Vec<(String, String)>) {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            let mut guard = self
+                .ai_cancel_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(prev) = guard.replace(cancel_tx) {
+                let _ = prev.send(true);
+            }
+        }
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
-            let outcome = send_ai_chat_async(&cfg, &messages).await;
+            let delta_tx = event_tx.clone();
+            let delta_wake = Arc::clone(&wake);
+            let outcome = send_ai_chat_stream_async(&cfg, &messages, cancel_rx, move |content, reasoning| {
+                let _ = delta_tx.send(RawBackendEvent::Other(BackendEvent::AiChatDelta {
+                    request_id,
+                    content,
+                    reasoning,
+                }));
+                delta_wake();
+            })
+            .await;
+            let (cancelled, result) = match outcome {
+                Ok(()) => (false, Ok(())),
+                Err((true, _)) => (true, Ok(())),
+                Err((false, err)) => (false, Err(err)),
+            };
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiChatFinished {
+                request_id,
+                cancelled,
+                result,
+            }));
+            wake();
+        });
+    }
+
+    /// Cancels the currently active AI chat completion request, if any.
+    pub fn cancel_ai_chat(&self) {
+        let mut guard = self
+            .ai_cancel_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Tests connectivity to `{base_url}/models` with `cfg` and reports `(models, elapsed_ms)`.
+    pub fn test_ai_connection(&self, request_id: u64, cfg: AiChatConfig) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let started = Instant::now();
+            let outcome = fetch_ai_models_async(&cfg)
+                .await
+                .map(|models| (models, u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)));
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiConnectionTested {
                 request_id,
                 result: outcome,
             }));
@@ -1827,5 +2107,38 @@ mod tests {
             .clone();
         assert!(!handle_intercept.is_enabled());
         bridge.close_workspace();
+    }
+
+    #[test]
+    fn sse_line_decoder_reassembles_split_utf8_and_parses_deltas() {
+        let full_chunk = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考中\",\"content\":\"你好世界\"}}]}\r\n\r\ndata: [DONE]\n";
+        let bytes = full_chunk.as_bytes();
+        // Split right inside a 3-byte UTF-8 Chinese character to verify boundary safety.
+        let mut decoder = SseLineDecoder::default();
+        let mut lines = Vec::new();
+        for piece in bytes.chunks(5) {
+            lines.extend(decoder.push_bytes(piece));
+        }
+        if let Some(tail) = decoder.finish() {
+            lines.push(tail);
+        }
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        for line in &lines {
+            if let Some((c, r)) = parse_sse_data_line(line).expect("valid sse line") {
+                content.push_str(&c);
+                reasoning.push_str(&r);
+            }
+        }
+        assert_eq!(reasoning, "思考中");
+        assert_eq!(content, "你好世界");
+    }
+
+    #[test]
+    fn non_streaming_json_fallback_extracts_content_and_reasoning() {
+        let body = r#"{"choices":[{"message":{"content":"最终回答","reasoning_content":"先分析请求头"}}]}"#;
+        let (content, reasoning) = parse_non_streaming_chat_json(body).expect("json fallback");
+        assert_eq!(content, "最终回答");
+        assert_eq!(reasoning, "先分析请求头");
     }
 }
