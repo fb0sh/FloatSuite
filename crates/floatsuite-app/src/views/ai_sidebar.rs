@@ -3,7 +3,9 @@
 //! cards, and a unified floating composer with inline model/reasoning picker and HTTP context
 //! attachment.
 
-use cpui::{Align, Color, IconName, Side, Ui};
+use std::f32::consts::{FRAC_PI_2, TAU};
+
+use cpui::{Align, Color, IconName, LineCap, Path, Side, StrokeStyle, Ui};
 
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{AiRole, FloatSuiteApp, SettingsSection};
@@ -70,12 +72,24 @@ fn compact_model_label(model: &str) -> String {
         return "选择模型".to_owned();
     }
     let short = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    if short.chars().count() > 16 {
-        let mut s: String = short.chars().take(15).collect();
+    if short.chars().count() > 15 {
+        let mut s: String = short.chars().take(14).collect();
         s.push('…');
         s
     } else {
         short.to_owned()
+    }
+}
+
+fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{}K", n / 1000)
+    } else if n >= 1000 {
+        format!("{:.1}K", n as f64 / 1000.0)
+    } else {
+        n.to_string()
     }
 }
 
@@ -132,6 +146,7 @@ pub fn show_ai_panel(
     let model_info_not_found = app.ai.model_info_not_found;
     let attached_label = app.ai.attached_context.as_ref().map(|c| c.label.clone());
     let has_active_ctx = has_workspace && app.capture_active_ai_context().is_some();
+    let ctx_usage = app.ai_context_usage();
 
     let composer_bg = if is_dark {
         Color::hex(0x1e232d)
@@ -558,17 +573,23 @@ pub fn show_ai_panel(
                     });
             }
 
-            // 5) Unified floating Composer dock (context chip + multiline input + model/effort/send bar)
+            // 5) Unified seamless floating Composer dock (unframed multiline input + sleek bottom bar)
+            let was_focused = app.ai.input_focused;
+            let composer_border = if was_focused {
+                t.accent.alpha(if is_dark { 0.70 } else { 0.55 })
+            } else {
+                t.border_strong
+            };
             ui.column().w_fill().px(10).pt(4).pb(10).children(|ui| {
                 ui.column()
                     .w_fill()
-                    .px(9)
-                    .pt(8)
-                    .pb(6)
+                    .px(11)
+                    .pt(9)
+                    .pb(7)
                     .gap(6)
-                    .rounded(10)
+                    .rounded(12)
                     .bg(composer_bg)
-                    .border(1, t.border_strong)
+                    .border(1, composer_border)
                     .children(|ui| {
                         // Attached HTTP flow / Repeater context chip
                         if let Some(ctx_label) = attached_label.as_deref() {
@@ -604,7 +625,6 @@ pub fn show_ai_panel(
 
                         // Enter sends by default; Shift+Enter falls through to TextInput to insert a newline.
                         // Never intercept Enter during IME preedit composition.
-                        let was_focused = ui.local("ai_composer_was_focused", || false);
                         if was_focused
                             && !ui.input().shift
                             && ui.input().preedit.is_empty()
@@ -618,7 +638,8 @@ pub fn show_ai_panel(
 
                         let input_resp = ui
                             .text_input(&mut app.ai.input)
-                            .placeholder("和 AI 聊聊，或让它写个插件…（Enter 发送，Shift+Enter 换行）")
+                            .unframed()
+                            .placeholder("问点什么…（Enter 发送，Shift+Enter 换行）")
                             .multiline(4)
                             .max_rows(9)
                             .w_fill()
@@ -629,22 +650,20 @@ pub fn show_ai_panel(
                             ui.focus(&input_resp);
                             app.ai.focus_input_requested = false;
                         }
-                        let now_focused = input_resp.focused();
-                        ui.local_mut("ai_composer_was_focused", || false, |f| *f = now_focused);
+                        app.ai.input_focused = input_resp.focused();
 
-                        // Inline composer bottom toolbar: [Model ⌄] [推理: 中] [🔗] ... [发送 / 停止]
+                        // Sleek composer bottom bar: [model ▾] [中 ▾]   [◔ 1.2K] [🔗] [➤]
                         ui.row().w_fill().gap(4).items_center().children(|ui| {
                             if has_workspace {
-                                // Model picker popover trigger
+                                // Model picker trigger (arrow on the right, subtle muted ink)
                                 let short_name = compact_model_label(&model);
                                 let model_trig = ui
-                                    .button(format_args!("{short_name}"))
-                                    .icon(IconName::ChevronDown)
+                                    .button(format_args!("{short_name} ▾"))
                                     .small()
                                     .ghost()
                                     .aria_label("AI 模型选择")
                                     .tooltip(format_args!(
-                                        "当前模型: {}",
+                                        "切换模型 · 当前: {}",
                                         if model.is_empty() { "未设置" } else { model.as_str() }
                                     ))
                                     .response();
@@ -669,8 +688,8 @@ pub fn show_ai_panel(
                                         });
                                     });
 
-                                // Always-available compact reasoning effort selector (works even for
-                                // uncatalogued / custom gateway models not listed in models.dev).
+                                // Direct reasoning tier trigger (shows current tier directly, opens
+                                // crisp native Winc dropdown menu instead of a bulky popover).
                                 let levels: Vec<(String, String)> = model_info
                                     .as_ref()
                                     .filter(|i| !i.reasoning_options.is_empty())
@@ -696,67 +715,140 @@ pub fn show_ai_panel(
                                             ("max".to_owned(), "最高".to_owned()),
                                         ]
                                     });
-                                let eff_label = if reasoning_effort.is_empty() {
-                                    "推理".to_owned()
-                                } else {
-                                    format!("推理: {}", reasoning_label(&reasoning_effort))
-                                };
+                                let tier_text = reasoning_label(&reasoning_effort);
                                 let eff_active =
                                     !reasoning_effort.is_empty() && reasoning_effort != "none";
                                 let eff_trig = ui
                                     .row()
-                                    .rounded(5)
+                                    .rounded(6)
                                     .when(eff_active, |r| {
-                                        r.bg(t.accent.alpha(if is_dark { 0.22 } else { 0.11 }))
+                                        r.bg(t.accent.alpha(if is_dark { 0.20 } else { 0.10 }))
                                             .text_color(t.accent)
                                     })
                                     .children(|ui| {
-                                        ui.button(format_args!("{eff_label}"))
+                                        ui.button(format_args!("{tier_text} ▾"))
                                             .small()
                                             .ghost()
                                             .aria_label("AI 推理档位")
-                                            .tooltip("设置模型推理档位 (reasoning_effort)")
+                                            .tooltip(format_args!(
+                                                "推理档位: {tier_text}（点击切换）"
+                                            ))
                                             .response()
                                     });
-                                ui.popover(&eff_trig)
+                                ui.dropdown_menu(&eff_trig).children(|ui| {
+                                    ui.menu_label("推理档位");
+                                    for (val, label) in &levels {
+                                        let active = reasoning_effort == *val;
+                                        let prefix = if active { "✓ " } else { "   " };
+                                        if ui
+                                            .menu_item(format_args!("{prefix}{label}"))
+                                            .aria_label(label.as_str())
+                                            .clicked()
+                                        {
+                                            action = Some(AiSidebarAction::SetReasoning(
+                                                val.clone(),
+                                            ));
+                                        }
+                                    }
+                                });
+                            }
+
+                            ui.spacer();
+
+                            if has_workspace {
+                                // Modern circular context usage ring + compact percentage / token badge
+                                let denom = ctx_usage.limit_tokens.unwrap_or(128_000).max(1);
+                                let ratio =
+                                    (ctx_usage.total_tokens as f32 / denom as f32).clamp(0.0, 1.0);
+                                let ring_color = if ctx_usage.limit_tokens.is_some() && ratio >= 0.90
+                                {
+                                    t.danger
+                                } else if ctx_usage.limit_tokens.is_some() && ratio >= 0.75 {
+                                    t.warning
+                                } else {
+                                    t.accent
+                                };
+                                let track_color = t.border_strong;
+                                let stat_text = if let Some(limit) = ctx_usage.limit_tokens {
+                                    let pct = (ctx_usage.total_tokens as f64 / limit.max(1) as f64)
+                                        * 100.0;
+                                    if pct > 0.0 && pct < 1.0 {
+                                        "<1%".to_owned()
+                                    } else {
+                                        format!("{}%", pct.round() as u64)
+                                    }
+                                } else {
+                                    format_compact_tokens(ctx_usage.total_tokens)
+                                };
+                                let ctx_tip = if let Some(limit) = ctx_usage.limit_tokens {
+                                    let pct = (ctx_usage.total_tokens as f64 / limit.max(1) as f64)
+                                        * 100.0;
+                                    format!(
+                                        "上下文占用: {} / {} ({pct:.1}%)",
+                                        format_compact_tokens(ctx_usage.total_tokens),
+                                        format_token_count(limit)
+                                    )
+                                } else {
+                                    format!(
+                                        "当前上下文约 {} tokens（模型上限未知）",
+                                        format_compact_tokens(ctx_usage.total_tokens)
+                                    )
+                                };
+
+                                let ctx_trig = ui
+                                    .row()
+                                    .px(5)
+                                    .py(3)
+                                    .gap(4)
+                                    .rounded(6)
+                                    .items_center()
+                                    .hover(|s| s.bg(t.muted))
+                                    .children_with_response(|ui| {
+                                        ui.canvas(14, 14).pointer_events_none().paint(|p| {
+                                            p.circle((7.0, 7.0), 5.0, 1.6, track_color);
+                                            if ratio > 0.002 {
+                                                let sweep = (ratio * TAU).max(0.22);
+                                                let mut arc = Path::new();
+                                                arc.arc(
+                                                    (7.0, 7.0),
+                                                    5.0,
+                                                    -FRAC_PI_2,
+                                                    -FRAC_PI_2 + sweep,
+                                                );
+                                                p.stroke_path(
+                                                    &arc,
+                                                    StrokeStyle::new(1.6).cap(LineCap::Round),
+                                                    ring_color,
+                                                );
+                                            }
+                                        });
+                                        ui.text(format_args!("{stat_text}"))
+                                            .text_size(11.0)
+                                            .tabular_nums(true)
+                                            .muted();
+                                    })
+                                    .1;
+                                // Invisible accessible tooltip/popover anchor for context breakdown
+                                ui.popover(&ctx_trig)
                                     .side(Side::Top)
-                                    .align(Align::Start)
+                                    .align(Align::End)
                                     .children(|ui| {
                                         ui.with_theme(t, |ui| {
-                                            ui.column().w(148).p(6).gap(2).children(|ui| {
-                                                ui.text("推理档位")
-                                                    .text_size(11.0)
-                                                    .muted()
-                                                    .mx(6)
-                                                    .my(2);
-                                                for (val, label) in &levels {
-                                                    let active = reasoning_effort == *val;
-                                                    let btn = if active {
-                                                        ui.button(label.as_str())
-                                                            .small()
-                                                            .outline()
-                                                            .w_fill()
-                                                    } else {
-                                                        ui.button(label.as_str())
-                                                            .small()
-                                                            .ghost()
-                                                            .w_fill()
-                                                    };
-                                                    if btn.clicked() {
-                                                        action =
-                                                            Some(AiSidebarAction::SetReasoning(
-                                                                val.clone(),
-                                                            ));
-                                                        ui.close_popover();
-                                                    }
-                                                }
-                                            });
+                                            show_context_usage_popover(
+                                                ui,
+                                                ctx_usage,
+                                                &ctx_tip,
+                                                messages.len(),
+                                                ratio,
+                                                ring_color,
+                                                &mut action,
+                                            );
                                         });
                                     });
 
                                 // Attach active HTTP flow / Repeater context toggle
                                 ui.row()
-                                    .rounded(5)
+                                    .rounded(6)
                                     .when(attached_label.is_some(), |r| {
                                         r.bg(t.accent.alpha(if is_dark { 0.22 } else { 0.12 }))
                                             .text_color(t.accent)
@@ -779,12 +871,11 @@ pub fn show_ai_panel(
                                     });
                             }
 
-                            ui.spacer();
-
                             if sending {
                                 if ui
                                     .button("停止")
                                     .icon(IconName::Pause)
+                                    .icon_only()
                                     .small()
                                     .danger()
                                     .aria_label("停止 AI 生成")
@@ -796,11 +887,12 @@ pub fn show_ai_panel(
                             } else if ui
                                 .button("发送")
                                 .icon(IconName::Send)
+                                .icon_only()
                                 .small()
                                 .primary()
                                 .disabled(!input_ready || !has_workspace)
                                 .aria_label("发送 AI 消息")
-                                .tooltip("发送消息 (Enter 发送，Shift+Enter 换行)")
+                                .tooltip("发送 (Enter 发送，Shift+Enter 换行)")
                                 .clicked()
                             {
                                 action = Some(AiSidebarAction::Send);
@@ -896,19 +988,30 @@ fn show_model_picker_popover(
                 .my(6);
         } else {
             ui.scroll().w_fill().max_h(200).children(|ui| {
-                ui.column().w_fill().gap(2).children(|ui| {
+                ui.column().w_fill().gap(1).children(|ui| {
                     for id in &items {
                         ui.key(("ai_model_opt", id.as_str()), |ui| {
                             let is_active = id == current_model;
-                            let btn = if is_active {
-                                ui.button(format_args!("{id}")).small().outline().w_fill()
-                            } else {
-                                ui.button(format_args!("{id}")).small().ghost().w_fill()
-                            };
-                            if btn.clicked() {
-                                *action = Some(AiSidebarAction::SelectModel(id.clone()));
-                                ui.close_popover();
-                            }
+                            let marker = if is_active { "✓ " } else { "   " };
+                            ui.row()
+                                .w_fill()
+                                .rounded(6)
+                                .when(is_active, |r| {
+                                    r.bg(t.accent.alpha(if t.is_dark() { 0.20 } else { 0.10 }))
+                                        .text_color(t.accent)
+                                })
+                                .children(|ui| {
+                                    let btn = ui
+                                        .button(format_args!("{marker}{id}"))
+                                        .small()
+                                        .ghost()
+                                        .w_fill()
+                                        .aria_label(id.as_str());
+                                    if btn.clicked() {
+                                        *action = Some(AiSidebarAction::SelectModel(id.clone()));
+                                        ui.close_popover();
+                                    }
+                                });
                         });
                     }
                 });
@@ -987,3 +1090,81 @@ fn show_model_picker_popover(
         }
     });
 }
+
+fn show_context_usage_popover(
+    ui: &mut Ui<'_>,
+    usage: crate::state::AiContextUsage,
+    summary_tip: &str,
+    msg_count: usize,
+    ratio: f32,
+    bar_color: Color,
+    action: &mut Option<AiSidebarAction>,
+) {
+    let t = ui.theme();
+    let track_bg = t.muted;
+    ui.column().w(232).p(10).gap(8).children(|ui| {
+        ui.row().w_fill().items_center().justify_between().children(|ui| {
+            ui.text("上下文占用").text_size(12.0);
+            ui.text(if usage.from_api { "接口上报" } else { "实时估算" })
+                .text_size(10.5)
+                .muted();
+        });
+
+        ui.text(format_args!("{summary_tip}"))
+            .text_size(11.0)
+            .tabular_nums(true)
+            .muted();
+
+        // Thin modern progress bar
+        ui.canvas(cpui::Sizing::FILL, 4)
+            .pointer_events_none()
+            .paint(|p| {
+                let (w, h) = p.size();
+                p.rounded(cpui::Rect::new(0.0, 0.0, w, h), 2.0, track_bg);
+                let fill_w = (w * ratio).max(if usage.total_tokens > 0 { 4.0 } else { 0.0 });
+                if fill_w > 0.0 {
+                    p.rounded(cpui::Rect::new(0.0, 0.0, fill_w.min(w), h), 2.0, bar_color);
+                }
+            });
+
+        ui.column().w_fill().gap(4).children(|ui| {
+            let rows: [(&str, u64); 4] = [
+                ("系统提示词", usage.system_tokens),
+                ("历史对话", usage.history_tokens),
+                ("附带流量", usage.attached_tokens),
+                ("当前输入", usage.draft_tokens),
+            ];
+            for (label, tok) in rows {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .children(|ui| {
+                        ui.text(label).text_size(11.0).muted();
+                        ui.text(format_args!("~{}", format_compact_tokens(tok)))
+                            .text_size(11.0)
+                            .mono()
+                            .tabular_nums(true)
+                            .muted();
+                    });
+            }
+        });
+
+        if msg_count > 0 {
+            ui.separator();
+            if ui
+                .button(format_args!("清空上下文 ({msg_count} 条消息)"))
+                .icon(IconName::Trash)
+                .small()
+                .ghost()
+                .w_fill()
+                .aria_label("从上下文弹窗清空对话")
+                .clicked()
+            {
+                *action = Some(AiSidebarAction::Clear);
+                ui.close_popover();
+            }
+        }
+    });
+}
+

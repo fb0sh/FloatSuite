@@ -1059,6 +1059,7 @@ pub struct AiState {
     pub thinking_started_at: Option<std::time::Instant>,
     pub attached_context: Option<AiAttachedContext>,
     pub focus_input_requested: bool,
+    pub input_focused: bool,
     pub model_filter: String,
     pub last_error: Option<String>,
     pub plugin_draft: Option<AiPluginDraft>,
@@ -1081,8 +1082,41 @@ pub struct AiState {
     /// Last `max_tokens` value auto-filled from models.dev (so switching models re-fills it
     /// without clobbering a manually customized value).
     pub auto_max_tokens: Option<u64>,
+    /// Last token count reported by the API (`usage.total_tokens`) and the message count it covered.
+    pub last_usage_tokens: Option<u64>,
+    pub last_usage_msg_count: usize,
     /// Uncommitted AI Settings form draft state.
     pub settings_draft: AiSettingsDraft,
+}
+
+/// Breakdown of current AI conversation context token consumption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AiContextUsage {
+    pub system_tokens: u64,
+    pub history_tokens: u64,
+    pub attached_tokens: u64,
+    pub draft_tokens: u64,
+    pub total_tokens: u64,
+    pub limit_tokens: Option<u64>,
+    pub from_api: bool,
+}
+
+/// Fast, dependency-free token estimator tuned for mixed Chinese / ASCII code prompts.
+pub fn estimate_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut ascii = 0u64;
+    let mut non_ascii = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    let est = ascii.div_ceil(4) + (non_ascii * 2).div_ceil(3);
+    est.max(1)
 }
 
 /// Built-in system prompt teaching the model FloatSuite's single-file QuickJS plugin contract.
@@ -2617,6 +2651,45 @@ impl FloatSuiteApp {
         })
     }
 
+    /// Computes current context token usage (using API-reported `usage.total_tokens` when
+    /// available for the latest turn, plus live estimates for draft input and attached context).
+    pub fn ai_context_usage(&self) -> AiContextUsage {
+        let system_tokens = estimate_tokens(AI_SYSTEM_PROMPT);
+        let start = self.ai.messages.len().saturating_sub(24);
+        let mut history_tokens = 0u64;
+        for msg in &self.ai.messages[start..] {
+            let body = if msg.role == AiRole::User && !msg.wire_content.is_empty() {
+                msg.wire_content.as_str()
+            } else {
+                msg.content.as_str()
+            };
+            history_tokens += estimate_tokens(body) + 4;
+        }
+        let attached_tokens = self
+            .ai
+            .attached_context
+            .as_ref()
+            .map_or(0, |c| estimate_tokens(&c.payload));
+        let draft_tokens = estimate_tokens(self.ai.input.trim());
+        let (base_total, from_api) = match self.ai.last_usage_tokens {
+            Some(api_total) if self.ai.last_usage_msg_count == self.ai.messages.len() => {
+                (api_total, true)
+            }
+            _ => (system_tokens + history_tokens, false),
+        };
+        let total_tokens = base_total + attached_tokens + draft_tokens;
+        let limit_tokens = self.ai.model_info.as_ref().and_then(|i| i.limit_context);
+        AiContextUsage {
+            system_tokens,
+            history_tokens,
+            attached_tokens,
+            draft_tokens,
+            total_tokens,
+            limit_tokens,
+            from_api,
+        }
+    }
+
     /// Builds an [`AiAttachedContext`] from the active Repeater, Proxy, or History selection.
     pub fn capture_active_ai_context(&self) -> Option<AiAttachedContext> {
         const MAX_CTX_CHARS: usize = 6000;
@@ -2873,6 +2946,8 @@ impl FloatSuiteApp {
         self.ai.plugin_draft = None;
         self.ai.sending = false;
         self.ai.thinking_started_at = None;
+        self.ai.last_usage_tokens = None;
+        self.ai.last_usage_msg_count = 0;
         self.ai.request_id = self.ai.request_id.saturating_add(1);
     }
 
@@ -4735,6 +4810,15 @@ impl FloatSuiteApp {
                             }
                             msg.content.push_str(&content);
                         }
+                    }
+                }
+                BackendEvent::AiChatUsage {
+                    request_id,
+                    total_tokens,
+                } => {
+                    if request_id == self.ai.request_id {
+                        self.ai.last_usage_tokens = Some(total_tokens);
+                        self.ai.last_usage_msg_count = self.ai.messages.len();
                     }
                 }
                 BackendEvent::AiChatFinished {

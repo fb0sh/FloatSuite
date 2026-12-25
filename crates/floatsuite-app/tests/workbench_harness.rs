@@ -2592,13 +2592,13 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
             })
     });
     h.frame();
-    // Choosing another reasoning tier via the composer reasoning popover persists it into ai.toml.
+    // Choosing another reasoning tier via the composer reasoning dropdown menu persists it into ai.toml.
     h.click(Role::Button, "AI 推理档位");
     h.frame();
-    assert!(h.find(Role::Button, "中").is_some());
-    assert!(h.find(Role::Button, "低").is_some());
-    assert!(h.find(Role::Button, "高").is_some());
-    h.click(Role::Button, "高");
+    assert!(h.find(Role::MenuItem, "中").is_some());
+    assert!(h.find(Role::MenuItem, "低").is_some());
+    assert!(h.find(Role::MenuItem, "高").is_some());
+    h.click(Role::MenuItem, "高");
     h.frame();
     assert_eq!(
         h.app.workspace.as_ref().map(|ws| ws.config.ai_reasoning_effort.clone()),
@@ -3374,7 +3374,7 @@ fn ai_composer_is_tall_allows_reasoning_without_models_dev_and_enter_sends_while
                 continue;
             }
             recorded_bg.lock().expect("lock").push(req_text);
-            let body = r#"{"choices":[{"message":{"content":"收到两行消息"}}]}"#;
+            let body = r#"{"choices":[{"message":{"content":"收到两行消息"}}],"usage":{"prompt_tokens":210,"completion_tokens":34,"total_tokens":244}}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -3410,11 +3410,13 @@ fn ai_composer_is_tall_allows_reasoning_without_models_dev_and_enter_sends_while
         input_rect.h
     );
 
-    // 2) Reasoning effort selector is always available even without models.dev metadata.
+    // 2) Reasoning effort dropdown is always available even without models.dev metadata.
     assert!(h.find(Role::Button, "AI 推理档位").is_some());
+    let before_usage = h.app.ai_context_usage();
+    assert!(before_usage.total_tokens > 0 && !before_usage.from_api);
     h.click(Role::Button, "AI 推理档位");
     h.frame();
-    h.click(Role::Button, "高");
+    h.click(Role::MenuItem, "高");
     h.frame();
     assert_eq!(
         h.app
@@ -3445,6 +3447,9 @@ fn ai_composer_is_tall_allows_reasoning_without_models_dev_and_enter_sends_while
     assert_eq!(h.app.ai.messages[0].content, "第一行\n第二行");
     assert_eq!(h.app.ai.messages[1].content, "收到两行消息");
     assert!(h.app.ai.input.is_empty());
+    let after_usage = h.app.ai_context_usage();
+    assert_eq!(after_usage.total_tokens, 244);
+    assert!(after_usage.from_api);
     let req_sent = recorded.lock().expect("lock")[0].clone();
     assert!(req_sent.contains("\"reasoning_effort\":\"high\""));
 }

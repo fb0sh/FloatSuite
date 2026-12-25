@@ -97,6 +97,11 @@ pub enum BackendEvent {
         content: String,
         reasoning: String,
     },
+    /// Token usage metadata reported by the AI endpoint for the active chat completion.
+    AiChatUsage {
+        request_id: u64,
+        total_tokens: u64,
+    },
     /// A chat completion request to the configured OpenAI-compatible AI endpoint finished.
     AiChatFinished {
         request_id: u64,
@@ -437,10 +442,31 @@ fn extract_text_from_value(val: &serde_json::Value) -> String {
     }
 }
 
+fn extract_usage_tokens(json: &serde_json::Value) -> Option<u64> {
+    let usage = json.get("usage")?;
+    if let Some(total) = usage.get("total_tokens").and_then(|v| v.as_u64())
+        && total > 0
+    {
+        return Some(total);
+    }
+    let prompt = usage
+        .get("prompt_tokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let completion = usage
+        .get("completion_tokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let sum = prompt.saturating_add(completion);
+    (sum > 0).then_some(sum)
+}
+
 /// Parses one SSE `data: ...` line from an OpenAI-compatible streaming response.
-/// Returns `Ok(None)` for `[DONE]` or empty keepalive chunks, `Ok(Some((content, reasoning)))`
-/// for token deltas, or `Err(msg)` for embedded API error objects.
-fn parse_sse_data_line(line: &str) -> Result<Option<(String, String)>, String> {
+/// Returns `Ok(None)` for `[DONE]` or empty keepalive chunks, `Ok(Some((content, reasoning, usage)))`
+/// for token/usage frames, or `Err(msg)` for embedded API error objects.
+fn parse_sse_data_line(line: &str) -> Result<Option<(String, String, Option<u64>)>, String> {
     let trimmed = line.trim();
     let Some(payload) = trimmed.strip_prefix("data:") else {
         return Ok(None);
@@ -460,43 +486,36 @@ fn parse_sse_data_line(line: &str) -> Result<Option<(String, String)>, String> {
             .unwrap_or("AI 流式接口返回错误");
         return Err(msg.to_owned());
     }
-    let Some(choice) = json
+    let usage = extract_usage_tokens(&json);
+    let delta = json
         .get("choices")
         .and_then(|c| c.as_array())
         .and_then(|arr| arr.first())
-    else {
-        return Ok(None);
-    };
-    let delta = choice
-        .get("delta")
-        .or_else(|| choice.get("message"));
-    let Some(delta) = delta else {
-        return Ok(None);
-    };
+        .and_then(|choice| choice.get("delta").or_else(|| choice.get("message")));
     let content = delta
-        .get("content")
+        .and_then(|d| d.get("content"))
         .map(extract_text_from_value)
         .unwrap_or_default();
     let reasoning = delta
-        .get("reasoning_content")
-        .or_else(|| delta.get("reasoning"))
+        .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
         .map(extract_text_from_value)
         .unwrap_or_default();
-    if content.is_empty() && reasoning.is_empty() {
+    if content.is_empty() && reasoning.is_empty() && usage.is_none() {
         Ok(None)
     } else {
-        Ok(Some((content, reasoning)))
+        Ok(Some((content, reasoning, usage)))
     }
 }
 
-/// Parses a non-streaming OpenAI-compatible JSON completion body into `(content, reasoning)`.
-fn parse_non_streaming_chat_json(text: &str) -> Result<(String, String), String> {
+/// Parses a non-streaming OpenAI-compatible JSON completion body into `(content, reasoning, usage)`.
+fn parse_non_streaming_chat_json(text: &str) -> Result<(String, String, Option<u64>), String> {
     let json: serde_json::Value = serde_json::from_str(text).map_err(|err| {
         format!(
             "解析 AI 响应 JSON 失败: {err}; 响应: {}",
             truncate_chars(text, 300)
         )
     })?;
+    let usage = extract_usage_tokens(&json);
     let msg = json
         .get("choices")
         .and_then(|c| c.as_array())
@@ -520,17 +539,19 @@ fn parse_non_streaming_chat_json(text: &str) -> Result<(String, String), String>
     if content.trim().is_empty() && reasoning.trim().is_empty() {
         return Err("AI 返回了空回复".to_owned());
     }
-    Ok((content.trim().to_owned(), reasoning.trim().to_owned()))
+    Ok((content.trim().to_owned(), reasoning.trim().to_owned(), usage))
 }
 
-async fn send_ai_chat_stream_async<F>(
+async fn send_ai_chat_stream_async<F, U>(
     cfg: &AiChatConfig,
     messages: &[(String, String)],
     cancel_rx: watch::Receiver<bool>,
     mut on_delta: F,
+    mut on_usage: U,
 ) -> Result<(), (bool, String)>
 where
     F: FnMut(String, String),
+    U: FnMut(u64),
 {
     let (target, endpoint, host_header) =
         parse_ai_endpoint(&cfg.base_url).map_err(|e| (false, e))?;
@@ -590,9 +611,14 @@ where
                 is_sse_mode = true;
                 for line in decoder.push_bytes(chunk) {
                     match parse_sse_data_line(&line) {
-                        Ok(Some((c, r))) => {
-                            saw_any_delta = true;
-                            on_delta(c, r);
+                        Ok(Some((c, r, u))) => {
+                            if let Some(total) = u {
+                                on_usage(total);
+                            }
+                            if !c.is_empty() || !r.is_empty() {
+                                saw_any_delta = true;
+                                on_delta(c, r);
+                            }
                         }
                         Ok(None) => {}
                         Err(err) => {
@@ -638,9 +664,14 @@ where
     if is_sse_mode {
         if let Some(last_line) = decoder.finish() {
             match parse_sse_data_line(&last_line) {
-                Ok(Some((c, r))) => {
-                    saw_any_delta = true;
-                    on_delta(c, r);
+                Ok(Some((c, r, u))) => {
+                    if let Some(total) = u {
+                        on_usage(total);
+                    }
+                    if !c.is_empty() || !r.is_empty() {
+                        saw_any_delta = true;
+                        on_delta(c, r);
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => return Err((false, err)),
@@ -664,9 +695,14 @@ where
         let mut any = false;
         for line in text.lines() {
             match parse_sse_data_line(line) {
-                Ok(Some((c, r))) => {
-                    any = true;
-                    on_delta(c, r);
+                Ok(Some((c, r, u))) => {
+                    if let Some(total) = u {
+                        on_usage(total);
+                    }
+                    if !c.is_empty() || !r.is_empty() {
+                        any = true;
+                        on_delta(c, r);
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => return Err((false, err)),
@@ -676,8 +712,11 @@ where
             return Ok(());
         }
     }
-    let (content, reasoning) =
+    let (content, reasoning, usage) =
         parse_non_streaming_chat_json(&text).map_err(|err| (false, err))?;
+    if let Some(total) = usage {
+        on_usage(total);
+    }
     on_delta(content, reasoning);
     Ok(())
 }
@@ -1336,14 +1375,28 @@ impl BackendBridge {
         self.runtime.spawn(async move {
             let delta_tx = event_tx.clone();
             let delta_wake = Arc::clone(&wake);
-            let outcome = send_ai_chat_stream_async(&cfg, &messages, cancel_rx, move |content, reasoning| {
-                let _ = delta_tx.send(RawBackendEvent::Other(BackendEvent::AiChatDelta {
-                    request_id,
-                    content,
-                    reasoning,
-                }));
-                delta_wake();
-            })
+            let usage_tx = event_tx.clone();
+            let usage_wake = Arc::clone(&wake);
+            let outcome = send_ai_chat_stream_async(
+                &cfg,
+                &messages,
+                cancel_rx,
+                move |content, reasoning| {
+                    let _ = delta_tx.send(RawBackendEvent::Other(BackendEvent::AiChatDelta {
+                        request_id,
+                        content,
+                        reasoning,
+                    }));
+                    delta_wake();
+                },
+                move |total_tokens| {
+                    let _ = usage_tx.send(RawBackendEvent::Other(BackendEvent::AiChatUsage {
+                        request_id,
+                        total_tokens,
+                    }));
+                    usage_wake();
+                },
+            )
             .await;
             let (cancelled, result) = match outcome {
                 Ok(()) => (false, Ok(())),
@@ -2125,7 +2178,7 @@ mod tests {
         let mut content = String::new();
         let mut reasoning = String::new();
         for line in &lines {
-            if let Some((c, r)) = parse_sse_data_line(line).expect("valid sse line") {
+            if let Some((c, r, _)) = parse_sse_data_line(line).expect("valid sse line") {
                 content.push_str(&c);
                 reasoning.push_str(&r);
             }
@@ -2136,9 +2189,11 @@ mod tests {
 
     #[test]
     fn non_streaming_json_fallback_extracts_content_and_reasoning() {
-        let body = r#"{"choices":[{"message":{"content":"最终回答","reasoning_content":"先分析请求头"}}]}"#;
-        let (content, reasoning) = parse_non_streaming_chat_json(body).expect("json fallback");
+        let body = r#"{"choices":[{"message":{"content":"最终回答","reasoning_content":"先分析请求头"}}],"usage":{"prompt_tokens":120,"completion_tokens":45,"total_tokens":165}}"#;
+        let (content, reasoning, usage) =
+            parse_non_streaming_chat_json(body).expect("json fallback");
         assert_eq!(content, "最终回答");
         assert_eq!(reasoning, "先分析请求头");
+        assert_eq!(usage, Some(165));
     }
 }
