@@ -498,6 +498,8 @@ pub struct RepeaterTabState {
     pub body_preview_notice: Option<String>,
     pub resp_view_text: String,
     pub resp_view_notice: Option<String>,
+    pub req_canvas: FileTabState,
+    pub resp_canvas: FileTabState,
     resp_preview_cache: HashMap<(usize, PayloadViewMode), (String, Option<String>)>,
     cached_resp_key: Option<(usize, PayloadViewMode)>,
     pub preview_format_count: u64,
@@ -520,6 +522,9 @@ impl RepeaterTabState {
             format_body_protection_preview(&doc.body)
         };
         let saved_snapshot = serialize_http_file(&doc);
+        let req_path = path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("request.http"));
         Self {
             path,
             scheme: doc.target.scheme.clone(),
@@ -547,6 +552,13 @@ impl RepeaterTabState {
             body_preview_notice,
             resp_view_text: String::new(),
             resp_view_notice: None,
+            req_canvas: FileTabState::new(req_path, String::new(), None, false),
+            resp_canvas: FileTabState::new(
+                PathBuf::from("response.http"),
+                String::new(),
+                None,
+                false,
+            ),
             resp_preview_cache: HashMap::new(),
             cached_resp_key: None,
             preview_format_count: 0,
@@ -555,6 +567,7 @@ impl RepeaterTabState {
 
     /// Preserves raw contents of a malformed `.http` file without substituting a writable target.
     pub fn from_parse_error(path: PathBuf, raw_content: String, error_msg: String) -> Self {
+        let req_path = path.clone();
         Self {
             path: Some(path),
             scheme: String::new(),
@@ -586,6 +599,13 @@ impl RepeaterTabState {
             body_preview_notice: None,
             resp_view_text: String::new(),
             resp_view_notice: None,
+            req_canvas: FileTabState::new(req_path, String::new(), None, false),
+            resp_canvas: FileTabState::new(
+                PathBuf::from("response.http"),
+                String::new(),
+                None,
+                false,
+            ),
             resp_preview_cache: HashMap::new(),
             cached_resp_key: None,
             preview_format_count: 0,
@@ -686,6 +706,10 @@ impl RepeaterTabState {
         if let Some((text, notice)) = self.resp_preview_cache.get(&key) {
             self.resp_view_text = text.clone();
             self.resp_view_notice = notice.clone();
+            self.resp_canvas.scroll_y = 0.0;
+            self.resp_canvas.scroll_x = 0.0;
+            self.resp_canvas.cursor = 0;
+            self.resp_canvas.anchor = 0;
             self.cached_resp_key = Some(key);
             return;
         }
@@ -698,6 +722,10 @@ impl RepeaterTabState {
             .insert(key, (text.clone(), notice.clone()));
         self.resp_view_text = text;
         self.resp_view_notice = notice;
+        self.resp_canvas.scroll_y = 0.0;
+        self.resp_canvas.scroll_x = 0.0;
+        self.resp_canvas.cursor = 0;
+        self.resp_canvas.anchor = 0;
         self.cached_resp_key = Some(key);
     }
 

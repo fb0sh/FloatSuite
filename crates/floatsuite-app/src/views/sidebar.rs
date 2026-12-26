@@ -554,18 +554,11 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 });
                             }
 
-                            // Interactive empty canvas below the tree: double-click to create a
-                            // new file in the workspace root (matching Winc), or right-click for
-                            // workspace root actions.
+                            // Invisible interactive empty canvas below the tree: double-click to
+                            // create a new file in the workspace root (matching Winc), or
+                            // right-click for workspace root actions.
                             if let Some(root) = ws_root.as_ref() {
                                 ui.stack().w_fill().h(180).children(|ui| {
-                                    if app.file_tree.is_empty() {
-                                        ui.column().w_fill().px(10).pt(6).children(|ui| {
-                                            ui.text("双击空白处新建文件")
-                                                .text_size(11.5)
-                                                .muted();
-                                        });
-                                    }
                                     let empty_resp = ui
                                         .canvas(Sizing::FILL, Sizing::FILL)
                                         .track_pointer()

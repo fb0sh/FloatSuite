@@ -1179,7 +1179,11 @@ fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-/// Formats an HTTP head and body for human inspection (decompressing and pretty-printing JSON).
+/// Maximum body size (bytes) eligible for structural pretty-printing (HTML/XML/CSS/JS/Form).
+const MAX_STRUCTURAL_PRETTY_BYTES: usize = 256 * 1024;
+
+/// Formats an HTTP head and body for human inspection (decompressing and pretty-printing JSON,
+/// HTML/XML/SVG, CSS, minified JS, and form-urlencoded bodies).
 pub fn format_pretty_message(
     raw_head: &[u8],
     body: &[u8],
@@ -1200,14 +1204,34 @@ pub fn format_pretty_message(
     out.push_str("\n\n");
     if let Ok(text) = std::str::from_utf8(effective) {
         let trimmed = text.trim_start();
-        let looks_json = content_type.is_some_and(|ct| contains_ascii_ci(ct, b"json"))
+        let ct = content_type.unwrap_or("");
+        let looks_json = contains_ascii_ci(ct, b"json")
             || trimmed.starts_with('{')
             || trimmed.starts_with('[');
+        let looks_markup = contains_ascii_ci(ct, b"html")
+            || contains_ascii_ci(ct, b"xml")
+            || contains_ascii_ci(ct, b"svg")
+            || trimmed.starts_with("<!")
+            || trimmed.starts_with("<?")
+            || (trimmed.starts_with('<') && trimmed.contains('>'));
+        let looks_css = contains_ascii_ci(ct, b"text/css");
+        let looks_js = contains_ascii_ci(ct, b"javascript")
+            || contains_ascii_ci(ct, b"ecmascript");
+        let looks_form = contains_ascii_ci(ct, b"x-www-form-urlencoded");
+
         if looks_json
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
             && let Ok(pretty) = serde_json::to_string_pretty(&val)
         {
             out.push_str(&pretty);
+        } else if text.len() <= MAX_STRUCTURAL_PRETTY_BYTES && looks_markup {
+            out.push_str(&pretty_print_markup(text));
+        } else if text.len() <= MAX_STRUCTURAL_PRETTY_BYTES && looks_css {
+            out.push_str(&pretty_print_css(text, 0));
+        } else if text.len() <= MAX_STRUCTURAL_PRETTY_BYTES && looks_js {
+            out.push_str(&pretty_print_js_if_minified(text));
+        } else if text.len() <= MAX_STRUCTURAL_PRETTY_BYTES && looks_form {
+            out.push_str(&pretty_print_form_urlencoded(text));
         } else {
             out.push_str(text);
         }
@@ -1216,6 +1240,427 @@ pub fn format_pretty_message(
     }
 
     out
+}
+
+fn is_html_void_tag(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn extract_tag_name(tag_inner: &str) -> &str {
+    let trimmed = tag_inner
+        .trim_start_matches('<')
+        .trim_start_matches('/')
+        .trim_start();
+    let end = trimmed
+        .bytes()
+        .position(|b| b.is_ascii_whitespace() || b == b'/' || b == b'>')
+        .unwrap_or(trimmed.len());
+    &trimmed[..end]
+}
+
+fn find_tag_end(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn find_ascii_ci_tag_close(s: &str, from: usize, tag_lower: &str) -> Option<usize> {
+    let needle = format!("</{tag_lower}");
+    let hay = s.as_bytes();
+    let nb = needle.as_bytes();
+    if from + nb.len() > hay.len() {
+        return None;
+    }
+    for i in from..=hay.len() - nb.len() {
+        if hay[i..i + nb.len()]
+            .iter()
+            .zip(nb.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            let after = i + nb.len();
+            if after < hay.len() && (hay[after] == b'>' || hay[after].is_ascii_whitespace()) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn push_indent(out: &mut String, depth: usize) {
+    for _ in 0..depth.min(24) {
+        out.push_str("  ");
+    }
+}
+
+/// Indents minified or flat HTML/XML/SVG markup cleanly for inspection in Pretty mode.
+fn pretty_print_markup(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() + src.len() / 4);
+    let mut i = 0;
+    let mut depth: usize = 0;
+    let len = src.len();
+
+    while i < len {
+        let rest = &src[i..];
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->").map(|p| i + p + 3).unwrap_or(len);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            push_indent(&mut out, depth);
+            out.push_str(src[i..end].trim());
+            out.push('\n');
+            i = end;
+            continue;
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            let end = find_tag_end(src, i);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            push_indent(&mut out, depth);
+            out.push_str(src[i..end].trim());
+            out.push('\n');
+            i = end;
+            continue;
+        }
+        if rest.starts_with("</") {
+            let end = find_tag_end(src, i);
+            depth = depth.saturating_sub(1);
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            push_indent(&mut out, depth);
+            out.push_str(src[i..end].trim());
+            out.push('\n');
+            i = end;
+            continue;
+        }
+        if rest.starts_with('<') {
+            let end = find_tag_end(src, i);
+            let tag = src[i..end].trim();
+            let name = extract_tag_name(tag);
+            let name_lower = name.to_ascii_lowercase();
+            let self_closing = tag.ends_with("/>") || is_html_void_tag(name);
+
+            if !self_closing && (name_lower == "style" || name_lower == "script") {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                push_indent(&mut out, depth);
+                out.push_str(tag);
+                if let Some(close_at) = find_ascii_ci_tag_close(src, end, &name_lower) {
+                    let close_end = find_tag_end(src, close_at);
+                    let inner = src[end..close_at].trim();
+                    if inner.is_empty() {
+                        out.push_str(src[close_at..close_end].trim());
+                        out.push('\n');
+                    } else {
+                        out.push('\n');
+                        if name_lower == "style" {
+                            out.push_str(&pretty_print_css(inner, depth + 1));
+                            if !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                        } else {
+                            let formatted = pretty_print_js_if_minified(inner);
+                            for line in formatted.lines() {
+                                push_indent(&mut out, depth + 1);
+                                out.push_str(line);
+                                out.push('\n');
+                            }
+                        }
+                        push_indent(&mut out, depth);
+                        out.push_str(src[close_at..close_end].trim());
+                        out.push('\n');
+                    }
+                    i = close_end;
+                    continue;
+                }
+                out.push('\n');
+                depth = depth.saturating_add(1);
+                i = end;
+                continue;
+            }
+
+            // Keep short leaf elements like `<title>Example</title>` compact on one line.
+            if !self_closing && !name.is_empty() {
+                let after = &src[end..];
+                if let Some(next_lt) = after.find('<') {
+                    let inner_text = after[..next_lt].trim();
+                    let close_start = end + next_lt;
+                    if src[close_start..].starts_with("</")
+                        && !inner_text.contains('\n')
+                        && inner_text.len() <= 80
+                    {
+                        let close_end = find_tag_end(src, close_start);
+                        let close_tag = src[close_start..close_end].trim();
+                        if extract_tag_name(close_tag).eq_ignore_ascii_case(name) {
+                            if !out.is_empty() && !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            push_indent(&mut out, depth);
+                            out.push_str(tag);
+                            out.push_str(inner_text);
+                            out.push_str(close_tag);
+                            out.push('\n');
+                            i = close_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            push_indent(&mut out, depth);
+            out.push_str(tag);
+            out.push('\n');
+            if !self_closing && !name.is_empty() {
+                depth = depth.saturating_add(1);
+            }
+            i = end;
+            continue;
+        }
+
+        // Plain text chunk between tags
+        let next_lt = rest.find('<').map(|p| i + p).unwrap_or(len);
+        let chunk = src[i..next_lt].trim();
+        if !chunk.is_empty() {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            for line in chunk.lines() {
+                let l = line.trim();
+                if !l.is_empty() {
+                    push_indent(&mut out, depth);
+                    out.push_str(l);
+                    out.push('\n');
+                }
+            }
+        }
+        i = next_lt;
+    }
+
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+/// Pretty-prints CSS rules and declarations with clean 2-space indentation.
+fn pretty_print_css(src: &str, base_depth: usize) -> String {
+    let mut out = String::with_capacity(src.len() + src.len() / 4);
+    let mut depth = base_depth;
+    let mut chars = src.chars().peekable();
+    let mut in_quote: Option<char> = None;
+    let mut line_buf = String::new();
+
+    let flush_line = |buf: &mut String, out: &mut String, d: usize| {
+        let t = buf.trim();
+        if !t.is_empty() {
+            push_indent(out, d);
+            out.push_str(t);
+            out.push('\n');
+        }
+        buf.clear();
+    };
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = in_quote {
+            line_buf.push(ch);
+            if ch == '\\'
+                && let Some(next) = chars.next()
+            {
+                line_buf.push(next);
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            line_buf.push(ch);
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            flush_line(&mut line_buf, &mut out, depth);
+            let mut comment = String::from("/*");
+            while let Some(c) = chars.next() {
+                comment.push(c);
+                if c == '*' && chars.peek() == Some(&'/') {
+                    comment.push('/');
+                    chars.next();
+                    break;
+                }
+            }
+            push_indent(&mut out, depth);
+            out.push_str(&comment);
+            out.push('\n');
+            continue;
+        }
+        match ch {
+            '{' => {
+                let sel = line_buf.trim();
+                push_indent(&mut out, depth);
+                if !sel.is_empty() {
+                    out.push_str(sel);
+                    out.push(' ');
+                }
+                out.push_str("{\n");
+                line_buf.clear();
+                depth = depth.saturating_add(1);
+            }
+            '}' => {
+                flush_line(&mut line_buf, &mut out, depth);
+                depth = depth.saturating_sub(1);
+                push_indent(&mut out, depth);
+                out.push_str("}\n");
+            }
+            ';' => {
+                line_buf.push(';');
+                flush_line(&mut line_buf, &mut out, depth);
+            }
+            '\n' | '\r' => {
+                if !line_buf.ends_with(' ') && !line_buf.is_empty() {
+                    line_buf.push(' ');
+                }
+            }
+            _ => line_buf.push(ch),
+        }
+    }
+    flush_line(&mut line_buf, &mut out, depth);
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+/// Formats single-line/minified JavaScript with clean statement & block breaks while leaving
+/// already multi-line formatted scripts untouched.
+fn pretty_print_js_if_minified(src: &str) -> String {
+    let trimmed = src.trim();
+    let max_line = trimmed.lines().map(str::len).max().unwrap_or(0);
+    if trimmed.lines().count() > 3 && max_line < 180 {
+        return trimmed.to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len() + trimmed.len() / 5);
+    let mut depth: usize = 0;
+    let mut chars = trimmed.chars().peekable();
+    let mut in_quote: Option<char> = None;
+    let mut paren_depth: usize = 0;
+    let mut line_buf = String::new();
+
+    let flush = |buf: &mut String, out: &mut String, d: usize| {
+        let t = buf.trim();
+        if !t.is_empty() {
+            push_indent(out, d);
+            out.push_str(t);
+            out.push('\n');
+        }
+        buf.clear();
+    };
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = in_quote {
+            line_buf.push(ch);
+            if ch == '\\'
+                && let Some(next) = chars.next()
+            {
+                line_buf.push(next);
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' || ch == '`' {
+            in_quote = Some(ch);
+            line_buf.push(ch);
+            continue;
+        }
+        match ch {
+            '(' => {
+                paren_depth = paren_depth.saturating_add(1);
+                line_buf.push(ch);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                line_buf.push(ch);
+            }
+            '{' => {
+                line_buf.push('{');
+                flush(&mut line_buf, &mut out, depth);
+                depth = depth.saturating_add(1);
+            }
+            '}' => {
+                flush(&mut line_buf, &mut out, depth);
+                depth = depth.saturating_sub(1);
+                if matches!(chars.peek(), Some(';' | ',' | ')')) {
+                    let next = chars.next().unwrap();
+                    push_indent(&mut out, depth);
+                    out.push('}');
+                    out.push(next);
+                    out.push('\n');
+                } else {
+                    push_indent(&mut out, depth);
+                    out.push_str("}\n");
+                }
+            }
+            ';' if paren_depth == 0 => {
+                line_buf.push(';');
+                flush(&mut line_buf, &mut out, depth);
+            }
+            '\n' | '\r' => {
+                flush(&mut line_buf, &mut out, depth);
+            }
+            _ => line_buf.push(ch),
+        }
+    }
+    flush(&mut line_buf, &mut out, depth);
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+/// Splits `application/x-www-form-urlencoded` bodies onto one `key=value` pair per line.
+fn pretty_print_form_urlencoded(src: &str) -> String {
+    let trimmed = src.trim();
+    if !trimmed.contains('&') {
+        return trimmed.to_owned();
+    }
+    trimmed.split('&').collect::<Vec<_>>().join("\n&")
 }
 
 fn push_shell_quoted(out: &mut String, s: &str) {
@@ -1472,6 +1917,26 @@ mod tests {
         let pretty = format_pretty_message(raw_head, &gz, Some("application/json"), Some("gzip"));
         assert!(pretty.contains("HTTP/1.1 200 OK"));
         assert!(pretty.contains("{\n  \"a\": 1\n}"));
+
+        // Minified HTML is indented cleanly across multiple lines with void tags preserved.
+        let html_head = b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8";
+        let html_body = b"<!doctype html><html lang=en><head><meta charset=utf-8><title>Hi</title></head><body><div class=\"main\"><p>hello</p></div></body></html>";
+        let pretty_html =
+            format_pretty_message(html_head, html_body, Some("text/html; charset=utf-8"), None);
+        assert!(
+            pretty_html.contains("<!doctype html>\n<html lang=en>\n  <head>\n    <meta charset=utf-8>\n    <title>Hi</title>\n  </head>"),
+            "unexpected pretty HTML:\n{pretty_html}"
+        );
+        assert!(pretty_html.contains("    <div class=\"main\">\n      <p>hello</p>\n    </div>"));
+
+        // Form-urlencoded splits cleanly per parameter.
+        let form = format_pretty_message(
+            b"POST /login HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded",
+            b"user=admin&remember=1",
+            Some("application/x-www-form-urlencoded"),
+            None,
+        );
+        assert!(form.contains("user=admin\n&remember=1"));
 
         let target = TargetEndpoint {
             scheme: "https".to_string(),

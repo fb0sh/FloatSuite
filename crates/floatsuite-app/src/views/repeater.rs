@@ -5,9 +5,8 @@ use floatsuite_plugin::ActionTarget;
 
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{FloatSuiteApp, PayloadViewMode};
-use crate::views::plugin_menu::{
-    PluginMenuInvocation, show_plugin_menu_items, textarea_selection_text,
-};
+use crate::views::file_editor::show_http_pane_canvas;
+use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::{show_quiet_empty, status_tone, with_chrome_icons, with_toolbar_controls};
 
 const SCHEME_OPTIONS: [(&str, &str); 2] = [("https", "https"), ("http", "http")];
@@ -28,7 +27,6 @@ enum RepeaterAction {
     Save,
     StepPrev,
     StepNext,
-    CopyText(String),
     RunPluginAction {
         target: ActionTarget,
         selection: Option<String>,
@@ -57,6 +55,7 @@ pub fn show_repeater_view(
     let repeater_resp_plugin_actions =
         app.plugin_actions_for_target(ActionTarget::RepeaterResponse);
 
+    let clipboard = &app.clipboard;
     let Some(rep) = app.repeaters.get_mut(&rep_id) else {
         ui.column().fill().center().children(|ui| {
             ui.empty(format_args!("未找到 Repeater 标签页: {title}"));
@@ -297,48 +296,27 @@ pub fn show_repeater_view(
                     ui.separator();
 
                     if inline_editable {
-                        ui.column().fill().min_w(0).p(8).children(|ui| {
-                            let resp = ui
-                                .textarea(&mut rep.raw_editor)
-                                .unframed()
-                                .mono()
-                                .no_wrap()
-                                .w_fill()
-                                .h_fill()
-                                .aria_label("Repeater 请求报文")
-                                .response();
-                            if resp.changed() {
-                                edited = true;
-                            }
-                            let sel = textarea_selection_text(ui, &resp, &rep.raw_editor);
-                            let raw_copy = rep.raw_editor.clone();
-                            ui.context_menu(&resp).children(|ui| {
-                                if let Some(s) = sel.as_ref() {
-                                    if ui.menu_item("复制选中内容").icon(IconName::Copy).clicked() {
-                                        action = Some(RepeaterAction::CopyText(s.clone()));
-                                    }
-                                } else if ui
-                                    .menu_item("复制请求报文")
-                                    .icon(IconName::Copy)
-                                    .clicked()
-                                {
-                                    action = Some(RepeaterAction::CopyText(raw_copy.clone()));
-                                }
-                                if let Some(inv) = show_plugin_menu_items(
-                                    ui,
-                                    ActionTarget::Repeater,
-                                    &repeater_plugin_actions,
-                                    sel.is_some(),
-                                    true,
-                                ) {
-                                    action = Some(RepeaterAction::RunPluginAction {
-                                        target: ActionTarget::Repeater,
-                                        selection: sel.clone(),
-                                        inv,
-                                    });
-                                }
+                        let out = show_http_pane_canvas(
+                            &mut rep.req_canvas,
+                            &mut rep.raw_editor,
+                            "Repeater 请求报文",
+                            false,
+                            "复制请求报文",
+                            ActionTarget::Repeater,
+                            &repeater_plugin_actions,
+                            clipboard,
+                            ui,
+                        );
+                        if out.edited {
+                            edited = true;
+                        }
+                        if let Some((inv, selection)) = out.plugin_action {
+                            action = Some(RepeaterAction::RunPluginAction {
+                                target: ActionTarget::Repeater,
+                                selection,
+                                inv,
                             });
-                        });
+                        }
                     } else {
                         ui.column().fill().min_w(0).p(8).gap(6).children(|ui| {
                             let alert_title = match &rep.body {
@@ -355,43 +333,27 @@ pub fn show_repeater_view(
                                 .unwrap_or("不可变原始 Body — 仅允许编辑请求头");
                             ui.alert(format_args!("{notice}")).title(alert_title).warning();
                             ui.text("请求头（可编辑）").text_size(11.5).muted();
-                            let resp = ui
-                                .textarea(&mut rep.head_text)
-                                .unframed()
-                                .mono()
-                                .no_wrap()
-                                .w_fill()
-                                .h_fill()
-                                .aria_label("Repeater 请求头")
-                                .response();
-                            if resp.changed() {
+                            let out = show_http_pane_canvas(
+                                &mut rep.req_canvas,
+                                &mut rep.head_text,
+                                "Repeater 请求头",
+                                false,
+                                "复制请求头",
+                                ActionTarget::Repeater,
+                                &repeater_plugin_actions,
+                                clipboard,
+                                ui,
+                            );
+                            if out.edited {
                                 edited = true;
                             }
-                            let sel = textarea_selection_text(ui, &resp, &rep.head_text);
-                            let head_copy = rep.head_text.clone();
-                            ui.context_menu(&resp).children(|ui| {
-                                if let Some(s) = sel.as_ref() {
-                                    if ui.menu_item("复制选中内容").icon(IconName::Copy).clicked() {
-                                        action = Some(RepeaterAction::CopyText(s.clone()));
-                                    }
-                                } else if ui.menu_item("复制请求头").icon(IconName::Copy).clicked()
-                                {
-                                    action = Some(RepeaterAction::CopyText(head_copy.clone()));
-                                }
-                                if let Some(inv) = show_plugin_menu_items(
-                                    ui,
-                                    ActionTarget::Repeater,
-                                    &repeater_plugin_actions,
-                                    sel.is_some(),
-                                    true,
-                                ) {
-                                    action = Some(RepeaterAction::RunPluginAction {
-                                        target: ActionTarget::Repeater,
-                                        selection: sel.clone(),
-                                        inv,
-                                    });
-                                }
-                            });
+                            if let Some((inv, selection)) = out.plugin_action {
+                                action = Some(RepeaterAction::RunPluginAction {
+                                    target: ActionTarget::Repeater,
+                                    selection,
+                                    inv,
+                                });
+                            }
                             ui.separator();
                             ui.text("原始 Body 预览（只读）").text_size(11.5).muted();
                             ui.textarea(&mut rep.body_preview_text)
@@ -461,52 +423,31 @@ pub fn show_repeater_view(
                             ui.alert(format_args!("请求失败: {err}")).danger();
                         });
                     } else if active_meta.is_some_and(|m| m.3) {
-                        ui.column().fill().min_w(0).p(8).gap(6).children(|ui| {
-                            if let Some(notice) = &rep.resp_view_notice {
+                        if let Some(notice) = &rep.resp_view_notice {
+                            ui.row().w_fill().px(10).pt(8).children(|ui| {
                                 ui.alert(format_args!("{notice}"))
                                     .title("响应体安全预览")
                                     .warning();
-                            }
-                            let resp_box = ui
-                                .textarea(&mut rep.resp_view_text)
-                                .unframed()
-                                .mono()
-                                .no_wrap()
-                                .read_only()
-                                .w_fill()
-                                .h_fill()
-                                .aria_label("Repeater 响应报文")
-                                .response();
-                            let resp_sel =
-                                textarea_selection_text(ui, &resp_box, &rep.resp_view_text);
-                            let resp_copy = rep.resp_view_text.clone();
-                            ui.context_menu(&resp_box).children(|ui| {
-                                if let Some(s) = resp_sel.as_ref() {
-                                    if ui.menu_item("复制选中内容").icon(IconName::Copy).clicked() {
-                                        action = Some(RepeaterAction::CopyText(s.clone()));
-                                    }
-                                } else if ui
-                                    .menu_item("复制响应报文")
-                                    .icon(IconName::Copy)
-                                    .clicked()
-                                {
-                                    action = Some(RepeaterAction::CopyText(resp_copy.clone()));
-                                }
-                                if let Some(inv) = show_plugin_menu_items(
-                                    ui,
-                                    ActionTarget::RepeaterResponse,
-                                    &repeater_resp_plugin_actions,
-                                    resp_sel.is_some(),
-                                    true,
-                                ) {
-                                    action = Some(RepeaterAction::RunPluginAction {
-                                        target: ActionTarget::RepeaterResponse,
-                                        selection: resp_sel.clone(),
-                                        inv,
-                                    });
-                                }
                             });
-                        });
+                        }
+                        let out = show_http_pane_canvas(
+                            &mut rep.resp_canvas,
+                            &mut rep.resp_view_text,
+                            "Repeater 响应报文",
+                            true,
+                            "复制响应报文",
+                            ActionTarget::RepeaterResponse,
+                            &repeater_resp_plugin_actions,
+                            clipboard,
+                            ui,
+                        );
+                        if let Some((inv, selection)) = out.plugin_action {
+                            action = Some(RepeaterAction::RunPluginAction {
+                                target: ActionTarget::RepeaterResponse,
+                                selection,
+                                inv,
+                            });
+                        }
                     } else {
                         ui.column().fill().center().children(|ui| {
                             show_quiet_empty(
@@ -539,7 +480,6 @@ pub fn show_repeater_view(
             RepeaterAction::Send
             | RepeaterAction::Cancel
             | RepeaterAction::Save
-            | RepeaterAction::CopyText(_)
             | RepeaterAction::RunPluginAction { .. } => {}
         }
     }
@@ -554,10 +494,6 @@ pub fn show_repeater_view(
             RepeaterAction::Save => {
                 app.active_tab_id = Some(tab_id);
                 app.save_active_tab();
-            }
-            RepeaterAction::CopyText(text) => {
-                app.clipboard.write_text(ui, &text);
-                app.status_message = Some("已复制到剪贴板".to_owned());
             }
             RepeaterAction::RunPluginAction {
                 target,

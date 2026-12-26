@@ -15,12 +15,16 @@ use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 use crate::clipboard::Clipboard;
 use crate::state::{EditorSnapshot, FileTabState};
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
-use crate::views::syntax::{HighlightSpan, SyntaxLang, highlight_line, token_style};
+use crate::views::syntax::{
+    HighlightSpan, SyntaxLang, detect_http_body_section, highlight_http_document_line,
+    highlight_line, token_style,
+};
 
 /// Result emitted by [`show_file_editor`] and [`show_code_canvas`].
 #[derive(Debug, Default)]
 pub struct EditorCanvasOutcome {
     pub dirty_changed: Option<bool>,
+    pub edited: bool,
     pub save_clicked: bool,
     pub plugin_action: Option<(PluginMenuInvocation, Option<String>)>,
 }
@@ -71,6 +75,37 @@ pub fn show_file_editor(
     show_code_canvas(file, title, clipboard, editor_plugin_actions, ui)
 }
 
+/// Renders a syntax-highlighted HTTP message canvas (editable for Repeater Request, read-only
+/// for Repeater Response) with HTTP start-line, header, and content-type-aware body coloring.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_http_pane_canvas(
+    editor: &mut FileTabState,
+    text: &mut String,
+    aria_label: &str,
+    read_only: bool,
+    copy_all_label: &str,
+    plugin_target: ActionTarget,
+    plugin_actions: &[ResolvedPluginMenuAction],
+    clipboard: &Clipboard,
+    ui: &mut Ui<'_>,
+) -> EditorCanvasOutcome {
+    std::mem::swap(&mut editor.content, text);
+    let outcome = show_code_canvas_core(
+        editor,
+        aria_label,
+        read_only,
+        true,
+        false,
+        copy_all_label,
+        plugin_target,
+        plugin_actions,
+        clipboard,
+        ui,
+    );
+    std::mem::swap(&mut editor.content, text);
+    outcome
+}
+
 /// Renders the Winc-style frameless syntax-highlighted code canvas directly.
 pub(crate) fn show_code_canvas(
     file: &mut FileTabState,
@@ -79,11 +114,48 @@ pub(crate) fn show_code_canvas(
     editor_plugin_actions: &[ResolvedPluginMenuAction],
     ui: &mut Ui<'_>,
 ) -> EditorCanvasOutcome {
+    let label = format!("文件内容 {title}");
+    show_code_canvas_core(
+        file,
+        &label,
+        false,
+        false,
+        true,
+        "复制",
+        ActionTarget::Editor,
+        editor_plugin_actions,
+        clipboard,
+        ui,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_code_canvas_core(
+    file: &mut FileTabState,
+    aria_label: &str,
+    read_only: bool,
+    is_http_message: bool,
+    show_save_item: bool,
+    copy_all_label: &str,
+    plugin_target: ActionTarget,
+    editor_plugin_actions: &[ResolvedPluginMenuAction],
+    clipboard: &Clipboard,
+    ui: &mut Ui<'_>,
+) -> EditorCanvasOutcome {
     let t = ui.theme();
     let is_dark = t.is_dark();
 
     file.clamp_offsets();
-    let lang = SyntaxLang::from_path(&file.path);
+    let lang = if is_http_message {
+        SyntaxLang::Http
+    } else {
+        SyntaxLang::from_path(&file.path)
+    };
+    let (http_body_start_line, http_body_lang) = if is_http_message {
+        detect_http_body_section(&file.content)
+    } else {
+        (usize::MAX, SyntaxLang::Plain)
+    };
     let bg_color = if is_dark {
         Color::hex(0x181c23)
     } else {
@@ -140,34 +212,36 @@ pub(crate) fn show_code_canvas(
             });
         }
 
-        let res = ui
-            .canvas(Sizing::FILL, Sizing::FILL)
-            .focusable()
-            .keys(&[
-                Key::Tab,
-                Key::Enter,
-                Key::Backspace,
-                Key::Delete,
-                Key::Left,
-                Key::Right,
-                Key::Up,
-                Key::Down,
-                Key::WordLeft,
-                Key::WordRight,
-                Key::Home,
-                Key::End,
-                Key::PageUp,
-                Key::PageDown,
-                Key::SelectAll,
-                Key::Copy,
-                Key::Cut,
-                Key::Undo,
-                Key::Redo,
-            ])
-            .ime()
-            .aria_role(Role::MultilineTextInput)
-            .aria_label(format_args!("文件内容 {title}"))
-            .paint(|p| {
+        let mut canvas_theme = ui.theme();
+        canvas_theme.ring = canvas_theme.ring.alpha(0.0);
+        let res = ui.with_theme(canvas_theme, |ui| {
+            ui.canvas(Sizing::FILL, Sizing::FILL)
+                .focusable()
+                .keys(&[
+                    Key::Tab,
+                    Key::Enter,
+                    Key::Backspace,
+                    Key::Delete,
+                    Key::Left,
+                    Key::Right,
+                    Key::Up,
+                    Key::Down,
+                    Key::WordLeft,
+                    Key::WordRight,
+                    Key::Home,
+                    Key::End,
+                    Key::PageUp,
+                    Key::PageDown,
+                    Key::SelectAll,
+                    Key::Copy,
+                    Key::Cut,
+                    Key::Undo,
+                    Key::Redo,
+                ])
+                .ime()
+                .aria_role(Role::MultilineTextInput)
+                .aria_label(aria_label)
+                .paint(|p| {
                 p.opaque();
                 let (w, h) = p.size();
                 measured_viewport = (w, h);
@@ -241,7 +315,17 @@ pub(crate) fn show_code_canvas(
                     }
 
                     // Syntax-highlighted spans
-                    highlight_line(lang, line_str, &mut spans);
+                    if is_http_message {
+                        highlight_http_document_line(
+                            line_idx,
+                            line_str,
+                            http_body_start_line,
+                            http_body_lang,
+                            &mut spans,
+                        );
+                    } else {
+                        highlight_line(lang, line_str, &mut spans);
+                    }
                     let mut pen_x = text_origin_x - scroll_x;
                     for span in &spans {
                         let slice = &line_str[span.range.clone()];
@@ -278,8 +362,8 @@ pub(crate) fn show_code_canvas(
                     p.text(base_font, (num_x, y + text_y_off), num_str, num_color);
                 }
 
-                // 3) Caret & IME preedit on active line
-                if focused {
+                // 3) Caret & IME preedit on active line (editable mode only)
+                if focused && !read_only {
                     let cy = TOP_PAD + (cursor_line_idx as f32) * line_h - scroll_y;
                     if cy + line_h > 0.0 && cy < h {
                         let (ls, le) = line_byte_bounds(&file.content, &line_starts, cursor_line_idx);
@@ -362,7 +446,8 @@ pub(crate) fn show_code_canvas(
                         thumb_color,
                     );
                 }
-            });
+            })
+        });
         ui.grab(&res);
         canvas_res = Some(res);
     });
@@ -550,7 +635,9 @@ pub(crate) fn show_code_canvas(
 
     if res.focused() {
         let mut ime_pasted = false;
-        if let Some(ime) = ui.ime_on(&res) {
+        if !read_only
+            && let Some(ime) = ui.ime_on(&res)
+        {
             ime_pasted = ime.pasted();
             if !ime.text().is_empty() {
                 let normalized = ime.text().replace("\r\n", "\n").replace('\r', "\n");
@@ -562,7 +649,7 @@ pub(crate) fn show_code_canvas(
         }
 
         let shift = ui.input().shift;
-        if ui.take_key(Key::Tab) {
+        if !read_only && ui.take_key(Key::Tab) {
             push_undo(file);
             if shift {
                 unindent_selected_lines(file);
@@ -577,7 +664,7 @@ pub(crate) fn show_code_canvas(
             moved = true;
         }
 
-        if ui.key_pressed_on(&res, Key::Enter) {
+        if !read_only && ui.key_pressed_on(&res, Key::Enter) {
             push_undo(file);
             let indent = current_line_indent(&file.content, file.cursor.min(file.anchor));
             let mut insertion = String::with_capacity(1 + indent.len());
@@ -588,7 +675,7 @@ pub(crate) fn show_code_canvas(
             moved = true;
         }
 
-        if ui.key_pressed_on(&res, Key::Backspace) {
+        if !read_only && ui.key_pressed_on(&res, Key::Backspace) {
             let word_del = ui.input().command || ui.input().shortcuts.iter().any(|s| {
                 matches!(s.key, KeyCode::Named(Key::Backspace)) && (s.mods.alt || s.mods.ctrl)
             });
@@ -625,7 +712,7 @@ pub(crate) fn show_code_canvas(
             }
         }
 
-        if ui.key_pressed_on(&res, Key::Delete) {
+        if !read_only && ui.key_pressed_on(&res, Key::Delete) {
             if ordered_selection(file.anchor, file.cursor).is_some() {
                 push_undo(file);
                 replace_selection(file, "");
@@ -735,13 +822,13 @@ pub(crate) fn show_code_canvas(
         if ui.key_pressed_on(&res, Key::Copy) {
             want_copy = true;
         }
-        if ui.key_pressed_on(&res, Key::Cut) {
+        if !read_only && ui.key_pressed_on(&res, Key::Cut) {
             want_cut = true;
         }
-        if ui.key_pressed_on(&res, Key::Undo) {
+        if !read_only && ui.key_pressed_on(&res, Key::Undo) {
             want_undo = true;
         }
-        if ui.key_pressed_on(&res, Key::Redo) {
+        if !read_only && ui.key_pressed_on(&res, Key::Redo) {
             want_redo = true;
         }
 
@@ -758,10 +845,10 @@ pub(crate) fn show_code_canvas(
                 match (c.to_ascii_lowercase(), sc.mods.shift) {
                     ('a', false) => want_select_all = true,
                     ('c', false) => want_copy = true,
-                    ('x', false) => want_cut = true,
-                    ('v', false) if !ime_pasted => want_paste = true,
-                    ('z', false) => want_undo = true,
-                    ('z', true) | ('y', false) => want_redo = true,
+                    ('x', false) if !read_only => want_cut = true,
+                    ('v', false) if !read_only && !ime_pasted => want_paste = true,
+                    ('z', false) if !read_only => want_undo = true,
+                    ('z', true) | ('y', false) if !read_only => want_redo = true,
                     _ => {}
                 }
             }
@@ -771,29 +858,36 @@ pub(crate) fn show_code_canvas(
     let selected_text =
         ordered_selection(file.anchor, file.cursor).map(|r| file.content[r].to_owned());
     let has_sel = selected_text.is_some();
-    let can_undo = !file.undo_stack.is_empty();
-    let can_redo = !file.redo_stack.is_empty();
+    let can_undo = !read_only && !file.undo_stack.is_empty();
+    let can_redo = !read_only && !file.redo_stack.is_empty();
     let mut plugin_action: Option<(PluginMenuInvocation, Option<String>)> = None;
     ui.context_menu(&res).children(|ui| {
-        if ui.menu_item("撤销").disabled(!can_undo).clicked() {
-            want_undo = true;
+        if !read_only {
+            if ui.menu_item("撤销").disabled(!can_undo).clicked() {
+                want_undo = true;
+            }
+            if ui.menu_item("重做").disabled(!can_redo).clicked() {
+                want_redo = true;
+            }
+            ui.menu_separator();
+            if ui
+                .menu_item("剪切")
+                .icon(IconName::Scissors)
+                .disabled(!has_sel)
+                .clicked()
+            {
+                want_cut = true;
+            }
         }
-        if ui.menu_item("重做").disabled(!can_redo).clicked() {
-            want_redo = true;
-        }
-        ui.menu_separator();
-        if ui
-            .menu_item("剪切")
-            .icon(IconName::Scissors)
-            .disabled(!has_sel)
-            .clicked()
-        {
-            want_cut = true;
-        }
-        if ui.menu_item("复制").icon(IconName::Copy).clicked() {
+        let copy_label = if has_sel {
+            "复制选中内容"
+        } else {
+            copy_all_label
+        };
+        if ui.menu_item(copy_label).icon(IconName::Copy).clicked() {
             want_copy = true;
         }
-        if ui.menu_item("粘贴").icon(IconName::Clipboard).clicked() {
+        if !read_only && ui.menu_item("粘贴").icon(IconName::Clipboard).clicked() {
             want_paste = true;
         }
         if ui.menu_item("全选").clicked() {
@@ -801,21 +895,23 @@ pub(crate) fn show_code_canvas(
         }
         if let Some(inv) = show_plugin_menu_items(
             ui,
-            ActionTarget::Editor,
+            plugin_target,
             editor_plugin_actions,
             has_sel,
             true,
         ) {
             plugin_action = Some((inv, selected_text.clone()));
         }
-        ui.menu_separator();
-        if ui
-            .menu_item("保存")
-            .icon(IconName::Save)
-            .disabled(!file.dirty)
-            .clicked()
-        {
-            save_clicked = true;
+        if show_save_item {
+            ui.menu_separator();
+            if ui
+                .menu_item("保存")
+                .icon(IconName::Save)
+                .disabled(!file.dirty)
+                .clicked()
+            {
+                save_clicked = true;
+            }
         }
     });
 
@@ -827,6 +923,8 @@ pub(crate) fn show_code_canvas(
     if want_copy {
         if let Some(sel) = ordered_selection(file.anchor, file.cursor) {
             clipboard.write_text(ui, &file.content[sel]);
+        } else if is_http_message {
+            clipboard.write_text(ui, &file.content);
         } else {
             // Winc/VSCode convention: copy current line when no selection.
             let starts = compute_line_starts(&file.content);
@@ -897,6 +995,7 @@ pub(crate) fn show_code_canvas(
 
     EditorCanvasOutcome {
         dirty_changed: dirty_update,
+        edited,
         save_clicked,
         plugin_action,
     }
