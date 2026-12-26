@@ -1,20 +1,71 @@
-//! Declarative `[_meta]` UI metadata parser for `.toml` visual form pages.
+//! Declarative `[meta]` + `[layout]` UI metadata parser for `.toml` visual form pages.
 //!
-//! Any `.toml` file can include a top-level `[_meta]` table to customize its visual page title,
-//! subtitle, description, badge, notice banner, section headings/collapsibility, field ordering,
-//! human-readable labels/help text, placeholders, widgets (`text`, `password`, `textarea`,
-//! `select`, `segmented`, `switch`), numeric units/bounds, read-only state, and hidden items.
+//! Any `.toml` file can include top-level `[meta]` and/or `[layout]` tables to control its visual
+//! page WYSIWYG:
+//! - `[meta]`: page identity & policy (`title`, `subtitle`, `description`, `badge`, `badge_tone`,
+//!   `icon`, `notice`, `locked`, `allow_add`, `allow_delete`, `show_keys`).
+//! - `[layout]`: page layout & controls (`columns`, `max_width`, `general_title`,
+//!   `general_description`, `order`, `[layout.sections.<path>]`, `[layout.fields.<path>]`).
 //!
-//! `[_meta]` is never rendered as an editable data section and is preserved untouched whenever the
-//! user saves changes from Visual mode.
+//! Collision safety: for arbitrary external `.toml` files, `[meta]` or `[layout]` is treated as
+//! FloatSuite UI metadata only when every key inside it belongs to the FloatSuite schema; if an
+//! external file has business data like `[meta] author = "alice"`, it continues to render as a
+//! normal editable TOML section.
 
 use std::collections::HashMap;
 
 use cpui::{IconName, Tone};
 use toml::Value;
 
-/// Reserved top-level TOML table name carrying visual form presentation metadata.
-pub const TOML_META_KEY: &str = "_meta";
+/// Top-level TOML table name carrying page identity & edit-policy metadata.
+pub const TOML_META_KEY: &str = "meta";
+/// Top-level TOML table name carrying page layout, section, and field widget metadata.
+pub const TOML_LAYOUT_KEY: &str = "layout";
+
+const KNOWN_META_TOP_KEYS: &[&str] = &[
+    "title",
+    "subtitle",
+    "description",
+    "badge",
+    "badge_tone",
+    "icon",
+    "notice",
+    "locked",
+    "allow_add",
+    "allow_delete",
+    "show_keys",
+];
+
+const KNOWN_LAYOUT_TOP_KEYS: &[&str] = &[
+    "columns",
+    "max_width",
+    "general_title",
+    "general_description",
+    "order",
+    "sections",
+    "fields",
+];
+
+const KNOWN_FIELD_META_KEYS: &[&str] = &[
+    "label",
+    "description",
+    "placeholder",
+    "widget",
+    "options",
+    "unit",
+    "min",
+    "max",
+    "rows",
+    "mono",
+    "span",
+    "full_width",
+    "readonly",
+    "hidden",
+    "locked",
+    "required",
+    "default",
+    "allow_delete",
+];
 
 /// Semantic visual tone for badges and notice banners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -89,11 +140,12 @@ pub struct FieldOption {
     pub label: String,
 }
 
-/// Section-level presentation metadata (`[_meta.sections.<path>]`).
+/// Section-level layout metadata (`[layout.sections.<path>]`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SectionMeta {
     pub title: Option<String>,
     pub description: Option<String>,
+    pub columns: Option<u32>,
     pub hidden: bool,
     pub locked: bool,
     pub collapsible: bool,
@@ -101,7 +153,7 @@ pub struct SectionMeta {
     pub order: Vec<String>,
 }
 
-/// Field-level presentation metadata (`[_meta.fields.<path>]`).
+/// Field-level layout metadata (`[layout.fields.<path>]`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FieldMeta {
     pub label: Option<String>,
@@ -114,6 +166,8 @@ pub struct FieldMeta {
     pub max: Option<f64>,
     pub rows: Option<u32>,
     pub mono: Option<bool>,
+    /// Forces full-row width in multi-column layouts (`full_width = true` or `span >= 2`).
+    pub full_width: bool,
     pub readonly: bool,
     pub hidden: bool,
     /// When `true` (via `locked = true` or `required = true`), this field cannot be deleted
@@ -124,11 +178,15 @@ pub struct FieldMeta {
     pub allow_delete: Option<bool>,
 }
 
-/// Parsed page, section, and field metadata extracted from a TOML document's `[_meta]` table.
+/// Parsed page metadata (`[meta]`) and layout metadata (`[layout]`) extracted from a TOML document.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TomlMeta {
-    /// Whether an explicit `[_meta]` table was present in the TOML document.
+    /// Whether either a recognized `[meta]` or `[layout]` block was present.
     pub present: bool,
+    /// Whether top-level `[meta]` was recognized as FloatSuite UI metadata (and thus hidden as a data section).
+    pub meta_is_ui: bool,
+    /// Whether top-level `[layout]` was recognized as FloatSuite UI layout metadata (and thus hidden as a data section).
+    pub layout_is_ui: bool,
     pub title: Option<String>,
     pub subtitle: Option<String>,
     pub description: Option<String>,
@@ -136,13 +194,15 @@ pub struct TomlMeta {
     pub badge_tone: MetaTone,
     pub icon: Option<IconName>,
     pub notice: Option<MetaNotice>,
+    pub columns: u32,
+    pub max_width: Option<f32>,
     pub general_title: Option<String>,
     pub general_description: Option<String>,
     /// When `true`, locks the entire schema against deleting any field/section.
     pub locked: bool,
-    /// Whether the inline "Add Key" card is shown (defaults to `false` when `[_meta]` exists, `true` otherwise).
+    /// Whether the inline "Add Key" card is shown (defaults to `false` when `[meta]`/`[layout]` exists, `true` otherwise).
     pub allow_add: bool,
-    /// Whether per-field delete buttons are shown (defaults to `false` when `[_meta]` exists, `true` otherwise).
+    /// Whether per-field delete buttons are shown (defaults to `false` when `[meta]`/`[layout]` exists, `true` otherwise).
     pub allow_delete: bool,
     /// Whether raw TOML keys are appended beside custom labels (defaults to `false`).
     pub show_keys: bool,
@@ -156,6 +216,8 @@ impl Default for TomlMeta {
     fn default() -> Self {
         Self {
             present: false,
+            meta_is_ui: false,
+            layout_is_ui: false,
             title: None,
             subtitle: None,
             description: None,
@@ -163,6 +225,8 @@ impl Default for TomlMeta {
             badge_tone: MetaTone::Neutral,
             icon: None,
             notice: None,
+            columns: 1,
+            max_width: None,
             general_title: None,
             general_description: None,
             locked: false,
@@ -176,56 +240,111 @@ impl Default for TomlMeta {
     }
 }
 
+/// Returns whether a top-level `[meta]` table contains exclusively recognized FloatSuite metadata keys.
+pub fn is_ui_meta_table(tbl: &toml::Table) -> bool {
+    !tbl.is_empty()
+        && tbl
+            .keys()
+            .all(|k| KNOWN_META_TOP_KEYS.contains(&k.as_str()))
+}
+
+/// Returns whether a top-level `[layout]` table contains exclusively recognized FloatSuite layout keys.
+pub fn is_ui_layout_table(tbl: &toml::Table) -> bool {
+    !tbl.is_empty()
+        && tbl
+            .keys()
+            .all(|k| KNOWN_LAYOUT_TOP_KEYS.contains(&k.as_str()))
+}
+
 impl TomlMeta {
-    /// Extracts `[_meta]` from a parsed top-level TOML table. Returns `TomlMeta::default()`
-    /// (preserving legacy generic behavior) when `[_meta]` is absent or not a table.
+    /// Extracts `[meta]` and `[layout]` from a parsed top-level TOML table. Returns
+    /// `TomlMeta::default()` (preserving legacy generic behavior) when neither UI block is present.
     pub fn from_table(root: &toml::Table) -> Self {
-        let Some(Value::Table(meta_tbl)) = root.get(TOML_META_KEY) else {
-            return Self::default();
+        let meta_tbl = match root.get(TOML_META_KEY) {
+            Some(Value::Table(tbl)) if is_ui_meta_table(tbl) => Some(tbl),
+            _ => None,
         };
+        let layout_tbl = match root.get(TOML_LAYOUT_KEY) {
+            Some(Value::Table(tbl)) if is_ui_layout_table(tbl) => Some(tbl),
+            _ => None,
+        };
+
+        if meta_tbl.is_none() && layout_tbl.is_none() {
+            return Self::default();
+        }
 
         let mut meta = Self {
             present: true,
-            title: get_non_empty_str(meta_tbl, "title"),
-            subtitle: get_non_empty_str(meta_tbl, "subtitle"),
-            description: get_non_empty_str(meta_tbl, "description"),
-            badge: get_non_empty_str(meta_tbl, "badge"),
-            badge_tone: get_non_empty_str(meta_tbl, "badge_tone")
+            meta_is_ui: meta_tbl.is_some(),
+            layout_is_ui: layout_tbl.is_some(),
+            title: meta_tbl.and_then(|t| get_non_empty_str(t, "title")),
+            subtitle: meta_tbl.and_then(|t| get_non_empty_str(t, "subtitle")),
+            description: meta_tbl.and_then(|t| get_non_empty_str(t, "description")),
+            badge: meta_tbl.and_then(|t| get_non_empty_str(t, "badge")),
+            badge_tone: meta_tbl
+                .and_then(|t| get_non_empty_str(t, "badge_tone"))
                 .map(|s| MetaTone::parse(&s))
                 .unwrap_or(MetaTone::Neutral),
-            icon: get_non_empty_str(meta_tbl, "icon").and_then(|s| parse_icon_name(&s)),
-            notice: meta_tbl.get("notice").and_then(parse_notice),
-            general_title: get_non_empty_str(meta_tbl, "general_title"),
-            general_description: get_non_empty_str(meta_tbl, "general_description"),
+            icon: meta_tbl
+                .and_then(|t| get_non_empty_str(t, "icon"))
+                .and_then(|s| parse_icon_name(&s)),
+            notice: meta_tbl.and_then(|t| t.get("notice")).and_then(parse_notice),
+            columns: layout_tbl
+                .and_then(|t| t.get("columns"))
+                .and_then(Value::as_integer)
+                .map(|c| c.clamp(1, 2) as u32)
+                .unwrap_or(1),
+            max_width: layout_tbl
+                .and_then(|t| parse_number(t.get("max_width")))
+                .map(|w| (w as f32).clamp(480.0, 1200.0)),
+            general_title: layout_tbl.and_then(|t| get_non_empty_str(t, "general_title")),
+            general_description: layout_tbl
+                .and_then(|t| get_non_empty_str(t, "general_description")),
             locked: meta_tbl
-                .get("locked")
+                .and_then(|t| t.get("locked"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             allow_add: meta_tbl
-                .get("allow_add")
+                .and_then(|t| t.get("allow_add"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             allow_delete: meta_tbl
-                .get("allow_delete")
+                .and_then(|t| t.get("allow_delete"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             show_keys: meta_tbl
-                .get("show_keys")
+                .and_then(|t| t.get("show_keys"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            order: parse_string_list(meta_tbl.get("order")),
+            order: layout_tbl
+                .map(|t| parse_string_list(t.get("order")))
+                .unwrap_or_default(),
             sections: HashMap::new(),
             fields: HashMap::new(),
         };
 
-        if let Some(Value::Table(sections_tbl)) = meta_tbl.get("sections") {
-            parse_sections_recursive("", sections_tbl, &mut meta.sections);
-        }
-        if let Some(Value::Table(fields_tbl)) = meta_tbl.get("fields") {
-            parse_fields_recursive("", fields_tbl, &mut meta.fields);
+        if let Some(lt) = layout_tbl {
+            if let Some(Value::Table(sections_tbl)) = lt.get("sections") {
+                parse_sections_recursive("", sections_tbl, &mut meta.sections);
+            }
+            if let Some(Value::Table(fields_tbl)) = lt.get("fields") {
+                parse_fields_recursive("", fields_tbl, &mut meta.fields);
+            }
         }
 
         meta
+    }
+
+    /// Returns whether top-level key `k` is a reserved UI metadata/layout block that should be
+    /// hidden from the rendered data form.
+    pub fn is_hidden_top_table(&self, key: &str) -> bool {
+        (self.meta_is_ui && key == TOML_META_KEY) || (self.layout_is_ui && key == TOML_LAYOUT_KEY)
+    }
+
+    /// Effective container max width for the scrollable visual canvas.
+    pub fn effective_max_width(&self) -> f32 {
+        self.max_width
+            .unwrap_or(if self.columns >= 2 { 860.0 } else { 720.0 })
     }
 
     pub fn section(&self, path: &str) -> Option<&SectionMeta> {
@@ -332,7 +451,12 @@ fn get_value_by_path<'a>(root: &'a toml::Table, path: &str) -> Option<&'a Value>
     Some(cur)
 }
 
-fn set_value_by_path(root: &mut toml::Table, path: &str, val: Value, create_if_missing: bool) -> bool {
+fn set_value_by_path(
+    root: &mut toml::Table,
+    path: &str,
+    val: Value,
+    create_if_missing: bool,
+) -> bool {
     let parts: Vec<&str> = path.split('.').collect();
     if parts.is_empty() {
         return false;
@@ -477,6 +601,7 @@ fn parse_sections_recursive(
         };
         let has_section_attrs = sub.contains_key("title")
             || sub.contains_key("description")
+            || sub.contains_key("columns")
             || sub.contains_key("hidden")
             || sub.contains_key("locked")
             || sub.contains_key("collapsible")
@@ -488,6 +613,10 @@ fn parse_sections_recursive(
                 SectionMeta {
                     title: get_non_empty_str(sub, "title"),
                     description: get_non_empty_str(sub, "description"),
+                    columns: sub
+                        .get("columns")
+                        .and_then(Value::as_integer)
+                        .map(|c| c.clamp(1, 2) as u32),
                     hidden: sub.get("hidden").and_then(Value::as_bool).unwrap_or(false),
                     locked: sub.get("locked").and_then(Value::as_bool).unwrap_or(false),
                     collapsible: sub
@@ -502,29 +631,10 @@ fn parse_sections_recursive(
                 },
             );
         }
-        // Any nested sub-tables represent child sections (e.g. `[_meta.sections.target.auth]`).
+        // Any nested sub-tables represent child sections (e.g. `[layout.sections.target.auth]`).
         parse_sections_recursive(&path, sub, out);
     }
 }
-
-const KNOWN_FIELD_META_KEYS: &[&str] = &[
-    "label",
-    "description",
-    "placeholder",
-    "widget",
-    "options",
-    "unit",
-    "min",
-    "max",
-    "rows",
-    "mono",
-    "readonly",
-    "hidden",
-    "locked",
-    "required",
-    "default",
-    "allow_delete",
-];
 
 fn parse_fields_recursive(
     prefix: &str,
@@ -546,8 +656,8 @@ fn parse_fields_recursive(
         if has_field_attrs {
             out.insert(path.clone(), parse_field_meta(sub));
         }
-        // Recurse into any non-meta sub-tables so both `[_meta.fields."a.b"]` and
-        // `[_meta.fields.a.b]` work identically.
+        // Recurse into any non-meta sub-tables so both `[layout.fields."a.b"]` and
+        // `[layout.fields.a.b]` work identically.
         let mut nested_only = toml::Table::new();
         for (child_k, child_v) in sub {
             if matches!(child_v, Value::Table(_)) && !KNOWN_FIELD_META_KEYS.contains(&child_k.as_str())
@@ -567,6 +677,14 @@ fn parse_field_meta(tbl: &toml::Table) -> FieldMeta {
             .get("required")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+    let full_width = tbl
+        .get("full_width")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || tbl
+            .get("span")
+            .and_then(Value::as_integer)
+            .is_some_and(|s| s >= 2);
     FieldMeta {
         label: get_non_empty_str(tbl, "label"),
         description: get_non_empty_str(tbl, "description"),
@@ -585,6 +703,7 @@ fn parse_field_meta(tbl: &toml::Table) -> FieldMeta {
             .and_then(|r| u32::try_from(r).ok())
             .filter(|r| *r > 0),
         mono: tbl.get("mono").and_then(Value::as_bool),
+        full_width,
         readonly: tbl.get("readonly").and_then(Value::as_bool).unwrap_or(false),
         hidden: tbl.get("hidden").and_then(Value::as_bool).unwrap_or(false),
         locked,
@@ -633,14 +752,32 @@ mod tests {
         let tbl: toml::Table = toml::from_str("timeout = 30\n").expect("parse toml");
         let meta = TomlMeta::from_table(&tbl);
         assert!(!meta.present);
+        assert!(!meta.meta_is_ui);
+        assert!(!meta.layout_is_ui);
         assert!(meta.allow_add);
         assert!(meta.allow_delete);
-        assert!(!meta.show_keys);
-        assert!(meta.title.is_none());
+        assert_eq!(meta.columns, 1);
     }
 
     #[test]
-    fn parses_page_section_and_field_meta_including_dotted_and_nested_paths() {
+    fn external_business_meta_table_is_not_hijacked_as_ui_meta() {
+        let doc = r#"
+[meta]
+author = "alice"
+title = "Blog Post"
+
+[layout]
+engine = "handlebars"
+"#;
+        let tbl: toml::Table = toml::from_str(doc).expect("parse toml");
+        let meta = TomlMeta::from_table(&tbl);
+        assert!(!meta.present);
+        assert!(!meta.is_hidden_top_table("meta"));
+        assert!(!meta.is_hidden_top_table("layout"));
+    }
+
+    #[test]
+    fn parses_meta_and_layout_including_columns_dotted_and_nested_paths() {
         let doc = r#"
 enabled = true
 api_key = "secret"
@@ -654,38 +791,44 @@ retries = 3
 [target.auth]
 token = "abc"
 
-[_meta]
+[meta]
 title = "Shiro 探测配置"
 subtitle = "自定义插件参数"
 description = "控制主动探针与白名单范围"
 badge = "v1.2"
 badge_tone = "success"
 icon = "shield"
-general_title = "基础选项"
-order = ["mode", "enabled", "target"]
 
-[_meta.notice]
+[meta.notice]
 title = "注意"
 text = "开启主动探测会向目标发送附加 Cookie"
 tone = "warning"
 
-[_meta.sections.target]
+[layout]
+columns = 2
+max_width = 900
+general_title = "基础选项"
+order = ["mode", "enabled", "target"]
+
+[layout.sections.target]
 title = "目标范围"
 description = "限制发包范围"
+columns = 2
 collapsible = true
 collapsed = false
 order = ["retries", "scope"]
 
-[_meta.sections.target.auth]
+[layout.sections.target.auth]
 title = "认证信息"
 hidden = true
 
-[_meta.fields.api_key]
+[layout.fields.api_key]
 label = "告警密钥"
 widget = "password"
 placeholder = "sk-..."
+span = 2
 
-[_meta.fields.mode]
+[layout.fields.mode]
 label = "探测模式"
 widget = "segmented"
 options = [
@@ -693,17 +836,17 @@ options = [
   { value = "active", label = "主动探测" },
 ]
 
-[_meta.fields.timeout_ms]
+[layout.fields.timeout_ms]
 label = "请求超时"
 unit = "ms"
 min = 100
 max = 60000
 
-[_meta.fields."target.scope"]
+[layout.fields."target.scope"]
 label = "域名白名单"
 placeholder = "输入域名..."
 
-[_meta.fields.target.retries]
+[layout.fields.target.retries]
 label = "最大重试"
 readonly = true
 "#;
@@ -711,12 +854,16 @@ readonly = true
         let meta = TomlMeta::from_table(&tbl);
 
         assert!(meta.present);
+        assert!(meta.is_hidden_top_table("meta"));
+        assert!(meta.is_hidden_top_table("layout"));
         assert_eq!(meta.title.as_deref(), Some("Shiro 探测配置"));
         assert_eq!(meta.subtitle.as_deref(), Some("自定义插件参数"));
         assert_eq!(meta.description.as_deref(), Some("控制主动探针与白名单范围"));
         assert_eq!(meta.badge.as_deref(), Some("v1.2"));
         assert_eq!(meta.badge_tone, MetaTone::Success);
         assert_eq!(meta.icon, Some(IconName::Shield));
+        assert_eq!(meta.columns, 2);
+        assert_eq!(meta.effective_max_width(), 900.0);
         assert_eq!(meta.general_title.as_deref(), Some("基础选项"));
         assert!(!meta.allow_add);
         assert!(!meta.allow_delete);
@@ -728,6 +875,7 @@ readonly = true
 
         let target_sec = meta.section("target").expect("target section");
         assert_eq!(target_sec.title.as_deref(), Some("目标范围"));
+        assert_eq!(target_sec.columns, Some(2));
         assert!(target_sec.collapsible);
         assert!(!target_sec.collapsed);
         assert_eq!(target_sec.order, vec!["retries", "scope"]);
@@ -739,6 +887,7 @@ readonly = true
         let api_field = meta.field("api_key").expect("api_key");
         assert_eq!(api_field.label.as_deref(), Some("告警密钥"));
         assert_eq!(api_field.widget, Some(FieldWidget::Password));
+        assert!(api_field.full_width);
 
         let mode_field = meta.field("mode").expect("mode");
         assert_eq!(mode_field.widget, Some(FieldWidget::Segmented));
@@ -777,24 +926,24 @@ extra = "removable"
 [net]
 host = "0.0.0.0"
 
-[_meta]
+[meta]
 allow_delete = true
 
-[_meta.sections.net]
+[layout.sections.net]
 locked = true
 
-[_meta.fields.timeout]
+[layout.fields.timeout]
 locked = true
 default = 5000
 
-[_meta.fields.extra]
+[layout.fields.extra]
 default = "initial"
 
-[_meta.fields.missing_required]
+[layout.fields.missing_required]
 required = true
 default = "restored"
 
-[_meta.fields."net.host"]
+[layout.fields."net.host"]
 default = "127.0.0.1"
 "#;
         let mut tbl: toml::Table = toml::from_str(doc).expect("parse toml");

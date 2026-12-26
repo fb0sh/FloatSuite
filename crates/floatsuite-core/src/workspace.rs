@@ -23,15 +23,18 @@ const WORKBENCH_CONFIG_FILENAME: &str = "workbench.toml";
 const AI_CONFIG_FILENAME: &str = "ai.toml";
 
 const DEFAULT_PROXY_META_TOML: &str = r#"
-[_meta]
+[meta]
 title = "代理与 TLS 配置"
 subtitle = "保存后自动热重载"
 description = "配置本地代理监听地址、启动拦截策略与上游 TLS 证书校验。"
 icon = "shield"
 locked = true
+
+[layout]
+columns = 1
 order = ["listen_addr", "intercept_on_start", "strict_upstream_tls"]
 
-[_meta.fields.listen_addr]
+[layout.fields.listen_addr]
 label = "监听地址"
 description = "代理服务器绑定的本地 IP 与端口，例如 127.0.0.1:8080"
 placeholder = "127.0.0.1:8080"
@@ -39,13 +42,13 @@ mono = true
 locked = true
 default = "127.0.0.1:8080"
 
-[_meta.fields.intercept_on_start]
+[layout.fields.intercept_on_start]
 label = "启动时自动开启拦截"
 description = "打开工作区并启动代理后，立即拦截流经的 HTTP/HTTPS 请求"
 locked = true
 default = false
 
-[_meta.fields.strict_upstream_tls]
+[layout.fields.strict_upstream_tls]
 label = "严格校验上游 TLS 证书"
 description = "开启后拒绝自签名或证书无效的上游 HTTPS 目标站点"
 locked = true
@@ -53,15 +56,18 @@ default = false
 "#;
 
 const DEFAULT_PLUGINS_META_TOML: &str = r#"
-[_meta]
+[meta]
 title = "插件启用控制"
 subtitle = "保存后自动热重载"
 description = "下方列出的插件 ID 将被禁用，不会在 Proxy、History 或右键菜单中执行。"
 icon = "plug"
 locked = true
+
+[layout]
+columns = 1
 order = ["disabled"]
 
-[_meta.fields.disabled]
+[layout.fields.disabled]
 label = "已禁用插件 ID"
 description = "添加要禁用的插件 manifest.id，移除后自动重新启用"
 placeholder = "输入要禁用的插件 ID..."
@@ -70,15 +76,18 @@ default = []
 "#;
 
 const DEFAULT_WORKBENCH_META_TOML: &str = r#"
-[_meta]
+[meta]
 title = "工作台与快捷键"
 subtitle = "保存后自动热重载"
 description = "配置全局键位方案与工作区恢复标签页列表。"
 icon = "settings"
 locked = true
+
+[layout]
+columns = 1
 order = ["keymap_preset", "open_tabs"]
 
-[_meta.fields.keymap_preset]
+[layout.fields.keymap_preset]
 label = "键位方案"
 description = "切换 VS Code 或 IntelliJ IDEA (Winc) 风格快捷键"
 widget = "segmented"
@@ -89,7 +98,7 @@ options = [
 locked = true
 default = "vscode"
 
-[_meta.fields.open_tabs]
+[layout.fields.open_tabs]
 label = "恢复标签页列表"
 description = "打开工作区时自动恢复的标签路径或名称"
 placeholder = "输入标签路径或名称..."
@@ -98,15 +107,18 @@ default = []
 "#;
 
 const DEFAULT_AI_META_TOML: &str = r#"
-[_meta]
+[meta]
 title = "AI 助手配置"
 subtitle = "OpenAI 兼容接口 · 保存后自动热重载"
 description = "配置对话接口地址、API Key、默认模型、推理档位与模型元数据目录。"
 icon = "settings"
 locked = true
+
+[layout]
+columns = 1
 order = ["base_url", "api_key", "model", "reasoning_effort", "max_tokens", "models_dev_url"]
 
-[_meta.fields.base_url]
+[layout.fields.base_url]
 label = "接口地址"
 description = "请求会发往 {base_url}/chat/completions，可指向任意 OpenAI 兼容服务或本地网关"
 placeholder = "https://api.openai.com/v1"
@@ -114,7 +126,7 @@ mono = true
 locked = true
 default = "https://api.openai.com/v1"
 
-[_meta.fields.api_key]
+[layout.fields.api_key]
 label = "API Key"
 description = "仅保存在当前工作区的 ai.toml；本地无鉴权网关可留空"
 widget = "password"
@@ -122,7 +134,7 @@ placeholder = "sk-..."
 locked = true
 default = ""
 
-[_meta.fields.model]
+[layout.fields.model]
 label = "默认模型"
 description = "例如 gpt-4.1-mini、deepseek-chat 或本地模型 ID"
 placeholder = "gpt-4.1-mini"
@@ -130,7 +142,7 @@ mono = true
 locked = true
 default = "gpt-4.1-mini"
 
-[_meta.fields.reasoning_effort]
+[layout.fields.reasoning_effort]
 label = "推理档位"
 description = "留空表示不传，由服务端默认决定"
 widget = "segmented"
@@ -143,7 +155,7 @@ options = [
 locked = true
 default = ""
 
-[_meta.fields.max_tokens]
+[layout.fields.max_tokens]
 label = "最大输出 Tokens"
 description = "0 表示不传；选择模型后可按 models.dev 输出上限自动填写"
 placeholder = "0"
@@ -151,7 +163,7 @@ min = 0
 locked = true
 default = 0
 
-[_meta.fields.models_dev_url]
+[layout.fields.models_dev_url]
 label = "模型元数据目录"
 description = "用于自动匹配上下文/输出上限与推理档位；留空可关闭 models.dev 查询"
 placeholder = "https://models.dev/api.json"
@@ -1086,17 +1098,21 @@ fn serialize_toml_with_meta<T: Serialize>(
     existing_path: Option<&Path>,
 ) -> Result<String, WorkspaceError> {
     let mut table = toml::Table::try_from(value)?;
-    let existing_meta = existing_path
+    let mut existing_doc = existing_path
         .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok())
-        .and_then(|mut old| old.remove("_meta"))
-        .filter(|v| matches!(v, toml::Value::Table(_)));
-    if let Some(meta_val) = existing_meta {
-        table.insert("_meta".to_owned(), meta_val);
-    } else if let Ok(mut meta_doc) = toml::from_str::<toml::Table>(default_meta_toml)
-        && let Some(meta_val) = meta_doc.remove("_meta")
-    {
-        table.insert("_meta".to_owned(), meta_val);
+        .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok());
+    let mut default_doc = toml::from_str::<toml::Table>(default_meta_toml).ok();
+
+    for key in ["meta", "layout"] {
+        let existing_section = existing_doc
+            .as_mut()
+            .and_then(|doc| doc.remove(key))
+            .filter(|v| matches!(v, toml::Value::Table(_)));
+        if let Some(sec_val) = existing_section {
+            table.insert(key.to_owned(), sec_val);
+        } else if let Some(sec_val) = default_doc.as_mut().and_then(|doc| doc.remove(key)) {
+            table.insert(key.to_owned(), sec_val);
+        }
     }
     Ok(toml::to_string_pretty(&table)?)
 }
@@ -1111,16 +1127,24 @@ where
     if path.is_file() {
         let content = fs::read_to_string(path)?;
         let parsed: T = toml::from_str(&content)?;
-        // Backfill built-in `[_meta]` for existing workspaces created before `[_meta]` existed,
+        // Backfill built-in `[meta]` + `[layout]` (and cleanly upgrade legacy `[_meta]` files)
         // without altering any existing user keys or values.
-        if let Ok(mut raw_tbl) = toml::from_str::<toml::Table>(&content)
-            && !matches!(raw_tbl.get("_meta"), Some(toml::Value::Table(_)))
-            && let Ok(mut meta_doc) = toml::from_str::<toml::Table>(default_meta_toml)
-            && let Some(meta_val) = meta_doc.remove("_meta")
-        {
-            raw_tbl.insert("_meta".to_owned(), meta_val);
-            if let Ok(updated) = toml::to_string_pretty(&raw_tbl) {
-                let _ = atomic_write(path, updated.as_bytes());
+        if let Ok(mut raw_tbl) = toml::from_str::<toml::Table>(&content) {
+            let has_legacy = raw_tbl.remove("_meta").is_some();
+            let has_meta = matches!(raw_tbl.get("meta"), Some(toml::Value::Table(_)));
+            let has_layout = matches!(raw_tbl.get("layout"), Some(toml::Value::Table(_)));
+            if (has_legacy || !has_meta || !has_layout)
+                && let Ok(mut default_doc) = toml::from_str::<toml::Table>(default_meta_toml)
+            {
+                if !has_meta && let Some(v) = default_doc.remove("meta") {
+                    raw_tbl.insert("meta".to_owned(), v);
+                }
+                if !has_layout && let Some(v) = default_doc.remove("layout") {
+                    raw_tbl.insert("layout".to_owned(), v);
+                }
+                if let Ok(updated) = toml::to_string_pretty(&raw_tbl) {
+                    let _ = atomic_write(path, updated.as_bytes());
+                }
             }
         }
         Ok(parsed)
@@ -2001,7 +2025,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = Workspace::open(dir.path().to_path_buf()).expect("open");
 
-        // All 4 built-in config TOMLs ship with `[_meta]` by default.
+        // All 4 built-in config TOMLs ship with `[meta]` + `[layout]` by default.
         for path in [
             ws.proxy_config_path(),
             ws.plugins_config_path(),
@@ -2011,38 +2035,51 @@ mod tests {
             let raw = fs::read_to_string(&path).expect("read config toml");
             let parsed: toml::Table = toml::from_str(&raw).expect("parse config toml");
             assert!(
-                matches!(parsed.get("_meta"), Some(toml::Value::Table(_))),
-                "expected [_meta] in {}",
+                matches!(parsed.get("meta"), Some(toml::Value::Table(_))),
+                "expected [meta] in {}",
                 path.display()
             );
+            assert!(
+                matches!(parsed.get("layout"), Some(toml::Value::Table(_))),
+                "expected [layout] in {}",
+                path.display()
+            );
+            assert!(parsed.get("_meta").is_none());
         }
 
-        // Legacy bare proxy.toml without `[_meta]` gets backfilled on reopen without losing values.
+        // Legacy bare proxy.toml (and legacy `[_meta]`) gets upgraded on reopen without losing values.
         fs::write(
             ws.proxy_config_path(),
-            "listen_addr = \"127.0.0.1:9191\"\nintercept_on_start = true\nstrict_upstream_tls = false\n",
+            "listen_addr = \"127.0.0.1:9191\"\nintercept_on_start = true\nstrict_upstream_tls = false\n\n[_meta]\ntitle = \"old\"\n",
         )
-        .expect("write bare proxy.toml");
+        .expect("write legacy proxy.toml");
         let mut reopened = Workspace::open(dir.path().to_path_buf()).expect("reopen");
         assert_eq!(reopened.config.listen_addr, "127.0.0.1:9191");
         assert!(reopened.config.intercept_on_start);
         let backfilled = fs::read_to_string(reopened.proxy_config_path()).expect("read backfilled");
-        assert!(backfilled.contains("[_meta]"));
+        assert!(backfilled.contains("[meta]"));
+        assert!(backfilled.contains("[layout]"));
+        assert!(!backfilled.contains("[_meta]"));
         assert!(backfilled.contains("listen_addr = \"127.0.0.1:9191\""));
 
-        // Customizing `[_meta]` title is preserved when saving data fields, and reset restores defaults.
-        let customized = backfilled.replace("代理与 TLS 配置", "我的定制代理页");
-        fs::write(reopened.proxy_config_path(), customized).expect("write custom meta");
+        // Customizing `[meta]` title and `[layout]` columns is preserved when saving data fields,
+        // and reset restores factory defaults.
+        let customized = backfilled
+            .replace("代理与 TLS 配置", "我的定制代理页")
+            .replace("columns = 1", "columns = 2");
+        fs::write(reopened.proxy_config_path(), customized).expect("write custom meta/layout");
         reopened.config.listen_addr = "127.0.0.1:9292".to_owned();
         reopened.save_proxy_config().expect("save proxy");
         let after_save = fs::read_to_string(reopened.proxy_config_path()).expect("read after save");
         assert!(after_save.contains("我的定制代理页"));
+        assert!(after_save.contains("columns = 2"));
         assert!(after_save.contains("listen_addr = \"127.0.0.1:9292\""));
 
         reopened.reset_proxy_config_file().expect("reset proxy");
         let after_reset =
             fs::read_to_string(reopened.proxy_config_path()).expect("read after reset");
         assert!(after_reset.contains("代理与 TLS 配置"));
+        assert!(after_reset.contains("columns = 1"));
         assert!(after_reset.contains("listen_addr = \"127.0.0.1:8080\""));
     }
 }

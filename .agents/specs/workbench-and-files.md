@@ -10,7 +10,7 @@
 | `.floatsuite/history.flow` | SQLite WAL 流量历史库（自动迁移旧版 `history.db`） | `TabKind::History` | 是 |
 | `.floatsuite/data.db` | SQLite WAL 插件数据与历史记录库（`plugin_kv`、`plugin_records`、`plugin_tables` 及插件注册的自定义 `plugin_*` 业务表，对应 `fs.state` / `fs.records` / `fs.db`；全局数据位于 `<config_dir>/global-data.db`） | `TabKind::Database`（只读 Winc SQLite 预览器） | 是 |
 | `.floatsuite/config` | 工作区配置目录（内含 `proxy.toml` / `plugins.toml` / `workbench.toml` / `ai.toml`） | 可渲染目录：单击直接打开 `TabKind::Settings` 统一可视化设置页（支持分组一键「恢复默认配置」），仅点击左侧小箭头展开查看源码 | 是 |
-| `.floatsuite/config/*.toml` | 代理、插件禁用、工作台键位与 AI 助手配置文件（默认自带 `[_meta]`，含中文文案、`locked = true` 与字段 `default`） | `[_meta]` 驱动的所见即所得 `可视化 \| 源码` 编辑器（带「恢复默认」与保存热加载） | 是（受保护，禁止删除/重命名） |
+| `.floatsuite/config/*.toml` | 代理、插件禁用、工作台键位与 AI 助手配置文件（默认自带 `[meta]` + `[layout]`，含中文文案、`locked = true` 与字段 `default`） | `[meta]` + `[layout]` 驱动的所见即所得 `可视化 \| 源码` 编辑器（带「恢复默认」与保存热加载） | 是（受保护，禁止删除/重命名） |
 | `.floatsuite/plugins` | 工作区插件目录（内含 `*.plugin/` 目录包） | 可渲染目录：单击直接打开 `TabKind::Plugins` 插件管理页，仅点击左侧小箭头展开 | 是（目录受保护） |
 | `.floatsuite/repeater/*.http`（及工作区任意 `.http`） | HTTP 重放请求文件（二进制 Body 自动 `# @body-encoding base64`） | `TabKind::Repeater` | `repeater` 目录受保护，内部 `.http` 可编辑删除 |
 | `.floatsuite/plugins/*.plugin/` | 工作区 QuickJS-NG 目录包插件（入口 `index.js`，可内置资源 via `fs.bundle`） | 可渲染目录：单击直接打开 `TabKind::Plugin` 纯渲染页，仅点击左侧小箭头展开编辑源码 | 否 |
@@ -54,13 +54,14 @@
 - **`.plugin` 渲染与源码双模式**（[plugin_page.rs](../../crates/floatsuite-app/src/views/plugin_page.rs)）：
   - 任意 `.plugin` 文件（以及工作区/全局 `plugins/` 目录下的 `.js` 插件）默认以 **渲染** 模式打开，顶部提供启停开关、刷新/清空会话状态、`渲染 | 源码` 切换与 `保存` 按钮。
   - 导出 `render(ctx)` 的插件异步渲染原生 Winc 声明式组件树并支持 `onEvent` 交互；未导出 `render` 的插件展示内置概览页；编译失败时展示错误诊断卡片与「切换到源码修复」入口；未保存在 `plugins/` 目录的 `.plugin` 提示加载位置并提供「切换到源码查看」。
-- **`.toml` 编辑器与 `[_meta]` 所见即所得表单元数据**（[toml_editor.rs](../../crates/floatsuite-app/src/views/toml_editor.rs)、[toml_meta.rs](../../crates/floatsuite-app/src/views/toml_meta.rs)）：
-  - `.floatsuite/config/{proxy,plugins,workbench,ai}.toml` 默认自带 `[_meta]` 块（老工作区打开时自动无损补全，保存时保留用户对 `[_meta]` 的自定义修改，恢复默认时连同默认 `[_meta]` 一起重置）；点开任意 `.toml` 均走统一的 `[_meta]` 驱动 `可视化 | 源码` 所见即所得渲染（无硬编码分叉）。
-  - 项目内或插件包内的任意 `.toml` 文件同样支持保留顶层 `[_meta]` 块声明页面文案与控件：
-    - 页面级 `[_meta]`：`title`、`subtitle`、`description`、`badge` / `badge_tone`、`icon`、`notice`（字符串或 `{ title, text, tone }`）、`general_title` / `general_description`、`order`、`locked`（整页加锁禁止删除）、`allow_add`（有 `[_meta]` 时默认 `false`）、`allow_delete`（默认 `false`）、`show_keys`（默认 `false`）。
-    - 分组级 `[_meta.sections.<section>]`：`title`、`description`、`order`、`locked`、`collapsible`、`collapsed`、`hidden`。
-    - 字段级 `[_meta.fields.<key>]` / `[_meta.fields."sec.key"]` / `[_meta.fields.<sec>.<key>]`：`label`、`description`、`placeholder`、`widget`（`text` / `password` / `textarea` / `select` / `segmented` / `switch`）、`options`（字符串数组或 `{ value, label }` 数组）、`unit`、`min` / `max`、`rows`、`mono`、`locked`（或 `required`，禁止删除并显示锁定标识）、`default`（声明默认值，非默认时显示单字段「恢复默认」按钮，顶栏同步提供整页「恢复默认」）、`readonly`、`hidden`、`allow_delete`。
-    - `[_meta]` 不作为普通表单区块渲染，保存时原样保留在 TOML 中；不含 `[_meta]` 的普通 `.toml`（如 `.mise.toml`）保持原有通用编辑与“添加配置项”行为。
+- **`.toml` 编辑器与 `[meta]` + `[layout]` 所见即所得表单元数据**（[toml_editor.rs](../../crates/floatsuite-app/src/views/toml_editor.rs)、[toml_meta.rs](../../crates/floatsuite-app/src/views/toml_meta.rs)）：
+  - `.floatsuite/config/{proxy,plugins,workbench,ai}.toml` 默认自带 `[meta]` + `[layout]` 块（老工作区打开时自动无损补全并平滑迁移旧 `[_meta]`，保存时保留用户对 `[meta]`/`[layout]` 的自定义修改，恢复默认时连同默认 `[meta]`/`[layout]` 一起重置）；点开任意 `.toml` 均走统一的 `[meta]` + `[layout]` 驱动 `可视化 | 源码` 所见即所得渲染（无硬编码分叉）。
+  - 项目内或插件包内的任意 `.toml` 文件同样支持顶层 `[meta]` 与 `[layout]` 块（防撞名：仅当块内所有键均属于 FloatSuite 规范键时才作为页面元数据隐藏并驱动渲染，否则保留为普通可编辑数据表）：
+    - 页面信息 `[meta]`：`title`、`subtitle`、`description`、`badge` / `badge_tone`、`icon`、`notice`（字符串或 `{ title, text, tone }`）、`locked`（整页加锁禁止删除）、`allow_add`（有 `[meta]`/`[layout]` 时默认 `false`）、`allow_delete`（默认 `false`）、`show_keys`（默认 `false`）。
+    - 页面排版 `[layout]`：`columns`（`1` 或 `2` 列网格）、`max_width`、`general_title` / `general_description`、`order`。
+    - 分组排版 `[layout.sections.<section>]`：`title`、`description`、`columns`、`order`、`locked`、`collapsible`、`collapsed`、`hidden`。
+    - 字段控件 `[layout.fields.<key>]` / `[layout.fields."sec.key"]` / `[layout.fields.<sec>.<key>]`：`label`、`description`、`placeholder`、`widget`（`text` / `password` / `textarea` / `select` / `segmented` / `switch`）、`options`（字符串数组或 `{ value, label }` 数组）、`unit`、`min` / `max`、`rows`、`mono`、`span` / `full_width`（双列布局下跨整行）、`locked`（或 `required`，禁止删除并显示锁定标识）、`default`（声明默认值，非默认时显示单字段「恢复默认」按钮，顶栏同步提供整页「恢复默认」）、`readonly`、`hidden`、`allow_delete`。
+    - `[meta]` 与 `[layout]` 均不作为普通表单区块渲染，保存时原样保留在 TOML 中；不含规范 `[meta]`/`[layout]` 的普通 `.toml`（如 `.mise.toml`）保持原有通用编辑与“添加配置项”行为。
 - **只读 Winc SQLite 预览器**（[sqlite_viewer.rs](../../crates/floatsuite-app/src/views/sqlite_viewer.rs)、[sqlite_viewer.rs (core)](../../crates/floatsuite-core/src/sqlite_viewer.rs)）：
   - 单击 `.floatsuite/data.db` 或工作区任意 `.db` / `.sqlite` / `.sqlite3` 文件打开 `TabKind::Database` 只读预览标签；所有查询在后台 blocking 线程池执行，强制 `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` 并按单格 `256 KiB` 截断大字段。
   - 左侧展示表与视图清单（含精确行数），右侧顶部提供文件大小/只读标签、`数据 | 结构` 切换、搜索筛选与刷新按钮，数据视图支持分页浏览、选中行查看底部字段详情（自动 Pretty-Print JSON 单元格）以及一键复制单字段值或整行 JSON；结构视图展示列定义与原始 `CREATE TABLE` DDL。

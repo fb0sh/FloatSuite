@@ -14,7 +14,7 @@ use crate::state::{FileTabState, TomlEditMode};
 
 use super::file_editor::{EditorCanvasOutcome, show_code_canvas};
 use super::toml_meta::{
-    FieldMeta, FieldWidget, MetaTone, TOML_META_KEY, TomlMeta, sort_keys_by_order,
+    FieldMeta, FieldWidget, MetaTone, TomlMeta, sort_keys_by_order,
 };
 
 /// Renders a `.toml` file with a slim `可视化 | 源码` header strip and the selected editor mode.
@@ -257,7 +257,11 @@ fn show_toml_visual_form(
 
     ui.scroll().fill().p(20).children(|ui| {
         ui.column().w_fill().center().children(|ui| {
-            ui.column().w_fill().max_w(720).gap(14).children(|ui| {
+            ui.column()
+                .w_fill()
+                .max_w(meta.effective_max_width())
+                .gap(14)
+                .children(|ui| {
                 // 0) Optional `[_meta]` page heading & notice banner
                 if meta.present
                     && (meta.title.is_some()
@@ -305,13 +309,13 @@ fn show_toml_visual_form(
                     }
                 }
 
-                // 1) Top-level scalar/array keys (respecting `[_meta]` ordering, labels,
+                // 1) Top-level scalar/array keys (respecting `[layout]` columns, ordering, labels,
                 //    descriptions, widgets, locks, defaults, and hidden flags)
                 let scalar_keys: Vec<String> = sort_keys_by_order(
                     table
                         .iter()
                         .filter(|(k, v)| {
-                            k.as_str() != TOML_META_KEY
+                            !meta.is_hidden_top_table(k)
                                 && !matches!(v, Value::Table(_))
                                 && !meta.field(k).is_some_and(|f| f.hidden)
                         })
@@ -339,37 +343,27 @@ fn show_toml_visual_form(
                             } else if let Some(gd) = meta.general_description.as_deref() {
                                 ui.text(gd).text_size(11.5).muted();
                             }
-                            for (idx, key) in scalar_keys.iter().enumerate() {
-                                if idx > 0 && meta.present {
-                                    ui.separator();
-                                }
-                                if let Some(val) = table.get_mut(key) {
-                                    let (field_changed, field_delete) = show_generic_field(
-                                        key,
-                                        key,
-                                        val,
-                                        meta,
-                                        meta.field(key),
-                                        &mut file.toml_array_drafts,
-                                        ui,
-                                    );
-                                    if field_changed {
-                                        changed = true;
-                                    }
-                                    if field_delete {
-                                        remove_keys.push(key.clone());
-                                    }
-                                }
+                            if render_field_list_in_columns(
+                                None,
+                                &scalar_keys,
+                                &mut table,
+                                meta,
+                                meta.columns,
+                                &mut file.toml_array_drafts,
+                                &mut remove_keys,
+                                ui,
+                            ) {
+                                changed = true;
                             }
                         });
                 }
 
-                // 2) Nested `[section]` tables rendered as clean Winc section cards (skip `[_meta]`)
+                // 2) Nested `[section]` tables rendered as clean Winc section cards (skip UI `[meta]` / `[layout]`)
                 let table_keys: Vec<String> = sort_keys_by_order(
                     table
                         .iter()
                         .filter(|(k, v)| {
-                            k.as_str() != TOML_META_KEY
+                            !meta.is_hidden_top_table(k)
                                 && matches!(v, Value::Table(_))
                                 && !meta.section(k).is_some_and(|s| s.hidden)
                         })
@@ -570,28 +564,19 @@ fn show_toml_section_card(
                     if is_open {
                         if scalar_keys.is_empty() {
                             ui.text("（空表）").text_size(11.5).muted();
-                        }
-                        for (idx, key) in scalar_keys.iter().enumerate() {
-                            if idx > 0 && meta.present {
-                                ui.separator();
-                            }
-                            if let Some(val) = sub.get_mut(key) {
-                                let full_id = format!("{prefix}.{key}");
-                                let (field_changed, field_delete) = show_generic_field(
-                                    &full_id,
-                                    key,
-                                    val,
-                                    meta,
-                                    meta.field(&full_id),
-                                    array_drafts,
-                                    ui,
-                                );
-                                if field_changed {
-                                    changed = true;
-                                }
-                                if field_delete {
-                                    remove_keys.push(key.clone());
-                                }
+                        } else {
+                            let sec_cols = sec_meta.and_then(|s| s.columns).unwrap_or(meta.columns);
+                            if render_field_list_in_columns(
+                                Some(prefix),
+                                &scalar_keys,
+                                sub,
+                                meta,
+                                sec_cols,
+                                array_drafts,
+                                &mut remove_keys,
+                                ui,
+                            ) {
+                                changed = true;
                             }
                         }
                     }
@@ -625,6 +610,141 @@ fn show_toml_section_card(
     for k in remove_keys {
         sub.remove(&k);
         changed = true;
+    }
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_field_list_in_columns(
+    section_prefix: Option<&str>,
+    keys: &[String],
+    table: &mut toml::Table,
+    meta: &TomlMeta,
+    columns: u32,
+    array_drafts: &mut std::collections::HashMap<String, String>,
+    remove_keys: &mut Vec<String>,
+    ui: &mut Ui<'_>,
+) -> bool {
+    let mut changed = false;
+    if columns < 2 {
+        for (idx, key) in keys.iter().enumerate() {
+            if idx > 0 && meta.present {
+                ui.separator();
+            }
+            let full_id = match section_prefix {
+                Some(prefix) => format!("{prefix}.{key}"),
+                None => key.clone(),
+            };
+            if let Some(val) = table.get_mut(key) {
+                let (field_changed, field_delete) = show_generic_field(
+                    &full_id,
+                    key,
+                    val,
+                    meta,
+                    meta.field(&full_id),
+                    array_drafts,
+                    ui,
+                );
+                if field_changed {
+                    changed = true;
+                }
+                if field_delete {
+                    remove_keys.push(key.clone());
+                }
+            }
+        }
+        return changed;
+    }
+
+    // 2-column grid layout: group compact fields into balanced 2-column rows while letting
+    // explicitly `full_width`/`span = 2` fields, textareas, and arrays span the full row width.
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut pending_pair: Vec<String> = Vec::with_capacity(2);
+    for key in keys {
+        let full_id = match section_prefix {
+            Some(prefix) => format!("{prefix}.{key}"),
+            None => key.clone(),
+        };
+        let fmeta = meta.field(&full_id);
+        let is_wide = fmeta.is_some_and(|f| {
+            f.full_width || f.widget == Some(FieldWidget::Textarea)
+        }) || matches!(table.get(key), Some(Value::Array(_)));
+        if is_wide {
+            if !pending_pair.is_empty() {
+                rows.push(std::mem::take(&mut pending_pair));
+            }
+            rows.push(vec![key.clone()]);
+        } else {
+            pending_pair.push(key.clone());
+            if pending_pair.len() == 2 {
+                rows.push(std::mem::take(&mut pending_pair));
+            }
+        }
+    }
+    if !pending_pair.is_empty() {
+        rows.push(pending_pair);
+    }
+
+    for (row_idx, row_keys) in rows.iter().enumerate() {
+        if row_idx > 0 && meta.present {
+            ui.separator();
+        }
+        if row_keys.len() == 2 {
+            ui.grid_cols(2)
+                .w_fill()
+                .min_w(0)
+                .gap(16)
+                .items_start()
+                .children(|ui| {
+                    for key in row_keys {
+                        let full_id = match section_prefix {
+                            Some(prefix) => format!("{prefix}.{key}"),
+                            None => key.clone(),
+                        };
+                        ui.column().w_fill().min_w(0).children(|ui| {
+                            if let Some(val) = table.get_mut(key) {
+                                let (field_changed, field_delete) = show_generic_field(
+                                    &full_id,
+                                    key,
+                                    val,
+                                    meta,
+                                    meta.field(&full_id),
+                                    array_drafts,
+                                    ui,
+                                );
+                                if field_changed {
+                                    changed = true;
+                                }
+                                if field_delete {
+                                    remove_keys.push(key.clone());
+                                }
+                            }
+                        });
+                    }
+                });
+        } else if let Some(key) = row_keys.first() {
+            let full_id = match section_prefix {
+                Some(prefix) => format!("{prefix}.{key}"),
+                None => key.clone(),
+            };
+            if let Some(val) = table.get_mut(key) {
+                let (field_changed, field_delete) = show_generic_field(
+                    &full_id,
+                    key,
+                    val,
+                    meta,
+                    meta.field(&full_id),
+                    array_drafts,
+                    ui,
+                );
+                if field_changed {
+                    changed = true;
+                }
+                if field_delete {
+                    remove_keys.push(key.clone());
+                }
+            }
+        }
     }
     changed
 }

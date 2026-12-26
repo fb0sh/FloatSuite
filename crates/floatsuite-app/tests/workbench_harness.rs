@@ -3053,7 +3053,8 @@ fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_
         fs::read_to_string(dir.path().join(".floatsuite/config/proxy.toml")).expect("read proxy.toml");
     assert!(saved_proxy.contains("intercept_on_start = true"));
     assert!(saved_proxy.contains("strict_upstream_tls = true"));
-    assert!(saved_proxy.contains("[_meta]"));
+    assert!(saved_proxy.contains("[meta]"));
+    assert!(saved_proxy.contains("[layout]"));
 
     // Switching to Source mode shows the live synchronized TOML + `[_meta]` text.
     h.click(Role::Button, "TOML 源码模式");
@@ -3331,9 +3332,10 @@ fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_a
         Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
-    // Opening a legacy workspace backfills `[_meta]` into ai.toml while preserving all values.
+    // Opening a legacy workspace backfills `[meta]` + `[layout]` into ai.toml while preserving all values.
     let ai_toml_before_preset = fs::read_to_string(&ai_toml_path).expect("read backfilled ai.toml");
-    assert!(ai_toml_before_preset.contains("[_meta]"));
+    assert!(ai_toml_before_preset.contains("[meta]"));
+    assert!(ai_toml_before_preset.contains("[layout]"));
     h.click(Role::Button, "切换 AI 面板");
     h.frame();
     h.click(Role::Button, "打开 AI 配置");
@@ -6256,41 +6258,45 @@ max_retries = 3
 [internal]
 rev = 9
 
-[_meta]
+[meta]
 title = "Shiro 探测配置"
 subtitle = "自定义可视化配置页"
-description = "修改后按保存即可生效，支持密码遮罩、分段选择与折叠分组。"
+description = "修改后按保存即可生效，支持密码遮罩、分段选择、双列排版与折叠分组。"
 badge = "v2.0"
 badge_tone = "success"
 icon = "shield"
-general_title = "核心开关与凭据"
-order = ["enabled", "mode", "api_key", "timeout_ms", "notes", "readonly_id", "target"]
 
-[_meta.notice]
+[meta.notice]
 title = "提示"
 text = "开启主动探测后会向命中站点附加探测 Cookie"
 tone = "warning"
 
-[_meta.sections.target]
+[layout]
+columns = 2
+general_title = "核心开关与凭据"
+order = ["enabled", "mode", "api_key", "timeout_ms", "notes", "readonly_id", "target"]
+
+[layout.sections.target]
 title = "目标范围与重试"
 description = "仅对白名单域名生效"
 collapsible = true
 collapsed = true
 
-[_meta.sections.internal]
+[layout.sections.internal]
 hidden = true
 
-[_meta.fields.enabled]
+[layout.fields.enabled]
 label = "启用主动探测"
 description = "自动对经过代理的 GET 请求注入探测载荷"
 
-[_meta.fields.api_key]
+[layout.fields.api_key]
 label = "告警密钥"
 description = "Webhook 鉴权凭据"
 widget = "password"
 placeholder = "输入 Secret..."
+span = 2
 
-[_meta.fields.mode]
+[layout.fields.mode]
 label = "探测模式"
 widget = "segmented"
 options = [
@@ -6298,29 +6304,29 @@ options = [
   { value = "active", label = "主动探测" },
 ]
 
-[_meta.fields.timeout_ms]
+[layout.fields.timeout_ms]
 label = "超时时间"
 unit = "ms"
 min = 100
 max = 30000
 
-[_meta.fields.notes]
+[layout.fields.notes]
 label = "备注说明"
 widget = "textarea"
 rows = 3
 
-[_meta.fields.secret_internal]
+[layout.fields.secret_internal]
 hidden = true
 
-[_meta.fields.readonly_id]
+[layout.fields.readonly_id]
 label = "节点标识"
 readonly = true
 
-[_meta.fields."target.scope"]
+[layout.fields."target.scope"]
 label = "域名白名单"
 placeholder = "输入域名..."
 
-[_meta.fields.target.max_retries]
+[layout.fields.target.max_retries]
 label = "最大重试次数"
 "#,
     )
@@ -6334,7 +6340,7 @@ label = "最大重试次数"
     h.click(Role::TreeItem, "probe.toml");
     h.frame();
 
-    // 1) Page copy, badge, notice, section headings, and field labels render from `[_meta]`.
+    // 1) Page copy, badge, notice, section headings, and field labels render from `[meta]` + `[layout]`.
     assert!(h.find(Role::Label, "Shiro 探测配置").is_some());
     assert!(h.find(Role::Label, "自定义可视化配置页").is_some());
     assert!(h.find(Role::Label, "核心开关与凭据").is_some());
@@ -6342,8 +6348,9 @@ label = "最大重试次数"
     assert!(h.find(Role::Label, "目标范围与重试").is_some());
     assert!(h.find(Role::Label, "ms").is_some());
 
-    // 2) `[_meta]`, hidden section `[internal]`, hidden field `secret_internal`, and Add Key bar are hidden.
-    assert!(h.find(Role::Label, "[_meta]").is_none());
+    // 2) `[meta]`, `[layout]`, hidden section `[internal]`, hidden field `secret_internal`, and Add Key bar are hidden.
+    assert!(h.find(Role::Label, "[meta]").is_none());
+    assert!(h.find(Role::Label, "[layout]").is_none());
     assert!(h.find(Role::Label, "[internal]").is_none());
     assert!(h.find(Role::TextInput, "TOML secret_internal").is_none());
     assert!(h.find(Role::TextInput, "新增 TOML 键名").is_none());
@@ -6362,7 +6369,7 @@ label = "最大重试次数"
     assert!(h.find(Role::Label, "最大重试次数").is_some());
     assert!(h.find(Role::TextInput, "TOML target.max_retries").is_some());
 
-    // 5) Mutate switch & segmented option, save, and verify disk TOML preserves `[_meta]` & hidden data.
+    // 5) Mutate switch & segmented option, save, and verify disk TOML preserves `[meta]` + `[layout]` & hidden data.
     h.click(Role::Switch, "TOML enabled");
     h.click(Role::RadioButton, "主动探测");
     h.frame();
@@ -6387,12 +6394,21 @@ label = "最大重试次数"
     );
     assert_eq!(
         parsed
-            .get("_meta")
+            .get("meta")
             .and_then(toml::Value::as_table)
             .and_then(|t| t.get("title"))
             .and_then(toml::Value::as_str),
         Some("Shiro 探测配置"),
-        "saving visual edits must preserve the [_meta] block intact"
+        "saving visual edits must preserve the [meta] block intact"
+    );
+    assert_eq!(
+        parsed
+            .get("layout")
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("columns"))
+            .and_then(toml::Value::as_integer),
+        Some(2),
+        "saving visual edits must preserve the [layout] block intact"
     );
 }
 
@@ -6415,24 +6431,24 @@ note = "custom-text"
 [net]
 host = "0.0.0.0"
 
-[_meta]
+[meta]
 title = "锁定与默认测试"
 allow_delete = true
 
-[_meta.sections.net]
+[layout.sections.net]
 title = "网络监听"
 locked = true
 
-[_meta.fields.timeout]
+[layout.fields.timeout]
 label = "请求超时"
 locked = true
 default = 5000
 
-[_meta.fields.note]
+[layout.fields.note]
 label = "备注"
 default = "hello"
 
-[_meta.fields."net.host"]
+[layout.fields."net.host"]
 label = "绑定地址"
 default = "127.0.0.1"
 "#,
@@ -6527,7 +6543,8 @@ default = "127.0.0.1"
             .and_then(toml::Value::as_str),
         Some("127.0.0.1")
     );
-    assert!(parsed.get("_meta").is_some(), "saving must preserve [_meta]");
+    assert!(parsed.get("meta").is_some(), "saving must preserve [meta]");
+    assert!(parsed.get("layout").is_some(), "saving must preserve [layout]");
 }
 
 
