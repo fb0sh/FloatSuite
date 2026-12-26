@@ -81,8 +81,8 @@ impl NativePreviewWebViewHost {
             };
             if obscured
                 || self.init_failed
-                || slot.rect.width < 20.0
-                || slot.rect.height < 20.0
+                || slot.rect.w < 20.0
+                || slot.rect.h < 20.0
                 || ui.window_handle().is_err()
             {
                 self.hide();
@@ -91,8 +91,8 @@ impl NativePreviewWebViewHost {
 
             let x = slot.rect.x.round().max(0.0) as i32;
             let y = slot.rect.y.round().max(0.0) as i32;
-            let w = slot.rect.width.round().max(1.0) as i32;
-            let h = slot.rect.height.round().max(1.0) as i32;
+            let w = slot.rect.w.round().max(1.0) as i32;
+            let h = slot.rect.h.round().max(1.0) as i32;
             let bounds_key = (x, y, w, h);
             let wry_rect = wry::Rect {
                 position: wry::dpi::LogicalPosition::new(x, y).into(),
