@@ -369,6 +369,45 @@ impl HistoryStore {
         let n: i64 = stmt.query_row([], |row| row.get(0))?;
         Ok(usize::try_from(n).unwrap_or(0))
     }
+
+    /// Replaces the deduplicated tags for history row `id`. Returns `Ok(true)` if the row existed.
+    pub fn update_tags(&self, id: i64, tags: &[String]) -> Result<bool, StorageError> {
+        let normalized = normalize_tags(tags.to_vec());
+        let encoded = encode_tags(&normalized);
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare_cached("UPDATE history SET tags = ?1 WHERE id = ?2")?;
+        let changed = stmt.execute(params![encoded, id])?;
+        Ok(changed > 0)
+    }
+
+    /// Appends a single tag to history row `id` (deduplicated). Returns `Ok(true)` if the row existed.
+    pub fn add_tag(&self, id: i64, tag: &str) -> Result<bool, StorageError> {
+        let trimmed = tag.trim();
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut sel = conn.prepare_cached("SELECT tags FROM history WHERE id = ?1")?;
+        let existing: Option<String> = sel.query_row(params![id], |row| row.get(0)).optional()?;
+        let Some(raw) = existing else {
+            return Ok(false);
+        };
+        if trimmed.is_empty() {
+            return Ok(true);
+        }
+        let mut tags = decode_tags(&raw);
+        tags.push(trimmed.to_owned());
+        let normalized = normalize_tags(tags);
+        let encoded = encode_tags(&normalized);
+        let mut upd = conn.prepare_cached("UPDATE history SET tags = ?1 WHERE id = ?2")?;
+        upd.execute(params![encoded, id])?;
+        Ok(true)
+    }
+
+    /// Updates the free-form note attached to history row `id`. Returns `Ok(true)` if the row existed.
+    pub fn update_note(&self, id: i64, note: &str) -> Result<bool, StorageError> {
+        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut stmt = conn.prepare_cached("UPDATE history SET note = ?1 WHERE id = ?2")?;
+        let changed = stmt.execute(params![note, id])?;
+        Ok(changed > 0)
+    }
 }
 
 struct PreparedEntry {
@@ -1517,5 +1556,59 @@ mod tests {
             .expect("search note");
         assert_eq!(by_note.len(), 1);
         assert_eq!(by_note[0].id, inserted.id);
+    }
+
+    #[test]
+    fn update_tags_add_tag_and_update_note_persist_and_deduplicate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HistoryStore::open(&dir.path().join("history.db")).expect("open store");
+        let row = store
+            .insert(sample_entry("GET", "/shiro", 200))
+            .expect("insert");
+
+        assert!(store.add_tag(row.id, "shiro").expect("add_tag 1"));
+        assert!(store.add_tag(row.id, "shiro").expect("add_tag dup"));
+        assert!(store.add_tag(row.id, "vuln").expect("add_tag 2"));
+        let detail = store
+            .get_detail(row.id)
+            .expect("detail")
+            .expect("exists");
+        assert_eq!(detail.summary.tags, vec!["shiro", "vuln"]);
+
+        assert!(
+            store
+                .update_tags(
+                    row.id,
+                    &[
+                        "active".to_string(),
+                        "active".to_string(),
+                        "confirmed".to_string()
+                    ]
+                )
+                .expect("update_tags")
+        );
+        assert!(
+            store
+                .update_note(row.id, "key=kPH+bIxk5D2deZiIxcaaaA==")
+                .expect("update_note")
+        );
+        let detail2 = store
+            .get_detail(row.id)
+            .expect("detail2")
+            .expect("exists2");
+        assert_eq!(detail2.summary.tags, vec!["active", "confirmed"]);
+        assert_eq!(detail2.summary.note, "key=kPH+bIxk5D2deZiIxcaaaA==");
+
+        assert!(!store.add_tag(999_999, "x").expect("missing add_tag"));
+        assert!(
+            !store
+                .update_tags(999_999, &["x".to_string()])
+                .expect("missing update_tags")
+        );
+        assert!(
+            !store
+                .update_note(999_999, "note")
+                .expect("missing update_note")
+        );
     }
 }

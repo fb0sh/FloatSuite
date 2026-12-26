@@ -2088,3 +2088,113 @@ async fn plugin_on_response_modifies_body_attaches_tags_and_skips_unmatched_over
     .await
     .expect("timeout");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_internal_header_bypasses_intercept_and_hooks_and_is_stripped_upstream() {
+    use floatsuite_proxy::{
+        ProxyPluginHook, ProxyRequestDecision, ProxyRequestHookInput, ProxyRequestMeta,
+        ProxyResponseDecision, ProxyResponseHookInput, ProxyResponseMeta,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingHook(Arc<AtomicUsize>);
+    impl ProxyPluginHook for CountingHook {
+        fn has_request_hooks(&self) -> bool {
+            true
+        }
+        fn has_response_hooks(&self) -> bool {
+            true
+        }
+        fn matches_request(&self, _meta: &ProxyRequestMeta) -> bool {
+            true
+        }
+        fn matches_response(&self, _meta: &ProxyResponseMeta) -> bool {
+            true
+        }
+        fn on_request(&self, _input: ProxyRequestHookInput) -> ProxyRequestDecision {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ProxyRequestDecision::Drop
+        }
+        fn on_response(&self, _input: ProxyResponseHookInput) -> ProxyResponseDecision {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ProxyResponseDecision::default()
+        }
+    }
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            let mut reader = BufReader::new(sock);
+            let req = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("read req")
+                .expect("some req");
+            let head_str = String::from_utf8_lossy(&req.0.raw_head).to_ascii_lowercase();
+            assert!(
+                !head_str.contains("x-floatsuite-plugin-internal"),
+                "internal bypass header must be stripped before reaching upstream: {head_str}"
+            );
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPONG")
+                .await
+                .expect("write resp");
+            reader.get_mut().flush().await.expect("flush");
+        });
+
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let (_dir, ca, store) = setup_ca_and_store();
+        let (tx, rx) = unbounded();
+        let proxy = start_proxy(
+            ProxyConfig {
+                listen_addr: "127.0.0.1:0".to_string(),
+                strict_upstream_tls: false,
+                plugin_hook: Some(Arc::new(CountingHook(Arc::clone(&hook_hits)))),
+            },
+            ca,
+            Arc::clone(&store),
+            tx,
+            Arc::new(|| {}),
+        )
+        .await
+        .expect("start proxy");
+        // Enable manual Intercept so a non-internal request would stall forever.
+        proxy.intercept.set_enabled(true);
+
+        let sock = TcpStream::connect(proxy.listen_addr).await.expect("connect");
+        let mut client = BufReader::new(sock);
+        let req = format!(
+            "GET http://127.0.0.1:{port}/internal-probe HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             {}: 1\r\n\
+             Connection: close\r\n\r\n",
+            floatsuite_proxy::server::PLUGIN_INTERNAL_HEADER
+        );
+        client.get_mut().write_all(req.as_bytes()).await.expect("write");
+        client.get_mut().flush().await.expect("flush");
+
+        let resp = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("read resp");
+        assert_eq!(resp.status_code, 200);
+        assert_eq!(resp.body, b"PONG");
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 0);
+
+        server.await.expect("server");
+
+        let mut log = EventLog::new(rx);
+        log.wait_count(1, |ev| matches!(ev, ProxyEvent::HistoryAdded(_)))
+            .await;
+        let rows = store
+            .query_summaries(&HistoryFilter::default(), None)
+            .expect("query");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "/internal-probe");
+
+        proxy.stop().await;
+    })
+    .await
+    .expect("timeout");
+}

@@ -63,6 +63,12 @@ pub enum ProxyEvent {
     InterceptResolved(u64),
 }
 
+/// Internal header attached by FloatSuite plugins when sending active probes via the local
+/// proxy (`proxy: true`). Stripped before forwarding upstream; bypasses manual Intercept and
+/// plugin `onRequest`/`onResponse` hooks to prevent deadlocks and infinite recursion while still
+/// recording traffic in History.
+pub const PLUGIN_INTERNAL_HEADER: &str = "X-FloatSuite-Plugin-Internal";
+
 /// Configuration passed to [`start_proxy`].
 #[derive(Clone)]
 pub struct ProxyConfig {
@@ -459,6 +465,7 @@ where
                 }
             };
 
+        let is_plugin_internal = has_plugin_internal_header(&req_head.raw_head);
         let forward_head = rewrite_request_head_owned(
             req_head.raw_head,
             if !is_tls && is_absolute_http_target(&req_head.parsed.target) {
@@ -548,7 +555,7 @@ where
                 was_chunked,
                 raw_trailers,
             } => {
-                let decision = if ctx.intercept.is_enabled() {
+                let decision = if !is_plugin_internal && ctx.intercept.is_enabled() {
                     let head_text = String::from_utf8_lossy(&forward_head).into_owned();
                     let original_wire =
                         build_request_wire(&forward_head, &body, was_chunked, &raw_trailers);
@@ -645,7 +652,8 @@ where
                 };
 
                 // L0+L1 fast-path plugin `onRequest` hook (runs after Intercept, before upstream send).
-                if let Some(hook) = ctx.plugin_hook.as_ref()
+                if !is_plugin_internal
+                    && let Some(hook) = ctx.plugin_hook.as_ref()
                     && hook.has_request_hooks()
                 {
                     let (req_path, req_query) = split_path_and_query(&eff_target);
@@ -746,14 +754,18 @@ where
                             &mut upstream.reader,
                             client.get_mut(),
                             &method,
-                            Some(ResponseHookCtx {
-                                hook: ctx.plugin_hook.as_ref(),
-                                target: &target,
-                                method: &method,
-                                eff_target: &eff_target,
-                                req_head: &final_head,
-                                req_body: &final_body,
-                            }),
+                            if is_plugin_internal {
+                                None
+                            } else {
+                                Some(ResponseHookCtx {
+                                    hook: ctx.plugin_hook.as_ref(),
+                                    target: &target,
+                                    method: &method,
+                                    eff_target: &eff_target,
+                                    req_head: &final_head,
+                                    req_body: &final_body,
+                                })
+                            },
                         )
                         .await
                         {
@@ -2017,7 +2029,7 @@ fn rewrite_request_head_owned(raw_head: Vec<u8>, new_target: Option<&str>) -> Ve
                 out.extend_from_slice(line);
             }
             wrote_any = true;
-        } else if !is_proxy_connection_header(line) {
+        } else if !is_stripped_proxy_header(line) {
             if wrote_any {
                 out.extend_from_slice(b"\r\n");
             }
@@ -2047,13 +2059,52 @@ fn needs_head_rewrite(raw_head: &[u8]) -> bool {
             }
             None => (raw_head.len(), raw_head.len() + 1),
         };
-        if line_index > 0 && is_proxy_connection_header(&raw_head[pos..line_end]) {
+        if line_index > 0 && is_stripped_proxy_header(&raw_head[pos..line_end]) {
             return true;
         }
         line_index += 1;
         pos = next_pos;
     }
     false
+}
+
+fn has_plugin_internal_header(raw_head: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut line_index = 0usize;
+    while pos <= raw_head.len() {
+        let rel_nl = raw_head[pos..].iter().position(|&b| b == b'\n');
+        let (line_end, next_pos) = match rel_nl {
+            Some(off) => {
+                let end = pos + off;
+                let trimmed = if end > pos && raw_head[end - 1] == b'\r' {
+                    end - 1
+                } else {
+                    end
+                };
+                (trimmed, end + 1)
+            }
+            None => (raw_head.len(), raw_head.len() + 1),
+        };
+        if line_index > 0 && is_plugin_internal_header_line(&raw_head[pos..line_end]) {
+            return true;
+        }
+        line_index += 1;
+        pos = next_pos;
+    }
+    false
+}
+
+fn is_plugin_internal_header_line(line: &[u8]) -> bool {
+    let Some(colon) = line.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    line[..colon]
+        .trim_ascii()
+        .eq_ignore_ascii_case(PLUGIN_INTERNAL_HEADER.as_bytes())
+}
+
+fn is_stripped_proxy_header(line: &[u8]) -> bool {
+    is_proxy_connection_header(line) || is_plugin_internal_header_line(line)
 }
 
 fn write_rewritten_request_line(out: &mut Vec<u8>, line: &[u8], new_target: &str) {

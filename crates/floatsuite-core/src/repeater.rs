@@ -165,6 +165,7 @@ async fn exchange_raw<S>(
     mut stream: S,
     raw_wire_bytes: &[u8],
     method: &str,
+    max_response_bytes: usize,
 ) -> Result<RawHttpResponse, RepeaterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -172,7 +173,7 @@ where
     stream.write_all(raw_wire_bytes).await?;
     stream.flush().await?;
     let mut reader = BufReader::new(stream);
-    Ok(read_raw_response(&mut reader, method, MAX_CAPTURE_BODY_BYTES).await?)
+    Ok(read_raw_response(&mut reader, method, max_response_bytes).await?)
 }
 
 async fn wait_for_cancel(cancel: &mut watch::Receiver<bool>) {
@@ -193,6 +194,32 @@ pub async fn send_raw_request(
     raw_wire_bytes: &[u8],
     method: &str,
     opts: SendOptions,
+    cancel: watch::Receiver<bool>,
+) -> Result<RepeaterOutcome, RepeaterError> {
+    send_raw_request_with_overrides(
+        target,
+        raw_wire_bytes,
+        method,
+        opts,
+        None,
+        None,
+        MAX_CAPTURE_BODY_BYTES,
+        cancel,
+    )
+    .await
+}
+
+/// Sends `raw_wire_bytes` verbatim to `target` with optional TCP connect-host override,
+/// TLS SNI override, and custom response capture cap.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_raw_request_with_overrides(
+    target: &TargetEndpoint,
+    raw_wire_bytes: &[u8],
+    method: &str,
+    opts: SendOptions,
+    connect_host: Option<&str>,
+    sni_override: Option<&str>,
+    max_response_bytes: usize,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<RepeaterOutcome, RepeaterError> {
     if *cancel.borrow() {
@@ -207,12 +234,13 @@ pub async fn send_raw_request(
         return Err(RepeaterError::UnsupportedScheme(target.scheme.clone()));
     };
 
-    let host = strip_ipv6_brackets(&target.host);
+    let tcp_host = strip_ipv6_brackets(connect_host.unwrap_or(&target.host)).to_string();
+    let sni_host = strip_ipv6_brackets(sni_override.unwrap_or(&target.host));
     let server_name = if use_tls {
         Some(
-            ServerName::try_from(host.to_string()).map_err(|source| {
+            ServerName::try_from(sni_host.to_string()).map_err(|source| {
                 RepeaterError::InvalidServerName {
-                    host: target.host.clone(),
+                    host: sni_host.to_string(),
                     source,
                 }
             })?,
@@ -225,7 +253,7 @@ pub async fn send_raw_request(
     let port = target.port;
 
     let send_fut = async move {
-        let tcp = TcpStream::connect((host, port)).await?;
+        let tcp = TcpStream::connect((tcp_host.as_str(), port)).await?;
         let _ = tcp.set_nodelay(true);
 
         if let Some(name) = server_name {
@@ -234,9 +262,9 @@ pub async fn send_raw_request(
                 .connect(name, tcp)
                 .await
                 .map_err(RepeaterError::Tls)?;
-            exchange_raw(tls_stream, raw_wire_bytes, method).await
+            exchange_raw(tls_stream, raw_wire_bytes, method, max_response_bytes).await
         } else {
-            exchange_raw(tcp, raw_wire_bytes, method).await
+            exchange_raw(tcp, raw_wire_bytes, method, max_response_bytes).await
         }
     };
 
@@ -955,5 +983,43 @@ mod tests {
         let err = RepeaterError::Tls(io_err);
         let source = err.source().expect("RepeaterError::Tls must expose #[source]");
         assert_eq!(source.to_string(), "bad cert");
+    }
+
+    #[tokio::test]
+    async fn send_raw_request_with_overrides_respects_connect_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 512];
+            let n = sock.read(&mut buf).await.expect("read");
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            assert!(req.contains("Host: vhost.internal"));
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await
+                .expect("write");
+        });
+
+        let target = TargetEndpoint {
+            scheme: "http".to_string(),
+            host: "vhost.internal".to_string(),
+            port,
+        };
+        let (_tx, rx) = watch::channel(false);
+        let outcome = send_raw_request_with_overrides(
+            &target,
+            b"GET /check HTTP/1.1\r\nHost: vhost.internal\r\nConnection: close\r\n\r\n",
+            "GET",
+            SendOptions::default(),
+            Some("127.0.0.1"),
+            None,
+            MAX_CAPTURE_BODY_BYTES,
+            rx,
+        )
+        .await
+        .expect("override send");
+        assert_eq!(outcome.response.status_code, 200);
+        assert_eq!(outcome.response.body, b"OK");
+        server.await.expect("server join");
     }
 }
