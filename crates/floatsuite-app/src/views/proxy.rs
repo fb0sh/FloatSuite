@@ -1,10 +1,5 @@
-//! Burp-style `stream.proxy` view:
-//! - `Intercept` sub-tab: live bidirectional Request/Response queue, Burp `Action` menu
-//!   (`Do intercept -> Response`, `Don't intercept -> Host / Extension`, `Change request method`),
-//!   editable Target override (`scheme://host:port`), `Raw/Pretty/Hex`, and `Auto Content-Length`.
-//! - `Proxy Settings` sub-tab: live-hot-reloaded Intercept filters, Upstream Proxy (HTTP/SOCKS5/Direct),
-//!   Match & Replace rules, TLS Pass-Through, and Hostname Resolution overrides persisted in
-//!   `~/.floatsuite/config/proxy.toml`.
+//! Burp-style `stream.proxy` Intercept view and reusable `@slot:proxy.*` visual settings
+//! renderers embedded directly inside `~/.floatsuite/config/proxy.toml` (and `设置 -> 代理与 TLS`).
 
 use cpui::{Color, FileDialog, IconName, Tone, Ui};
 use floatsuite_core::http_wire::RequestBody;
@@ -16,7 +11,9 @@ use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 use floatsuite_proxy::{InterceptDirection, InterceptedRequest};
 
 use crate::file_dialog::DialogPurpose;
-use crate::state::{CaExportFormat, FloatSuiteApp, ProxyRequestViewMode, ProxyTabMode};
+use crate::state::{
+    CaExportFormat, FloatSuiteApp, ProxyRequestViewMode, ProxyState, SettingsSection,
+};
 use crate::views::plugin_menu::{
     PluginMenuInvocation, show_plugin_menu_items, textarea_selection_text,
 };
@@ -45,7 +42,7 @@ enum QueueRowAction {
     DropAll,
 }
 
-enum ProxySettingsAction {
+pub(crate) enum ProxySettingsAction {
     RulesMutated,
     AddIncludeHost,
     RemoveIncludeHost(usize),
@@ -68,7 +65,7 @@ enum ProxySettingsAction {
     RemoveHostOverride(usize),
 }
 
-/// Renders the Burp-style `stream.proxy` view (`Intercept` + `Proxy 设置`).
+/// Renders the Burp-style `stream.proxy` Intercept view.
 pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let is_dark = t.is_dark();
@@ -80,6 +77,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut forward_all = false;
     let mut drop_all = false;
     let mut send_to_repeater = false;
+    let mut open_proxy_settings = false;
     let mut export_ca = false;
     let mut copy_proxy_cmd = false;
     let mut config_changed = false;
@@ -153,7 +151,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     };
 
     ui.column().fill().bg(t.background).children(|ui| {
-        // 1) Burp-style top bar: Sub-tab switcher (Intercept | Proxy 设置) + core controls + listener
+        // 1) Burp-style top bar: Intercept toggle, Forward/Drop, Action menu, listener, proxy.toml settings
         ui.row()
             .w_fill()
             .h(38)
@@ -162,199 +160,165 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .items_center()
             .bg(t.background)
             .children(|ui| {
-                // Sub-tab pill: Intercept | Proxy 设置
-                ui.row()
-                    .p(2)
-                    .gap(2)
-                    .rounded(7)
-                    .bg(t.surface)
-                    .border(1.0, t.border)
-                    .items_center()
-                    .children(|ui| {
-                        let intercept_tab_btn = if app.proxy.view_tab == ProxyTabMode::Intercept {
-                            ui.button("Intercept").small().outline()
-                        } else {
-                            ui.button("Intercept").small().ghost()
-                        };
-                        if intercept_tab_btn.aria_label("Proxy Intercept 视图").clicked() {
-                            app.proxy.view_tab = ProxyTabMode::Intercept;
-                        }
-                        let settings_label = if active_rules_count > 0 {
-                            format!("Proxy 设置 ({active_rules_count})")
-                        } else {
-                            "Proxy 设置".to_owned()
-                        };
-                        let settings_tab_btn = if app.proxy.view_tab == ProxyTabMode::Settings {
-                            ui.button(settings_label).small().outline()
-                        } else {
-                            ui.button(settings_label).small().ghost()
-                        };
-                        if settings_tab_btn.aria_label("Proxy 规则设置").clicked() {
-                            app.proxy.view_tab = ProxyTabMode::Settings;
-                        }
-                    });
-
-                if app.proxy.view_tab == ProxyTabMode::Intercept {
-                    crate::views::with_toolbar_controls(ui, |ui| {
-                        ui.row()
-                            .px(6)
-                            .py(2)
-                            .gap(5)
-                            .items_center()
-                            .rounded(6)
-                            .when(app.proxy.intercept_enabled, |r| {
-                                r.bg(t.accent.alpha(if is_dark { 0.24 } else { 0.14 }))
-                            })
-                            .children(|ui| {
-                                if ui
-                                    .switch(
-                                        &mut intercept_on,
-                                        if app.proxy.intercept_enabled {
-                                            "Intercept on"
-                                        } else {
-                                            "Intercept off"
-                                        },
-                                    )
-                                    .aria_label("Proxy Intercept 开关")
-                                    .changed()
-                                {
-                                    toggle_intercept = true;
-                                }
-                            });
-                    });
-
-                    if ui
-                        .button("Forward")
-                        .icon(IconName::ArrowRight)
-                        .small()
-                        .primary()
-                        .disabled(queue_empty)
-                        .clicked()
-                    {
-                        forward_selected = true;
-                    }
-                    if ui
-                        .button("Drop")
-                        .icon(IconName::Close)
-                        .small()
-                        .outline()
-                        .disabled(queue_empty)
-                        .clicked()
-                    {
-                        drop_selected = true;
-                    }
-
-                    // Burp-style Action dropdown menu (Do intercept -> Response, Don't intercept,
-                    // Change request method, Send to AI / Repeater, Copy URL / cURL).
-                    let action_btn = ui
-                        .button("Action")
-                        .icon(IconName::ChevronDown)
-                        .small()
-                        .outline()
-                        .disabled(queue_empty)
-                        .aria_label("Proxy Action 菜单")
-                        .response();
-                    if let Some(sel_id) = selected_id {
-                        ui.dropdown_menu(&action_btn).children(|ui| {
-                            if selected_is_request {
-                                if ui
-                                    .menu_item("Do intercept → 拦截此请求的响应")
-                                    .icon(IconName::ArrowLeft)
-                                    .clicked()
-                                {
-                                    row_action = Some(QueueRowAction::DoInterceptResponse(sel_id));
-                                }
-                                ui.menu_separator();
-                                if ui
-                                    .menu_item("Don't intercept → 此 Host")
-                                    .icon(IconName::EyeOff)
-                                    .clicked()
-                                {
-                                    row_action = Some(QueueRowAction::DontInterceptHost(sel_id));
-                                }
-                                if let Some(ext) = selected_ext.as_deref()
-                                    && ui
-                                        .menu_item(format!("Don't intercept → .{ext} 后缀"))
-                                        .icon(IconName::Filter)
-                                        .clicked()
-                                {
-                                    row_action = Some(QueueRowAction::DontInterceptExt(sel_id));
-                                }
-                                ui.menu_separator();
-                                if ui
-                                    .menu_item("切换请求方法 (GET ↔ POST)")
-                                    .icon(IconName::Refresh)
-                                    .clicked()
-                                {
-                                    row_action = Some(QueueRowAction::ToggleMethod(sel_id));
-                                }
-                                if ui
-                                    .menu_item("发送到 Repeater")
-                                    .icon(IconName::Send)
-                                    .clicked()
-                                {
-                                    row_action = Some(QueueRowAction::SendToRepeater(sel_id));
-                                }
-                                if ui
-                                    .menu_item("复制 URL")
-                                    .icon(IconName::Link)
-                                    .clicked()
-                                {
-                                    row_action = Some(QueueRowAction::CopyUrl(sel_id));
-                                }
-                                if ui
-                                    .menu_item("复制为 cURL")
-                                    .icon(IconName::Copy)
-                                    .clicked()
-                                {
-                                    row_action = Some(QueueRowAction::CopyCurl(sel_id));
-                                }
-                            }
+                crate::views::with_toolbar_controls(ui, |ui| {
+                    ui.row()
+                        .px(6)
+                        .py(2)
+                        .gap(5)
+                        .items_center()
+                        .rounded(6)
+                        .when(app.proxy.intercept_enabled, |r| {
+                            r.bg(t.accent.alpha(if is_dark { 0.24 } else { 0.14 }))
+                        })
+                        .children(|ui| {
                             if ui
-                                .menu_item("发送到 AI 助手")
-                                .icon(IconName::MessageSquare)
-                                .clicked()
+                                .switch(
+                                    &mut intercept_on,
+                                    if app.proxy.intercept_enabled {
+                                        "Intercept on"
+                                    } else {
+                                        "Intercept off"
+                                    },
+                                )
+                                .aria_label("Proxy Intercept 开关")
+                                .changed()
                             {
-                                row_action = Some(QueueRowAction::SendToAi(sel_id));
-                            }
-                            ui.menu_separator();
-                            if ui.menu_item("Forward All").clicked() {
-                                row_action = Some(QueueRowAction::ForwardAll);
-                            }
-                            if ui.menu_item("Drop All").clicked() {
-                                row_action = Some(QueueRowAction::DropAll);
+                                toggle_intercept = true;
                             }
                         });
-                    }
+                });
 
-                    if ui
-                        .button("Forward All")
-                        .small()
-                        .ghost()
-                        .disabled(queue_empty)
-                        .clicked()
-                    {
-                        forward_all = true;
-                    }
-                    if ui
-                        .button("Drop All")
-                        .small()
-                        .ghost()
-                        .disabled(queue_empty)
-                        .clicked()
-                    {
-                        drop_all = true;
-                    }
-                    if ui
-                        .button("发送到 Repeater")
-                        .icon(IconName::Send)
-                        .small()
-                        .ghost()
-                        .disabled(!selected_is_request)
-                        .clicked()
-                    {
-                        send_to_repeater = true;
-                    }
+                if ui
+                    .button("Forward")
+                    .icon(IconName::ArrowRight)
+                    .small()
+                    .primary()
+                    .disabled(queue_empty)
+                    .clicked()
+                {
+                    forward_selected = true;
+                }
+                if ui
+                    .button("Drop")
+                    .icon(IconName::Close)
+                    .small()
+                    .outline()
+                    .disabled(queue_empty)
+                    .clicked()
+                {
+                    drop_selected = true;
+                }
+
+                // Burp-style Action dropdown menu (Do intercept -> Response, Don't intercept,
+                // Change request method, Send to AI / Repeater, Copy URL / cURL).
+                let action_btn = ui
+                    .button("Action")
+                    .icon(IconName::ChevronDown)
+                    .small()
+                    .outline()
+                    .disabled(queue_empty)
+                    .aria_label("Proxy Action 菜单")
+                    .response();
+                if let Some(sel_id) = selected_id {
+                    ui.dropdown_menu(&action_btn).children(|ui| {
+                        if selected_is_request {
+                            if ui
+                                .menu_item("Do intercept → 拦截此请求的响应")
+                                .icon(IconName::ArrowLeft)
+                                .clicked()
+                            {
+                                row_action = Some(QueueRowAction::DoInterceptResponse(sel_id));
+                            }
+                            ui.menu_separator();
+                            if ui
+                                .menu_item("Don't intercept → 此 Host")
+                                .icon(IconName::EyeOff)
+                                .clicked()
+                            {
+                                row_action = Some(QueueRowAction::DontInterceptHost(sel_id));
+                            }
+                            if let Some(ext) = selected_ext.as_deref()
+                                && ui
+                                    .menu_item(format!("Don't intercept → .{ext} 后缀"))
+                                    .icon(IconName::Filter)
+                                    .clicked()
+                            {
+                                row_action = Some(QueueRowAction::DontInterceptExt(sel_id));
+                            }
+                            ui.menu_separator();
+                            if ui
+                                .menu_item("切换请求方法 (GET ↔ POST)")
+                                .icon(IconName::Refresh)
+                                .clicked()
+                            {
+                                row_action = Some(QueueRowAction::ToggleMethod(sel_id));
+                            }
+                            if ui
+                                .menu_item("发送到 Repeater")
+                                .icon(IconName::Send)
+                                .clicked()
+                            {
+                                row_action = Some(QueueRowAction::SendToRepeater(sel_id));
+                            }
+                            if ui
+                                .menu_item("复制 URL")
+                                .icon(IconName::Link)
+                                .clicked()
+                            {
+                                row_action = Some(QueueRowAction::CopyUrl(sel_id));
+                            }
+                            if ui
+                                .menu_item("复制为 cURL")
+                                .icon(IconName::Copy)
+                                .clicked()
+                            {
+                                row_action = Some(QueueRowAction::CopyCurl(sel_id));
+                            }
+                        }
+                        if ui
+                            .menu_item("发送到 AI 助手")
+                            .icon(IconName::MessageSquare)
+                            .clicked()
+                        {
+                            row_action = Some(QueueRowAction::SendToAi(sel_id));
+                        }
+                        ui.menu_separator();
+                        if ui.menu_item("Forward All").clicked() {
+                            row_action = Some(QueueRowAction::ForwardAll);
+                        }
+                        if ui.menu_item("Drop All").clicked() {
+                            row_action = Some(QueueRowAction::DropAll);
+                        }
+                    });
+                }
+
+                if ui
+                    .button("Forward All")
+                    .small()
+                    .ghost()
+                    .disabled(queue_empty)
+                    .clicked()
+                {
+                    forward_all = true;
+                }
+                if ui
+                    .button("Drop All")
+                    .small()
+                    .ghost()
+                    .disabled(queue_empty)
+                    .clicked()
+                {
+                    drop_all = true;
+                }
+                if ui
+                    .button("发送到 Repeater")
+                    .icon(IconName::Send)
+                    .small()
+                    .ghost()
+                    .disabled(!selected_is_request)
+                    .clicked()
+                {
+                    send_to_repeater = true;
                 }
 
                 ui.spacer();
@@ -384,6 +348,23 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     toggle_proxy = true;
                 }
 
+                let settings_btn_label = if active_rules_count > 0 {
+                    format!("代理设置 ({active_rules_count})")
+                } else {
+                    "代理设置".to_owned()
+                };
+                if ui
+                    .button(settings_btn_label)
+                    .icon(IconName::Settings)
+                    .small()
+                    .ghost()
+                    .aria_label("打开代理设置 proxy.toml")
+                    .tooltip("打开 ~/.floatsuite/config/proxy.toml 配置上游代理、拦截过滤与 Match & Replace")
+                    .clicked()
+                {
+                    open_proxy_settings = true;
+                }
+
                 if ui
                     .button("导出 CA 证书")
                     .icon(IconName::Shield)
@@ -406,33 +387,28 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             });
         }
 
-        match app.proxy.view_tab {
-            ProxyTabMode::Settings => {
-                show_proxy_settings_pane(app, ui, &mut settings_action);
-            }
-            ProxyTabMode::Intercept => {
-                // Quick live status strip showing active Burp filters/upstream rules at a glance
-                let mut resp_intercept_val = app.proxy.rules.intercept.intercept_responses;
-                let mut ignore_static_val = app.proxy.rules.intercept.ignore_static_assets;
-                let upstream_active = app
-                    .proxy
-                    .rules
-                    .upstream_proxies
-                    .iter()
-                    .filter(|r| r.enabled && r.kind != UpstreamProxyKind::Direct)
-                    .count();
-                let mr_active = app
-                    .proxy
-                    .rules
-                    .match_replace
-                    .iter()
-                    .filter(|r| r.enabled)
-                    .count();
-                ui.row()
-                    .w_fill()
-                    .h(28)
-                    .px(10)
-                    .gap(10)
+        // Quick live status strip showing active Burp filters/upstream rules at a glance
+        let mut resp_intercept_val = app.proxy.rules.intercept.intercept_responses;
+        let mut ignore_static_val = app.proxy.rules.intercept.ignore_static_assets;
+        let upstream_active = app
+            .proxy
+            .rules
+            .upstream_proxies
+            .iter()
+            .filter(|r| r.enabled && r.kind != UpstreamProxyKind::Direct)
+            .count();
+        let mr_active = app
+            .proxy
+            .rules
+            .match_replace
+            .iter()
+            .filter(|r| r.enabled)
+            .count();
+        ui.row()
+            .w_fill()
+            .h(28)
+            .px(10)
+            .gap(10)
                     .items_center()
                     .bg(table_header_bg)
                     .children(|ui| {
@@ -845,8 +821,6 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         );
                     });
                 app.proxy.queue_split_size = split;
-            }
-        }
     });
 
     // Apply deferred Proxy Settings actions
@@ -928,6 +902,9 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     if send_to_repeater {
         app.send_intercept_to_repeater();
     }
+    if open_proxy_settings {
+        app.open_settings_tab(SettingsSection::Proxy);
+    }
     if export_ca {
         app.pending_ca_export_format = Some(CaExportFormat::Pem);
         app.show_file_dialog(
@@ -946,7 +923,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn apply_proxy_settings_action(app: &mut FloatSuiteApp, act: ProxySettingsAction) {
+pub(crate) fn apply_proxy_settings_action(app: &mut FloatSuiteApp, act: ProxySettingsAction) {
     match act {
         ProxySettingsAction::RulesMutated => {
             app.sync_and_persist_proxy_rules();
@@ -1096,750 +1073,701 @@ fn apply_proxy_settings_action(app: &mut FloatSuiteApp, act: ProxySettingsAction
     }
 }
 
-fn show_proxy_settings_pane(
-    app: &mut FloatSuiteApp,
+/// Renders `@slot:proxy.intercept_rules` inside `~/.floatsuite/config/proxy.toml` (and `设置 -> 代理与 TLS`).
+pub(crate) fn show_proxy_intercept_rules_slot(
+    proxy: &mut ProxyState,
     ui: &mut Ui<'_>,
     action: &mut Option<ProxySettingsAction>,
 ) {
     let t = ui.theme();
-    let mut intercept_responses = app.proxy.rules.intercept.intercept_responses;
-    let mut ignore_static = app.proxy.rules.intercept.ignore_static_assets;
-    let include_hosts = app.proxy.rules.intercept.include_hosts.clone();
-    let exclude_hosts = app.proxy.rules.intercept.exclude_hosts.clone();
-    let exclude_exts = app.proxy.rules.intercept.exclude_extensions.clone();
-    let upstream_rules = app.proxy.rules.upstream_proxies.clone();
-    let mr_rules = app.proxy.rules.match_replace.clone();
-    let tls_passthrough = app.proxy.rules.tls_passthrough.clone();
-    let host_overrides = app.proxy.rules.host_overrides.clone();
+    let mut intercept_responses = proxy.rules.intercept.intercept_responses;
+    let mut ignore_static = proxy.rules.intercept.ignore_static_assets;
+    let include_hosts = proxy.rules.intercept.include_hosts.clone();
+    let exclude_hosts = proxy.rules.intercept.exclude_hosts.clone();
+    let exclude_exts = proxy.rules.intercept.exclude_extensions.clone();
 
-    ui.scroll().fill().bg(t.background).p(16).children(|ui| {
-        ui.column().w_fill().max_w(880).gap(14).children(|ui| {
-            // Card 1: Intercept Rules & Scope
-            ui.column()
-                .w_fill()
-                .p(14)
-                .gap(10)
-                .rounded(8)
-                .bg(t.surface)
-                .border(1.0, t.border)
-                .children(|ui| {
-                    ui.row().w_fill().items_center().children(|ui| {
-                        ui.text("拦截规则（Intercept Rules）").text_sm();
-                        ui.spacer();
-                        ui.text("修改后即时生效并保存至 ~/.floatsuite/config/proxy.toml")
-                            .text_size(11.0)
-                            .muted();
-                    });
-                    ui.row().w_fill().gap(16).items_center().children(|ui| {
-                        if ui
-                            .switch(&mut intercept_responses, "全局拦截响应 (Intercept Responses)")
-                            .aria_label("全局拦截响应开关")
-                            .changed()
-                        {
-                            app.proxy.rules.intercept.intercept_responses = intercept_responses;
-                            *action = Some(ProxySettingsAction::RulesMutated);
-                        }
-                        if ui
-                            .switch(&mut ignore_static, "忽略静态资源 (.png/.css/.woff/...)")
-                            .aria_label("拦截忽略静态资源开关")
-                            .changed()
-                        {
-                            app.proxy.rules.intercept.ignore_static_assets = ignore_static;
-                            *action = Some(ProxySettingsAction::RulesMutated);
-                        }
-                    });
+    ui.column().w_fill().gap(10).children(|ui| {
+        ui.flow().w_fill().gap(16).items_center().children(|ui| {
+            if ui
+                .switch(&mut intercept_responses, "全局拦截响应 (Intercept Responses)")
+                .aria_label("全局拦截响应开关")
+                .changed()
+            {
+                proxy.rules.intercept.intercept_responses = intercept_responses;
+                *action = Some(ProxySettingsAction::RulesMutated);
+            }
+            if ui
+                .switch(&mut ignore_static, "忽略静态资源 (.png/.css/.woff/...)")
+                .aria_label("拦截忽略静态资源开关")
+                .changed()
+            {
+                proxy.rules.intercept.ignore_static_assets = ignore_static;
+                *action = Some(ProxySettingsAction::RulesMutated);
+            }
+        });
 
-                    ui.separator();
+        ui.separator();
 
-                    // Scope whitelist
-                    ui.column().w_fill().gap(6).children(|ui| {
-                        ui.text("仅拦截 Scope 白名单（留空表示拦截所有 Host，支持 *.target.com）")
-                            .text_size(11.5)
-                            .muted();
-                        ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                            for (idx, host) in include_hosts.iter().enumerate() {
-                                ui.key(("inc_host", idx), |ui| {
-                                    ui.row()
-                                        .px(8)
-                                        .py(2)
-                                        .gap(4)
-                                        .rounded(5)
-                                        .bg(t.background)
-                                        .border(1.0, t.border)
-                                        .items_center()
-                                        .children(|ui| {
-                                            ui.text(format_args!("{host}")).text_size(11.5).mono();
-                                            with_chrome_icons(ui, |ui| {
-                                                if ui
-                                                    .button("移除")
-                                                    .icon(IconName::Close)
-                                                    .icon_only()
-                                                    .small()
-                                                    .ghost()
-                                                    .aria_label(format_args!("移除白名单 {host}"))
-                                                    .tooltip("移除")
-                                                    .clicked()
-                                                {
-                                                    *action = Some(
-                                                        ProxySettingsAction::RemoveIncludeHost(idx),
-                                                    );
-                                                }
-                                            });
-                                        });
+        // Scope whitelist
+        ui.column().w_fill().gap(6).children(|ui| {
+            ui.text("仅拦截 Scope 白名单（留空表示拦截所有 Host，支持 *.target.com）")
+                .text_size(11.5)
+                .muted();
+            ui.flow().w_fill().gap(6).items_center().children(|ui| {
+                for (idx, host) in include_hosts.iter().enumerate() {
+                    ui.key(("inc_host", idx), |ui| {
+                        ui.row()
+                            .px(8)
+                            .py(2)
+                            .gap(4)
+                            .rounded(5)
+                            .bg(t.surface)
+                            .border(1.0, t.border)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(format_args!("{host}")).text_size(11.5).mono();
+                                with_chrome_icons(ui, |ui| {
+                                    if ui
+                                        .button("移除")
+                                        .icon(IconName::Close)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label(format_args!("移除白名单 {host}"))
+                                        .tooltip("移除")
+                                        .clicked()
+                                    {
+                                        *action = Some(ProxySettingsAction::RemoveIncludeHost(idx));
+                                    }
                                 });
-                            }
-                            let inp = ui
-                                .text_input(&mut app.proxy.new_include_host)
-                                .placeholder("*.target.com")
-                                .mono()
-                                .small()
-                                .w(180)
-                                .aria_label("新增拦截白名单 Host")
-                                .response();
-                            if inp.submitted()
-                                || ui
-                                    .button("添加")
-                                    .small()
-                                    .outline()
-                                    .aria_label("添加拦截白名单 Host")
-                                    .clicked()
-                            {
-                                *action = Some(ProxySettingsAction::AddIncludeHost);
-                            }
-                        });
-                    });
-
-                    // Exclude hosts
-                    ui.column().w_fill().gap(6).children(|ui| {
-                        ui.text("不拦截 Host 黑名单（Don't Intercept Hosts）")
-                            .text_size(11.5)
-                            .muted();
-                        ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                            for (idx, host) in exclude_hosts.iter().enumerate() {
-                                ui.key(("exc_host", idx), |ui| {
-                                    ui.row()
-                                        .px(8)
-                                        .py(2)
-                                        .gap(4)
-                                        .rounded(5)
-                                        .bg(t.background)
-                                        .border(1.0, t.border)
-                                        .items_center()
-                                        .children(|ui| {
-                                            ui.text(format_args!("{host}")).text_size(11.5).mono();
-                                            with_chrome_icons(ui, |ui| {
-                                                if ui
-                                                    .button("移除")
-                                                    .icon(IconName::Close)
-                                                    .icon_only()
-                                                    .small()
-                                                    .ghost()
-                                                    .aria_label(format_args!("移除黑名单 {host}"))
-                                                    .tooltip("移除")
-                                                    .clicked()
-                                                {
-                                                    *action = Some(
-                                                        ProxySettingsAction::RemoveExcludeHost(idx),
-                                                    );
-                                                }
-                                            });
-                                        });
-                                });
-                            }
-                            let inp = ui
-                                .text_input(&mut app.proxy.new_exclude_host)
-                                .placeholder("*.google.com")
-                                .mono()
-                                .small()
-                                .w(180)
-                                .aria_label("新增不拦截 Host")
-                                .response();
-                            if inp.submitted()
-                                || ui
-                                    .button("添加")
-                                    .small()
-                                    .outline()
-                                    .aria_label("添加不拦截 Host")
-                                    .clicked()
-                            {
-                                *action = Some(ProxySettingsAction::AddExcludeHost);
-                            }
-                        });
-                    });
-
-                    // Exclude extensions
-                    ui.column().w_fill().gap(6).children(|ui| {
-                        ui.text("不拦截文件后缀（如 js, map, svg）")
-                            .text_size(11.5)
-                            .muted();
-                        ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                            for (idx, ext) in exclude_exts.iter().enumerate() {
-                                ui.key(("exc_ext", idx), |ui| {
-                                    ui.row()
-                                        .px(8)
-                                        .py(2)
-                                        .gap(4)
-                                        .rounded(5)
-                                        .bg(t.background)
-                                        .border(1.0, t.border)
-                                        .items_center()
-                                        .children(|ui| {
-                                            ui.text(format_args!(".{ext}")).text_size(11.5).mono();
-                                            with_chrome_icons(ui, |ui| {
-                                                if ui
-                                                    .button("移除")
-                                                    .icon(IconName::Close)
-                                                    .icon_only()
-                                                    .small()
-                                                    .ghost()
-                                                    .aria_label(format_args!("移除不拦截后缀 {ext}"))
-                                                    .tooltip("移除")
-                                                    .clicked()
-                                                {
-                                                    *action = Some(
-                                                        ProxySettingsAction::RemoveExcludeExt(idx),
-                                                    );
-                                                }
-                                            });
-                                        });
-                                });
-                            }
-                            let inp = ui
-                                .text_input(&mut app.proxy.new_exclude_ext)
-                                .placeholder("js")
-                                .mono()
-                                .small()
-                                .w(120)
-                                .aria_label("新增不拦截后缀")
-                                .response();
-                            if inp.submitted()
-                                || ui
-                                    .button("添加")
-                                    .small()
-                                    .outline()
-                                    .aria_label("添加不拦截后缀")
-                                    .clicked()
-                            {
-                                *action = Some(ProxySettingsAction::AddExcludeExt);
-                            }
-                        });
-                    });
-                });
-
-            // Card 2: Upstream Proxy Servers (HTTP / SOCKS5 / Direct)
-            ui.column()
-                .w_fill()
-                .p(14)
-                .gap(10)
-                .rounded(8)
-                .bg(t.surface)
-                .border(1.0, t.border)
-                .children(|ui| {
-                    ui.row().w_fill().items_center().children(|ui| {
-                        ui.text("上游代理（Upstream Proxy · HTTP / SOCKS5）").text_sm();
-                        ui.spacer();
-                        ui.text("按顺序首条命中生效，可配 Direct 放行本机或内网直连")
-                            .text_size(11.0)
-                            .muted();
-                    });
-
-                    if upstream_rules.is_empty() {
-                        ui.text("暂无上游代理规则（当前全部流量直连目标服务器）")
-                            .text_size(11.5)
-                            .muted();
-                    } else {
-                        for (idx, rule) in upstream_rules.iter().enumerate() {
-                            let mut en = rule.enabled;
-                            let target_str = if rule.kind == UpstreamProxyKind::Direct {
-                                "直连 (Direct)".to_owned()
-                            } else if !rule.username.is_empty() {
-                                format!(
-                                    "{}:{} ({}:***)",
-                                    rule.proxy_host, rule.proxy_port, rule.username
-                                )
-                            } else {
-                                format!("{}:{}", rule.proxy_host, rule.proxy_port)
-                            };
-                            ui.key(("upstream_rule", idx), |ui| {
-                                ui.row()
-                                    .w_fill()
-                                    .px(8)
-                                    .py(6)
-                                    .gap(8)
-                                    .rounded(6)
-                                    .bg(t.background)
-                                    .border(1.0, t.border)
-                                    .items_center()
-                                    .children(|ui| {
-                                        if ui
-                                            .switch(&mut en, "")
-                                            .aria_label(format_args!("启停上游规则 {idx}"))
-                                            .changed()
-                                        {
-                                            *action =
-                                                Some(ProxySettingsAction::ToggleUpstream(idx));
-                                        }
-                                        ui.badge(rule.kind.label()).tone(match rule.kind {
-                                            UpstreamProxyKind::Direct => Tone::Neutral,
-                                            UpstreamProxyKind::Http => Tone::Accent,
-                                            UpstreamProxyKind::Socks5 => Tone::Success,
-                                        });
-                                        ui.text(format_args!("目标 {}", rule.destination_host))
-                                            .text_size(12.0)
-                                            .mono();
-                                        ui.text("→").text_size(11.5).muted();
-                                        ui.text(format_args!("{target_str}"))
-                                            .text_size(12.0)
-                                            .mono()
-                                            .muted();
-                                        ui.spacer();
-                                        with_chrome_icons(ui, |ui| {
-                                            if idx > 0
-                                                && ui
-                                                    .button("上移")
-                                                    .icon(IconName::ArrowUp)
-                                                    .icon_only()
-                                                    .small()
-                                                    .ghost()
-                                                    .aria_label(format_args!("上移上游规则 {idx}"))
-                                                    .tooltip("提高优先级")
-                                                    .clicked()
-                                            {
-                                                *action = Some(
-                                                    ProxySettingsAction::MoveUpstreamUp(idx),
-                                                );
-                                            }
-                                            if ui
-                                                .button("删除")
-                                                .icon(IconName::Trash)
-                                                .icon_only()
-                                                .small()
-                                                .ghost()
-                                                .aria_label(format_args!("删除上游规则 {idx}"))
-                                                .tooltip("删除规则")
-                                                .clicked()
-                                            {
-                                                *action =
-                                                    Some(ProxySettingsAction::RemoveUpstream(idx));
-                                            }
-                                        });
-                                    });
                             });
-                        }
-                    }
+                    });
+                }
+                let inp = ui
+                    .text_input(&mut proxy.new_include_host)
+                    .placeholder("*.target.com")
+                    .mono()
+                    .small()
+                    .w(180)
+                    .aria_label("新增拦截白名单 Host")
+                    .response();
+                if inp.submitted()
+                    || ui
+                        .button("添加")
+                        .small()
+                        .outline()
+                        .aria_label("添加拦截白名单 Host")
+                        .clicked()
+                {
+                    *action = Some(ProxySettingsAction::AddIncludeHost);
+                }
+            });
+        });
 
-                    ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text_input(&mut app.proxy.new_upstream_dest)
-                            .placeholder("目标 Host (*)")
-                            .mono()
-                            .small()
-                            .w(120)
-                            .aria_label("上游规则目标 Host");
-                        ui.row().gap(2).items_center().children(|ui| {
-                            for kind in [
-                                UpstreamProxyKind::Http,
-                                UpstreamProxyKind::Socks5,
-                                UpstreamProxyKind::Direct,
-                            ] {
-                                let active = app.proxy.new_upstream_kind == kind;
-                                let btn = if active {
-                                    ui.button(kind.label()).small().outline()
-                                } else {
-                                    ui.button(kind.label()).small().ghost()
-                                };
-                                if btn
-                                    .aria_label(format_args!("上游协议 {}", kind.label()))
+        // Exclude hosts
+        ui.column().w_fill().gap(6).children(|ui| {
+            ui.text("不拦截 Host 黑名单（Don't Intercept Hosts）")
+                .text_size(11.5)
+                .muted();
+            ui.flow().w_fill().gap(6).items_center().children(|ui| {
+                for (idx, host) in exclude_hosts.iter().enumerate() {
+                    ui.key(("exc_host", idx), |ui| {
+                        ui.row()
+                            .px(8)
+                            .py(2)
+                            .gap(4)
+                            .rounded(5)
+                            .bg(t.surface)
+                            .border(1.0, t.border)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(format_args!("{host}")).text_size(11.5).mono();
+                                with_chrome_icons(ui, |ui| {
+                                    if ui
+                                        .button("移除")
+                                        .icon(IconName::Close)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label(format_args!("移除黑名单 {host}"))
+                                        .tooltip("移除")
+                                        .clicked()
+                                    {
+                                        *action = Some(ProxySettingsAction::RemoveExcludeHost(idx));
+                                    }
+                                });
+                            });
+                    });
+                }
+                let inp = ui
+                    .text_input(&mut proxy.new_exclude_host)
+                    .placeholder("*.google.com")
+                    .mono()
+                    .small()
+                    .w(180)
+                    .aria_label("新增不拦截 Host")
+                    .response();
+                if inp.submitted()
+                    || ui
+                        .button("添加")
+                        .small()
+                        .outline()
+                        .aria_label("添加不拦截 Host")
+                        .clicked()
+                {
+                    *action = Some(ProxySettingsAction::AddExcludeHost);
+                }
+            });
+        });
+
+        // Exclude extensions
+        ui.column().w_fill().gap(6).children(|ui| {
+            ui.text("不拦截文件后缀（如 js, map, svg）")
+                .text_size(11.5)
+                .muted();
+            ui.flow().w_fill().gap(6).items_center().children(|ui| {
+                for (idx, ext) in exclude_exts.iter().enumerate() {
+                    ui.key(("exc_ext", idx), |ui| {
+                        ui.row()
+                            .px(8)
+                            .py(2)
+                            .gap(4)
+                            .rounded(5)
+                            .bg(t.surface)
+                            .border(1.0, t.border)
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(format_args!(".{ext}")).text_size(11.5).mono();
+                                with_chrome_icons(ui, |ui| {
+                                    if ui
+                                        .button("移除")
+                                        .icon(IconName::Close)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label(format_args!("移除不拦截后缀 {ext}"))
+                                        .tooltip("移除")
+                                        .clicked()
+                                    {
+                                        *action = Some(ProxySettingsAction::RemoveExcludeExt(idx));
+                                    }
+                                });
+                            });
+                    });
+                }
+                let inp = ui
+                    .text_input(&mut proxy.new_exclude_ext)
+                    .placeholder("js")
+                    .mono()
+                    .small()
+                    .w(120)
+                    .aria_label("新增不拦截后缀")
+                    .response();
+                if inp.submitted()
+                    || ui
+                        .button("添加")
+                        .small()
+                        .outline()
+                        .aria_label("添加不拦截后缀")
+                        .clicked()
+                {
+                    *action = Some(ProxySettingsAction::AddExcludeExt);
+                }
+            });
+        });
+    });
+}
+
+/// Renders `@slot:proxy.upstream_proxies` inside `~/.floatsuite/config/proxy.toml`.
+pub(crate) fn show_proxy_upstream_slot(
+    proxy: &mut ProxyState,
+    ui: &mut Ui<'_>,
+    action: &mut Option<ProxySettingsAction>,
+) {
+    let t = ui.theme();
+    let upstream_rules = proxy.rules.upstream_proxies.clone();
+
+    ui.column().w_fill().gap(10).children(|ui| {
+        ui.text("按顺序首条命中生效，可配 Direct 放行本机或内网直连；修改即时生效无需重启代理。")
+            .text_size(11.5)
+            .muted();
+
+        if upstream_rules.is_empty() {
+            ui.text("暂无上游代理规则（当前全部流量直连目标服务器）")
+                .text_size(11.5)
+                .muted();
+        } else {
+            for (idx, rule) in upstream_rules.iter().enumerate() {
+                let mut en = rule.enabled;
+                let target_str = if rule.kind == UpstreamProxyKind::Direct {
+                    "直连 (Direct)".to_owned()
+                } else if !rule.username.is_empty() {
+                    format!(
+                        "{}:{} ({}:***)",
+                        rule.proxy_host, rule.proxy_port, rule.username
+                    )
+                } else {
+                    format!("{}:{}", rule.proxy_host, rule.proxy_port)
+                };
+                ui.key(("upstream_rule", idx), |ui| {
+                    ui.row()
+                        .w_fill()
+                        .px(8)
+                        .py(6)
+                        .gap(8)
+                        .rounded(6)
+                        .bg(t.surface)
+                        .border(1.0, t.border)
+                        .items_center()
+                        .children(|ui| {
+                            if ui
+                                .switch(&mut en, "")
+                                .aria_label(format_args!("启停上游规则 {idx}"))
+                                .changed()
+                            {
+                                *action = Some(ProxySettingsAction::ToggleUpstream(idx));
+                            }
+                            ui.badge(rule.kind.label()).tone(match rule.kind {
+                                UpstreamProxyKind::Direct => Tone::Neutral,
+                                UpstreamProxyKind::Http => Tone::Accent,
+                                UpstreamProxyKind::Socks5 => Tone::Success,
+                            });
+                            ui.text(format_args!("目标 {}", rule.destination_host))
+                                .text_size(12.0)
+                                .mono();
+                            ui.text("→").text_size(11.5).muted();
+                            ui.text(format_args!("{target_str}"))
+                                .text_size(12.0)
+                                .mono()
+                                .muted();
+                            ui.spacer();
+                            with_chrome_icons(ui, |ui| {
+                                if idx > 0
+                                    && ui
+                                        .button("上移")
+                                        .icon(IconName::ArrowUp)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label(format_args!("上移上游规则 {idx}"))
+                                        .tooltip("提高优先级")
+                                        .clicked()
+                                {
+                                    *action = Some(ProxySettingsAction::MoveUpstreamUp(idx));
+                                }
+                                if ui
+                                    .button("删除")
+                                    .icon(IconName::Trash)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label(format_args!("删除上游规则 {idx}"))
+                                    .tooltip("删除规则")
                                     .clicked()
                                 {
-                                    app.proxy.new_upstream_kind = kind;
-                                    if kind == UpstreamProxyKind::Socks5
-                                        && app.proxy.new_upstream_port == "7890"
-                                    {
-                                        app.proxy.new_upstream_port = "1080".to_owned();
-                                    } else if kind == UpstreamProxyKind::Http
-                                        && app.proxy.new_upstream_port == "1080"
-                                    {
-                                        app.proxy.new_upstream_port = "7890".to_owned();
-                                    }
+                                    *action = Some(ProxySettingsAction::RemoveUpstream(idx));
                                 }
-                            }
-                        });
-                        if app.proxy.new_upstream_kind != UpstreamProxyKind::Direct {
-                            ui.text_input(&mut app.proxy.new_upstream_host)
-                                .placeholder("127.0.0.1")
-                                .mono()
-                                .small()
-                                .w(118)
-                                .aria_label("上游代理主机");
-                            ui.text_input(&mut app.proxy.new_upstream_port)
-                                .placeholder("7890")
-                                .mono()
-                                .small()
-                                .w(68)
-                                .aria_label("上游代理端口");
-                            ui.text_input(&mut app.proxy.new_upstream_user)
-                                .placeholder("用户名(可选)")
-                                .small()
-                                .w(105)
-                                .aria_label("上游代理用户名");
-                            ui.text_input(&mut app.proxy.new_upstream_pass)
-                                .placeholder("密码(可选)")
-                                .password()
-                                .small()
-                                .w(105)
-                                .aria_label("上游代理密码");
-                        }
-                        if ui
-                            .button("添加上游")
-                            .icon(IconName::Plus)
-                            .small()
-                            .primary()
-                            .aria_label("添加上游代理规则")
-                            .clicked()
-                        {
-                            *action = Some(ProxySettingsAction::AddUpstream);
-                        }
-                    });
-                });
-
-            // Card 3: Match & Replace
-            ui.column()
-                .w_fill()
-                .p(14)
-                .gap(10)
-                .rounded(8)
-                .bg(t.surface)
-                .border(1.0, t.border)
-                .children(|ui| {
-                    ui.row().w_fill().items_center().children(|ui| {
-                        ui.text("Match & Replace（自动匹配替换）").text_sm();
-                        ui.spacer();
-                        ui.text("支持 * 通配；Header 规则 Match 留空=新增，Replace 留空=删除")
-                            .text_size(11.0)
-                            .muted();
-                    });
-
-                    // Quick Burp presets
-                    ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text("快捷预设:").text_size(11.5).muted();
-                        if ui.button("+ 移除 CSP").small().ghost().clicked() {
-                            *action = Some(ProxySettingsAction::AddMatchReplacePreset(
-                                MatchReplaceRule {
-                                    enabled: true,
-                                    scope: MatchReplaceScope::ResponseHeader,
-                                    match_pattern: "Content-Security-Policy:*".to_owned(),
-                                    replace: String::new(),
-                                    case_sensitive: false,
-                                    comment: "移除 CSP 响应头".to_owned(),
-                                },
-                            ));
-                        }
-                        if ui.button("+ 移除 X-Frame-Options").small().ghost().clicked() {
-                            *action = Some(ProxySettingsAction::AddMatchReplacePreset(
-                                MatchReplaceRule {
-                                    enabled: true,
-                                    scope: MatchReplaceScope::ResponseHeader,
-                                    match_pattern: "X-Frame-Options:*".to_owned(),
-                                    replace: String::new(),
-                                    case_sensitive: false,
-                                    comment: "允许 iframe 嵌入".to_owned(),
-                                },
-                            ));
-                        }
-                        if ui.button("+ 允许 CORS").small().ghost().clicked() {
-                            *action = Some(ProxySettingsAction::AddMatchReplacePreset(
-                                MatchReplaceRule {
-                                    enabled: true,
-                                    scope: MatchReplaceScope::ResponseHeader,
-                                    match_pattern: String::new(),
-                                    replace: "Access-Control-Allow-Origin: *".to_owned(),
-                                    case_sensitive: false,
-                                    comment: "注入 CORS 头".to_owned(),
-                                },
-                            ));
-                        }
-                        if ui.button("+ 替换 User-Agent").small().ghost().clicked() {
-                            *action = Some(ProxySettingsAction::AddMatchReplacePreset(
-                                MatchReplaceRule {
-                                    enabled: true,
-                                    scope: MatchReplaceScope::RequestHeader,
-                                    match_pattern: "User-Agent:*".to_owned(),
-                                    replace: "User-Agent: Mozilla/5.0 (FloatSuite)".to_owned(),
-                                    case_sensitive: false,
-                                    comment: "统一 User-Agent".to_owned(),
-                                },
-                            ));
-                        }
-                    });
-
-                    if mr_rules.is_empty() {
-                        ui.text("暂无 Match & Replace 规则").text_size(11.5).muted();
-                    } else {
-                        for (idx, rule) in mr_rules.iter().enumerate() {
-                            let mut en = rule.enabled;
-                            let m_disp = if rule.match_pattern.is_empty() {
-                                "(新增 Header)"
-                            } else {
-                                rule.match_pattern.as_str()
-                            };
-                            let r_disp = if rule.replace.is_empty() {
-                                "(删除)"
-                            } else {
-                                rule.replace.as_str()
-                            };
-                            ui.key(("mr_rule", idx), |ui| {
-                                ui.row()
-                                    .w_fill()
-                                    .px(8)
-                                    .py(6)
-                                    .gap(8)
-                                    .rounded(6)
-                                    .bg(t.background)
-                                    .border(1.0, t.border)
-                                    .items_center()
-                                    .children(|ui| {
-                                        if ui
-                                            .switch(&mut en, "")
-                                            .aria_label(format_args!("启停替换规则 {idx}"))
-                                            .changed()
-                                        {
-                                            *action =
-                                                Some(ProxySettingsAction::ToggleMatchReplace(idx));
-                                        }
-                                        ui.badge(rule.scope.label()).tone(Tone::Accent);
-                                        ui.text(format_args!("{m_disp}"))
-                                            .text_size(11.5)
-                                            .mono()
-                                            .truncate();
-                                        ui.text("→").text_size(11.5).muted();
-                                        ui.text(format_args!("{r_disp}"))
-                                            .text_size(11.5)
-                                            .mono()
-                                            .muted()
-                                            .truncate();
-                                        if !rule.comment.is_empty() {
-                                            ui.text(format_args!("({})", rule.comment))
-                                                .text_size(11.0)
-                                                .muted();
-                                        }
-                                        ui.spacer();
-                                        with_chrome_icons(ui, |ui| {
-                                            if ui
-                                                .button("删除")
-                                                .icon(IconName::Trash)
-                                                .icon_only()
-                                                .small()
-                                                .ghost()
-                                                .aria_label(format_args!("删除替换规则 {idx}"))
-                                                .tooltip("删除规则")
-                                                .clicked()
-                                            {
-                                                *action = Some(
-                                                    ProxySettingsAction::RemoveMatchReplace(idx),
-                                                );
-                                            }
-                                        });
-                                    });
                             });
+                        });
+                });
+            }
+        }
+
+        ui.flow().w_fill().gap(6).items_center().children(|ui| {
+            ui.text_input(&mut proxy.new_upstream_dest)
+                .placeholder("目标 Host (*)")
+                .mono()
+                .small()
+                .w(120)
+                .aria_label("上游规则目标 Host");
+            ui.row().gap(2).items_center().children(|ui| {
+                for kind in [
+                    UpstreamProxyKind::Http,
+                    UpstreamProxyKind::Socks5,
+                    UpstreamProxyKind::Direct,
+                ] {
+                    let active = proxy.new_upstream_kind == kind;
+                    let btn = if active {
+                        ui.button(kind.label()).small().outline()
+                    } else {
+                        ui.button(kind.label()).small().ghost()
+                    };
+                    if btn
+                        .aria_label(format_args!("上游协议 {}", kind.label()))
+                        .clicked()
+                    {
+                        proxy.new_upstream_kind = kind;
+                        if kind == UpstreamProxyKind::Socks5 && proxy.new_upstream_port == "7890" {
+                            proxy.new_upstream_port = "1080".to_owned();
+                        } else if kind == UpstreamProxyKind::Http
+                            && proxy.new_upstream_port == "1080"
+                        {
+                            proxy.new_upstream_port = "7890".to_owned();
                         }
                     }
+                }
+            });
+            if proxy.new_upstream_kind != UpstreamProxyKind::Direct {
+                ui.text_input(&mut proxy.new_upstream_host)
+                    .placeholder("127.0.0.1")
+                    .mono()
+                    .small()
+                    .w(118)
+                    .aria_label("上游代理主机");
+                ui.text_input(&mut proxy.new_upstream_port)
+                    .placeholder("7890")
+                    .mono()
+                    .small()
+                    .w(68)
+                    .aria_label("上游代理端口");
+                ui.text_input(&mut proxy.new_upstream_user)
+                    .placeholder("用户名(可选)")
+                    .small()
+                    .w(105)
+                    .aria_label("上游代理用户名");
+                ui.text_input(&mut proxy.new_upstream_pass)
+                    .placeholder("密码(可选)")
+                    .password()
+                    .small()
+                    .w(105)
+                    .aria_label("上游代理密码");
+            }
+            if ui
+                .button("添加上游")
+                .icon(IconName::Plus)
+                .small()
+                .primary()
+                .aria_label("添加上游代理规则")
+                .clicked()
+            {
+                *action = Some(ProxySettingsAction::AddUpstream);
+            }
+        });
+    });
+}
 
-                    ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                        for scope in MatchReplaceScope::ALL {
-                            let active = app.proxy.new_mr_scope == scope;
-                            let btn = if active {
-                                ui.button(scope.label()).small().outline()
-                            } else {
-                                ui.button(scope.label()).small().ghost()
-                            };
-                            if btn.clicked() {
-                                app.proxy.new_mr_scope = scope;
-                            }
-                        }
-                    });
-                    ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text_input(&mut app.proxy.new_mr_match)
-                            .placeholder("Match (如 User-Agent:*，留空=新增)")
-                            .mono()
-                            .small()
-                            .w(240)
-                            .aria_label("Match 匹配规则");
-                        ui.text_input(&mut app.proxy.new_mr_replace)
-                            .placeholder("Replace (留空=删除)")
-                            .mono()
-                            .small()
-                            .w(240)
-                            .aria_label("Replace 替换内容");
-                        ui.text_input(&mut app.proxy.new_mr_comment)
-                            .placeholder("备注")
-                            .small()
-                            .w(120)
-                            .aria_label("替换规则备注");
-                        if ui
-                            .button("添加规则")
-                            .icon(IconName::Plus)
-                            .small()
-                            .primary()
-                            .aria_label("添加 Match & Replace 规则")
-                            .clicked()
-                        {
-                            *action = Some(ProxySettingsAction::AddMatchReplace);
-                        }
-                    });
-                });
+/// Renders `@slot:proxy.match_replace` inside `~/.floatsuite/config/proxy.toml`.
+pub(crate) fn show_proxy_match_replace_slot(
+    proxy: &mut ProxyState,
+    ui: &mut Ui<'_>,
+    action: &mut Option<ProxySettingsAction>,
+) {
+    let t = ui.theme();
+    let mr_rules = proxy.rules.match_replace.clone();
 
-            // Card 4: TLS Pass-Through + Hostname Resolution
-            ui.row().w_fill().gap(12).children(|ui| {
-                // TLS Pass-Through
-                ui.column()
-                    .w_fill()
-                    .p(14)
-                    .gap(8)
-                    .rounded(8)
-                    .bg(t.surface)
-                    .border(1.0, t.border)
-                    .children(|ui| {
-                        ui.text("TLS Pass-Through（SSL Pinning 直接透传）").text_sm();
-                        ui.text("命中域名直接 TCP 透传不做 MITM（支持 *.apple.com 或 host:port）")
-                            .text_size(11.0)
-                            .muted();
-                        ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                            for (idx, pat) in tls_passthrough.iter().enumerate() {
-                                ui.key(("tls_pt", idx), |ui| {
-                                    ui.row()
-                                        .px(8)
-                                        .py(2)
-                                        .gap(4)
-                                        .rounded(5)
-                                        .bg(t.background)
-                                        .border(1.0, t.border)
-                                        .items_center()
-                                        .children(|ui| {
-                                            ui.text(format_args!("{pat}")).text_size(11.5).mono();
-                                            with_chrome_icons(ui, |ui| {
-                                                if ui
-                                                    .button("移除")
-                                                    .icon(IconName::Close)
-                                                    .icon_only()
-                                                    .small()
-                                                    .ghost()
-                                                    .aria_label(format_args!("移除透传 {pat}"))
-                                                    .tooltip("移除")
-                                                    .clicked()
-                                                {
-                                                    *action = Some(
-                                                        ProxySettingsAction::RemoveTlsPassthrough(
-                                                            idx,
-                                                        ),
-                                                    );
-                                                }
-                                            });
-                                        });
-                                });
-                            }
-                            let inp = ui
-                                .text_input(&mut app.proxy.new_tls_passthrough)
-                                .placeholder("*.apple.com")
-                                .mono()
-                                .small()
-                                .w(160)
-                                .aria_label("新增 TLS 透传域名")
-                                .response();
-                            if inp.submitted()
-                                || ui
-                                    .button("添加")
-                                    .small()
-                                    .outline()
-                                    .aria_label("添加 TLS 透传域名")
-                                    .clicked()
-                            {
-                                *action = Some(ProxySettingsAction::AddTlsPassthrough);
-                            }
-                        });
-                    });
+    ui.column().w_fill().gap(10).children(|ui| {
+        ui.text("支持 * 通配；Header 规则 Match 留空=新增 Header，Replace 留空=删除匹配 Header。")
+            .text_size(11.5)
+            .muted();
 
-                // Hostname Resolution (Hosts Overrides)
-                ui.column()
-                    .w_fill()
-                    .p(14)
-                    .gap(8)
-                    .rounded(8)
-                    .bg(t.surface)
-                    .border(1.0, t.border)
-                    .children(|ui| {
-                        ui.text("自定义 Hosts 映射（Hostname Resolution）").text_sm();
-                        ui.text("不修改系统 /etc/hosts，将域名直连解析到指定 IP（保留 TLS SNI）")
-                            .text_size(11.0)
-                            .muted();
-                        for (idx, rule) in host_overrides.iter().enumerate() {
-                            let mut en = rule.enabled;
-                            ui.key(("host_ov", idx), |ui| {
-                                ui.row()
-                                    .w_fill()
-                                    .px(8)
-                                    .py(4)
-                                    .gap(6)
-                                    .rounded(6)
-                                    .bg(t.background)
-                                    .border(1.0, t.border)
-                                    .items_center()
-                                    .children(|ui| {
-                                        if ui
-                                            .switch(&mut en, "")
-                                            .aria_label(format_args!("启停 Host 映射 {idx}"))
-                                            .changed()
-                                        {
-                                            *action =
-                                                Some(ProxySettingsAction::ToggleHostOverride(idx));
-                                        }
-                                        ui.text(format_args!("{} → {}", rule.host, rule.ip))
-                                            .text_size(11.5)
-                                            .mono();
-                                        ui.spacer();
-                                        with_chrome_icons(ui, |ui| {
-                                            if ui
-                                                .button("删除")
-                                                .icon(IconName::Trash)
-                                                .icon_only()
-                                                .small()
-                                                .ghost()
-                                                .aria_label(format_args!("删除 Host 映射 {idx}"))
-                                                .tooltip("删除映射")
-                                                .clicked()
-                                            {
-                                                *action = Some(
-                                                    ProxySettingsAction::RemoveHostOverride(idx),
-                                                );
-                                            }
-                                        });
-                                    });
-                            });
-                        }
-                        ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                            ui.text_input(&mut app.proxy.new_host_override_host)
-                                .placeholder("api.target.com")
-                                .mono()
-                                .small()
-                                .w(140)
-                                .aria_label("映射域名");
-                            ui.text_input(&mut app.proxy.new_host_override_ip)
-                                .placeholder("127.0.0.1")
-                                .mono()
-                                .small()
-                                .w(110)
-                                .aria_label("映射目标 IP");
+        // Quick Burp presets
+        ui.flow().w_fill().gap(6).items_center().children(|ui| {
+            ui.text("快捷预设:").text_size(11.5).muted();
+            if ui.button("+ 移除 CSP").small().ghost().clicked() {
+                *action = Some(ProxySettingsAction::AddMatchReplacePreset(
+                    MatchReplaceRule {
+                        enabled: true,
+                        scope: MatchReplaceScope::ResponseHeader,
+                        match_pattern: "Content-Security-Policy:*".to_owned(),
+                        replace: String::new(),
+                        case_sensitive: false,
+                        comment: "移除 CSP 响应头".to_owned(),
+                    },
+                ));
+            }
+            if ui.button("+ 移除 X-Frame-Options").small().ghost().clicked() {
+                *action = Some(ProxySettingsAction::AddMatchReplacePreset(
+                    MatchReplaceRule {
+                        enabled: true,
+                        scope: MatchReplaceScope::ResponseHeader,
+                        match_pattern: "X-Frame-Options:*".to_owned(),
+                        replace: String::new(),
+                        case_sensitive: false,
+                        comment: "允许 iframe 嵌入".to_owned(),
+                    },
+                ));
+            }
+            if ui.button("+ 允许 CORS").small().ghost().clicked() {
+                *action = Some(ProxySettingsAction::AddMatchReplacePreset(
+                    MatchReplaceRule {
+                        enabled: true,
+                        scope: MatchReplaceScope::ResponseHeader,
+                        match_pattern: String::new(),
+                        replace: "Access-Control-Allow-Origin: *".to_owned(),
+                        case_sensitive: false,
+                        comment: "注入 CORS 头".to_owned(),
+                    },
+                ));
+            }
+            if ui.button("+ 替换 User-Agent").small().ghost().clicked() {
+                *action = Some(ProxySettingsAction::AddMatchReplacePreset(
+                    MatchReplaceRule {
+                        enabled: true,
+                        scope: MatchReplaceScope::RequestHeader,
+                        match_pattern: "User-Agent:*".to_owned(),
+                        replace: "User-Agent: Mozilla/5.0 (FloatSuite)".to_owned(),
+                        case_sensitive: false,
+                        comment: "统一 User-Agent".to_owned(),
+                    },
+                ));
+            }
+        });
+
+        if mr_rules.is_empty() {
+            ui.text("暂无 Match & Replace 规则").text_size(11.5).muted();
+        } else {
+            for (idx, rule) in mr_rules.iter().enumerate() {
+                let mut en = rule.enabled;
+                let m_disp = if rule.match_pattern.is_empty() {
+                    "(新增 Header)"
+                } else {
+                    rule.match_pattern.as_str()
+                };
+                let r_disp = if rule.replace.is_empty() {
+                    "(删除)"
+                } else {
+                    rule.replace.as_str()
+                };
+                ui.key(("mr_rule", idx), |ui| {
+                    ui.row()
+                        .w_fill()
+                        .px(8)
+                        .py(6)
+                        .gap(8)
+                        .rounded(6)
+                        .bg(t.surface)
+                        .border(1.0, t.border)
+                        .items_center()
+                        .children(|ui| {
                             if ui
-                                .button("添加")
+                                .switch(&mut en, "")
+                                .aria_label(format_args!("启停替换规则 {idx}"))
+                                .changed()
+                            {
+                                *action = Some(ProxySettingsAction::ToggleMatchReplace(idx));
+                            }
+                            ui.badge(rule.scope.label()).tone(Tone::Accent);
+                            ui.text(format_args!("{m_disp}"))
+                                .text_size(11.5)
+                                .mono()
+                                .truncate();
+                            ui.text("→").text_size(11.5).muted();
+                            ui.text(format_args!("{r_disp}"))
+                                .text_size(11.5)
+                                .mono()
+                                .muted()
+                                .truncate();
+                            if !rule.comment.is_empty() {
+                                ui.text(format_args!("({})", rule.comment))
+                                    .text_size(11.0)
+                                    .muted();
+                            }
+                            ui.spacer();
+                            with_chrome_icons(ui, |ui| {
+                                if ui
+                                    .button("删除")
+                                    .icon(IconName::Trash)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label(format_args!("删除替换规则 {idx}"))
+                                    .tooltip("删除规则")
+                                    .clicked()
+                                {
+                                    *action = Some(ProxySettingsAction::RemoveMatchReplace(idx));
+                                }
+                            });
+                        });
+                });
+            }
+        }
+
+        ui.flow().w_fill().gap(6).items_center().children(|ui| {
+            for scope in MatchReplaceScope::ALL {
+                let active = proxy.new_mr_scope == scope;
+                let btn = if active {
+                    ui.button(scope.label()).small().outline()
+                } else {
+                    ui.button(scope.label()).small().ghost()
+                };
+                if btn.clicked() {
+                    proxy.new_mr_scope = scope;
+                }
+            }
+        });
+        ui.flow().w_fill().gap(6).items_center().children(|ui| {
+            ui.text_input(&mut proxy.new_mr_match)
+                .placeholder("Match (如 User-Agent:*，留空=新增)")
+                .mono()
+                .small()
+                .w(230)
+                .aria_label("Match 匹配规则");
+            ui.text_input(&mut proxy.new_mr_replace)
+                .placeholder("Replace (留空=删除)")
+                .mono()
+                .small()
+                .w(230)
+                .aria_label("Replace 替换内容");
+            ui.text_input(&mut proxy.new_mr_comment)
+                .placeholder("备注")
+                .small()
+                .w(110)
+                .aria_label("替换规则备注");
+            if ui
+                .button("添加规则")
+                .icon(IconName::Plus)
+                .small()
+                .primary()
+                .aria_label("添加 Match & Replace 规则")
+                .clicked()
+            {
+                *action = Some(ProxySettingsAction::AddMatchReplace);
+            }
+        });
+    });
+}
+
+/// Renders `@slot:proxy.tls_passthrough` inside `~/.floatsuite/config/proxy.toml`.
+pub(crate) fn show_proxy_tls_passthrough_slot(
+    proxy: &mut ProxyState,
+    ui: &mut Ui<'_>,
+    action: &mut Option<ProxySettingsAction>,
+) {
+    let t = ui.theme();
+    let tls_passthrough = proxy.rules.tls_passthrough.clone();
+
+    ui.column().w_fill().gap(6).children(|ui| {
+        ui.text("TLS Pass-Through（SSL Pinning 直接透传，支持 *.apple.com 或 host:port）")
+            .text_size(11.5)
+            .muted();
+        ui.flow().w_fill().gap(6).items_center().children(|ui| {
+            for (idx, pat) in tls_passthrough.iter().enumerate() {
+                ui.key(("tls_pt", idx), |ui| {
+                    ui.row()
+                        .px(8)
+                        .py(2)
+                        .gap(4)
+                        .rounded(5)
+                        .bg(t.surface)
+                        .border(1.0, t.border)
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(format_args!("{pat}")).text_size(11.5).mono();
+                            with_chrome_icons(ui, |ui| {
+                                if ui
+                                    .button("移除")
+                                    .icon(IconName::Close)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label(format_args!("移除透传 {pat}"))
+                                    .tooltip("移除")
+                                    .clicked()
+                                {
+                                    *action = Some(ProxySettingsAction::RemoveTlsPassthrough(idx));
+                                }
+                            });
+                        });
+                });
+            }
+            let inp = ui
+                .text_input(&mut proxy.new_tls_passthrough)
+                .placeholder("*.apple.com")
+                .mono()
+                .small()
+                .w(180)
+                .aria_label("新增 TLS 透传域名")
+                .response();
+            if inp.submitted()
+                || ui
+                    .button("添加")
+                    .small()
+                    .outline()
+                    .aria_label("添加 TLS 透传域名")
+                    .clicked()
+            {
+                *action = Some(ProxySettingsAction::AddTlsPassthrough);
+            }
+        });
+    });
+}
+
+/// Renders `@slot:proxy.host_overrides` inside `~/.floatsuite/config/proxy.toml`.
+pub(crate) fn show_proxy_host_overrides_slot(
+    proxy: &mut ProxyState,
+    ui: &mut Ui<'_>,
+    action: &mut Option<ProxySettingsAction>,
+) {
+    let t = ui.theme();
+    let host_overrides = proxy.rules.host_overrides.clone();
+
+    ui.column().w_fill().gap(8).children(|ui| {
+        ui.text("自定义 Hosts 映射（不修改系统 /etc/hosts，直连指定 IP 并保留 TLS SNI）")
+            .text_size(11.5)
+            .muted();
+        for (idx, rule) in host_overrides.iter().enumerate() {
+            let mut en = rule.enabled;
+            ui.key(("host_ov", idx), |ui| {
+                ui.row()
+                    .w_fill()
+                    .px(8)
+                    .py(5)
+                    .gap(6)
+                    .rounded(6)
+                    .bg(t.surface)
+                    .border(1.0, t.border)
+                    .items_center()
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut en, "")
+                            .aria_label(format_args!("启停 Host 映射 {idx}"))
+                            .changed()
+                        {
+                            *action = Some(ProxySettingsAction::ToggleHostOverride(idx));
+                        }
+                        ui.text(format_args!("{} → {}", rule.host, rule.ip))
+                            .text_size(11.5)
+                            .mono();
+                        ui.spacer();
+                        with_chrome_icons(ui, |ui| {
+                            if ui
+                                .button("删除")
+                                .icon(IconName::Trash)
+                                .icon_only()
                                 .small()
-                                .outline()
-                                .aria_label("添加自定义 Hosts 映射")
+                                .ghost()
+                                .aria_label(format_args!("删除 Host 映射 {idx}"))
+                                .tooltip("删除映射")
                                 .clicked()
                             {
-                                *action = Some(ProxySettingsAction::AddHostOverride);
+                                *action = Some(ProxySettingsAction::RemoveHostOverride(idx));
                             }
                         });
                     });
             });
+        }
+        ui.flow().w_fill().gap(6).items_center().children(|ui| {
+            ui.text_input(&mut proxy.new_host_override_host)
+                .placeholder("api.target.com")
+                .mono()
+                .small()
+                .w(180)
+                .aria_label("映射域名");
+            ui.text_input(&mut proxy.new_host_override_ip)
+                .placeholder("127.0.0.1")
+                .mono()
+                .small()
+                .w(130)
+                .aria_label("映射目标 IP");
+            if ui
+                .button("添加")
+                .small()
+                .outline()
+                .aria_label("添加自定义 Hosts 映射")
+                .clicked()
+            {
+                *action = Some(ProxySettingsAction::AddHostOverride);
+            }
         });
     });
 }

@@ -7159,15 +7159,16 @@ fn burp_proxy_do_intercept_response_action_menu_and_live_settings_rules() {
 
     let ws_dir = tempfile::tempdir().expect("temp ws");
     let mut h = Harness::with(
-        Setup::new().size(1360, 860),
+        Setup::new().size(1360, 1600),
         FloatSuiteApp::new_headless_for_test(Some(ws_dir.path().to_path_buf())),
     );
     h.app.open_proxy_tab();
     h.frame();
 
-    // 1) Switch to `Proxy 设置` sub-tab, add SOCKS5 upstream rule + Match & Replace preset +
-    //    TLS Pass-Through + Host Override, and verify live persistence into `~/.floatsuite/config/proxy.toml`.
-    h.click(Role::Button, "Proxy 规则设置");
+    // 1) Click `代理设置` in stream.proxy -> opens `proxy.toml` inside `设置 -> 代理与 TLS`!
+    //    Configure SOCKS5 upstream rule + Match & Replace preset + TLS Pass-Through + Host Override
+    //    directly in proxy.toml's declarative visual editor and verify live persistence!
+    h.click(Role::Button, "打开代理设置 proxy.toml");
     h.frame();
     h.click(Role::Button, "上游协议 SOCKS5");
     h.click(Role::Button, "添加上游代理规则");
@@ -7196,13 +7197,19 @@ fn burp_proxy_do_intercept_response_action_menu_and_live_settings_rules() {
     assert!(saved_proxy_toml.contains("*.apple.com"));
     assert!(saved_proxy_toml.contains("lab.target.test"));
 
+    // Verify standalone `~/.floatsuite/config/proxy.toml` renders the exact same visual sections!
+    h.app.open_file_tab(h.app.global_dir.proxy_config_path());
+    h.frame();
+    assert!(h.find(Role::Button, "添加上游代理规则").is_some());
+    assert!(h.find(Role::Button, "+ 移除 CSP").is_some());
+
     // Clear the dummy SOCKS5 upstream rule so our live localhost mock test dials directly.
     h.app.proxy.rules.upstream_proxies.clear();
     h.app.sync_and_persist_proxy_rules();
 
-    // 2) Switch back to Intercept, start proxy on ephemeral port, and verify end-to-end
+    // 2) Switch back to stream.proxy, start proxy on ephemeral port, and verify end-to-end
     //    `Action -> Change request method` + `Do intercept -> 拦截此请求的响应`!
-    h.click(Role::Button, "Proxy Intercept 视图");
+    h.app.open_proxy_tab();
     h.frame();
     h.app.proxy.listen_addr_input = "127.0.0.1:0".to_owned();
     h.app.toggle_proxy();

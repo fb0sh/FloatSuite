@@ -14,10 +14,15 @@ use cpui::{Color, FileDialog, IconName, Ui};
 use crate::actions::{Cmd, build_keymap_for, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
 use crate::state::{
-    AiConnectionTestStatus, CaExportFormat, FloatSuiteApp, SettingsSection, ThemeMode,
+    AiConnectionTestStatus, CaExportFormat, FloatSuiteApp, ProxyState, SettingsSection, ThemeMode,
     TomlEditMode, build_theme,
 };
 use crate::views::ai_sidebar::format_token_count;
+use crate::views::proxy::{
+    ProxySettingsAction, apply_proxy_settings_action, show_proxy_host_overrides_slot,
+    show_proxy_intercept_rules_slot, show_proxy_match_replace_slot,
+    show_proxy_tls_passthrough_slot, show_proxy_upstream_slot,
+};
 use crate::views::toml_editor::{
     TomlEditorOutcome, TomlHostBridge, show_toml_editor_with_host, show_toml_visual_canvas,
 };
@@ -50,6 +55,7 @@ struct HostSlotEvents {
     new_theme: Option<ThemeMode>,
     toggle_plugin: Option<String>,
     trust_workspace: bool,
+    proxy_action: Option<ProxySettingsAction>,
     refresh_ai_info: bool,
     save_doc: bool,
     revert_doc: bool,
@@ -97,6 +103,7 @@ fn render_host_slot(
     _label: Option<&str>,
     _description: Option<&str>,
     snap: &HostSlotSnapshot,
+    proxy: &mut ProxyState,
     events: &mut HostSlotEvents,
     ui: &mut Ui<'_>,
 ) {
@@ -220,6 +227,21 @@ fn render_host_slot(
                     .text_size(11.5)
                     .muted();
             }
+        }
+        "proxy.intercept_rules" => {
+            show_proxy_intercept_rules_slot(proxy, ui, &mut events.proxy_action);
+        }
+        "proxy.upstream_proxies" => {
+            show_proxy_upstream_slot(proxy, ui, &mut events.proxy_action);
+        }
+        "proxy.match_replace" => {
+            show_proxy_match_replace_slot(proxy, ui, &mut events.proxy_action);
+        }
+        "proxy.tls_passthrough" => {
+            show_proxy_tls_passthrough_slot(proxy, ui, &mut events.proxy_action);
+        }
+        "proxy.host_overrides" => {
+            show_proxy_host_overrides_slot(proxy, ui, &mut events.proxy_action);
         }
         "proxy.ca_export" => {
             ui.row()
@@ -458,6 +480,9 @@ fn apply_host_outcomes(
     }
     if slot_events.trust_workspace {
         app.trust_current_workspace();
+    }
+    if let Some(proxy_act) = slot_events.proxy_action {
+        apply_proxy_settings_action(app, proxy_act);
     }
 }
 
@@ -723,9 +748,18 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .unwrap_or_default();
                     let ai_models = snap.ai_models.as_slice();
                     let ai_models_loading = snap.ai_models_loading;
+                    let proxy_mut = &mut app.proxy;
                     let mut render_slot =
                         |slot_id: &str, lbl: Option<&str>, desc: Option<&str>, ui: &mut Ui<'_>| {
-                            render_host_slot(slot_id, lbl, desc, &snap, &mut slot_events, ui);
+                            render_host_slot(
+                                slot_id,
+                                lbl,
+                                desc,
+                                &snap,
+                                proxy_mut,
+                                &mut slot_events,
+                                ui,
+                            );
                         };
                     let host = TomlHostBridge {
                         ai_models,
@@ -842,9 +876,10 @@ pub fn show_standalone_config_toml_tab(
     let outcome = if let Some(file) = app.files.get_mut(&file_id) {
         let ai_models = snap.ai_models.as_slice();
         let ai_models_loading = snap.ai_models_loading;
+        let proxy_mut = &mut app.proxy;
         let mut render_slot =
             |slot_id: &str, lbl: Option<&str>, desc: Option<&str>, ui: &mut Ui<'_>| {
-                render_host_slot(slot_id, lbl, desc, &snap, &mut slot_events, ui);
+                render_host_slot(slot_id, lbl, desc, &snap, proxy_mut, &mut slot_events, ui);
             };
         let host = TomlHostBridge {
             ai_models,

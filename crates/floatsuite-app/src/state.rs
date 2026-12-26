@@ -868,18 +868,9 @@ impl TerminalTabState {
     }
 }
 
-/// Sub-tab inside the Burp-style `stream.proxy` view.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ProxyTabMode {
-    #[default]
-    Intercept,
-    Settings,
-}
-
 /// State for the Proxy view.
 #[derive(Debug, Clone)]
 pub struct ProxyState {
-    pub view_tab: ProxyTabMode,
     pub running: bool,
     pub bound_addr: Option<String>,
     pub listen_addr_input: String,
@@ -986,7 +977,6 @@ impl Default for ProxyState {
             "export http_proxy=http://{default_addr} https_proxy=http://{default_addr} HTTP_PROXY=http://{default_addr} HTTPS_PROXY=http://{default_addr}"
         );
         Self {
-            view_tab: ProxyTabMode::Intercept,
             running: false,
             bound_addr: None,
             listen_addr_input: default_addr.clone(),

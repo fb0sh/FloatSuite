@@ -26,18 +26,37 @@ const DEFAULT_PROXY_META_TOML: &str = r#"
 [meta]
 title = "代理与 TLS"
 subtitle = "保存后自动热重载"
-description = "配置本地代理监听地址、启动拦截策略与上游 TLS 证书校验。"
+description = "配置本地代理监听、拦截过滤规则、上游代理（HTTP/SOCKS5）、Match & Replace、TLS 透传与自定义 Hosts。"
 icon = "shield"
 locked = true
 auto_save = true
 
 [layout]
 columns = 1
-group_order = ["proxy", "ca"]
+group_order = ["proxy", "intercept_rules", "upstream", "match_replace", "network", "ca"]
+
+[layout.sections.rules]
+hidden = true
 
 [layout.groups.proxy]
-title = "监听与拦截"
+title = "监听与基础策略"
 items = ["listen_addr", "intercept_on_start", "strict_upstream_tls"]
+
+[layout.groups.intercept_rules]
+title = "拦截规则（Intercept Rules）"
+items = ["@slot:proxy.intercept_rules"]
+
+[layout.groups.upstream]
+title = "上游代理（Upstream Proxy · HTTP / SOCKS5）"
+items = ["@slot:proxy.upstream_proxies"]
+
+[layout.groups.match_replace]
+title = "Match & Replace（自动匹配替换）"
+items = ["@slot:proxy.match_replace"]
+
+[layout.groups.network]
+title = "TLS Pass-Through 与自定义 Hosts"
+items = ["@slot:proxy.tls_passthrough", "@slot:proxy.host_overrides"]
 
 [layout.groups.ca]
 title = "根证书"
@@ -1717,15 +1736,34 @@ where
                             "代理与 TLS 配置" | "AI 助手配置" | "插件启用控制" | "工作台与快捷键"
                         )
                     });
-            if (has_legacy || !has_meta || !has_layout || is_pre_groups_builtin)
+            // Also upgrade earlier built-in proxy.toml files that only had `proxy` + `ca` groups
+            // so the new Burp-style proxy rule groups appear automatically without losing values.
+            let is_pre_burp_proxy_builtin = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == PROXY_CONFIG_FILENAME)
+                && raw_tbl
+                    .get("meta")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|m| m.get("title"))
+                    .and_then(toml::Value::as_str)
+                    == Some("代理与 TLS")
+                && !raw_tbl
+                    .get("layout")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|l| l.get("groups"))
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|g| g.contains_key("upstream"));
+            let needs_builtin_upgrade = is_pre_groups_builtin || is_pre_burp_proxy_builtin;
+            if (has_legacy || !has_meta || !has_layout || needs_builtin_upgrade)
                 && let Ok(mut default_doc) = toml::from_str::<toml::Table>(default_meta_toml)
             {
-                if (!has_meta || is_pre_groups_builtin)
+                if (!has_meta || needs_builtin_upgrade)
                     && let Some(v) = default_doc.remove("meta")
                 {
                     raw_tbl.insert("meta".to_owned(), v);
                 }
-                if (!has_layout || is_pre_groups_builtin)
+                if (!has_layout || needs_builtin_upgrade)
                     && let Some(v) = default_doc.remove("layout")
                 {
                     raw_tbl.insert("layout".to_owned(), v);
