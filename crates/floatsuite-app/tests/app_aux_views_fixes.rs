@@ -536,7 +536,15 @@ export function render() {
             .any(|l| l.message.contains("LIVE_RENDER_LOG_MARKER")),
         "plugins.rs must refresh live logs cleanly when rendering"
     );
-    assert!(h.find(Role::Label, "LIVE_RENDER_LOG_MARKER").is_some());
+    // `render(ctx)` may legitimately run more than once under load (e.g. a background page
+    // refresh racing the Plugins tab render), emitting the marker log line multiple times;
+    // `find` panics on duplicates, so accept one or more rendered log rows.
+    assert!(
+        h.all(Role::Label)
+            .iter()
+            .any(|el| el.name() == Some("LIVE_RENDER_LOG_MARKER")),
+        "live log console must render LIVE_RENDER_LOG_MARKER"
+    );
 
     // Cleanup linked path
     let _ = fs::remove_file(&linked_path);

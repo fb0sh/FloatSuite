@@ -2159,12 +2159,13 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 4. `export function render(ctx)`（可选，声明式 Winc 插件页，上限 1000 节点 / 12 层深度 / 单表 200 行）：
    - `ctx = { workspace: { name } | null, plugin: { id, name, version, description, enabled, hits, avgUs, lastError }, values, logs: [{ timestampMs, level, message }], tasks: [{ id, name, title, status, progress, total, message, createdAtMs, startedAtMs, finishedAtMs, error, result }] }`（可直接用 `ctx.tasks` 渲染实时进度条与取消按钮），返回 `{ title?, subtitle?, layout?: "centered"|"full"（默认 centered 980px 居中；`full` 铺满整个工作台标签页，适合分栏/主从表+报文详情）, padding?, body: [Node...] }`。
    - **布局节点**：`column`（`gap?, children`）、`row`（`gap?, justify?: "start"|"between"|"end", children`）、`grid`（`cols: 1..4, gap?, children`）、`split`（`id?, direction?: "horizontal"|"vertical", size?, min?, max?, first: [Node], second: [Node]`，可拖拽分栏！）、`tabs`（`id, active?, event?, items: [{ id, label, badge?, children }]`）、`scroll`（`height?, children`，局部滚动区）、`box`（`id?, direction?: "column"|"row", gap?, padding?, bordered?, surface?, fill?, minHeight?, maxHeight?, children, contextMenu?, context?`）、`collapse`（`id, title, subtitle?, defaultOpen?, children`）、`card`（`title?, subtitle?, children, contextMenu?, context?`）、`divider`。
-   - **内容与专业组件**：`heading`（`text, level?: 1..3`）、`text`（`text, muted?, mono?, tone?`）、`badge`（`text, tone?`）、`tags`（`items: [{ text, tone? }]`）、`stat`（`label, value, hint?, tone?`）、`progress`（`value: 0..100, label?, hint?, tone?`）、`alert`（`title?, text, tone?`）、`code`（`code, lang?, title?, copyable?, contextMenu?, context?`）、`httpView`（`id?, title?, raw?, method?, path?, status?, headers?, body?, mode?: "raw"|"pretty"|"headers", maxHeight?, contextMenu?, context?`，内置 Raw/Pretty/Headers 切换的原生 HTTP 报文检视器！）、`markdown`（`content`）、`kv`（`items: [{ key, value, mono?, copyable? }]`）、`table`（`id?, columns: [{ key, title, width?, mono? }], rows: [{ id?, cells, tone?, payload?, action?: { id, label, payload?, variant? }, contextMenu?, context? }], emptyText?, selectedId?, selectEvent?, maxHeight?`；支持点击选中行触发 `onEvent(selectEvent, { id, row, payload })`；注意 `rows[].id` 须为字符串如 `String(r.id)`，`rows[].cells` 须为 `{ [colKey]: "字符串" }` 对象而非数组）、`empty`（`title, subtitle?`）。
-   - **交互控件**：`button`（`id, label, variant?, payload?, disabled?`）、`input`（`id, label?, value?, placeholder?, multiline?: 行数, mono?, submitEvent?`）、`switch`（`id, label, checked?, event?`）、`select`（`id, label?, value?, options: [{ value, label }], event?`）、`segmented`（`id, value?, options: [{ value, label }], event?`）。
+   - **内容与专业组件**：`heading`（`text, level?: 1..3`）、`text`（`text, muted?, mono?, tone?`）、`badge`（`text, tone?`）、`tags`（`items: [{ text, tone? }]`）、`stat`（`label, value, hint?, tone?`）、`progress`（`value: 0..100, label?, hint?, tone?`）、`alert`（`title?, text, tone?`）、`code`（`code, lang?, title?, copyable?, contextMenu?, context?`）、`httpView`（`id?, title?, raw?, method?, path?, status?, headers?, body?, mode?: "raw"|"pretty"|"headers", maxHeight?, contextMenu?, context?`，内置 Raw/Pretty/Headers 切换的原生 HTTP 报文检视器！）、`markdown`（`content`）、`kv`（`items: [{ key, value, mono?, copyable? }]`）、`table`（`id?, columns: [{ key, title, width?, mono? }], rows: [{ id?, cells, tone?, payload?, action?: { id, label, payload?, variant? }, contextMenu?, context? }], emptyText?, selectedId?, selectEvent?, maxHeight?`；支持点击选中行触发 `onEvent(selectEvent, { id, row, payload })`；注意 `rows[].id` 须为字符串如 `String(r.id)`，`rows[].cells` 须为 `{ [colKey]: "字符串" }` 对象而非数组）、`empty`（`title, subtitle?`）、`taskList`（`title?, emptyText?, showFinished?: true, maxItems?: 20`，零样板自动渲染本插件后台任务进度/取消/清理已完成）。SDK v2 宽容解析：`rows[].id`、`cells` 值、`stat.value`、`kv[].value` 传数字/布尔亦自动转字符串；`rows[].actions?: [{ id, label, variant?, payload?, confirm? }]` 支持单行多个内联按钮。
+   - **交互控件**：`button`（`id, label, variant?, payload?, disabled?, confirm?: "确认文案"`（点击先弹内联确认浮层））、`input`（`id, label?, value?, placeholder?, multiline?: 行数, mono?, submitEvent?, changeEvent?`（输入变化实时派发 `onEvent(changeEvent, { id, value })`））、`switch`（`id, label, checked?, event?`）、`select`（`id, label?, value?, options: [{ value, label }], event?`）、`segmented`（`id, value?, options: [{ value, label }], event?`）。
    - **页内右键菜单与跨模块上下文**：表格行及 `card`/`box`/`code`/`httpView` 均支持：
      - `contextMenu: [{ id, label, payload?, danger?, disabled?, separatorBefore?, children?: [...] }]`（支持多级子菜单，点击触发 `onEvent(item.id, item.payload, ctx)`）；
      - `context: { request?: { scheme?, host?, port?, method?, path?, query?, headers?, body?, name? }, response?: { status?, reason?, headers?, body? }, text?, host?, url?, label? }`——只要挂上 `context`，右键该行/区域就会**自动提供**「发送到 Repeater / AI 助手 / 终端 / History 筛选 / 复制 cURL」以及**其他已安装插件的右键动作**！
    - `tone`: `"default" | "neutral" | "accent" | "info" | "success" | "warning" | "danger"`；`variant`: `"primary" | "outline" | "ghost" | "danger"`。
+   - **推荐 `floatsuite.ui.*` DSL 构建器**（替代手写节点 JSON）：`const ui = floatsuite.ui;` → `ui.page({ title, layout, body })`、`ui.row` / `ui.col` / `ui.grid(cols, children)` / `ui.split(first, second)` / `ui.card(title, children)` / `ui.stat(label, value)` / `ui.table(columns, rows, opts?)` / `ui.httpView(reqOrRes)` / `ui.button(id, label, { variant?, confirm? })` / `ui.input(id, opts?)` / `ui.select` / `ui.segmented` / `ui.switch` / `ui.taskList(opts?)` / `ui.text` / `ui.alert` / `ui.code` / `ui.kv` / `ui.markdown` 等，`ui.refresh()` 主动刷新本插件页。
 5. `export function onEvent(eventId, payload, ctx)`（可选，响应页面交互与右键菜单并自动重调 `render(ctx)`）：
    - 事件约定：`button` / `contextMenu` 触发 `eventId = id, payload = payload`；表格行点击触发 `eventId = selectEvent, payload = { id, row, payload }`；表格行 `action` 触发 `eventId = action.id, payload = action.payload`；`tabs` 切换触发 `eventId = event, payload = { id, value }`；单行 `input` 回车触发 `eventId = submitEvent, payload = { id, value }`；`switch` 触发 `eventId = event || id, payload = { id, value: boolean }`；`select`/`segmented` 触发 `eventId = event || id, payload = { id, value: string }`；所有控件值同步在 `ctx.values[id]`。
    - 返回跨模块动作对象：`{ notify?, copy?, openRepeater?, saveFile?, sendToAi?: { prompt?, context?, contextLabel?, autoSend? }, sendToTerminal?: { command, run?, newTab? }, openHistory?: { search?, method?, statusClass? }, openFile?: { relativePath }, openDatabase?: { table? }, openPlugin?: { pluginId, eventId?, payload? }, setValues?: { [id]: any } }`（`onAction` 同样支持上述全部跨模块动作，另额外支持 `replaceRepeater`/`replaceProxy`）。
@@ -2173,6 +2174,13 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 
 ## 原生 API `globalThis.floatsuite`（全部归口当前工作区项目级）
 ### 0. 主动网络、后台任务、本机命令/文件与工作台联动（非 `render()` 钩子均可调用）
+- **Plugin SDK v2 HTTP 黄金路径（编写探测/扫描插件时优先采用）**：
+  - 扫描探测优先用不抛错的 `floatsuite.http.tryGet(url, { params?, cookies?, auth?: { bearer } | { username, password }, proxy: "direct", timeoutMs?, retries? })` / `tryPost` / `tryRequest` / `tryRaw`（失败返回 `{ ok: false, status: 0, error }`）；响应对象附带 `res.header(name)`、`res.json(fallback?)`、`res.text()`、`res.cookies`、`res.contentType`、`res.title`、`res.raw`、`res.truncated`。
+  - 会话场景用 `const api = floatsuite.http.client({ baseUrl, headers?, proxy?, timeoutMs?, followRedirects?: true })`：自动 Cookie Jar（跨 302 捕获 `Set-Cookie`，`api.jar.{get,set,delete,clear,toHeader}`），提供 `api.get/post/tryGet/tryPost/batch/extend`。
+  - 一键重放篡改：`floatsuite.http.replay(req | historyId, { headers?: { X: null 即删除 }, params?, body?, throwOnError? })`；`floatsuite.http.parseRaw` / `buildRaw` / `toCurl`；`batch` 支持 `defaults`、`onProgress`、`task`（自动上报进度）。
+  - `proxy` 语义：`undefined`/`"upstream"` 遵循 `proxy.toml` 上游规则；`"direct"`/`false` 强制直连；`"self"`/`true` 走 FloatSuite 本机代理；`"http://[user:pass@]host:port"` / `"socks5://[user:pass@]host:port"` 走指定外部代理。
+  - 钩子完整支持 `export async function onTask/onEvent/onAction(...)` + `await fetch(url, init?)`；空闲读截断 `readIdleTimeoutMs`（默认 2000ms）防止 keep-alive 卡死。**禁止用 `floatsuite.net.tcpSend` 手拼 HTTP**，`net.*` 仅用于非 HTTP 原始协议。
+  - Hook 便捷方法：`req.header(name)` / `req.json()` / `req.params` / `req.cookies` / `req.replay(overrides?)` / `req.openInRepeater()` / `req.toCurl()`；`res.header` / `res.json` / `res.cookies`；`ctx.notify` / `ctx.copy` / `ctx.setBadge` / `ctx.openRepeater` / `ctx.sendToTerminal`。
 - **主动 HTTP/HTTPS 发包 (`floatsuite.http` + 全局 `fetch(url, init?)`)**：
   - `floatsuite.http.request(opts)` 及快捷方法 `get(url, opts?)` / `post(url, body?, opts?)` / `put` / `patch` / `delete` / `head` / `options`：
     - `opts = { url | { scheme, host, port, path, query }, method?, headers?, body?, json?, timeoutMs?: 10000, followRedirects?: false, maxRedirects?: 5, insecure?: true, sni?, connectHost?, autoContentLength?: true, recordToHistory?: false, historyTags?, proxy?: string | true, decompress?: true, maxResponseBytes? }`；
@@ -2199,7 +2207,7 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 ### 1. 项目级持久化存储（严格隔离于当前工作区 `.floatsuite/data.db`）
 点击侧栏 `.floatsuite/data.db` 可在内置只读 SQLite 预览器中直接查看全部表结构、数据与格式化 JSON。所有写操作均自动刷新打开中的插件页（无全局数据库，所有数据严格按项目隔离）：
 - `floatsuite.state`：项目级持久化 KV（单插件上限 16 MiB）：
-  - `get(key, defaultVal?)`、`set(key, value)`（传 `undefined` 即删除）、`delete(key)`、`clear()`、`keys()`、`push(key, item, maxLen?)`（默认保留 200，上限 2000）。
+  - `get(key, defaultVal?)`、`set(key, value)`（传 `undefined` 即删除）、`delete(key)`、`clear()`、`keys()`、`push(key, item, maxLen?)`（默认保留 200，上限 2000）；v2 便捷方法 `update(key, fn, defaultVal?)`、`inc(key, delta = 1)`、`getOrSet(key, defaultVal)`。
 - `floatsuite.records`：项目级结构化历史记录（`plugin_records` 表；单条上限 256 KiB，单插件上限 50,000 条自动淘汰最旧；需打开工作区）：
   - `append({ kind?, host?, path?, title?, summary?, tags?: string[], data?: any })` → `id`
   - `query({ kind?, host?, tag?, search?, limit?, offset?, order?: "desc"|"asc" })` → `[{ id, createdAt, kind, host, path, title, summary, tags, data }]`（limit 上限 500）
@@ -2210,6 +2218,7 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
   - `exec(sql, params?)` → `{ changes, lastInsertRowid }`（支持 `?` 数组或 `{ name: val }` 命名参数，对象/数组参数自动 JSON 序列化）。
   - `query(sql, params?)` / `queryOne(sql, params?)` → 只读查询自定义 `plugin_*` 表（支持 `JOIN`/`GROUP BY`/CTE，建议加 `LIMIT`，上限 20,000 行、5s 超时）。
   - `tables()` → `[{ name, pluginId, own, createdAt }]`；`dropTable(name?)` → boolean（支持短名或完整表名）。
+  - **推荐 `floatsuite.db.table(name, schema)`**（SDK v2 类型化参数化 CRUD，零 SQL 拼接）：自动 `registerPluginTable` 并校验列名，返回 `{ name, insert(obj), upsert(obj), update(where, patch), delete(where), find({ where?, orderBy?, limit?, offset?, columns? }?), findOne(where), count(where?), clear(), query(sql, params?) }`（`query` 中 `$table` 自动替换为带前缀表名）。
 - **存储选型建议**：配置/开关用 `floatsuite.state`；通用时间线日志/命中流用 `floatsuite.records`；需要自定义列、主键去重、索引或 SQL 聚合分析（如按 Host 汇总指纹/漏洞/接口表）优先用 `floatsuite.db.registerPluginTable`。
 - `floatsuite.bundle`（`.plugin/` 目录包内置资源访问 API，严格沙箱在当前 `.plugin/` 目录内，禁止 `..`/符号链接逃逸，单文件上限 16 MiB，禁止覆写入口 `index.js`；**大字典、密钥表、Payload 列表、静态模板优先放包内资源文件并用 `floatsuite.bundle` 读取**，顶层模块加载与各钩子均可调用）：
   - `readText(rel)` → `string`；`readBytes(rel)` → `Uint8Array`；`readJson(rel)` → JS 对象；`exists(rel)` → `boolean`；`list(subDir?)` → `string[]`（目录以 `/` 结尾）。
@@ -12699,6 +12708,26 @@ mod tests {
             "floatsuite.terminal.run",
             "floatsuite.httpUtil",
             "murmur3",
+            // Plugin SDK v2 golden path
+            "floatsuite.http.client",
+            "tryGet",
+            "tryPost",
+            "floatsuite.http.replay",
+            "proxy: \"direct\"",
+            "\"self\"",
+            "\"upstream\"",
+            "socks5://",
+            "async function",
+            "await fetch",
+            "readIdleTimeoutMs",
+            "floatsuite.ui",
+            "ui.refresh()",
+            "floatsuite.db.table",
+            "taskList",
+            "actions?:",
+            "confirm?",
+            "changeEvent",
+            "getOrSet",
         ] {
             assert!(
                 AI_SYSTEM_PROMPT.contains(needle),
