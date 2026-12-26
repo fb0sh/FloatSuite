@@ -193,6 +193,12 @@ impl PluginManager {
         self.state_store.set_proxy_addr(addr);
     }
 
+    /// Updates FloatSuite-wide upstream proxy & hostname resolution rules from `proxy.toml` so
+    /// plugin `fs.http.*` / `fetch()` / `fs.net.tcp*` calls route through the same global upstream.
+    pub fn set_network_rules(&self, rules: floatsuite_core::proxy_rules::ProxyRuntimeRules) {
+        self.state_store.set_network_rules(rules);
+    }
+
     /// Installs a callback invoked when any plugin triggers live host actions (`fs.notify`, etc.).
     pub fn set_host_event_sink(&self, sink: Option<HostEventSink>) {
         self.state_store.set_host_event_sink(sink);

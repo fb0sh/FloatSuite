@@ -405,6 +405,7 @@ fn ai_models_path(base_path: &str) -> String {
 }
 
 /// Sends one JSON HTTP/1.1 request to an AI/models.dev endpoint and returns `(status, body)`.
+#[allow(clippy::too_many_arguments)]
 async fn send_json_http(
     target: &TargetEndpoint,
     method: &str,
@@ -413,6 +414,7 @@ async fn send_json_http(
     api_key: &str,
     body: Option<&str>,
     timeout_secs: u64,
+    upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
 ) -> Result<(u16, String), String> {
     let mut raw = format!(
         "{method} {endpoint} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n"
@@ -440,6 +442,7 @@ async fn send_json_http(
         SendOptions {
             timeout: Duration::from_secs(timeout_secs),
             strict_tls: true,
+            upstream_rules,
         },
         cancel_rx,
     )
@@ -838,10 +841,12 @@ fn looks_like_tools_unsupported_400(status: u16, detail: &str) -> bool {
     lower.contains("tool") || lower.contains("function")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_ai_chat_round_async<F, U>(
     cfg: &AiChatConfig,
     message_values: &[serde_json::Value],
     include_tools: bool,
+    upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
     cancel_rx: watch::Receiver<bool>,
     on_delta: &mut F,
     on_usage: &mut U,
@@ -894,6 +899,7 @@ where
         SendOptions {
             timeout: Duration::from_secs(90),
             strict_tls: true,
+            upstream_rules,
         },
         cancel_rx,
         |hdr, chunk| {
@@ -1046,6 +1052,7 @@ async fn send_ai_chat_agent_loop_async<F, U, T, M>(
     cfg: &AiChatConfig,
     messages: &[AiWireMessage],
     workspace_ctx: Option<AiWorkspaceContext>,
+    upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
     cancel_rx: watch::Receiver<bool>,
     mut on_delta: F,
     mut on_usage: U,
@@ -1085,6 +1092,7 @@ where
             cfg,
             &wire_messages,
             tools_enabled,
+            upstream_rules.clone(),
             cancel_rx.clone(),
             &mut wrapped_delta,
             &mut on_usage,
@@ -1102,6 +1110,7 @@ where
                     cfg,
                     &wire_messages,
                     false,
+                    upstream_rules.clone(),
                     cancel_rx.clone(),
                     &mut wrapped_delta,
                     &mut on_usage,
@@ -1193,7 +1202,10 @@ where
     Ok(())
 }
 
-async fn fetch_ai_models_async(cfg: &AiChatConfig) -> Result<Vec<String>, String> {
+async fn fetch_ai_models_async(
+    cfg: &AiChatConfig,
+    upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
+) -> Result<Vec<String>, String> {
     let (target, base_path, host_header) = parse_http_endpoint(&cfg.base_url, "AI 接口地址")?;
     let endpoint = ai_models_path(&base_path);
     let (status, text) = send_json_http(
@@ -1204,6 +1216,7 @@ async fn fetch_ai_models_async(cfg: &AiChatConfig) -> Result<Vec<String>, String
         &cfg.api_key,
         None,
         30,
+        upstream_rules,
     )
     .await
     .map_err(|err| format!("获取 AI 模型列表{err}"))?;
@@ -1592,6 +1605,7 @@ async fn lookup_ai_model_info_async(
     models_dev_url: &str,
     base_url: &str,
     model_id: &str,
+    upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
 ) -> Result<Option<AiModelInfo>, String> {
     let url = models_dev_url.trim();
     if url.is_empty() || model_id.trim().is_empty() {
@@ -1608,8 +1622,16 @@ async fn lookup_ai_model_info_async(
         Some(value) => value,
         None => {
             let (target, endpoint, host_header) = parse_http_endpoint(url, "models.dev 地址")?;
-            let (status, text) =
-                send_json_http(&target, "GET", &endpoint, &host_header, "", None, 30)
+            let (status, text) = send_json_http(
+                &target,
+                "GET",
+                &endpoint,
+                &host_header,
+                "",
+                None,
+                30,
+                upstream_rules,
+            )
                     .await
                     .map_err(|err| format!("获取 models.dev 目录{err}"))?;
             if !(200..300).contains(&status) {
@@ -2145,6 +2167,7 @@ impl BackendBridge {
         }
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let upstream_rules = Some(self.desired_proxy_rules.clone());
         self.runtime.spawn(async move {
             let delta_tx = event_tx.clone();
             let delta_wake = Arc::clone(&wake);
@@ -2158,6 +2181,7 @@ impl BackendBridge {
                 &cfg,
                 &messages,
                 workspace_ctx,
+                upstream_rules,
                 cancel_rx,
                 move |content, reasoning| {
                     let _ = delta_tx.send(RawBackendEvent::Other(BackendEvent::AiChatDelta {
@@ -2331,9 +2355,10 @@ impl BackendBridge {
     pub fn test_ai_connection(&self, request_id: u64, cfg: AiChatConfig) {
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let upstream_rules = Some(self.desired_proxy_rules.clone());
         self.runtime.spawn(async move {
             let started = Instant::now();
-            let outcome = fetch_ai_models_async(&cfg)
+            let outcome = fetch_ai_models_async(&cfg, upstream_rules)
                 .await
                 .map(|models| (models, u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)));
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiConnectionTested {
@@ -2348,8 +2373,9 @@ impl BackendBridge {
     pub fn fetch_ai_models(&self, request_id: u64, cfg: AiChatConfig) {
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let upstream_rules = Some(self.desired_proxy_rules.clone());
         self.runtime.spawn(async move {
-            let outcome = fetch_ai_models_async(&cfg).await;
+            let outcome = fetch_ai_models_async(&cfg, upstream_rules).await;
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiModelsFetched {
                 request_id,
                 result: outcome,
@@ -2369,8 +2395,16 @@ impl BackendBridge {
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         let cache = Arc::clone(&self.models_dev_cache);
+        let upstream_rules = Some(self.desired_proxy_rules.clone());
         self.runtime.spawn(async move {
-            let outcome = lookup_ai_model_info_async(cache, &models_dev_url, &base_url, &model).await;
+            let outcome = lookup_ai_model_info_async(
+                cache,
+                &models_dev_url,
+                &base_url,
+                &model,
+                upstream_rules,
+            )
+            .await;
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiModelInfoFetched {
                 request_id,
                 result: outcome,
@@ -2587,6 +2621,7 @@ impl BackendBridge {
         }
 
         self.desired_proxy_rules = cfg.rules.clone();
+        self.plugin_manager.set_network_rules(cfg.rules.clone());
         self.proxy_gen = self.proxy_gen.saturating_add(1);
         let generation = self.proxy_gen;
         self.proxy_starting = true;
@@ -2645,9 +2680,11 @@ impl BackendBridge {
     }
 
     /// Pushes live Burp-style proxy rules (Intercept filters, Upstream Proxy, TLS Pass-Through,
-    /// Hostname Resolution, Match & Replace) to the running proxy immediately without restart.
+    /// Hostname Resolution, Match & Replace) to the running proxy and all global outbound
+    /// callers (Repeater, AI Assistant, and plugins) immediately without restart.
     pub fn update_proxy_rules(&mut self, rules: floatsuite_core::proxy_rules::ProxyRuntimeRules) {
         self.desired_proxy_rules = rules.clone();
+        self.plugin_manager.set_network_rules(rules.clone());
         if let Some(handle) = &self.proxy_handle {
             handle.update_rules(rules);
         }
@@ -2802,8 +2839,11 @@ impl BackendBridge {
         target: TargetEndpoint,
         raw_wire: Vec<u8>,
         method: String,
-        opts: SendOptions,
+        mut opts: SendOptions,
     ) -> u64 {
+        if opts.upstream_rules.is_none() {
+            opts.upstream_rules = Some(self.desired_proxy_rules.clone());
+        }
         self.cancel_repeater(tab_id);
         let send_id = self.next_repeater_send_id;
         self.next_repeater_send_id = self.next_repeater_send_id.saturating_add(1);

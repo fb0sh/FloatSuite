@@ -7982,6 +7982,7 @@ impl FloatSuiteApp {
             SendOptions {
                 timeout: Duration::from_secs(30),
                 strict_tls,
+                upstream_rules: Some(self.proxy.rules.clone()),
             },
         );
         if let Some(rep) = self.repeaters.get_mut(&rep_id) {

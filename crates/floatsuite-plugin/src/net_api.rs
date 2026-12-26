@@ -963,6 +963,8 @@ async fn execute_http_spec_inner(
             let send_opts = SendOptions {
                 timeout: remaining,
                 strict_tls: !spec.insecure,
+                upstream_rules: matches!(spec.proxy, ProxySpec::None)
+                    .then(|| state.network_rules()),
             };
             let (raw_resp, duration_ms) = match &spec.proxy {
                 ProxySpec::None => {
@@ -1068,6 +1070,8 @@ async fn execute_http_spec_inner(
                 let send_opts = SendOptions {
                     timeout: remaining,
                     strict_tls: !spec.insecure,
+                    upstream_rules: matches!(spec.proxy, ProxySpec::None)
+                        .then(|| state.network_rules()),
                 };
                 let (raw_resp, hop_ms) = match &spec.proxy {
                     ProxySpec::None => {
@@ -2192,6 +2196,7 @@ fn build_net_obj<'js>(
                     let cancel = inv.cancel_flag();
                     let (mut cancel_rx, stop_poller) = spawn_cancel_bridge(cancel);
                     let port_u16 = port as u16;
+                    let rules = state.network_rules();
                     let (open, ms, err_opt) = shared_tokio_runtime().block_on(async move {
                         let started = Instant::now();
                         let res = tokio::select! {
@@ -2203,7 +2208,7 @@ fn build_net_obj<'js>(
                                     }
                                 }
                             } => Err("cancelled".to_owned()),
-                            timed = tokio::time::timeout(eff_timeout, TcpStream::connect((host.as_str(), port_u16))) => match timed {
+                            timed = tokio::time::timeout(eff_timeout, floatsuite_core::upstream::connect_raw_tcp(&host, port_u16, &rules)) => match timed {
                                 Ok(Ok(_)) => Ok(()),
                                 Ok(Err(e)) => Err(e.to_string()),
                                 Err(_) => Err("timeout".to_owned()),
@@ -2292,15 +2297,19 @@ fn run_tcp_or_tls<'js>(
 
     let cancel = inv.cancel_flag();
     let (mut cancel_rx, stop_poller) = spawn_cancel_bridge(cancel);
+    let rules = state.network_rules();
     let res = shared_tokio_runtime().block_on(async move {
         let started = Instant::now();
         let overall_deadline = tokio::time::Instant::now() + total_budget;
         let cancel_rx_read = cancel_rx.clone();
         let io_fut = async move {
-            let tcp = tokio::time::timeout(connect_cap, TcpStream::connect((host.as_str(), port)))
-                .await
-                .map_err(|_| format!("TCP connect timed out after {}ms", connect_cap.as_millis()))?
-                .map_err(|e| format!("TCP connect failed: {e}"))?;
+            let tcp = tokio::time::timeout(
+                connect_cap,
+                floatsuite_core::upstream::connect_raw_tcp(&host, port, &rules),
+            )
+            .await
+            .map_err(|_| format!("TCP connect timed out after {}ms", connect_cap.as_millis()))?
+            .map_err(|e| format!("TCP connect failed: {e}"))?;
             let _ = tcp.set_nodelay(true);
 
             if use_tls {
@@ -2978,6 +2987,66 @@ mod tests {
             "remaining batch requests kept firing after onResult threw (hits={})",
             hits.load(Ordering::SeqCst)
         );
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn plugin_http_and_tcp_honor_global_upstream_and_host_overrides() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind target");
+        let port = listener.local_addr().expect("addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut b = [0u8; 512];
+                        if let Ok(n) = std::io::Read::read(&mut s, &mut b)
+                            && n > 0
+                        {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nglobal-hit",
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let state = PluginStateStore::new();
+        let mut rules = floatsuite_core::proxy_rules::ProxyRuntimeRules::default();
+        rules
+            .host_overrides
+            .push(floatsuite_core::proxy_rules::HostOverrideRule {
+                enabled: true,
+                host: "plugin-global.invalid".to_owned(),
+                ip: "127.0.0.1".to_owned(),
+            });
+        state.set_network_rules(rules);
+
+        let body: String = run_js_with_state(
+            state.clone(),
+            HookKind::Event,
+            5_000,
+            &format!(
+                r#"(function() {{
+                    const r = fs.http.get("http://plugin-global.invalid:{port}/hello");
+                    const p = fs.net.probePort("plugin-global.invalid", {port}, 2000);
+                    return r.status + ":" + r.body + ":" + p.open;
+                }})()"#
+            ),
+        )
+        .expect("plugin calls should route through global rules");
+        assert_eq!(body, "200:global-hit:true");
+
         stop.store(true, Ordering::Release);
         let _ = srv.join();
     }

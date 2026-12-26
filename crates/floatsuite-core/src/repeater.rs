@@ -22,12 +22,15 @@ use crate::ca::{ensure_crypto_provider, shared_ring_provider};
 use crate::http_wire::{
     MAX_CAPTURE_BODY_BYTES, RawHttpResponse, TargetEndpoint, WireError, read_raw_response,
 };
+use crate::proxy_rules::ProxyRuntimeRules;
 
-/// Options controlling a single Repeater request send.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Options controlling a single Repeater / outbound HTTP request send.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendOptions {
     pub timeout: Duration,
     pub strict_tls: bool,
+    /// Optional FloatSuite-wide upstream proxy & hostname resolution rules from `proxy.toml`.
+    pub upstream_rules: Option<ProxyRuntimeRules>,
 }
 
 impl Default for SendOptions {
@@ -35,6 +38,7 @@ impl Default for SendOptions {
         Self {
             timeout: Duration::from_secs(30),
             strict_tls: false,
+            upstream_rules: None,
         }
     }
 }
@@ -251,9 +255,17 @@ pub async fn send_raw_request_with_overrides(
 
     let started = Instant::now();
     let port = target.port;
+    let has_explicit_connect_host = connect_host.is_some();
+    let upstream_rules = opts.upstream_rules.clone();
 
     let send_fut = async move {
-        let tcp = TcpStream::connect((tcp_host.as_str(), port)).await?;
+        let tcp = if !has_explicit_connect_host
+            && let Some(rules) = upstream_rules.as_ref()
+        {
+            crate::upstream::connect_raw_tcp(&tcp_host, port, rules).await?
+        } else {
+            TcpStream::connect((tcp_host.as_str(), port)).await?
+        };
         let _ = tcp.set_nodelay(true);
 
         if let Some(name) = server_name {
@@ -584,10 +596,18 @@ where
     };
 
     let port = target.port;
+    let upstream_rules = opts.upstream_rules.clone();
+    let connect_fut = async {
+        if let Some(rules) = upstream_rules.as_ref() {
+            crate::upstream::connect_raw_tcp(host, port, rules).await
+        } else {
+            TcpStream::connect((host, port)).await
+        }
+    };
     let tcp = tokio::select! {
         biased;
         () = wait_for_cancel(&mut cancel) => return Err(RepeaterError::Cancelled),
-        res = tokio::time::timeout(opts.timeout, TcpStream::connect((host, port))) => match res {
+        res = tokio::time::timeout(opts.timeout, connect_fut) => match res {
             Ok(Ok(tcp)) => tcp,
             Ok(Err(e)) => return Err(RepeaterError::Io(e)),
             Err(_) => return Err(RepeaterError::Timeout(opts.timeout)),
@@ -788,6 +808,7 @@ mod tests {
             SendOptions {
                 timeout: Duration::from_secs(5),
                 strict_tls: false,
+                ..Default::default()
             },
             rx1,
         )
@@ -804,6 +825,7 @@ mod tests {
             SendOptions {
                 timeout: Duration::from_secs(5),
                 strict_tls: true,
+                ..Default::default()
             },
             rx2,
         )
@@ -846,6 +868,7 @@ mod tests {
                 SendOptions {
                     timeout: Duration::from_secs(10),
                     strict_tls: false,
+                    ..Default::default()
                 },
                 cancel_rx,
             )
@@ -933,6 +956,7 @@ mod tests {
             SendOptions {
                 timeout: Duration::from_millis(50),
                 strict_tls: false,
+                ..Default::default()
             },
             rx,
         )
@@ -1021,5 +1045,117 @@ mod tests {
         assert_eq!(outcome.response.status_code, 200);
         assert_eq!(outcome.response.body, b"OK");
         server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn send_raw_request_and_streaming_honor_upstream_socks5_and_host_override() {
+        use crate::proxy_rules::{HostOverrideRule, UpstreamProxyKind, UpstreamProxyRule};
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let target_port = target_listener.local_addr().expect("addr").port();
+        let target_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = target_listener.accept().await.expect("accept target");
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await.expect("read");
+                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nVIA-UP")
+                    .await
+                    .expect("write");
+                sock.flush().await.expect("flush");
+            }
+        });
+
+        // Mock unauthenticated SOCKS5 upstream server for `socks.repeater.test`.
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind socks");
+        let socks_port = socks_listener.local_addr().expect("socks addr").port();
+        let socks_task = tokio::spawn(async move {
+            let (mut sock, _) = socks_listener.accept().await.expect("accept socks");
+            let mut g = [0u8; 3];
+            sock.read_exact(&mut g).await.expect("greeting");
+            sock.write_all(&[0x05, 0x00]).await.expect("no auth");
+            let mut req_hdr = [0u8; 4];
+            sock.read_exact(&mut req_hdr).await.expect("req hdr");
+            assert_eq!(req_hdr[3], 0x03);
+            let mut dlen = [0u8; 1];
+            sock.read_exact(&mut dlen).await.expect("dlen");
+            let mut domain = vec![0u8; usize::from(dlen[0])];
+            sock.read_exact(&mut domain).await.expect("domain");
+            assert_eq!(domain, b"socks.repeater.test");
+            let mut pbuf = [0u8; 2];
+            sock.read_exact(&mut pbuf).await.expect("port");
+            assert_eq!(u16::from_be_bytes(pbuf), target_port);
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .expect("reply");
+            let mut dst = TcpStream::connect(("127.0.0.1", target_port))
+                .await
+                .expect("dial target");
+            let _ = tokio::io::copy_bidirectional(&mut sock, &mut dst).await;
+        });
+
+        let rules = ProxyRuntimeRules {
+            upstream_proxies: vec![UpstreamProxyRule {
+                enabled: true,
+                destination_host: "socks.repeater.test".to_owned(),
+                kind: UpstreamProxyKind::Socks5,
+                proxy_host: "127.0.0.1".to_owned(),
+                proxy_port: socks_port,
+                username: String::new(),
+                password: String::new(),
+            }],
+            host_overrides: vec![HostOverrideRule {
+                enabled: true,
+                host: "hosts.stream.test".to_owned(),
+                ip: "127.0.0.1".to_owned(),
+            }],
+            ..Default::default()
+        };
+
+        // 1) `send_raw_request` routes through SOCKS5 upstream proxy.
+        let (_tx1, rx1) = watch::channel(false);
+        let outcome = send_raw_request(
+            &TargetEndpoint {
+                scheme: "http".to_owned(),
+                host: "socks.repeater.test".to_owned(),
+                port: target_port,
+            },
+            b"GET /rep HTTP/1.1\r\nHost: socks.repeater.test\r\nConnection: close\r\n\r\n",
+            "GET",
+            SendOptions {
+                timeout: Duration::from_secs(5),
+                strict_tls: false,
+                upstream_rules: Some(rules.clone()),
+            },
+            rx1,
+        )
+        .await
+        .expect("send via socks5");
+        assert_eq!(outcome.response.body, b"VIA-UP");
+
+        // 2) `send_raw_request_streaming` (used by AI chat) honors Hostname Resolution override.
+        let (_tx2, rx2) = watch::channel(false);
+        let mut streamed = Vec::new();
+        let hdr = send_raw_request_streaming(
+            &TargetEndpoint {
+                scheme: "http".to_owned(),
+                host: "hosts.stream.test".to_owned(),
+                port: target_port,
+            },
+            b"GET /ai HTTP/1.1\r\nHost: hosts.stream.test\r\nConnection: close\r\n\r\n",
+            SendOptions {
+                timeout: Duration::from_secs(5),
+                strict_tls: false,
+                upstream_rules: Some(rules),
+            },
+            rx2,
+            |_hdr, chunk| streamed.extend_from_slice(chunk),
+        )
+        .await
+        .expect("stream via host override");
+        assert_eq!(hdr.status_code, 200);
+        assert_eq!(streamed, b"VIA-UP");
+
+        socks_task.await.expect("socks task");
+        target_task.await.expect("target task");
     }
 }

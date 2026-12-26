@@ -47,7 +47,7 @@ title = "拦截规则（Intercept Rules）"
 items = ["@slot:proxy.intercept_rules"]
 
 [layout.groups.upstream]
-title = "上游代理（Upstream Proxy · HTTP / SOCKS5）"
+title = "全局上游代理（Upstream Proxy · HTTP / SOCKS5）"
 items = ["@slot:proxy.upstream_proxies"]
 
 [layout.groups.match_replace]

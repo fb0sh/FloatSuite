@@ -6,4 +6,5 @@ pub mod proxy_rules;
 pub mod repeater;
 pub mod sqlite_viewer;
 pub mod storage;
+pub mod upstream;
 pub mod workspace;

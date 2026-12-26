@@ -204,6 +204,7 @@ pub struct PluginStateStore {
     history_store: Arc<RwLock<Option<Arc<HistoryStore>>>>,
     workspace_root: Arc<RwLock<Option<PathBuf>>>,
     proxy_addr: Arc<RwLock<Option<String>>>,
+    network_rules: Arc<RwLock<floatsuite_core::proxy_rules::ProxyRuntimeRules>>,
     host_event_sink: Arc<RwLock<Option<HostEventSink>>>,
     clipboard: Arc<RwLock<Arc<dyn ClipboardProvider>>>,
     dry_run_file_overlay: Arc<RwLock<DryRunFileOverlay>>,
@@ -224,6 +225,9 @@ impl Default for PluginStateStore {
             history_store: Arc::new(RwLock::new(None)),
             workspace_root: Arc::new(RwLock::new(None)),
             proxy_addr: Arc::new(RwLock::new(None)),
+            network_rules: Arc::new(RwLock::new(
+                floatsuite_core::proxy_rules::ProxyRuntimeRules::default(),
+            )),
             host_event_sink: Arc::new(RwLock::new(None)),
             clipboard: Arc::new(RwLock::new(Arc::new(MemoryClipboardProvider::default()))),
             dry_run_file_overlay: Arc::new(RwLock::new(HashMap::new())),
@@ -283,6 +287,20 @@ impl PluginStateStore {
 
     pub fn proxy_addr(&self) -> Option<String> {
         self.proxy_addr
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Updates FloatSuite-wide upstream proxy & hostname resolution rules used by plugin
+    /// `fs.http.*`, `fetch()`, and `fs.net.tcp*` calls.
+    pub fn set_network_rules(&self, rules: floatsuite_core::proxy_rules::ProxyRuntimeRules) {
+        *self.network_rules.write().unwrap_or_else(|e| e.into_inner()) = rules;
+    }
+
+    /// Returns a snapshot of the active FloatSuite-wide upstream proxy & hostname rules.
+    pub fn network_rules(&self) -> floatsuite_core::proxy_rules::ProxyRuntimeRules {
+        self.network_rules
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
