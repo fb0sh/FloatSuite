@@ -15,7 +15,9 @@ use rquickjs::{Array, Ctx, Function, Object, Result, Value};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
 
-use crate::host_api::{MAX_GZIP_DECOMPRESS_BYTES, bytes_to_js, throw_err, value_to_bytes};
+use crate::host_api::{
+    ActiveInvocationContext, MAX_GZIP_DECOMPRESS_BYTES, bytes_to_js, throw_err, value_to_bytes,
+};
 
 type HmacSha1 = Hmac<Sha1>;
 type HmacSha256 = Hmac<Sha256>;
@@ -65,16 +67,27 @@ pub(crate) fn murmur3_x86_32(data: &[u8], seed: u32) -> i32 {
     h1 as i32
 }
 
-fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
+fn pbkdf2_hmac_sha256(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    dk_len: usize,
+    inv: &ActiveInvocationContext,
+) -> std::result::Result<Vec<u8>, String> {
+    inv.remaining_timeout(1)?;
     let mut out = Vec::with_capacity(dk_len);
     let mut block_index: u32 = 1;
     while out.len() < dk_len {
+        inv.remaining_timeout(1)?;
         let mut mac = <HmacSha256 as Mac>::new_from_slice(password).expect("HMAC accepts any key");
         mac.update(salt);
         mac.update(&block_index.to_be_bytes());
         let mut u = mac.finalize().into_bytes();
         let mut t = u;
-        for _ in 1..iterations {
+        for iter in 1..iterations {
+            if iter & 1023 == 0 {
+                inv.remaining_timeout(1)?;
+            }
             let mut m =
                 <HmacSha256 as Mac>::new_from_slice(password).expect("HMAC accepts any key");
             m.update(&u);
@@ -87,7 +100,7 @@ fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dk_len: usi
         out.extend_from_slice(&t[..take]);
         block_index = block_index.saturating_add(1);
     }
-    out
+    Ok(out)
 }
 
 fn html_encode(input: &str) -> String {
@@ -242,7 +255,11 @@ fn percent_encode(s: &str) -> String {
 }
 
 /// Extends `fs.compress`, `fs.encoding`, `fs.crypto` and installs `fs.httpUtil`.
-pub(crate) fn install_util_api<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>) -> Result<()> {
+pub(crate) fn install_util_api<'js>(
+    ctx: &Ctx<'js>,
+    fs_obj: &Object<'js>,
+    inv: ActiveInvocationContext,
+) -> Result<()> {
     // 1) Extend fs.compress with deflate/inflate/brotliCompress/brotliDecompress
     if let Ok(compress) = fs_obj.get::<_, Object<'js>>("compress") {
         compress.set(
@@ -390,16 +407,17 @@ pub(crate) fn install_util_api<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>) -> Res
                 },
             )?,
         )?;
+        let inv_pbkdf2 = inv;
         crypto.set(
             "pbkdf2Sha256",
             Function::new(
                 ctx.clone(),
-                |ctx: Ctx<'js>,
-                 password: Value<'js>,
-                 salt: Value<'js>,
-                 iterations: i32,
-                 key_len: i32|
-                 -> Result<Value<'js>> {
+                move |ctx: Ctx<'js>,
+                      password: Value<'js>,
+                      salt: Value<'js>,
+                      iterations: i32,
+                      key_len: i32|
+                      -> Result<Value<'js>> {
                     if iterations <= 0 || iterations as u32 > MAX_PBKDF2_ITERATIONS {
                         return Err(throw_err(&ctx, "pbkdf2Sha256: invalid iterations"));
                     }
@@ -408,7 +426,14 @@ pub(crate) fn install_util_api<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>) -> Res
                     }
                     let pw = value_to_bytes(&ctx, password)?;
                     let sl = value_to_bytes(&ctx, salt)?;
-                    let dk = pbkdf2_hmac_sha256(&pw, &sl, iterations as u32, key_len as usize);
+                    let dk = pbkdf2_hmac_sha256(
+                        &pw,
+                        &sl,
+                        iterations as u32,
+                        key_len as usize,
+                        &inv_pbkdf2,
+                    )
+                    .map_err(|e| throw_err(&ctx, e))?;
                     bytes_to_js(&ctx, &dk)
                 },
             )?,
@@ -509,10 +534,15 @@ pub(crate) fn install_util_api<'js>(ctx: &Ctx<'js>, fs_obj: &Object<'js>) -> Res
             } else {
                 (path_q.to_owned(), String::new())
             };
-            let origin = if port == 0 || port == default_port {
-                format!("{scheme}://{host}")
+            let authority_host = if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
             } else {
-                format!("{scheme}://{host}:{port}")
+                host.clone()
+            };
+            let origin = if port == 0 || port == default_port {
+                format!("{scheme}://{authority_host}")
+            } else {
+                format!("{scheme}://{authority_host}:{port}")
             };
 
             let out = Object::new(ctx.clone())?;
@@ -814,6 +844,58 @@ mod tests {
                 )
                 .expect("eval util");
             assert!(ok);
+        });
+    }
+
+    #[test]
+    fn pbkdf2_aborts_on_deadline_and_parse_url_brackets_ipv6_origin() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        use crate::host_api::HookKind;
+
+        let rt = Runtime::new().expect("rt");
+        let ctx = Context::full(&rt).expect("ctx");
+        let inv = ActiveInvocationContext::default();
+        let sink: crate::runtime::LogSink = Arc::new(|_, _, _| {});
+        let state = PluginStateStore::new();
+        ctx.with(|c| {
+            install_host_api(&c, inv.clone(), sink, state).expect("install");
+
+            // IPv6 origin bracketing
+            let ok: bool = c
+                .eval(
+                    r#"(function() {
+                        const u1 = fs.httpUtil.parseUrl("https://[::1]:8443/api");
+                        if (u1.origin !== "https://[::1]:8443") throw new Error("u1=" + u1.origin);
+                        const u2 = fs.httpUtil.parseUrl("http://[::1]/api");
+                        if (u2.origin !== "http://[::1]") throw new Error("u2=" + u2.origin);
+                        return true;
+                    })()"#,
+                )
+                .expect("ipv6 parseUrl");
+            assert!(ok);
+
+            // PBKDF2 aborts promptly on pre-cancelled flag
+            let cancel = Arc::new(AtomicBool::new(true));
+            inv.begin("u", HookKind::Task, 5_000, Some(cancel));
+            let t0 = Instant::now();
+            let err = c.eval::<rquickjs::Value, _>(r#"fs.crypto.pbkdf2Sha256("pw", "salt", 1000000, 32)"#);
+            assert!(err.is_err(), "cancelled pbkdf2 must throw");
+            let _ = c.catch();
+            assert!(t0.elapsed() < Duration::from_millis(100));
+
+            // PBKDF2 aborts promptly on short hook deadline
+            inv.begin("u", HookKind::Request, 15, None);
+            let t1 = Instant::now();
+            let err2 = c.eval::<rquickjs::Value, _>(r#"fs.crypto.pbkdf2Sha256("pw", "salt", 1000000, 64)"#);
+            assert!(err2.is_err(), "expired deadline pbkdf2 must throw");
+            let _ = c.catch();
+            assert!(
+                t1.elapsed() < Duration::from_millis(300),
+                "pbkdf2 overran deadline: {:?}",
+                t1.elapsed()
+            );
         });
     }
 }

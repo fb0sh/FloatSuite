@@ -47,16 +47,26 @@ struct WakeCoalescer {
 }
 
 impl WakeCoalescer {
+    #[cfg(test)]
     fn new(wake: Arc<dyn Fn() + Send + Sync>, dropped: Arc<AtomicBool>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(WakeState {
+                last_wake: None,
+                pending_deadline: None,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        Self::with_shared(shared, wake, dropped)
+    }
+
+    fn with_shared(
+        shared: Arc<(Mutex<WakeState>, Condvar)>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        dropped: Arc<AtomicBool>,
+    ) -> Self {
         Self {
-            shared: Arc::new((
-                Mutex::new(WakeState {
-                    last_wake: None,
-                    pending_deadline: None,
-                    closed: false,
-                }),
-                Condvar::new(),
-            )),
+            shared,
             wake,
             dropped,
             timer_thread: None,
@@ -240,7 +250,7 @@ impl Default for TerminalCell {
 }
 
 /// Immutable snapshot of the visible terminal grid.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TerminalSnapshot {
     pub rows: u16,
     pub cols: u16,
@@ -281,6 +291,7 @@ pub struct TerminalSession {
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
     reader: Mutex<Option<JoinHandle<()>>>,
     reader_done: Arc<(Mutex<bool>, Condvar)>,
+    wake_shared: Arc<(Mutex<WakeState>, Condvar)>,
     parser: Arc<Mutex<vt100::Parser>>,
     revision: Arc<AtomicU64>,
     exited: Arc<AtomicBool>,
@@ -355,17 +366,27 @@ impl TerminalSession {
         let exited = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicBool::new(false));
         let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake_shared = Arc::new((
+            Mutex::new(WakeState {
+                last_wake: None,
+                pending_deadline: None,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
 
         let reader_parser = Arc::clone(&parser);
         let reader_revision = Arc::clone(&revision);
         let reader_exited = Arc::clone(&exited);
         let reader_dropped = Arc::clone(&dropped);
         let reader_done_tx = Arc::clone(&reader_done);
+        let reader_wake_shared = Arc::clone(&wake_shared);
         let reader_handle = match std::thread::Builder::new()
             .name("floatsuite-pty-reader".to_owned())
             .spawn(move || {
                 let _done_guard = ReaderDoneSignal(reader_done_tx);
-                let mut coalescer = WakeCoalescer::new(wake, reader_dropped);
+                let mut coalescer =
+                    WakeCoalescer::with_shared(reader_wake_shared, wake, reader_dropped);
                 let mut buf = vec![0u8; READ_BUFFER_BYTES];
                 loop {
                     match reader.read(&mut buf) {
@@ -405,6 +426,7 @@ impl TerminalSession {
             child: Mutex::new(Some(child)),
             reader: Mutex::new(Some(reader_handle)),
             reader_done,
+            wake_shared,
             parser,
             revision,
             exited,
@@ -493,15 +515,27 @@ impl TerminalSession {
 
     /// Captures a snapshot of the currently visible grid (respecting scrollback offset).
     pub fn snapshot(&self) -> TerminalSnapshot {
+        let mut snap = TerminalSnapshot::default();
+        self.snapshot_into(&mut snap);
+        snap
+    }
+
+    /// Captures a snapshot of the currently visible grid into `dst`, reusing `dst.cells`
+    /// capacity across PTY bursts to avoid repeated heap allocations.
+    pub fn snapshot_into(&self, dst: &mut TerminalSnapshot) {
         let parser = self.parser.lock().unwrap_or_else(PoisonError::into_inner);
         let screen = parser.screen();
         let (nz_rows, nz_cols) = screen.size();
         let rows = nz_rows.get();
         let cols = nz_cols.get();
-        let mut cells = Vec::with_capacity(usize::from(rows) * usize::from(cols));
+        let cell_count = usize::from(rows) * usize::from(cols);
+        dst.cells.clear();
+        if dst.cells.capacity() < cell_count {
+            dst.cells.reserve(cell_count - dst.cells.capacity());
+        }
         for row in 0..rows {
             for col in 0..cols {
-                cells.push(convert_cell(screen.cell(row, col)));
+                dst.cells.push(convert_cell(screen.cell(row, col)));
             }
         }
         let cursor = screen.cursor_position();
@@ -511,22 +545,19 @@ impl TerminalSession {
         let alternate_screen = screen.alternate_screen();
         let bracketed_paste = screen.bracketed_paste();
         let application_cursor = screen.application_cursor();
-        let title = String::new();
         drop(parser);
-        TerminalSnapshot {
-            rows,
-            cols,
-            cells,
-            cursor,
-            cursor_visible,
-            scrollback_len,
-            scrollback_offset,
-            alternate_screen,
-            bracketed_paste,
-            application_cursor,
-            title,
-            exited: self.exited.load(Ordering::Acquire),
-        }
+
+        dst.rows = rows;
+        dst.cols = cols;
+        dst.cursor = cursor;
+        dst.cursor_visible = cursor_visible;
+        dst.scrollback_len = scrollback_len;
+        dst.scrollback_offset = scrollback_offset;
+        dst.alternate_screen = alternate_screen;
+        dst.bracketed_paste = bracketed_paste;
+        dst.application_cursor = application_cursor;
+        dst.title.clear();
+        dst.exited = self.exited.load(Ordering::Acquire);
     }
 
     /// Extracts plain text between two `(row, col)` coordinates in the visible viewport
@@ -534,9 +565,18 @@ impl TerminalSession {
     pub fn text_between(&self, a: (u16, u16), b: (u16, u16)) -> String {
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
         let parser = self.parser.lock().unwrap_or_else(PoisonError::into_inner);
-        parser
-            .screen()
-            .contents_between(start.0, start.1, end.0, end.1)
+        let screen = parser.screen();
+        let (nz_rows, nz_cols) = screen.size();
+        let max_row = nz_rows.get().saturating_sub(1);
+        let cols = nz_cols.get();
+        let start_row = start.0.min(max_row);
+        let end_row = end.0.min(max_row);
+        let start_col = start.1.min(cols);
+        let end_col = end.1.min(cols);
+        if (start_row, start_col) >= (end_row, end_col) {
+            return String::new();
+        }
+        screen.contents_between(start_row, start_col, end_row, end_col)
     }
 
     /// Returns the plain text contents of the currently visible grid.
@@ -554,6 +594,15 @@ impl TerminalSession {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         self.dropped.store(true, Ordering::Release);
+        // Immediately wake and stop any lazily-spawned `floatsuite-pty-wake` timer thread so it
+        // never leaks even if a grandchild holds the slave fd past `READER_JOIN_TIMEOUT`.
+        {
+            let (lock, cvar) = &*self.wake_shared;
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.pending_deadline = None;
+            state.closed = true;
+            cvar.notify_all();
+        }
         // Terminate and reap the child before dropping `writer`: on Unix,
         // `portable-pty`'s `UnixMasterWriter::drop` writes `\n` + `VEOF`, which
         // would execute any partial unsubmitted command at a live shell prompt.
@@ -606,6 +655,21 @@ fn validate_dimensions(rows: u16, cols: u16) -> Result<(NonZeroU16, NonZeroU16),
 
 fn terminate_and_reap(child: &mut (dyn Child + Send + Sync)) {
     if matches!(child.try_wait(), Ok(None)) {
+        // On Unix, `portable-pty` spawns the shell in its own session/process group (`pgid == pid`),
+        // but `child.kill()` only signals the direct shell PID. Signal `-pgid` first so subcommands
+        // holding the slave fd are terminated instead of orphaned.
+        #[cfg(unix)]
+        if let Some(pid) = child.process_id()
+            && pid > 0
+        {
+            let pgid = format!("-{pid}");
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pgid])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -1216,5 +1280,109 @@ mod tests {
             assert_eq!(snap.cells.len(), usize::from(rows) * usize::from(cols));
         }
         session.write_bytes(b"").expect("empty write is no-op");
+    }
+
+    #[test]
+    fn text_between_clamps_out_of_bounds_coords_after_narrow_resize() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = TerminalSession::spawn(
+            TerminalConfig {
+                cwd: dir.path().to_path_buf(),
+                rows: 10,
+                cols: 80,
+                shell: test_shell(),
+                ..TerminalConfig::default()
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn shell");
+
+        session
+            .write_bytes(b"printf 'LINE_ONE_LONG_CONTENT\\nLINE_TWO_LONG_CONTENT\\nLINE_THREE\\n'\n")
+            .expect("write");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !session.plain_text().contains("LINE_THREE") {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Narrow terminal below previously-selected column 60 and row 8.
+        session.resize(4, 20).expect("narrow resize");
+
+        // All of these previously panicked with `attempt to subtract with overflow` in vt100.
+        let _ = session.text_between((0, 60), (2, 10));
+        let _ = session.text_between((2, 10), (0, 60));
+        let _ = session.text_between((20, 60), (25, 10));
+        let _ = session.text_between((0, 999), (0, 1000));
+        assert_eq!(session.text_between((20, 60), (25, 10)), "");
+    }
+
+    #[test]
+    fn snapshot_into_reuses_cells_capacity_and_matches_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = TerminalSession::spawn(
+            TerminalConfig {
+                cwd: dir.path().to_path_buf(),
+                rows: 24,
+                cols: 80,
+                shell: test_shell(),
+                ..TerminalConfig::default()
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn shell");
+
+        let mut reusable = TerminalSnapshot::default();
+        session.snapshot_into(&mut reusable);
+        assert_eq!((reusable.rows, reusable.cols), (24, 80));
+        assert_eq!(reusable.cells.len(), 24 * 80);
+        let ptr_before = reusable.cells.as_ptr();
+        let cap_before = reusable.cells.capacity();
+
+        // Repeated snapshots at the same dimensions must reuse the existing Vec buffer.
+        for _ in 0..10 {
+            session.snapshot_into(&mut reusable);
+            assert_eq!(reusable.cells.as_ptr(), ptr_before);
+            assert_eq!(reusable.cells.capacity(), cap_before);
+            assert_eq!(reusable.cells.len(), 24 * 80);
+        }
+
+        // Resize to smaller grid and verify snapshot_into matches snapshot().
+        session.resize(12, 40).expect("resize");
+        session.snapshot_into(&mut reusable);
+        let fresh = session.snapshot();
+        assert_eq!(reusable, fresh);
+        assert!(reusable.cells.capacity() >= cap_before);
+    }
+
+    #[test]
+    fn drop_closes_shared_wake_state_immediately() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = TerminalSession::spawn(
+            TerminalConfig {
+                cwd: dir.path().to_path_buf(),
+                rows: 10,
+                cols: 80,
+                shell: test_shell(),
+                ..TerminalConfig::default()
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn shell");
+
+        let wake_shared = Arc::clone(&session.wake_shared);
+        session.write_bytes(b"sh -c 'sleep 30'\n").expect("spawn child");
+        std::thread::sleep(Duration::from_millis(50));
+
+        let start = Instant::now();
+        drop(session);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "drop took too long: {:?}",
+            start.elapsed()
+        );
+        let (lock, _) = &*wake_shared;
+        let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(state.closed, "wake coalescer state must be marked closed on Drop");
     }
 }

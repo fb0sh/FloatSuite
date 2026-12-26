@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::host_api::{
-    ClipboardProvider, HostEventSink, PluginStateStore, StateChangeSink,
+    ClipboardProvider, HostEventSink, PluginHostEvent, PluginStateStore, StateChangeSink,
 };
 use crate::pool::QuickJsWorkerPool;
 use crate::runtime::{CompiledPlugin, LogSink, PluginError, PluginRuntime};
@@ -62,9 +62,69 @@ struct DiscoveredPlugin {
     missing_entry: bool,
 }
 
+const ALL_ACTION_TARGETS: [ActionTarget; 10] = [
+    ActionTarget::History,
+    ActionTarget::HistoryRequest,
+    ActionTarget::HistoryResponse,
+    ActionTarget::Proxy,
+    ActionTarget::ProxyRequest,
+    ActionTarget::Repeater,
+    ActionTarget::RepeaterResponse,
+    ActionTarget::File,
+    ActionTarget::Folder,
+    ActionTarget::Editor,
+];
+
+const fn action_target_index(target: ActionTarget) -> usize {
+    match target {
+        ActionTarget::History => 0,
+        ActionTarget::HistoryRequest => 1,
+        ActionTarget::HistoryResponse => 2,
+        ActionTarget::Proxy => 3,
+        ActionTarget::ProxyRequest => 4,
+        ActionTarget::Repeater => 5,
+        ActionTarget::RepeaterResponse => 6,
+        ActionTarget::File => 7,
+        ActionTarget::Folder => 8,
+        ActionTarget::Editor => 9,
+    }
+}
+
 struct CompiledRegistry {
     generation: u64,
     plugins: Vec<RegisteredPlugin>,
+    actions_by_target: [Vec<ResolvedPluginMenuAction>; 10],
+}
+
+impl CompiledRegistry {
+    fn new(generation: u64, plugins: Vec<RegisteredPlugin>) -> Self {
+        let actions_by_target = std::array::from_fn(|idx| {
+            let target = ALL_ACTION_TARGETS[idx];
+            let supports_sel = target.supports_selection();
+            let mut out = Vec::new();
+            for p in &plugins {
+                if !p.enabled || !p.compiled.as_ref().is_some_and(|c| c.has_action_hook) {
+                    continue;
+                }
+                for act in &p.manifest.actions {
+                    if let Some(resolved) =
+                        act.resolve_for_target(&p.manifest.id, &p.manifest.name, target)
+                    {
+                        if resolved.requires_selection && !supports_sel {
+                            continue;
+                        }
+                        out.push(resolved);
+                    }
+                }
+            }
+            out
+        });
+        Self {
+            generation,
+            plugins,
+            actions_by_target,
+        }
+    }
 }
 
 /// Central thread-safe plugin host owning discovery, hot-reload, fast-path filtering,
@@ -121,10 +181,7 @@ impl PluginManager {
         sink: LogSink,
         state_store: PluginStateStore,
     ) -> Self {
-        let registry = Arc::new(RwLock::new(Arc::new(CompiledRegistry {
-            generation: 0,
-            plugins: Vec::new(),
-        })));
+        let registry = Arc::new(RwLock::new(Arc::new(CompiledRegistry::new(0, Vec::new()))));
         let reg_ref = Arc::clone(&registry);
         let lookup: PluginLookup = Arc::new(move |plugin_id: &str| {
             let snap = reg_ref
@@ -205,10 +262,28 @@ impl PluginManager {
         self.state_store.clear_plugin(plugin_id);
     }
 
-    /// Clears `fs.state` for all plugins and cancels in-flight background tasks (workspace switch/close).
+    /// Clears `fs.state`, background task records, logs, badges, and notices for all plugins
+    /// (used on workspace switch/close so data never leaks across workspaces).
     pub fn clear_all_plugin_states(&self) {
-        let _ = self.task_manager.cancel_all();
+        let prev_pids: Vec<String> = self
+            .snapshot()
+            .plugins
+            .iter()
+            .map(|p| p.manifest.id.clone())
+            .collect();
+        self.task_manager.clear_all();
+        if let Ok(mut map) = self.logs.lock() {
+            map.clear();
+        }
         self.state_store.clear_all();
+        for pid in prev_pids {
+            self.state_store.emit_host_event(PluginHostEvent::SetBadge {
+                plugin_id: pid.clone(),
+                badge: None,
+            });
+            self.state_store
+                .emit_host_event(PluginHostEvent::NoticeClear { plugin_id: pid });
+        }
     }
 
     /// Returns a snapshot of recent/running background tasks for `plugin_id`.
@@ -473,6 +548,20 @@ impl PluginManager {
                 .then_with(|| a.manifest.id.cmp(&b.manifest.id))
         });
 
+        let prev_snapshot = self.snapshot();
+        let next_ids: HashSet<&str> = plugins.iter().map(|p| p.manifest.id.as_str()).collect();
+        let removed_pids: Vec<String> = prev_snapshot
+            .plugins
+            .iter()
+            .filter(|p| !next_ids.contains(p.manifest.id.as_str()))
+            .map(|p| p.manifest.id.clone())
+            .collect();
+        let disabled_pids: Vec<String> = plugins
+            .iter()
+            .filter(|p| !p.enabled)
+            .map(|p| p.manifest.id.clone())
+            .collect();
+
         let mut bundle_map = HashMap::new();
         for p in &plugins {
             if let Some(dir) = p.bundle_dir.as_ref() {
@@ -481,12 +570,25 @@ impl PluginManager {
         }
         self.state_store.set_bundle_roots(bundle_map);
         let _ = self.task_manager.cancel_all();
+        for pid in removed_pids {
+            self.task_manager.remove_plugin(&pid);
+            self.clear_logs(&pid);
+            self.state_store.emit_host_event(PluginHostEvent::SetBadge {
+                plugin_id: pid.clone(),
+                badge: None,
+            });
+            self.state_store
+                .emit_host_event(PluginHostEvent::NoticeClear { plugin_id: pid });
+        }
+        for pid in disabled_pids {
+            self.state_store.emit_host_event(PluginHostEvent::SetBadge {
+                plugin_id: pid,
+                badge: None,
+            });
+        }
 
         let generation = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let snapshot = Arc::new(CompiledRegistry {
-            generation,
-            plugins,
-        });
+        let snapshot = Arc::new(CompiledRegistry::new(generation, plugins));
         self.publish_snapshot(snapshot);
         report
     }
@@ -509,6 +611,10 @@ impl PluginManager {
         };
         for pid in &newly_disabled {
             let _ = self.task_manager.cancel_plugin(pid);
+            self.state_store.emit_host_event(PluginHostEvent::SetBadge {
+                plugin_id: pid.clone(),
+                badge: None,
+            });
         }
         let current = self.snapshot();
         let plugins: Vec<RegisteredPlugin> = current
@@ -527,10 +633,7 @@ impl PluginManager {
                 metrics: Arc::clone(&p.metrics),
             })
             .collect();
-        let snapshot = Arc::new(CompiledRegistry {
-            generation: current.generation,
-            plugins,
-        });
+        let snapshot = Arc::new(CompiledRegistry::new(current.generation, plugins));
         self.publish_snapshot(snapshot);
     }
 
@@ -616,7 +719,7 @@ impl PluginManager {
                 Ok(RequestPatch::Drop) => return RequestPatch::Drop,
                 Ok(RequestPatch::Modify(m)) => {
                     modified = true;
-                    final_auto_cl = m.auto_content_length;
+                    final_auto_cl &= m.auto_content_length;
                     if let Some(method) = m.method {
                         input.meta.method = method;
                     }
@@ -630,6 +733,7 @@ impl PluginManager {
                     input.meta.query = new_query;
                     if let Some(hdr_edit) = m.headers {
                         apply_header_edit(&mut input.headers, hdr_edit);
+                        input.meta.content_type = header_value_ci(&input.headers, "content-type");
                     }
                     if let Some(body) = m.body {
                         input.meta.body_len = body.len();
@@ -673,20 +777,21 @@ impl PluginManager {
         let mut merged_tags: Vec<String> = Vec::new();
         let mut merged_notes: Vec<String> = Vec::new();
 
+        let mut meta = ResponseHookMeta {
+            scheme: input.req_meta.scheme.clone(),
+            host: input.req_meta.host.clone(),
+            port: input.req_meta.port,
+            method: input.req_meta.method.clone(),
+            path: input.req_meta.path.clone(),
+            query: input.req_meta.query.clone(),
+            status: input.status,
+            content_type: header_value_ci(&input.resp_headers, "content-type"),
+            content_length: Some(input.resp_body.len()),
+        };
+
         for p in &reg.plugins {
             let Some(compiled) = &p.compiled else {
                 continue;
-            };
-            let meta = ResponseHookMeta {
-                scheme: input.req_meta.scheme.clone(),
-                host: input.req_meta.host.clone(),
-                port: input.req_meta.port,
-                method: input.req_meta.method.clone(),
-                path: input.req_meta.path.clone(),
-                query: input.req_meta.query.clone(),
-                status: input.status,
-                content_type: header_value_ci(&input.resp_headers, "content-type"),
-                content_length: Some(input.resp_body.len()),
             };
             if !p.enabled || !compiled.has_response_hook || !p.matcher.matches_response(&meta) {
                 continue;
@@ -716,20 +821,46 @@ impl PluginManager {
                     }
                     if modifies_wire {
                         wire_modified = true;
-                        final_auto_cl = patch.auto_content_length;
+                        final_auto_cl &= patch.auto_content_length;
                         if let Some(status) = patch.status {
                             input.status = status;
+                            meta.status = status;
                         }
                         if let Some(reason) = patch.reason {
                             input.reason = reason;
                         }
+                        let prev_ce = header_value_ci(&input.resp_headers, "content-encoding");
+                        let patch_explicitly_set_ce = match &patch.headers {
+                            Some(HeaderEdit::Patch(ops)) => ops.iter().any(|(k, v)| {
+                                k.eq_ignore_ascii_case("content-encoding")
+                                    && v.as_ref().is_some_and(|vals| !vals.is_empty())
+                            }),
+                            Some(HeaderEdit::FullReplace(list)) => {
+                                let next_ce = header_value_ci(list, "content-encoding");
+                                next_ce.is_some() && next_ce != prev_ce
+                            }
+                            None => false,
+                        };
                         if let Some(hdr_edit) = patch.headers {
                             apply_header_edit(&mut input.resp_headers, hdr_edit);
+                            meta.content_type =
+                                header_value_ci(&input.resp_headers, "content-type");
+                            input.content_encoding =
+                                header_value_ci(&input.resp_headers, "content-encoding");
                         }
                         if let Some(body) = patch.body {
                             body_modified = true;
+                            meta.content_length = Some(body.len());
                             input.resp_body = Arc::from(body.into_boxed_slice());
-                            input.content_encoding = None;
+                            if !patch_explicitly_set_ce {
+                                input
+                                    .resp_headers
+                                    .retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
+                                input.content_encoding = None;
+                            } else {
+                                input.content_encoding =
+                                    header_value_ci(&input.resp_headers, "content-encoding");
+                            }
                         }
                     }
                 }
@@ -900,24 +1031,7 @@ impl PluginManager {
     /// `ProxyRequest` unless explicitly overridden on `ProxyRequest`.
     pub fn actions_for_target(&self, target: ActionTarget) -> Vec<ResolvedPluginMenuAction> {
         let reg = self.snapshot();
-        let supports_sel = target.supports_selection();
-        let mut out = Vec::new();
-        for p in &reg.plugins {
-            if !p.enabled || !p.compiled.as_ref().is_some_and(|c| c.has_action_hook) {
-                continue;
-            }
-            for act in &p.manifest.actions {
-                if let Some(resolved) =
-                    act.resolve_for_target(&p.manifest.id, &p.manifest.name, target)
-                {
-                    if resolved.requires_selection && !supports_sel {
-                        continue;
-                    }
-                    out.push(resolved);
-                }
-            }
-        }
-        out
+        reg.actions_by_target[action_target_index(target)].clone()
     }
 
     /// Returns recent logs for `plugin_id`.
@@ -2232,5 +2346,222 @@ export function render(ctx) {
         assert!(manual_ev.effects.notify.is_some());
         // Reload cancels all active tasks.
         let _ = mgr.reload(Some(ws.path()), &[]);
+    }
+
+    #[test]
+    fn chained_hooks_update_content_type_preserve_auto_cl_false_and_strip_content_encoding() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write as _;
+
+        let global = tempfile::tempdir().expect("global");
+        let ws = tempfile::tempdir().expect("ws");
+
+        let p1 = ws.path().join("p1.plugin");
+        fs::create_dir_all(&p1).expect("mkdir p1");
+        fs::write(
+            p1.join("index.js"),
+            r#"
+export const manifest = {
+  id: "p1",
+  name: "P1",
+  priority: 10,
+  scopes: ["*"]
+};
+export function onRequest(req) {
+  return {
+    headers: { "Content-Type": "application/json" },
+    autoContentLength: false
+  };
+}
+export function onResponse(req, res) {
+  res.body = "plain-rewritten";
+  return res;
+}
+"#,
+        )
+        .expect("write p1");
+
+        let p2 = ws.path().join("p2.plugin");
+        fs::create_dir_all(&p2).expect("mkdir p2");
+        fs::write(
+            p2.join("index.js"),
+            r#"
+export const manifest = {
+  id: "p2",
+  name: "P2",
+  priority: 20,
+  scopes: ["*"],
+  contentTypes: ["application/json"]
+};
+export function onRequest(req) {
+  return { headers: { "X-Matched-Updated-CT": "yes" } };
+}
+export function onResponse(req, res) {
+  return { note: "seen:" + res.body };
+}
+"#,
+        )
+        .expect("write p2");
+
+        let mgr = PluginManager::new(global.path().to_path_buf());
+        let rep = mgr.reload(Some(ws.path()), &[]);
+        assert_eq!(rep.loaded, 2);
+
+        // 1) Request hook chain: p1 changes Content-Type to application/json and sets autoContentLength=false;
+        //    p2 (filtered to application/json) must match and final auto_content_length must stay false.
+        let req_patch = mgr.run_request_hooks(RequestHookInput {
+            meta: RequestHookMeta {
+                scheme: "https".to_owned(),
+                host: "api.local".to_owned(),
+                port: 443,
+                method: "POST".to_owned(),
+                path: "/test".to_owned(),
+                query: String::new(),
+                content_type: Some("text/plain".to_owned()),
+                body_len: 2,
+            },
+            headers: vec![
+                ("Host".to_owned(), "api.local".to_owned()),
+                ("Content-Type".to_owned(), "text/plain".to_owned()),
+            ],
+            body: Arc::from(b"hi".as_slice()),
+        });
+        match req_patch {
+            RequestPatch::Modify(m) => {
+                assert!(!m.auto_content_length, "autoContentLength=false must be preserved across chain");
+                let Some(HeaderEdit::FullReplace(hdrs)) = m.headers else {
+                    panic!("expected FullReplace headers");
+                };
+                assert!(
+                    hdrs.iter()
+                        .any(|(k, v)| k == "X-Matched-Updated-CT" && v == "yes"),
+                    "p2 should have matched updated Content-Type: {hdrs:?}"
+                );
+            }
+            other => panic!("expected Modify, got {other:?}"),
+        }
+
+        // 2) Response hook chain: gzipped body rewritten by p1 via snapshot mutation must strip
+        //    Content-Encoding header so client & downstream plugins see plaintext.
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(b"{\"orig\":1}").unwrap();
+        let compressed = gz.finish().unwrap();
+
+        let resp_patch = mgr.run_response_hooks(ResponseHookInput {
+            req_meta: RequestHookMeta {
+                scheme: "https".to_owned(),
+                host: "api.local".to_owned(),
+                port: 443,
+                method: "GET".to_owned(),
+                path: "/data".to_owned(),
+                query: String::new(),
+                content_type: None,
+                body_len: 0,
+            },
+            req_headers: vec![("Host".to_owned(), "api.local".to_owned())],
+            req_body: Arc::from(&[][..]),
+            status: 200,
+            reason: "OK".to_owned(),
+            resp_headers: vec![
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+                ("Content-Encoding".to_owned(), "gzip".to_owned()),
+            ],
+            resp_body: Arc::from(compressed.as_slice()),
+            content_encoding: Some("gzip".to_owned()),
+        });
+        assert_eq!(resp_patch.body.as_deref(), Some(b"plain-rewritten".as_slice()));
+        assert_eq!(resp_patch.note.as_deref(), Some("seen:plain-rewritten"));
+        let Some(HeaderEdit::FullReplace(resp_hdrs)) = resp_patch.headers else {
+            panic!("expected FullReplace resp headers");
+        };
+        assert!(
+            !resp_hdrs
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding")),
+            "Content-Encoding must be stripped after body replacement: {resp_hdrs:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_switch_and_reload_clear_tasks_logs_badges_and_notices() {
+        let global = tempfile::tempdir().expect("global");
+        let ws = tempfile::tempdir().expect("ws");
+        let bundle = ws.path().join("clean-me.plugin");
+        fs::create_dir_all(&bundle).expect("mkdir");
+        fs::write(
+            bundle.join("index.js"),
+            r#"
+export const manifest = { id: "clean-me", name: "CleanMe", scopes: ["*"] };
+export function onEvent() {
+  fs.log.info("ws-a-secret-log");
+  fs.task.spawn("t", {});
+  return { notify: "ok" };
+}
+export function onTask() {
+  return { secret: "ws-a-task-result" };
+}
+"#,
+        )
+        .expect("write");
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev_ref = Arc::clone(&events);
+        let mgr = PluginManager::new(global.path().to_path_buf());
+        mgr.set_host_event_sink(Some(Arc::new(move |ev| {
+            ev_ref.lock().expect("lock").push(ev);
+        })));
+        assert_eq!(mgr.reload(Some(ws.path()), &[]).loaded, 1);
+
+        mgr.dispatch_plugin_event("clean-me", "go", serde_json::Value::Null, PluginUiContext::default())
+            .expect("dispatch");
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !mgr
+            .tasks_for_plugin("clean-me")
+            .iter()
+            .any(|t| t.status == crate::types::PluginTaskStatus::Done)
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(!mgr.logs_for_plugin("clean-me").is_empty());
+
+        // Disabling emits SetBadge(None).
+        events.lock().expect("lock").clear();
+        mgr.set_disabled(&["clean-me".to_owned()]);
+        assert!(events.lock().expect("lock").iter().any(|e| matches!(
+            e,
+            PluginHostEvent::SetBadge { plugin_id, badge: None } if plugin_id == "clean-me"
+        )));
+
+        // Workspace switch (`clear_all_plugin_states`) clears finished tasks, logs, badges, notices.
+        events.lock().expect("lock").clear();
+        mgr.clear_all_plugin_states();
+        assert!(mgr.tasks_for_plugin("clean-me").is_empty());
+        assert!(mgr.logs_for_plugin("clean-me").is_empty());
+        let emitted = events.lock().expect("lock");
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::SetBadge { plugin_id, badge: None } if plugin_id == "clean-me"
+        )));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::NoticeClear { plugin_id } if plugin_id == "clean-me"
+        )));
+        drop(emitted);
+
+        // Removing plugin on reload clears tasks/logs and emits SetBadge(None) + NoticeClear.
+        fs::remove_dir_all(&bundle).expect("remove plugin");
+        events.lock().expect("lock").clear();
+        mgr.reload(Some(ws.path()), &[]);
+        let emitted2 = events.lock().expect("lock");
+        assert!(emitted2.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::SetBadge { plugin_id, badge: None } if plugin_id == "clean-me"
+        )));
+        assert!(emitted2.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::NoticeClear { plugin_id } if plugin_id == "clean-me"
+        )));
     }
 }

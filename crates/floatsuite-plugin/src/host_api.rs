@@ -187,6 +187,12 @@ struct PluginStateBucket {
     revision: u64,
 }
 
+#[derive(Default)]
+struct WorkspaceKvState {
+    db: Option<Arc<PluginDataStore>>,
+    buckets: HashMap<String, PluginStateBucket>,
+}
+
 type SandboxBundleOverlay = HashMap<(String, PathBuf), Vec<u8>>;
 type DryRunFileOverlay = HashMap<PathBuf, Option<Vec<u8>>>;
 
@@ -194,8 +200,10 @@ type DryRunFileOverlay = HashMap<PathBuf, Option<Vec<u8>>>;
 /// all QuickJS workers, proxy hooks, and background task workers.
 #[derive(Clone)]
 pub struct PluginStateStore {
-    workspace_buckets: Arc<RwLock<HashMap<String, PluginStateBucket>>>,
-    workspace_db: Arc<RwLock<Option<Arc<PluginDataStore>>>>,
+    workspace_kv: Arc<RwLock<WorkspaceKvState>>,
+    /// Lock-free-readable per-plugin revision cache so UI queries (`plugin_state_revision`)
+    /// never block behind SQLite writes holding `workspace_kv`.
+    revisions: Arc<RwLock<HashMap<String, Arc<AtomicU64>>>>,
     on_change: Arc<RwLock<Option<StateChangeSink>>>,
     bundle_roots: Arc<RwLock<HashMap<String, PathBuf>>>,
     /// When `Some`, `fs.bundle.write*` writes into this in-memory overlay instead of disk
@@ -215,8 +223,8 @@ pub struct PluginStateStore {
 impl Default for PluginStateStore {
     fn default() -> Self {
         Self {
-            workspace_buckets: Arc::new(RwLock::new(HashMap::new())),
-            workspace_db: Arc::new(RwLock::new(None)),
+            workspace_kv: Arc::new(RwLock::new(WorkspaceKvState::default())),
+            revisions: Arc::new(RwLock::new(HashMap::new())),
             on_change: Arc::new(RwLock::new(None)),
             bundle_roots: Arc::new(RwLock::new(HashMap::new())),
             sandbox_bundle_overlay: Arc::new(RwLock::new(None)),
@@ -313,6 +321,9 @@ impl PluginStateStore {
     }
 
     pub fn emit_host_event(&self, event: PluginHostEvent) {
+        if self.is_dry_run() {
+            return;
+        }
         let sink = self
             .host_event_sink
             .read()
@@ -369,57 +380,73 @@ impl PluginStateStore {
         *guard = sink;
     }
 
+    fn set_cached_revision(&self, plugin_id: &str, rev: u64) {
+        if let Some(atom) = self
+            .revisions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(plugin_id)
+        {
+            atom.store(rev, Ordering::Release);
+            return;
+        }
+        let mut map = self.revisions.write().unwrap_or_else(|e| e.into_inner());
+        map.entry(plugin_id.to_owned())
+            .and_modify(|a| a.store(rev, Ordering::Release))
+            .or_insert_with(|| Arc::new(AtomicU64::new(rev)));
+    }
+
     /// Attaches (or detaches) the current workspace SQLite store (`<workspace>/.floatsuite/data.db`),
-    /// resetting the workspace KV cache and hydrating persisted entries from disk.
+    /// atomically swapping the DB handle and hydrating persisted KV entries under a single lock so
+    /// in-flight hooks/tasks can never write Workspace A's state into Workspace B's `data.db`.
     pub fn attach_workspace_store(&self, store: Option<Arc<PluginDataStore>>) {
         let loaded = store
             .as_ref()
             .and_then(|db| db.load_all_kv().ok())
             .unwrap_or_default();
-        {
-            let mut db_guard = self.workspace_db.write().unwrap_or_else(|e| e.into_inner());
-            *db_guard = store;
-        }
-        let mut guard = self
-            .workspace_buckets
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.clear();
-        for (pid, entries) in loaded {
-            let mut bucket = PluginStateBucket {
-                revision: 1,
-                ..Default::default()
-            };
-            for (k, (v, sz)) in entries {
-                bucket.total_bytes = bucket.total_bytes.saturating_add(sz);
-                bucket.entry_sizes.insert(k.clone(), sz);
-                bucket.entries.insert(k, v);
+        let hydrated_pids: Vec<String> = {
+            let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
+            kv.db = store;
+            kv.buckets.clear();
+            let mut pids = Vec::with_capacity(loaded.len());
+            for (pid, entries) in loaded {
+                let mut bucket = PluginStateBucket {
+                    revision: 1,
+                    ..Default::default()
+                };
+                for (k, (v, sz)) in entries {
+                    bucket.total_bytes = bucket.total_bytes.saturating_add(sz);
+                    bucket.entry_sizes.insert(k.clone(), sz);
+                    bucket.entries.insert(k, v);
+                }
+                pids.push(pid.clone());
+                kv.buckets.insert(pid, bucket);
             }
-            guard.insert(pid, bucket);
+            pids
+        };
+        let mut revs = self.revisions.write().unwrap_or_else(|e| e.into_inner());
+        revs.clear();
+        for pid in hydrated_pids {
+            revs.insert(pid, Arc::new(AtomicU64::new(1)));
         }
-    }
-
-    fn buckets_for(&self, _scope: StorageScope) -> &Arc<RwLock<HashMap<String, PluginStateBucket>>> {
-        &self.workspace_buckets
     }
 
     fn db_for(&self, _scope: StorageScope) -> Option<Arc<PluginDataStore>> {
-        self.workspace_db
+        self.workspace_kv
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .db
             .clone()
     }
 
     fn bump_revision_and_notify(&self, plugin_id: &str) {
         let rev = {
-            let mut guard = self
-                .workspace_buckets
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            let bucket = guard.entry(plugin_id.to_owned()).or_default();
+            let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
+            let bucket = kv.buckets.entry(plugin_id.to_owned()).or_default();
             bucket.revision = bucket.revision.saturating_add(1);
             bucket.revision
         };
+        self.set_cached_revision(plugin_id, rev);
         self.notify_change(plugin_id, rev);
     }
 
@@ -440,15 +467,12 @@ impl PluginStateStore {
 
     pub fn get_scoped(
         &self,
-        scope: StorageScope,
+        _scope: StorageScope,
         plugin_id: &str,
         key: &str,
     ) -> Option<serde_json::Value> {
-        let guard = self
-            .buckets_for(scope)
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        guard
+        let kv = self.workspace_kv.read().unwrap_or_else(|e| e.into_inner());
+        kv.buckets
             .get(plugin_id)
             .and_then(|b| b.entries.get(key))
             .cloned()
@@ -465,7 +489,7 @@ impl PluginStateStore {
 
     pub fn set_scoped(
         &self,
-        scope: StorageScope,
+        _scope: StorageScope,
         plugin_id: &str,
         key: String,
         value: serde_json::Value,
@@ -474,14 +498,11 @@ impl PluginStateStore {
         let serialized = serde_json::to_string(&value)
             .map_err(|e| format!("{scope_label}.set serialize error: {e}"))?;
         let serialized_len = serialized.len();
-        let db = self.db_for(scope);
 
         let rev = {
-            let mut guard = self
-                .buckets_for(scope)
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            let bucket = guard.entry(plugin_id.to_owned()).or_default();
+            let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
+            let WorkspaceKvState { db, buckets } = &mut *kv;
+            let bucket = buckets.entry(plugin_id.to_owned()).or_default();
             let prev_len = bucket.entry_sizes.get(&key).copied().unwrap_or(0);
             let next_total = bucket
                 .total_bytes
@@ -503,6 +524,7 @@ impl PluginStateStore {
             bucket.revision = bucket.revision.saturating_add(1);
             bucket.revision
         };
+        self.set_cached_revision(plugin_id, rev);
         self.notify_change(plugin_id, rev);
         Ok(rev)
     }
@@ -514,24 +536,21 @@ impl PluginStateStore {
 
     pub fn delete_scoped(
         &self,
-        scope: StorageScope,
+        _scope: StorageScope,
         plugin_id: &str,
         key: &str,
     ) -> std::result::Result<bool, String> {
         let scope_label = "floatsuite.state";
-        let db = self.db_for(scope);
         let changed_rev = {
-            let mut guard = self
-                .buckets_for(scope)
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
+            let WorkspaceKvState { db, buckets } = &mut *kv;
             let mut existed_in_db = false;
             if let Some(db) = db.as_ref() {
                 existed_in_db = db
                     .delete_kv(plugin_id, key)
                     .map_err(|e| format!("{scope_label}.delete persistence error: {e}"))?;
             }
-            let Some(bucket) = guard.get_mut(plugin_id) else {
+            let Some(bucket) = buckets.get_mut(plugin_id) else {
                 return Ok(existed_in_db);
             };
             let existed_in_mem = bucket.entries.remove(key).is_some();
@@ -544,6 +563,7 @@ impl PluginStateStore {
             bucket.revision = bucket.revision.saturating_add(1);
             bucket.revision
         };
+        self.set_cached_revision(plugin_id, changed_rev);
         self.notify_change(plugin_id, changed_rev);
         Ok(true)
     }
@@ -554,49 +574,46 @@ impl PluginStateStore {
 
     pub fn clear_plugin_scoped(
         &self,
-        scope: StorageScope,
+        _scope: StorageScope,
         plugin_id: &str,
     ) -> std::result::Result<(), String> {
         let scope_label = "floatsuite.state";
-        let db = self.db_for(scope);
         let rev = {
-            let mut guard = self
-                .buckets_for(scope)
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
+            let WorkspaceKvState { db, buckets } = &mut *kv;
             if let Some(db) = db.as_ref() {
                 db.clear_kv(plugin_id)
                     .map_err(|e| format!("{scope_label}.clear persistence error: {e}"))?;
             }
-            let bucket = guard.entry(plugin_id.to_owned()).or_default();
+            let bucket = buckets.entry(plugin_id.to_owned()).or_default();
             bucket.entries.clear();
             bucket.entry_sizes.clear();
             bucket.total_bytes = 0;
             bucket.revision = bucket.revision.saturating_add(1);
             bucket.revision
         };
+        self.set_cached_revision(plugin_id, rev);
         self.notify_change(plugin_id, rev);
         Ok(())
     }
 
     pub fn clear_all(&self) {
-        let mut guard = self
-            .workspace_buckets
+        let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
+        kv.buckets.clear();
+        drop(kv);
+        self.revisions
             .write()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.clear();
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn keys(&self, plugin_id: &str) -> Vec<String> {
         self.keys_scoped(StorageScope::Workspace, plugin_id)
     }
 
-    pub fn keys_scoped(&self, scope: StorageScope, plugin_id: &str) -> Vec<String> {
-        let guard = self
-            .buckets_for(scope)
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(bucket) = guard.get(plugin_id) else {
+    pub fn keys_scoped(&self, _scope: StorageScope, plugin_id: &str) -> Vec<String> {
+        let kv = self.workspace_kv.read().unwrap_or_else(|e| e.into_inner());
+        let Some(bucket) = kv.buckets.get(plugin_id) else {
             return Vec::new();
         };
         let mut keys: Vec<String> = bucket.entries.keys().cloned().collect();
@@ -616,7 +633,7 @@ impl PluginStateStore {
 
     pub fn push_scoped(
         &self,
-        scope: StorageScope,
+        _scope: StorageScope,
         plugin_id: &str,
         key: String,
         item: serde_json::Value,
@@ -626,13 +643,10 @@ impl PluginStateStore {
         let cap = max_items
             .unwrap_or(DEFAULT_STATE_PUSH_MAX_ITEMS)
             .clamp(1, HARD_STATE_PUSH_MAX_ITEMS);
-        let db = self.db_for(scope);
         let (len, rev) = {
-            let mut guard = self
-                .buckets_for(scope)
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            let bucket = guard.entry(plugin_id.to_owned()).or_default();
+            let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
+            let WorkspaceKvState { db, buckets } = &mut *kv;
+            let bucket = buckets.entry(plugin_id.to_owned()).or_default();
             let mut list = match bucket.entries.get(&key) {
                 Some(serde_json::Value::Array(arr)) => arr.clone(),
                 _ => Vec::new(),
@@ -668,16 +682,17 @@ impl PluginStateStore {
             bucket.revision = bucket.revision.saturating_add(1);
             (len, bucket.revision)
         };
+        self.set_cached_revision(plugin_id, rev);
         self.notify_change(plugin_id, rev);
         Ok(len)
     }
 
     pub fn revision(&self, plugin_id: &str) -> u64 {
-        let guard = self
-            .workspace_buckets
+        self.revisions
             .read()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.get(plugin_id).map_or(0, |b| b.revision)
+            .unwrap_or_else(|e| e.into_inner())
+            .get(plugin_id)
+            .map_or(0, |a| a.load(Ordering::Acquire))
     }
 
     fn require_records_db(&self, scope: StorageScope) -> std::result::Result<Arc<PluginDataStore>, String> {
@@ -1012,6 +1027,17 @@ impl PluginStateStore {
     }
 }
 
+fn is_bundle_entry_rel(rel: &Path) -> Option<&str> {
+    if rel.components().count() != 1 {
+        return None;
+    }
+    let name = rel.file_name().and_then(|s| s.to_str())?;
+    PLUGIN_BUNDLE_ENTRY_FILES
+        .iter()
+        .find(|e| e.eq_ignore_ascii_case(name))
+        .copied()
+}
+
 fn resolve_bundle_path(
     bundle_root: &Path,
     raw_rel: &str,
@@ -1047,48 +1073,76 @@ fn resolve_bundle_path(
         if clean_rel.as_os_str().is_empty() {
             return Err("fs.bundle: write path cannot be empty".to_owned());
         }
-        if clean_rel.components().count() == 1
-            && let Some(name) = clean_rel.file_name().and_then(|s| s.to_str())
-            && PLUGIN_BUNDLE_ENTRY_FILES
-                .iter()
-                .any(|e| e.eq_ignore_ascii_case(name))
-        {
+        if let Some(entry_name) = is_bundle_entry_rel(&clean_rel) {
             return Err(format!(
-                "fs.bundle: overwriting plugin entry script '{name}' is not permitted"
+                "fs.bundle: overwriting plugin entry script '{entry_name}' is not permitted"
             ));
         }
     }
     let canon_root = fs::canonicalize(bundle_root)
         .map_err(|e| format!("fs.bundle: failed to resolve bundle root: {e}"))?;
-    let full = if clean_rel.as_os_str().is_empty() {
-        canon_root.clone()
-    } else {
-        canon_root.join(&clean_rel)
-    };
-    let mut probe = full.as_path();
-    while !probe.exists() {
-        let Some(parent) = probe.parent() else {
-            return Err("fs.bundle: invalid target path".to_owned());
+
+    // Walk path components using `symlink_metadata` so dangling symlinks and intermediate
+    // symlinks escaping `canon_root` (or pointing at `index.js`/`plugin.js`) are always caught.
+    let mut cur = canon_root.clone();
+    let mut iter = clean_rel.components();
+    while let Some(comp) = iter.next() {
+        let Component::Normal(seg) = comp else {
+            continue;
         };
-        probe = parent;
+        let next = cur.join(seg);
+        match fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::canonicalize(&next).map_err(|_| {
+                    format!(
+                        "fs.bundle: path '{raw_rel}' traverses a dangling symlink and is not permitted"
+                    )
+                })?;
+                if !target.starts_with(&canon_root) {
+                    return Err(format!(
+                        "fs.bundle: path '{raw_rel}' escapes the .plugin/ bundle via symlink"
+                    ));
+                }
+                cur = target;
+            }
+            Ok(_) => {
+                cur = next;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur = next;
+                for rem in iter {
+                    if let Component::Normal(rem_seg) = rem {
+                        cur.push(rem_seg);
+                    }
+                }
+                break;
+            }
+            Err(e) => {
+                return Err(format!("fs.bundle: failed to inspect '{raw_rel}': {e}"));
+            }
+        }
     }
-    let canon_existing =
-        fs::canonicalize(probe).map_err(|e| format!("fs.bundle: failed to resolve path: {e}"))?;
-    if !canon_existing.starts_with(&canon_root) {
+
+    if !cur.starts_with(&canon_root) {
         return Err(format!(
             "fs.bundle: path '{raw_rel}' escapes the .plugin/ bundle via symlink"
         ));
     }
-    if full.exists() {
-        let canon_full = fs::canonicalize(&full)
-            .map_err(|e| format!("fs.bundle: failed to resolve target: {e}"))?;
-        if !canon_full.starts_with(&canon_root) {
+    let resolved_rel = cur
+        .strip_prefix(&canon_root)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| clean_rel.clone());
+    if for_write {
+        if resolved_rel.as_os_str().is_empty() {
+            return Err("fs.bundle: write path cannot target the bundle root".to_owned());
+        }
+        if let Some(entry_name) = is_bundle_entry_rel(&resolved_rel) {
             return Err(format!(
-                "fs.bundle: path '{raw_rel}' escapes the .plugin/ bundle via symlink"
+                "fs.bundle: overwriting plugin entry script '{entry_name}' is not permitted"
             ));
         }
     }
-    Ok((full, clean_rel))
+    Ok((cur, resolved_rel))
 }
 
 struct ActiveInvocationInner {
@@ -1123,6 +1177,7 @@ impl Default for ActiveInvocationContext {
 }
 
 impl ActiveInvocationContext {
+    #[cfg(test)]
     pub(crate) fn set(&self, plugin_id: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.plugin_id.clear();
@@ -1191,12 +1246,15 @@ impl ActiveInvocationContext {
     }
 
     pub(crate) fn ensure_not_render(&self, api: &str) -> std::result::Result<(), String> {
-        if self.hook_kind() == HookKind::Render {
-            return Err(format!(
+        match self.hook_kind() {
+            HookKind::Render => Err(format!(
                 "{api} cannot be called inside render(); use onEvent() or fs.task.spawn()"
-            ));
+            )),
+            HookKind::Load => Err(format!(
+                "{api} cannot be called at module top-level during plugin load; call it inside a hook or onTask()"
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Clamps `requested_ms` against the active hook's remaining deadline and checks cancellation.
@@ -1361,8 +1419,8 @@ pub(crate) fn install_host_api<'js>(
         build_badge_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
     crate::net_api::install_net_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
-    crate::sys_api::install_sys_api(ctx, &api_obj, active_plugin, state_store)?;
-    crate::util_api::install_util_api(ctx, &api_obj)?;
+    crate::sys_api::install_sys_api(ctx, &api_obj, active_plugin.clone(), state_store)?;
+    crate::util_api::install_util_api(ctx, &api_obj, active_plugin)?;
     ctx.globals().set("floatsuite", api_obj.clone())?;
     // Temporary compatibility alias for existing `.plugin` bundles written against `fs.*`.
     ctx.globals().set("fs", api_obj)?;
@@ -2044,10 +2102,13 @@ fn build_history_obj<'js>(
                 let req_obj = Object::new(ctx.clone())?;
                 let (req_head, req_body) = split_head_and_body(&detail.request_raw)
                     .unwrap_or((&detail.request_raw, &[]));
+                let (req_headers, req_headers_list) =
+                    raw_head_headers_and_list_to_js(&ctx, req_head)?;
                 req_obj.set("method", detail.summary.method.as_str())?;
                 req_obj.set("path", detail.summary.path.as_str())?;
                 req_obj.set("query", detail.summary.query.as_str())?;
-                req_obj.set("headers", raw_head_headers_to_js(&ctx, req_head)?)?;
+                req_obj.set("headers", req_headers)?;
+                req_obj.set("headersList", req_headers_list)?;
                 req_obj.set("body", String::from_utf8_lossy(req_body).as_ref())?;
                 req_obj.set("bodyBytes", bytes_to_js(&ctx, req_body)?)?;
                 req_obj.set("rawBytes", bytes_to_js(&ctx, &detail.request_raw)?)?;
@@ -2062,8 +2123,11 @@ fn build_history_obj<'js>(
                     MAX_GZIP_DECOMPRESS_BYTES,
                 )
                 .unwrap_or_else(|| resp_body.to_vec());
+                let (resp_headers, resp_headers_list) =
+                    raw_head_headers_and_list_to_js(&ctx, resp_head)?;
                 resp_obj.set("status", i32::from(detail.summary.status_code))?;
-                resp_obj.set("headers", raw_head_headers_to_js(&ctx, resp_head)?)?;
+                resp_obj.set("headers", resp_headers)?;
+                resp_obj.set("headersList", resp_headers_list)?;
                 resp_obj.set("body", String::from_utf8_lossy(&decoded_resp_body).as_ref())?;
                 resp_obj.set("bodyBytes", bytes_to_js(&ctx, &decoded_resp_body)?)?;
                 resp_obj.set("rawBytes", bytes_to_js(&ctx, &detail.response_raw)?)?;
@@ -2199,16 +2263,48 @@ fn history_summary_to_js<'js>(
     Ok(obj.into_value())
 }
 
-fn raw_head_headers_to_js<'js>(ctx: &Ctx<'js>, raw_head: &[u8]) -> Result<Value<'js>> {
+fn raw_head_headers_and_list_to_js<'js>(
+    ctx: &Ctx<'js>,
+    raw_head: &[u8],
+) -> Result<(Value<'js>, Value<'js>)> {
     let obj = Object::new(ctx.clone())?;
+    let list_arr = Array::new(ctx.clone())?;
     let text = String::from_utf8_lossy(raw_head);
+    let mut grouped: Vec<(&str, &str, Option<Vec<&str>>)> = Vec::new();
+    let mut list_idx = 0usize;
     for line in text.lines().skip(1) {
         let trimmed = line.trim_end_matches('\r');
-        if let Some((k, v)) = trimmed.split_once(':') {
-            obj.set(k.trim(), v.trim())?;
+        if let Some((raw_k, raw_v)) = trimmed.split_once(':') {
+            let k = raw_k.trim();
+            let v = raw_v.trim();
+            let pair = Array::new(ctx.clone())?;
+            pair.set(0, k)?;
+            pair.set(1, v)?;
+            list_arr.set(list_idx, pair)?;
+            list_idx += 1;
+            if let Some((_, first, extra)) = grouped
+                .iter_mut()
+                .find(|(ek, _, _)| ek.eq_ignore_ascii_case(k))
+            {
+                let vec = extra.get_or_insert_with(|| vec![*first]);
+                vec.push(v);
+            } else {
+                grouped.push((k, v, None));
+            }
         }
     }
-    Ok(obj.into_value())
+    for (k, first, extra) in grouped {
+        if let Some(vals) = extra {
+            let arr = Array::new(ctx.clone())?;
+            for (idx, val) in vals.iter().enumerate() {
+                arr.set(idx, *val)?;
+            }
+            obj.set(k, arr)?;
+        } else {
+            obj.set(k, first)?;
+        }
+    }
+    Ok((obj.into_value(), list_arr.into_value()))
 }
 
 fn build_clipboard_obj<'js>(
@@ -2648,6 +2744,8 @@ fn build_bundle_obj<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, rel: String, text: String| -> Result<u32> {
+                    tag.ensure_not_render("fs.bundle.writeText")
+                        .map_err(|e| throw_err(&ctx, e))?;
                     let pid = tag.get();
                     let n = st
                         .bundle_write_bytes(&pid, &rel, text.as_bytes())
@@ -2666,6 +2764,8 @@ fn build_bundle_obj<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, rel: String, data: Value<'js>| -> Result<u32> {
+                    tag.ensure_not_render("fs.bundle.writeBytes")
+                        .map_err(|e| throw_err(&ctx, e))?;
                     let pid = tag.get();
                     let bytes = value_to_bytes(&ctx, data)?;
                     let n = st
@@ -4164,5 +4264,209 @@ mod tests {
             PluginHostEvent::SetBadge { plugin_id, badge: None }
                 if plugin_id == "shiro-detect"
         )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_sandbox_rejects_dangling_and_entry_alias_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let outer = tempfile::tempdir().expect("outer");
+        let bundle = outer.path().join("demo.plugin");
+        fs::create_dir_all(bundle.join("sub")).expect("mkdir");
+        fs::write(bundle.join("index.js"), "export const manifest = { id: 'demo' };").expect("entry");
+        fs::write(bundle.join("allowed.txt"), "ok").expect("allowed");
+
+        let outside_nonexistent = outer.path().join("pwned.txt");
+        let outside_dir = outer.path().join("outside_dir");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+        symlink(&outside_nonexistent, bundle.join("dangling_out")).expect("dangling symlink");
+        symlink(&outside_dir, bundle.join("ext_dir")).expect("ext dir symlink");
+        symlink(bundle.join("index.js"), bundle.join("alias_entry")).expect("alias symlink");
+        symlink("../index.js", bundle.join("sub/rel_entry")).expect("rel alias symlink");
+        symlink("allowed.txt", bundle.join("internal_ok")).expect("internal ok symlink");
+
+        let store = PluginStateStore::new();
+        store.set_bundle_root("demo", Some(bundle.clone()));
+
+        assert!(
+            store.bundle_write_bytes("demo", "dangling_out", b"pwn").is_err(),
+            "dangling symlink write must be rejected"
+        );
+        assert!(!outside_nonexistent.exists(), "must not create file outside bundle");
+
+        assert!(
+            store.bundle_write_bytes("demo", "ext_dir/escape.txt", b"pwn").is_err(),
+            "external dir symlink write must be rejected"
+        );
+        assert!(!outside_dir.join("escape.txt").exists());
+
+        assert!(
+            store.bundle_write_bytes("demo", "alias_entry", b"hijacked").is_err(),
+            "direct internal symlink to index.js must be blocked"
+        );
+        assert!(
+            store.bundle_write_bytes("demo", "sub/rel_entry", b"hijacked").is_err(),
+            "relative internal symlink to index.js must be blocked"
+        );
+        assert!(
+            fs::read_to_string(bundle.join("index.js"))
+                .unwrap()
+                .contains("manifest")
+        );
+
+        // Internal symlink to a normal file inside the bundle remains allowed.
+        store
+            .bundle_write_bytes("demo", "internal_ok", b"updated")
+            .expect("internal non-entry symlink allowed");
+        assert_eq!(fs::read_to_string(bundle.join("allowed.txt")).unwrap(), "updated");
+    }
+
+    #[test]
+    fn attach_workspace_store_atomically_swaps_db_and_buckets() {
+        let dir_a = tempfile::tempdir().expect("ws a");
+        let dir_b = tempfile::tempdir().expect("ws b");
+        let db_a = Arc::new(PluginDataStore::open(&dir_a.path().join("data.db")).expect("db a"));
+        let db_b = Arc::new(PluginDataStore::open(&dir_b.path().join("data.db")).expect("db b"));
+
+        let store = PluginStateStore::new();
+        store.attach_workspace_store(Some(Arc::clone(&db_a)));
+        store
+            .push("p1", "items".to_owned(), serde_json::json!("from-A"), None)
+            .expect("push a");
+        assert_eq!(store.revision("p1"), 1);
+
+        // Concurrent writer hammering push while swapping to Workspace B.
+        let writer_store = store.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_w = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut i = 0u32;
+            while !stop_w.load(Ordering::Acquire) && i < 200 {
+                let _ = writer_store.push("p1", "items".to_owned(), serde_json::json!(i), None);
+                i += 1;
+            }
+        });
+        std::thread::sleep(Duration::from_millis(2));
+        store.attach_workspace_store(Some(Arc::clone(&db_b)));
+        stop.store(true, Ordering::Release);
+        handle.join().expect("join");
+
+        // Workspace B's DB must NEVER contain Workspace A's `"from-A"` sentinel!
+        let b_kv = db_b.load_all_kv().expect("load b");
+        if let Some(p1_map) = b_kv.get("p1")
+            && let Some((val, _)) = p1_map.get("items")
+        {
+            let text = serde_json::to_string(val).unwrap();
+            assert!(
+                !text.contains("from-A"),
+                "Workspace A data leaked into Workspace B DB: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn bundle_write_blocked_in_render_and_load_and_dry_run_suppresses_host_events() {
+        let dir = tempfile::tempdir().expect("bundle");
+        let bundle = dir.path().join("g.plugin");
+        fs::create_dir_all(&bundle).expect("mkdir");
+        fs::write(bundle.join("index.js"), "").expect("entry");
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev_ref = Arc::clone(&events);
+        let state = PluginStateStore::new();
+        state.set_bundle_root("g", Some(bundle));
+        state.set_host_event_sink(Some(Arc::new(move |ev| {
+            ev_ref.lock().expect("lock").push(ev);
+        })));
+        state.set_mode(PluginHostMode::DryRun);
+        state.emit_host_event(PluginHostEvent::Notify {
+            plugin_id: "g".to_owned(),
+            message: "must-not-deliver".to_owned(),
+            tone: PluginUiTone::Info,
+        });
+        assert!(
+            events.lock().expect("lock").is_empty(),
+            "DryRun must suppress emit_host_event"
+        );
+
+        let rt = rquickjs::Runtime::new().expect("rt");
+        let ctx = rquickjs::Context::full(&rt).expect("ctx");
+        let inv = ActiveInvocationContext::default();
+        let sink: LogSink = Arc::new(|_, _, _| {});
+        ctx.with(|c| {
+            install_host_api(&c, inv.clone(), sink, state).expect("install");
+            for phase in [HookKind::Render, HookKind::Load] {
+                inv.begin("g", phase, 500, None);
+                assert!(c.eval::<u32, _>(r#"fs.bundle.writeText("x.txt", "hi")"#).is_err());
+                let _ = c.catch();
+                assert!(c.eval::<u32, _>(r#"fs.bundle.writeBytes("x.bin", "hi")"#).is_err());
+                let _ = c.catch();
+            }
+        });
+    }
+
+    #[test]
+    fn history_get_groups_duplicate_headers_and_exposes_headers_list() {
+        use floatsuite_core::storage::{HistoryStore, NewHistoryEntry};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history = Arc::new(HistoryStore::open(&dir.path().join("h.db")).expect("history"));
+        let inserted = history
+            .insert(NewHistoryEntry {
+                timestamp_ms: 1_700_000_000_000,
+                scheme: "https".to_owned(),
+                host: "multi.local".to_owned(),
+                port: 443,
+                method: "GET".to_owned(),
+                path: "/cookies".to_owned(),
+                query: String::new(),
+                status_code: 200,
+                mime_type: "text/plain".to_owned(),
+                duration_ms: 5,
+                tls: true,
+                request_raw: b"GET /cookies HTTP/1.1\r\nHost: multi.local\r\nX-Dup: a\r\nx-dup: b\r\n\r\n".to_vec(),
+                response_raw: b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Type: text/plain\r\n\r\nok".to_vec(),
+                response_content_encoding: None,
+                edited: false,
+                truncated: false,
+                tags: Vec::new(),
+                note: String::new(),
+            })
+            .expect("insert");
+
+        let state = PluginStateStore::new();
+        state.attach_history_store(Some(history));
+        let rt = rquickjs::Runtime::new().expect("rt");
+        let ctx = rquickjs::Context::full(&rt).expect("ctx");
+        let inv = ActiveInvocationContext::default();
+        inv.begin("h-test", HookKind::Event, 5_000, None);
+        let sink: LogSink = Arc::new(|_, _, _| {});
+        ctx.with(|c| {
+            install_host_api(&c, inv, sink, state).expect("install");
+            let ok: bool = c
+                .eval(format!(
+                    r#"(function() {{
+                        const d = fs.history.get({id});
+                        if (!Array.isArray(d.request.headers["X-Dup"]) || d.request.headers["X-Dup"].length !== 2) {{
+                            throw new Error("req dup headers: " + JSON.stringify(d.request.headers));
+                        }}
+                        if (!Array.isArray(d.response.headers["Set-Cookie"]) || d.response.headers["Set-Cookie"].length !== 2) {{
+                            throw new Error("resp dup headers: " + JSON.stringify(d.response.headers));
+                        }}
+                        if (!Array.isArray(d.response.headersList) || d.response.headersList.length !== 3) {{
+                            throw new Error("resp headersList: " + JSON.stringify(d.response.headersList));
+                        }}
+                        if (d.response.headersList[0][0] !== "Set-Cookie" || d.response.headersList[1][1] !== "b=2") {{
+                            throw new Error("resp headersList order mismatch");
+                        }}
+                        return true;
+                    }})()"#,
+                    id = inserted.id
+                ))
+                .expect("eval history multi-header");
+            assert!(ok);
+        });
     }
 }

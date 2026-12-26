@@ -251,6 +251,9 @@ pub fn check_plugin_source(
             return report;
         }
     };
+    if let Some(dir) = compiled.bundle_dir.as_ref() {
+        state_store.set_bundle_root(&compiled.manifest.id, Some(dir.clone()));
+    }
 
     report.manifest = Some(PluginManifestSummary {
         id: compiled.manifest.id.clone(),
@@ -601,7 +604,9 @@ pub fn check_plugin_source(
             });
             continue;
         }
-        dry_tasks.mark_running(&req.id);
+        if !dry_tasks.mark_running(&req.id) {
+            continue;
+        }
         let dt_prog = Arc::clone(&dry_tasks);
         let tid_prog = req.id.clone();
         let prog_cb = Arc::new(move |done: u64, total: u64, msg: String| {

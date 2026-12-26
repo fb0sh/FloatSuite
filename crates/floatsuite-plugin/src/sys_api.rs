@@ -350,7 +350,30 @@ fn write_file_bytes_with_overlay(
             match guard.get(path) {
                 Some(Some(prev)) => prev.clone(),
                 Some(None) => Vec::new(),
-                None => fs::read(path).unwrap_or_default(),
+                None => match fs::metadata(path) {
+                    Ok(meta) => {
+                        if !meta.is_file() {
+                            return Err(format!("fs.file: '{}' is not a file", path.display()));
+                        }
+                        if meta.len() > MAX_FILE_IO_BYTES as u64
+                            || meta.len().saturating_add(bytes.len() as u64)
+                                > MAX_FILE_IO_BYTES as u64
+                        {
+                            return Err(format!(
+                                "fs.file: '{}' exceeds {} MiB limit",
+                                path.display(),
+                                MAX_FILE_IO_BYTES / (1024 * 1024)
+                            ));
+                        }
+                        fs::read(path).map_err(|e| {
+                            format!("fs.file: failed to read '{}': {e}", path.display())
+                        })?
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(e) => {
+                        return Err(format!("fs.file: cannot read '{}': {e}", path.display()));
+                    }
+                },
             }
         } else {
             Vec::new()
@@ -1026,5 +1049,29 @@ mod tests {
         assert!(err2.contains("cancelled"));
         assert!(started.elapsed() < Duration::from_millis(400));
         t.join().expect("join");
+    }
+
+    #[test]
+    fn dry_run_append_validates_target_before_reading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("a_dir");
+        fs::create_dir_all(&sub).expect("mkdir");
+
+        let dry = PluginStateStore::new();
+        dry.set_mode(PluginHostMode::DryRun);
+
+        let err = write_file_bytes_with_overlay(&sub, b"hello", true, &dry)
+            .expect_err("appending to directory in DryRun must return an error");
+        assert!(err.contains("not a file"), "unexpected err: {err}");
+
+        // Appending to nonexistent file in DryRun succeeds in overlay without touching disk.
+        let missing = dir.path().join("new_append.txt");
+        write_file_bytes_with_overlay(&missing, b"part1", true, &dry).expect("append 1");
+        write_file_bytes_with_overlay(&missing, b"+part2", true, &dry).expect("append 2");
+        assert!(!missing.exists());
+        assert_eq!(
+            read_file_bytes_with_overlay(&missing, &dry).expect("read overlay"),
+            b"part1+part2"
+        );
     }
 }

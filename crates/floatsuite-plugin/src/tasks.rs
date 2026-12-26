@@ -19,7 +19,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use crate::host_api::PluginStateStore;
 use crate::quickjs::WorkerVm;
-use crate::runtime::{CompiledPlugin, LogSink, PluginError};
+use crate::runtime::{CompiledPlugin, LogSink};
 use crate::types::{PluginLogLevel, PluginTaskStatus, PluginTaskSummary};
 
 const TASK_WORKER_THREADS: usize = 4;
@@ -260,24 +260,36 @@ impl PluginTaskManager {
             (summary, cancel)
         };
 
-        self.state_store.notify_plugin_changed(plugin_id);
-
         if !self.dry_run {
-            let tx_guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(tx) = tx_guard.as_ref() else {
-                return Err("plugin task pool shut down".to_owned());
+            let send_err = {
+                let tx_guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+                match tx_guard.as_ref() {
+                    None => Some("plugin task pool shut down".to_owned()),
+                    Some(tx) => tx
+                        .send(QueuedTask {
+                            id: summary.id.clone(),
+                            plugin_id: plugin_id.to_owned(),
+                            name,
+                            title: display_title,
+                            payload,
+                            timeout_ms: eff_timeout,
+                            cancel,
+                        })
+                        .err()
+                        .map(|_| "plugin task pool disconnected".to_owned()),
+                }
             };
-            tx.send(QueuedTask {
-                id: summary.id.clone(),
-                plugin_id: plugin_id.to_owned(),
-                name,
-                title: display_title,
-                payload,
-                timeout_ms: eff_timeout,
-                cancel,
-            })
-            .map_err(|_| "plugin task pool disconnected".to_owned())?;
+            if let Some(err) = send_err {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.tasks.remove(&summary.id);
+                if let Some(order) = st.order_by_plugin.get_mut(plugin_id) {
+                    order.retain(|id| id != &summary.id);
+                }
+                return Err(err);
+            }
         }
+
+        self.state_store.notify_plugin_changed(plugin_id);
 
         Ok(summary)
     }
@@ -313,23 +325,27 @@ impl PluginTaskManager {
         }
     }
 
-    /// Marks a task as running.
-    pub fn mark_running(&self, task_id: &str) {
-        let pid = {
+    /// Marks a task as running. Returns `true` if the task transitioned to `Running`, or `false`
+    /// if it was already cancelled or removed (callers must skip VM invocation when `false`).
+    pub fn mark_running(&self, task_id: &str) -> bool {
+        let (started, pid) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rec) = st.tasks.get_mut(task_id) else {
-                return;
+                return false;
             };
-            if rec.cancel.load(Ordering::Acquire) {
+            let started = if rec.cancel.load(Ordering::Acquire) {
                 rec.summary.status = PluginTaskStatus::Cancelled;
                 rec.summary.finished_at_ms = Some(now_ms());
+                false
             } else {
                 rec.summary.status = PluginTaskStatus::Running;
                 rec.summary.started_at_ms = Some(now_ms());
-            }
-            rec.summary.plugin_id.clone()
+                true
+            };
+            (started, rec.summary.plugin_id.clone())
         };
         self.state_store.notify_plugin_changed(&pid);
+        started
     }
 
     /// Records terminal status (Done / Error / Cancelled) and triggers immediate UI refresh.
@@ -440,9 +456,11 @@ impl PluginTaskManager {
     }
 
     /// Cancels all in-flight tasks across all plugins (e.g. on reload or workspace switch).
+    /// Returns the total number of cancelled tasks.
     pub fn cancel_all(&self) -> usize {
-        let affected_plugins: Vec<String> = {
+        let (cancelled_count, affected_plugins): (usize, Vec<String>) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut count = 0usize;
             let mut pids = Vec::new();
             for rec in st.tasks.values_mut() {
                 if matches!(
@@ -454,18 +472,71 @@ impl PluginTaskManager {
                         rec.summary.status = PluginTaskStatus::Cancelled;
                         rec.summary.finished_at_ms = Some(now_ms());
                     }
+                    count += 1;
                     if !pids.contains(&rec.summary.plugin_id) {
                         pids.push(rec.summary.plugin_id.clone());
                     }
                 }
             }
-            pids
+            (count, pids)
         };
-        let n = affected_plugins.len();
         for pid in affected_plugins {
             self.state_store.notify_plugin_changed(&pid);
         }
-        n
+        cancelled_count
+    }
+
+    /// Cancels all in-flight tasks and removes all task records across every plugin
+    /// (used on workspace close/switch so task history never leaks across workspaces).
+    pub fn clear_all(&self) {
+        let affected_plugins: Vec<String> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pids = Vec::new();
+            for rec in st.tasks.values() {
+                if matches!(
+                    rec.summary.status,
+                    PluginTaskStatus::Queued | PluginTaskStatus::Running
+                ) {
+                    rec.cancel.store(true, Ordering::Release);
+                }
+                if !pids.contains(&rec.summary.plugin_id) {
+                    pids.push(rec.summary.plugin_id.clone());
+                }
+            }
+            st.tasks.clear();
+            st.order_by_plugin.clear();
+            st.dry_run_queue.clear();
+            pids
+        };
+        for pid in affected_plugins {
+            self.state_store.notify_plugin_changed(&pid);
+        }
+    }
+
+    /// Cancels any in-flight tasks and removes all task records for a removed plugin.
+    pub fn remove_plugin(&self, plugin_id: &str) {
+        let had_any = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(order) = st.order_by_plugin.remove(plugin_id) else {
+                return;
+            };
+            let any = !order.is_empty();
+            for id in order {
+                if let Some(rec) = st.tasks.remove(&id)
+                    && matches!(
+                        rec.summary.status,
+                        PluginTaskStatus::Queued | PluginTaskStatus::Running
+                    )
+                {
+                    rec.cancel.store(true, Ordering::Release);
+                }
+            }
+            st.dry_run_queue.retain(|r| r.plugin_id != plugin_id);
+            any
+        };
+        if had_any {
+            self.state_store.notify_plugin_changed(plugin_id);
+        }
     }
 
     /// Removes finished (`Done`/`Error`/`Cancelled`) tasks for `plugin_id`.
@@ -599,7 +670,9 @@ fn task_worker_loop(
                 }
             }
         }
-        mgr.mark_running(&task.id);
+        if !mgr.mark_running(&task.id) {
+            continue;
+        }
         drop(mgr);
 
         let mgr_prog = Weak::clone(&mgr_weak);
@@ -625,12 +698,7 @@ fn task_worker_loop(
             &state_store,
         );
 
-        let reset_vm = matches!(
-            &res,
-            Err(PluginError::Runtime(msg))
-                if msg.to_ascii_lowercase().contains("out of memory")
-                    || msg.to_ascii_lowercase().contains("stack overflow")
-        );
+        let reset_vm = crate::pool::should_reset_worker_vm(&res);
 
         if let Some(mgr) = mgr_weak.upgrade() {
             if task.cancel.load(Ordering::Acquire) {
@@ -682,5 +750,36 @@ mod tests {
         let dry_weak = Arc::downgrade(&dry);
         drop(dry);
         assert!(dry_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn task_manager_cancel_all_returns_task_count_and_mark_running_skips_cancelled() {
+        let store = PluginStateStore::new();
+        let dry = PluginTaskManager::new_dry_run(store);
+
+        let t1 = dry
+            .spawn("p1", "job1".to_owned(), serde_json::Value::Null, None, None, None)
+            .expect("t1");
+        let t2 = dry
+            .spawn("p1", "job2".to_owned(), serde_json::Value::Null, None, None, None)
+            .expect("t2");
+        let _t3 = dry
+            .spawn("p1", "job3".to_owned(), serde_json::Value::Null, None, None, None)
+            .expect("t3");
+
+        // Cancelling t1 before mark_running must cause mark_running to return false.
+        assert!(dry.cancel("p1", &t1.id));
+        assert!(
+            !dry.mark_running(&t1.id),
+            "mark_running must return false for already-cancelled task"
+        );
+
+        // cancel_all must return the count of cancelled tasks (2 remaining: t2 + t3), not 1 plugin!
+        assert_eq!(dry.cancel_all(), 2);
+        assert!(!dry.mark_running(&t2.id));
+
+        // clear_all wipes all finished/cancelled task records cleanly.
+        dry.clear_all();
+        assert!(dry.list_for_plugin("p1").is_empty());
     }
 }

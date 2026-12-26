@@ -299,7 +299,7 @@ fn worker_loop(rx: Receiver<WorkItem>, log_sink: LogSink, state_store: PluginSta
                     &log_sink,
                     &state_store,
                 );
-                let reset = is_oom_error(&res);
+                let reset = should_reset_worker_vm(&res);
                 let _ = reply.send(res);
                 reset
             }
@@ -316,7 +316,7 @@ fn worker_loop(rx: Receiver<WorkItem>, log_sink: LogSink, state_store: PluginSta
                     &log_sink,
                     &state_store,
                 );
-                let reset = is_oom_error(&res);
+                let reset = should_reset_worker_vm(&res);
                 let _ = reply.send(res);
                 reset
             }
@@ -335,7 +335,7 @@ fn worker_loop(rx: Receiver<WorkItem>, log_sink: LogSink, state_store: PluginSta
                     &log_sink,
                     &state_store,
                 );
-                let reset = is_oom_error(&res);
+                let reset = should_reset_worker_vm(&res);
                 let _ = reply.send(res);
                 reset
             }
@@ -356,7 +356,7 @@ fn worker_loop(rx: Receiver<WorkItem>, log_sink: LogSink, state_store: PluginSta
                     &log_sink,
                     &state_store,
                 );
-                let reset = is_oom_error(&res);
+                let reset = should_reset_worker_vm(&res);
                 let _ = reply.send(res);
                 reset
             }
@@ -381,7 +381,7 @@ fn worker_loop(rx: Receiver<WorkItem>, log_sink: LogSink, state_store: PluginSta
                     &log_sink,
                     &state_store,
                 );
-                let reset = is_oom_error(&res);
+                let reset = should_reset_worker_vm(&res);
                 let _ = reply.send(res);
                 reset
             }
@@ -392,13 +392,22 @@ fn worker_loop(rx: Receiver<WorkItem>, log_sink: LogSink, state_store: PluginSta
     }
 }
 
-fn is_oom_error<T>(res: &Result<T, PluginError>) -> bool {
-    matches!(
-        res,
-        Err(PluginError::Runtime(msg))
-            if msg.to_ascii_lowercase().contains("out of memory")
-                || msg.to_ascii_lowercase().contains("stack overflow")
-    )
+/// Returns `true` when the shared worker QuickJS VM should be torn down and recreated
+/// (timeout, OOM including QuickJS hard-OOM `JS_NULL`, or JS stack overflow in either
+/// compile or runtime paths).
+pub(crate) fn should_reset_worker_vm<T>(res: &Result<T, PluginError>) -> bool {
+    match res {
+        Err(PluginError::Timeout(_)) => true,
+        Err(PluginError::Runtime(msg) | PluginError::Compile(msg)) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("out of memory")
+                || lower.contains("stack overflow")
+                || lower.contains("maximum call stack")
+                || lower.contains("js threw value: null")
+                || lower.contains("interrupted")
+        }
+        _ => false,
+    }
 }
 
 fn reply_error(item: WorkItem, err: PluginError) {
@@ -502,5 +511,77 @@ mod tests {
         for h in handles {
             assert!(h.join().expect("join").is_ok());
         }
+    }
+
+    #[test]
+    fn should_reset_worker_vm_covers_timeout_stack_overflow_and_null_oom() {
+        assert!(should_reset_worker_vm::<()>(&Err(PluginError::Timeout(200))));
+        assert!(should_reset_worker_vm::<()>(&Err(PluginError::Runtime(
+            "Maximum call stack size exceeded".to_owned()
+        ))));
+        assert!(should_reset_worker_vm::<()>(&Err(PluginError::Runtime(
+            "JS threw value: Null".to_owned()
+        ))));
+        assert!(should_reset_worker_vm::<()>(&Err(PluginError::Compile(
+            "out of memory".to_owned()
+        ))));
+        assert!(!should_reset_worker_vm::<()>(&Err(PluginError::Runtime(
+            "normal application error".to_owned()
+        ))));
+
+        // End-to-end: infinite recursion resets worker VM cleanly and subsequent plugin runs fine.
+        let sink: LogSink = Arc::new(|_, _, _| {});
+        let store = PluginStateStore::new();
+        let pool = QuickJsWorkerPool::new(Some(1), sink, store);
+        let bad = pool
+            .inspect_plugin(
+                PathBuf::from("bad.plugin/index.js"),
+                PluginOrigin::Workspace,
+                r#"
+                export const manifest = { id: "bad", name: "Bad", scopes: ["*"] };
+                export function onRequest(req) {
+                    globalThis.__poisoned = true;
+                    function boom() { return boom(); }
+                    boom();
+                }
+                "#
+                .to_owned(),
+            )
+            .expect("compile bad");
+        let good = pool
+            .inspect_plugin(
+                PathBuf::from("good.plugin/index.js"),
+                PluginOrigin::Workspace,
+                r#"
+                export const manifest = { id: "good", name: "Good", scopes: ["*"] };
+                export function onRequest(req) {
+                    if (globalThis.__poisoned) throw new Error("VM was not reset!");
+                    return { headers: { "X-Clean": "1" } };
+                }
+                "#
+                .to_owned(),
+            )
+            .expect("compile good");
+
+        let input = RequestHookInput {
+            meta: RequestHookMeta {
+                scheme: "http".to_owned(),
+                host: "example.com".to_owned(),
+                port: 80,
+                method: "GET".to_owned(),
+                path: "/".to_owned(),
+                query: String::new(),
+                content_type: None,
+                body_len: 0,
+            },
+            headers: vec![("Host".to_owned(), "example.com".to_owned())],
+            body: Arc::from(&[][..]),
+        };
+
+        assert!(pool.invoke_request(1, &bad, &input).is_err());
+        let ok = pool
+            .invoke_request(1, &good, &input)
+            .expect("clean VM after stack overflow reset");
+        assert!(matches!(ok, RequestPatch::Modify(_)));
     }
 }

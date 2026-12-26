@@ -14,15 +14,17 @@ enum HostPattern {
 }
 
 impl HostPattern {
-    fn matches(&self, host_lower: &str) -> bool {
+    #[inline]
+    fn matches(&self, host: &str) -> bool {
         match self {
             Self::Any => true,
-            Self::Exact(target) => host_lower == target,
+            Self::Exact(target) => host.eq_ignore_ascii_case(target),
             Self::Suffix(suffix) => {
-                host_lower == suffix
-                    || (host_lower.len() > suffix.len()
-                        && host_lower.ends_with(suffix.as_str())
-                        && host_lower.as_bytes()[host_lower.len() - suffix.len() - 1] == b'.')
+                host.eq_ignore_ascii_case(suffix)
+                    || (host.len() > suffix.len()
+                        && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+                        && host.as_bytes()[host.len() - suffix.len()..]
+                            .eq_ignore_ascii_case(suffix.as_bytes()))
             }
         }
     }
@@ -98,8 +100,9 @@ impl ScopeRule {
         })
     }
 
-    fn matches(&self, host_lower: &str, port: u16, path: &str) -> bool {
-        if !self.host.matches(host_lower) {
+    #[inline]
+    fn matches(&self, host: &str, port: u16, path: &str) -> bool {
+        if !self.host.matches(host) {
             return false;
         }
         if let Some(expected_port) = self.port
@@ -175,10 +178,9 @@ impl ScopeMatcher {
         if !self.matches_content_type(meta.content_type.as_deref()) {
             return false;
         }
-        let host_lower = meta.host.to_ascii_lowercase();
         self.rules
             .iter()
-            .any(|rule| rule.matches(&host_lower, meta.port, &meta.path))
+            .any(|rule| rule.matches(&meta.host, meta.port, &meta.path))
     }
 
     pub fn matches_response(&self, meta: &ResponseHookMeta) -> bool {
@@ -196,10 +198,9 @@ impl ScopeMatcher {
         if !self.matches_content_type(meta.content_type.as_deref()) {
             return false;
         }
-        let host_lower = meta.host.to_ascii_lowercase();
         self.rules
             .iter()
-            .any(|rule| rule.matches(&host_lower, meta.port, &meta.path))
+            .any(|rule| rule.matches(&meta.host, meta.port, &meta.path))
     }
 
     fn matches_method(&self, method: &str) -> bool {
@@ -219,20 +220,49 @@ impl ScopeMatcher {
         let Some(raw) = ct else {
             return false;
         };
-        let mime = raw
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+        let mime = raw.split(';').next().unwrap_or("").trim();
+        let mime_bytes = mime.as_bytes();
         self.content_types.iter().any(|pat| {
             if pat.contains('*') {
-                glob_match(pat.as_str(), &mime)
+                glob_match_ascii_icase(pat.as_str(), mime)
             } else {
-                mime.starts_with(pat.as_str())
+                let pat_bytes = pat.as_bytes();
+                mime_bytes.len() >= pat_bytes.len()
+                    && mime_bytes[..pat_bytes.len()].eq_ignore_ascii_case(pat_bytes)
             }
         })
     }
+}
+
+/// ASCII case-insensitive `*` wildcard glob matcher on byte slices (zero allocation).
+fn glob_match_ascii_icase(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi].eq_ignore_ascii_case(&t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Simple `*` wildcard glob matcher on byte slices (O(N) worst-case via two-pointer backtracking).

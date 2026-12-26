@@ -175,6 +175,9 @@ fn parse_http_url(raw: &str) -> std::result::Result<ParsedUrl, String> {
     } else {
         (authority.to_owned(), default_port)
     };
+    if port == 0 {
+        return Err(format!("invalid port '0' in URL '{trimmed}'"));
+    }
     if host.is_empty() {
         return Err(format!("invalid URL '{trimmed}': empty host"));
     }
@@ -205,13 +208,60 @@ fn parse_http_url(raw: &str) -> std::result::Result<ParsedUrl, String> {
     })
 }
 
+fn format_host_for_authority(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
+}
+
+fn parse_valid_port<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    default: Option<u16>,
+    api_name: &str,
+) -> Result<u16> {
+    let v: Value = obj.get("port")?;
+    if v.is_undefined() || v.is_null() {
+        return default.ok_or_else(|| throw_err(ctx, format!("{api_name} requires valid 'port'")));
+    }
+    let raw: Option<i64> = if let Some(i) = v.as_int() {
+        Some(i64::from(i))
+    } else if let Some(f) = v.as_float()
+        && f.is_finite()
+        && f.fract() == 0.0
+        && f >= i64::MIN as f64
+        && f <= i64::MAX as f64
+    {
+        Some(f as i64)
+    } else {
+        None
+    };
+    match raw {
+        Some(p) if (1..=65535).contains(&p) => Ok(p as u16),
+        _ => Err(throw_err(
+            ctx,
+            format!("{api_name}: invalid port (must be an integer in 1..=65535)"),
+        )),
+    }
+}
+
 fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> std::result::Result<ParsedUrl, String> {
     let loc = location.trim();
-    if loc.starts_with("http://") || loc.starts_with("https://") {
+    if loc
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || loc
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
         return parse_http_url(loc);
     }
     if let Some(rest) = loc.strip_prefix("//") {
-        return parse_http_url(&format!("{}:{rest}", base.scheme));
+        return parse_http_url(&format!("{}://{rest}", base.scheme));
     }
     let loc = loc.split('#').next().unwrap_or(loc);
     let (path, query) = if loc.starts_with('/') {
@@ -563,8 +613,8 @@ fn parse_request_spec<'js>(
         let host = opt_string(&obj, "host")?
             .filter(|h| !h.trim().is_empty())
             .ok_or_else(|| throw_err(ctx, "fs.http.raw requires non-empty 'host'"))?;
-        let default_port = if scheme == "https" { 443 } else { 80 };
-        let port = opt_u64(&obj, "port", default_port)? as u16;
+        let default_port: u16 = if scheme == "https" { 443 } else { 80 };
+        let port = parse_valid_port(ctx, &obj, Some(default_port), "fs.http.raw")?;
         let auto_cl = opt_bool(&obj, "autoContentLength", false)?;
         let (method, path, query) = extract_raw_request_line_meta(&raw_wire);
         return Ok(HttpRequestSpec {
@@ -596,8 +646,8 @@ fn parse_request_spec<'js>(
         let scheme = opt_string(&obj, "scheme")?
             .unwrap_or_else(|| "http".to_owned())
             .to_ascii_lowercase();
-        let default_port = if scheme == "https" { 443 } else { 80 };
-        let port = opt_u64(&obj, "port", default_port)? as u16;
+        let default_port: u16 = if scheme == "https" { 443 } else { 80 };
+        let port = parse_valid_port(ctx, &obj, Some(default_port), "fs.http.request")?;
         let path = opt_string(&obj, "path")?.unwrap_or_else(|| "/".to_owned());
         let query = opt_string(&obj, "query")?.unwrap_or_default();
         ParsedUrl {
@@ -780,7 +830,8 @@ fn rewrite_raw_first_line_to_absolute(raw: &[u8], target: &TargetEndpoint) -> Ve
     if req_target.starts_with("http://") || req_target.starts_with("https://") {
         return raw.to_vec();
     }
-    let abs = format!("{}://{}:{}{}", target.scheme, target.host, target.port, req_target);
+    let host_auth = format_host_for_authority(&target.host);
+    let abs = format!("{}://{}:{}{}", target.scheme, host_auth, target.port, req_target);
     let mut out = Vec::with_capacity(raw.len() + abs.len());
     out.extend_from_slice(format!("{method} {abs} {ver}").as_bytes());
     if has_cr {
@@ -821,8 +872,9 @@ async fn send_via_http_proxy(
         let _ = tcp.set_nodelay(true);
 
         if use_tls {
+            let target_auth = format_host_for_authority(&target_host);
             let connect_req = format!(
-                "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n\r\n"
+                "CONNECT {target_auth}:{target_port} HTTP/1.1\r\nHost: {target_auth}:{target_port}\r\n\r\n"
             );
             tcp.write_all(connect_req.as_bytes())
                 .await
@@ -1045,6 +1097,8 @@ async fn execute_http_spec_inner(
         } => {
             let mut redirects = Vec::new();
             let mut hop = 0usize;
+            let mut active_connect_host = spec.connect_host.clone();
+            let mut active_sni = spec.sni.clone();
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -1080,8 +1134,8 @@ async fn execute_http_spec_inner(
                             &wire,
                             &method,
                             send_opts,
-                            spec.connect_host.as_deref(),
-                            spec.sni.as_deref(),
+                            active_connect_host.as_deref(),
+                            active_sni.as_deref(),
                             spec.max_response_bytes,
                             cancel_rx.clone(),
                         )
@@ -1096,7 +1150,7 @@ async fn execute_http_spec_inner(
                             &wire,
                             &method,
                             send_opts,
-                            spec.sni.as_deref(),
+                            active_sni.as_deref(),
                             spec.max_response_bytes,
                             cancel_rx.clone(),
                         )
@@ -1136,8 +1190,23 @@ async fn execute_http_spec_inner(
                         location: loc.clone(),
                     });
                     let next_url = resolve_redirect_url(&url, &loc)?;
-                    if next_url.host != url.host || next_url.port != url.port {
-                        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("host"));
+                    let scheme_changed = !next_url.scheme.eq_ignore_ascii_case(&url.scheme);
+                    let host_changed = !next_url.host.eq_ignore_ascii_case(&url.host);
+                    let port_changed = next_url.port != url.port;
+                    let origin_changed = scheme_changed || host_changed || port_changed;
+                    let scheme_downgraded = url.scheme.eq_ignore_ascii_case("https")
+                        && !next_url.scheme.eq_ignore_ascii_case("https");
+                    if origin_changed {
+                        active_connect_host = None;
+                        active_sni = None;
+                        headers.retain(|(k, _)| {
+                            !k.eq_ignore_ascii_case("host")
+                                && !k.eq_ignore_ascii_case("authorization")
+                                && !k.eq_ignore_ascii_case("proxy-authorization")
+                        });
+                    }
+                    if host_changed || scheme_downgraded {
+                        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
                     }
                     if matches!(raw_resp.status_code, 301..=303)
                         && !matches!(method.as_str(), "GET" | "HEAD")
@@ -1753,11 +1822,36 @@ fn build_http_obj<'js>(
                         .map_err(|e| throw_err(&ctx, e))?;
                     let batch_deadline = Instant::now() + overall_batch_budget;
                     let batch_cancel = Arc::new(AtomicBool::new(inv.is_cancelled()));
-                    let _cancel_guard = CancelOnDrop(Arc::clone(&batch_cancel));
                     let hook_cancel = inv.cancel_flag();
+                    let (cancel_tx, batch_cancel_rx) =
+                        watch::channel(batch_cancel.load(Ordering::Acquire));
+                    let _cancel_guard = CancelWatchOnDrop(Arc::clone(&batch_cancel), cancel_tx.clone());
                     let (tx, rx) = crossbeam_channel::unbounded::<(usize, CompletedHttpResponse)>();
                     let urls_for_cancelled: Vec<String> =
                         specs.iter().map(spec_display_url).collect();
+
+                    // Single shared cancel/deadline watcher for the entire batch (instead of 2
+                    // polling tasks per item).
+                    let watcher_stop = Arc::new(AtomicBool::new(false));
+                    let _watcher_stop_guard = StopFlagOnDrop(Arc::clone(&watcher_stop));
+                    {
+                        let ws = Arc::clone(&watcher_stop);
+                        let bc = Arc::clone(&batch_cancel);
+                        let hc = Arc::clone(&hook_cancel);
+                        let tx_w = cancel_tx.clone();
+                        shared_tokio_runtime().spawn(async move {
+                            while !ws.load(Ordering::Acquire) {
+                                if bc.load(Ordering::Acquire)
+                                    || hc.load(Ordering::Acquire)
+                                    || Instant::now() >= batch_deadline
+                                {
+                                    let _ = tx_w.send(true);
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                            }
+                        });
+                    }
 
                     let batch_cancel_task = Arc::clone(&batch_cancel);
                     let hook_cancel_task = Arc::clone(&hook_cancel);
@@ -1765,23 +1859,31 @@ fn build_http_obj<'js>(
                     shared_tokio_runtime().spawn(async move {
                         let sem = Arc::new(Semaphore::new(concurrency));
                         let mut set = JoinSet::new();
-                        for (idx, spec) in specs.into_iter().enumerate() {
-                            if delay_ms > 0 && idx > 0 {
-                                let delay_end = Instant::now() + Duration::from_millis(delay_ms);
-                                while Instant::now() < delay_end {
-                                    if batch_cancel_task.load(Ordering::Acquire)
-                                        || hook_cancel_task.load(Ordering::Acquire)
-                                        || Instant::now() >= batch_deadline
-                                    {
-                                        break;
-                                    }
-                                    let step = delay_end
-                                        .saturating_duration_since(Instant::now())
-                                        .min(Duration::from_millis(15));
-                                    tokio::time::sleep(step).await;
+                        let mut coord_cancel_rx = batch_cancel_rx.clone();
+                        let tokio_batch_deadline =
+                            tokio::time::Instant::now() + overall_batch_budget;
+
+                        async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+                            while !*rx.borrow_and_update() {
+                                if rx.changed().await.is_err() {
+                                    std::future::pending::<()>().await;
                                 }
                             }
-                            if batch_cancel_task.load(Ordering::Acquire)
+                        }
+
+                        for (idx, spec) in specs.into_iter().enumerate() {
+                            if delay_ms > 0 && idx > 0 {
+                                let delay_fut =
+                                    tokio::time::sleep(Duration::from_millis(delay_ms));
+                                tokio::select! {
+                                    biased;
+                                    () = wait_cancelled(&mut coord_cancel_rx) => {}
+                                    () = tokio::time::sleep_until(tokio_batch_deadline) => {}
+                                    () = delay_fut => {}
+                                }
+                            }
+                            if *coord_cancel_rx.borrow()
+                                || batch_cancel_task.load(Ordering::Acquire)
                                 || hook_cancel_task.load(Ordering::Acquire)
                                 || Instant::now() >= batch_deadline
                             {
@@ -1795,11 +1897,27 @@ fn build_http_obj<'js>(
                                 ));
                                 continue;
                             }
-                            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
-                                break;
+                            let permit = tokio::select! {
+                                biased;
+                                () = wait_cancelled(&mut coord_cancel_rx) => None,
+                                () = tokio::time::sleep_until(tokio_batch_deadline) => None,
+                                res = Arc::clone(&sem).acquire_owned() => res.ok(),
                             };
-                            let rem_budget = batch_deadline.saturating_duration_since(Instant::now());
-                            if batch_cancel_task.load(Ordering::Acquire)
+                            let Some(permit) = permit else {
+                                let _ = tx.send((
+                                    idx,
+                                    CompletedHttpResponse::from_error(
+                                        spec_display_url(&spec),
+                                        "cancelled".to_owned(),
+                                        0,
+                                    ),
+                                ));
+                                continue;
+                            };
+                            let rem_budget =
+                                batch_deadline.saturating_duration_since(Instant::now());
+                            if *coord_cancel_rx.borrow()
+                                || batch_cancel_task.load(Ordering::Acquire)
                                 || hook_cancel_task.load(Ordering::Acquire)
                                 || rem_budget.is_zero()
                             {
@@ -1815,35 +1933,22 @@ fn build_http_obj<'js>(
                                 continue;
                             }
                             let tx_item = tx.clone();
-                            let item_cancel = Arc::new(AtomicBool::new(false));
-                            let item_cancel_watch = Arc::clone(&item_cancel);
+                            let item_cancel_rx = batch_cancel_rx.clone();
                             let bc = Arc::clone(&batch_cancel_task);
                             let hc = Arc::clone(&hook_cancel_task);
                             let st = state_task.clone();
-                            let req_timeout = Duration::from_millis(spec.timeout_ms).min(rem_budget);
+                            let req_timeout =
+                                Duration::from_millis(spec.timeout_ms).min(rem_budget);
+                            let item_deadline = Instant::now() + req_timeout;
                             let url_copy = spec_display_url(&spec);
                             set.spawn(async move {
                                 let _permit = permit;
                                 let started = Instant::now();
-                                let watcher_stop = Arc::new(AtomicBool::new(false));
-                                let ws = Arc::clone(&watcher_stop);
-                                let bc_w = Arc::clone(&bc);
-                                let hc_w = Arc::clone(&hc);
-                                let watch_handle = tokio::spawn(async move {
-                                    while !ws.load(Ordering::Acquire) {
-                                        if bc_w.load(Ordering::Acquire) || hc_w.load(Ordering::Acquire)
-                                        {
-                                            item_cancel_watch.store(true, Ordering::Release);
-                                            break;
-                                        }
-                                        tokio::time::sleep(Duration::from_millis(15)).await;
-                                    }
-                                });
-                                let item_resp = match execute_http_spec(
+                                let item_resp = match execute_http_spec_inner(
                                     spec,
-                                    req_timeout,
-                                    item_cancel,
-                                    st,
+                                    item_deadline,
+                                    item_cancel_rx,
+                                    &st,
                                 )
                                 .await
                                 {
@@ -1861,8 +1966,6 @@ fn build_http_obj<'js>(
                                         CompletedHttpResponse::from_error(url_copy, msg, ms)
                                     }
                                 };
-                                watcher_stop.store(true, Ordering::Release);
-                                watch_handle.abort();
                                 let _ = tx_item.send((idx, item_resp));
                             });
                         }
@@ -1872,9 +1975,13 @@ fn build_http_obj<'js>(
                     let mut results: Vec<Option<CompletedHttpResponse>> = vec![None; total];
                     let mut received = 0usize;
                     while received < total {
-                        let Ok(rem) = inv.remaining_timeout(25) else {
-                            batch_cancel.store(true, Ordering::Release);
-                            break;
+                        let rem = match inv.remaining_timeout(25) {
+                            Ok(r) => r,
+                            Err(reason) => {
+                                batch_cancel.store(true, Ordering::Release);
+                                let _ = cancel_tx.send(true);
+                                return Err(throw_err(&ctx, reason));
+                            }
                         };
                         match rx.recv_timeout(rem) {
                             Ok((idx, resp)) => {
@@ -1905,12 +2012,15 @@ fn build_http_obj<'js>(
                                 results[idx] = Some(resp);
                                 if triggered_stop {
                                     batch_cancel.store(true, Ordering::Release);
+                                    let _ = cancel_tx.send(true);
                                     break;
                                 }
                             }
                             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                                 if inv.is_cancelled() {
                                     batch_cancel.store(true, Ordering::Release);
+                                    let _ = cancel_tx.send(true);
+                                    return Err(throw_err(&ctx, "operation cancelled"));
                                 }
                             }
                             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -1937,9 +2047,18 @@ fn build_http_obj<'js>(
     Ok(http)
 }
 
-struct CancelOnDrop(Arc<AtomicBool>);
+struct CancelWatchOnDrop(Arc<AtomicBool>, watch::Sender<bool>);
 
-impl Drop for CancelOnDrop {
+impl Drop for CancelWatchOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+        let _ = self.1.send(true);
+    }
+}
+
+struct StopFlagOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopFlagOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
     }
@@ -2086,10 +2205,7 @@ fn build_net_obj<'js>(
                 let host = opt_string(obj, "host")?
                     .filter(|h| !h.trim().is_empty())
                     .ok_or_else(|| throw_err(&ctx, "fs.net.udpSend requires 'host'"))?;
-                let port = opt_u64(obj, "port", 0)? as u16;
-                if port == 0 {
-                    return Err(throw_err(&ctx, "fs.net.udpSend requires valid 'port'"));
-                }
+                let port = parse_valid_port(&ctx, obj, None, "fs.net.udpSend")?;
                 let data_val: Value = obj.get("data")?;
                 let data = if data_val.is_undefined() || data_val.is_null() {
                     Vec::new()
@@ -2249,10 +2365,7 @@ fn run_tcp_or_tls<'js>(
     let host = opt_string(obj, "host")?
         .filter(|h| !h.trim().is_empty())
         .ok_or_else(|| throw_err(ctx, "tcpSend/tlsSend requires 'host'"))?;
-    let port = opt_u64(obj, "port", 0)? as u16;
-    if port == 0 {
-        return Err(throw_err(ctx, "tcpSend/tlsSend requires valid 'port'"));
-    }
+    let port = parse_valid_port(ctx, obj, None, "tcpSend/tlsSend")?;
     let data_val: Value = obj.get("data")?;
     let data = if data_val.is_undefined() || data_val.is_null() {
         Vec::new()
@@ -3047,6 +3160,163 @@ mod tests {
         .expect("plugin calls should route through global rules");
         assert_eq!(body, "200:global-hit:true");
 
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn redirect_protocol_relative_case_insensitive_and_strips_cross_origin_credentials() {
+        let base = parse_http_url("https://a.example.com:8443/dir/start").expect("base");
+        let proto_rel = resolve_redirect_url(&base, "//cdn.example.com/assets/app.js?v=1")
+            .expect("protocol-relative redirect");
+        assert_eq!(proto_rel.scheme, "https");
+        assert_eq!(proto_rel.host, "cdn.example.com");
+        assert_eq!(proto_rel.port, 443);
+        assert_eq!(proto_rel.path, "/assets/app.js");
+        assert_eq!(proto_rel.query, "v=1");
+
+        let upper = resolve_redirect_url(&base, "HTTPS://OTHER.EXAMPLE/p").expect("upper scheme");
+        assert_eq!(upper.scheme, "https");
+        assert_eq!(upper.host, "OTHER.EXAMPLE");
+        assert_eq!(upper.path, "/p");
+
+        // Live cross-origin redirect: 127.0.0.1:p1 -> 127.0.0.1:p2 (different port = different origin)
+        // must strip Authorization & Proxy-Authorization and clear connectHost.
+        let srv2 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind srv2");
+        let port2 = srv2.local_addr().expect("addr2").port();
+        let captured_req2 = Arc::new(Mutex::new(String::new()));
+        let cap2 = Arc::clone(&captured_req2);
+        let h2 = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = srv2.accept() {
+                let mut buf = [0u8; 2048];
+                let n = std::io::Read::read(&mut s, &mut buf).unwrap_or(0);
+                *cap2.lock().expect("lock") = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDONE");
+            }
+        });
+
+        let srv1 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind srv1");
+        let port1 = srv1.local_addr().expect("addr1").port();
+        let h1 = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = srv1.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = std::io::Read::read(&mut s, &mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port2}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let body: String = run_js_with_state(
+            PluginStateStore::new(),
+            HookKind::Event,
+            5_000,
+            &format!(
+                r#"(function() {{
+                    const r = fs.http.get("http://127.0.0.1:{port1}/start", {{
+                        followRedirects: true,
+                        connectHost: "127.0.0.1",
+                        headers: {{
+                            "Authorization": "Bearer topsecret",
+                            "Proxy-Authorization": "Basic abc",
+                            "Cookie": "sid=secret-cookie",
+                            "X-Keep": "ok"
+                        }}
+                    }});
+                    return r.body;
+                }})()"#
+            ),
+        )
+        .expect("redirect ok");
+        assert_eq!(body, "DONE");
+        h1.join().expect("h1");
+        h2.join().expect("h2");
+
+        let req2_lower = captured_req2.lock().expect("lock").to_ascii_lowercase();
+        assert!(!req2_lower.contains("topsecret"), "Authorization leaked cross-origin: {req2_lower}");
+        assert!(!req2_lower.contains("proxy-authorization"), "Proxy-Authorization leaked: {req2_lower}");
+        assert!(!req2_lower.contains("secret-cookie"), "Cookie leaked cross-host: {req2_lower}");
+        assert!(req2_lower.contains("x-keep: ok"));
+    }
+
+    #[test]
+    fn port_validation_rejects_wraparound_and_ipv6_hosts_are_bracketed() {
+        let state = PluginStateStore::new();
+        for script in [
+            r#"fs.http.raw({ host: "127.0.0.1", port: 70000, raw: "GET / HTTP/1.1\r\n\r\n" })"#,
+            r#"fs.http.request({ host: "127.0.0.1", port: 70000, path: "/" })"#,
+            r#"fs.net.udpSend({ host: "127.0.0.1", port: 70000, data: "x" })"#,
+            r#"fs.net.tcpSend({ host: "127.0.0.1", port: 70000, data: "x" })"#,
+            r#"fs.net.tcpSend({ host: "127.0.0.1", port: 0, data: "x" })"#,
+        ] {
+            let err = run_js_with_state::<bool>(state.clone(), HookKind::Event, 1_000, script)
+                .expect_err("port > 65535 or 0 must be rejected");
+            assert!(
+                err.contains("invalid port"),
+                "expected invalid port error for `{script}`, got: {err}"
+            );
+        }
+
+        assert_eq!(format_host_for_authority("::1"), "[::1]");
+        assert_eq!(format_host_for_authority("[::1]"), "[::1]");
+        assert_eq!(format_host_for_authority("example.com"), "example.com");
+
+        let rewritten = rewrite_raw_first_line_to_absolute(
+            b"GET /test HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n",
+            &TargetEndpoint {
+                scheme: "http".to_owned(),
+                host: "::1".to_owned(),
+                port: 8080,
+            },
+        );
+        assert!(
+            String::from_utf8_lossy(&rewritten).starts_with("GET http://[::1]:8080/test HTTP/1.1"),
+            "IPv6 raw rewrite must bracket host: {}",
+            String::from_utf8_lossy(&rewritten)
+        );
+    }
+
+    #[test]
+    fn http_batch_throws_on_hook_deadline_expiry() {
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stalled");
+        let port = stalled.local_addr().expect("addr").port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            let _ = stalled.set_nonblocking(true);
+            let mut conns = Vec::new();
+            while !stop_c.load(Ordering::Acquire) {
+                match stalled.accept() {
+                    Ok((s, _)) => conns.push(s),
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        let started = Instant::now();
+        let err = run_js_with_state::<bool>(
+            PluginStateStore::new(),
+            HookKind::Request,
+            90,
+            &format!(
+                r#"fs.http.batch([
+                    {{ url: "http://127.0.0.1:{port}/a", timeoutMs: 5000 }},
+                    {{ url: "http://127.0.0.1:{port}/b", timeoutMs: 5000 }},
+                    {{ url: "http://127.0.0.1:{port}/c", timeoutMs: 5000 }}
+                ], {{ concurrency: 1 }}) && true"#
+            ),
+        )
+        .expect_err("batch must throw on hook deadline expiry instead of returning Ok");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "batch stalled past hook deadline: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.contains("deadline") || err.contains("cancelled"),
+            "unexpected error: {err}"
+        );
         stop.store(true, Ordering::Release);
         let _ = srv.join();
     }
