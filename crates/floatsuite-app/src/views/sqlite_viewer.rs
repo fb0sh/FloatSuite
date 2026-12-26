@@ -1,11 +1,26 @@
 //! Winc-style read-only SQLite database previewer tab (`TabKind::Database`), used for
 //! `<workspace>/.floatsuite/data.db` and any `.db` / `.sqlite` / `.sqlite3` file in the workspace.
 
+use std::sync::Arc;
+
 use cpui::{Color, IconName, Tone, Ui};
 use floatsuite_core::sqlite_viewer::{SqliteCellValue, SqliteObjectKind, SqlitePageResult, SqliteTableInfo};
 
-use crate::state::{FloatSuiteApp, SqliteViewMode, is_sqlite_system_table};
+use crate::state::{DatabaseTabState, FloatSuiteApp, SqliteViewMode, is_sqlite_system_table};
 use crate::views::{active_tab_bg, show_quiet_empty, with_chrome_icons};
+
+#[derive(Debug, Clone)]
+struct CachedSqliteField {
+    display_val: String,
+    is_json: bool,
+    truncated_from: Option<usize>,
+}
+
+#[derive(Debug, Default)]
+struct SqliteRowDetailCache {
+    key: (u64, usize, usize, usize),
+    fields: Arc<Vec<CachedSqliteField>>,
+}
 
 enum SqliteViewerAction {
     Refresh,
@@ -54,21 +69,50 @@ pub fn show_sqlite_viewer(
     } else {
         Color::hex(0xf4f6fa)
     };
-    let seg_bg = if is_dark {
-        Color::hex(0x252a36)
-    } else {
-        Color::hex(0xedeff3)
-    };
+    let seg_bg = t.muted;
     let seg_active_bg = if is_dark {
         Color::hex(0x323949)
     } else {
-        Color::hex(0xffffff)
+        t.background
     };
 
     let mut action: Option<SqliteViewerAction> = None;
 
-    let global_root = app.global_dir.root.clone();
-    let ws_root = app.workspace.as_ref().map(|ws| ws.root.clone());
+    // Handle stale out-of-range empty page (e.g. table shrank after Refresh while on page 3):
+    // clamp offset back to the last non-empty page and re-query once asynchronously.
+    let clamp_requery = if let Some(db) = app.databases.get_mut(&db_id) {
+        if !db.page_loading
+            && !db.schema_loading
+            && db.error.is_none()
+            && let Some(p) = db.page.as_mut()
+            && p.offset > 0
+            && p.rows.is_empty()
+        {
+            if p.total_rows > 0 {
+                let limit = db.page_limit.max(1);
+                let last_page_idx = p.total_rows.saturating_sub(1) / (limit as u64);
+                let clamped_offset = (last_page_idx as usize).saturating_mul(limit);
+                db.page_offset = clamped_offset;
+                db.selected_row = None;
+                true
+            } else {
+                db.page_offset = 0;
+                p.offset = 0;
+                db.selected_row = None;
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if clamp_requery {
+        app.query_database_tab_page(db_id);
+    }
+
+    let global_root = app.global_dir.root.as_path();
+    let ws_root = app.workspace.as_ref().map(|ws| ws.root.as_path());
 
     let Some(db) = app.databases.get_mut(&db_id) else {
         ui.column().fill().center().children(|ui| {
@@ -77,28 +121,41 @@ pub fn show_sqlite_viewer(
         return;
     };
 
-    let (scope_prefix, display_name) = if let Ok(rel) = db.path.strip_prefix(&global_root) {
+    let DatabaseTabState {
+        path,
+        mode,
+        schema,
+        schema_loading,
+        selected_table,
+        show_system_tables,
+        search_input,
+        page,
+        page_loading,
+        page_req_id,
+        page_limit,
+        selected_row,
+        split_size,
+        error,
+        ..
+    } = db;
+
+    let (scope_prefix, display_name) = if let Ok(rel) = path.strip_prefix(global_root) {
         let parent = rel
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| format!("~/.floatsuite/{} /", p.display()))
             .unwrap_or_else(|| "~/.floatsuite /".to_owned());
-        let fname = db
-            .path
+        let fname = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| title.to_owned());
         (Some(parent), fname)
-    } else if let Some(rel) = ws_root
-        .as_deref()
-        .and_then(|root| db.path.strip_prefix(root).ok())
-    {
+    } else if let Some(rel) = ws_root.and_then(|root| path.strip_prefix(root).ok()) {
         let parent = rel
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| format!("{} /", p.display()));
-        let fname = db
-            .path
+        let fname = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| title.to_owned());
@@ -107,16 +164,12 @@ pub fn show_sqlite_viewer(
         (None, title.to_owned())
     };
 
-    let schema = db.schema.clone();
-    let page = db.page.clone();
-    let error = db.error.clone();
-    let loading = db.schema_loading || db.page_loading;
-    let mode = db.mode;
-    let selected_table = db.selected_table.clone();
-    let show_system_tables = db.show_system_tables;
-    let selected_row = db.selected_row;
-    let page_limit = db.page_limit.max(1);
-    let page_offset = db.page_offset;
+    let loading = *schema_loading || *page_loading;
+    let mode = *mode;
+    let show_system_tables = *show_system_tables;
+    let selected_row = *selected_row;
+    let page_limit = (*page_limit).max(1);
+    let page_req_id = *page_req_id;
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Slim Winc top bar
@@ -127,29 +180,38 @@ pub fn show_sqlite_viewer(
             .px(12)
             .gap(8)
             .items_center()
+            .overflow_hidden()
             .bg(t.background)
             .children(|ui| {
-                ui.icon(IconName::Database).text_color(t.accent);
-                ui.row().gap(4).items_center().children(|ui| {
-                    if let Some(prefix) = scope_prefix.as_deref() {
-                        ui.text(prefix).text_size(12.0).muted();
-                    }
-                    ui.text(display_name.as_str()).text_size(12.5);
-                });
-                ui.badge("只读").tone(Tone::Neutral);
-                if let Some(s) = schema.as_ref() {
-                    ui.text(format_byte_size(s.file_size_bytes))
-                        .text_size(11.0)
-                        .tabular_nums(true)
-                        .muted();
-                }
-
-                ui.spacer();
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .gap(8)
+                    .items_center()
+                    .overflow_hidden()
+                    .children(|ui| {
+                        ui.icon(IconName::Database).size(14).text_color(t.accent);
+                        ui.row().min_w(0).gap(4).items_center().children(|ui| {
+                            if let Some(prefix) = scope_prefix.as_deref() {
+                                ui.text(prefix).text_size(12.0).muted();
+                            }
+                            ui.text(display_name.as_str())
+                                .text_size(12.5)
+                                .truncate();
+                        });
+                        ui.badge("只读").tone(Tone::Neutral);
+                        if let Some(s) = schema.as_ref() {
+                            ui.text(format_byte_size(s.file_size_bytes))
+                                .text_size(11.0)
+                                .tabular_nums(true)
+                                .muted();
+                        }
+                    });
 
                 let avail_w = ui.available_width();
                 if mode == SqliteViewMode::Data && selected_table.is_some() {
                     let search_resp = ui
-                        .text_input(&mut db.search_input)
+                        .text_input(search_input)
                         .placeholder("搜索表内文本…")
                         .small()
                         .w(if avail_w < 760.0 { 136 } else { 190 })
@@ -172,7 +234,10 @@ pub fn show_sqlite_viewer(
                         let schema_active = mode == SqliteViewMode::Schema;
                         ui.row()
                             .rounded(5)
-                            .when(data_active, |r| r.bg(seg_active_bg))
+                            .when(data_active, |r| {
+                                let r = r.bg(seg_active_bg);
+                                if is_dark { r } else { r.shadow_sm() }
+                            })
                             .children(|ui| {
                                 if ui
                                     .button("数据")
@@ -186,7 +251,10 @@ pub fn show_sqlite_viewer(
                             });
                         ui.row()
                             .rounded(5)
-                            .when(schema_active, |r| r.bg(seg_active_bg))
+                            .when(schema_active, |r| {
+                                let r = r.bg(seg_active_bg);
+                                if is_dark { r } else { r.shadow_sm() }
+                            })
                             .children(|ui| {
                                 if ui
                                     .button("结构")
@@ -237,7 +305,7 @@ pub fn show_sqlite_viewer(
             return;
         }
 
-        let Some(schema) = schema else {
+        let Some(schema) = schema.as_ref() else {
             ui.column().fill().center().gap(8).children(|ui| {
                 ui.spinner();
                 ui.text("正在只读加载 SQLite 表结构…").text_sm().muted();
@@ -394,6 +462,7 @@ pub fn show_sqlite_viewer(
                                     ui.column()
                                         .w_fill()
                                         .rounded(8)
+                                        .overflow_hidden()
                                         .border(1, t.border)
                                         .children(|ui| {
                                             ui.row()
@@ -402,7 +471,7 @@ pub fn show_sqlite_viewer(
                                                 .px(10)
                                                 .gap(8)
                                                 .items_center()
-                                                .rounded(7)
+                                                .rounded_t(7)
                                                 .bg(hdr_bg)
                                                 .children(|ui| {
                                                     ui.row().w_fill().min_w(0).children(|ui| {
@@ -488,7 +557,7 @@ pub fn show_sqlite_viewer(
                             });
                     }
                     SqliteViewMode::Data => {
-                        let Some(page) = page else {
+                        let Some(page) = page.as_ref() else {
                             ui.column().fill().center().gap(8).children(|ui| {
                                 if loading {
                                     ui.spinner();
@@ -504,15 +573,16 @@ pub fn show_sqlite_viewer(
                             return;
                         };
 
+                        let actual_offset = page.offset;
                         let total_rows = page.total_rows;
-                        let total_pages =
-                            total_rows.div_ceil(page_limit as u64).max(1);
-                        let cur_page = (page_offset / page_limit) as u64 + 1;
-                        let can_prev = page_offset > 0;
-                        let can_next =
-                            (page_offset as u64).saturating_add(page_limit as u64) < total_rows;
+                        let total_pages = total_rows.div_ceil(page_limit as u64).max(1);
+                        let cur_page = ((actual_offset / page_limit) as u64 + 1).min(total_pages);
+                        let can_prev = !loading && actual_offset > 0;
+                        let can_next = !loading
+                            && (actual_offset as u64).saturating_add(page_limit as u64)
+                                < total_rows;
 
-                        // Sub-toolbar: table name + pagination
+                        // Sub-toolbar: table name + pagination (directly on card bg per Winc no-grey-bar rule)
                         ui.row()
                             .w_fill()
                             .min_w(0)
@@ -520,7 +590,7 @@ pub fn show_sqlite_viewer(
                             .px(10)
                             .gap(8)
                             .items_center()
-                            .bg(t.surface)
+                            .bg(t.background)
                             .children(|ui| {
                                 ui.row()
                                     .min_w(0)
@@ -541,41 +611,89 @@ pub fn show_sqlite_viewer(
                                     ui.spinner();
                                 }
                                 ui.spacer();
-                                if ui
-                                    .button("上一页")
-                                    .icon(IconName::ChevronLeft)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .disabled(!can_prev)
-                                    .aria_label("SQLite 上一页")
-                                    .tooltip("上一页")
-                                    .clicked()
-                                {
-                                    action = Some(SqliteViewerAction::PrevPage);
-                                }
+                                with_chrome_icons(ui, |ui| {
+                                    if ui
+                                        .button("上一页")
+                                        .icon(IconName::ChevronLeft)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .disabled(!can_prev)
+                                        .aria_label("SQLite 上一页")
+                                        .tooltip("上一页")
+                                        .clicked()
+                                    {
+                                        action = Some(SqliteViewerAction::PrevPage);
+                                    }
+                                });
                                 ui.text(format_args!("{cur_page} / {total_pages}"))
                                     .text_size(11.5)
                                     .tabular_nums(true)
                                     .muted();
-                                if ui
-                                    .button("下一页")
-                                    .icon(IconName::ChevronRight)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .disabled(!can_next)
-                                    .aria_label("SQLite 下一页")
-                                    .tooltip("下一页")
-                                    .clicked()
-                                {
-                                    action = Some(SqliteViewerAction::NextPage);
-                                }
+                                with_chrome_icons(ui, |ui| {
+                                    if ui
+                                        .button("下一页")
+                                        .icon(IconName::ChevronRight)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .disabled(!can_next)
+                                        .aria_label("SQLite 下一页")
+                                        .tooltip("下一页")
+                                        .clicked()
+                                    {
+                                        action = Some(SqliteViewerAction::NextPage);
+                                    }
+                                });
                             });
                         ui.separator();
 
-                        if let Some(row) = selected_row.and_then(|i| page.rows.get(i)) {
-                            let mut split = db.split_size;
+                        if let Some(row_idx) = selected_row
+                            && let Some(row) = page.rows.get(row_idx)
+                        {
+                            // Cache formatted/pretty-printed detail cells across convergence passes.
+                            let detail_key = (page_req_id, actual_offset, page.rows.len(), row_idx);
+                            let mut cached_fields: Option<Arc<Vec<CachedSqliteField>>> = None;
+                            ui.local_mut(
+                                ("sqlite_row_detail", db_id),
+                                SqliteRowDetailCache::default,
+                                |cache| {
+                                    if cache.key != detail_key {
+                                        let built: Vec<CachedSqliteField> = row
+                                            .iter()
+                                            .map(|cell| {
+                                                let full = cell.display_full();
+                                                let truncated_from = match cell {
+                                                    SqliteCellValue::Text {
+                                                        truncated_from,
+                                                        ..
+                                                    } => *truncated_from,
+                                                    _ => None,
+                                                };
+                                                let pretty_json = if truncated_from.is_none() {
+                                                    try_pretty_json(&full)
+                                                } else {
+                                                    None
+                                                };
+                                                let is_json = pretty_json.is_some();
+                                                let display_val = pretty_json.unwrap_or(full);
+                                                CachedSqliteField {
+                                                    display_val,
+                                                    is_json,
+                                                    truncated_from,
+                                                }
+                                            })
+                                            .collect();
+                                        cache.fields = Arc::new(built);
+                                        cache.key = detail_key;
+                                    }
+                                    cached_fields = Some(Arc::clone(&cache.fields));
+                                },
+                            );
+                            let detail_fields =
+                                cached_fields.expect("sqlite detail cache populated");
+
+                            let mut split = *split_size;
                             ui.resizable(&mut split)
                                 .vertical()
                                 .min(120)
@@ -584,10 +702,9 @@ pub fn show_sqlite_viewer(
                                 .first(|ui| {
                                     render_sqlite_rows_table(
                                         ui,
-                                        &page,
-                                        page_offset,
+                                        page,
+                                        actual_offset,
                                         selected_row,
-                                        hdr_bg,
                                         selected_fill,
                                         &mut action,
                                     );
@@ -601,10 +718,9 @@ pub fn show_sqlite_viewer(
                                             .px(12)
                                             .gap(8)
                                             .items_center()
-                                            .bg(t.surface)
+                                            .bg(t.background)
                                             .children(|ui| {
-                                                let row_no =
-                                                    page_offset + selected_row.unwrap_or(0) + 1;
+                                                let row_no = actual_offset + row_idx + 1;
                                                 ui.text(format_args!("行详情 #{row_no}"))
                                                     .text_size(12.0);
                                                 ui.spacer();
@@ -664,31 +780,17 @@ pub fn show_sqlite_viewer(
                                                     .min_w(0)
                                                     .gap(10)
                                                     .children(|ui| {
-                                                        for (col_idx, (col, cell)) in page
+                                                        for (col_idx, (col, field)) in page
                                                             .columns
                                                             .iter()
-                                                            .zip(row.iter())
+                                                            .zip(detail_fields.iter())
                                                             .enumerate()
                                                         {
-                                                            let full = cell.display_full();
-                                                            let truncated_from = match cell {
-                                                                SqliteCellValue::Text {
-                                                                    truncated_from,
-                                                                    ..
-                                                                } => *truncated_from,
-                                                                _ => None,
-                                                            };
-                                                            let pretty_json =
-                                                                if truncated_from.is_none() {
-                                                                    try_pretty_json(&full)
-                                                                } else {
-                                                                    None
-                                                                };
-                                                            let display_val = pretty_json
-                                                                .as_deref()
-                                                                .unwrap_or(full.as_str());
-                                                            let copy_payload =
-                                                                display_val.to_owned();
+                                                            let display_val =
+                                                                field.display_val.as_str();
+                                                            let is_json = field.is_json;
+                                                            let truncated_from =
+                                                                field.truncated_from;
 
                                                             ui.key(("sqlfield", col_idx, col), |ui| {
                                                                 ui.column()
@@ -708,9 +810,7 @@ pub fn show_sqlite_viewer(
                                                                                 ui.text(col.as_str())
                                                                                     .text_size(11.5)
                                                                                     .mono();
-                                                                                if pretty_json
-                                                                                    .is_some()
-                                                                                {
+                                                                                if is_json {
                                                                                     ui.badge("JSON")
                                                                                         .tone(Tone::Accent);
                                                                                 }
@@ -749,7 +849,7 @@ pub fn show_sqlite_viewer(
                                                                                         {
                                                                                             action = Some(
                                                                                                 SqliteViewerAction::CopyText(
-                                                                                                    copy_payload.clone(),
+                                                                                                    display_val.to_owned(),
                                                                                                     "已复制字段值",
                                                                                                 ),
                                                                                             );
@@ -772,15 +872,14 @@ pub fn show_sqlite_viewer(
                                             });
                                     });
                                 });
-                            db.split_size = split;
+                            *split_size = split;
                         } else {
                             // Full-height rows table when no row is selected (no empty detail box).
                             render_sqlite_rows_table(
                                 ui,
-                                &page,
-                                page_offset,
+                                page,
+                                actual_offset,
                                 selected_row,
-                                hdr_bg,
                                 selected_fill,
                                 &mut action,
                             );
@@ -813,18 +912,34 @@ pub fn show_sqlite_viewer(
                 app.query_database_tab_page(db_id);
             }
             SqliteViewerAction::PrevPage => {
-                if let Some(db) = app.databases.get_mut(&db_id) {
-                    db.page_offset = db.page_offset.saturating_sub(db.page_limit);
+                let mut should_query = false;
+                if let Some(db) = app.databases.get_mut(&db_id)
+                    && !db.page_loading
+                    && !db.schema_loading
+                {
+                    let base = db.page.as_ref().map_or(db.page_offset, |p| p.offset);
+                    db.page_offset = base.saturating_sub(db.page_limit.max(1));
                     db.selected_row = None;
+                    should_query = true;
                 }
-                app.query_database_tab_page(db_id);
+                if should_query {
+                    app.query_database_tab_page(db_id);
+                }
             }
             SqliteViewerAction::NextPage => {
-                if let Some(db) = app.databases.get_mut(&db_id) {
-                    db.page_offset = db.page_offset.saturating_add(db.page_limit);
+                let mut should_query = false;
+                if let Some(db) = app.databases.get_mut(&db_id)
+                    && !db.page_loading
+                    && !db.schema_loading
+                {
+                    let base = db.page.as_ref().map_or(db.page_offset, |p| p.offset);
+                    db.page_offset = base.saturating_add(db.page_limit.max(1));
                     db.selected_row = None;
+                    should_query = true;
                 }
-                app.query_database_tab_page(db_id);
+                if should_query {
+                    app.query_database_tab_page(db_id);
+                }
             }
             SqliteViewerAction::SelectRow(idx) => {
                 if let Some(db) = app.databases.get_mut(&db_id) {
@@ -849,11 +964,6 @@ fn render_table_list_item(
 ) {
     let t = ui.theme();
     let is_sel = selected_table == Some(tbl.name.as_str());
-    let count_label = tbl
-        .row_count
-        .map(|c| c.to_string())
-        .unwrap_or_else(|| "?".to_owned());
-    let tbl_name = tbl.name.clone();
     ui.key(("sqltbl", &tbl.name), |ui| {
         let row_resp = ui
             .row()
@@ -887,14 +997,21 @@ fn render_table_list_item(
                     }
                     drop(txt);
                 });
-                ui.text(count_label)
-                    .text_size(10.5)
-                    .tabular_nums(true)
-                    .muted();
+                if let Some(c) = tbl.row_count {
+                    ui.text(format_args!("{c}"))
+                        .text_size(10.5)
+                        .tabular_nums(true)
+                        .muted();
+                } else {
+                    ui.text("?")
+                        .text_size(10.5)
+                        .tabular_nums(true)
+                        .muted();
+                }
             })
             .1;
         if row_resp.clicked() {
-            *action = Some(SqliteViewerAction::SelectTable(tbl_name));
+            *action = Some(SqliteViewerAction::SelectTable(tbl.name.clone()));
         }
     });
 }
@@ -904,13 +1021,12 @@ fn render_sqlite_rows_table(
     page: &SqlitePageResult,
     page_offset: usize,
     selected_row: Option<usize>,
-    hdr_bg: Color,
     selected_fill: Color,
     action: &mut Option<SqliteViewerAction>,
 ) {
     let t = ui.theme();
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-        // Sticky column header
+        // Sticky column header (directly on card bg per Winc no-grey-bar rule)
         ui.row()
             .w_fill()
             .min_w(0)
@@ -918,7 +1034,7 @@ fn render_sqlite_rows_table(
             .px(10)
             .gap(8)
             .items_center()
-            .bg(hdr_bg)
+            .bg(t.background)
             .children(|ui| {
                 ui.row().w(38).children(|ui| {
                     ui.text("#").text_size(11.0).muted();
@@ -947,7 +1063,6 @@ fn render_sqlite_rows_table(
             ui.scroll()
                 .fill()
                 .min_w(0)
-                .scrollbar_gutter()
                 .children(|ui| {
                     ui.column().w_fill().min_w(0).children(|ui| {
                         for (row_idx, row) in page.rows.iter().enumerate() {

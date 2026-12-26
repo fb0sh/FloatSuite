@@ -3,11 +3,21 @@
 //! - Floating bottom-right interactive popup stack (auto-hide with hover pause + sticky option)
 //! - Expandable Notice Center history popover with read/clear/DND controls and interactive plugin buttons
 
-use cpui::{Color, IconName, Key, Rect, Ui};
-use floatsuite_plugin::PluginUiButtonVariant;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use crate::state::{FloatSuiteApp, MAX_VISIBLE_NOTICE_POPUPS, NoticeItem, NoticeTone};
+use cpui::{Color, IconName, Key, Rect, Ui};
+use floatsuite_plugin::{PluginStatus, PluginUiButtonVariant};
+
+use crate::state::{
+    FloatSuiteApp, MAX_VISIBLE_NOTICE_POPUPS, NoticeActionTarget, NoticeItem, NoticeTone,
+};
 use crate::views::{card_border, card_shadow, with_chrome_icons};
+
+/// Minimum gap before re-extending a hovered popup's 3s expiry timer (prevents spawning a
+/// new Tokio timer task on every mouse-move/convergence pass).
+const NOTICE_HOVER_REFRESH_THRESHOLD: Duration = Duration::from_millis(2_500);
 
 enum NoticeUiAction {
     ClosePanel,
@@ -71,36 +81,33 @@ pub fn show_status_bar_notice_button(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     };
 
     let mut toggle_clicked = false;
+    let mut active_theme = t;
+    if panel_open {
+        active_theme.foreground = t.accent;
+    }
     let (_, row_resp) = ui
         .row()
-        .h(22)
-        .px(5)
-        .gap(4)
+        .when(unread > 0, |r| r.pr(5).gap(3))
         .items_center()
         .rounded(5)
         .when(panel_open, |r| {
             r.bg(t.accent.alpha(if is_dark { 0.24 } else { 0.14 }))
-                .text_color(t.accent)
         })
-        .when(!panel_open, |r| r.hover(|s| s.bg(t.muted)))
         .children_with_response(|ui| {
-            let btn = ui
-                .button("通知中心")
-                .icon(icon)
-                .icon_only()
-                .small()
-                .ghost()
-                .aria_label("通知中心")
-                .tooltip(tip.as_str());
-            if btn.clicked() {
-                toggle_clicked = true;
-            }
+            ui.with_theme(active_theme, |ui| {
+                let btn = ui
+                    .button("通知中心")
+                    .icon(icon)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .aria_label("通知中心")
+                    .tooltip(tip.as_str());
+                if btn.clicked() {
+                    toggle_clicked = true;
+                }
+            });
             if unread > 0 {
-                let count_text = if unread > 99 {
-                    "99+".to_owned()
-                } else {
-                    unread.to_string()
-                };
                 ui.row()
                     .h(15)
                     .min_w(16)
@@ -109,10 +116,17 @@ pub fn show_status_bar_notice_button(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .rounded_full()
                     .bg(badge_bg)
                     .children(|ui| {
-                        ui.text(format_args!("{count_text}"))
-                            .text_size(10.0)
-                            .tabular_nums(true)
-                            .text_color(t.accent_foreground);
+                        if unread > 99 {
+                            ui.text("99+")
+                                .text_size(10.0)
+                                .tabular_nums(true)
+                                .text_color(t.accent_foreground);
+                        } else {
+                            ui.text(format_args!("{unread}"))
+                                .text_size(10.0)
+                                .tabular_nums(true)
+                                .text_color(t.accent_foreground);
+                        }
                     });
             }
         });
@@ -125,8 +139,31 @@ pub fn show_status_bar_notice_button(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 /// Renders the bottom-right floating Notice Center panel (when open) or floating interactive
 /// popup stack (when closed and not muted). Must be called inside the root workbench container.
 pub fn show_notice_overlay(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    // Prune stale plugin-sourced notices when workspace switches or trust is revoked.
+    let current_ws: Option<PathBuf> = app.workspace.as_ref().map(|ws| ws.root.clone());
+    let init_ws = current_ws.clone();
+    let current_trusted = app.workspace_trusted;
+    let mut should_prune_plugin_notices = false;
+    ui.local_mut(
+        "notice_ws_guard",
+        move || (init_ws, current_trusted),
+        |prev| {
+            if prev.0 != current_ws || (prev.1 && !current_trusted) {
+                should_prune_plugin_notices = true;
+            }
+            prev.0 = current_ws;
+            prev.1 = current_trusted;
+        },
+    );
+    if should_prune_plugin_notices {
+        app.notices
+            .items
+            .retain(|n| n.source_plugin_id.is_none());
+    }
+
     app.expire_notice_popups();
 
+    let now = Instant::now();
     let (win_w, _) = ui.window_size();
     let is_dark = ui.theme().is_dark();
     let mut ui_action: Option<NoticeUiAction> = None;
@@ -137,22 +174,28 @@ pub fn show_notice_overlay(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             return;
         }
         let panel_w = (win_w - 20.0).clamp(260.0, 388.0);
-        let items: Vec<NoticeItem> = app.notices.items.iter().cloned().collect();
         let unread = app.notices.unread_count();
         let dnd = app.notices.do_not_disturb;
-        render_notice_panel(&items, unread, dnd, panel_w, is_dark, ui, &mut ui_action);
+        render_notice_panel(
+            &app.notices.items,
+            unread,
+            dnd,
+            panel_w,
+            is_dark,
+            ui,
+            &mut ui_action,
+        );
     } else if !app.notices.do_not_disturb {
-        let popups: Vec<NoticeItem> = app
+        let popups: Vec<&NoticeItem> = app
             .notices
             .items
             .iter()
             .filter(|n| n.popup_visible)
             .take(MAX_VISIBLE_NOTICE_POPUPS)
-            .cloned()
             .collect();
         if !popups.is_empty() {
             let popup_w = (win_w - 20.0).clamp(240.0, 344.0);
-            render_floating_popup_stack(&popups, popup_w, is_dark, ui, &mut ui_action);
+            render_floating_popup_stack(&popups, popup_w, is_dark, now, ui, &mut ui_action);
         }
     }
 
@@ -171,15 +214,47 @@ pub fn show_notice_overlay(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             NoticeUiAction::TriggerAction {
                 notice_id,
                 action_index,
-            } => app.trigger_notice_action(notice_id, action_index),
+            } => {
+                // Guard plugin notice actions against unloaded plugins or untrusted workspaces.
+                let blocked_plugin = app
+                    .notices
+                    .items
+                    .iter()
+                    .find(|n| n.id == notice_id)
+                    .and_then(|n| n.actions.get(action_index))
+                    .and_then(|a| match &a.target {
+                        NoticeActionTarget::PluginEvent { plugin_id, .. } => {
+                            let loaded = app.workspace_trusted
+                                && app.plugins.list.iter().any(|p| {
+                                    p.manifest.id == *plugin_id
+                                        && matches!(p.status, PluginStatus::Loaded)
+                                });
+                            (!loaded).then(|| (plugin_id.clone(), a.remove_notice, a.dismiss_popup))
+                        }
+                        _ => None,
+                    });
+                if let Some((plugin_id, remove_notice, dismiss_popup)) = blocked_plugin {
+                    if remove_notice {
+                        app.remove_notice(notice_id);
+                    } else if dismiss_popup {
+                        app.dismiss_notice_popup(notice_id);
+                    } else {
+                        app.mark_notice_read(notice_id);
+                    }
+                    app.status_message = Some(format!("插件 {plugin_id} 未加载或当前工作区未信任，无法执行通知操作"));
+                } else {
+                    app.trigger_notice_action(notice_id, action_index);
+                }
+            }
         }
     }
 }
 
 fn render_floating_popup_stack(
-    popups: &[NoticeItem],
+    popups: &[&NoticeItem],
     popup_w: f32,
     is_dark: bool,
+    now: Instant,
     ui: &mut Ui<'_>,
     action: &mut Option<NoticeUiAction>,
 ) {
@@ -195,7 +270,7 @@ fn render_floating_popup_stack(
         .gap(8)
         .children(|ui| {
             // Render oldest of the visible slice on top, newest closest to the status bar bell.
-            for item in popups.iter().rev() {
+            for &item in popups.iter().rev() {
                 let accent = tone_color(item.tone, ui);
                 let id = item.id;
                 ui.key(("notice_popup", id), |ui| {
@@ -219,7 +294,10 @@ fn render_floating_popup_stack(
                                 render_notice_card_content(item, true, is_dark, ui, action);
                             });
                         });
-                    if resp.hovered() && !item.sticky && action.is_none() {
+                    let needs_hover_extend = item
+                        .popup_expires_at
+                        .is_none_or(|cur| cur < now + NOTICE_HOVER_REFRESH_THRESHOLD);
+                    if resp.hovered() && !item.sticky && needs_hover_extend && action.is_none() {
                         *action = Some(NoticeUiAction::HoverPopup(id));
                     }
                 });
@@ -228,7 +306,7 @@ fn render_floating_popup_stack(
 }
 
 fn render_notice_panel(
-    items: &[NoticeItem],
+    items: &VecDeque<NoticeItem>,
     unread: usize,
     dnd: bool,
     panel_w: f32,
@@ -239,11 +317,6 @@ fn render_notice_panel(
     let t = ui.theme();
     let border = card_border(is_dark);
     let shadow = card_shadow(is_dark);
-    let header_bg = if is_dark {
-        Color::hex(0x181c23)
-    } else {
-        Color::hex(0xf8f9fb)
-    };
     let unread_row_bg = t.accent.alpha(if is_dark { 0.10 } else { 0.05 });
 
     ui.column()
@@ -258,13 +331,13 @@ fn render_notice_panel(
         .shadow(18.0, 5.0, shadow)
         .overflow_hidden()
         .children(|ui| {
-            // Header bar
+            // Header bar (directly on card background per Winc no-grey-bar rule)
             ui.row()
                 .w_fill()
                 .h(38)
                 .px(12)
                 .gap(6)
-                .bg(header_bg)
+                .bg(t.background)
                 .items_center()
                 .children(|ui| {
                     ui.icon(IconName::Bell).size(14).text_color(t.foreground);

@@ -3,7 +3,9 @@
 //! Clicking a `.plugin/` directory in the sidebar opens this Render view directly; expanding its
 //! chevron and clicking `index.js` or bundled resources opens them in the standard code editor.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use cpui::{Color, IconName, Tone, Ui};
 use floatsuite_plugin::{
@@ -17,10 +19,58 @@ use crate::state::{
     FloatSuiteApp, PluginPageState, build_curl_from_request_ref, flatten_json_headers,
     url_from_request_ref,
 };
-use crate::views::markdown::{MarkdownAction, show_markdown};
+use crate::views::markdown::{MdBlock, parse_markdown};
 use crate::views::plugin_menu::show_plugin_menu_items;
 use crate::views::syntax::{HighlightSpan, SyntaxLang, highlight_line, token_style};
 use crate::views::{show_quiet_empty, with_chrome_icons};
+
+const NODE_HASH_ROOT_SEED: u64 = 0x517c_c1b7_2722_0a95;
+const TAG_ROOT: u64 = 1;
+const TAG_COL: u64 = 2;
+const TAG_ROW: u64 = 3;
+const TAG_GRID: u64 = 4;
+const TAG_CARD: u64 = 5;
+const TAG_SPLIT_FIRST: u64 = 6;
+const TAG_SPLIT_SECOND: u64 = 7;
+const TAG_TABS: u64 = 8;
+const TAG_SCROLL: u64 = 9;
+const TAG_BOX_COL: u64 = 10;
+const TAG_BOX_ROW: u64 = 11;
+const TAG_COLLAPSE: u64 = 12;
+
+/// Non-zero SplitMix64 path mixer ensuring unnamed `Split`, `HttpView`, and `Table` nodes
+/// never collide across nesting depths, sibling positions, or container kinds.
+pub(crate) fn mix_node_hash(seed: u64, tag: u64, index: usize) -> u64 {
+    let mut x = seed
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ tag.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ (index as u64).wrapping_add(1);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let out = x ^ (x >> 31);
+    if out == 0 { 1 } else { out }
+}
+
+fn fnv1a_str_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[derive(Debug, Default)]
+struct CachedPluginMarkdown {
+    key: (usize, u64),
+    blocks: Arc<Vec<MdBlock>>,
+}
+
+#[derive(Debug, Default)]
+struct CachedHttpPretty {
+    key: (usize, u64),
+    pretty: Option<Arc<String>>,
+}
 
 enum PluginPageAction {
     ToggleEnabled(String),
@@ -134,6 +184,35 @@ pub fn show_plugin_bundle_tab(
         .cloned();
     let plugin_id = plugin_info.as_ref().map(|p| p.manifest.id.clone());
 
+    // `ensure_active_plugin_page_fresh()` only checks the tab's raw `bundle_dir`, which for a
+    // symlinked global plugin tab (`~/.floatsuite/plugins/<name>.plugin`) misses the loaded
+    // workspace symlink entry. Trigger the same non-blocking freshness check here so global
+    // symlinked plugin tabs never hang on the initial spinner and stay synced with state updates.
+    if global_linked_ws_bundle.is_some()
+        && let Some(p) = plugin_info.as_ref()
+        && p.has_render_hook
+        && matches!(p.status, PluginStatus::Loaded)
+    {
+        let reload_gen = app.plugins.last_reload_id;
+        let live_rev = app
+            .backend
+            .plugin_manager()
+            .plugin_state_revision(&p.manifest.id);
+        let needs_render = match app.plugin_pages.get(&p.manifest.id) {
+            None => true,
+            Some(st) => {
+                !st.loading
+                    && (st.page.is_none() && st.error.is_none()
+                        || st.rendered_reload_gen != reload_gen
+                        || st.rendered_state_rev != live_rev
+                        || st.rendered_state_rev != st.latest_state_rev)
+            }
+        };
+        if needs_render {
+            app.request_plugin_page_render(&p.manifest.id);
+        }
+    }
+
     let mut page_action: Option<PluginPageAction> = None;
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
@@ -145,6 +224,7 @@ pub fn show_plugin_bundle_tab(
             .px(12)
             .gap(8)
             .items_center()
+            .overflow_hidden()
             .bg(t.background)
             .children(|ui| {
                 let icon_color = match plugin_info.as_ref() {
@@ -152,67 +232,72 @@ pub fn show_plugin_bundle_tab(
                     Some(p) if p.enabled => t.accent,
                     _ => t.muted_foreground,
                 };
-                ui.icon(IconName::Plug).text_color(icon_color);
                 let header_name = plugin_info
                     .as_ref()
                     .map(|p| p.manifest.name.as_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(title);
-                ui.text(format_args!("{header_name}")).text_size(12.5);
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .gap(8)
+                    .items_center()
+                    .overflow_hidden()
+                    .children(|ui| {
+                        ui.icon(IconName::Plug).size(14).text_color(icon_color);
+                        ui.text(format_args!("{header_name}"))
+                            .text_size(12.5)
+                            .truncate();
 
-                if let Some(p) = plugin_info.as_ref() {
-                    if matches!(p.status, PluginStatus::Error(_)) {
-                        ui.badge("加载失败").danger();
-                    } else if p.enabled {
-                        ui.badge("已启用").tone(Tone::Success);
-                    } else {
-                        ui.badge("代理已暂停").tone(Tone::Neutral);
-                    }
-                    if p.origin == PluginOrigin::Global && p.is_symlink {
-                        ui.badge("全局软链").tone(Tone::Neutral);
-                    }
-                    if p.hits > 0 {
-                        ui.text(format_args!("{} 次命中", p.hits))
-                            .text_size(11.0)
-                            .tabular_nums(true)
-                            .muted();
-                    }
-                } else if has_workspace && !workspace_trusted {
-                    ui.badge("受限模式").tone(Tone::Warning);
-                } else if is_global_bundle {
-                    ui.badge("全局插件库 · 未启用").tone(Tone::Neutral);
-                }
-
-                ui.spacer();
+                        if let Some(p) = plugin_info.as_ref() {
+                            if matches!(p.status, PluginStatus::Error(_)) {
+                                ui.badge("加载失败").danger();
+                            } else if p.enabled {
+                                ui.badge("已启用").tone(Tone::Success);
+                            } else {
+                                ui.badge("代理已暂停").tone(Tone::Neutral);
+                            }
+                            if p.origin == PluginOrigin::Global && p.is_symlink {
+                                ui.badge("全局软链").tone(Tone::Neutral);
+                            }
+                            if p.hits > 0 {
+                                ui.text(format_args!("{} 次命中", p.hits))
+                                    .text_size(11.0)
+                                    .tabular_nums(true)
+                                    .muted();
+                            }
+                        } else if has_workspace && !workspace_trusted {
+                            ui.badge("受限模式").tone(Tone::Warning);
+                        } else if is_global_bundle {
+                            ui.badge("全局插件库 · 未启用").tone(Tone::Neutral);
+                        }
+                    });
 
                 if let Some(p) = plugin_info.as_ref() {
                     let is_linked_global = p.origin == PluginOrigin::Global && p.is_symlink;
+                    let mut enabled_val = p.enabled;
+                    if ui
+                        .switch(&mut enabled_val, "")
+                        .aria_label(format_args!("插件页启停开关 {}", p.manifest.id))
+                        .changed()
+                    {
+                        page_action =
+                            Some(PluginPageAction::ToggleEnabled(p.manifest.id.clone()));
+                    }
                     if is_linked_global
                         && let Some(bname) = p
                             .bundle_dir
                             .as_deref()
                             .and_then(|d| d.file_name())
                             .map(|n| n.to_string_lossy().into_owned())
-                    {
-                        if ui
+                        && ui
                             .button("取消启用")
                             .small()
                             .ghost()
                             .tooltip("仅移除工作区软链接，保留全局源插件")
                             .clicked()
-                        {
-                            page_action = Some(PluginPageAction::DisableGlobalBundle(bname));
-                        }
-                    } else {
-                        let mut enabled_val = p.enabled;
-                        if ui
-                            .switch(&mut enabled_val, "")
-                            .aria_label(format_args!("插件页启停开关 {}", p.manifest.id))
-                            .changed()
-                        {
-                            page_action =
-                                Some(PluginPageAction::ToggleEnabled(p.manifest.id.clone()));
-                        }
+                    {
+                        page_action = Some(PluginPageAction::DisableGlobalBundle(bname));
                     }
                     if p.has_render_hook {
                         with_chrome_icons(ui, |ui| {
@@ -374,10 +459,10 @@ pub fn show_plugin_bundle_tab(
                             .plugin_pages
                             .get(pid)
                             .and_then(|st| st.error.clone());
-                        let page_snapshot = app
+                        let has_page = app
                             .plugin_pages
                             .get(pid)
-                            .and_then(|st| st.page.clone());
+                            .is_some_and(|st| st.page.is_some());
                         if let Some(err) = page_error {
                             ui.column().fill().center().p(24).gap(12).children(|ui| {
                                 ui.column().w_fill().max_w(540).gap(10).children(|ui| {
@@ -420,16 +505,21 @@ pub fn show_plugin_bundle_tab(
                                     });
                                 });
                             });
-                        } else if let Some(page) = page_snapshot.as_ref() {
+                        } else if has_page {
+                            // Move `page` out temporarily to avoid deep-cloning the entire
+                            // `PluginUiPage` tree on every `App::ui` convergence pass.
                             let page_state = app.plugin_pages.entry(pid.to_owned()).or_default();
-                            show_declarative_page(
-                                pid,
-                                page,
-                                page_state,
-                                &other_plugin_actions,
-                                ui,
-                                &mut page_action,
-                            );
+                            if let Some(page) = page_state.page.take() {
+                                show_declarative_page(
+                                    pid,
+                                    &page,
+                                    page_state,
+                                    &other_plugin_actions,
+                                    ui,
+                                    &mut page_action,
+                                );
+                                page_state.page = Some(page);
+                            }
                         } else {
                             ui.column().fill().center().gap(8).children(|ui| {
                                 ui.spinner();
@@ -468,7 +558,14 @@ pub fn show_plugin_bundle_tab(
             }
             PluginPageAction::TrustWorkspace => app.trust_current_workspace(),
             PluginPageAction::Refresh(pid) => app.request_plugin_page_render(&pid),
-            PluginPageAction::ClearState(pid) => app.clear_plugin_page_state(&pid),
+            PluginPageAction::ClearState(pid) => {
+                if let Some(entry) = app.plugin_pages.get_mut(&pid) {
+                    entry.values.clear();
+                    entry.selected_rows.clear();
+                    entry.collapse_open.clear();
+                }
+                app.clear_plugin_page_state(&pid);
+            }
             PluginPageAction::ClearLogs(pid) => {
                 app.backend.clear_plugin_logs(&pid);
                 app.refresh_selected_plugin_logs();
@@ -755,10 +852,12 @@ fn show_declarative_page(
                                 show_quiet_empty(ui, IconName::Plug, "插件页面暂无内容");
                             } else {
                                 for (idx, node) in page.body.iter().enumerate() {
+                                    let root_hash =
+                                        mix_node_hash(NODE_HASH_ROOT_SEED, TAG_ROOT, idx);
                                     ui.key(("pnode", plugin_id, idx), |ui| {
                                         render_node(
                                             plugin_id,
-                                            idx as u64,
+                                            root_hash,
                                             node,
                                             page_state,
                                             other_plugin_actions,
@@ -787,10 +886,11 @@ fn show_declarative_page(
                         });
                     } else {
                         for (idx, node) in page.body.iter().enumerate() {
+                            let root_hash = mix_node_hash(NODE_HASH_ROOT_SEED, TAG_ROOT, idx);
                             ui.key(("pnode_full", plugin_id, idx), |ui| {
                                 render_node(
                                     plugin_id,
-                                    idx as u64,
+                                    root_hash,
                                     node,
                                     page_state,
                                     other_plugin_actions,
@@ -834,9 +934,11 @@ fn render_custom_menu_items(
             ui.menu_separator();
         }
         if !item.children.is_empty() && depth < MAX_PLUGIN_UI_MENU_DEPTH {
-            ui.submenu(item.label.as_str()).children(|ui| {
-                render_custom_menu_items(plugin_id, &item.children, depth + 1, ui, out_action);
-            });
+            ui.submenu(item.label.as_str())
+                .disabled(item.disabled)
+                .children(|ui| {
+                    render_custom_menu_items(plugin_id, &item.children, depth + 1, ui, out_action);
+                });
         } else {
             let mut mi = ui.menu_item(item.label.as_str());
             if item.danger {
@@ -1002,7 +1104,7 @@ fn render_node(
                 .gap(gap.unwrap_or(10.0))
                 .children(|ui| {
                     for (i, child) in children.iter().enumerate() {
-                        let sub = path_hash.wrapping_mul(31).wrapping_add(i as u64 + 1);
+                        let sub = mix_node_hash(path_hash, TAG_COL, i);
                         ui.key(("pcol", sub), |ui| {
                             render_node(
                                 plugin_id,
@@ -1035,7 +1137,7 @@ fn render_node(
             };
             row.children(|ui| {
                 for (i, child) in children.iter().enumerate() {
-                    let sub = path_hash.wrapping_mul(31).wrapping_add(i as u64 + 1);
+                    let sub = mix_node_hash(path_hash, TAG_ROW, i);
                     ui.key(("prow", sub), |ui| {
                         render_node(
                             plugin_id,
@@ -1063,7 +1165,7 @@ fn render_node(
                 .gap(gap.unwrap_or(10.0))
                 .children(|ui| {
                     for (i, child) in children.iter().enumerate() {
-                        let sub = path_hash.wrapping_mul(31).wrapping_add(i as u64 + 1);
+                        let sub = mix_node_hash(path_hash, TAG_GRID, i);
                         ui.key(("pgrid", sub), |ui| {
                             render_node(
                                 plugin_id,
@@ -1106,7 +1208,7 @@ fn render_node(
                         });
                     }
                     for (i, child) in children.iter().enumerate() {
-                        let sub = path_hash.wrapping_mul(31).wrapping_add(i as u64 + 1);
+                        let sub = mix_node_hash(path_hash, TAG_CARD, i);
                         ui.key(("pcard", sub), |ui| {
                             render_node(
                                 plugin_id,
@@ -1141,7 +1243,7 @@ fn render_node(
         } => {
             let split_key = id
                 .clone()
-                .unwrap_or_else(|| format!("split_{path_hash}"));
+                .unwrap_or_else(|| format!("split_{path_hash:016x}"));
             let default_size = size.unwrap_or(280.0);
             let min_v = min.unwrap_or(100.0).max(60.0);
             let mut max_v = max.unwrap_or(900.0).max(min_v + 40.0);
@@ -1172,7 +1274,7 @@ fn render_node(
                         .gap(8)
                         .children(|ui| {
                             for (i, child) in first.iter().enumerate() {
-                                let sub = path_hash.wrapping_mul(37).wrapping_add(i as u64 + 1);
+                                let sub = mix_node_hash(path_hash, TAG_SPLIT_FIRST, i);
                                 ui.key(("psplit1", sub), |ui| {
                                     render_node(
                                         plugin_id,
@@ -1195,7 +1297,7 @@ fn render_node(
                         .gap(8)
                         .children(|ui| {
                             for (i, child) in second.iter().enumerate() {
-                                let sub = path_hash.wrapping_mul(41).wrapping_add(i as u64 + 1);
+                                let sub = mix_node_hash(path_hash, TAG_SPLIT_SECOND, i);
                                 ui.key(("psplit2", sub), |ui| {
                                     render_node(
                                         plugin_id,
@@ -1221,18 +1323,21 @@ fn render_node(
             if items.is_empty() {
                 return;
             }
-            let current_active = page_state
+            let current_active_str = page_state
                 .values
                 .get(id)
                 .and_then(|v| v.as_str())
-                .map(str::to_owned)
                 .filter(|cur| items.iter().any(|it| it.id == *cur))
                 .or_else(|| {
                     active
-                        .clone()
+                        .as_deref()
                         .filter(|cur| items.iter().any(|it| it.id == *cur))
                 })
-                .unwrap_or_else(|| items[0].id.clone());
+                .unwrap_or(items[0].id.as_str());
+            let active_tab_idx = items
+                .iter()
+                .position(|it| it.id == current_active_str)
+                .unwrap_or(0);
             let mut next_active: Option<String> = None;
 
             ui.column().w_fill().min_w(0).gap(8).children(|ui| {
@@ -1242,18 +1347,27 @@ fn render_node(
                     .items_center()
                     .pb(4)
                     .children(|ui| {
-                        for tab in items {
-                            let is_sel = tab.id == current_active;
+                        for (t_idx, tab) in items.iter().enumerate() {
+                            let is_sel = t_idx == active_tab_idx;
                             ui.key(("ptab_btn", id.as_str(), tab.id.as_str()), |ui| {
-                                let label = match tab.badge.as_deref() {
-                                    Some(b) if !b.is_empty() => format!("{} ({b})", tab.label),
-                                    _ => tab.label.clone(),
-                                };
-                                let btn = ui.button(label.as_str()).small();
-                                let clicked = if is_sel {
-                                    btn.primary().clicked()
-                                } else {
-                                    btn.ghost().clicked()
+                                let clicked = match tab.badge.as_deref().filter(|b| !b.is_empty()) {
+                                    Some(b) => {
+                                        let btn =
+                                            ui.button(format_args!("{} ({b})", tab.label)).small();
+                                        if is_sel {
+                                            btn.primary().clicked()
+                                        } else {
+                                            btn.ghost().clicked()
+                                        }
+                                    }
+                                    None => {
+                                        let btn = ui.button(tab.label.as_str()).small();
+                                        if is_sel {
+                                            btn.primary().clicked()
+                                        } else {
+                                            btn.ghost().clicked()
+                                        }
+                                    }
                                 };
                                 if clicked && !is_sel {
                                     next_active = Some(tab.id.clone());
@@ -1262,10 +1376,10 @@ fn render_node(
                         }
                     });
                 ui.separator();
-                if let Some(active_tab) = items.iter().find(|it| it.id == current_active) {
+                if let Some(active_tab) = items.get(active_tab_idx) {
                     ui.column().w_fill().min_w(0).gap(8).children(|ui| {
                         for (i, child) in active_tab.children.iter().enumerate() {
-                            let sub = path_hash.wrapping_mul(43).wrapping_add(i as u64 + 1);
+                            let sub = mix_node_hash(path_hash, TAG_TABS, i);
                             ui.key(("ptab_body", active_tab.id.as_str(), sub), |ui| {
                                 render_node(
                                     plugin_id,
@@ -1305,7 +1419,7 @@ fn render_node(
             sc.children(|ui| {
                 ui.column().w_fill().min_w(0).gap(8).children(|ui| {
                     for (i, child) in children.iter().enumerate() {
-                        let sub = path_hash.wrapping_mul(47).wrapping_add(i as u64 + 1);
+                        let sub = mix_node_hash(path_hash, TAG_SCROLL, i);
                         ui.key(("pscroll", sub), |ui| {
                             render_node(
                                 plugin_id,
@@ -1358,7 +1472,7 @@ fn render_node(
                     }
                     el.children_with_response(|ui| {
                         for (i, child) in children.iter().enumerate() {
-                            let sub = path_hash.wrapping_mul(53).wrapping_add(i as u64 + 1);
+                            let sub = mix_node_hash(path_hash, TAG_BOX_COL, i);
                             ui.key(("pboxc", sub), |ui| {
                                 render_node(
                                     plugin_id,
@@ -1400,7 +1514,7 @@ fn render_node(
                     }
                     el.children_with_response(|ui| {
                         for (i, child) in children.iter().enumerate() {
-                            let sub = path_hash.wrapping_mul(53).wrapping_add(i as u64 + 1);
+                            let sub = mix_node_hash(path_hash, TAG_BOX_ROW, i);
                             ui.key(("pboxr", sub), |ui| {
                                 render_node(
                                     plugin_id,
@@ -1472,7 +1586,7 @@ fn render_node(
                         ui.separator();
                         ui.column().w_fill().min_w(0).p(10).gap(8).children(|ui| {
                             for (i, child) in children.iter().enumerate() {
-                                let sub = path_hash.wrapping_mul(59).wrapping_add(i as u64 + 1);
+                                let sub = mix_node_hash(path_hash, TAG_COLLAPSE, i);
                                 ui.key(("pcoll", id.as_str(), sub), |ui| {
                                     render_node(
                                         plugin_id,
@@ -1618,6 +1732,7 @@ fn render_node(
                 .column()
                 .w_fill()
                 .rounded(8)
+                .overflow_hidden()
                 .bg(code_bg)
                 .border(1, t.border)
                 .children_with_response(|ui| {
@@ -1627,7 +1742,7 @@ fn render_node(
                         .px(9)
                         .gap(6)
                         .items_center()
-                        .rounded(7)
+                        .rounded_t(7)
                         .bg(header_bg)
                         .children(|ui| {
                             ui.text(label).text_size(11.0).mono().muted().truncate();
@@ -1697,11 +1812,7 @@ fn render_node(
             );
         }
         PluginUiNode::Markdown { content } => {
-            let mut md_act: Option<MarkdownAction> = None;
-            show_markdown(ui, path_hash, content, &mut md_act);
-            if let Some(MarkdownAction::CopyCode(code)) = md_act {
-                *out_action = Some(PluginPageAction::CopyText(code));
-            }
+            render_plugin_markdown(plugin_id, path_hash, content, ui, out_action);
         }
         PluginUiNode::Kv { items } => {
             ui.column().w_fill().gap(6).children(|ui| {
@@ -1753,11 +1864,17 @@ fn render_node(
             select_event,
             max_height,
         } => {
-            let tbl_key = id.as_deref().unwrap_or("table");
-            let active_selected = selected_id
+            let fallback_tbl_key;
+            let tbl_key: &str = match id.as_deref().filter(|s| !s.is_empty()) {
+                Some(s) => s,
+                None => {
+                    fallback_tbl_key = format!("table_{path_hash:016x}");
+                    fallback_tbl_key.as_str()
+                }
+            };
+            let active_selected: Option<&str> = selected_id
                 .as_deref()
-                .or_else(|| page_state.selected_rows.get(tbl_key).map(String::as_str))
-                .map(str::to_owned);
+                .or_else(|| page_state.selected_rows.get(tbl_key).map(String::as_str));
             let hdr_bg = if is_dark {
                 Color::hex(0x222733)
             } else {
@@ -1772,6 +1889,7 @@ fn render_node(
                 .w_fill()
                 .min_w(0)
                 .rounded(8)
+                .overflow_hidden()
                 .bg(t.background)
                 .border(1, t.border)
                 .children(|ui| {
@@ -1783,7 +1901,7 @@ fn render_node(
                         .px(10)
                         .gap(8)
                         .items_center()
-                        .rounded(7)
+                        .rounded_t(7)
                         .bg(hdr_bg)
                         .children(|ui| {
                             for col in columns {
@@ -1827,16 +1945,20 @@ fn render_node(
                                            newly_selected: &mut Option<(String, serde_json::Value)>,
                                            out_action: &mut Option<PluginPageAction>| {
                             for (idx, row) in rows.iter().take(MAX_PLUGIN_TABLE_ROWS).enumerate() {
-                                let row_id = row
-                                    .id
-                                    .clone()
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| idx.to_string());
-                                let is_selected = active_selected.as_deref() == Some(row_id.as_str());
+                                let fallback_row_id;
+                                let row_id: &str = match row.id.as_deref().filter(|s| !s.is_empty())
+                                {
+                                    Some(s) => s,
+                                    None => {
+                                        fallback_row_id = idx.to_string();
+                                        fallback_row_id.as_str()
+                                    }
+                                };
+                                let is_selected = active_selected == Some(row_id);
                                 let row_interactive = select_event.is_some()
                                     || has_context_menu(&row.context_menu, row.context.as_ref());
 
-                                ui.key(("ptbl", tbl_key, idx, row_id.as_str()), |ui| {
+                                ui.key(("ptbl", tbl_key, idx, row_id), |ui| {
                                     ui.separator();
                                     let row_hovered = row_interactive
                                         && ui.local(
@@ -1931,7 +2053,7 @@ fn render_node(
                                     }
                                     if select_event.is_some() && resp.clicked() {
                                         *newly_selected = Some((
-                                            row_id.clone(),
+                                            row_id.to_owned(),
                                             serde_json::json!({
                                                 "id": row_id,
                                                 "row": row.cells,
@@ -1956,7 +2078,6 @@ fn render_node(
                             ui.scroll()
                                 .w_fill()
                                 .max_h(mh.clamp(80.0, 1000.0))
-                                .scrollbar_gutter()
                                 .children(|ui| {
                                     ui.column().w_fill().min_w(0).children(|ui| {
                                         render_rows(ui, &mut newly_selected, out_action);
@@ -2094,39 +2215,48 @@ fn render_node(
             options,
             event,
         } => {
-            let mut picked = page_state
+            if options.is_empty() {
+                return;
+            }
+            let mut picked: &str = page_state
                 .values
                 .get(id)
                 .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .or_else(|| value.clone())
-                .or_else(|| options.first().map(|o| o.value.clone()))
-                .unwrap_or_default();
-            let pairs: Vec<(String, String)> = options
+                .filter(|cur| options.iter().any(|o| o.value == *cur))
+                .or_else(|| {
+                    value
+                        .as_deref()
+                        .filter(|cur| options.iter().any(|o| o.value == *cur))
+                })
+                .unwrap_or(options[0].value.as_str());
+            let pairs: Vec<(&str, &str)> = options
                 .iter()
-                .map(|o| (o.value.clone(), o.label.clone()))
+                .map(|o| (o.value.as_str(), o.label.as_str()))
                 .collect();
+            let mut changed_val: Option<String> = None;
             ui.column().gap(4).children(|ui| {
                 if let Some(lbl) = label.as_deref() {
                     ui.text(lbl).text_size(12.0).muted();
                 }
-                if !pairs.is_empty()
-                    && ui
-                        .select(&mut picked, &pairs)
-                        .small()
-                        .aria_label(label.as_deref().unwrap_or(id.as_str()))
-                        .changed()
+                if ui
+                    .select(&mut picked, &pairs)
+                    .small()
+                    .aria_label(label.as_deref().unwrap_or(id.as_str()))
+                    .changed()
                 {
-                    page_state
-                        .values
-                        .insert(id.clone(), serde_json::Value::String(picked.clone()));
-                    *out_action = Some(PluginPageAction::DispatchEvent {
-                        plugin_id: plugin_id.to_owned(),
-                        event_id: event.clone().unwrap_or_else(|| id.clone()),
-                        payload: serde_json::json!({ "id": id, "value": picked }),
-                    });
+                    changed_val = Some(picked.to_owned());
                 }
             });
+            if let Some(next_val) = changed_val {
+                page_state
+                    .values
+                    .insert(id.clone(), serde_json::Value::String(next_val.clone()));
+                *out_action = Some(PluginPageAction::DispatchEvent {
+                    plugin_id: plugin_id.to_owned(),
+                    event_id: event.clone().unwrap_or_else(|| id.clone()),
+                    payload: serde_json::json!({ "id": id, "value": next_val }),
+                });
+            }
         }
         PluginUiNode::Segmented {
             id,
@@ -2137,30 +2267,35 @@ fn render_node(
             if options.is_empty() {
                 return;
             }
-            let mut picked = page_state
+            let mut picked: &str = page_state
                 .values
                 .get(id)
                 .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .or_else(|| value.clone())
-                .unwrap_or_else(|| options[0].value.clone());
+                .filter(|cur| options.iter().any(|o| o.value == *cur))
+                .or_else(|| {
+                    value
+                        .as_deref()
+                        .filter(|cur| options.iter().any(|o| o.value == *cur))
+                })
+                .unwrap_or(options[0].value.as_str());
             if ui
                 .segmented(&mut picked)
                 .small()
                 .aria_label(id.as_str())
                 .children(|s| {
                     for opt in options {
-                        s.item(opt.value.clone(), opt.label.as_str());
+                        s.item(opt.value.as_str(), opt.label.as_str());
                     }
                 })
             {
+                let next_val = picked.to_owned();
                 page_state
                     .values
-                    .insert(id.clone(), serde_json::Value::String(picked.clone()));
+                    .insert(id.clone(), serde_json::Value::String(next_val.clone()));
                 *out_action = Some(PluginPageAction::DispatchEvent {
                     plugin_id: plugin_id.to_owned(),
                     event_id: event.clone().unwrap_or_else(|| id.clone()),
-                    payload: serde_json::json!({ "id": id, "value": picked }),
+                    payload: serde_json::json!({ "id": id, "value": next_val }),
                 });
             }
         }
@@ -2249,28 +2384,34 @@ fn render_http_view_node(
 
     let view_key = id
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("http_{path_hash}"));
+        .unwrap_or_else(|| format!("http_{path_hash:016x}"));
     let mut mode = *page_state
         .http_modes
         .entry(view_key.clone())
         .or_insert(default_mode);
 
     let flat_headers = flatten_json_headers(headers);
-    let raw_text = if let Some(r) = raw.filter(|s| !s.is_empty()) {
-        r.to_owned()
+    let raw_text: Cow<'_, str> = if let Some(r) = raw.filter(|s| !s.is_empty()) {
+        Cow::Borrowed(r)
     } else {
         let mut s = String::new();
         if let Some(st) = status {
-            s.push_str(&format!("HTTP/1.1 {st}\n"));
+            use std::fmt::Write;
+            let _ = writeln!(s, "HTTP/1.1 {st}");
         } else if method.is_some() || path.is_some() {
-            s.push_str(&format!(
-                "{} {} HTTP/1.1\n",
+            use std::fmt::Write;
+            let _ = writeln!(
+                s,
+                "{} {} HTTP/1.1",
                 method.unwrap_or("GET"),
                 path.unwrap_or("/")
-            ));
+            );
         }
         for (k, v) in &flat_headers {
-            s.push_str(&format!("{k}: {v}\n"));
+            s.push_str(k);
+            s.push_str(": ");
+            s.push_str(v);
+            s.push('\n');
         }
         if let Some(b) = body.filter(|b| !b.is_empty()) {
             if !s.is_empty() {
@@ -2278,25 +2419,75 @@ fn render_http_view_node(
             }
             s.push_str(b);
         }
-        s
+        Cow::Owned(s)
     };
 
-    let (parsed_headers, body_str) = if flat_headers.is_empty() && raw.is_some() {
-        let normalized = raw_text.replace("\r\n", "\n");
-        let (head, b) = normalized
-            .split_once("\n\n")
-            .unwrap_or((normalized.as_str(), ""));
-        let pairs: Vec<(String, String)> = head
-            .lines()
-            .skip(1)
-            .filter_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                Some((k.trim().to_owned(), v.trim().to_owned()))
-            })
-            .collect();
-        (pairs, b.to_owned())
+    let (parsed_headers, body_str): (Vec<(String, String)>, Cow<'_, str>) =
+        if mode == PluginUiHttpMode::Raw {
+            (Vec::new(), Cow::Borrowed(""))
+        } else if flat_headers.is_empty() && raw.is_some() {
+            if let Some((head, b)) = raw_text
+                .split_once("\r\n\r\n")
+                .or_else(|| raw_text.split_once("\n\n"))
+            {
+                let pairs = if mode == PluginUiHttpMode::Headers {
+                    head.lines()
+                        .skip(1)
+                        .filter_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            Some((k.trim().to_owned(), v.trim().to_owned()))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (pairs, Cow::Borrowed(b))
+            } else {
+                let pairs = if mode == PluginUiHttpMode::Headers {
+                    raw_text
+                        .lines()
+                        .skip(1)
+                        .filter_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            Some((k.trim().to_owned(), v.trim().to_owned()))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (pairs, Cow::Borrowed(""))
+            }
+        } else {
+            (flat_headers, Cow::Borrowed(body.unwrap_or("")))
+        };
+
+    // Cache Pretty JSON formatting per `(plugin_id, path_hash)` so large JSON HTTP bodies are
+    // not re-parsed & re-serialized up to 4x per frame.
+    let cached_pretty: Option<Arc<String>> = if mode == PluginUiHttpMode::Pretty {
+        let trimmed = body_str.trim();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            let key = (trimmed.len(), fnv1a_str_hash(trimmed));
+            let mut out = None;
+            ui.local_mut(
+                ("phttp_pretty", plugin_id, path_hash),
+                CachedHttpPretty::default,
+                |cache| {
+                    if cache.key != key {
+                        cache.pretty = serde_json::from_str::<serde_json::Value>(trimmed)
+                            .ok()
+                            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                            .map(Arc::new);
+                        cache.key = key;
+                    }
+                    out = cache.pretty.clone();
+                },
+            );
+            out
+        } else {
+            None
+        }
     } else {
-        (flat_headers, body.unwrap_or("").to_owned())
+        None
     };
 
     let label = title.unwrap_or(if status.is_some() {
@@ -2309,6 +2500,7 @@ fn render_http_view_node(
         .w_fill()
         .min_w(0)
         .rounded(8)
+        .overflow_hidden()
         .bg(body_bg)
         .border(1, t.border)
         .children_with_response(|ui| {
@@ -2318,7 +2510,7 @@ fn render_http_view_node(
             .px(10)
             .gap(8)
             .items_center()
-            .rounded(7)
+            .rounded_t(7)
             .bg(header_bg)
             .children(|ui| {
                 ui.text(label).text_size(11.5).muted().truncate();
@@ -2342,7 +2534,7 @@ fn render_http_view_node(
                         .tooltip("复制完整报文")
                         .clicked()
                     {
-                        *out_action = Some(PluginPageAction::CopyText(raw_text.clone()));
+                        *out_action = Some(PluginPageAction::CopyText(raw_text.as_ref().to_owned()));
                     }
                 });
             });
@@ -2354,18 +2546,15 @@ fn render_http_view_node(
             .scrollbar_gutter()
             .children(|ui| match mode {
                 PluginUiHttpMode::Raw => {
-                    render_highlighted_code_block(ui, &raw_text, SyntaxLang::Http, is_dark);
+                    render_highlighted_code_block(ui, raw_text.as_ref(), SyntaxLang::Http, is_dark);
                 }
                 PluginUiHttpMode::Pretty => {
-                    let trimmed = body_str.trim();
-                    if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(trimmed)
-                        && let Ok(pretty) = serde_json::to_string_pretty(&json_val)
-                    {
-                        render_highlighted_code_block(ui, &pretty, SyntaxLang::Json, is_dark);
+                    if let Some(pretty) = cached_pretty.as_deref() {
+                        render_highlighted_code_block(ui, pretty.as_str(), SyntaxLang::Json, is_dark);
                     } else if !body_str.is_empty() {
-                        render_highlighted_code_block(ui, &body_str, SyntaxLang::Plain, is_dark);
+                        render_highlighted_code_block(ui, body_str.as_ref(), SyntaxLang::Plain, is_dark);
                     } else {
-                        render_highlighted_code_block(ui, &raw_text, SyntaxLang::Http, is_dark);
+                        render_highlighted_code_block(ui, raw_text.as_ref(), SyntaxLang::Http, is_dark);
                     }
                 }
                 PluginUiHttpMode::Headers => {
@@ -2405,6 +2594,249 @@ fn render_http_view_node(
         ui,
         out_action,
     );
+}
+
+fn render_plugin_markdown(
+    plugin_id: &str,
+    path_hash: u64,
+    content: &str,
+    ui: &mut Ui<'_>,
+    out_action: &mut Option<PluginPageAction>,
+) {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let key = (content.len(), fnv1a_str_hash(content));
+    let mut cached_blocks: Option<Arc<Vec<MdBlock>>> = None;
+    ui.local_mut(
+        ("pmd_blocks", plugin_id, path_hash),
+        CachedPluginMarkdown::default,
+        |cache| {
+            if cache.key != key {
+                cache.blocks = Arc::new(parse_markdown(content));
+                cache.key = key;
+            }
+            cached_blocks = Some(Arc::clone(&cache.blocks));
+        },
+    );
+    let blocks = cached_blocks.expect("plugin markdown cache populated");
+
+    ui.column().w_fill().gap(7).children(|ui| {
+        for (idx, block) in blocks.iter().enumerate() {
+            ui.key(("pmd_blk", path_hash, idx), |ui| match block {
+                MdBlock::Heading { level, text } => {
+                    let (sz, lh) = match level {
+                        1 => (14.5, 21.0),
+                        2 => (13.5, 20.0),
+                        _ => (12.8, 19.0),
+                    };
+                    ui.column().w_fill().pt(2).children(|ui| {
+                        render_plugin_md_inline(ui, text, sz, lh, true, false);
+                    });
+                }
+                MdBlock::Paragraph(text) => {
+                    render_plugin_md_inline(ui, text, 12.5, 19.0, false, false);
+                }
+                MdBlock::BulletList(items) => {
+                    ui.column().w_fill().gap(4).pl(4).children(|ui| {
+                        for (item_i, item) in items.iter().enumerate() {
+                            ui.key(("pmd_ul", path_hash, idx, item_i), |ui| {
+                                ui.row().w_fill().gap(6).items_start().children(|ui| {
+                                    ui.text("•").text_size(12.5).line_height(19.0).muted();
+                                    ui.column().w_fill().min_w(0).children(|ui| {
+                                        render_plugin_md_inline(ui, item, 12.5, 19.0, false, false);
+                                    });
+                                });
+                            });
+                        }
+                    });
+                }
+                MdBlock::OrderedList(items) => {
+                    ui.column().w_fill().gap(4).pl(2).children(|ui| {
+                        for (item_i, (num, item)) in items.iter().enumerate() {
+                            ui.key(("pmd_ol", path_hash, idx, item_i), |ui| {
+                                ui.row().w_fill().gap(6).items_start().children(|ui| {
+                                    ui.text(format_args!("{num}"))
+                                        .text_size(12.0)
+                                        .line_height(19.0)
+                                        .tabular_nums(true)
+                                        .muted();
+                                    ui.column().w_fill().min_w(0).children(|ui| {
+                                        render_plugin_md_inline(ui, item, 12.5, 19.0, false, false);
+                                    });
+                                });
+                            });
+                        }
+                    });
+                }
+                MdBlock::Blockquote(lines) => {
+                    let rail = t.border_strong;
+                    ui.row().w_fill().gap(8).items_stretch().children(|ui| {
+                        ui.column().w(2).rounded(1).bg(rail).children(|_| {});
+                        ui.column().w_fill().min_w(0).py(1).gap(3).children(|ui| {
+                            let joined = lines.join("\n");
+                            render_plugin_md_inline(ui, &joined, 12.0, 18.0, false, true);
+                        });
+                    });
+                }
+                MdBlock::Rule => {
+                    ui.separator();
+                }
+                MdBlock::CodeBlock { lang, code, .. } => {
+                    let header_bg = if is_dark {
+                        Color::hex(0x232936)
+                    } else {
+                        Color::hex(0xf0f2f6)
+                    };
+                    let code_bg = if is_dark {
+                        Color::hex(0x161a22)
+                    } else {
+                        Color::hex(0xf7f8fb)
+                    };
+                    let syn_lang = syntax_lang_from_str((!lang.trim().is_empty()).then_some(lang.as_str()));
+                    let badge_label = if lang.trim().is_empty() {
+                        "code"
+                    } else {
+                        lang.trim()
+                    };
+                    let line_count = code.lines().count().max(1);
+                    ui.column()
+                        .w_fill()
+                        .rounded(8)
+                        .overflow_hidden()
+                        .bg(code_bg)
+                        .border(1, t.border)
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .h(28)
+                                .px(9)
+                                .gap(6)
+                                .items_center()
+                                .rounded_t(7)
+                                .bg(header_bg)
+                                .children(|ui| {
+                                    ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
+                                        ui.text(badge_label)
+                                            .text_size(11.0)
+                                            .mono()
+                                            .muted()
+                                            .truncate();
+                                    });
+                                    ui.text(format_args!("{line_count} 行"))
+                                        .text_size(10.5)
+                                        .tabular_nums(true)
+                                        .muted();
+                                    with_chrome_icons(ui, |ui| {
+                                        if ui
+                                            .button("复制")
+                                            .icon(IconName::Copy)
+                                            .icon_only()
+                                            .small()
+                                            .ghost()
+                                            .aria_label("复制代码")
+                                            .tooltip("复制代码块")
+                                            .clicked()
+                                        {
+                                            *out_action =
+                                                Some(PluginPageAction::CopyText(code.clone()));
+                                        }
+                                    });
+                                });
+                            render_highlighted_code_block(ui, code, syn_lang, is_dark);
+                        });
+                }
+            });
+        }
+    });
+}
+
+fn render_plugin_md_inline(
+    ui: &mut Ui<'_>,
+    text: &str,
+    size: f32,
+    line_height: f32,
+    bold_default: bool,
+    muted: bool,
+) {
+    let accent = ui.theme().accent;
+    let rich = ui
+        .rich_text::<()>(|rt| {
+            macro_rules! flush_plain {
+                ($start:expr, $end:expr) => {
+                    if $start < $end {
+                        let s = &text[$start..$end];
+                        if bold_default {
+                            rt.bold(s);
+                        } else {
+                            rt.text(s);
+                        }
+                    }
+                };
+            }
+            let bytes = text.as_bytes();
+            let mut i = 0usize;
+            let mut plain_start = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'`'
+                    && let Some(rel_end) = text[i + 1..].find('`')
+                    && rel_end > 0
+                {
+                    flush_plain!(plain_start, i);
+                    rt.code(&text[i + 1..i + 1 + rel_end]).mono();
+                    i = i + 2 + rel_end;
+                    plain_start = i;
+                    continue;
+                }
+                if i + 1 < bytes.len()
+                    && bytes[i] == b'*'
+                    && bytes[i + 1] == b'*'
+                    && let Some(rel_end) = text[i + 2..].find("**")
+                    && rel_end > 0
+                {
+                    flush_plain!(plain_start, i);
+                    rt.bold(&text[i + 2..i + 2 + rel_end]);
+                    i = i + 4 + rel_end;
+                    plain_start = i;
+                    continue;
+                }
+                if bytes[i] == b'*'
+                    && (i + 1 >= bytes.len() || bytes[i + 1] != b'*')
+                    && let Some(rel_end) = text[i + 1..].find('*')
+                    && rel_end > 0
+                    && !text[i + 1..i + 1 + rel_end].starts_with(' ')
+                {
+                    flush_plain!(plain_start, i);
+                    rt.italic(&text[i + 1..i + 1 + rel_end]);
+                    i = i + 2 + rel_end;
+                    plain_start = i;
+                    continue;
+                }
+                if bytes[i] == b'['
+                    && let Some(close_bracket) = text[i + 1..].find("](")
+                {
+                    let url_start = i + 1 + close_bracket + 2;
+                    if let Some(close_paren) = text[url_start..].find(')') {
+                        flush_plain!(plain_start, i);
+                        rt.text(&text[i + 1..i + 1 + close_bracket])
+                            .text_color(accent)
+                            .underline();
+                        i = url_start + close_paren + 1;
+                        plain_start = i;
+                        continue;
+                    }
+                }
+                let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            flush_plain!(plain_start, bytes.len());
+        })
+        .w_fill()
+        .text_size(size)
+        .line_height(line_height)
+        .selectable();
+    if muted {
+        let _ = rich.muted();
+    }
 }
 
 fn styled_plugin_button(

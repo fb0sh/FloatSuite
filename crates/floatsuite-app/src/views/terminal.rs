@@ -10,11 +10,11 @@
 //! - Full terminal protocol support: bracketed paste, application cursor keys, alternate-screen
 //!   wheel-to-arrow translation, full Ctrl+A..Z, word-editing chords, and F1..F12
 
+use std::sync::Arc;
+
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, KeyCode, Rect, Sizing, Ui};
-use floatsuite_terminal::{TerminalCell, TerminalColor};
-#[cfg(test)]
-use floatsuite_terminal::TerminalSnapshot;
+use floatsuite_terminal::{TerminalCell, TerminalColor, TerminalSnapshot};
 
 use crate::actions::Cmd;
 use crate::backend::BackendBridge;
@@ -30,6 +30,122 @@ const SCROLLBAR_TRACK_W: f32 = 12.0;
 const FALLBACK_CHAR_W: f32 = 7.8;
 const SCROLL_PIXELS_PER_LINE: f32 = 20.0;
 const MAX_COALESCED_SPACES: usize = 4;
+
+#[derive(Debug, Clone, Copy)]
+struct CachedBgSpan {
+    row: u16,
+    start_col: u16,
+    len: u16,
+    bg: Color,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedTextRun {
+    row: u16,
+    start_col: u16,
+    span_cols: u16,
+    fg: Color,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    text_start: u32,
+    text_end: u32,
+}
+
+#[derive(Debug, Default)]
+struct CachedTerminalPaint {
+    bg_spans: Vec<CachedBgSpan>,
+    text_runs: Vec<CachedTextRun>,
+    text_arena: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TerminalPaintCacheKey {
+    revision: u64,
+    scrollback_offset: usize,
+    is_dark: bool,
+    rows: u16,
+    cols: u16,
+    valid: bool,
+}
+
+#[derive(Debug, Default)]
+struct TerminalPaintCacheState {
+    key: TerminalPaintCacheKey,
+    paint: Arc<CachedTerminalPaint>,
+    run_buf: String,
+}
+
+fn rebuild_terminal_paint_cache(
+    cache: &mut TerminalPaintCacheState,
+    key: TerminalPaintCacheKey,
+    snapshot: &TerminalSnapshot,
+    default_fg: Color,
+    default_bg: Color,
+    is_dark: bool,
+) {
+    let dst = if let Some(inner) = Arc::get_mut(&mut cache.paint) {
+        inner.bg_spans.clear();
+        inner.text_runs.clear();
+        inner.text_arena.clear();
+        inner
+    } else {
+        cache.paint = Arc::new(CachedTerminalPaint::default());
+        Arc::get_mut(&mut cache.paint).expect("fresh Arc is unique")
+    };
+
+    let snap_cols_u = usize::from(snapshot.cols);
+    if cache.run_buf.capacity() < snap_cols_u.min(256) {
+        cache.run_buf.reserve(snap_cols_u.min(256));
+    }
+
+    for row in 0..snapshot.rows {
+        let row_start = usize::from(row) * snap_cols_u;
+        let row_end = (row_start + snap_cols_u).min(snapshot.cells.len());
+        let row_cells = &snapshot.cells[row_start..row_end];
+
+        emit_row_bg_spans(
+            row_cells,
+            default_fg,
+            default_bg,
+            is_dark,
+            |start_col, len, bg| {
+                dst.bg_spans.push(CachedBgSpan {
+                    row,
+                    start_col,
+                    len,
+                    bg,
+                });
+            },
+        );
+
+        emit_row_text_runs(
+            row_cells,
+            default_fg,
+            default_bg,
+            is_dark,
+            &mut cache.run_buf,
+            |start_col, span_cols, fg, bold, italic, underline, text| {
+                let text_start = dst.text_arena.len() as u32;
+                dst.text_arena.push_str(text);
+                let text_end = dst.text_arena.len() as u32;
+                dst.text_runs.push(CachedTextRun {
+                    row,
+                    start_col,
+                    span_cols,
+                    fg,
+                    bold,
+                    italic,
+                    underline,
+                    text_start,
+                    text_end,
+                });
+            },
+        );
+    }
+
+    cache.key = key;
+}
 
 /// Interaction events reported by a rendered terminal pane.
 #[derive(Debug, Default, Clone, Copy)]
@@ -77,6 +193,22 @@ pub fn show_terminal_pane(
         term.snapshot_builds = term.snapshot_builds.saturating_add(1);
     }
 
+    // Clamp `term.scrollback_offset` against live `scrollback_len` so clearing scrollback
+    // (`\x1b[3J`), resizing, or PTY reset never leaves a stale `"回到底部"` pill stuck.
+    if let Some(snap) = term.cached_snapshot.as_ref() {
+        let clamped = term.scrollback_offset.min(snap.scrollback_len);
+        if clamped != term.scrollback_offset {
+            term.scrollback_offset = clamped;
+            session.set_scrollback_offset(clamped);
+            let new_rev = session.revision();
+            if new_rev != term.cached_revision {
+                term.cached_snapshot = Some(session.snapshot());
+                term.cached_revision = new_rev;
+                term.snapshot_builds = term.snapshot_builds.saturating_add(1);
+            }
+        }
+    }
+
     let t = ui.theme();
     let is_dark = t.is_dark();
     let default_bg = if is_dark {
@@ -105,6 +237,37 @@ pub fn show_terminal_pane(
     let snap_rows = snapshot.rows;
     let snap_cols = snapshot.cols;
     let exited = snapshot.exited;
+
+    // Cache pre-coalesced `(bg_spans, text_runs)` keyed by `(cached_revision, scrollback_offset,
+    // is_dark, rows, cols)` so cursor blink / hover / selection drag / sibling resize repaints
+    // skip re-scanning all `rows * cols` cells and reuse `run_buf` + arenas in-place.
+    let cache_key = TerminalPaintCacheKey {
+        revision: term.cached_revision,
+        scrollback_offset,
+        is_dark,
+        rows: snap_rows,
+        cols: snap_cols,
+        valid: true,
+    };
+    let mut cached_paint: Option<Arc<CachedTerminalPaint>> = None;
+    ui.local_mut(
+        ("term_paint_cache", term.id),
+        TerminalPaintCacheState::default,
+        |state| {
+            if state.key != cache_key {
+                rebuild_terminal_paint_cache(
+                    state,
+                    cache_key,
+                    snapshot,
+                    default_fg,
+                    default_bg,
+                    is_dark,
+                );
+            }
+            cached_paint = Some(Arc::clone(&state.paint));
+        },
+    );
+    let paint_cache = cached_paint.expect("terminal paint cache populated");
 
     let mut measured_grid: Option<(u16, u16)> = None;
     let mut measured_metrics: Option<(f32, f32)> = None;
@@ -171,34 +334,25 @@ pub fn show_terminal_pane(
                     }
 
                     let snap_cols_u = usize::from(snapshot.cols);
-                    let mut run_buf = String::with_capacity(snap_cols_u.min(256));
                     let sel_range = selection.filter(|s| !s.is_empty()).map(|s| s.normalized());
                     let text_y_offset = ((line_h - TERMINAL_FONT_SIZE) * 0.42).floor();
 
-                    for row in 0..snapshot.rows {
-                        let y = PADDING_Y + f32::from(row) * line_h;
-                        let row_start = usize::from(row) * snap_cols_u;
-                        let row_end = (row_start + snap_cols_u).min(snapshot.cells.len());
-                        let row_cells = &snapshot.cells[row_start..row_end];
+                    // 1) Coalesced cell backgrounds (precomputed)
+                    for span in &paint_cache.bg_spans {
+                        let y = PADDING_Y + f32::from(span.row) * line_h;
+                        let x = PADDING_X + f32::from(span.start_col) * char_w;
+                        let span_w = f32::from(span.len) * char_w + 0.5;
+                        p.rect(Rect::new(x, y, span_w, line_h), span.bg);
+                    }
 
-                        // 1) Coalesced cell backgrounds
-                        emit_row_bg_spans(
-                            row_cells,
-                            default_fg,
-                            default_bg,
-                            is_dark,
-                            |start_col, len, bg| {
-                                let x = PADDING_X + f32::from(start_col) * char_w;
-                                let span_w = f32::from(len) * char_w + 0.5;
-                                p.rect(Rect::new(x, y, span_w, line_h), bg);
-                            },
-                        );
-
-                        // 2) Active text selection highlight
-                        if let Some(((sr, sc), (er, ec))) = sel_range
-                            && row >= sr
-                            && row <= er
-                        {
+                    // 2) Active text selection highlight
+                    if let Some(((sr, sc), (er, ec))) = sel_range {
+                        let start_row = sr.min(snapshot.rows);
+                        let end_row = er.min(snapshot.rows.saturating_sub(1));
+                        for row in start_row..=end_row {
+                            if row >= snapshot.rows {
+                                break;
+                            }
                             let c0 = if row == sr { sc } else { 0 };
                             let c1 = if row == er {
                                 ec.min(snapshot.cols)
@@ -206,40 +360,37 @@ pub fn show_terminal_pane(
                                 snapshot.cols
                             };
                             if c1 > c0 {
+                                let y = PADDING_Y + f32::from(row) * line_h;
                                 let x = PADDING_X + f32::from(c0) * char_w;
                                 let sel_w = f32::from(c1 - c0) * char_w;
                                 p.rect(Rect::new(x, y, sel_w, line_h), selection_fill);
                             }
                         }
+                    }
 
-                        // 3) Coalesced styled text runs + underlines
-                        emit_row_text_runs(
-                            row_cells,
-                            default_fg,
-                            default_bg,
-                            is_dark,
-                            &mut run_buf,
-                            |start_col, span_cols, fg, bold, italic, underline, text| {
-                                let x = PADDING_X + f32::from(start_col) * char_w;
-                                let mut font = base_font;
-                                if bold {
-                                    font.weight = FontWeight::BOLD;
-                                }
-                                if italic {
-                                    font.italic = true;
-                                }
-                                p.text(font, (x, y + text_y_offset), text, fg);
-                                if underline {
-                                    let uw = f32::from(span_cols) * char_w;
-                                    p.line(
-                                        (x, y + line_h - 2.0),
-                                        (x + uw, y + line_h - 2.0),
-                                        1.0,
-                                        fg.alpha(0.85),
-                                    );
-                                }
-                            },
-                        );
+                    // 3) Coalesced styled text runs + underlines (precomputed)
+                    for run in &paint_cache.text_runs {
+                        let y = PADDING_Y + f32::from(run.row) * line_h;
+                        let x = PADDING_X + f32::from(run.start_col) * char_w;
+                        let mut font = base_font;
+                        if run.bold {
+                            font.weight = FontWeight::BOLD;
+                        }
+                        if run.italic {
+                            font.italic = true;
+                        }
+                        let text = &paint_cache.text_arena
+                            [run.text_start as usize..run.text_end as usize];
+                        p.text(font, (x, y + text_y_offset), text, run.fg);
+                        if run.underline {
+                            let uw = f32::from(run.span_cols) * char_w;
+                            p.line(
+                                (x, y + line_h - 2.0),
+                                (x + uw, y + line_h - 2.0),
+                                1.0,
+                                run.fg.alpha(0.85),
+                            );
+                        }
                     }
 
                     // 4) Winc-style cursor & IME preedit: solid caret-colored block with the
@@ -786,7 +937,10 @@ pub fn show_terminal_pane(
     }
     if copy_selection_or_all && let Some(session) = &term.session {
         let text = if let Some(sel) = term.selection.filter(|s| !s.is_empty()) {
-            let (start, end) = sel.normalized();
+            let (raw_start, raw_end) = sel.normalized();
+            let max_row = snap_rows.saturating_sub(1);
+            let start = (raw_start.0.min(max_row), raw_start.1.min(snap_cols));
+            let end = (raw_end.0.min(max_row), raw_end.1.min(snap_cols));
             let extracted = session.text_between(start, end);
             term.selection = None;
             extracted

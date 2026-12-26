@@ -30,6 +30,11 @@ enum PluginsUiAction {
 
 /// Renders the Plugins management tab.
 pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    // Keep the live `fs.log` console in sync with background `onTask` / hook / host activity.
+    if app.plugins.selected_id.is_some() {
+        app.refresh_selected_plugin_logs();
+    }
+
     let t = ui.theme();
     let is_dark = t.is_dark();
     let selected_fill = active_tab_bg(is_dark);
@@ -175,10 +180,15 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     });
                 });
         } else {
-            ui.row().fill().gap(1).bg(t.border).children(|ui| {
-                // Left: active workspace plugins + read-only global catalog
+            ui.row().fill().min_w(0).gap(1).bg(t.border).children(|ui| {
+                // Left: active workspace plugins + read-only global catalog (responsive width)
+                let rail_w = if ui.available_width() < 760.0 {
+                    280
+                } else {
+                    350
+                };
                 ui.scroll()
-                    .w(370)
+                    .w(rail_w)
                     .h_fill()
                     .bg(t.background)
                     .p(8)
@@ -311,27 +321,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                                 Tone::Accent
                                                             },
                                                         );
-                                                        if is_linked_global
-                                                            && let Some(bname) = bundle_name.clone()
-                                                        {
-                                                            if ui
-                                                                .button("取消启用")
-                                                                .small()
-                                                                .ghost()
-                                                                .aria_label(format_args!(
-                                                                    "取消启用全局插件 {}",
-                                                                    plugin.manifest.id
-                                                                ))
-                                                                .tooltip("仅移除工作区软链接，保留全局源插件")
-                                                                .clicked()
-                                                            {
-                                                                action = Some(
-                                                                    PluginsUiAction::DisableGlobalPlugin(
-                                                                        bname,
-                                                                    ),
-                                                                );
-                                                            }
-                                                        } else if ui
+                                                        if ui
                                                             .switch(&mut enabled_val, "")
                                                             .aria_label(format_args!(
                                                                 "启用插件 {}",
@@ -342,6 +332,25 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                             action = Some(
                                                                 PluginsUiAction::ToggleEnabled(
                                                                     pid.clone(),
+                                                                ),
+                                                            );
+                                                        }
+                                                        if is_linked_global
+                                                            && let Some(bname) = bundle_name.clone()
+                                                            && ui
+                                                                .button("取消启用")
+                                                                .small()
+                                                                .ghost()
+                                                                .aria_label(format_args!(
+                                                                    "取消启用全局插件 {}",
+                                                                    plugin.manifest.id
+                                                                ))
+                                                                .tooltip("仅移除工作区软链接，保留全局源插件")
+                                                                .clicked()
+                                                        {
+                                                            action = Some(
+                                                                PluginsUiAction::DisableGlobalPlugin(
+                                                                    bname,
                                                                 ),
                                                             );
                                                         }
@@ -528,6 +537,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 // Right: selected plugin details + error diagnostics + live fs.log console
                 ui.column()
                     .fill()
+                    .min_w(0)
                     .bg(t.background)
                     .p(12)
                     .gap(8)

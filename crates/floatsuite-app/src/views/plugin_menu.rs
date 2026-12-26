@@ -77,7 +77,6 @@ struct TreeBuilderSubmenu {
     label: String,
     min_order: i32,
     first_index: usize,
-    separator_before: bool,
     inner: TreeBuilderNode,
 }
 
@@ -91,7 +90,6 @@ impl TreeBuilderNode {
         let tail = &path[1..];
         let order = entry.order;
         let idx = entry.original_index;
-        let sep_for_group = tail.is_empty() && entry.separator_before;
 
         if let Some(existing) = self.submenus.iter_mut().find(|s| s.label == *head) {
             existing.min_order = existing.min_order.min(order);
@@ -101,7 +99,6 @@ impl TreeBuilderNode {
                 label: head.clone(),
                 min_order: order,
                 first_index: idx,
-                separator_before: sep_for_group && depth == 0,
                 inner: TreeBuilderNode::default(),
             };
             sub.inner.insert(tail, entry, depth + 1);
@@ -109,7 +106,7 @@ impl TreeBuilderNode {
         }
     }
 
-    fn into_nodes(self) -> Vec<PluginMenuNode> {
+    fn into_nodes(self, depth: usize) -> (Vec<PluginMenuNode>, bool) {
         enum Kind {
             Sub(TreeBuilderSubmenu),
             Leaf(PlannedEntry),
@@ -126,19 +123,23 @@ impl TreeBuilderNode {
         combined.sort_by_key(|(ord, idx, _)| (*ord, *idx));
 
         let mut out = Vec::with_capacity(combined.len());
+        let mut first_leaf_sep = false;
         for (pos, (_, _, kind)) in combined.into_iter().enumerate() {
             match kind {
                 Kind::Sub(sub) => {
-                    let children = sub.inner.into_nodes();
+                    let (children, child_first_leaf_sep) = sub.inner.into_nodes(depth + 1);
                     if !children.is_empty() {
                         out.push(PluginMenuNode::Submenu {
                             label: sub.label,
-                            separator_before: pos > 0 && sub.separator_before,
+                            separator_before: pos > 0 && depth == 0 && child_first_leaf_sep,
                             children,
                         });
                     }
                 }
                 Kind::Leaf(item) => {
+                    if pos == 0 {
+                        first_leaf_sep = item.separator_before;
+                    }
                     out.push(PluginMenuNode::Item {
                         label: item.label,
                         invocation: item.invocation,
@@ -149,7 +150,7 @@ impl TreeBuilderNode {
                 }
             }
         }
-        out
+        (out, first_leaf_sep)
     }
 }
 
@@ -262,7 +263,7 @@ pub fn build_plugin_menu_tree(
         root.insert(&path, entry, 0);
     }
 
-    root.into_nodes()
+    root.into_nodes(0).0
 }
 
 /// Extracts the currently selected UTF-8 slice from a `cpui` textarea/text_input response,
