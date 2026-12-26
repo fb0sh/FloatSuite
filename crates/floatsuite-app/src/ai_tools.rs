@@ -18,6 +18,8 @@ use floatsuite_plugin::{
 #[derive(Clone, Default)]
 pub struct AiWorkspaceContext {
     pub workspace_root: PathBuf,
+    /// Optional global `~/.floatsuite` root so `read_file` can read `~/.floatsuite/docs/*` read-only.
+    pub global_root: Option<PathBuf>,
     pub active_tab_summary: String,
     pub plugin_manager: Option<Arc<PluginManager>>,
     /// Latest `render(ctx)` error per plugin ID observed on open plugin pages.
@@ -28,6 +30,7 @@ impl fmt::Debug for AiWorkspaceContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AiWorkspaceContext")
             .field("workspace_root", &self.workspace_root)
+            .field("global_root", &self.global_root)
             .field("active_tab_summary", &self.active_tab_summary)
             .field("has_plugin_manager", &self.plugin_manager.is_some())
             .field("plugin_render_errors", &self.plugin_render_errors)
@@ -96,13 +99,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "读取当前工作区内指定相对路径的文本文件内容（带行号），支持按行范围分页读取。",
+                "description": "读取当前工作区内指定相对路径的文本文件内容（带行号），支持按行范围分页读取；也支持只读读取内置全局文档 `~/.floatsuite/docs/PLUGIN_SDK.md`。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的文件路径，例如 .floatsuite/plugins/shiro-detect.plugin/index.js"
+                            "description": "相对工作区根目录的文件路径（例如 .floatsuite/plugins/shiro-detect.plugin/index.js），或只读内置文档路径 ~/.floatsuite/docs/PLUGIN_SDK.md"
                         },
                         "start_line": {
                             "type": "integer",
@@ -360,7 +363,12 @@ pub fn execute_tool(
             }
         }
         "list_files" => tool_list_files(&ctx.workspace_root, &args, summary),
-        "read_file" => tool_read_file(&ctx.workspace_root, &args, summary),
+        "read_file" => tool_read_file(
+            &ctx.workspace_root,
+            ctx.global_root.as_deref(),
+            &args,
+            summary,
+        ),
         "search_files" => tool_search_files(&ctx.workspace_root, &args, summary),
         "edit_file" => tool_edit_file(&ctx.workspace_root, &args, summary),
         "write_file" => tool_write_file(&ctx.workspace_root, &args, summary),
@@ -428,6 +436,12 @@ fn resolve_workspace_path(
     } else {
         trimmed.trim_start_matches("./")
     };
+
+    if rel_str == "~" || rel_str.starts_with("~/") || rel_str.starts_with("~\\") {
+        return Err(format!(
+            "path '{raw_rel}' must be a relative path inside the workspace (only ~/.floatsuite/docs/* is readable via read_file)"
+        ));
+    }
 
     let rel_path = Path::new(rel_str);
     let mut clean_rel = PathBuf::new();
@@ -599,9 +613,30 @@ fn collect_dir_entries(
     }
 }
 
-fn tool_read_file(root: &Path, args: &serde_json::Value, summary: String) -> AiToolOutcome {
+fn resolve_global_docs_read_path(
+    global_root: &Path,
+    raw_path: &str,
+) -> Option<Result<(PathBuf, PathBuf), String>> {
+    let trimmed = raw_path.trim();
+    let sub = trimmed.strip_prefix("~/.floatsuite/docs/")?;
+    let docs_root = global_root.join("docs");
+    Some(
+        resolve_workspace_path(&docs_root, sub, false, false)
+            .map(|(full, clean_sub)| (full, PathBuf::from("~/.floatsuite/docs").join(clean_sub))),
+    )
+}
+
+fn tool_read_file(
+    root: &Path,
+    global_root: Option<&Path>,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let (target, clean_rel) = match resolve_workspace_path(root, rel, false, false) {
+    let resolved = global_root
+        .and_then(|gr| resolve_global_docs_read_path(gr, rel))
+        .unwrap_or_else(|| resolve_workspace_path(root, rel, false, false));
+    let (target, clean_rel) = match resolved {
         Ok(v) => v,
         Err(err) => {
             return AiToolOutcome {
@@ -1398,6 +1433,7 @@ mod tests {
 
         let ctx = AiWorkspaceContext {
             workspace_root: dir.path().to_path_buf(),
+            global_root: None,
             active_tab_summary: "active_file: .floatsuite/plugins/demo.plugin".to_owned(),
             plugin_manager: None,
             plugin_render_errors: HashMap::new(),
@@ -1506,6 +1542,7 @@ export function render() {
         );
         let ctx = AiWorkspaceContext {
             workspace_root: dir.path().to_path_buf(),
+            global_root: None,
             active_tab_summary: "active_tab: file (.floatsuite/plugins/broken.plugin/index.js)"
                 .to_owned(),
             plugin_manager: Some(pm),
@@ -1553,5 +1590,47 @@ export function render() {
         );
         assert!(good.ok, "expected ok, got: {}", good.tool_result);
         assert!(good.output_preview.contains("校验通过"));
+    }
+
+    #[test]
+    fn read_file_supports_global_plugin_sdk_doc_read_only_and_blocks_escape() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let global_tmp = tempfile::tempdir().expect("global tempdir");
+        let global = floatsuite_core::workspace::GlobalConfigDir::open(
+            global_tmp.path().join(".floatsuite"),
+        )
+        .expect("open global");
+
+        let ctx = AiWorkspaceContext {
+            workspace_root: ws.path().to_path_buf(),
+            global_root: Some(global.root.clone()),
+            active_tab_summary: String::new(),
+            plugin_manager: None,
+            plugin_render_errors: HashMap::new(),
+        };
+
+        let doc = execute_tool(
+            &ctx,
+            "read_file",
+            r#"{"path": "~/.floatsuite/docs/PLUGIN_SDK.md", "start_line": 1, "end_line": 40}"#,
+        );
+        assert!(doc.ok, "expected ok reading PLUGIN_SDK.md, got: {}", doc.tool_result);
+        assert!(doc.tool_result.contains("globalThis.floatsuite"));
+
+        // Traversal out of ~/.floatsuite/docs/ into config/ai.toml must be blocked.
+        let escape = execute_tool(
+            &ctx,
+            "read_file",
+            r#"{"path": "~/.floatsuite/docs/../config/ai.toml"}"#,
+        );
+        assert!(!escape.ok);
+
+        // Writes to ~/.floatsuite/docs/ must remain blocked by workspace jail.
+        let write_attempt = execute_tool(
+            &ctx,
+            "write_file",
+            r#"{"path": "~/.floatsuite/docs/PLUGIN_SDK.md", "content": "hacked", "overwrite": true}"#,
+        );
+        assert!(!write_attempt.ok);
     }
 }

@@ -18,10 +18,15 @@ use crate::proxy_rules::ProxyRuntimeRules;
 
 const WORKSPACE_META_DIR: &str = ".floatsuite";
 const CONFIG_DIR: &str = "config";
+const DOCS_DIR: &str = "docs";
+const PLUGIN_SDK_DOC_FILENAME: &str = "PLUGIN_SDK.md";
 const PROXY_CONFIG_FILENAME: &str = "proxy.toml";
 const PLUGINS_CONFIG_FILENAME: &str = "plugins.toml";
 const WORKBENCH_CONFIG_FILENAME: &str = "workbench.toml";
 const AI_CONFIG_FILENAME: &str = "ai.toml";
+
+/// Built-in human- and AI-readable plugin SDK reference synced to `~/.floatsuite/docs/PLUGIN_SDK.md`.
+pub const DEFAULT_PLUGIN_SDK_DOC_MD: &str = include_str!("plugin_sdk_doc.md");
 
 const DEFAULT_PROXY_META_TOML: &str = r#"
 [meta]
@@ -562,8 +567,9 @@ impl WorkspaceConfig {
 /// Global user configuration directory (`~/.floatsuite` in production, isolated temp dir in tests).
 ///
 /// Mirrors the `<workspace>/.floatsuite/` layout (`config/{ai,proxy,workbench,plugins}.toml`,
-/// `plugins/`, `data.db`) so global settings and plugins are first-class editable files mounted
-/// virtually in the sidebar without creating OS symlinks inside user projects.
+/// `plugins/`, `docs/PLUGIN_SDK.md`) so global settings, plugins, and built-in SDK docs are
+/// first-class files mounted virtually in the sidebar without creating OS symlinks inside user
+/// projects.
 #[derive(Debug, Clone)]
 pub struct GlobalConfigDir {
     pub root: PathBuf,
@@ -571,12 +577,23 @@ pub struct GlobalConfigDir {
 }
 
 impl GlobalConfigDir {
-    /// Opens or initializes the global `~/.floatsuite` directory, ensuring `config/*.toml` and
-    /// `plugins/` exist with built-in `[meta]` + `[layout]` blocks.
+    /// Opens or initializes the global `~/.floatsuite` directory, ensuring `config/*.toml`,
+    /// `plugins/`, and `docs/PLUGIN_SDK.md` exist and stay up to date.
     pub fn open(root: PathBuf) -> Result<Self, WorkspaceError> {
         let cfg_dir = root.join(CONFIG_DIR);
+        let docs_dir = root.join(DOCS_DIR);
         fs::create_dir_all(&cfg_dir)?;
         fs::create_dir_all(root.join(PLUGINS_DIR))?;
+        fs::create_dir_all(&docs_dir)?;
+
+        let sdk_doc_path = docs_dir.join(PLUGIN_SDK_DOC_FILENAME);
+        let needs_doc_sync = match fs::read(&sdk_doc_path) {
+            Ok(existing) => existing != DEFAULT_PLUGIN_SDK_DOC_MD.as_bytes(),
+            Err(_) => true,
+        };
+        if needs_doc_sync {
+            atomic_write(&sdk_doc_path, DEFAULT_PLUGIN_SDK_DOC_MD.as_bytes())?;
+        }
 
         let proxy_path = cfg_dir.join(PROXY_CONFIG_FILENAME);
         let plugins_path = cfg_dir.join(PLUGINS_CONFIG_FILENAME);
@@ -610,6 +627,16 @@ impl GlobalConfigDir {
         self.root.join(PLUGINS_DIR)
     }
 
+    /// Returns the path to `<global_root>/docs`.
+    pub fn docs_dir(&self) -> PathBuf {
+        self.root.join(DOCS_DIR)
+    }
+
+    /// Returns the path to `<global_root>/docs/PLUGIN_SDK.md`.
+    pub fn plugin_sdk_doc_path(&self) -> PathBuf {
+        self.docs_dir().join(PLUGIN_SDK_DOC_FILENAME)
+    }
+
     /// Returns the path to `<global_root>/config/proxy.toml`.
     pub fn proxy_config_path(&self) -> PathBuf {
         self.config_dir().join(PROXY_CONFIG_FILENAME)
@@ -631,11 +658,13 @@ impl GlobalConfigDir {
     }
 
     /// Returns whether `path` is a protected built-in global item (`~/.floatsuite`, `config`,
-    /// `plugins`, and the 4 built-in `config/*.toml` files).
+    /// `plugins`, `docs`, `docs/PLUGIN_SDK.md`, and the 4 built-in `config/*.toml` files).
     pub fn is_protected_path(&self, path: &Path) -> bool {
         path == self.root
             || path == self.config_dir()
             || path == self.plugins_dir()
+            || path == self.docs_dir()
+            || path == self.plugin_sdk_doc_path()
             || path == self.proxy_config_path()
             || path == self.plugins_config_path()
             || path == self.workbench_config_path()
@@ -648,6 +677,8 @@ impl GlobalConfigDir {
             self.root.clone(),
             self.config_dir(),
             self.plugins_dir(),
+            self.docs_dir(),
+            self.plugin_sdk_doc_path(),
             self.proxy_config_path(),
             self.plugins_config_path(),
             self.workbench_config_path(),
@@ -2971,6 +3002,11 @@ mod tests {
 
         assert!(global.config_dir().is_dir());
         assert!(global.plugins_dir().is_dir());
+        assert!(global.docs_dir().is_dir());
+        assert!(global.plugin_sdk_doc_path().is_file());
+        let sdk_doc = fs::read_to_string(global.plugin_sdk_doc_path()).expect("read PLUGIN_SDK.md");
+        assert!(sdk_doc.contains("globalThis.floatsuite"));
+        assert!(sdk_doc.contains("registerPluginTable"));
         assert!(global.ai_config_path().is_file());
         assert!(global.proxy_config_path().is_file());
         assert!(global.workbench_config_path().is_file());
@@ -2980,7 +3016,13 @@ mod tests {
         assert!(global.is_protected_path(global.root()));
         assert!(global.is_protected_path(&global.config_dir()));
         assert!(global.is_protected_path(&global.plugins_dir()));
+        assert!(global.is_protected_path(&global.docs_dir()));
+        assert!(global.is_protected_path(&global.plugin_sdk_doc_path()));
         assert!(global.is_protected_path(&global.ai_config_path()));
+        assert!(matches!(
+            global.delete_entry(&global.plugin_sdk_doc_path()),
+            Err(WorkspaceError::ProtectedPath(_))
+        ));
         assert!(matches!(
             global.delete_entry(&global.ai_config_path()),
             Err(WorkspaceError::ProtectedPath(_))
@@ -2989,6 +3031,14 @@ mod tests {
             global.rename_entry(&global.config_dir(), "cfg"),
             Err(WorkspaceError::ProtectedPath(_))
         ));
+
+        // Outdated PLUGIN_SDK.md is refreshed automatically on next open.
+        fs::write(global.plugin_sdk_doc_path(), "stale content").expect("write stale doc");
+        let reopened = GlobalConfigDir::open(global_root).expect("reopen global dir");
+        assert_eq!(
+            fs::read_to_string(reopened.plugin_sdk_doc_path()).expect("read synced doc"),
+            DEFAULT_PLUGIN_SDK_DOC_MD
+        );
 
         // Custom files inside global config dir can be created, renamed, and deleted.
         let custom = global
@@ -3005,6 +3055,12 @@ mod tests {
         assert_eq!(tree[0].name, "~/.floatsuite");
         assert!(tree[0].children.iter().any(|n| n.name == "config"));
         assert!(tree[0].children.iter().any(|n| n.name == "plugins"));
+        let docs_node = tree[0]
+            .children
+            .iter()
+            .find(|n| n.name == "docs")
+            .expect("docs node in ~/.floatsuite tree");
+        assert!(docs_node.children.iter().any(|n| n.name == "PLUGIN_SDK.md"));
 
         global.delete_entry(&renamed).expect("delete custom toml");
         assert!(!renamed.exists());

@@ -1674,6 +1674,7 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 **工作区信任与全局插件库规则**：
 - 工作区必须先经过用户手动**信任（Workspace Trust）**才会加载和执行任何插件（受限模式下不运行任何钩子/页面）。
 - `~/.floatsuite/plugins/` 仅作为**全局插件库**，默认**不会**在工作区自动继承；用户需在已信任的工作区中通过 Plugins 页或侧栏右键点击「在当前工作区启用」，在 `<workspace>/.floatsuite/plugins/` 下创建指向全局插件包的软链接后才会在当前工作区生效并出现在左侧插件目录中。取消启用或删除软链接时仅移除软链接，不删除全局源插件。
+- `~/.floatsuite/docs/PLUGIN_SDK.md` 是 FloatSuite 启动时自动同步的完整插件 SDK 参考手册（人类与外部/内置 AI 均可直接只读查阅）。
 
 ## FloatSuite 插件契约：运行环境与 `export const manifest`
 - 内嵌 QuickJS-NG 引擎（本机安全调试工具定位，面向本机完全放开，无需繁琐沙箱束缚），**禁止 `import`/`require`**，原生能力全部通过 `globalThis.floatsuite`（以及全局 `fetch()` 兼容层）调用。
@@ -5130,6 +5131,7 @@ impl FloatSuiteApp {
             .collect();
         Some(AiWorkspaceContext {
             workspace_root: ws.root.clone(),
+            global_root: Some(self.global_dir.root.clone()),
             active_tab_summary: lines.join("\n"),
             plugin_manager: Some(Arc::clone(self.backend.plugin_manager())),
             plugin_render_errors,
