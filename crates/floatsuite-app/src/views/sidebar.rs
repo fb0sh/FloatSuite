@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use cpui::{FileDialog, IconName, Sizing, Ui};
+use cpui::{Color, FileDialog, IconName, Key, Sizing, Ui};
 use floatsuite_core::workspace::FileTreeNode;
 use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
@@ -98,6 +98,14 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             ws.stream_proxy_path(),
         ]);
     }
+    let inline_in_global = app.sidebar_modal.as_ref().is_some_and(|m| match m {
+        SidebarModal::NewFile { parent_dir, .. } | SidebarModal::NewFolder { parent_dir } => {
+            parent_dir.starts_with(&global_root)
+        }
+        SidebarModal::Rename { target } => target.starts_with(&global_root),
+    });
+    let mut inline_submit = false;
+    let mut inline_cancel = false;
     let has_clipboard = app.file_clipboard.is_some();
     let selected_snapshot = app.tree_selection.clone();
     let linked_global_bundles: BTreeSet<PathBuf> = app
@@ -476,6 +484,18 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     ui.row().w_fill().px(6).pt(2).children(|ui| {
                                         ui.text("全局").text_size(10.5).muted();
                                     });
+                                    if inline_in_global {
+                                        render_inline_entry_input(
+                                            app,
+                                            ui,
+                                            is_dark,
+                                            ws_root.as_deref(),
+                                            global_root.as_path(),
+                                            ws_history_db.as_deref(),
+                                            &mut inline_submit,
+                                            &mut inline_cancel,
+                                        );
+                                    }
                                     let global_nodes = &app.global_tree;
                                     ui.key("global_floatsuite_tree", |ui| {
                                         ui.tree(&mut app.tree_selected)
@@ -492,6 +512,19 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     });
                                 }
                                 return;
+                            }
+
+                            if app.sidebar_modal.is_some() && !inline_in_global {
+                                render_inline_entry_input(
+                                    app,
+                                    ui,
+                                    is_dark,
+                                    ws_root.as_deref(),
+                                    global_root.as_path(),
+                                    ws_history_db.as_deref(),
+                                    &mut inline_submit,
+                                    &mut inline_cancel,
+                                );
                             }
 
                             if !app.floatsuite_tree.is_empty() {
@@ -616,6 +649,20 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     .children(|ui| {
                                         ui.text("全局").text_size(10.5).muted();
                                     });
+                                if inline_in_global {
+                                    ui.column().w_fill().px(6).pb(2).children(|ui| {
+                                        render_inline_entry_input(
+                                            app,
+                                            ui,
+                                            is_dark,
+                                            ws_root.as_deref(),
+                                            global_root.as_path(),
+                                            ws_history_db.as_deref(),
+                                            &mut inline_submit,
+                                            &mut inline_cancel,
+                                        );
+                                    });
+                                }
                                 let global_nodes = &app.global_tree;
                                 if global_expanded {
                                     ui.scroll()
@@ -748,7 +795,56 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             }
         });
 
-    // Modal dialogs for New File / New Folder / Rename and destructive Delete confirmation
+    // Process inline New File / New Folder / Rename commit or cancel
+    if inline_cancel {
+        app.sidebar_modal = None;
+        app.sidebar_modal_error = None;
+        app.sidebar_inline_focus_pending = false;
+    } else if inline_submit
+        && let Some(modal) = app.sidebar_modal.clone()
+    {
+        let input_name = app.sidebar_modal_input.trim().to_owned();
+        if input_name.is_empty() {
+            app.sidebar_modal = None;
+            app.sidebar_modal_error = None;
+            app.sidebar_inline_focus_pending = false;
+        } else {
+            let res = match modal {
+                SidebarModal::NewFile {
+                    parent_dir,
+                    is_http,
+                } => {
+                    let final_name = if is_http
+                        && !input_name.to_ascii_lowercase().ends_with(".http")
+                    {
+                        format!("{input_name}.http")
+                    } else {
+                        input_name
+                    };
+                    app.sidebar_create_file(&parent_dir, &final_name).map(|_| ())
+                }
+                SidebarModal::NewFolder { parent_dir } => {
+                    app.sidebar_create_dir(&parent_dir, &input_name).map(|_| ())
+                }
+                SidebarModal::Rename { target } => {
+                    app.sidebar_rename(&target, &input_name).map(|_| ())
+                }
+            };
+            match res {
+                Ok(()) => {
+                    app.sidebar_modal = None;
+                    app.sidebar_modal_error = None;
+                    app.sidebar_inline_focus_pending = false;
+                }
+                Err(err) => {
+                    app.sidebar_modal_error = Some(err);
+                    app.sidebar_inline_focus_pending = true;
+                }
+            }
+        }
+    }
+
+    // Destructive Delete confirmation dialog
     show_sidebar_dialogs(app, ui, &mut action);
 
     if let Some(act) = action {
@@ -777,6 +873,9 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 parent_dir,
                 is_http,
             } => {
+                if parent_dir.starts_with(&app.global_dir.root) {
+                    app.tree_expanded.insert(app.global_dir.root.clone());
+                }
                 app.sidebar_modal = Some(SidebarModal::NewFile {
                     parent_dir,
                     is_http,
@@ -787,20 +886,26 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     String::new()
                 };
                 app.sidebar_modal_error = None;
-                ui.open_dialog("sidebar_entry_modal");
+                app.sidebar_inline_focus_pending = true;
             }
             SidebarAction::PromptNewFolder { parent_dir } => {
+                if parent_dir.starts_with(&app.global_dir.root) {
+                    app.tree_expanded.insert(app.global_dir.root.clone());
+                }
                 app.sidebar_modal = Some(SidebarModal::NewFolder { parent_dir });
                 app.sidebar_modal_input.clear();
                 app.sidebar_modal_error = None;
-                ui.open_dialog("sidebar_entry_modal");
+                app.sidebar_inline_focus_pending = true;
             }
             SidebarAction::PromptRename { target } => {
+                if target.starts_with(&app.global_dir.root) {
+                    app.tree_expanded.insert(app.global_dir.root.clone());
+                }
                 let current_name = path_name_cow(&target).into_owned();
                 app.sidebar_modal = Some(SidebarModal::Rename { target });
                 app.sidebar_modal_input = current_name;
                 app.sidebar_modal_error = None;
-                ui.open_dialog("sidebar_entry_modal");
+                app.sidebar_inline_focus_pending = true;
             }
             SidebarAction::PromptDelete { targets } => {
                 app.pending_delete_paths = targets;
@@ -906,96 +1011,122 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_inline_entry_input(
+    app: &mut FloatSuiteApp,
+    ui: &mut Ui<'_>,
+    is_dark: bool,
+    ws_root: Option<&Path>,
+    global_root: &Path,
+    history_db: Option<&Path>,
+    submit: &mut bool,
+    cancel: &mut bool,
+) {
+    let Some(modal) = app.sidebar_modal.as_ref() else {
+        return;
+    };
+    let t = ui.theme();
+    let pill_bg = if is_dark {
+        Color::hex(0x282e3b)
+    } else {
+        Color::hex(0xebedf2)
+    };
+    let (icon, placeholder, prefix_opt): (IconName, &'static str, Option<String>) = match modal {
+        SidebarModal::NewFile {
+            parent_dir,
+            is_http,
+        } => {
+            let prefix = inline_parent_prefix(parent_dir, ws_root, global_root);
+            if *is_http {
+                (IconName::Send, "请求名称，如 login.http", prefix)
+            } else {
+                (IconName::File, "名称，可用 / 创建子目录", prefix)
+            }
+        }
+        SidebarModal::NewFolder { parent_dir } => {
+            let prefix = inline_parent_prefix(parent_dir, ws_root, global_root);
+            (IconName::Folder, "目录名称，可用 / 创建子目录", prefix)
+        }
+        SidebarModal::Rename { target } => {
+            let icon = if target.is_dir() {
+                IconName::Folder
+            } else {
+                icon_for_file(target, history_db)
+            };
+            (icon, "输入新名称", None)
+        }
+    };
+
+    ui.column().w_fill().gap(3).children(|ui| {
+        ui.row()
+            .w_fill()
+            .h(28)
+            .px(8)
+            .gap(6)
+            .items_center()
+            .rounded(6)
+            .bg(pill_bg)
+            .when(app.sidebar_modal_error.is_some(), |r| {
+                r.border(1.0, t.danger)
+            })
+            .children(|ui| {
+                ui.icon(icon).size(14).text_color(t.muted_foreground);
+                if let Some(prefix) = prefix_opt.as_deref() {
+                    ui.text(prefix).text_size(11.5).muted();
+                }
+                let input = ui
+                    .text_input(&mut app.sidebar_modal_input)
+                    .unframed()
+                    .placeholder(placeholder)
+                    .w_fill()
+                    .aria_label("侧栏名称输入")
+                    .response();
+                if app.sidebar_inline_focus_pending {
+                    ui.focus(&input);
+                    app.sidebar_inline_focus_pending = false;
+                }
+                if input.submitted() {
+                    *submit = true;
+                } else if (input.focused() && ui.take_key(Key::Escape)) || input.lost_focus() {
+                    *cancel = true;
+                }
+            });
+        if let Some(err) = app.sidebar_modal_error.as_deref() {
+            ui.text(err).text_size(11.0).text_color(t.danger).mx(6);
+        }
+    });
+}
+
+fn inline_parent_prefix(
+    parent_dir: &Path,
+    ws_root: Option<&Path>,
+    global_root: &Path,
+) -> Option<String> {
+    if ws_root.is_some_and(|root| parent_dir == root) || parent_dir == global_root {
+        return None;
+    }
+    if let Ok(rel) = parent_dir.strip_prefix(global_root) {
+        let s = rel.display().to_string();
+        if !s.is_empty() {
+            return Some(format!("{s}/"));
+        }
+    }
+    if let Some(rel) = ws_root.and_then(|root| parent_dir.strip_prefix(root).ok()) {
+        let s = rel.display().to_string();
+        if !s.is_empty() {
+            let short = s.strip_prefix(".floatsuite/").unwrap_or(&s);
+            return Some(format!("{short}/"));
+        }
+    }
+    None
+}
+
 fn show_sidebar_dialogs(
     app: &mut FloatSuiteApp,
     ui: &mut Ui<'_>,
     action: &mut Option<SidebarAction>,
 ) {
-    // 1) New File / New Folder / Rename modal
-    let modal_clone = app.sidebar_modal.clone();
-    if let Some(modal) = modal_clone {
-        let (title, placeholder, confirm_label) = match &modal {
-            SidebarModal::NewFile { is_http: true, .. } => {
-                ("新建 Repeater 请求", "例如: auth-login.http", "创建")
-            }
-            SidebarModal::NewFile { is_http: false, .. } => {
-                ("新建文件", "例如: poc.py 或 notes.md", "创建")
-            }
-            SidebarModal::NewFolder { .. } => ("新建文件夹", "例如: scripts", "创建"),
-            SidebarModal::Rename { .. } => ("重命名", "输入新名称", "确认"),
-        };
-
-        let mut submit = false;
-        let mut cancel = false;
-        ui.dialog("sidebar_entry_modal").title(title).children(|ui| {
-            ui.column().w(320).gap(10).children(|ui| {
-                let input = ui
-                    .text_input(&mut app.sidebar_modal_input)
-                    .placeholder(placeholder)
-                    .mono()
-                    .w_fill()
-                    .autofocus()
-                    .aria_label("侧栏名称输入")
-                    .response();
-                if input.submitted() {
-                    submit = true;
-                }
-                if let Some(err) = &app.sidebar_modal_error {
-                    ui.alert(format_args!("{err}")).danger();
-                }
-                ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui.button("取消").small().ghost().clicked() {
-                        cancel = true;
-                    }
-                    if ui.button(confirm_label).small().primary().clicked() {
-                        submit = true;
-                    }
-                });
-            });
-        });
-
-        if cancel {
-            app.sidebar_modal = None;
-            app.sidebar_modal_error = None;
-            ui.close_dialog("sidebar_entry_modal");
-        } else if submit {
-            let input_name = app.sidebar_modal_input.trim().to_owned();
-            let res = match modal {
-                SidebarModal::NewFile {
-                    parent_dir,
-                    is_http,
-                } => {
-                    let final_name = if is_http
-                        && !input_name.is_empty()
-                        && !input_name.to_ascii_lowercase().ends_with(".http")
-                    {
-                        format!("{input_name}.http")
-                    } else {
-                        input_name
-                    };
-                    app.sidebar_create_file(&parent_dir, &final_name).map(|_| ())
-                }
-                SidebarModal::NewFolder { parent_dir } => {
-                    app.sidebar_create_dir(&parent_dir, &input_name).map(|_| ())
-                }
-                SidebarModal::Rename { target } => {
-                    app.sidebar_rename(&target, &input_name).map(|_| ())
-                }
-            };
-            match res {
-                Ok(()) => {
-                    app.sidebar_modal = None;
-                    app.sidebar_modal_error = None;
-                    ui.close_dialog("sidebar_entry_modal");
-                }
-                Err(err) => {
-                    app.sidebar_modal_error = Some(err);
-                }
-            }
-        }
-    }
-
-    // 2) Delete confirmation modal (single or multi-select)
+    // Delete confirmation modal (single or multi-select)
     let all_pending_symlinks = !app.pending_delete_paths.is_empty()
         && app
             .pending_delete_paths

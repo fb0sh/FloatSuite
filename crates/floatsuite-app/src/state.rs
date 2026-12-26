@@ -1697,6 +1697,7 @@ pub struct FloatSuiteApp {
     pub sidebar_modal: Option<SidebarModal>,
     pub sidebar_modal_input: String,
     pub sidebar_modal_error: Option<String>,
+    pub sidebar_inline_focus_pending: bool,
     pub pending_delete_paths: Vec<PathBuf>,
     global_config_fingerprint: u64,
     pub recent_workspaces: Vec<PathBuf>,
@@ -1884,6 +1885,7 @@ impl FloatSuiteApp {
             sidebar_modal: None,
             sidebar_modal_input: String::new(),
             sidebar_modal_error: None,
+            sidebar_inline_focus_pending: false,
             pending_delete_paths: Vec::new(),
             global_config_fingerprint,
             recent_workspaces: Vec::new(),
@@ -2049,6 +2051,7 @@ impl FloatSuiteApp {
         self.sidebar_modal = None;
         self.sidebar_modal_input.clear();
         self.sidebar_modal_error = None;
+        self.sidebar_inline_focus_pending = false;
         self.pending_delete_paths.clear();
         self.refresh_config_meta();
 
@@ -2235,7 +2238,15 @@ impl FloatSuiteApp {
         if self.is_config_toml_path(&created) {
             self.refresh_config_meta();
         }
-        self.tree_expanded.insert(parent_buf);
+        self.tree_expanded.insert(parent_buf.clone());
+        let mut anc = created.parent();
+        while let Some(dir) = anc {
+            self.tree_expanded.insert(dir.to_path_buf());
+            if dir == parent_buf {
+                break;
+            }
+            anc = dir.parent();
+        }
         self.open_path(created.clone());
         self.status_message = Some(format!(
             "已新建文件: {}",
@@ -2263,7 +2274,15 @@ impl FloatSuiteApp {
         };
         let parent_buf = parent_dir.to_path_buf();
         self.refresh_file_tree();
-        self.tree_expanded.insert(parent_buf);
+        self.tree_expanded.insert(parent_buf.clone());
+        let mut anc = created.parent();
+        while let Some(dir) = anc {
+            self.tree_expanded.insert(dir.to_path_buf());
+            if dir == parent_buf {
+                break;
+            }
+            anc = dir.parent();
+        }
         self.tree_expanded.insert(created.clone());
         self.tree_selected = Some(created.clone());
         self.status_message = Some(format!(

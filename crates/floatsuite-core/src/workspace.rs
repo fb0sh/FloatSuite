@@ -819,17 +819,26 @@ impl GlobalConfigDir {
     }
 
     /// Creates a new file inside `parent_dir` (must be within `<global_root>`).
+    /// Supports `/` nested relative paths (e.g. `sub/file.txt`), creating missing parent dirs.
     pub fn create_file_in(
         &self,
         parent_dir: &Path,
         name: &str,
     ) -> Result<PathBuf, WorkspaceError> {
-        let name = validate_entry_name(name)?;
+        let segments = validate_relative_entry_path(name)?;
         self.ensure_within_global(parent_dir)?;
         if !parent_dir.is_dir() {
             return Err(WorkspaceError::NotADirectory(parent_dir.to_path_buf()));
         }
-        let dest = parent_dir.join(name);
+        let mut dest = parent_dir.to_path_buf();
+        for seg in &segments {
+            dest.push(seg);
+        }
+        if let Some(parent) = dest.parent()
+            && parent != parent_dir
+        {
+            fs::create_dir_all(parent)?;
+        }
         let initial: &[u8] = if dest
             .extension()
             .and_then(|e| e.to_str())
@@ -854,17 +863,26 @@ impl GlobalConfigDir {
     }
 
     /// Creates a new subdirectory inside `parent_dir` (must be within `<global_root>`).
+    /// Supports `/` nested relative paths (e.g. `a/b`).
     pub fn create_dir_in(
         &self,
         parent_dir: &Path,
         name: &str,
     ) -> Result<PathBuf, WorkspaceError> {
-        let name = validate_entry_name(name)?;
+        let segments = validate_relative_entry_path(name)?;
         self.ensure_within_global(parent_dir)?;
         if !parent_dir.is_dir() {
             return Err(WorkspaceError::NotADirectory(parent_dir.to_path_buf()));
         }
-        let dest = parent_dir.join(name);
+        let mut dest = parent_dir.to_path_buf();
+        for seg in &segments {
+            dest.push(seg);
+        }
+        if let Some(parent) = dest.parent()
+            && parent != parent_dir
+        {
+            fs::create_dir_all(parent)?;
+        }
         match fs::create_dir(&dest) {
             Ok(()) => Ok(dest),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1373,18 +1391,27 @@ impl Workspace {
     }
 
     /// Creates a new file inside `parent_dir` (must be within the workspace).
+    /// Supports `/` nested relative paths (e.g. `api/login.http`), creating missing parent dirs.
     /// If `name` ends with `.http`, initializes it with a minimal valid HTTP template.
     pub fn create_file_in(
         &self,
         parent_dir: &Path,
         name: &str,
     ) -> Result<PathBuf, WorkspaceError> {
-        let name = validate_entry_name(name)?;
+        let segments = validate_relative_entry_path(name)?;
         self.ensure_within_workspace(parent_dir)?;
         if !parent_dir.is_dir() {
             return Err(WorkspaceError::NotADirectory(parent_dir.to_path_buf()));
         }
-        let dest = parent_dir.join(name);
+        let mut dest = parent_dir.to_path_buf();
+        for seg in &segments {
+            dest.push(seg);
+        }
+        if let Some(parent) = dest.parent()
+            && parent != parent_dir
+        {
+            fs::create_dir_all(parent)?;
+        }
         let initial: &[u8] = if dest
             .extension()
             .and_then(|e| e.to_str())
@@ -1409,17 +1436,26 @@ impl Workspace {
     }
 
     /// Creates a new subdirectory inside `parent_dir` (must be within the workspace).
+    /// Supports `/` nested relative paths (e.g. `scripts/recon`).
     pub fn create_dir_in(
         &self,
         parent_dir: &Path,
         name: &str,
     ) -> Result<PathBuf, WorkspaceError> {
-        let name = validate_entry_name(name)?;
+        let segments = validate_relative_entry_path(name)?;
         self.ensure_within_workspace(parent_dir)?;
         if !parent_dir.is_dir() {
             return Err(WorkspaceError::NotADirectory(parent_dir.to_path_buf()));
         }
-        let dest = parent_dir.join(name);
+        let mut dest = parent_dir.to_path_buf();
+        for seg in &segments {
+            dest.push(seg);
+        }
+        if let Some(parent) = dest.parent()
+            && parent != parent_dir
+        {
+            fs::create_dir_all(parent)?;
+        }
         match fs::create_dir(&dest) {
             Ok(()) => Ok(dest),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1847,6 +1883,27 @@ fn validate_entry_name(raw: &str) -> Result<&str, WorkspaceError> {
         return Err(WorkspaceError::InvalidName(raw.to_string()));
     }
     Ok(trimmed)
+}
+
+fn validate_relative_entry_path(raw: &str) -> Result<Vec<&str>, WorkspaceError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(WorkspaceError::InvalidName(raw.to_string()));
+    }
+    let mut segments = Vec::new();
+    for part in trimmed.split('/') {
+        let seg = validate_entry_name(part)?;
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return Err(WorkspaceError::InvalidName(raw.to_string()));
+    }
+    Ok(segments)
 }
 
 fn unique_copy_destination(src: &Path, dest_dir: &Path) -> Result<PathBuf, WorkspaceError> {

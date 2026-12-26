@@ -7366,32 +7366,43 @@ fn sidebar_double_click_creates_file_renames_entry_and_cmd_j_autofocuses_termina
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) Double-clicking the empty space below the sidebar tree opens the New File dialog and
-    //    creates a file in the workspace root (matching Winc).
+    // 1) Double-clicking the empty space below the sidebar tree opens the Winc-style inline input
+    //    row (no popup dialog) and supports `/` nested directory creation.
     h.double_click(Role::Canvas, "侧栏空白区");
     assert!(
         h.find(Role::TextInput, "侧栏名称输入").is_some(),
-        "double-clicking sidebar empty space must open New File dialog"
+        "double-clicking sidebar empty space must show inline creation input"
     );
-    h.type_text("poc.py");
+    assert!(
+        h.all(Role::Dialog).is_empty(),
+        "sidebar creation must be inline (no modal dialog)"
+    );
+    h.type_text("api/v1/poc.py");
     h.key(Key::Enter);
     assert!(
-        dir.path().join("poc.py").is_file(),
-        "double-click create must write poc.py in workspace root"
+        dir.path().join("api/v1/poc.py").is_file(),
+        "inline `/` path must auto-create parent dirs and poc.py"
     );
     assert!(h.find(Role::TreeItem, "poc.py").is_some());
 
-    // 2) Double-clicking a mutable file in the sidebar prompts Rename (matching Winc).
+    // Pressing Escape dismisses the inline input cleanly.
+    h.double_click(Role::Canvas, "侧栏空白区");
+    assert!(h.find(Role::TextInput, "侧栏名称输入").is_some());
+    h.key(Key::Escape);
+    assert!(h.find(Role::TextInput, "侧栏名称输入").is_none());
+
+    // 2) Double-clicking a mutable file in the sidebar opens the inline Rename input (no dialog).
     h.double_click(Role::TreeItem, "poc.py");
     assert!(
         h.find(Role::TextInput, "侧栏名称输入").is_some(),
-        "double-clicking a mutable file must open Rename dialog"
+        "double-clicking a mutable file must show inline Rename input"
     );
+    assert!(h.all(Role::Dialog).is_empty());
     h.shortcut(Shortcut::command('a'));
     h.type_text("exploit.py");
     h.key(Key::Enter);
-    assert!(dir.path().join("exploit.py").is_file());
-    assert!(!dir.path().join("poc.py").exists());
+    assert!(dir.path().join("api/v1/exploit.py").is_file());
+    assert!(!dir.path().join("api/v1/poc.py").exists());
     assert!(h.find(Role::TreeItem, "exploit.py").is_some());
 
     // 3) Mod+J opens the bottom terminal AND auto-focuses the terminal canvas immediately without
