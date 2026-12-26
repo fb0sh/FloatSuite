@@ -1461,6 +1461,7 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
   2. 每次通过 `write_file` 或 `edit_file` 创建或修改 `.floatsuite/plugins/<name>.plugin/index.js`（或包内资源）后，**必须**调用 `check_plugin` 验证；若插件导出了 `onRequest`/`onResponse`，应同时传入贴近场景的 `test_request` / `test_response` 以触发写入数据后的 `render(ctx)` 复测。
   3. 若 `check_plugin` 返回 `ok: false`，立即根据报错信息（及出错位置 JSON 片段）调用 `edit_file` 修复，再重新调用 `check_plugin`，直到 `ok: true` 后再回复用户。
   4. 大字典、密钥表、Payload 列表等资源直接用 `write_file` 写入 `.floatsuite/plugins/<name>.plugin/<resource>` 并用 `fs.bundle.readText/readJson` 读取；写入后 FloatSuite 会自动刷新文件树并立即热重载生效，无需用户再手动复制保存。
+  5. 若插件或项目需要可视化 `.toml` 配置文件，可在 `.toml` 中添加顶层 `[_meta]` 块声明页面文案与控件：`title`/`subtitle`/`description`/`badge`/`badge_tone`/`icon`/`notice`/`general_title`/`order`/`allow_add`/`allow_delete`/`show_keys`，分组元数据 `[_meta.sections.<sec>]`（`title`/`description`/`order`/`collapsible`/`collapsed`/`hidden`），以及字段元数据 `[_meta.fields.<key>]` 或 `[_meta.fields.<sec>.<key>]`（`label`/`description`/`placeholder`/`widget`=`text|password|textarea|select|segmented|switch`/`options`/`unit`/`min`/`max`/`rows`/`readonly`/`hidden`）；`[_meta]` 不会作为数据项渲染且保存时原样保留。
 
 ## 输出插件代码的格式要求
 当不需要直接改盘、仅在回复中展示插件代码时，只输出一个 ```js 代码块，第一行写包名注释（`.plugin` 后缀，点击「保存插件」会自动保存为 `.floatsuite/plugins/<name>.plugin/index.js` 目录包），例如：

@@ -6236,6 +6236,168 @@ export function render() {
     assert!(h.find(Role::TreeItem, "todo.md").is_some());
 }
 
+#[test]
+fn toml_meta_block_drives_custom_page_copy_widgets_visibility_and_preserves_meta_on_save() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("probe.toml");
+    fs::write(
+        &cfg_path,
+        r#"enabled = false
+api_key = "top-secret-token"
+mode = "passive"
+timeout_ms = 5000
+notes = "初始备注"
+secret_internal = "keep-me"
+readonly_id = "fixed-node-01"
+
+[target]
+scope = ["*.example.com"]
+max_retries = 3
+
+[internal]
+rev = 9
+
+[_meta]
+title = "Shiro 探测配置"
+subtitle = "自定义可视化配置页"
+description = "修改后按保存即可生效，支持密码遮罩、分段选择与折叠分组。"
+badge = "v2.0"
+badge_tone = "success"
+icon = "shield"
+general_title = "核心开关与凭据"
+order = ["enabled", "mode", "api_key", "timeout_ms", "notes", "readonly_id", "target"]
+
+[_meta.notice]
+title = "提示"
+text = "开启主动探测后会向命中站点附加探测 Cookie"
+tone = "warning"
+
+[_meta.sections.target]
+title = "目标范围与重试"
+description = "仅对白名单域名生效"
+collapsible = true
+collapsed = true
+
+[_meta.sections.internal]
+hidden = true
+
+[_meta.fields.enabled]
+label = "启用主动探测"
+description = "自动对经过代理的 GET 请求注入探测载荷"
+
+[_meta.fields.api_key]
+label = "告警密钥"
+description = "Webhook 鉴权凭据"
+widget = "password"
+placeholder = "输入 Secret..."
+
+[_meta.fields.mode]
+label = "探测模式"
+widget = "segmented"
+options = [
+  { value = "passive", label = "仅被动指纹" },
+  { value = "active", label = "主动探测" },
+]
+
+[_meta.fields.timeout_ms]
+label = "超时时间"
+unit = "ms"
+min = 100
+max = 30000
+
+[_meta.fields.notes]
+label = "备注说明"
+widget = "textarea"
+rows = 3
+
+[_meta.fields.secret_internal]
+hidden = true
+
+[_meta.fields.readonly_id]
+label = "节点标识"
+readonly = true
+
+[_meta.fields."target.scope"]
+label = "域名白名单"
+placeholder = "输入域名..."
+
+[_meta.fields.target.max_retries]
+label = "最大重试次数"
+"#,
+    )
+    .expect("write probe.toml");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 900),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    h.click(Role::TreeItem, "probe.toml");
+    h.frame();
+
+    // 1) Page copy, badge, notice, section headings, and field labels render from `[_meta]`.
+    assert!(h.find(Role::Label, "Shiro 探测配置").is_some());
+    assert!(h.find(Role::Label, "自定义可视化配置页").is_some());
+    assert!(h.find(Role::Label, "核心开关与凭据").is_some());
+    assert!(h.find(Role::Label, "启用主动探测").is_some());
+    assert!(h.find(Role::Label, "目标范围与重试").is_some());
+    assert!(h.find(Role::Label, "ms").is_some());
+
+    // 2) `[_meta]`, hidden section `[internal]`, hidden field `secret_internal`, and Add Key bar are hidden.
+    assert!(h.find(Role::Label, "[_meta]").is_none());
+    assert!(h.find(Role::Label, "[internal]").is_none());
+    assert!(h.find(Role::TextInput, "TOML secret_internal").is_none());
+    assert!(h.find(Role::TextInput, "新增 TOML 键名").is_none());
+    assert!(h.find(Role::Button, "删除字段 enabled").is_none());
+
+    // 3) Password field is masked by default and reveals when toggled.
+    assert!(h.find(Role::PasswordInput, "TOML api_key").is_some());
+    h.click(Role::Button, "切换 api_key 显隐");
+    h.frame();
+    assert!(h.find(Role::TextInput, "TOML api_key").is_some());
+
+    // 4) Collapsible section `[target]` starts collapsed (`max_retries` hidden) and expands on toggle.
+    assert!(h.find(Role::TextInput, "TOML target.max_retries").is_none());
+    h.click(Role::Button, "折叠分组 target");
+    h.frame();
+    assert!(h.find(Role::Label, "最大重试次数").is_some());
+    assert!(h.find(Role::TextInput, "TOML target.max_retries").is_some());
+
+    // 5) Mutate switch & segmented option, save, and verify disk TOML preserves `[_meta]` & hidden data.
+    h.click(Role::Switch, "TOML enabled");
+    h.click(Role::RadioButton, "主动探测");
+    h.frame();
+    h.click(Role::Button, "保存 probe.toml");
+    h.frame();
+
+    let saved = fs::read_to_string(&cfg_path).expect("read saved probe.toml");
+    let parsed: toml::Table = toml::from_str(&saved).expect("parse saved toml");
+    assert_eq!(parsed.get("enabled").and_then(toml::Value::as_bool), Some(true));
+    assert_eq!(parsed.get("mode").and_then(toml::Value::as_str), Some("active"));
+    assert_eq!(
+        parsed.get("secret_internal").and_then(toml::Value::as_str),
+        Some("keep-me")
+    );
+    assert_eq!(
+        parsed
+            .get("internal")
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("rev"))
+            .and_then(toml::Value::as_integer),
+        Some(9)
+    );
+    assert_eq!(
+        parsed
+            .get("_meta")
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("title"))
+            .and_then(toml::Value::as_str),
+        Some("Shiro 探测配置"),
+        "saving visual edits must preserve the [_meta] block intact"
+    );
+}
+
+
 
 
 

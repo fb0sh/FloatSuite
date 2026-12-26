@@ -1,0 +1,624 @@
+//! Declarative `[_meta]` UI metadata parser for `.toml` visual form pages.
+//!
+//! Any `.toml` file can include a top-level `[_meta]` table to customize its visual page title,
+//! subtitle, description, badge, notice banner, section headings/collapsibility, field ordering,
+//! human-readable labels/help text, placeholders, widgets (`text`, `password`, `textarea`,
+//! `select`, `segmented`, `switch`), numeric units/bounds, read-only state, and hidden items.
+//!
+//! `[_meta]` is never rendered as an editable data section and is preserved untouched whenever the
+//! user saves changes from Visual mode.
+
+use std::collections::HashMap;
+
+use cpui::{IconName, Tone};
+use toml::Value;
+
+/// Reserved top-level TOML table name carrying visual form presentation metadata.
+pub const TOML_META_KEY: &str = "_meta";
+
+/// Semantic visual tone for badges and notice banners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MetaTone {
+    #[default]
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+}
+
+impl MetaTone {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "accent" | "primary" | "info" | "blue" => Self::Accent,
+            "success" | "ok" | "green" => Self::Success,
+            "warning" | "warn" | "amber" | "yellow" => Self::Warning,
+            "danger" | "error" | "red" => Self::Danger,
+            _ => Self::Neutral,
+        }
+    }
+
+    pub fn to_cpui(self) -> Tone {
+        match self {
+            Self::Neutral => Tone::Neutral,
+            Self::Accent => Tone::Accent,
+            Self::Success => Tone::Success,
+            Self::Warning => Tone::Warning,
+            Self::Danger => Tone::Danger,
+        }
+    }
+}
+
+/// Optional notice / callout banner displayed above the form cards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaNotice {
+    pub title: Option<String>,
+    pub text: String,
+    pub tone: MetaTone,
+}
+
+/// Explicit UI widget override for a TOML field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldWidget {
+    Text,
+    Password,
+    Textarea,
+    Select,
+    Segmented,
+    Switch,
+}
+
+impl FieldWidget {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" | "input" => Some(Self::Text),
+            "password" | "secret" => Some(Self::Password),
+            "textarea" | "multiline" => Some(Self::Textarea),
+            "select" | "dropdown" => Some(Self::Select),
+            "segmented" | "radio" | "pills" => Some(Self::Segmented),
+            "switch" | "toggle" | "checkbox" => Some(Self::Switch),
+            _ => None,
+        }
+    }
+}
+
+/// Choice item for `select` / `segmented` widgets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// Section-level presentation metadata (`[_meta.sections.<path>]`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SectionMeta {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub hidden: bool,
+    pub collapsible: bool,
+    pub collapsed: bool,
+    pub order: Vec<String>,
+}
+
+/// Field-level presentation metadata (`[_meta.fields.<path>]`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FieldMeta {
+    pub label: Option<String>,
+    pub description: Option<String>,
+    pub placeholder: Option<String>,
+    pub widget: Option<FieldWidget>,
+    pub options: Vec<FieldOption>,
+    pub unit: Option<String>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub rows: Option<u32>,
+    pub mono: Option<bool>,
+    pub readonly: bool,
+    pub hidden: bool,
+    pub allow_delete: Option<bool>,
+}
+
+/// Parsed page, section, and field metadata extracted from a TOML document's `[_meta]` table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TomlMeta {
+    /// Whether an explicit `[_meta]` table was present in the TOML document.
+    pub present: bool,
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub description: Option<String>,
+    pub badge: Option<String>,
+    pub badge_tone: MetaTone,
+    pub icon: Option<IconName>,
+    pub notice: Option<MetaNotice>,
+    pub general_title: Option<String>,
+    pub general_description: Option<String>,
+    /// Whether the inline "Add Key" card is shown (defaults to `false` when `[_meta]` exists, `true` otherwise).
+    pub allow_add: bool,
+    /// Whether per-field delete buttons are shown (defaults to `false` when `[_meta]` exists, `true` otherwise).
+    pub allow_delete: bool,
+    /// Whether raw TOML keys are appended beside custom labels (defaults to `false`).
+    pub show_keys: bool,
+    /// Preferred ordering of top-level fields and sections.
+    pub order: Vec<String>,
+    pub sections: HashMap<String, SectionMeta>,
+    pub fields: HashMap<String, FieldMeta>,
+}
+
+impl Default for TomlMeta {
+    fn default() -> Self {
+        Self {
+            present: false,
+            title: None,
+            subtitle: None,
+            description: None,
+            badge: None,
+            badge_tone: MetaTone::Neutral,
+            icon: None,
+            notice: None,
+            general_title: None,
+            general_description: None,
+            allow_add: true,
+            allow_delete: true,
+            show_keys: false,
+            order: Vec::new(),
+            sections: HashMap::new(),
+            fields: HashMap::new(),
+        }
+    }
+}
+
+impl TomlMeta {
+    /// Extracts `[_meta]` from a parsed top-level TOML table. Returns `TomlMeta::default()`
+    /// (preserving legacy generic behavior) when `[_meta]` is absent or not a table.
+    pub fn from_table(root: &toml::Table) -> Self {
+        let Some(Value::Table(meta_tbl)) = root.get(TOML_META_KEY) else {
+            return Self::default();
+        };
+
+        let mut meta = Self {
+            present: true,
+            title: get_non_empty_str(meta_tbl, "title"),
+            subtitle: get_non_empty_str(meta_tbl, "subtitle"),
+            description: get_non_empty_str(meta_tbl, "description"),
+            badge: get_non_empty_str(meta_tbl, "badge"),
+            badge_tone: get_non_empty_str(meta_tbl, "badge_tone")
+                .map(|s| MetaTone::parse(&s))
+                .unwrap_or(MetaTone::Neutral),
+            icon: get_non_empty_str(meta_tbl, "icon").and_then(|s| parse_icon_name(&s)),
+            notice: meta_tbl.get("notice").and_then(parse_notice),
+            general_title: get_non_empty_str(meta_tbl, "general_title"),
+            general_description: get_non_empty_str(meta_tbl, "general_description"),
+            allow_add: meta_tbl
+                .get("allow_add")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            allow_delete: meta_tbl
+                .get("allow_delete")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            show_keys: meta_tbl
+                .get("show_keys")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            order: parse_string_list(meta_tbl.get("order")),
+            sections: HashMap::new(),
+            fields: HashMap::new(),
+        };
+
+        if let Some(Value::Table(sections_tbl)) = meta_tbl.get("sections") {
+            parse_sections_recursive("", sections_tbl, &mut meta.sections);
+        }
+        if let Some(Value::Table(fields_tbl)) = meta_tbl.get("fields") {
+            parse_fields_recursive("", fields_tbl, &mut meta.fields);
+        }
+
+        meta
+    }
+
+    pub fn section(&self, path: &str) -> Option<&SectionMeta> {
+        self.sections.get(path)
+    }
+
+    pub fn field(&self, path: &str) -> Option<&FieldMeta> {
+        self.fields.get(path)
+    }
+
+    /// Returns whether a field at `full_id` allows deletion.
+    pub fn can_delete_field(&self, full_id: &str) -> bool {
+        self.field(full_id)
+            .and_then(|f| f.allow_delete)
+            .unwrap_or(self.allow_delete)
+    }
+}
+
+/// Orders `keys` according to `preferred_order`, appending any unlisted keys in their original order.
+pub fn sort_keys_by_order(keys: Vec<String>, preferred_order: &[String]) -> Vec<String> {
+    if preferred_order.is_empty() {
+        return keys;
+    }
+    let mut ordered = Vec::with_capacity(keys.len());
+    for wanted in preferred_order {
+        if let Some(found) = keys.iter().find(|k| k.as_str() == wanted.as_str())
+            && !ordered.iter().any(|existing| existing == found)
+        {
+            ordered.push(found.clone());
+        }
+    }
+    for key in keys {
+        if !ordered.iter().any(|existing| existing == &key) {
+            ordered.push(key);
+        }
+    }
+    ordered
+}
+
+fn get_non_empty_str(tbl: &toml::Table, key: &str) -> Option<String> {
+    tbl.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_string_list(val: Option<&Value>) -> Vec<String> {
+    let Some(Value::Array(arr)) = val else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn parse_number(val: Option<&Value>) -> Option<f64> {
+    match val? {
+        Value::Integer(n) => Some(*n as f64),
+        Value::Float(f) if f.is_finite() => Some(*f),
+        _ => None,
+    }
+}
+
+fn parse_notice(val: &Value) -> Option<MetaNotice> {
+    match val {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(MetaNotice {
+                    title: None,
+                    text: trimmed.to_owned(),
+                    tone: MetaTone::Accent,
+                })
+            }
+        }
+        Value::Table(tbl) => {
+            let text = get_non_empty_str(tbl, "text")?;
+            let title = get_non_empty_str(tbl, "title");
+            let tone = get_non_empty_str(tbl, "tone")
+                .map(|s| MetaTone::parse(&s))
+                .unwrap_or(MetaTone::Accent);
+            Some(MetaNotice { title, text, tone })
+        }
+        _ => None,
+    }
+}
+
+fn parse_icon_name(raw: &str) -> Option<IconName> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "settings" | "gear" | "config" => Some(IconName::Settings),
+        "plug" | "plugin" => Some(IconName::Plug),
+        "shield" | "security" => Some(IconName::Shield),
+        "shield-check" | "shield_check" => Some(IconName::ShieldCheck),
+        "zap" | "proxy" | "bolt" => Some(IconName::Zap),
+        "database" | "db" => Some(IconName::Database),
+        "code" | "script" => Some(IconName::FileCode),
+        "file" | "toml" => Some(IconName::FileConfig),
+        "terminal" | "shell" => Some(IconName::Terminal),
+        "send" | "http" | "repeater" => Some(IconName::Send),
+        "search" => Some(IconName::Search),
+        "info" => Some(IconName::Info),
+        "modules" | "grid" => Some(IconName::Modules),
+        "folder" => Some(IconName::Folder),
+        "history" => Some(IconName::History),
+        _ => None,
+    }
+}
+
+fn parse_sections_recursive(
+    prefix: &str,
+    tbl: &toml::Table,
+    out: &mut HashMap<String, SectionMeta>,
+) {
+    for (k, v) in tbl {
+        let Value::Table(sub) = v else {
+            continue;
+        };
+        let path = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        let has_section_attrs = sub.contains_key("title")
+            || sub.contains_key("description")
+            || sub.contains_key("hidden")
+            || sub.contains_key("collapsible")
+            || sub.contains_key("collapsed")
+            || sub.contains_key("order");
+        if has_section_attrs {
+            out.insert(
+                path.clone(),
+                SectionMeta {
+                    title: get_non_empty_str(sub, "title"),
+                    description: get_non_empty_str(sub, "description"),
+                    hidden: sub.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+                    collapsible: sub
+                        .get("collapsible")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    collapsed: sub
+                        .get("collapsed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    order: parse_string_list(sub.get("order")),
+                },
+            );
+        }
+        // Any nested sub-tables represent child sections (e.g. `[_meta.sections.target.auth]`).
+        parse_sections_recursive(&path, sub, out);
+    }
+}
+
+const KNOWN_FIELD_META_KEYS: &[&str] = &[
+    "label",
+    "description",
+    "placeholder",
+    "widget",
+    "options",
+    "unit",
+    "min",
+    "max",
+    "rows",
+    "mono",
+    "readonly",
+    "hidden",
+    "allow_delete",
+];
+
+fn parse_fields_recursive(
+    prefix: &str,
+    tbl: &toml::Table,
+    out: &mut HashMap<String, FieldMeta>,
+) {
+    for (k, v) in tbl {
+        let Value::Table(sub) = v else {
+            continue;
+        };
+        let path = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        let has_field_attrs = KNOWN_FIELD_META_KEYS
+            .iter()
+            .any(|attr| sub.contains_key(*attr));
+        if has_field_attrs {
+            out.insert(path.clone(), parse_field_meta(sub));
+        }
+        // Recurse into any non-meta sub-tables so both `[_meta.fields."a.b"]` and
+        // `[_meta.fields.a.b]` work identically.
+        let mut nested_only = toml::Table::new();
+        for (child_k, child_v) in sub {
+            if matches!(child_v, Value::Table(_)) && !KNOWN_FIELD_META_KEYS.contains(&child_k.as_str())
+            {
+                nested_only.insert(child_k.clone(), child_v.clone());
+            }
+        }
+        if !nested_only.is_empty() {
+            parse_fields_recursive(&path, &nested_only, out);
+        }
+    }
+}
+
+fn parse_field_meta(tbl: &toml::Table) -> FieldMeta {
+    FieldMeta {
+        label: get_non_empty_str(tbl, "label"),
+        description: get_non_empty_str(tbl, "description"),
+        placeholder: get_non_empty_str(tbl, "placeholder"),
+        widget: get_non_empty_str(tbl, "widget").and_then(|s| FieldWidget::parse(&s)),
+        options: tbl
+            .get("options")
+            .map(parse_field_options)
+            .unwrap_or_default(),
+        unit: get_non_empty_str(tbl, "unit"),
+        min: parse_number(tbl.get("min")),
+        max: parse_number(tbl.get("max")),
+        rows: tbl
+            .get("rows")
+            .and_then(Value::as_integer)
+            .and_then(|r| u32::try_from(r).ok())
+            .filter(|r| *r > 0),
+        mono: tbl.get("mono").and_then(Value::as_bool),
+        readonly: tbl.get("readonly").and_then(Value::as_bool).unwrap_or(false),
+        hidden: tbl.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+        allow_delete: tbl.get("allow_delete").and_then(Value::as_bool),
+    }
+}
+
+fn parse_field_options(val: &Value) -> Vec<FieldOption> {
+    let Value::Array(items) = val else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Value::String(s) => out.push(FieldOption {
+                value: s.clone(),
+                label: s.clone(),
+            }),
+            Value::Table(tbl) => {
+                if let Some(v) = tbl.get("value").and_then(Value::as_str) {
+                    let label = tbl
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(v)
+                        .to_owned();
+                    out.push(FieldOption {
+                        value: v.to_owned(),
+                        label,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_meta_preserves_legacy_defaults() {
+        let tbl: toml::Table = toml::from_str("timeout = 30\n").expect("parse toml");
+        let meta = TomlMeta::from_table(&tbl);
+        assert!(!meta.present);
+        assert!(meta.allow_add);
+        assert!(meta.allow_delete);
+        assert!(!meta.show_keys);
+        assert!(meta.title.is_none());
+    }
+
+    #[test]
+    fn parses_page_section_and_field_meta_including_dotted_and_nested_paths() {
+        let doc = r#"
+enabled = true
+api_key = "secret"
+mode = "active"
+timeout_ms = 5000
+
+[target]
+scope = ["*.example.com"]
+retries = 3
+
+[target.auth]
+token = "abc"
+
+[_meta]
+title = "Shiro 探测配置"
+subtitle = "自定义插件参数"
+description = "控制主动探针与白名单范围"
+badge = "v1.2"
+badge_tone = "success"
+icon = "shield"
+general_title = "基础选项"
+order = ["mode", "enabled", "target"]
+
+[_meta.notice]
+title = "注意"
+text = "开启主动探测会向目标发送附加 Cookie"
+tone = "warning"
+
+[_meta.sections.target]
+title = "目标范围"
+description = "限制发包范围"
+collapsible = true
+collapsed = false
+order = ["retries", "scope"]
+
+[_meta.sections.target.auth]
+title = "认证信息"
+hidden = true
+
+[_meta.fields.api_key]
+label = "告警密钥"
+widget = "password"
+placeholder = "sk-..."
+
+[_meta.fields.mode]
+label = "探测模式"
+widget = "segmented"
+options = [
+  { value = "passive", label = "仅被动" },
+  { value = "active", label = "主动探测" },
+]
+
+[_meta.fields.timeout_ms]
+label = "请求超时"
+unit = "ms"
+min = 100
+max = 60000
+
+[_meta.fields."target.scope"]
+label = "域名白名单"
+placeholder = "输入域名..."
+
+[_meta.fields.target.retries]
+label = "最大重试"
+readonly = true
+"#;
+        let tbl: toml::Table = toml::from_str(doc).expect("parse toml");
+        let meta = TomlMeta::from_table(&tbl);
+
+        assert!(meta.present);
+        assert_eq!(meta.title.as_deref(), Some("Shiro 探测配置"));
+        assert_eq!(meta.subtitle.as_deref(), Some("自定义插件参数"));
+        assert_eq!(meta.description.as_deref(), Some("控制主动探针与白名单范围"));
+        assert_eq!(meta.badge.as_deref(), Some("v1.2"));
+        assert_eq!(meta.badge_tone, MetaTone::Success);
+        assert_eq!(meta.icon, Some(IconName::Shield));
+        assert_eq!(meta.general_title.as_deref(), Some("基础选项"));
+        assert!(!meta.allow_add);
+        assert!(!meta.allow_delete);
+        assert_eq!(meta.order, vec!["mode", "enabled", "target"]);
+
+        let notice = meta.notice.as_ref().expect("notice");
+        assert_eq!(notice.title.as_deref(), Some("注意"));
+        assert_eq!(notice.tone, MetaTone::Warning);
+
+        let target_sec = meta.section("target").expect("target section");
+        assert_eq!(target_sec.title.as_deref(), Some("目标范围"));
+        assert!(target_sec.collapsible);
+        assert!(!target_sec.collapsed);
+        assert_eq!(target_sec.order, vec!["retries", "scope"]);
+
+        let auth_sec = meta.section("target.auth").expect("nested auth section");
+        assert_eq!(auth_sec.title.as_deref(), Some("认证信息"));
+        assert!(auth_sec.hidden);
+
+        let api_field = meta.field("api_key").expect("api_key");
+        assert_eq!(api_field.label.as_deref(), Some("告警密钥"));
+        assert_eq!(api_field.widget, Some(FieldWidget::Password));
+
+        let mode_field = meta.field("mode").expect("mode");
+        assert_eq!(mode_field.widget, Some(FieldWidget::Segmented));
+        assert_eq!(mode_field.options.len(), 2);
+        assert_eq!(mode_field.options[1].label, "主动探测");
+
+        let scope_field = meta.field("target.scope").expect("dotted target.scope");
+        assert_eq!(scope_field.label.as_deref(), Some("域名白名单"));
+
+        let retries_field = meta.field("target.retries").expect("nested target.retries");
+        assert_eq!(retries_field.label.as_deref(), Some("最大重试"));
+        assert!(retries_field.readonly);
+    }
+
+    #[test]
+    fn sort_keys_by_order_prioritizes_listed_keys_and_preserves_rest() {
+        let input = vec![
+            "alpha".to_owned(),
+            "beta".to_owned(),
+            "gamma".to_owned(),
+            "delta".to_owned(),
+        ];
+        let order = vec!["gamma".to_owned(), "alpha".to_owned(), "missing".to_owned()];
+        assert_eq!(
+            sort_keys_by_order(input, &order),
+            vec!["gamma", "alpha", "beta", "delta"]
+        );
+    }
+}

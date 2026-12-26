@@ -54,9 +54,13 @@
 - **`.plugin` 渲染与源码双模式**（[plugin_page.rs](../../crates/floatsuite-app/src/views/plugin_page.rs)）：
   - 任意 `.plugin` 文件（以及工作区/全局 `plugins/` 目录下的 `.js` 插件）默认以 **渲染** 模式打开，顶部提供启停开关、刷新/清空会话状态、`渲染 | 源码` 切换与 `保存` 按钮。
   - 导出 `render(ctx)` 的插件异步渲染原生 Winc 声明式组件树并支持 `onEvent` 交互；未导出 `render` 的插件展示内置概览页；编译失败时展示错误诊断卡片与「切换到源码修复」入口；未保存在 `plugins/` 目录的 `.plugin` 提示加载位置并提供「切换到源码查看」。
-- **`.toml` 编辑器**（[toml_editor.rs](../../crates/floatsuite-app/src/views/toml_editor.rs)）：
+- **`.toml` 编辑器与 `[_meta]` 声明式表单元数据**（[toml_editor.rs](../../crates/floatsuite-app/src/views/toml_editor.rs)、[toml_meta.rs](../../crates/floatsuite-app/src/views/toml_meta.rs)）：
   - `.floatsuite/config/{proxy,plugins,workbench,ai}.toml` 的可视化编辑统一收口到 `.floatsuite/config` 渲染页（`TabKind::Settings`），展开后点击具体 `.toml` 直接进入纯语法高亮源码编辑器，保存后触发配置热重载。
-  - 项目内通用 `.toml` 文件（如 `.mise.toml`、`Cargo.toml`）默认以 `可视化 | 源码` 双模式打开，递归渲染顶层字段、`[section]` 卡片与“添加配置项”行，并支持一键切换源码模式。
+  - 项目内或插件包内的通用 `.toml` 文件默认以 `可视化 | 源码` 双模式打开，支持保留顶层 `[_meta]` 块声明页面文案与控件：
+    - 页面级 `[_meta]`：`title`、`subtitle`、`description`、`badge` / `badge_tone`、`icon`、`notice`（字符串或 `{ title, text, tone }`）、`general_title` / `general_description`、`order`、`allow_add`（有 `[_meta]` 时默认 `false`）、`allow_delete`（默认 `false`）、`show_keys`（默认 `false`）。
+    - 分组级 `[_meta.sections.<section>]`：`title`、`description`、`order`、`collapsible`、`collapsed`、`hidden`。
+    - 字段级 `[_meta.fields.<key>]` / `[_meta.fields."sec.key"]` / `[_meta.fields.<sec>.<key>]`：`label`、`description`、`placeholder`、`widget`（`text` / `password` / `textarea` / `select` / `segmented` / `switch`）、`options`（字符串数组或 `{ value, label }` 数组）、`unit`、`min` / `max`、`rows`、`mono`、`readonly`、`hidden`、`allow_delete`。
+    - `[_meta]` 不作为普通表单区块渲染，保存时原样保留在 TOML 中；不含 `[_meta]` 的普通 `.toml`（如 `.mise.toml`）保持原有通用编辑与“添加配置项”行为。
 - **只读 Winc SQLite 预览器**（[sqlite_viewer.rs](../../crates/floatsuite-app/src/views/sqlite_viewer.rs)、[sqlite_viewer.rs (core)](../../crates/floatsuite-core/src/sqlite_viewer.rs)）：
   - 单击 `.floatsuite/data.db` 或工作区任意 `.db` / `.sqlite` / `.sqlite3` 文件打开 `TabKind::Database` 只读预览标签；所有查询在后台 blocking 线程池执行，强制 `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` 并按单格 `256 KiB` 截断大字段。
   - 左侧展示表与视图清单（含精确行数），右侧顶部提供文件大小/只读标签、`数据 | 结构` 切换、搜索筛选与刷新按钮，数据视图支持分页浏览、选中行查看底部字段详情（自动 Pretty-Print JSON 单元格）以及一键复制单字段值或整行 JSON；结构视图展示列定义与原始 `CREATE TABLE` DDL。

@@ -15,6 +15,7 @@ pub mod sqlite_viewer;
 pub mod syntax;
 pub mod terminal;
 pub mod toml_editor;
+pub mod toml_meta;
 
 use std::path::PathBuf;
 
