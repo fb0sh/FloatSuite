@@ -1,0 +1,649 @@
+//! Dedicated background task engine (`PluginTaskPool` + `fs.task.*`) executing exported
+//! `onTask(name, payload, task)` handlers asynchronously off the proxy/UI lanes.
+//!
+//! Features:
+//! - Fixed 4-thread worker pool (each owning an isolated QuickJS `WorkerVm`)
+//! - Per-plugin in-flight quota (`8` queued+running) and global queue cap (`64`)
+//! - Optional `dedupeKey` preventing duplicate background probes for the same target
+//! - Cooperative cancellation (`task.isCancelled()`, QuickJS interrupt + native IO abort)
+//! - Throttled progress updates (`>= 120ms`) notifying open plugin UI tabs via `StateChangeSink`
+//! - `DryRun` capture queue so `verify::check_plugin_source` can synchronously validate `onTask`
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+
+use crate::host_api::PluginStateStore;
+use crate::quickjs::WorkerVm;
+use crate::runtime::{CompiledPlugin, LogSink, PluginError};
+use crate::types::{PluginLogLevel, PluginTaskStatus, PluginTaskSummary};
+
+const TASK_WORKER_THREADS: usize = 4;
+pub const MAX_INFLIGHT_TASKS_PER_PLUGIN: usize = 8;
+pub const MAX_GLOBAL_INFLIGHT_TASKS: usize = 64;
+const MAX_FINISHED_TASKS_PER_PLUGIN: usize = 50;
+pub const DEFAULT_TASK_TIMEOUT_MS: u64 = 600_000;
+pub const MAX_TASK_TIMEOUT_MS: u64 = 1_800_000;
+const PROGRESS_NOTIFY_MIN_INTERVAL: Duration = Duration::from_millis(120);
+
+/// Callback resolving the latest `(generation, CompiledPlugin)` snapshot for a plugin ID.
+pub type PluginLookup = Arc<dyn Fn(&str) -> Option<(u64, CompiledPlugin)> + Send + Sync>;
+
+/// Queued dry-run task request captured when `PluginTaskManager` runs in `DryRun` mode.
+#[derive(Debug, Clone)]
+pub struct DryRunTaskRequest {
+    pub id: String,
+    pub plugin_id: String,
+    pub name: String,
+    pub title: String,
+    pub payload: serde_json::Value,
+    pub cancel: Arc<AtomicBool>,
+}
+
+struct TaskRecord {
+    summary: PluginTaskSummary,
+    dedupe_key: Option<String>,
+    cancel: Arc<AtomicBool>,
+    last_progress_notify: Instant,
+}
+
+struct QueuedTask {
+    id: String,
+    plugin_id: String,
+    name: String,
+    title: String,
+    payload: serde_json::Value,
+    timeout_ms: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct TaskManagerState {
+    tasks: HashMap<String, TaskRecord>,
+    order_by_plugin: HashMap<String, VecDeque<String>>,
+    dry_run_queue: VecDeque<DryRunTaskRequest>,
+}
+
+/// Thread-safe background task coordinator shared across `PluginManager`, `PluginStateStore`,
+/// QuickJS worker threads, and the dedicated 4-thread `PluginTaskPool`.
+pub struct PluginTaskManager {
+    state: Arc<Mutex<TaskManagerState>>,
+    seq: AtomicU64,
+    tx: Mutex<Option<Sender<QueuedTask>>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    lookup: Option<PluginLookup>,
+    state_store: PluginStateStore,
+    dry_run: bool,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+impl PluginTaskManager {
+    /// Creates a live background task pool with 4 dedicated QuickJS worker threads.
+    pub fn new(
+        lookup: PluginLookup,
+        log_sink: LogSink,
+        state_store: PluginStateStore,
+    ) -> Arc<Self> {
+        let (tx, rx) = unbounded::<QueuedTask>();
+        let mgr = Arc::new(Self {
+            state: Arc::new(Mutex::new(TaskManagerState::default())),
+            seq: AtomicU64::new(1),
+            tx: Mutex::new(Some(tx)),
+            workers: Mutex::new(Vec::with_capacity(TASK_WORKER_THREADS)),
+            lookup: Some(Arc::clone(&lookup)),
+            state_store: state_store.clone(),
+            dry_run: false,
+        });
+
+        let mut handles = Vec::with_capacity(TASK_WORKER_THREADS);
+        for idx in 0..TASK_WORKER_THREADS {
+            let rx_c = rx.clone();
+            let mgr_c = Arc::clone(&mgr);
+            let lookup_c = Arc::clone(&lookup);
+            let sink_c = Arc::clone(&log_sink);
+            let store_c = state_store.clone();
+            let handle = thread::Builder::new()
+                .name(format!("floatsuite-qjs-task-{idx}"))
+                .spawn(move || task_worker_loop(rx_c, mgr_c, lookup_c, sink_c, store_c))
+                .expect("failed to spawn plugin task worker thread");
+            handles.push(handle);
+        }
+        *mgr.workers.lock().unwrap_or_else(|e| e.into_inner()) = handles;
+        mgr
+    }
+
+    /// Creates a threadless dry-run task manager used by `verify::check_plugin_source`.
+    pub fn new_dry_run(state_store: PluginStateStore) -> Arc<Self> {
+        Arc::new(Self {
+            state: Arc::new(Mutex::new(TaskManagerState::default())),
+            seq: AtomicU64::new(1),
+            tx: Mutex::new(None),
+            workers: Mutex::new(Vec::new()),
+            lookup: None,
+            state_store,
+            dry_run: true,
+        })
+    }
+
+    /// Spawns (or deduplicates) a background task for `plugin_id`.
+    pub fn spawn(
+        &self,
+        plugin_id: &str,
+        name: String,
+        payload: serde_json::Value,
+        title: Option<String>,
+        timeout_ms: Option<u64>,
+        dedupe_key: Option<String>,
+    ) -> Result<PluginTaskSummary, String> {
+        if name.trim().is_empty() {
+            return Err("fs.task.spawn requires non-empty task name".to_owned());
+        }
+        if !self.dry_run {
+            let Some(lookup) = &self.lookup else {
+                return Err("task manager is unavailable".to_owned());
+            };
+            let Some((_, compiled)) = lookup(plugin_id) else {
+                return Err(format!("plugin '{plugin_id}' is not loaded"));
+            };
+            if !compiled.has_task_hook {
+                return Err(format!(
+                    "plugin '{plugin_id}' does not export onTask(name, payload, task)"
+                ));
+            }
+        }
+
+        let eff_timeout = timeout_ms
+            .unwrap_or(DEFAULT_TASK_TIMEOUT_MS)
+            .clamp(50, MAX_TASK_TIMEOUT_MS);
+        let display_title = title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| name.clone());
+        let dedupe_clean = dedupe_key.filter(|k| !k.trim().is_empty());
+
+        let (summary, cancel) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+
+            // 1) Deduplicate against active (Queued/Running) task for this plugin.
+            if let Some(ref key) = dedupe_clean
+                && let Some(ids) = st.order_by_plugin.get(plugin_id)
+            {
+                for tid in ids.iter().rev() {
+                    if let Some(rec) = st.tasks.get(tid)
+                        && matches!(
+                            rec.summary.status,
+                            PluginTaskStatus::Queued | PluginTaskStatus::Running
+                        )
+                        && rec.dedupe_key.as_deref() == Some(key.as_str())
+                    {
+                        return Ok(rec.summary.clone());
+                    }
+                }
+            }
+
+            // 2) Enforce per-plugin and global in-flight caps.
+            let mut plugin_inflight = 0usize;
+            let mut global_inflight = 0usize;
+            for rec in st.tasks.values() {
+                if matches!(
+                    rec.summary.status,
+                    PluginTaskStatus::Queued | PluginTaskStatus::Running
+                ) {
+                    global_inflight += 1;
+                    if rec.summary.plugin_id == plugin_id {
+                        plugin_inflight += 1;
+                    }
+                }
+            }
+            if plugin_inflight >= MAX_INFLIGHT_TASKS_PER_PLUGIN {
+                return Err(format!(
+                    "fs.task.spawn: plugin '{plugin_id}' reached max {MAX_INFLIGHT_TASKS_PER_PLUGIN} concurrent/queued tasks"
+                ));
+            }
+            if global_inflight >= MAX_GLOBAL_INFLIGHT_TASKS {
+                return Err(format!(
+                    "fs.task.spawn: global task queue reached limit ({MAX_GLOBAL_INFLIGHT_TASKS})"
+                ));
+            }
+
+            let id = format!("task-{}", self.seq.fetch_add(1, Ordering::AcqRel));
+            let cancel = Arc::new(AtomicBool::new(false));
+            let summary = PluginTaskSummary {
+                id: id.clone(),
+                plugin_id: plugin_id.to_owned(),
+                name: name.clone(),
+                title: display_title.clone(),
+                status: PluginTaskStatus::Queued,
+                progress: 0,
+                total: 0,
+                message: String::new(),
+                created_at_ms: now_ms(),
+                started_at_ms: None,
+                finished_at_ms: None,
+                error: None,
+                result: None,
+            };
+            st.tasks.insert(
+                id.clone(),
+                TaskRecord {
+                    summary: summary.clone(),
+                    dedupe_key: dedupe_clean,
+                    cancel: Arc::clone(&cancel),
+                    last_progress_notify: Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .unwrap_or_else(Instant::now),
+                },
+            );
+            let order = st.order_by_plugin.entry(plugin_id.to_owned()).or_default();
+            order.push_back(id.clone());
+            prune_finished_locked(&mut st, plugin_id);
+
+            if self.dry_run {
+                st.dry_run_queue.push_back(DryRunTaskRequest {
+                    id,
+                    plugin_id: plugin_id.to_owned(),
+                    name: name.clone(),
+                    title: display_title.clone(),
+                    payload: payload.clone(),
+                    cancel: Arc::clone(&cancel),
+                });
+            }
+            (summary, cancel)
+        };
+
+        self.state_store.notify_plugin_changed(plugin_id);
+
+        if !self.dry_run {
+            let tx_guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(tx) = tx_guard.as_ref() else {
+                return Err("plugin task pool shut down".to_owned());
+            };
+            tx.send(QueuedTask {
+                id: summary.id.clone(),
+                plugin_id: plugin_id.to_owned(),
+                name,
+                title: display_title,
+                payload,
+                timeout_ms: eff_timeout,
+                cancel,
+            })
+            .map_err(|_| "plugin task pool disconnected".to_owned())?;
+        }
+
+        Ok(summary)
+    }
+
+    /// Pops the next queued dry-run task request (used by `verify::check_plugin_source`).
+    pub fn pop_dry_run_task(&self) -> Option<DryRunTaskRequest> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dry_run_queue
+            .pop_front()
+    }
+
+    /// Updates progress for a running task (throttled UI change notification).
+    pub fn update_progress(&self, task_id: &str, progress: u64, total: u64, message: String) {
+        let notify_pid = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rec) = st.tasks.get_mut(task_id) else {
+                return;
+            };
+            rec.summary.progress = progress;
+            rec.summary.total = total;
+            rec.summary.message = message;
+            if rec.last_progress_notify.elapsed() >= PROGRESS_NOTIFY_MIN_INTERVAL {
+                rec.last_progress_notify = Instant::now();
+                Some(rec.summary.plugin_id.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(pid) = notify_pid {
+            self.state_store.notify_plugin_changed(&pid);
+        }
+    }
+
+    /// Marks a task as running.
+    pub fn mark_running(&self, task_id: &str) {
+        let pid = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rec) = st.tasks.get_mut(task_id) else {
+                return;
+            };
+            if rec.cancel.load(Ordering::Acquire) {
+                rec.summary.status = PluginTaskStatus::Cancelled;
+                rec.summary.finished_at_ms = Some(now_ms());
+            } else {
+                rec.summary.status = PluginTaskStatus::Running;
+                rec.summary.started_at_ms = Some(now_ms());
+            }
+            rec.summary.plugin_id.clone()
+        };
+        self.state_store.notify_plugin_changed(&pid);
+    }
+
+    /// Records terminal status (Done / Error / Cancelled) and triggers immediate UI refresh.
+    pub fn mark_finished(
+        &self,
+        task_id: &str,
+        status: PluginTaskStatus,
+        result: Option<serde_json::Value>,
+        error: Option<String>,
+    ) {
+        let pid = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rec) = st.tasks.get_mut(task_id) else {
+                return;
+            };
+            let plugin_id = rec.summary.plugin_id.clone();
+            rec.summary.status = status;
+            rec.summary.finished_at_ms = Some(now_ms());
+            if let Some(res) = result {
+                rec.summary.result = Some(res);
+            }
+            if let Some(err) = error {
+                rec.summary.error = Some(err);
+            }
+            prune_finished_locked(&mut st, &plugin_id);
+            plugin_id
+        };
+        self.state_store.notify_plugin_changed(&pid);
+    }
+
+    /// Lists tasks for `plugin_id` (most recent first).
+    pub fn list_for_plugin(&self, plugin_id: &str) -> Vec<PluginTaskSummary> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(order) = st.order_by_plugin.get(plugin_id) else {
+            return Vec::new();
+        };
+        order
+            .iter()
+            .rev()
+            .filter_map(|id| st.tasks.get(id).map(|r| r.summary.clone()))
+            .collect()
+    }
+
+    /// Fetches a single task summary belonging to `plugin_id`.
+    pub fn get(&self, plugin_id: &str, task_id: &str) -> Option<PluginTaskSummary> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.tasks
+            .get(task_id)
+            .filter(|r| r.summary.plugin_id == plugin_id)
+            .map(|r| r.summary.clone())
+    }
+
+    /// Cancels a single in-flight task belonging to `plugin_id`.
+    pub fn cancel(&self, plugin_id: &str, task_id: &str) -> bool {
+        let cancelled = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rec) = st.tasks.get_mut(task_id) else {
+                return false;
+            };
+            if rec.summary.plugin_id != plugin_id {
+                return false;
+            }
+            if !matches!(
+                rec.summary.status,
+                PluginTaskStatus::Queued | PluginTaskStatus::Running
+            ) {
+                return false;
+            }
+            rec.cancel.store(true, Ordering::Release);
+            if rec.summary.status == PluginTaskStatus::Queued {
+                rec.summary.status = PluginTaskStatus::Cancelled;
+                rec.summary.finished_at_ms = Some(now_ms());
+            }
+            true
+        };
+        if cancelled {
+            self.state_store.notify_plugin_changed(plugin_id);
+        }
+        cancelled
+    }
+
+    /// Cancels all in-flight tasks for `plugin_id`.
+    pub fn cancel_plugin(&self, plugin_id: &str) -> usize {
+        let count = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut n = 0usize;
+            for rec in st.tasks.values_mut() {
+                if rec.summary.plugin_id == plugin_id
+                    && matches!(
+                        rec.summary.status,
+                        PluginTaskStatus::Queued | PluginTaskStatus::Running
+                    )
+                {
+                    rec.cancel.store(true, Ordering::Release);
+                    if rec.summary.status == PluginTaskStatus::Queued {
+                        rec.summary.status = PluginTaskStatus::Cancelled;
+                        rec.summary.finished_at_ms = Some(now_ms());
+                    }
+                    n += 1;
+                }
+            }
+            n
+        };
+        if count > 0 {
+            self.state_store.notify_plugin_changed(plugin_id);
+        }
+        count
+    }
+
+    /// Cancels all in-flight tasks across all plugins (e.g. on reload or workspace switch).
+    pub fn cancel_all(&self) -> usize {
+        let affected_plugins: Vec<String> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pids = Vec::new();
+            for rec in st.tasks.values_mut() {
+                if matches!(
+                    rec.summary.status,
+                    PluginTaskStatus::Queued | PluginTaskStatus::Running
+                ) {
+                    rec.cancel.store(true, Ordering::Release);
+                    if rec.summary.status == PluginTaskStatus::Queued {
+                        rec.summary.status = PluginTaskStatus::Cancelled;
+                        rec.summary.finished_at_ms = Some(now_ms());
+                    }
+                    if !pids.contains(&rec.summary.plugin_id) {
+                        pids.push(rec.summary.plugin_id.clone());
+                    }
+                }
+            }
+            pids
+        };
+        let n = affected_plugins.len();
+        for pid in affected_plugins {
+            self.state_store.notify_plugin_changed(&pid);
+        }
+        n
+    }
+
+    /// Removes finished (`Done`/`Error`/`Cancelled`) tasks for `plugin_id`.
+    pub fn clear_finished(&self, plugin_id: &str) -> usize {
+        let removed = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let TaskManagerState {
+                tasks,
+                order_by_plugin,
+                ..
+            } = &mut *st;
+            let Some(order) = order_by_plugin.get_mut(plugin_id) else {
+                return 0;
+            };
+            let mut keep = VecDeque::new();
+            let mut to_remove = Vec::new();
+            while let Some(id) = order.pop_front() {
+                let is_inflight = tasks.get(&id).is_some_and(|r| {
+                    matches!(
+                        r.summary.status,
+                        PluginTaskStatus::Queued | PluginTaskStatus::Running
+                    )
+                });
+                if is_inflight {
+                    keep.push_back(id);
+                } else {
+                    to_remove.push(id);
+                }
+            }
+            *order = keep;
+            let count = to_remove.len();
+            for id in to_remove {
+                tasks.remove(&id);
+            }
+            count
+        };
+        if removed > 0 {
+            self.state_store.notify_plugin_changed(plugin_id);
+        }
+        removed
+    }
+}
+
+impl Drop for PluginTaskManager {
+    fn drop(&mut self) {
+        let _ = self.cancel_all();
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut workers) = self.workers.lock() {
+            for handle in workers.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn prune_finished_locked(st: &mut TaskManagerState, plugin_id: &str) {
+    let Some(order) = st.order_by_plugin.get_mut(plugin_id) else {
+        return;
+    };
+    let finished_ids: Vec<String> = order
+        .iter()
+        .filter(|id| {
+            st.tasks.get(*id).is_some_and(|r| {
+                !matches!(
+                    r.summary.status,
+                    PluginTaskStatus::Queued | PluginTaskStatus::Running
+                )
+            })
+        })
+        .cloned()
+        .collect();
+    if finished_ids.len() <= MAX_FINISHED_TASKS_PER_PLUGIN {
+        return;
+    }
+    let excess = finished_ids.len() - MAX_FINISHED_TASKS_PER_PLUGIN;
+    let drop_set: Vec<String> = finished_ids.into_iter().take(excess).collect();
+    order.retain(|id| !drop_set.contains(id));
+    for id in drop_set {
+        st.tasks.remove(&id);
+    }
+}
+
+fn task_worker_loop(
+    rx: Receiver<QueuedTask>,
+    mgr: Arc<PluginTaskManager>,
+    lookup: PluginLookup,
+    log_sink: LogSink,
+    state_store: PluginStateStore,
+) {
+    let mut vm: Option<WorkerVm> = None;
+
+    while let Ok(task) = rx.recv() {
+        if task.cancel.load(Ordering::Acquire) {
+            mgr.mark_finished(&task.id, PluginTaskStatus::Cancelled, None, None);
+            continue;
+        }
+        let Some((generation, compiled)) = lookup(&task.plugin_id) else {
+            mgr.mark_finished(
+                &task.id,
+                PluginTaskStatus::Error,
+                None,
+                Some(format!("plugin '{}' is no longer loaded", task.plugin_id)),
+            );
+            continue;
+        };
+        if !compiled.has_task_hook {
+            mgr.mark_finished(
+                &task.id,
+                PluginTaskStatus::Error,
+                None,
+                Some("plugin does not export onTask(name, payload, task)".to_owned()),
+            );
+            continue;
+        }
+        if vm.is_none() {
+            match WorkerVm::new(Arc::clone(&log_sink), state_store.clone()) {
+                Ok(created) => vm = Some(created),
+                Err(err) => {
+                    mgr.mark_finished(
+                        &task.id,
+                        PluginTaskStatus::Error,
+                        None,
+                        Some(err.to_string()),
+                    );
+                    continue;
+                }
+            }
+        }
+        mgr.mark_running(&task.id);
+        let mgr_prog = Arc::clone(&mgr);
+        let tid_prog = task.id.clone();
+        let progress_cb = Arc::new(move |done: u64, total: u64, msg: String| {
+            mgr_prog.update_progress(&tid_prog, done, total, msg);
+        });
+
+        let active_vm = vm.as_mut().expect("vm initialized");
+        let res = active_vm.invoke_task(
+            generation,
+            &compiled,
+            &task.id,
+            &task.name,
+            &task.title,
+            &task.payload,
+            task.timeout_ms,
+            Arc::clone(&task.cancel),
+            progress_cb,
+            &log_sink,
+            &state_store,
+        );
+
+        let reset_vm = matches!(
+            &res,
+            Err(PluginError::Runtime(msg))
+                if msg.to_ascii_lowercase().contains("out of memory")
+                    || msg.to_ascii_lowercase().contains("stack overflow")
+        );
+
+        if task.cancel.load(Ordering::Acquire) {
+            mgr.mark_finished(&task.id, PluginTaskStatus::Cancelled, None, None);
+        } else {
+            match res {
+                Ok(val) => mgr.mark_finished(&task.id, PluginTaskStatus::Done, val, None),
+                Err(err) => {
+                    let msg = err.to_string();
+                    log_sink(
+                        &task.plugin_id,
+                        PluginLogLevel::Error,
+                        format!("onTask({}) error: {msg}", task.name),
+                    );
+                    mgr.mark_finished(&task.id, PluginTaskStatus::Error, None, Some(msg));
+                }
+            }
+        }
+
+        if reset_vm {
+            vm = None;
+        }
+    }
+}

@@ -14,6 +14,7 @@ pub mod quickjs;
 pub mod runtime;
 pub mod scope;
 pub mod sys_api;
+pub mod tasks;
 pub mod templates;
 pub mod types;
 pub mod util_api;
@@ -32,7 +33,8 @@ pub use templates::{BUILTIN_TEMPLATES, PluginTemplate};
 pub use verify::{
     EventCheckSummary, HookCheckSummary, PluginCheckEvent, PluginCheckHttpRequest,
     PluginCheckHttpResponse, PluginCheckLogEntry, PluginCheckOptions, PluginCheckReport,
-    PluginHooksSummary, PluginManifestSummary, RenderCheckSummary, check_plugin_source,
+    PluginHooksSummary, PluginManifestSummary, RenderCheckSummary, TaskCheckSummary,
+    check_plugin_source,
 };
 pub use types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionPlacement,
@@ -42,7 +44,7 @@ pub use types::{
     MAX_PLUGIN_UI_MENU_DEPTH, MAX_PLUGIN_UI_NODES, NewRepeaterSpec, OpenDatabaseSpec,
     OpenFileSpec, OpenHistorySpec, OpenPluginSpec, PLUGIN_BUNDLE_ENTRY_FILES, PluginActionSpec,
     PluginEventOutcome, PluginInfo, PluginLogEntry, PluginLogLevel, PluginManifest, PluginOrigin,
-    PluginStatus, PluginUiBoxDirection, PluginUiButtonVariant, PluginUiContext, PluginUiHttpMode,
+    PluginStatus, PluginTaskStatus, PluginTaskSummary, PluginUiBoxDirection, PluginUiButtonVariant, PluginUiContext, PluginUiHttpMode,
     PluginUiItemContext, PluginUiJustify, PluginUiKvItem, PluginUiMenuItem, PluginUiNode,
     PluginUiOption, PluginUiPage, PluginUiPageLayout, PluginUiRequestRef, PluginUiResponseRef,
     PluginUiRowAction, PluginUiSplitDirection, PluginUiTabItem, PluginUiTableColumn,

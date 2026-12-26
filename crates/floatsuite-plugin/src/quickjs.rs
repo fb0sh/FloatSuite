@@ -81,7 +81,12 @@ impl WorkerVm {
 
         let dl_ref = Arc::clone(&deadline_ms);
         let to_ref = Arc::clone(&timed_out);
+        let active_plugin = ActivePluginTag::default();
+        let inv_ref = active_plugin.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || {
+            if inv_ref.is_cancelled() {
+                return true;
+            }
             let limit = dl_ref.load(Ordering::Relaxed);
             if limit == 0 {
                 return false;
@@ -96,7 +101,6 @@ impl WorkerVm {
         })));
 
         let context = Context::full(&runtime).map_err(|e| PluginError::Runtime(e.to_string()))?;
-        let active_plugin = ActivePluginTag::default();
         let tag_clone = active_plugin.clone();
         context
             .with(|ctx| install_host_api(&ctx, tag_clone, log_sink, state_store))
@@ -536,6 +540,141 @@ impl WorkerVm {
             Err(err) => Err(PluginError::Runtime(err)),
         }
     }
+
+    /// Executes exported `onTask(name, payload, task)` inside a dedicated task worker VM.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn invoke_task(
+        &mut self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        task_id: &str,
+        name: &str,
+        title: &str,
+        payload: &serde_json::Value,
+        timeout_ms: u64,
+        cancel: Arc<AtomicBool>,
+        progress_cb: Arc<dyn Fn(u64, u64, String) + Send + Sync>,
+        log_sink: &LogSink,
+        state_store: &PluginStateStore,
+    ) -> Result<Option<serde_json::Value>, PluginError> {
+        self.sync_generation(generation, log_sink, state_store)?;
+        self.ensure_module_loaded(plugin)?;
+        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+            return Err(PluginError::NotFound(plugin.manifest.id.clone()));
+        };
+
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Task,
+            timeout_ms,
+            Some(Arc::clone(&cancel)),
+        );
+        self.arm_timeout(timeout_ms);
+        let pid_for_log = plugin.manifest.id.clone();
+        let log_sink_c = Arc::clone(log_sink);
+        let cancel_js = Arc::clone(&cancel);
+        let res = self.context.with(|ctx| {
+            let ns = ns_handle
+                .clone()
+                .restore(&ctx)
+                .map_err(|e| e.to_string())?;
+            let func: Function = ns
+                .get("onTask")
+                .catch(&ctx)
+                .map_err(|e| format_caught(&e))?;
+            let js_payload = serde_json::to_string(payload)
+                .map_err(|e| e.to_string())
+                .and_then(|s| {
+                    ctx.json_parse(s)
+                        .catch(&ctx)
+                        .map_err(|e| format_caught(&e))
+                })?;
+
+            let task_obj = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
+            task_obj.set("id", task_id).map_err(|e| e.to_string())?;
+            task_obj.set("name", name).map_err(|e| e.to_string())?;
+            task_obj.set("title", title).map_err(|e| e.to_string())?;
+            {
+                let prog = Arc::clone(&progress_cb);
+                task_obj
+                    .set(
+                        "progress",
+                        Function::new(
+                            ctx.clone(),
+                            move |done: f64, total: f64, msg: rquickjs::function::Opt<String>| {
+                                let d = if done.is_finite() && done >= 0.0 {
+                                    done as u64
+                                } else {
+                                    0
+                                };
+                                let t = if total.is_finite() && total >= 0.0 {
+                                    total as u64
+                                } else {
+                                    0
+                                };
+                                prog(d, t, msg.0.unwrap_or_default());
+                            },
+                        )
+                        .map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            {
+                let c = Arc::clone(&cancel_js);
+                task_obj
+                    .set(
+                        "isCancelled",
+                        Function::new(ctx.clone(), move || -> bool { c.load(Ordering::Acquire) })
+                            .map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            {
+                let sink = Arc::clone(&log_sink_c);
+                let pid = pid_for_log.clone();
+                task_obj
+                    .set(
+                        "log",
+                        Function::new(ctx.clone(), move |msg: String| {
+                            sink(&pid, PluginLogLevel::Info, msg);
+                        })
+                        .map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let ret: Value = func
+                .call((name.to_owned(), js_payload, task_obj))
+                .catch(&ctx)
+                .map_err(|e| format_caught(&e))?;
+            if ret.is_undefined() || ret.is_null() {
+                return Ok::<Option<serde_json::Value>, String>(None);
+            }
+            let Some(json_str) = ctx
+                .json_stringify(ret)
+                .catch(&ctx)
+                .map_err(|e| format_caught(&e))?
+            else {
+                return Ok(None);
+            };
+            let text = json_str.to_string().map_err(|e| e.to_string())?;
+            let parsed: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            Ok(Some(parsed))
+        });
+        let hit_timeout = self.timed_out.load(Ordering::Acquire);
+        self.clear_timeout();
+        self.active_plugin.end();
+
+        if cancel.load(Ordering::Acquire) {
+            return Err(PluginError::Runtime("task cancelled".to_owned()));
+        }
+        match res {
+            Ok(val) => Ok(val),
+            Err(_) if hit_timeout => Err(PluginError::Timeout(timeout_ms)),
+            Err(err) => Err(PluginError::Runtime(err)),
+        }
+    }
 }
 
 fn build_js_ui_context<'js>(
@@ -575,6 +714,7 @@ fn build_js_ui_context<'js>(
         },
         "values": ui_ctx.values,
         "logs": recent_logs,
+        "tasks": ui_ctx.tasks,
         "workspace": ui_ctx.workspace_name.as_ref().map(|n| serde_json::json!({ "name": n })),
     });
     let text = serde_json::to_string(&payload)
@@ -708,14 +848,16 @@ pub(crate) fn inspect_esm_plugin(
         let has_action_hook = is_exported_function(&ns, "onAction");
         let has_render_hook = is_exported_function(&ns, "render");
         let has_event_hook = is_exported_function(&ns, "onEvent");
+        let has_task_hook = is_exported_function(&ns, "onTask");
 
-        Ok::<(PluginManifest, bool, bool, bool, bool, bool), PluginError>((
+        Ok::<(PluginManifest, bool, bool, bool, bool, bool, bool), PluginError>((
             manifest,
             has_request_hook,
             has_response_hook,
             has_action_hook,
             has_render_hook,
             has_event_hook,
+            has_task_hook,
         ))
     });
 
@@ -730,6 +872,7 @@ pub(crate) fn inspect_esm_plugin(
         has_action_hook,
         has_render_hook,
         has_event_hook,
+        has_task_hook,
     ) = inspect_res?;
     if let Some(dir) = bundle_dir.as_ref() {
         state_store.set_bundle_root(&manifest.id, Some(dir.clone()));
@@ -745,6 +888,7 @@ pub(crate) fn inspect_esm_plugin(
         has_action_hook,
         has_render_hook,
         has_event_hook,
+        has_task_hook,
     })
 }
 

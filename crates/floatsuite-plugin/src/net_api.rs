@@ -1876,10 +1876,11 @@ fn build_http_obj<'js>(
                                         }
                                     }
                                 }
+                                results[idx] = Some(resp);
                                 if triggered_stop {
                                     batch_cancel.store(true, Ordering::Release);
+                                    break;
                                 }
-                                results[idx] = Some(resp);
                             }
                             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                                 if inv.is_cancelled() {
@@ -2712,6 +2713,7 @@ mod tests {
                     {{ url: "http://127.0.0.1:{port}/item-9" }}
                 ], {{
                     concurrency: 1,
+                    delayMs: 30,
                     stopOnMatch: (r) => r.status === 200
                 }});
                 if (res2[0].ok || !res2[0].error) throw new Error("expected partial error entry");

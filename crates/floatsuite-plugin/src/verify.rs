@@ -13,14 +13,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use floatsuite_core::plugin_data::PluginDataStore;
 use serde::{Deserialize, Serialize};
 
-use crate::host_api::PluginStateStore;
+use crate::host_api::{MemoryClipboardProvider, PluginHostMode, PluginStateStore};
 use crate::quickjs::{WorkerVm, inspect_esm_plugin};
 use crate::runtime::{LogSink, PluginError};
 use crate::scope::ScopeMatcher;
+use crate::tasks::PluginTaskManager;
 use crate::types::{
     HeaderEdit, PluginInfo, PluginLogEntry, PluginLogLevel, PluginOrigin, PluginStatus,
-    PluginUiContext, PluginUiNode, PluginUiPage, RequestHookInput, RequestHookMeta, RequestPatch,
-    ResponseHookInput, ResponseHookMeta,
+    PluginTaskStatus, PluginUiContext, PluginUiNode, PluginUiPage, RequestHookInput,
+    RequestHookMeta, RequestPatch, ResponseHookInput, ResponseHookMeta,
 };
 
 /// Optional synthetic HTTP request used to dry-run `onRequest(req)` (and as request context for
@@ -98,6 +99,16 @@ pub struct PluginHooksSummary {
     pub on_action: bool,
     pub render: bool,
     pub on_event: bool,
+    pub on_task: bool,
+}
+
+/// Summary of dry-running a single background `onTask(name, payload, task)` spawned during verification.
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskCheckSummary {
+    pub ok: bool,
+    pub task_id: String,
+    pub name: String,
+    pub error: Option<String>,
 }
 
 /// Summary of validating `render(ctx)` output against `PluginUiPage`.
@@ -162,6 +173,7 @@ pub struct PluginCheckReport {
     pub request_check: Option<HookCheckSummary>,
     pub response_check: Option<HookCheckSummary>,
     pub event_check: Option<EventCheckSummary>,
+    pub task_checks: Vec<TaskCheckSummary>,
     pub logs: Vec<PluginCheckLogEntry>,
 }
 
@@ -191,7 +203,11 @@ pub fn check_plugin_source(
     });
 
     let state_store = PluginStateStore::new();
+    state_store.set_mode(PluginHostMode::DryRun);
+    state_store.set_clipboard_provider(Arc::new(MemoryClipboardProvider::default()));
     state_store.enable_sandbox_bundle_overlay();
+    let dry_tasks = PluginTaskManager::new_dry_run(state_store.clone());
+    state_store.attach_task_manager(Some(Arc::clone(&dry_tasks)));
     if let Ok(mem_ws) = PluginDataStore::open_in_memory() {
         state_store.attach_workspace_store(Some(Arc::new(mem_ws)));
     }
@@ -211,6 +227,7 @@ pub fn check_plugin_source(
         request_check: None,
         response_check: None,
         event_check: None,
+        task_checks: Vec::new(),
         logs: Vec::new(),
     };
 
@@ -253,6 +270,7 @@ pub fn check_plugin_source(
         on_action: compiled.has_action_hook,
         render: compiled.has_render_hook,
         on_event: compiled.has_event_hook,
+        on_task: compiled.has_task_hook,
     };
 
     let matcher = ScopeMatcher::from_manifest(&compiled.manifest);
@@ -297,6 +315,7 @@ pub fn check_plugin_source(
     let ui_ctx = PluginUiContext {
         workspace_name: opts.workspace_name.or_else(|| Some("workspace".to_owned())),
         values: opts.initial_values,
+        tasks: Vec::new(),
     };
 
     // 2. Empty-state render(ctx) check (always runs when render() is exported).
@@ -556,6 +575,112 @@ pub fn check_plugin_source(
                         error: Some(msg),
                     });
                 }
+            }
+        }
+    }
+
+    // 7. Synchronously dry-run any background tasks spawned via `fs.task.spawn` (capped at 8).
+    let mut ran_any_task = false;
+    let mut task_runs = 0usize;
+    while task_runs < 8
+        && let Some(req) = dry_tasks.pop_dry_run_task()
+    {
+        task_runs += 1;
+        ran_any_task = true;
+        if !compiled.has_task_hook {
+            let msg = format!(
+                "fs.task.spawn('{}') 被调用，但插件未导出 onTask(name, payload, task)",
+                req.name
+            );
+            report.ok = false;
+            report.stage_failed.get_or_insert_with(|| "onTask".to_owned());
+            report.errors.push(msg.clone());
+            report.task_checks.push(TaskCheckSummary {
+                ok: false,
+                task_id: req.id,
+                name: req.name,
+                error: Some(msg),
+            });
+            continue;
+        }
+        dry_tasks.mark_running(&req.id);
+        let dt_prog = Arc::clone(&dry_tasks);
+        let tid_prog = req.id.clone();
+        let prog_cb = Arc::new(move |done: u64, total: u64, msg: String| {
+            dt_prog.update_progress(&tid_prog, done, total, msg);
+        });
+        match vm.invoke_task(
+            1,
+            &compiled,
+            &req.id,
+            &req.name,
+            &req.title,
+            &req.payload,
+            500,
+            Arc::clone(&req.cancel),
+            prog_cb,
+            &log_sink,
+            &state_store,
+        ) {
+            Ok(val) => {
+                dry_tasks.mark_finished(&req.id, PluginTaskStatus::Done, val, None);
+                report.task_checks.push(TaskCheckSummary {
+                    ok: true,
+                    task_id: req.id,
+                    name: req.name,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                dry_tasks.mark_finished(&req.id, PluginTaskStatus::Error, None, Some(msg.clone()));
+                report.ok = false;
+                report.stage_failed.get_or_insert_with(|| "onTask".to_owned());
+                report
+                    .errors
+                    .push(format!("onTask('{}') 执行失败: {msg}", req.name));
+                report.task_checks.push(TaskCheckSummary {
+                    ok: false,
+                    task_id: req.id,
+                    name: req.name,
+                    error: Some(msg),
+                });
+            }
+        }
+    }
+
+    if ran_any_task && compiled.has_render_hook {
+        let mut post_task_ctx = ui_ctx.clone();
+        post_task_ctx.tasks = dry_tasks.list_for_plugin(&compiled.manifest.id);
+        let snap_logs = snapshot_logs(&captured_logs);
+        match vm.invoke_render(
+            1,
+            &compiled,
+            &info,
+            &snap_logs,
+            &post_task_ctx,
+            &log_sink,
+            &state_store,
+        ) {
+            Ok(page) => {
+                report.post_hook_render_check = Some(summarize_page(&page));
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                report.ok = false;
+                report.stage_failed.get_or_insert_with(|| "render".to_owned());
+                report
+                    .errors
+                    .push(format!("render(ctx) 在后台任务完成后渲染失败: {msg}"));
+                report.post_hook_render_check = Some(RenderCheckSummary {
+                    ok: false,
+                    title: None,
+                    subtitle: None,
+                    node_count: 0,
+                    table_count: 0,
+                    table_row_counts: Vec::new(),
+                    error: Some(msg),
+                });
             }
         }
     }
@@ -1182,5 +1307,72 @@ export function onEvent(id) {
         );
         // Sandbox overlay must NEVER write cache.txt to real disk!
         assert!(!bundle.join("cache.txt").exists());
+    }
+
+    #[test]
+    fn check_plugin_dry_runs_spawned_on_task_and_isolates_network_exec_and_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bundle = dir.path().join("active.plugin");
+        std::fs::create_dir_all(&bundle).expect("mkdir");
+        let entry = bundle.join("index.js");
+        let report_file = dir.path().join("should-not-exist.txt");
+        let src = format!(
+            r#"
+export const manifest = {{
+  id: "active-dry",
+  name: "Active Dry",
+  version: "1.0.0",
+  scopes: ["*"]
+}};
+export function onEvent(id, payload) {{
+  if (id === "scan") {{
+    const t = fs.task.spawn("probe", {{ host: "127.0.0.1" }}, {{ dedupeKey: "probe-1" }});
+    return {{ notify: t.id }};
+  }}
+}}
+export function onTask(name, payload, task) {{
+  task.progress(1, 2, "probing");
+  const r = fs.http.get("http://127.0.0.1:1/never-sent");
+  const sh = fs.exec("nonexistent_cmd_999", ["x"]);
+  fs.file.writeText({report_path:?}, "virtual:" + r.status + ":" + sh.code);
+  fs.state.set("last", fs.file.readText({report_path:?}));
+  task.progress(2, 2, "done");
+  return {{ status: r.status }};
+}}
+export function render(ctx) {{
+  return {{
+    title: "Active Dry",
+    subtitle: "tasks=" + ctx.tasks.length + " last=" + (fs.state.get("last") || ""),
+    body: [{{ type: "text", text: "ok" }}]
+  }};
+}}
+"#,
+            report_path = report_file.display().to_string()
+        );
+        std::fs::write(&entry, &src).expect("write index.js");
+
+        let report = check_plugin_source(
+            entry,
+            src,
+            PluginCheckOptions {
+                test_event: Some(PluginCheckEvent {
+                    event_id: "scan".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(report.ok, "expected ok dry-run report, got: {report:?}");
+        assert!(report.hooks.on_task);
+        assert_eq!(report.task_checks.len(), 1);
+        assert!(report.task_checks[0].ok);
+        assert_eq!(
+            report
+                .post_hook_render_check
+                .as_ref()
+                .and_then(|r| r.subtitle.as_deref()),
+            Some("tasks=1 last=virtual:200:0")
+        );
+        assert!(!report_file.exists(), "DryRun must never write real files on disk");
     }
 }

@@ -45,6 +45,7 @@ pub struct CompiledPlugin {
     pub has_action_hook: bool,
     pub has_render_hook: bool,
     pub has_event_hook: bool,
+    pub has_task_hook: bool,
 }
 
 /// Callback sink invoked when a plugin calls `fs.log.{info,warn,error}`.

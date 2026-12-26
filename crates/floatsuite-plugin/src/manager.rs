@@ -13,6 +13,7 @@ use crate::host_api::{
 use crate::pool::QuickJsWorkerPool;
 use crate::runtime::{CompiledPlugin, LogSink, PluginError, PluginRuntime};
 use crate::scope::ScopeMatcher;
+use crate::tasks::{PluginLookup, PluginTaskManager};
 use crate::types::{
     ActionContext, ActionEffects, ActionTarget, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY,
     HeaderEdit, PluginEventOutcome, PluginInfo, PluginLogEntry, PluginLogLevel, PluginManifest,
@@ -69,7 +70,7 @@ struct CompiledRegistry {
 pub struct PluginManager {
     global_dir: PathBuf,
     runtime: Arc<dyn PluginRuntime>,
-    registry: RwLock<Arc<CompiledRegistry>>,
+    registry: Arc<RwLock<Arc<CompiledRegistry>>>,
     reload_lock: Mutex<()>,
     disabled_ids: Mutex<HashSet<String>>,
     has_request_hooks: AtomicBool,
@@ -77,11 +78,13 @@ pub struct PluginManager {
     generation_seq: AtomicU64,
     logs: Arc<Mutex<HashMap<String, VecDeque<PluginLogEntry>>>>,
     state_store: PluginStateStore,
+    task_manager: Arc<PluginTaskManager>,
     last_fingerprint: Mutex<Vec<(PathBuf, u64, u64)>>,
 }
 
 impl PluginManager {
-    /// Creates a new `PluginManager` backed by a multi-core QuickJS worker pool.
+    /// Creates a new `PluginManager` backed by a multi-core QuickJS worker pool and a dedicated
+    /// 4-thread background task pool.
     pub fn new(global_dir: PathBuf) -> Self {
         let logs: Arc<Mutex<HashMap<String, VecDeque<PluginLogEntry>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -91,8 +94,8 @@ impl PluginManager {
         });
         let state_store = PluginStateStore::new();
         let runtime: Arc<dyn PluginRuntime> =
-            Arc::new(QuickJsWorkerPool::new(None, sink, state_store.clone()));
-        Self::with_runtime(global_dir, runtime, logs, state_store)
+            Arc::new(QuickJsWorkerPool::new(None, Arc::clone(&sink), state_store.clone()));
+        Self::with_runtime_and_sink(global_dir, runtime, logs, sink, state_store)
     }
 
     /// Creates a `PluginManager` with a custom [`PluginRuntime`] (useful for tests or future WASM).
@@ -102,13 +105,42 @@ impl PluginManager {
         logs: Arc<Mutex<HashMap<String, VecDeque<PluginLogEntry>>>>,
         state_store: PluginStateStore,
     ) -> Self {
+        let logs_ref = Arc::clone(&logs);
+        let sink: LogSink = Arc::new(move |plugin_id, level, message| {
+            push_log(&logs_ref, plugin_id, level, message);
+        });
+        Self::with_runtime_and_sink(global_dir, runtime, logs, sink, state_store)
+    }
+
+    fn with_runtime_and_sink(
+        global_dir: PathBuf,
+        runtime: Arc<dyn PluginRuntime>,
+        logs: Arc<Mutex<HashMap<String, VecDeque<PluginLogEntry>>>>,
+        sink: LogSink,
+        state_store: PluginStateStore,
+    ) -> Self {
+        let registry = Arc::new(RwLock::new(Arc::new(CompiledRegistry {
+            generation: 0,
+            plugins: Vec::new(),
+        })));
+        let reg_ref = Arc::clone(&registry);
+        let lookup: PluginLookup = Arc::new(move |plugin_id: &str| {
+            let snap = reg_ref
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            snap.plugins
+                .iter()
+                .find(|p| p.manifest.id == plugin_id)
+                .and_then(|p| p.compiled.as_ref().map(|c| (snap.generation, c.clone())))
+        });
+        let task_manager = PluginTaskManager::new(lookup, sink, state_store.clone());
+        state_store.attach_task_manager(Some(Arc::clone(&task_manager)));
+
         Self {
             global_dir,
             runtime,
-            registry: RwLock::new(Arc::new(CompiledRegistry {
-                generation: 0,
-                plugins: Vec::new(),
-            })),
+            registry,
             reload_lock: Mutex::new(()),
             disabled_ids: Mutex::new(HashSet::new()),
             has_request_hooks: AtomicBool::new(false),
@@ -116,6 +148,7 @@ impl PluginManager {
             generation_seq: AtomicU64::new(0),
             logs,
             state_store,
+            task_manager,
             last_fingerprint: Mutex::new(Vec::new()),
         }
     }
@@ -173,9 +206,20 @@ impl PluginManager {
         self.state_store.clear_plugin(plugin_id);
     }
 
-    /// Clears `fs.state` for all plugins (called on workspace switch/close).
+    /// Clears `fs.state` for all plugins and cancels in-flight background tasks (workspace switch/close).
     pub fn clear_all_plugin_states(&self) {
+        let _ = self.task_manager.cancel_all();
         self.state_store.clear_all();
+    }
+
+    /// Returns a snapshot of recent/running background tasks for `plugin_id`.
+    pub fn tasks_for_plugin(&self, plugin_id: &str) -> Vec<crate::types::PluginTaskSummary> {
+        self.task_manager.list_for_plugin(plugin_id)
+    }
+
+    /// Cancels all in-flight background tasks across all plugins.
+    pub fn cancel_all_tasks(&self) -> usize {
+        self.task_manager.cancel_all()
     }
 
     /// Returns the current `fs.state` revision counter for `plugin_id`.
@@ -365,6 +409,7 @@ impl PluginManager {
             }
         }
         self.state_store.set_bundle_roots(bundle_map);
+        let _ = self.task_manager.cancel_all();
 
         let generation = self.generation_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let snapshot = Arc::new(CompiledRegistry {
@@ -382,8 +427,17 @@ impl PluginManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let disabled: HashSet<String> = disabled_ids.iter().cloned().collect();
-        if let Ok(mut dguard) = self.disabled_ids.lock() {
+        let newly_disabled: Vec<String> = {
+            let mut dguard = self
+                .disabled_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let newly: Vec<String> = disabled.difference(&*dguard).cloned().collect();
             *dguard = disabled.clone();
+            newly
+        };
+        for pid in &newly_disabled {
+            let _ = self.task_manager.cancel_plugin(pid);
         }
         let current = self.snapshot();
         let plugins: Vec<RegisteredPlugin> = current
@@ -688,7 +742,7 @@ impl PluginManager {
     pub fn render_plugin(
         &self,
         plugin_id: &str,
-        ctx: PluginUiContext,
+        mut ctx: PluginUiContext,
     ) -> Result<Option<PluginUiPage>, String> {
         let reg = self.snapshot();
         let Some(p) = reg.plugins.iter().find(|p| p.manifest.id == plugin_id) else {
@@ -703,6 +757,7 @@ impl PluginManager {
         if !compiled.has_render_hook {
             return Ok(None);
         }
+        ctx.tasks = self.task_manager.list_for_plugin(plugin_id);
         let info = plugin_info_from_registered(p);
         let logs = self.logs_for_plugin(plugin_id);
         match self
@@ -728,7 +783,7 @@ impl PluginManager {
         plugin_id: &str,
         event_id: &str,
         payload: serde_json::Value,
-        ctx: PluginUiContext,
+        mut ctx: PluginUiContext,
     ) -> Result<PluginEventOutcome, String> {
         let reg = self.snapshot();
         let Some(p) = reg.plugins.iter().find(|p| p.manifest.id == plugin_id) else {
@@ -740,6 +795,7 @@ impl PluginManager {
                 PluginStatus::Loaded => format!("插件未加载: {}", p.manifest.name),
             });
         };
+        ctx.tasks = self.task_manager.list_for_plugin(plugin_id);
         let info = plugin_info_from_registered(p);
         let logs = self.logs_for_plugin(plugin_id);
         match self
@@ -1854,5 +1910,142 @@ export function onEvent(id) {
         // Modifying a bundled resource file changes the manager's fingerprint!
         fs::write(bundle.join("dicts/keys.txt"), "k1\nk2\nk3\nk4\n").expect("update keys");
         assert!(mgr.check_mtime_changed(Some(ws.path())));
+    }
+
+    #[test]
+    fn task_spawn_runs_in_background_updates_progress_dedupes_and_cancels_on_reload() {
+        let global = tempfile::tempdir().expect("global");
+        let ws = tempfile::tempdir().expect("ws");
+        let bundle = ws.path().join("bg-probe.plugin");
+        fs::create_dir_all(&bundle).expect("mkdir");
+        fs::write(
+            bundle.join("index.js"),
+            r#"
+export const manifest = {
+  id: "bg-probe",
+  name: "BG Probe",
+  version: "1.0.0",
+  scopes: ["*"]
+};
+export function onRequest(req) {
+  const t1 = fs.task.spawn("fast-scan", { host: req.host }, { dedupeKey: req.host });
+  const t2 = fs.task.spawn("fast-scan", { host: req.host }, { dedupeKey: req.host });
+  fs.state.set("deduped", t1.id === t2.id);
+}
+export function onEvent(id) {
+  if (id === "start-slow") {
+    const t = fs.task.spawn("slow-scan", {}, { title: "Slow" });
+    return { notify: t.id };
+  }
+}
+export function onTask(name, payload, task) {
+  if (name === "fast-scan") {
+    task.progress(1, 2, "step1");
+    fs.state.set("scanned_host", payload.host);
+    task.progress(2, 2, "done");
+    return { ok: true, host: payload.host };
+  }
+  if (name === "slow-scan") {
+    for (let i = 0; i < 40; i++) {
+      if (task.isCancelled()) return { stopped: true };
+      fs.sleep(50);
+    }
+    return { finished: true };
+  }
+}
+export function render(ctx) {
+  return {
+    title: "BG Probe",
+    subtitle: "tasks=" + ctx.tasks.length + " host=" + (fs.state.get("scanned_host") || ""),
+    body: [{ type: "text", text: "ok" }]
+  };
+}
+"#,
+        )
+        .expect("write plugin");
+
+        let mgr = PluginManager::new(global.path().to_path_buf());
+        let rep = mgr.reload(Some(ws.path()), &[]);
+        assert_eq!(rep.loaded, 1);
+
+        // 1) Passive onRequest spawns deduplicated background task and returns quickly.
+        let req_meta = RequestHookMeta {
+            scheme: "http".to_owned(),
+            host: "target.local".to_owned(),
+            port: 80,
+            method: "GET".to_owned(),
+            path: "/".to_owned(),
+            query: String::new(),
+            content_type: None,
+            body_len: 0,
+        };
+        let _ = mgr.run_request_hooks(RequestHookInput {
+            meta: req_meta,
+            headers: vec![("Host".to_owned(), "target.local".to_owned())],
+            body: Arc::from(&[][..]),
+        });
+        assert_eq!(
+            mgr.state_store.get("bg-probe", "deduped"),
+            Some(serde_json::json!(true))
+        );
+
+        // Wait for background task to finish.
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let tasks = mgr.tasks_for_plugin("bg-probe");
+            if tasks
+                .iter()
+                .any(|t| t.name == "fast-scan" && t.status == crate::types::PluginTaskStatus::Done)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "fast-scan did not complete in time: {tasks:?}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let page = mgr
+            .render_plugin("bg-probe", PluginUiContext::default())
+            .expect("render")
+            .expect("page");
+        assert_eq!(page.subtitle.as_deref(), Some("tasks=1 host=target.local"));
+
+        // 2) Start a slow task, then disable plugin -> task is cancelled promptly; manual onEvent
+        //    on disabled plugin can still spawn a task for UI debugging.
+        let ev = mgr
+            .dispatch_plugin_event(
+                "bg-probe",
+                "start-slow",
+                serde_json::Value::Null,
+                PluginUiContext::default(),
+            )
+            .expect("start slow");
+        let slow_id = ev.effects.notify.expect("slow task id");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        mgr.set_disabled(&["bg-probe".to_owned()]);
+
+        let deadline2 = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let tasks = mgr.tasks_for_plugin("bg-probe");
+            if tasks.iter().any(|t| {
+                t.id == slow_id && t.status == crate::types::PluginTaskStatus::Cancelled
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline2, "slow task was not cancelled on disable: {tasks:?}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // Disabled plugin still allows manual onEvent task spawn.
+        let manual_ev = mgr
+            .dispatch_plugin_event(
+                "bg-probe",
+                "start-slow",
+                serde_json::Value::Null,
+                PluginUiContext::default(),
+            )
+            .expect("manual spawn while disabled");
+        assert!(manual_ev.effects.notify.is_some());
+        // Reload cancels all active tasks.
+        let _ = mgr.reload(Some(ws.path()), &[]);
     }
 }

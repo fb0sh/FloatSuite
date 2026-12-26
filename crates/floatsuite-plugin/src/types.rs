@@ -1233,11 +1233,43 @@ fn validate_node(node: &PluginUiNode, depth: usize, count: &mut usize) -> Result
     Ok(())
 }
 
+/// Lifecycle status of a background plugin task spawned via `fs.task.spawn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginTaskStatus {
+    Queued,
+    Running,
+    Done,
+    Error,
+    Cancelled,
+}
+
+/// Snapshot of a background plugin task exposed via `fs.task.list()` and `render(ctx).tasks`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginTaskSummary {
+    pub id: String,
+    pub plugin_id: String,
+    pub name: String,
+    pub title: String,
+    pub status: PluginTaskStatus,
+    pub progress: u64,
+    pub total: u64,
+    pub message: String,
+    pub created_at_ms: i64,
+    pub started_at_ms: Option<i64>,
+    pub finished_at_ms: Option<i64>,
+    pub error: Option<String>,
+    pub result: Option<serde_json::Value>,
+}
+
 /// Context passed into `render(ctx)` and `onEvent(eventId, payload, ctx)`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PluginUiContext {
     pub workspace_name: Option<String>,
     pub values: std::collections::HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub tasks: Vec<PluginTaskSummary>,
 }
 
 /// Outcome returned from executing a plugin UI event (`onEvent`) plus the freshly rendered page.

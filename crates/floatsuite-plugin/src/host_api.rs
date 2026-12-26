@@ -190,6 +190,7 @@ pub struct PluginStateStore {
     host_event_sink: Arc<RwLock<Option<HostEventSink>>>,
     clipboard: Arc<RwLock<Arc<dyn ClipboardProvider>>>,
     dry_run_file_overlay: Arc<RwLock<DryRunFileOverlay>>,
+    task_manager: Arc<RwLock<Option<Arc<crate::tasks::PluginTaskManager>>>>,
 }
 
 impl Default for PluginStateStore {
@@ -209,6 +210,7 @@ impl Default for PluginStateStore {
             host_event_sink: Arc::new(RwLock::new(None)),
             clipboard: Arc::new(RwLock::new(Arc::new(MemoryClipboardProvider::default()))),
             dry_run_file_overlay: Arc::new(RwLock::new(HashMap::new())),
+            task_manager: Arc::new(RwLock::new(None)),
         }
     }
 }
@@ -312,6 +314,20 @@ impl PluginStateStore {
 
     pub(crate) fn notify_plugin_changed(&self, plugin_id: &str) {
         self.bump_revision_and_notify(plugin_id);
+    }
+
+    pub fn attach_task_manager(&self, mgr: Option<Arc<crate::tasks::PluginTaskManager>>) {
+        *self
+            .task_manager
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = mgr;
+    }
+
+    pub fn task_manager(&self) -> Option<Arc<crate::tasks::PluginTaskManager>> {
+        self.task_manager
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn set_change_sink(&self, sink: Option<StateChangeSink>) {
@@ -1355,6 +1371,10 @@ pub(crate) fn install_host_api<'js>(
         "terminal",
         build_terminal_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
+    fs_obj.set(
+        "task",
+        build_task_obj(ctx, active_plugin.clone(), state_store.clone())?,
+    )?;
     {
         let inv = active_plugin.clone();
         let st = state_store.clone();
@@ -1884,6 +1904,177 @@ fn build_terminal_obj<'js>(
         )?,
     )?;
     Ok(term)
+}
+
+fn task_summary_to_js<'js>(
+    ctx: &Ctx<'js>,
+    summary: &crate::types::PluginTaskSummary,
+) -> Result<Value<'js>> {
+    let text = serde_json::to_string(summary).map_err(|e| throw_err(ctx, e.to_string()))?;
+    ctx.json_parse(text)
+}
+
+fn build_task_obj<'js>(
+    ctx: &Ctx<'js>,
+    inv: ActiveInvocationContext,
+    state: PluginStateStore,
+) -> Result<Object<'js>> {
+    let task = Object::new(ctx.clone())?;
+
+    // fs.task.spawn(name, payload?, opts?)
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        task.set(
+            "spawn",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      name: String,
+                      payload_val: Opt<Value<'js>>,
+                      opts_val: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    inv.ensure_not_render("fs.task.spawn")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let Some(mgr) = state.task_manager() else {
+                        return Err(throw_err(&ctx, "fs.task manager is unavailable"));
+                    };
+                    let payload = match payload_val.0 {
+                        Some(v) if !v.is_undefined() && !v.is_null() => {
+                            let s = ctx
+                                .json_stringify(v)?
+                                .ok_or_else(|| throw_err(&ctx, "fs.task.spawn payload must be JSON-serializable"))?
+                                .to_string()?;
+                            serde_json::from_str(&s)
+                                .map_err(|e| throw_err(&ctx, e.to_string()))?
+                        }
+                        _ => serde_json::Value::Null,
+                    };
+                    let mut title = None;
+                    let mut timeout_ms = None;
+                    let mut dedupe_key = None;
+                    if let Some(ov) = opts_val.0
+                        && let Some(obj) = ov.as_object()
+                    {
+                        if let Ok(v) = obj.get::<_, Value>("title")
+                            && let Some(s) = v.as_string()
+                        {
+                            title = Some(s.to_string()?);
+                        }
+                        if let Ok(v) = obj.get::<_, Value>("timeoutMs") {
+                            if let Some(i) = v.as_int()
+                                && i > 0
+                            {
+                                timeout_ms = Some(i as u64);
+                            } else if let Some(f) = v.as_float()
+                                && f.is_finite()
+                                && f > 0.0
+                            {
+                                timeout_ms = Some(f as u64);
+                            }
+                        }
+                        if let Ok(v) = obj.get::<_, Value>("dedupeKey")
+                            && let Some(s) = v.as_string()
+                        {
+                            dedupe_key = Some(s.to_string()?);
+                        }
+                    }
+                    let summary = mgr
+                        .spawn(&inv.get(), name, payload, title, timeout_ms, dedupe_key)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    task_summary_to_js(&ctx, &summary)
+                },
+            )?,
+        )?;
+    }
+
+    // fs.task.list()
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        task.set(
+            "list",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
+                let items = state
+                    .task_manager()
+                    .map(|m| m.list_for_plugin(&inv.get()))
+                    .unwrap_or_default();
+                let text = serde_json::to_string(&items)
+                    .map_err(|e| throw_err(&ctx, e.to_string()))?;
+                ctx.json_parse(text)
+            })?,
+        )?;
+    }
+
+    // fs.task.get(id)
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        task.set(
+            "get",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> Result<Value<'js>> {
+                let Some(mgr) = state.task_manager() else {
+                    return Ok(Value::new_null(ctx));
+                };
+                match mgr.get(&inv.get(), &id) {
+                    Some(summary) => task_summary_to_js(&ctx, &summary),
+                    None => Ok(Value::new_null(ctx)),
+                }
+            })?,
+        )?;
+    }
+
+    // fs.task.cancel(id)
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        task.set(
+            "cancel",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> Result<bool> {
+                inv.ensure_not_render("fs.task.cancel")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                Ok(state
+                    .task_manager()
+                    .is_some_and(|m| m.cancel(&inv.get(), &id)))
+            })?,
+        )?;
+    }
+
+    // fs.task.cancelAll()
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        task.set(
+            "cancelAll",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<i32> {
+                inv.ensure_not_render("fs.task.cancelAll")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                Ok(state
+                    .task_manager()
+                    .map(|m| m.cancel_plugin(&inv.get()) as i32)
+                    .unwrap_or(0))
+            })?,
+        )?;
+    }
+
+    // fs.task.clearFinished()
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        task.set(
+            "clearFinished",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<i32> {
+                inv.ensure_not_render("fs.task.clearFinished")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                Ok(state
+                    .task_manager()
+                    .map(|m| m.clear_finished(&inv.get()) as i32)
+                    .unwrap_or(0))
+            })?,
+        )?;
+    }
+
+    Ok(task)
 }
 
 fn build_bundle_obj<'js>(
