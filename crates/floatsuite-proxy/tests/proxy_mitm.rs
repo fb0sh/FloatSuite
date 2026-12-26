@@ -44,6 +44,7 @@ async fn setup_proxy() -> TestEnv {
             listen_addr: "127.0.0.1:0".to_string(),
             strict_upstream_tls: false,
             plugin_hook: None,
+            rules: Default::default(),
         },
         ca,
         Arc::clone(&store),
@@ -403,6 +404,7 @@ async fn https_connect_mitm_with_dynamic_leaf_cert() {
                 listen_addr: "127.0.0.1:0".to_string(),
                 strict_upstream_tls: false,
                 plugin_hook: None,
+                rules: Default::default(),
             },
             Arc::clone(&ca),
             Arc::clone(&store),
@@ -605,6 +607,8 @@ async fn intercept_modify_forward_drop_and_auto_flush_on_disable() {
                 head_text: modified_head,
                 body: RequestBody::Utf8("modified-body".to_string()),
                 auto_content_length: true,
+                target_override: None,
+                intercept_response: false,
             },
         ));
         let r1 = c1.await.expect("c1 join");
@@ -1151,6 +1155,8 @@ async fn intercept_forward_modified_normalizes_lf_headers_with_auto_cl_disabled(
                 head_text: lf_head,
                 body: RequestBody::Utf8("hello".to_owned()),
                 auto_content_length: false,
+                target_override: None,
+                intercept_response: false,
             },
         ));
 
@@ -1687,6 +1693,8 @@ async fn edited_chunked_request_with_auto_cl_off_rechunks_cleanly() {
                 head_text: format!("{}\nX-Edited: chunked", req1.head_text),
                 body: RequestBody::Utf8("edited-chunk-payload".to_owned()),
                 auto_content_length: false,
+                target_override: None,
+                intercept_response: false,
             },
         ));
         let r1 = c1.await.expect("c1 join");
@@ -1726,6 +1734,8 @@ async fn edited_chunked_request_with_auto_cl_off_rechunks_cleanly() {
                 head_text: req2.head_text,
                 body: RequestBody::Utf8(String::new()),
                 auto_content_length: false,
+                target_override: None,
+                intercept_response: false,
             },
         ));
         let r2 = c2.await.expect("c2 join");
@@ -1907,6 +1917,7 @@ async fn plugin_on_request_rewrites_headers_path_query_body_and_can_drop() {
                 listen_addr: "127.0.0.1:0".to_string(),
                 strict_upstream_tls: false,
                 plugin_hook: Some(Arc::new(TestReqHook)),
+                rules: Default::default(),
             },
             ca,
             Arc::clone(&store),
@@ -2022,6 +2033,7 @@ async fn plugin_on_response_modifies_body_attaches_tags_and_skips_unmatched_over
                 listen_addr: "127.0.0.1:0".to_string(),
                 strict_upstream_tls: false,
                 plugin_hook: Some(Arc::new(TestRespHook)),
+                rules: Default::default(),
             },
             ca,
             Arc::clone(&store),
@@ -2152,6 +2164,7 @@ async fn plugin_internal_header_bypasses_intercept_and_hooks_and_is_stripped_ups
                 listen_addr: "127.0.0.1:0".to_string(),
                 strict_upstream_tls: false,
                 plugin_hook: Some(Arc::new(CountingHook(Arc::clone(&hook_hits)))),
+                rules: Default::default(),
             },
             ca,
             Arc::clone(&store),
@@ -2194,6 +2207,349 @@ async fn plugin_internal_header_bypasses_intercept_and_hooks_and_is_stripped_ups
         assert_eq!(rows[0].path, "/internal-probe");
 
         proxy.stop().await;
+    })
+    .await
+    .expect("timeout");
+}
+
+#[tokio::test]
+async fn burp_do_intercept_response_auto_decompresses_edits_and_recalculates_headers() {
+    use floatsuite_proxy::InterceptDirection;
+    use std::io::Write as _;
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        // Compress JSON payload with gzip like real-world HTTPS APIs.
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(br#"{"role":"user","allow":false}"#)
+            .expect("gzip write");
+        let gz_bytes = gz.finish().expect("gzip finish");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let gz_clone = gz_bytes.clone();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            let mut reader = BufReader::new(sock);
+            let _ = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("read req");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gz_clone.len()
+            );
+            reader.get_mut().write_all(head.as_bytes()).await.expect("write head");
+            reader.get_mut().write_all(&gz_clone).await.expect("write gz");
+            reader.get_mut().flush().await.expect("flush");
+        });
+
+        let env = setup_proxy().await;
+        env.proxy.intercept.set_enabled(true);
+        let mut log = EventLog::new(env.events);
+
+        let proxy_addr = env.proxy.listen_addr;
+        let client_task = tokio::spawn(async move {
+            let sock = TcpStream::connect(proxy_addr).await.expect("connect");
+            let mut client = BufReader::new(sock);
+            let req = format!(
+                "GET http://127.0.0.1:{port}/api/me HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            client.get_mut().write_all(req.as_bytes()).await.expect("write");
+            client.get_mut().flush().await.expect("flush");
+            read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("read resp")
+        });
+
+        // 1) Request arrives in Intercept queue -> choose `Do intercept -> Response to this request`!
+        let ev1 = log
+            .wait_for(|ev| matches!(ev, ProxyEvent::InterceptQueued(_)))
+            .await;
+        let req_item = match ev1 {
+            ProxyEvent::InterceptQueued(r) => r,
+            _ => unreachable!(),
+        };
+        assert_eq!(req_item.direction, InterceptDirection::Request);
+        assert!(env.proxy.intercept.decide(
+            req_item.id,
+            InterceptDecision::ForwardOriginalAndInterceptResponse,
+        ));
+
+        // 2) Response arrives in Intercept queue transparently decompressed as readable JSON!
+        let ev2 = log
+            .wait_for(|ev| {
+                matches!(
+                    ev,
+                    ProxyEvent::InterceptQueued(r) if r.direction == InterceptDirection::Response
+                )
+            })
+            .await;
+        let resp_item = match ev2 {
+            ProxyEvent::InterceptQueued(r) => r,
+            _ => unreachable!(),
+        };
+        assert_eq!(resp_item.direction, InterceptDirection::Response);
+        assert_eq!(resp_item.status_code, Some(200));
+        assert!(resp_item.body_decompressed);
+        assert_eq!(
+            resp_item.body,
+            RequestBody::Utf8(r#"{"role":"user","allow":false}"#.to_owned())
+        );
+
+        // Edit the JSON response and forward -> Content-Encoding stripped, Content-Length updated!
+        assert!(env.proxy.intercept.decide(
+            resp_item.id,
+            InterceptDecision::ForwardModified {
+                head_text: format!("{}\r\nX-Burp-Edited: yes", resp_item.head_text),
+                body: RequestBody::Utf8(r#"{"role":"admin","allow":true}"#.to_owned()),
+                auto_content_length: true,
+                target_override: None,
+                intercept_response: false,
+            },
+        ));
+
+        let resp = client_task.await.expect("client join");
+        assert_eq!(resp.status_code, 200);
+        let resp_head_str = String::from_utf8_lossy(&resp.raw_head);
+        assert!(resp_head_str.contains("X-Burp-Edited: yes"));
+        assert!(!resp_head_str.to_ascii_lowercase().contains("content-encoding"));
+        assert_eq!(resp.body, br#"{"role":"admin","allow":true}"#);
+
+        server.await.expect("server");
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("timeout");
+}
+
+#[tokio::test]
+async fn burp_upstream_http_and_socks5_host_override_match_replace_and_static_filter() {
+    use floatsuite_core::proxy_rules::{
+        HostOverrideRule, MatchReplaceRule, MatchReplaceScope, ProxyRuntimeRules,
+        UpstreamProxyKind, UpstreamProxyRule,
+    };
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        // Real target echo server
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+        let target_port = target_listener.local_addr().expect("target addr").port();
+        let target_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (sock, _) = target_listener.accept().await.expect("accept target");
+                let mut reader = BufReader::new(sock);
+                let (req, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                    .await
+                    .expect("read target")
+                    .expect("req");
+                let head_str = String::from_utf8_lossy(&req.raw_head);
+                let marker = if head_str.contains("X-MR-Injected: ok") {
+                    "mr-yes"
+                } else {
+                    "mr-no"
+                };
+                let body = format!("{}:{marker}", req.target);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nX-Strip-Me: secret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader.get_mut().write_all(resp.as_bytes()).await.expect("write");
+                reader.get_mut().flush().await.expect("flush");
+            }
+        });
+
+        // 1) Mock HTTP CONNECT upstream proxy verifying Basic auth header.
+        let http_up = TcpListener::bind("127.0.0.1:0").await.expect("bind http up");
+        let http_up_port = http_up.local_addr().expect("addr").port();
+        let http_up_task = tokio::spawn(async move {
+            let (mut sock, _) = http_up.accept().await.expect("accept http up");
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                sock.read_exact(&mut b).await.expect("read byte");
+                buf.push(b[0]);
+            }
+            let txt = String::from_utf8_lossy(&buf);
+            assert!(txt.starts_with(&format!("CONNECT 127.0.0.1:{target_port} HTTP/1.1")));
+            assert!(
+                txt.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"),
+                "expected Basic user:pass auth, got: {txt}"
+            );
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .expect("write 200");
+            let mut dst = TcpStream::connect(("127.0.0.1", target_port))
+                .await
+                .expect("dial target");
+            let _ = tokio::io::copy_bidirectional(&mut sock, &mut dst).await;
+        });
+
+        // 2) Mock SOCKS5 upstream proxy with RFC 1929 user/pass auth.
+        let socks_up = TcpListener::bind("127.0.0.1:0").await.expect("bind socks up");
+        let socks_up_port = socks_up.local_addr().expect("addr").port();
+        let socks_up_task = tokio::spawn(async move {
+            let (mut sock, _) = socks_up.accept().await.expect("accept socks");
+            let mut g = [0u8; 2];
+            sock.read_exact(&mut g).await.expect("socks greeting");
+            assert_eq!(g[0], 0x05);
+            let mut methods = vec![0u8; usize::from(g[1])];
+            sock.read_exact(&mut methods).await.expect("methods");
+            assert!(methods.contains(&0x02));
+            sock.write_all(&[0x05, 0x02]).await.expect("choose userpass");
+
+            // RFC 1929 auth
+            let mut ver_ulen = [0u8; 2];
+            sock.read_exact(&mut ver_ulen).await.expect("auth hdr");
+            let mut user = vec![0u8; usize::from(ver_ulen[1])];
+            sock.read_exact(&mut user).await.expect("user");
+            let mut plen = [0u8; 1];
+            sock.read_exact(&mut plen).await.expect("plen");
+            let mut pass = vec![0u8; usize::from(plen[0])];
+            sock.read_exact(&mut pass).await.expect("pass");
+            assert_eq!(user, b"alice");
+            assert_eq!(pass, b"secret");
+            sock.write_all(&[0x01, 0x00]).await.expect("auth ok");
+
+            // CONNECT request (DOMAINNAME 0x03 for socks.test)
+            let mut req_hdr = [0u8; 4];
+            sock.read_exact(&mut req_hdr).await.expect("req hdr");
+            assert_eq!(req_hdr[1], 0x01);
+            assert_eq!(req_hdr[3], 0x03);
+            let mut dlen = [0u8; 1];
+            sock.read_exact(&mut dlen).await.expect("dlen");
+            let mut domain = vec![0u8; usize::from(dlen[0])];
+            sock.read_exact(&mut domain).await.expect("domain");
+            assert_eq!(domain, b"socks.test");
+            let mut port_be = [0u8; 2];
+            sock.read_exact(&mut port_be).await.expect("port");
+            let p = u16::from_be_bytes(port_be);
+            assert_eq!(p, target_port);
+
+            sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .expect("socks reply");
+            let mut dst = TcpStream::connect(("127.0.0.1", target_port))
+                .await
+                .expect("dial target from socks");
+            let _ = tokio::io::copy_bidirectional(&mut sock, &mut dst).await;
+        });
+
+        let env = setup_proxy().await;
+        let rules = ProxyRuntimeRules {
+            intercept: floatsuite_core::proxy_rules::InterceptPolicy {
+                ignore_static_assets: true,
+                ..Default::default()
+            },
+            upstream_proxies: vec![
+                UpstreamProxyRule {
+                    enabled: true,
+                    destination_host: "socks.test".to_owned(),
+                    kind: UpstreamProxyKind::Socks5,
+                    proxy_host: "127.0.0.1".to_owned(),
+                    proxy_port: socks_up_port,
+                    username: "alice".to_owned(),
+                    password: "secret".to_owned(),
+                },
+                UpstreamProxyRule {
+                    enabled: true,
+                    destination_host: "direct.override.test".to_owned(),
+                    kind: UpstreamProxyKind::Direct,
+                    ..Default::default()
+                },
+                UpstreamProxyRule {
+                    enabled: true,
+                    destination_host: "127.0.0.1".to_owned(),
+                    kind: UpstreamProxyKind::Http,
+                    proxy_host: "127.0.0.1".to_owned(),
+                    proxy_port: http_up_port,
+                    username: "user".to_owned(),
+                    password: "pass".to_owned(),
+                },
+            ],
+            host_overrides: vec![HostOverrideRule {
+                enabled: true,
+                host: "direct.override.test".to_owned(),
+                ip: "127.0.0.1".to_owned(),
+            }],
+            match_replace: vec![
+                MatchReplaceRule {
+                    enabled: true,
+                    scope: MatchReplaceScope::RequestHeader,
+                    match_pattern: String::new(),
+                    replace: "X-MR-Injected: ok".to_owned(),
+                    case_sensitive: false,
+                    comment: "inject header".to_owned(),
+                },
+                MatchReplaceRule {
+                    enabled: true,
+                    scope: MatchReplaceScope::ResponseHeader,
+                    match_pattern: "X-Strip-Me:*".to_owned(),
+                    replace: String::new(),
+                    case_sensitive: false,
+                    comment: "strip header".to_owned(),
+                },
+            ],
+            ..Default::default()
+        };
+        // Live rule update without restarting the proxy!
+        env.proxy.update_rules(rules);
+
+        // Request 1: routed via HTTP CONNECT upstream proxy + Match & Replace applied.
+        let sock1 = TcpStream::connect(env.proxy.listen_addr).await.expect("c1");
+        let mut c1 = BufReader::new(sock1);
+        let req1 = format!(
+            "GET http://127.0.0.1:{target_port}/via-http HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nConnection: close\r\n\r\n"
+        );
+        c1.get_mut().write_all(req1.as_bytes()).await.expect("w1");
+        c1.get_mut().flush().await.expect("f1");
+        let r1 = read_raw_response(&mut c1, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("r1");
+        assert_eq!(r1.body, b"/via-http:mr-yes");
+        assert!(!String::from_utf8_lossy(&r1.raw_head).contains("X-Strip-Me"));
+
+        // Request 2: routed via SOCKS5 upstream proxy with RFC 1929 auth.
+        let sock2 = TcpStream::connect(env.proxy.listen_addr).await.expect("c2");
+        let mut c2 = BufReader::new(sock2);
+        let req2 = format!(
+            "GET http://socks.test:{target_port}/via-socks HTTP/1.1\r\nHost: socks.test:{target_port}\r\nConnection: close\r\n\r\n"
+        );
+        c2.get_mut().write_all(req2.as_bytes()).await.expect("w2");
+        c2.get_mut().flush().await.expect("f2");
+        let r2 = read_raw_response(&mut c2, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("r2");
+        assert_eq!(r2.body, b"/via-socks:mr-yes");
+
+        // Request 3: Direct rule + Hostname Resolution override (`direct.override.test` -> 127.0.0.1).
+        let sock3 = TcpStream::connect(env.proxy.listen_addr).await.expect("c3");
+        let mut c3 = BufReader::new(sock3);
+        let req3 = format!(
+            "GET http://direct.override.test:{target_port}/via-hosts HTTP/1.1\r\nHost: direct.override.test:{target_port}\r\nConnection: close\r\n\r\n"
+        );
+        c3.get_mut().write_all(req3.as_bytes()).await.expect("w3");
+        c3.get_mut().flush().await.expect("f3");
+        let r3 = read_raw_response(&mut c3, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("r3");
+        assert_eq!(r3.body, b"/via-hosts:mr-yes");
+
+        // Request 4: Enable Intercept, send a `.png` static asset -> auto-bypassed without stalling!
+        env.proxy.intercept.set_enabled(true);
+        let sock4 = TcpStream::connect(env.proxy.listen_addr).await.expect("c4");
+        let mut c4 = BufReader::new(sock4);
+        let req4 = format!(
+            "GET http://direct.override.test:{target_port}/logo.png HTTP/1.1\r\nHost: direct.override.test:{target_port}\r\nConnection: close\r\n\r\n"
+        );
+        c4.get_mut().write_all(req4.as_bytes()).await.expect("w4");
+        c4.get_mut().flush().await.expect("f4");
+        let r4 = read_raw_response(&mut c4, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("r4");
+        assert_eq!(r4.body, b"/logo.png:mr-yes");
+
+        http_up_task.await.expect("http up");
+        socks_up_task.await.expect("socks up");
+        target_task.await.expect("target");
+        env.proxy.stop().await;
     })
     .await
     .expect("timeout");

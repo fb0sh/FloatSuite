@@ -1737,6 +1737,7 @@ pub struct BackendBridge {
     proxy_handle: Option<ProxyHandle>,
     proxy_intercept: Option<InterceptController>,
     desired_intercept: bool,
+    desired_proxy_rules: floatsuite_core::proxy_rules::ProxyRuntimeRules,
     proxy_gen: u64,
     proxy_starting: bool,
     history_cancel: Arc<AtomicBool>,
@@ -1820,6 +1821,7 @@ impl BackendBridge {
             proxy_handle: None,
             proxy_intercept: None,
             desired_intercept: false,
+            desired_proxy_rules: floatsuite_core::proxy_rules::ProxyRuntimeRules::default(),
             proxy_gen: 0,
             proxy_starting: false,
             history_cancel: Arc::new(AtomicBool::new(false)),
@@ -2584,6 +2586,7 @@ impl BackendBridge {
             ))));
         }
 
+        self.desired_proxy_rules = cfg.rules.clone();
         self.proxy_gen = self.proxy_gen.saturating_add(1);
         let generation = self.proxy_gen;
         self.proxy_starting = true;
@@ -2638,6 +2641,15 @@ impl BackendBridge {
         self.desired_intercept = enabled;
         if let Some(ctrl) = &self.proxy_intercept {
             ctrl.set_enabled(enabled);
+        }
+    }
+
+    /// Pushes live Burp-style proxy rules (Intercept filters, Upstream Proxy, TLS Pass-Through,
+    /// Hostname Resolution, Match & Replace) to the running proxy immediately without restart.
+    pub fn update_proxy_rules(&mut self, rules: floatsuite_core::proxy_rules::ProxyRuntimeRules) {
+        self.desired_proxy_rules = rules.clone();
+        if let Some(handle) = &self.proxy_handle {
+            handle.update_rules(rules);
         }
     }
 
@@ -2855,6 +2867,7 @@ impl BackendBridge {
                     if generation == self.proxy_gen {
                         self.proxy_starting = false;
                         handle.intercept.set_enabled(self.desired_intercept);
+                        handle.update_rules(self.desired_proxy_rules.clone());
                         self.proxy_intercept = Some(handle.intercept.clone());
                         self.plugin_manager
                             .set_proxy_addr(Some(format!("http://{}", handle.listen_addr)));
@@ -3118,6 +3131,7 @@ mod tests {
                 listen_addr: "127.0.0.1:0".to_owned(),
                 strict_upstream_tls: false,
                 plugin_hook: None,
+                rules: Default::default(),
             })
             .expect("start proxy");
 
@@ -3176,6 +3190,7 @@ mod tests {
                 listen_addr: "127.0.0.1:0".to_owned(),
                 strict_upstream_tls: false,
                 plugin_hook: None,
+                rules: Default::default(),
             })
             .expect("start proxy");
         let deadline = Instant::now() + Duration::from_secs(5);

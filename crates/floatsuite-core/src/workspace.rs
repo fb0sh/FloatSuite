@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::http_file::{HttpFileDoc, serialize_http_file};
+use crate::proxy_rules::ProxyRuntimeRules;
 
 const WORKSPACE_META_DIR: &str = ".floatsuite";
 const CONFIG_DIR: &str = "config";
@@ -287,7 +288,7 @@ fn default_keymap_preset() -> String {
     "vscode".to_string()
 }
 
-/// Proxy settings persisted in `<root>/.floatsuite/config/proxy.toml`.
+/// Proxy settings persisted in `~/.floatsuite/config/proxy.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyFileConfig {
@@ -295,6 +296,8 @@ pub struct ProxyFileConfig {
     pub listen_addr: String,
     pub intercept_on_start: bool,
     pub strict_upstream_tls: bool,
+    #[serde(default)]
+    pub rules: ProxyRuntimeRules,
 }
 
 impl Default for ProxyFileConfig {
@@ -303,6 +306,7 @@ impl Default for ProxyFileConfig {
             listen_addr: default_listen_addr(),
             intercept_on_start: false,
             strict_upstream_tls: false,
+            rules: ProxyRuntimeRules::default(),
         }
     }
 }
@@ -375,6 +379,8 @@ pub struct WorkspaceConfig {
     pub listen_addr: String,
     pub intercept_on_start: bool,
     pub strict_upstream_tls: bool,
+    #[serde(default)]
+    pub proxy_rules: ProxyRuntimeRules,
     pub open_tabs: Vec<String>,
     pub disabled_plugins: Vec<String>,
     #[serde(default = "default_keymap_preset")]
@@ -399,6 +405,7 @@ impl Default for WorkspaceConfig {
             listen_addr: default_listen_addr(),
             intercept_on_start: false,
             strict_upstream_tls: false,
+            proxy_rules: ProxyRuntimeRules::default(),
             open_tabs: Vec::new(),
             disabled_plugins: Vec::new(),
             keymap_preset: default_keymap_preset(),
@@ -418,6 +425,7 @@ impl WorkspaceConfig {
             listen_addr: self.listen_addr.clone(),
             intercept_on_start: self.intercept_on_start,
             strict_upstream_tls: self.strict_upstream_tls,
+            rules: self.proxy_rules.clone(),
         }
     }
 
@@ -455,6 +463,7 @@ impl WorkspaceConfig {
             listen_addr: proxy.listen_addr,
             intercept_on_start: proxy.intercept_on_start,
             strict_upstream_tls: proxy.strict_upstream_tls,
+            proxy_rules: proxy.rules,
             open_tabs: workbench.open_tabs,
             disabled_plugins: plugins.disabled,
             keymap_preset: workbench.keymap_preset,
@@ -491,6 +500,11 @@ impl WorkspaceConfig {
             listen_addr: pick_str(&workspace.listen_addr, &global.listen_addr, &def.listen_addr),
             intercept_on_start: workspace.intercept_on_start || global.intercept_on_start,
             strict_upstream_tls: workspace.strict_upstream_tls || global.strict_upstream_tls,
+            proxy_rules: if workspace.proxy_rules == def.proxy_rules {
+                global.proxy_rules.clone()
+            } else {
+                workspace.proxy_rules.clone()
+            },
             open_tabs: workspace.open_tabs.clone(),
             disabled_plugins,
             keymap_preset: pick_str(
@@ -2818,6 +2832,7 @@ mod tests {
             listen_addr: "127.0.0.1:9090".to_owned(),
             intercept_on_start: true,
             strict_upstream_tls: false,
+            proxy_rules: ProxyRuntimeRules::default(),
             open_tabs: vec!["ignored.http".to_owned()],
             disabled_plugins: vec!["global-off".to_owned()],
             keymap_preset: "idea".to_owned(),

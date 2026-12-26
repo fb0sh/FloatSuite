@@ -1307,7 +1307,9 @@ dependencies = [
 name = "floatsuite-proxy"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "crossbeam-channel",
+ "flate2",
  "floatsuite-core",
  "rustls",
  "tempfile",

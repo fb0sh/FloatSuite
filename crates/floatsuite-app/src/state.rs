@@ -12,10 +12,14 @@ use floatsuite_core::http_file::{HttpFileDoc, parse_http_file, serialize_http_fi
 use floatsuite_core::http_wire::{
     MAX_INLINE_EDIT_BYTES, RawHttpRequest, RawHttpResponse, RequestBody, TargetEndpoint,
     decompress_body_prefix, format_pretty_message, parse_request_head, split_head_and_body,
-    to_curl_command,
+    to_curl_command, toggle_request_method,
 };
 use floatsuite_core::plugin_data::{
     AiSessionSummary, PersistedAiImage, PersistedAiMessage, PersistedAiToolCall,
+};
+use floatsuite_core::proxy_rules::{
+    HostOverrideRule, MatchReplaceRule, MatchReplaceScope, ProxyRuntimeRules, UpstreamProxyKind,
+    UpstreamProxyRule, extract_path_extension,
 };
 use floatsuite_core::repeater::SendOptions;
 use floatsuite_core::sqlite_viewer::{
@@ -864,21 +868,35 @@ impl TerminalTabState {
     }
 }
 
+/// Sub-tab inside the Burp-style `stream.proxy` view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProxyTabMode {
+    #[default]
+    Intercept,
+    Settings,
+}
+
 /// State for the Proxy view.
 #[derive(Debug, Clone)]
 pub struct ProxyState {
+    pub view_tab: ProxyTabMode,
     pub running: bool,
     pub bound_addr: Option<String>,
     pub listen_addr_input: String,
     pub intercept_enabled: bool,
     pub auto_content_length: bool,
     pub strict_upstream_tls: bool,
+    pub rules: ProxyRuntimeRules,
     pub queue: Vec<InterceptedRequest>,
     pub selected_id: Option<u64>,
     pub queue_split_size: f32,
     pub request_view: ProxyRequestViewMode,
     pub editor_req_id: Option<u64>,
     pub editor_target_display: String,
+    pub editor_target_scheme: String,
+    pub editor_target_host: String,
+    pub editor_target_port: String,
+    pub editor_target_dirty: bool,
     pub editor_head: String,
     pub editor_body: RequestBody,
     pub editor_unified: String,
@@ -886,6 +904,24 @@ pub struct ProxyState {
     pub editor_body_notice: Option<String>,
     pub editor_split_size: f32,
     pub editor_dirty: bool,
+    // Inline draft inputs for the `Proxy Settings` sub-tab
+    pub new_include_host: String,
+    pub new_exclude_host: String,
+    pub new_exclude_ext: String,
+    pub new_tls_passthrough: String,
+    pub new_host_override_host: String,
+    pub new_host_override_ip: String,
+    pub new_upstream_dest: String,
+    pub new_upstream_kind: UpstreamProxyKind,
+    pub new_upstream_host: String,
+    pub new_upstream_port: String,
+    pub new_upstream_user: String,
+    pub new_upstream_pass: String,
+    pub new_mr_scope: MatchReplaceScope,
+    pub new_mr_match: String,
+    pub new_mr_replace: String,
+    pub new_mr_case_sensitive: bool,
+    pub new_mr_comment: String,
     pub proxy_cmd_display: String,
     proxy_cmd_addr: String,
     /// Raw template of `.floatsuite/stream.proxy`, rendered in the idle Proxy view with
@@ -920,6 +956,10 @@ impl ProxyState {
         self.selected_id = None;
         self.editor_req_id = None;
         self.editor_target_display.clear();
+        self.editor_target_scheme.clear();
+        self.editor_target_host.clear();
+        self.editor_target_port.clear();
+        self.editor_target_dirty = false;
         self.editor_head.clear();
         self.editor_body = RequestBody::Utf8(String::new());
         self.editor_unified.clear();
@@ -946,18 +986,24 @@ impl Default for ProxyState {
             "export http_proxy=http://{default_addr} https_proxy=http://{default_addr} HTTP_PROXY=http://{default_addr} HTTPS_PROXY=http://{default_addr}"
         );
         Self {
+            view_tab: ProxyTabMode::Intercept,
             running: false,
             bound_addr: None,
             listen_addr_input: default_addr.clone(),
             intercept_enabled: false,
             auto_content_length: true,
             strict_upstream_tls: false,
+            rules: ProxyRuntimeRules::default(),
             queue: Vec::new(),
             selected_id: None,
             queue_split_size: 230.0,
             request_view: ProxyRequestViewMode::Raw,
             editor_req_id: None,
             editor_target_display: String::new(),
+            editor_target_scheme: String::new(),
+            editor_target_host: String::new(),
+            editor_target_port: String::new(),
+            editor_target_dirty: false,
             editor_head: String::new(),
             editor_body: RequestBody::Utf8(String::new()),
             editor_unified: String::new(),
@@ -965,6 +1011,23 @@ impl Default for ProxyState {
             editor_body_notice: None,
             editor_split_size: 200.0,
             editor_dirty: false,
+            new_include_host: String::new(),
+            new_exclude_host: String::new(),
+            new_exclude_ext: String::new(),
+            new_tls_passthrough: String::new(),
+            new_host_override_host: String::new(),
+            new_host_override_ip: "127.0.0.1".to_owned(),
+            new_upstream_dest: "*".to_owned(),
+            new_upstream_kind: UpstreamProxyKind::Http,
+            new_upstream_host: "127.0.0.1".to_owned(),
+            new_upstream_port: "7890".to_owned(),
+            new_upstream_user: String::new(),
+            new_upstream_pass: String::new(),
+            new_mr_scope: MatchReplaceScope::RequestHeader,
+            new_mr_match: String::new(),
+            new_mr_replace: String::new(),
+            new_mr_case_sensitive: false,
+            new_mr_comment: String::new(),
             proxy_cmd_display,
             proxy_cmd_addr: default_addr,
             stream_proxy_template: String::new(),
@@ -1795,9 +1858,11 @@ impl FloatSuiteApp {
             listen_addr_input: global_dir.config.listen_addr.clone(),
             intercept_enabled: global_dir.config.intercept_on_start,
             strict_upstream_tls: global_dir.config.strict_upstream_tls,
+            rules: global_dir.config.proxy_rules.clone(),
             ..Default::default()
         };
         backend.set_intercept_enabled(initial_proxy.intercept_enabled);
+        backend.update_proxy_rules(initial_proxy.rules.clone());
         let mut initial_expanded = BTreeSet::new();
         initial_expanded.insert(global_dir.root.clone());
         let ca_cert_display = backend.ca_cert_path().display().to_string();
@@ -1923,8 +1988,10 @@ impl FloatSuiteApp {
         self.proxy.bound_addr = None;
         self.proxy.listen_addr_input = effective.listen_addr.clone();
         self.proxy.intercept_enabled = effective.intercept_on_start;
+        self.proxy.rules = effective.proxy_rules.clone();
         self.backend
             .set_intercept_enabled(self.proxy.intercept_enabled);
+        self.backend.update_proxy_rules(self.proxy.rules.clone());
         self.proxy.strict_upstream_tls = effective.strict_upstream_tls;
         let loaded_preset = KeymapPreset::from_key(&effective.keymap_preset);
         if self.keymap_preset != loaded_preset {
@@ -3592,6 +3659,10 @@ impl FloatSuiteApp {
 
         self.proxy.listen_addr_input = next.listen_addr.clone();
         self.proxy.strict_upstream_tls = next.strict_upstream_tls;
+        if prev.proxy_rules != next.proxy_rules {
+            self.proxy.rules = next.proxy_rules.clone();
+            self.backend.update_proxy_rules(self.proxy.rules.clone());
+        }
         if intercept_changed {
             self.proxy.intercept_enabled = next.intercept_on_start;
             self.backend
@@ -3609,6 +3680,7 @@ impl FloatSuiteApp {
                 listen_addr: self.proxy.listen_addr_input.trim().to_owned(),
                 strict_upstream_tls: self.proxy.strict_upstream_tls,
                 plugin_hook: None,
+                rules: self.proxy.rules.clone(),
             };
             if let Err(err) = self.backend.start_proxy(cfg) {
                 self.proxy.last_error = Some(err.clone());
@@ -7088,6 +7160,7 @@ impl FloatSuiteApp {
             listen_addr: self.proxy.listen_addr_input.trim().to_owned(),
             strict_upstream_tls: self.proxy.strict_upstream_tls,
             plugin_hook: None,
+            rules: self.proxy.rules.clone(),
         };
         if let Err(err) = self.backend.start_proxy(cfg) {
             self.proxy.last_error = Some(err.clone());
@@ -7130,6 +7203,9 @@ impl FloatSuiteApp {
             "{}://{}:{}",
             selected.target.scheme, selected.target.host, selected.target.port
         );
+        let target_scheme = selected.target.scheme.clone();
+        let target_host = selected.target.host.clone();
+        let target_port = selected.target.port.to_string();
         let head_text = selected.head_text;
         let body = selected.body;
         let inline_editable = is_inline_editable_body(&body);
@@ -7145,6 +7221,10 @@ impl FloatSuiteApp {
         };
         self.proxy.editor_req_id = Some(req_id);
         self.proxy.editor_target_display = target_display;
+        self.proxy.editor_target_scheme = target_scheme;
+        self.proxy.editor_target_host = target_host;
+        self.proxy.editor_target_port = target_port;
+        self.proxy.editor_target_dirty = false;
         self.proxy.editor_head = head_text;
         self.proxy.editor_body = body;
         self.proxy.editor_unified = unified;
@@ -7153,20 +7233,47 @@ impl FloatSuiteApp {
         self.proxy.editor_dirty = false;
     }
 
+    fn effective_intercept_target_for(&self, id: u64) -> Option<TargetEndpoint> {
+        let req = self.proxy.queue.iter().find(|r| r.id == id)?;
+        if self.proxy.editor_req_id == Some(id) && self.proxy.editor_target_dirty {
+            let scheme = if self.proxy.editor_target_scheme.eq_ignore_ascii_case("https") {
+                "https".to_owned()
+            } else {
+                "http".to_owned()
+            };
+            let host = self.proxy.editor_target_host.trim();
+            let port = self.proxy.editor_target_port.trim().parse::<u16>().ok();
+            if !host.is_empty()
+                && let Some(p) = port
+                && p > 0
+            {
+                return Some(TargetEndpoint {
+                    scheme,
+                    host: host.to_owned(),
+                    port: p,
+                });
+            }
+        }
+        Some(req.target.clone())
+    }
+
     fn intercept_head_and_body_for(&self, id: u64) -> Option<(TargetEndpoint, String, RequestBody)> {
         let req = self.proxy.queue.iter().find(|r| r.id == id)?;
+        let target = self
+            .effective_intercept_target_for(id)
+            .unwrap_or_else(|| req.target.clone());
         if self.proxy.editor_req_id == Some(id) && self.proxy.editor_dirty {
             if self.proxy.is_inline_editable() {
                 let (head, body_text) = split_head_and_body_str(&self.proxy.editor_unified);
-                return Some((req.target.clone(), head, RequestBody::Utf8(body_text)));
+                return Some((target, head, RequestBody::Utf8(body_text)));
             }
             return Some((
-                req.target.clone(),
+                target,
                 self.proxy.editor_head.clone(),
                 self.proxy.editor_body.clone(),
             ));
         }
-        Some((req.target.clone(), req.head_text.clone(), req.body.clone()))
+        Some((target, req.head_text.clone(), req.body.clone()))
     }
 
     fn current_intercept_head_and_body(&self) -> Option<(TargetEndpoint, String, RequestBody)> {
@@ -7174,18 +7281,46 @@ impl FloatSuiteApp {
         self.intercept_head_and_body_for(id)
     }
 
-    /// Forwards a specific queued intercepted request (preserving binary bodies intact).
-    pub fn forward_intercept(&mut self, id: u64) {
-        let decision = if self.proxy.editor_req_id == Some(id) && self.proxy.editor_dirty {
+    /// Persists `self.proxy.rules` to `~/.floatsuite/config/proxy.toml` and pushes them live to
+    /// the running proxy without restarting the listener.
+    pub fn sync_and_persist_proxy_rules(&mut self) {
+        self.global_dir.config.proxy_rules = self.proxy.rules.clone();
+        if let Err(err) = self.global_dir.save_proxy_config() {
+            self.status_message = Some(format!("保存代理规则失败: {err}"));
+        } else {
+            self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
+            let proxy_cfg_path = self.global_dir.proxy_config_path();
+            self.sync_open_config_file_tab(&proxy_cfg_path);
+        }
+        self.backend.update_proxy_rules(self.proxy.rules.clone());
+    }
+
+    /// Forwards a specific queued intercepted request/response, optionally requesting Burp-style
+    /// `Do intercept -> Response to this request` (`intercept_response = true`).
+    pub fn forward_intercept_with_options(&mut self, id: u64, intercept_response: bool) {
+        let is_selected_editor = self.proxy.editor_req_id == Some(id);
+        let edited = is_selected_editor && (self.proxy.editor_dirty || self.proxy.editor_target_dirty);
+        let target_override = if is_selected_editor && self.proxy.editor_target_dirty {
+            self.effective_intercept_target_for(id)
+        } else {
+            None
+        };
+        let decision = if edited {
             if let Some((_, head_text, body)) = self.intercept_head_and_body_for(id) {
                 InterceptDecision::ForwardModified {
                     head_text,
                     body,
                     auto_content_length: self.proxy.auto_content_length,
+                    target_override,
+                    intercept_response,
                 }
+            } else if intercept_response {
+                InterceptDecision::ForwardOriginalAndInterceptResponse
             } else {
                 InterceptDecision::ForwardOriginal
             }
+        } else if intercept_response {
+            InterceptDecision::ForwardOriginalAndInterceptResponse
         } else {
             InterceptDecision::ForwardOriginal
         };
@@ -7195,10 +7330,229 @@ impl FloatSuiteApp {
                 self.proxy.clear_editor();
             }
             self.sync_proxy_editor();
-            self.status_message = Some("已放行拦截请求".to_owned());
+            self.status_message = Some(if intercept_response {
+                "已放行请求，等待拦截该请求的响应".to_owned()
+            } else {
+                "已放行拦截报文".to_owned()
+            });
         } else {
-            self.status_message = Some("放行失败：未找到待处理请求".to_owned());
+            self.status_message = Some("放行失败：未找到待处理报文".to_owned());
         }
+    }
+
+    /// Forwards a specific queued intercepted request/response (preserving binary bodies intact).
+    pub fn forward_intercept(&mut self, id: u64) {
+        self.forward_intercept_with_options(id, false);
+    }
+
+    /// Burp `Do intercept -> Response to this request`: forwards request `id` and pauses its
+    /// response in the Intercept queue for inspection/editing.
+    pub fn forward_intercept_and_catch_response(&mut self, id: u64) {
+        self.forward_intercept_with_options(id, true);
+    }
+
+    /// Burp `Don't intercept -> To this host`: adds the queued item's host to `exclude_hosts`,
+    /// persists + applies rules live, and forwards the item.
+    pub fn dont_intercept_host(&mut self, id: u64) {
+        let Some(host) = self
+            .proxy
+            .queue
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.target.host.clone())
+        else {
+            return;
+        };
+        if !self
+            .proxy
+            .rules
+            .intercept
+            .exclude_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&host))
+        {
+            self.proxy.rules.intercept.exclude_hosts.push(host.clone());
+        }
+        self.sync_and_persist_proxy_rules();
+        self.forward_intercept(id);
+        self.status_message = Some(format!("已将 {host} 加入不拦截列表并放行"));
+    }
+
+    /// Burp `Don't intercept -> To this file extension`: adds the request path extension to
+    /// `exclude_extensions`, persists + applies rules live, and forwards the item.
+    pub fn dont_intercept_extension(&mut self, id: u64) {
+        let ext = self.proxy.queue.iter().find(|r| r.id == id).and_then(|r| {
+            let first = r.head_text.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("/");
+            extract_path_extension(path)
+        });
+        let Some(ext) = ext else {
+            self.status_message = Some("当前请求路径没有可忽略的文件后缀".to_owned());
+            return;
+        };
+        if !self
+            .proxy
+            .rules
+            .intercept
+            .exclude_extensions
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&ext))
+        {
+            self.proxy
+                .rules
+                .intercept
+                .exclude_extensions
+                .push(ext.clone());
+        }
+        self.sync_and_persist_proxy_rules();
+        self.forward_intercept(id);
+        self.status_message = Some(format!("已将 .{ext} 加入不拦截后缀列表并放行"));
+    }
+
+    /// Burp `Change request method`: toggles `GET` ↔ `POST` on queued request `id` right inside
+    /// the intercept editor.
+    pub fn toggle_intercept_request_method(&mut self, id: u64) {
+        self.select_intercept(id);
+        let Some((_, head_text, body)) = self.intercept_head_and_body_for(id) else {
+            return;
+        };
+        let (new_head, new_body) = toggle_request_method(&head_text, &body);
+        let inline_editable = is_inline_editable_body(&new_body);
+        let unified = match &new_body {
+            RequestBody::Utf8(s) if inline_editable && s.is_empty() => new_head.clone(),
+            RequestBody::Utf8(s) if inline_editable => format!("{new_head}\n\n{s}"),
+            _ => new_head.clone(),
+        };
+        self.proxy.editor_head = new_head;
+        self.proxy.editor_body = new_body;
+        self.proxy.editor_unified = unified;
+        self.proxy.editor_dirty = true;
+        self.status_message = Some("已切换请求方法 (GET ↔ POST)".to_owned());
+    }
+
+    /// Builds the full URL string for a queued intercepted request (Burp `Copy URL`).
+    pub fn build_intercept_url(&self, id: u64) -> Option<String> {
+        let (target, head_text, _) = self.intercept_head_and_body_for(id)?;
+        let req_line = head_text.lines().next().unwrap_or("GET / HTTP/1.1");
+        let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+        let default_port = if target.scheme.eq_ignore_ascii_case("https") {
+            443
+        } else {
+            80
+        };
+        Some(if target.port == default_port {
+            format!("{}://{}{}", target.scheme, target.host, path)
+        } else {
+            format!("{}://{}:{}{}", target.scheme, target.host, target.port, path)
+        })
+    }
+
+    /// Attaches the intercepted request/response to the AI assistant sidebar and opens it.
+    pub fn send_intercept_to_ai(&mut self, id: u64) {
+        let Some((target, head_text, body)) = self.intercept_head_and_body_for(id) else {
+            return;
+        };
+        let is_resp = self
+            .proxy
+            .queue
+            .iter()
+            .find(|r| r.id == id)
+            .is_some_and(|r| r.direction == floatsuite_proxy::InterceptDirection::Response);
+        let body_str = match &body {
+            RequestBody::Utf8(s) => s.clone(),
+            RequestBody::RawBytes(b) => format!("<{} bytes binary>", b.len()),
+        };
+        let content = if body_str.is_empty() {
+            head_text
+        } else {
+            format!("{head_text}\n\n{body_str}")
+        };
+        let label = if is_resp {
+            format!("Proxy Response #{} ({})", id, target.host)
+        } else {
+            format!("Proxy Request #{} ({})", id, target.host)
+        };
+        self.ai.attached_context = Some(AiAttachedContext {
+            label,
+            payload: content,
+        });
+        self.ai_panel_visible = true;
+        self.status_message = Some("已将拦截报文附加到 AI 助手".to_owned());
+    }
+
+    /// Adds a new upstream proxy rule from the Proxy Settings draft inputs and persists/applies live.
+    pub fn add_upstream_proxy_rule_from_draft(&mut self) {
+        let dest = self.proxy.new_upstream_dest.trim().to_owned();
+        if dest.is_empty() {
+            self.status_message = Some("目标 Host 通配符不能为空（例如 *）".to_owned());
+            return;
+        }
+        let kind = self.proxy.new_upstream_kind;
+        let (proxy_host, proxy_port) = if kind == UpstreamProxyKind::Direct {
+            (String::new(), 0)
+        } else {
+            let h = self.proxy.new_upstream_host.trim().to_owned();
+            let p = self.proxy.new_upstream_port.trim().parse::<u16>().unwrap_or(0);
+            if h.is_empty() || p == 0 {
+                self.status_message = Some("请填写有效的上游代理主机与端口".to_owned());
+                return;
+            }
+            (h, p)
+        };
+        self.proxy.rules.upstream_proxies.push(UpstreamProxyRule {
+            enabled: true,
+            destination_host: dest,
+            kind,
+            proxy_host,
+            proxy_port,
+            username: self.proxy.new_upstream_user.trim().to_owned(),
+            password: self.proxy.new_upstream_pass.clone(),
+        });
+        self.proxy.new_upstream_user.clear();
+        self.proxy.new_upstream_pass.clear();
+        self.sync_and_persist_proxy_rules();
+        self.status_message = Some("已添加上游代理规则（即时生效）".to_owned());
+    }
+
+    /// Adds a new Match & Replace rule from the Proxy Settings draft inputs and persists/applies live.
+    pub fn add_match_replace_rule_from_draft(&mut self) {
+        let match_pattern = self.proxy.new_mr_match.clone();
+        let replace = self.proxy.new_mr_replace.clone();
+        if match_pattern.trim().is_empty() && replace.trim().is_empty() {
+            self.status_message = Some("匹配内容与替换内容不能同时为空".to_owned());
+            return;
+        }
+        self.proxy.rules.match_replace.push(MatchReplaceRule {
+            enabled: true,
+            scope: self.proxy.new_mr_scope,
+            match_pattern,
+            replace,
+            case_sensitive: self.proxy.new_mr_case_sensitive,
+            comment: self.proxy.new_mr_comment.trim().to_owned(),
+        });
+        self.proxy.new_mr_match.clear();
+        self.proxy.new_mr_replace.clear();
+        self.proxy.new_mr_comment.clear();
+        self.sync_and_persist_proxy_rules();
+        self.status_message = Some("已添加 Match & Replace 规则（即时生效）".to_owned());
+    }
+
+    /// Adds a new Hostname Resolution override from draft inputs and persists/applies live.
+    pub fn add_host_override_from_draft(&mut self) {
+        let host = self.proxy.new_host_override_host.trim().to_owned();
+        let ip = self.proxy.new_host_override_ip.trim().to_owned();
+        if host.is_empty() || ip.is_empty() {
+            self.status_message = Some("请填写域名与目标 IP".to_owned());
+            return;
+        }
+        self.proxy.rules.host_overrides.push(HostOverrideRule {
+            enabled: true,
+            host,
+            ip,
+        });
+        self.proxy.new_host_override_host.clear();
+        self.sync_and_persist_proxy_rules();
+        self.status_message = Some("已添加自定义 Hosts 映射（即时生效）".to_owned());
     }
 
     /// Forwards the currently selected (or front) queued intercepted request.

@@ -1275,6 +1275,7 @@ fn capture_visual_screenshots() {
     let intercept_wire_3 = b"DELETE /v1/sessions/99 HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer tok_live_98a7c\r\n\r\n".to_vec();
     h.app.proxy.queue.push(InterceptedRequest {
         id: 1,
+        direction: floatsuite_proxy::InterceptDirection::Request,
         received_at_ms: 1_700_039_880_000,
         target: TargetEndpoint {
             scheme: "https".to_owned(),
@@ -1285,9 +1286,13 @@ fn capture_visual_screenshots() {
         body: RequestBody::Utf8("{\"sku\":\"FS-PRO\",\"qty\":2}".to_owned()),
         was_chunked: false,
         original_wire: intercept_wire_1,
+        request_summary: None,
+        status_code: None,
+        body_decompressed: false,
     });
     h.app.proxy.queue.push(InterceptedRequest {
         id: 2,
+        direction: floatsuite_proxy::InterceptDirection::Request,
         received_at_ms: 1_700_039_882_000,
         target: TargetEndpoint {
             scheme: "https".to_owned(),
@@ -1298,9 +1303,13 @@ fn capture_visual_screenshots() {
         body: RequestBody::Utf8(String::new()),
         was_chunked: false,
         original_wire: intercept_wire_2,
+        request_summary: None,
+        status_code: None,
+        body_decompressed: false,
     });
     h.app.proxy.queue.push(InterceptedRequest {
         id: 3,
+        direction: floatsuite_proxy::InterceptDirection::Request,
         received_at_ms: 1_700_039_885_000,
         target: TargetEndpoint {
             scheme: "https".to_owned(),
@@ -1311,6 +1320,9 @@ fn capture_visual_screenshots() {
         body: RequestBody::Utf8(String::new()),
         was_chunked: false,
         original_wire: intercept_wire_3,
+        request_summary: None,
+        status_code: None,
+        body_decompressed: false,
     });
     h.app.sync_proxy_editor();
 
@@ -2341,6 +2353,7 @@ fn stream_proxy_file_opens_burp_queue_table_and_right_click_sends_to_repeater() 
     //    then right-click the 2nd row -> "发送到 Repeater" creates a `.http` Repeater tab.
     h.app.proxy.queue.push(InterceptedRequest {
         id: 101,
+        direction: floatsuite_proxy::InterceptDirection::Request,
         received_at_ms: 1_700_039_880_000,
         target: TargetEndpoint {
             scheme: "https".to_owned(),
@@ -2351,9 +2364,13 @@ fn stream_proxy_file_opens_burp_queue_table_and_right_click_sends_to_repeater() 
         body: RequestBody::Utf8(String::new()),
         was_chunked: false,
         original_wire: b"GET /first HTTP/1.1\r\nHost: first.example.com\r\n\r\n".to_vec(),
+        request_summary: None,
+        status_code: None,
+        body_decompressed: false,
     });
     h.app.proxy.queue.push(InterceptedRequest {
         id: 102,
+        direction: floatsuite_proxy::InterceptDirection::Request,
         received_at_ms: 1_700_039_885_000,
         target: TargetEndpoint {
             scheme: "https".to_owned(),
@@ -2365,6 +2382,9 @@ fn stream_proxy_file_opens_burp_queue_table_and_right_click_sends_to_repeater() 
         was_chunked: false,
         original_wire:
             b"POST /second HTTP/1.1\r\nHost: second.example.com\r\n\r\n{\"ok\":true}".to_vec(),
+        request_summary: None,
+        status_code: None,
+        body_decompressed: false,
     });
     h.app.sync_proxy_editor();
     h.frame();
@@ -4138,6 +4158,7 @@ export function onAction(actionId, ctx) {
     h.app.proxy.intercept_enabled = true;
     h.app.proxy.queue.push(InterceptedRequest {
         id: 1,
+        direction: floatsuite_proxy::InterceptDirection::Request,
         received_at_ms: 1_700_000_000_000,
         target: TargetEndpoint {
             scheme: "https".to_owned(),
@@ -4149,9 +4170,13 @@ export function onAction(actionId, ctx) {
         original_wire: b"POST /v1/pay HTTP/1.1\r\nHost: pay.example.test\r\n\r\n{\"a\":1}"
             .to_vec(),
         was_chunked: false,
+        request_summary: None,
+        status_code: None,
+        body_decompressed: false,
     });
     h.app.proxy.queue.push(InterceptedRequest {
         id: 2,
+        direction: floatsuite_proxy::InterceptDirection::Request,
         received_at_ms: 1_700_000_001_000,
         target: TargetEndpoint {
             scheme: "https".to_owned(),
@@ -4162,6 +4187,9 @@ export function onAction(actionId, ctx) {
         body: RequestBody::Utf8(String::new()),
         original_wire: b"GET /v2/status HTTP/1.1\r\nHost: other.example.test\r\n\r\n".to_vec(),
         was_chunked: false,
+        request_summary: None,
+        status_code: None,
+        body_decompressed: false,
     });
     h.app.open_proxy_tab();
     h.app.select_intercept(1);
@@ -7120,6 +7148,161 @@ fn untrusted_workspace_prompts_trust_modal_blocks_plugins_and_global_plugins_req
     assert!(!h.app.workspace_trusted);
     assert!(h.app.plugins.list.is_empty());
     assert!(h.find(Role::Button, "横幅信任当前工作区").is_some());
+}
+
+#[test]
+fn burp_proxy_do_intercept_response_action_menu_and_live_settings_rules() {
+    use floatsuite_core::proxy_rules::UpstreamProxyKind;
+    use floatsuite_proxy::InterceptDirection;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let ws_dir = tempfile::tempdir().expect("temp ws");
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(ws_dir.path().to_path_buf())),
+    );
+    h.app.open_proxy_tab();
+    h.frame();
+
+    // 1) Switch to `Proxy 设置` sub-tab, add SOCKS5 upstream rule + Match & Replace preset +
+    //    TLS Pass-Through + Host Override, and verify live persistence into `~/.floatsuite/config/proxy.toml`.
+    h.click(Role::Button, "Proxy 规则设置");
+    h.frame();
+    h.click(Role::Button, "上游协议 SOCKS5");
+    h.click(Role::Button, "添加上游代理规则");
+    h.click(Role::Button, "+ 移除 CSP");
+    h.app.proxy.new_tls_passthrough = "*.apple.com".to_owned();
+    h.click(Role::Button, "添加 TLS 透传域名");
+    h.app.proxy.new_host_override_host = "lab.target.test".to_owned();
+    h.app.proxy.new_host_override_ip = "127.0.0.1".to_owned();
+    h.click(Role::Button, "添加自定义 Hosts 映射");
+    h.frame();
+
+    assert_eq!(h.app.proxy.rules.upstream_proxies.len(), 1);
+    assert_eq!(
+        h.app.proxy.rules.upstream_proxies[0].kind,
+        UpstreamProxyKind::Socks5
+    );
+    assert_eq!(h.app.proxy.rules.upstream_proxies[0].proxy_port, 1080);
+    assert_eq!(h.app.proxy.rules.match_replace.len(), 1);
+    assert_eq!(h.app.proxy.rules.tls_passthrough, vec!["*.apple.com"]);
+    assert_eq!(h.app.proxy.rules.host_overrides.len(), 1);
+
+    let saved_proxy_toml =
+        fs::read_to_string(h.app.global_dir.proxy_config_path()).expect("read proxy.toml");
+    assert!(saved_proxy_toml.contains("socks5"));
+    assert!(saved_proxy_toml.contains("Content-Security-Policy:*"));
+    assert!(saved_proxy_toml.contains("*.apple.com"));
+    assert!(saved_proxy_toml.contains("lab.target.test"));
+
+    // Clear the dummy SOCKS5 upstream rule so our live localhost mock test dials directly.
+    h.app.proxy.rules.upstream_proxies.clear();
+    h.app.sync_and_persist_proxy_rules();
+
+    // 2) Switch back to Intercept, start proxy on ephemeral port, and verify end-to-end
+    //    `Action -> Change request method` + `Do intercept -> 拦截此请求的响应`!
+    h.click(Role::Button, "Proxy Intercept 视图");
+    h.frame();
+    h.app.proxy.listen_addr_input = "127.0.0.1:0".to_owned();
+    h.app.toggle_proxy();
+    pump_until(&mut h, Duration::from_secs(3), |h| h.app.proxy.running);
+    h.app.toggle_intercept();
+    assert!(h.app.proxy.intercept_enabled);
+
+    let proxy_addr = h
+        .app
+        .proxy
+        .bound_addr
+        .clone()
+        .expect("bound proxy addr");
+
+    // Local mock upstream echo server returning method + body + CSP header (which Match & Replace strips).
+    let mock_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let mock_port = mock_listener.local_addr().expect("mock addr").port();
+    let mock_thread = thread::spawn(move || {
+        let (mut sock, _) = mock_listener.accept().expect("accept");
+        sock.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        let mut buf = [0u8; 4096];
+        let n = sock.read(&mut buf).expect("read req");
+        let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let body = format!("orig-resp:{}", req_text.lines().next().unwrap_or(""));
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'none'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).expect("write resp");
+    });
+
+    let client_thread = thread::spawn(move || {
+        let mut s = std::net::TcpStream::connect(&proxy_addr).expect("connect proxy");
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let req = format!(
+            "GET http://127.0.0.1:{mock_port}/search?q=1&p=2 HTTP/1.1\r\nHost: 127.0.0.1:{mock_port}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).expect("write req");
+        let mut out = String::new();
+        s.read_to_string(&mut out).expect("read final resp");
+        out
+    });
+
+    // Wait for request to hit Intercept queue.
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.proxy.queue.len() == 1
+            && h.app.proxy.queue[0].direction == InterceptDirection::Request
+    });
+
+    // Use Burp Action menu -> Change request method (GET -> POST)!
+    h.click(Role::Button, "Proxy Action 菜单");
+    h.frame();
+    h.click(Role::MenuItem, "切换请求方法 (GET ↔ POST)");
+    h.frame();
+    assert!(
+        h.app.proxy.editor_unified.starts_with("POST /search HTTP/1.1"),
+        "expected GET->POST conversion, got: {}",
+        h.app.proxy.editor_unified
+    );
+    assert!(h.app.proxy.editor_unified.contains("q=1&p=2"));
+
+    // Use Burp Action menu -> Do intercept -> 拦截此请求的响应!
+    h.click(Role::Button, "Proxy Action 菜单");
+    h.frame();
+    h.click(Role::MenuItem, "Do intercept → 拦截此请求的响应");
+    h.frame();
+
+    // Wait for Response to arrive in the Intercept queue with `← Response` direction!
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.proxy.queue.len() == 1
+            && h.app.proxy.queue[0].direction == InterceptDirection::Response
+    });
+    assert!(h.find(Role::Label, "← Response").is_some());
+    assert!(
+        !h.app
+            .proxy
+            .editor_unified
+            .contains("Content-Security-Policy"),
+        "Match & Replace preset should already have stripped CSP header"
+    );
+
+    // Edit the intercepted response body and click Forward.
+    h.app.proxy.editor_unified = h
+        .app
+        .proxy
+        .editor_unified
+        .replace("orig-resp:", "burp-edited-resp:");
+    h.app.proxy.editor_dirty = true;
+    h.click(Role::Button, "Forward");
+    h.frame();
+
+    let final_resp = client_thread.join().expect("client join");
+    mock_thread.join().expect("mock join");
+    assert!(
+        final_resp.contains("burp-edited-resp:POST /search HTTP/1.1"),
+        "expected client to receive edited response for POST-converted request, got: {final_resp}"
+    );
+    assert!(!final_resp.contains("Content-Security-Policy"));
+
+    h.app.toggle_proxy();
 }
 
 

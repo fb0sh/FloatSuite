@@ -779,6 +779,105 @@ pub fn normalize_head_crlf(head: &str) -> String {
     out
 }
 
+/// Removes any `Content-Encoding` header from `head` (used after auto-decompressing a response
+/// body for interactive Response Interception editing).
+pub fn strip_content_encoding_header(head: &str) -> String {
+    let trimmed = head.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for raw_line in trimmed.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((name, _)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-encoding")
+        {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("\r\n");
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Burp-style `Change request method` transform (GET ↔ POST):
+/// - `GET` -> `POST`: moves `?query` parameters into a `application/x-www-form-urlencoded` body.
+/// - Non-`GET` (e.g. `POST`) -> `GET`: moves form body parameters onto the URL query string and
+///   strips `Content-Type` / `Content-Length`.
+pub fn toggle_request_method(head_text: &str, body: &RequestBody) -> (String, RequestBody) {
+    let normalized = normalize_head_crlf(head_text);
+    let mut lines: Vec<String> = normalized.split("\r\n").map(str::to_owned).collect();
+    let Some(first) = lines.first().cloned() else {
+        return (head_text.to_owned(), body.clone());
+    };
+    let mut parts = first.splitn(3, ' ');
+    let Some(method) = parts.next() else {
+        return (head_text.to_owned(), body.clone());
+    };
+    let Some(target) = parts.next() else {
+        return (head_text.to_owned(), body.clone());
+    };
+    let version = parts.next().unwrap_or("HTTP/1.1");
+
+    if method.eq_ignore_ascii_case("GET") {
+        let (path, query) = match target.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (target, ""),
+        };
+        let new_body = if query.is_empty() {
+            match body {
+                RequestBody::Utf8(s) => s.clone(),
+                RequestBody::RawBytes(_) => String::new(),
+            }
+        } else {
+            query.to_owned()
+        };
+        lines[0] = format!("POST {path} {version}");
+        let mut has_ct = false;
+        for line in lines.iter().skip(1) {
+            if let Some((name, _)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-type")
+            {
+                has_ct = true;
+                break;
+            }
+        }
+        if !has_ct {
+            lines.push("Content-Type: application/x-www-form-urlencoded".to_owned());
+        }
+        let new_head = apply_auto_content_length(&lines.join("\r\n"), new_body.as_bytes(), true);
+        (new_head, RequestBody::Utf8(new_body))
+    } else {
+        let form_body = match body {
+            RequestBody::Utf8(s) => s.trim().to_owned(),
+            RequestBody::RawBytes(_) => String::new(),
+        };
+        let new_target = if form_body.is_empty() {
+            target.to_owned()
+        } else if target.contains('?') {
+            format!("{target}&{form_body}")
+        } else {
+            format!("{target}?{form_body}")
+        };
+        lines[0] = format!("GET {new_target} {version}");
+        let mut filtered = Vec::with_capacity(lines.len());
+        filtered.push(lines[0].clone());
+        for line in lines.into_iter().skip(1) {
+            if let Some((name, _)) = line.split_once(':')
+                && (name.trim().eq_ignore_ascii_case("content-type")
+                    || name.trim().eq_ignore_ascii_case("content-length")
+                    || name.trim().eq_ignore_ascii_case("transfer-encoding"))
+            {
+                continue;
+            }
+            filtered.push(line);
+        }
+        (filtered.join("\r\n"), RequestBody::Utf8(String::new()))
+    }
+}
+
 /// Normalizes header line endings to CRLF and updates `Content-Length` without reordering or
 /// changing header name casing.
 ///

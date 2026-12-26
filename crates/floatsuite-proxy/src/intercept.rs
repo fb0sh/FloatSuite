@@ -12,36 +12,56 @@ use tokio::sync::oneshot;
 
 use crate::ProxyEvent;
 
-/// Captured HTTP request held in the Intercept queue awaiting a user decision.
+/// Direction of a queued intercepted HTTP message (Request or Response).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InterceptDirection {
+    #[default]
+    Request,
+    Response,
+}
+
+/// Captured HTTP request or response held in the Intercept queue awaiting a user decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterceptedRequest {
     pub id: u64,
+    pub direction: InterceptDirection,
     pub received_at_ms: i64,
     pub target: TargetEndpoint,
     pub head_text: String,
     pub body: RequestBody,
     pub original_wire: Vec<u8>,
     pub was_chunked: bool,
+    /// Associated request summary (e.g. `"GET /api/user"`) populated when `direction == Response`.
+    pub request_summary: Option<String>,
+    /// HTTP status code populated when `direction == Response`.
+    pub status_code: Option<u16>,
+    /// `true` when a compressed response body (`gzip`/`deflate`/`br`) was transparently
+    /// decompressed into `body` for readable editing (so `Content-Encoding` is stripped on edit).
+    pub body_decompressed: bool,
 }
 
 /// Resolution decision applied to a queued [`InterceptedRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InterceptDecision {
-    /// Forward the original request bytes (`original_wire`) verbatim.
+    /// Forward the original message bytes (`original_wire`) verbatim.
     ForwardOriginal,
-    /// Forward an edited request head and body.
+    /// Forward the original request verbatim AND pause its response in the Intercept queue
+    /// (Burp's `Do intercept -> Response to this request`).
+    ForwardOriginalAndInterceptResponse,
+    /// Forward an edited request or response head and body.
     ///
     /// When `auto_content_length` is `true`, `Transfer-Encoding: chunked` is stripped and
-    /// `Content-Length` is recalculated from `body` before writing to upstream.
-    /// When `false`, `head_text` and `body` are written in raw wire mode, except that if
-    /// `head_text` still specifies `Transfer-Encoding: chunked`, `body` is cleanly chunk-encoded
-    /// so valid HTTP/1.1 framing is preserved on the wire.
+    /// `Content-Length` is recalculated from `body` before writing.
+    /// When `target_override` is `Some`, dials the overridden upstream endpoint (requests only).
+    /// When `intercept_response` is `true`, pauses the corresponding response in the Intercept queue.
     ForwardModified {
         head_text: String,
         body: RequestBody,
         auto_content_length: bool,
+        target_override: Option<TargetEndpoint>,
+        intercept_response: bool,
     },
-    /// Abort the exchange and close the client connection without contacting upstream.
+    /// Abort the exchange and close the client connection.
     Drop,
 }
 
@@ -214,16 +234,79 @@ impl InterceptController {
                 .unwrap_or(0);
             let req = InterceptedRequest {
                 id,
+                direction: InterceptDirection::Request,
                 received_at_ms,
                 target,
                 head_text,
                 body,
                 original_wire,
                 was_chunked,
+                request_summary: None,
+                status_code: None,
+                body_decompressed: false,
             };
             // Send event while holding state lock (requires unbounded channel) to guarantee
             // InterceptQueued precedes InterceptResolved.
             let _ = self.inner.events.send(ProxyEvent::InterceptQueued(req));
+            (id, rx)
+        };
+
+        (self.inner.wake)();
+        Some(PendingIntercept {
+            id,
+            rx: Some(rx),
+            controller: self.clone(),
+            resolved: false,
+        })
+    }
+
+    /// Enqueues a captured HTTP response for interactive inspection/editing.
+    ///
+    /// When `force_intercept` is `true` (user explicitly selected `Do intercept -> Response to
+    /// this request`), the response is queued even if global `Intercept` was toggled off in the
+    /// meantime.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_response(
+        &self,
+        target: TargetEndpoint,
+        request_summary: String,
+        status_code: u16,
+        head_text: String,
+        body: RequestBody,
+        original_wire: Vec<u8>,
+        was_chunked: bool,
+        body_decompressed: bool,
+        force_intercept: bool,
+    ) -> Option<PendingIntercept> {
+        let (id, rx) = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !force_intercept && !state.enabled {
+                return None;
+            }
+            let id = state.next_id;
+            state.next_id = state.next_id.saturating_add(1);
+            let (tx, rx) = oneshot::channel();
+            state.order.push_back(id);
+            state.pending.insert(id, tx);
+
+            let received_at_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let item = InterceptedRequest {
+                id,
+                direction: InterceptDirection::Response,
+                received_at_ms,
+                target,
+                head_text,
+                body,
+                original_wire,
+                was_chunked,
+                request_summary: Some(request_summary),
+                status_code: Some(status_code),
+                body_decompressed,
+            };
+            let _ = self.inner.events.send(ProxyEvent::InterceptQueued(item));
             (id, rx)
         };
 
