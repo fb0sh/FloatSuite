@@ -10,6 +10,25 @@ use cpui_test::{Harness, Role, Setup};
 use floatsuite_app::{FloatSuiteApp, KeymapPreset, SidebarMode, TabKind};
 use floatsuite_core::storage::NewHistoryEntry;
 
+fn tree_item_centers(h: &Harness<FloatSuiteApp>, name: &str) -> Vec<(f32, f32)> {
+    let mut pts: Vec<(f32, f32)> = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .filter(|el| el.name() == Some(name))
+        .map(|el| el.center())
+        .collect();
+    pts.sort_by(|a, b| a.1.total_cmp(&b.1));
+    pts
+}
+
+fn click_first_tree_item(h: &mut Harness<FloatSuiteApp>, name: &str) {
+    let pts = tree_item_centers(h, name);
+    let first = *pts
+        .first()
+        .unwrap_or_else(|| panic!("expected at least one TreeItem named {name:?}"));
+    h.click_at(first);
+}
+
 #[test]
 fn welcome_screen_shows_when_no_workspace_open() {
     let h = Harness::new(FloatSuiteApp::new_headless_for_test(None));
@@ -1052,7 +1071,7 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_f
     assert!(h.find(Role::TreeItem, "plugins").is_some());
     assert!(h.find(Role::TreeItem, "proxy.toml").is_none());
     assert!(h.find(Role::TreeItem, "repeater").is_some());
-    assert!(h.find(Role::TreeItem, "history.flow").is_some());
+    assert!(!tree_item_centers(&h, "history.flow").is_empty());
     // Project files appear below the horizontal divider, with zero top-level `repeater/` pollution.
     assert!(h.find(Role::TreeItem, "README.md").is_some());
     assert!(!dir.path().join("repeater").exists());
@@ -1074,8 +1093,8 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_f
         .count();
     assert_eq!(created_count, 1);
 
-    // Double-clicking `history.flow` inside `.floatsuite` switches cleanly to the History tab instead of a binary editor.
-    h.double_click(Role::TreeItem, "history.flow");
+    // Clicking `history.flow` switches cleanly to the History tab instead of a binary editor.
+    click_first_tree_item(&mut h, "history.flow");
     let active_kind = h
         .app
         .active_tab_id
@@ -1908,7 +1927,7 @@ fn file_first_double_click_open_closable_history_flow_and_all_tabs_pin_rename() 
 
     // 2) Clicking `history.flow` or root `probe.http` opens them immediately with their
     //    file-type-specific interactive views (matching Winc).
-    h.click(Role::TreeItem, "history.flow");
+    click_first_tree_item(&mut h, "history.flow");
     assert_eq!(h.app.tabs.len(), 1);
     assert_eq!(h.app.tabs[0].kind, TabKind::History);
     assert_eq!(h.app.tabs[0].title, "history.flow");
@@ -2353,12 +2372,12 @@ fn stream_proxy_file_opens_burp_queue_table_and_right_click_sends_to_repeater() 
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) `.floatsuite/stream.proxy` is auto-created and visible in the `.floatsuite` tree.
+    // 1) `.floatsuite/stream.proxy` is auto-created and visible in the sidebar tree.
     assert!(dir.path().join(".floatsuite/stream.proxy").is_file());
-    assert!(h.find(Role::TreeItem, "stream.proxy").is_some());
+    assert!(!tree_item_centers(&h, "stream.proxy").is_empty());
 
     // 2) Single-clicking `stream.proxy` opens the Burp-style Proxy stream tab.
-    h.click(Role::TreeItem, "stream.proxy");
+    click_first_tree_item(&mut h, "stream.proxy");
     assert!(h.find(Role::Button, "stream.proxy").is_some());
 
     // 3) Populate 2 queued intercepted requests, select the 2nd row, verify editor switches,
@@ -2434,7 +2453,7 @@ fn stream_proxy_idle_view_renders_file_template_and_sidebar_has_no_proxy_footer(
 
     // 2) Idle stream.proxy view renders `.floatsuite/stream.proxy` with placeholders replaced
     //    by live values (export command and local Root CA path).
-    h.click(Role::TreeItem, "stream.proxy");
+    click_first_tree_item(&mut h, "stream.proxy");
     let expected_cmd_line = format!("#   {}", h.app.proxy.proxy_cmd_display);
     let expected_ca_line = format!("#   Root CA: {}", h.app.ca_cert_display);
     assert!(
@@ -2461,7 +2480,7 @@ fn stream_proxy_idle_view_renders_file_template_and_sidebar_has_no_proxy_footer(
         Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(Some(dir2.path().to_path_buf())),
     );
-    h2.click(Role::TreeItem, "stream.proxy");
+    click_first_tree_item(&mut h2, "stream.proxy");
     let custom_cmd_line = format!("proxy={}", h2.app.proxy.proxy_cmd_display);
     let custom_ca_line = format!("ca={}", h2.app.ca_cert_display);
     assert!(h2.find(Role::Label, custom_cmd_line.as_str()).is_some());
@@ -2951,7 +2970,7 @@ fn workspace_file_watcher_live_syncs_open_file_stream_proxy_repeater_and_tree() 
     // Open the file tab, .http Repeater tab, and stream.proxy tab.
     h.click(Role::TreeItem, "notes.md");
     h.click(Role::TreeItem, "demo.http");
-    h.click(Role::TreeItem, "stream.proxy");
+    click_first_tree_item(&mut h, "stream.proxy");
     h.frame();
 
     // External edits: markdown, .http repeater, stream.proxy template, and a brand-new file.
@@ -4381,7 +4400,7 @@ export function onEvent(eventId, payload, ctx) {
     );
     assert!(ws_a.path().join(".floatsuite/data.db").exists());
     assert!(
-        h.find(Role::TreeItem, "data.db").is_some(),
+        !tree_item_centers(&h, "data.db").is_empty(),
         "sidebar should list .floatsuite/data.db"
     );
     assert!(h.find(Role::TreeItem, "data.db-wal").is_none());
@@ -4406,7 +4425,7 @@ export function onEvent(eventId, payload, ctx) {
     });
 
     // 3) Click `data.db` in sidebar -> opens read-only Winc SQLite viewer (`TabKind::Database`).
-    h.click(Role::TreeItem, "data.db");
+    click_first_tree_item(&mut h, "data.db");
     let db_id = match h
         .app
         .active_tab_id
@@ -7554,13 +7573,19 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
     );
     h.frame();
 
-    // 1) Default sidebar pins: history.flow, stream.proxy, data.db
-    assert!(h.find(Role::Button, "置顶项 history.flow").is_some());
-    assert!(h.find(Role::Button, "置顶项 stream.proxy").is_some());
-    assert!(h.find(Role::Button, "置顶项 data.db").is_some());
+    // 1) Default sidebar pins (`history.flow`, `stream.proxy`, `data.db`) render via `ui.tree`
+    //    above `.floatsuite` with identical alignment and chevron gutter.
+    let fs_y = h.get(Role::TreeItem, ".floatsuite").center().1;
+    let hist_pts = tree_item_centers(&h, "history.flow");
+    let stream_pts = tree_item_centers(&h, "stream.proxy");
+    let db_pts = tree_item_centers(&h, "data.db");
+    assert_eq!(hist_pts.len(), 2, "history.flow should appear in both pinned and .floatsuite trees");
+    assert_eq!(stream_pts.len(), 2, "stream.proxy should appear in both pinned and .floatsuite trees");
+    assert_eq!(db_pts.len(), 2, "data.db should appear in both pinned and .floatsuite trees");
+    assert!(hist_pts[0].1 < fs_y && stream_pts[0].1 < fs_y && db_pts[0].1 < fs_y);
 
     // Clicking pinned stream.proxy opens the Proxy tab directly.
-    h.click(Role::Button, "置顶项 stream.proxy");
+    h.click_at(stream_pts[0]);
     h.frame();
     assert!(
         h.app
@@ -7569,31 +7594,39 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
             .is_some_and(|t| t.kind == TabKind::Proxy)
     );
 
-    // 2) Right-click project file `notes.md` -> "置顶" pins it; right-click pinned row -> "取消置顶" removes it.
+    // 2) Right-click project file `notes.md` -> "置顶" pins it above `.floatsuite`; right-click
+    //    pinned row -> "取消置顶" removes it.
     h.secondary_click(Role::TreeItem, "notes.md");
     h.frame();
     h.click(Role::MenuItem, "置顶");
     h.frame();
-    assert!(h.find(Role::Button, "置顶项 notes.md").is_some());
+    let notes_pts = tree_item_centers(&h, "notes.md");
+    assert_eq!(notes_pts.len(), 2);
+    assert!(notes_pts[0].1 < fs_y);
 
-    h.secondary_click(Role::Button, "置顶项 notes.md");
+    h.secondary_click_at(notes_pts[0]);
     h.frame();
     h.click(Role::MenuItem, "取消置顶");
     h.frame();
-    assert!(h.find(Role::Button, "置顶项 notes.md").is_none());
+    assert_eq!(tree_item_centers(&h, "notes.md").len(), 1);
 
-    // 2b) Right-click folder `api-specs` -> "置顶", expand it right inside the pinned section,
+    // 2b) Right-click folder `api-specs` -> "置顶", expand it right inside the pinned `ui.tree`,
     //     and open its child `auth.json`!
     h.secondary_click(Role::TreeItem, "api-specs");
     h.frame();
     h.click(Role::MenuItem, "置顶");
     h.frame();
-    assert!(h.find(Role::Button, "置顶项 api-specs").is_some());
-    assert!(h.find(Role::Button, "置顶子项 auth.json").is_none());
-    h.click(Role::Button, "置顶项 api-specs");
+    let api_pts = tree_item_centers(&h, "api-specs");
+    assert_eq!(api_pts.len(), 2);
+    assert!(api_pts[0].1 < fs_y);
+    assert!(tree_item_centers(&h, "auth.json").is_empty());
+
+    h.click_at(api_pts[0]);
     h.frame();
-    assert!(h.find(Role::Button, "置顶子项 auth.json").is_some());
-    h.click(Role::Button, "置顶子项 auth.json");
+    let auth_pts = tree_item_centers(&h, "auth.json");
+    assert_eq!(auth_pts.len(), 1);
+    assert!(auth_pts[0].1 < h.get(Role::TreeItem, ".floatsuite").center().1);
+    h.click_at(auth_pts[0]);
     h.frame();
     assert!(
         h.app

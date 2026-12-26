@@ -48,6 +48,7 @@ enum SidebarAction {
     TogglePin(PathBuf),
     TogglePinnedDir(PathBuf),
     RestoreDirExpanded(PathBuf, bool),
+    RestorePinnedDirExpanded(PathBuf, bool),
     OpenProxy,
     OpenHistory,
     OpenPlugins,
@@ -465,13 +466,14 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 linked_global_bundles: &linked_global_bundles,
                 file_plugin_actions: &file_plugin_actions,
                 folder_plugin_actions: &folder_plugin_actions,
+                in_pinned_section: false,
             };
 
             match app.sidebar_mode {
                 SidebarMode::Files => {
-                    // Pinned workspace entries stay anchored right below the workspace header
-                    // above the scrollable file tree (default: history.flow, stream.proxy, data.db).
-                    // Pinned folders expand recursively right in place inside this section.
+                    // Pinned workspace entries rendered with the exact same `ui.tree` widget as
+                    // `.floatsuite` below: identical chevron gutter, icon alignment line, guide
+                    // lines, and recursive folder expansion.
                     if ws_root.is_some() && !app.tree_pinned.is_empty() {
                         let pinned_nodes: Vec<FileTreeNode> = app
                             .tree_pinned
@@ -496,52 +498,59 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     })
                             })
                             .collect();
-                        let active_selected = app.tree_selected.clone();
-                        let pinned_expanded = app.pinned_tree_expanded.clone();
-                        let active_pill_bg = crate::views::active_tab_bg(is_dark);
+                        let pinned_expanded_snapshot = app.pinned_tree_expanded.clone();
+                        let pinned_ctx = TreeRenderCtx {
+                            expanded_paths: &pinned_expanded_snapshot,
+                            in_pinned_section: true,
+                            ..ctx
+                        };
                         let needs_scroll =
-                            !pinned_expanded.is_empty() || pinned_nodes.len() > 6;
+                            !pinned_expanded_snapshot.is_empty() || pinned_nodes.len() > 6;
                         ui.column()
                             .w_fill()
                             .px(6)
                             .pt(2)
                             .pb(4)
-                            .gap(1)
+                            .gap(2)
                             .children(|ui| {
                                 ui.row()
                                     .w_fill()
-                                    .px(8)
-                                    .py(2)
+                                    .px(6)
+                                    .pt(2)
                                     .items_center()
                                     .children(|ui| {
                                         ui.text("置顶").text_size(10.5).muted();
                                     });
-                                let draw_list = |ui: &mut Ui<'_>,
-                                                 action: &mut Option<SidebarAction>| {
-                                    ui.column().w_fill().gap(1).children(|ui| {
-                                        for node in &pinned_nodes {
-                                            render_pinned_node(
-                                                ui,
-                                                node,
-                                                0,
-                                                true,
-                                                active_selected.as_deref(),
-                                                &pinned_expanded,
-                                                is_dark,
-                                                sb_bg,
-                                                active_pill_bg,
-                                                &ctx,
-                                                action,
-                                            );
-                                        }
-                                    });
-                                };
                                 if needs_scroll {
                                     ui.scroll().w_fill().max_h(260).children(|ui| {
-                                        draw_list(ui, &mut action);
+                                        ui.key("sidebar_pinned_tree", |ui| {
+                                            ui.tree(&mut app.tree_selected)
+                                                .selection(&mut app.tree_selection)
+                                                .expanded(&mut app.pinned_tree_expanded)
+                                                .children(|tree| {
+                                                    render_tree_nodes(
+                                                        tree,
+                                                        &pinned_nodes,
+                                                        &pinned_ctx,
+                                                        &mut action,
+                                                    );
+                                                });
+                                        });
                                     });
                                 } else {
-                                    draw_list(ui, &mut action);
+                                    ui.key("sidebar_pinned_tree", |ui| {
+                                        ui.tree(&mut app.tree_selected)
+                                            .selection(&mut app.tree_selection)
+                                            .expanded(&mut app.pinned_tree_expanded)
+                                            .children(|tree| {
+                                                render_tree_nodes(
+                                                    tree,
+                                                    &pinned_nodes,
+                                                    &pinned_ctx,
+                                                    &mut action,
+                                                );
+                                            });
+                                    });
                                 }
                             });
                         ui.separator();
@@ -1061,6 +1070,13 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     app.tree_expanded.remove(&dir_path);
                 }
             }
+            SidebarAction::RestorePinnedDirExpanded(dir_path, was_open) => {
+                if was_open {
+                    app.pinned_tree_expanded.insert(dir_path);
+                } else {
+                    app.pinned_tree_expanded.remove(&dir_path);
+                }
+            }
             SidebarAction::OpenProxy => app.open_proxy_tab(),
             SidebarAction::OpenHistory => app.open_history_tab(),
             SidebarAction::OpenPlugins => app.open_plugins_tab(),
@@ -1324,6 +1340,7 @@ fn renderable_dir_open_label(kind: RenderableDirKind) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
 struct TreeRenderCtx<'a> {
     ws_root: Option<&'a Path>,
     plugins_dir: Option<&'a Path>,
@@ -1340,6 +1357,7 @@ struct TreeRenderCtx<'a> {
     linked_global_bundles: &'a BTreeSet<PathBuf>,
     file_plugin_actions: &'a [ResolvedPluginMenuAction],
     folder_plugin_actions: &'a [ResolvedPluginMenuAction],
+    in_pinned_section: bool,
 }
 
 impl TreeRenderCtx<'_> {
@@ -1389,202 +1407,6 @@ impl TreeRenderCtx<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_pinned_node(
-    ui: &mut Ui<'_>,
-    node: &FileTreeNode,
-    depth: usize,
-    is_root_pin: bool,
-    active_selected: Option<&Path>,
-    pinned_expanded: &BTreeSet<PathBuf>,
-    is_dark: bool,
-    sb_bg: Color,
-    active_pill_bg: Color,
-    ctx: &TreeRenderCtx<'_>,
-    action: &mut Option<SidebarAction>,
-) {
-    let t = ui.theme();
-    let p = node.path.clone();
-    let name = node.name.as_str();
-    let is_dir = node.is_dir;
-    let protected = ctx.is_protected(&p);
-    let renderable_kind = is_dir.then(|| ctx.renderable_kind(&p)).flatten();
-    let is_expanded = is_dir && pinned_expanded.contains(&p);
-    let icon = if is_dir {
-        if p == ctx.global_root {
-            IconName::Globe
-        } else if let Some(kind) = renderable_kind {
-            renderable_dir_icon(kind)
-        } else if is_expanded {
-            IconName::FolderOpen
-        } else {
-            IconName::Folder
-        }
-    } else {
-        icon_for_file(&p, ctx.history_db)
-    };
-    let is_active = active_selected == Some(p.as_path());
-    let indent = (depth as f32) * 14.0;
-    let aria_prefix = if is_root_pin { "置顶项" } else { "置顶子项" };
-
-    ui.key(("pinned_node", depth, &p), |ui| {
-        let hovered = ui.local(("pinned_node_hover", depth, &p), || false);
-        let row_bg = if is_active {
-            active_pill_bg
-        } else if hovered {
-            t.muted
-        } else {
-            sb_bg
-        };
-        let mut unpin_clicked = false;
-        let mut chevron_clicked = false;
-
-        let (_, row_resp) = ui
-            .row()
-            .w_fill()
-            .h(26)
-            .pl(4.0 + indent)
-            .pr(4.0)
-            .gap(2)
-            .rounded(6)
-            .items_center()
-            .bg(row_bg)
-            .children_with_response(|ui| {
-                if is_dir {
-                    with_chrome_icons(ui, |ui| {
-                        let chev_icon = if is_expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        };
-                        if ui
-                            .button(if is_expanded { "折叠" } else { "展开" })
-                            .icon(chev_icon)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .aria_label(format_args!("展开置顶目录 {name}"))
-                            .tooltip(if is_expanded { "折叠目录" } else { "展开目录" })
-                            .clicked()
-                        {
-                            chevron_clicked = true;
-                        }
-                    });
-                } else if depth > 0 {
-                    // Align nested child files neatly with sibling folders.
-                    ui.row().w(20).h(1);
-                }
-
-                let hit = ui
-                    .stack()
-                    .w_fill()
-                    .min_w(0)
-                    .h_fill()
-                    .children(|ui| {
-                        ui.row()
-                            .w_fill()
-                            .h_fill()
-                            .px(4)
-                            .gap(7)
-                            .items_center()
-                            .children(|ui| {
-                                ui.icon(icon).size(14).text_color(if is_active {
-                                    t.accent
-                                } else {
-                                    crate::views::chrome_icon(is_dark)
-                                });
-                                ui.row()
-                                    .w_fill()
-                                    .min_w(0)
-                                    .overflow_hidden()
-                                    .children(|ui| {
-                                        ui.text(name).text_size(12.5).truncate();
-                                    });
-                            });
-                        ui.canvas(Sizing::FILL, Sizing::FILL)
-                            .track_pointer()
-                            .aria_role(cpui::accesskit::Role::Button)
-                            .aria_label(format_args!("{aria_prefix} {name}"))
-                            .paint(|_| {})
-                    });
-
-                let mods = ui.input().shift || ui.input().command;
-                if hit.double_clicked() && !mods && !protected && !is_root_pin {
-                    *action = Some(SidebarAction::PromptRename { target: p.clone() });
-                } else if hit.clicked() {
-                    if is_dir && renderable_kind.is_none() {
-                        *action = Some(SidebarAction::TogglePinnedDir(p.clone()));
-                    } else {
-                        *action = Some(SidebarAction::OpenPath(p.clone()));
-                    }
-                }
-
-                if is_dir {
-                    let mut drop = ui.drop_target::<DraggedTreePaths>(&hit);
-                    if let Some(DraggedTreePaths(srcs)) = drop.drop() {
-                        let filtered: Vec<PathBuf> =
-                            srcs.into_iter().filter(|s| s != &p).collect();
-                        if !filtered.is_empty() {
-                            *action = Some(SidebarAction::MoveEntries {
-                                srcs: filtered,
-                                dest_dir: p.clone(),
-                            });
-                        }
-                    }
-                    render_dir_context_menu(ui, &hit, node, protected, renderable_kind, ctx, action);
-                } else {
-                    render_file_context_menu(ui, &hit, &p, protected, ctx, action);
-                }
-
-                if is_root_pin && hovered {
-                    with_chrome_icons(ui, |ui| {
-                        if ui
-                            .button("取消置顶")
-                            .icon(IconName::PinOff)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .aria_label(format_args!("取消置顶 {name}"))
-                            .tooltip("取消置顶")
-                            .clicked()
-                        {
-                            unpin_clicked = true;
-                        }
-                    });
-                }
-            });
-
-        ui.local_mut(
-            ("pinned_node_hover", depth, &p),
-            || false,
-            |h| *h = row_resp.hovered(),
-        );
-        if chevron_clicked {
-            *action = Some(SidebarAction::TogglePinnedDir(p.clone()));
-        } else if unpin_clicked {
-            *action = Some(SidebarAction::TogglePin(p.clone()));
-        }
-    });
-
-    if is_expanded {
-        for child in &node.children {
-            render_pinned_node(
-                ui,
-                child,
-                depth + 1,
-                false,
-                active_selected,
-                pinned_expanded,
-                is_dark,
-                sb_bg,
-                active_pill_bg,
-                ctx,
-                action,
-            );
-        }
-    }
-}
-
 fn render_tree_nodes(
     tree: &mut cpui::TreeUi<'_, '_, PathBuf>,
     nodes: &[FileTreeNode],
@@ -1621,18 +1443,22 @@ fn render_tree_nodes(
                 // renderable directory (`.floatsuite/config`, `.floatsuite/plugins`, `*.plugin/`).
                 let mut restore_target: Option<bool> = None;
                 ui.local_mut(
-                    ("pkg_expand_lock", dir_path.clone()),
+                    ("pkg_expand_lock", ctx.in_pinned_section, dir_path.clone()),
                     || None::<bool>,
                     |slot| {
                         restore_target = slot.take();
                     },
                 );
                 if let Some(prev_open) = restore_target {
-                    *action = Some(SidebarAction::RestoreDirExpanded(dir_path.clone(), prev_open));
+                    *action = Some(if ctx.in_pinned_section {
+                        SidebarAction::RestorePinnedDirExpanded(dir_path.clone(), prev_open)
+                    } else {
+                        SidebarAction::RestoreDirExpanded(dir_path.clone(), prev_open)
+                    });
                 }
                 if resp.submitted() {
                     ui.local_mut(
-                        ("pkg_expand_lock", dir_path.clone()),
+                        ("pkg_expand_lock", ctx.in_pinned_section, dir_path.clone()),
                         || None::<bool>,
                         |slot| *slot = Some(was_expanded),
                     );
@@ -1654,7 +1480,11 @@ fn render_tree_nodes(
                         target: dir_path.clone(),
                     });
                 } else if resp.clicked() && !resp.double_clicked() && !mods {
-                    *action = Some(SidebarAction::ToggleDir(dir_path.clone()));
+                    *action = Some(if ctx.in_pinned_section {
+                        SidebarAction::TogglePinnedDir(dir_path.clone())
+                    } else {
+                        SidebarAction::ToggleDir(dir_path.clone())
+                    });
                 }
             }
             let drag_batch = ctx.mutable_batch_for(&dir_path);
