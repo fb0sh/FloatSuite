@@ -21,7 +21,8 @@ pub mod toml_editor;
 pub mod toml_meta;
 pub mod webview_host;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cpui::accesskit::Role;
 use cpui::{
@@ -32,7 +33,7 @@ use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::file_dialog::{self, DialogPurpose};
 use crate::state::{
     BottomTerminalDrag, CaExportFormat, DEFAULT_BOTTOM_TERMINAL_HEIGHT, DEFAULT_SIDEBAR_WIDTH,
-    FloatSuiteApp, MarkdownViewMode, SidebarDrag, TabKind, ThemeMode,
+    FloatSuiteApp, MarkdownViewMode, NoticeTone, SettingsSection, SidebarDrag, TabKind, ThemeMode,
 };
 
 /// Sidebar expand/collapse slide duration matching Winc (`SIDEBAR_ANIMATION = 200ms`).
@@ -280,6 +281,9 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.check_config_mtime_on_focus();
     }
     app.plugins.was_window_focused = window_focused;
+    if !app.ai_panel_visible {
+        app.ai.input_focused = false;
+    }
     dispatch_actions(app, ui);
     app.terminal_focused = false;
     handle_file_dialogs(app, ui);
@@ -606,8 +610,12 @@ fn dispatch_actions(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     // not marked `active_in_terminal` yield to the focused PTY shell so Ctrl+W/Ctrl+S/Ctrl+N
     // do not hijack shell editing; macOS Cmd shortcuts never collide with PTY control bytes.
     let yield_non_terminal_cmds = app.terminal_focused && !cfg!(target_os = "macos");
+    // While the AI composer holds focus, Mod+Enter belongs to AI Send/Steer and must never
+    // trigger `Cmd::SendRepeater` on an underlying Repeater tab.
+    let ai_input_focused = app.ai_panel_visible && app.ai.input_focused;
     for cmd in Cmd::DISPATCH_ALL {
-        let enabled = !yield_non_terminal_cmds || cmd.active_in_terminal();
+        let enabled = (!yield_non_terminal_cmds || cmd.active_in_terminal())
+            && !(ai_input_focused && cmd == Cmd::SendRepeater);
         ui.set_action_enabled(cmd, enabled);
     }
     for cmd in Cmd::DISPATCH_ALL {
@@ -1953,14 +1961,14 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                                         let (_, pill_resp) = ui
                                             .row()
                                             .h(26)
-                                            .pl(8)
+                                            .pl(7)
                                             .pr(3)
                                             .gap(2)
                                             .items_center()
                                             .rounded(8)
                                             .bg(tab_bg)
                                             .children_with_response(|ui| {
-                                                ui.row().gap(5).items_center().children(|ui| {
+                                                ui.row().gap(3).items_center().children(|ui| {
                                                     ui.canvas(6, 6)
                                                         .pointer_events_none()
                                                         .paint(|p| {
@@ -1971,9 +1979,9 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                                                             );
                                                         });
                                                     let mut label_theme = ui.theme();
-                                                    label_theme.font_size = 13.0;
-                                                    label_theme.control_height = 24.0;
-                                                    label_theme.spacing = 4.0;
+                                                    label_theme.font_size_sm = 13.0;
+                                                    label_theme.control_height_sm = 22.0;
+                                                    label_theme.spacing = 2.0;
                                                     label_theme.foreground = if *exited {
                                                         t.muted_foreground
                                                     } else if is_active {
@@ -1986,6 +1994,7 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                                                     let btn_resp =
                                                         ui.with_theme(label_theme, |ui| {
                                                             ui.button(format_args!("{label}"))
+                                                                .small()
                                                                 .ghost()
                                                                 .aria_label(format_args!(
                                                                     "底部终端标签 {label}"
@@ -2093,6 +2102,7 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                                     .button("新建底部终端")
                                     .icon(IconName::Plus)
                                     .icon_only()
+                                    .small()
                                     .ghost()
                                     .aria_label("新建底部终端")
                                     .tooltip("新建终端会话")
@@ -2104,6 +2114,7 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                                     .button("全部终端标签")
                                     .icon(IconName::ChevronDown)
                                     .icon_only()
+                                    .small()
                                     .ghost()
                                     .aria_label("全部终端标签")
                                     .tooltip("全部终端标签")
@@ -2127,6 +2138,7 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                                     .button("移至标签页")
                                     .icon(IconName::PanelBottomToEditor)
                                     .icon_only()
+                                    .small()
                                     .ghost()
                                     .aria_label("移至主标签页")
                                     .tooltip("移至主标签栏")
@@ -2144,6 +2156,7 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                                 .button(max_tip)
                                 .icon(max_icon)
                                 .icon_only()
+                                .small()
                                 .ghost()
                                 .aria_label(max_tip)
                                 .tooltip(max_tip)
@@ -2156,6 +2169,7 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                                 .button("关闭底部终端")
                                 .icon(IconName::CollapseDown)
                                 .icon_only()
+                                .small()
                                 .ghost()
                                 .aria_label("关闭底部终端")
                                 .tooltip("隐藏终端面板")
@@ -2225,16 +2239,63 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
     }
 }
 
+#[derive(Clone, Default)]
+struct StatusBreadcrumbCache {
+    ws_root: Option<PathBuf>,
+    file_path: PathBuf,
+    lang_name: &'static str,
+    breadcrumb: Option<Arc<str>>,
+}
+
+fn format_status_breadcrumb(root: &Path, file_path: &Path) -> Arc<str> {
+    let root_name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace");
+    match file_path.strip_prefix(root) {
+        Ok(rel) => {
+            let mut out = String::with_capacity(root_name.len() + rel.as_os_str().len() + 16);
+            out.push_str(root_name);
+            for comp in rel.components() {
+                if let std::path::Component::Normal(seg) = comp {
+                    out.push_str("  ›  ");
+                    out.push_str(&seg.to_string_lossy());
+                }
+            }
+            Arc::from(out)
+        }
+        Err(_) => Arc::from(file_path.display().to_string()),
+    }
+}
+
+enum StatusBarAction {
+    OpenProxyTab,
+    ToggleProxy,
+    ToggleIntercept,
+    ForwardAllIntercept,
+    CopyProxyAddr(String),
+    CopyProxyCmd,
+    OpenSettings(SettingsSection),
+    ExportCa(CaExportFormat),
+    OpenHistoryTab,
+    RefreshHistory,
+    ToggleTheme,
+    ToggleBottomTerminal,
+    NewBottomTerminal,
+    NewMainTerminalTab,
+    ToggleAiPanel,
+    NewAiSession,
+    ToggleNoticePanel,
+    ToggleNoticeDnd,
+    MarkAllNoticesRead,
+    ClearAllNotices,
+}
+
 fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
-    let outer_bg = shell_bg(t.is_dark());
-    let mut open_proxy_tab = false;
-    let mut toggle_intercept = false;
-    let mut export_ca_pem = false;
-    let mut toggle_theme = false;
-    let mut toggle_bottom = false;
-    let mut toggle_ai = false;
-    let mut open_settings = false;
+    let is_dark = t.is_dark();
+    let outer_bg = shell_bg(is_dark);
+    let mut action: Option<StatusBarAction> = None;
     let bottom_term_key = cmd_shortcut_label(ui, Cmd::ToggleBottomTerminal);
     let toggle_ai_key = cmd_shortcut_label(ui, Cmd::ToggleAiPanel);
     let open_settings_key = cmd_shortcut_label(ui, Cmd::OpenSettings);
@@ -2248,37 +2309,64 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         if file.load_failed {
             return None;
         }
-        let (line, col) = file.cursor_line_col();
-        let eol = file.line_ending_label();
-        let lang = syntax::SyntaxLang::from_path(&file.path).display_name();
-        let breadcrumb = app.workspace.as_ref().map(|ws| {
-            let root_name = ws
-                .root
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("workspace");
-            match file.path.strip_prefix(&ws.root) {
-                Ok(rel) => {
-                    let mut parts = vec![root_name.to_owned()];
-                    for comp in rel.components() {
-                        if let std::path::Component::Normal(seg) = comp {
-                            parts.push(seg.to_string_lossy().into_owned());
-                        }
-                    }
-                    parts.join("  ›  ")
-                }
-                Err(_) => file.path.display().to_string(),
-            }
-        });
         let show_editor_metrics = !(file.uses_visual_toml_editor()
             && file.toml_mode == crate::state::TomlEditMode::Visual);
-        Some((line, col, eol, lang, breadcrumb, show_editor_metrics))
+        let ws_root_ref = app.workspace.as_ref().map(|ws| ws.root.as_path());
+        let file_path = file.path.as_path();
+        let (lang, breadcrumb) = ui.local_mut(
+            "status_bar_breadcrumb_cache",
+            StatusBreadcrumbCache::default,
+            |cache| {
+                if cache.ws_root.as_deref() != ws_root_ref
+                    || cache.file_path.as_path() != file_path
+                {
+                    cache.ws_root = ws_root_ref.map(PathBuf::from);
+                    cache.file_path.clear();
+                    cache.file_path.push(file_path);
+                    cache.lang_name = syntax::SyntaxLang::from_path(file_path).display_name();
+                    cache.breadcrumb =
+                        ws_root_ref.map(|root| format_status_breadcrumb(root, file_path));
+                }
+                (cache.lang_name, cache.breadcrumb.clone())
+            },
+        );
+        let metrics = if show_editor_metrics {
+            let (line, col) = file.cursor_line_col();
+            let eol = file.line_ending_label();
+            Some((line, col, eol, lang))
+        } else {
+            None
+        };
+        Some((metrics, breadcrumb))
     });
+
+    // Dedicated compact footer theme: 22px `.small()` controls centered inside the 26px footer
+    // leave 2px vertical breathing room so active pills never clip top/bottom.
+    let mut footer_theme = t;
+    footer_theme.foreground = chrome_icon(is_dark);
+    footer_theme.control_height_sm = 22.0;
+    footer_theme.font_size_sm = 11.5;
+    footer_theme.radius = 5.0;
+
+    let mut active_footer_theme = footer_theme;
+    active_footer_theme.foreground = t.accent;
+
+    let active_pill_bg = t.accent.alpha(if is_dark { 0.24 } else { 0.14 });
+    let proxy_running = app.proxy.running;
+    let intercept_on = app.proxy.intercept_enabled;
+    let queue_empty = app.proxy.queue.is_empty();
+    let has_workspace = app.workspace.is_some();
+    let bottom_open = app.bottom_terminal_open;
+    let ai_visible = app.ai_panel_visible;
+    let notice_panel_open = app.notices.panel_open;
+    let notice_dnd = app.notices.do_not_disturb;
+    let notice_unread = app.notices.unread_count();
+    let notice_total = app.notices.items.len();
 
     // Seamless Winc footer sitting directly on the outer shell tray (no harsh divider line)
     ui.row()
         .w_fill()
-        .h(25)
+        .h(26)
         .px(12)
         .gap(8)
         .items_center()
@@ -2288,28 +2376,71 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 .proxy
                 .bound_addr
                 .as_deref()
-                .unwrap_or(app.proxy.listen_addr_input.as_str());
-            let dot_color = if app.proxy.running {
+                .unwrap_or(app.proxy.listen_addr_input.as_str())
+                .to_owned();
+            let dot_color = if proxy_running {
                 t.success
             } else {
                 t.muted_foreground.alpha(0.6)
             };
-            with_chrome_icons(ui, |ui| {
-                ui.row().gap(5).items_center().children(|ui| {
+
+            ui.with_theme(footer_theme, |ui| {
+                let proxy_btn = ui.row().h(22).gap(5).items_center().children(|ui| {
                     ui.canvas(6, 6).pointer_events_none().paint(|p| {
                         p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, dot_color);
                     });
-                    let pill = ui
-                        .button(format_args!("Proxy {addr_label}"))
+                    ui.button(format_args!("Proxy {addr_label}"))
                         .ghost()
                         .small()
-                        .aria_label("打开 Proxy 状态");
-                    if pill.clicked() {
-                        open_proxy_tab = true;
-                    }
+                        .aria_label("打开 Proxy 状态")
+                        .response()
+                });
+                if proxy_btn.clicked() {
+                    action = Some(StatusBarAction::OpenProxyTab);
+                }
+                ui.context_menu(&proxy_btn).children(|ui| {
+                    ui.with_theme(t, |ui| {
+                        let (toggle_label, toggle_icon) = if proxy_running {
+                            ("停止代理", IconName::Pause)
+                        } else {
+                            ("启动代理", IconName::Play)
+                        };
+                        if ui.menu_item(toggle_label).icon(toggle_icon).clicked() {
+                            action = Some(StatusBarAction::ToggleProxy);
+                        }
+                        let intercept_item = if intercept_on {
+                            "关闭 Intercept"
+                        } else {
+                            "开启 Intercept"
+                        };
+                        if ui.menu_item(intercept_item).icon(IconName::Zap).clicked() {
+                            action = Some(StatusBarAction::ToggleIntercept);
+                        }
+                        ui.menu_separator();
+                        if ui.menu_item("复制代理地址").icon(IconName::Copy).clicked() {
+                            action = Some(StatusBarAction::CopyProxyAddr(addr_label.clone()));
+                        }
+                        if ui
+                            .menu_item("复制 HTTPS_PROXY 命令")
+                            .icon(IconName::Terminal)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::CopyProxyCmd);
+                        }
+                        ui.menu_separator();
+                        if ui
+                            .menu_item("打开 stream.proxy")
+                            .icon(IconName::Zap)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::OpenProxyTab);
+                        }
+                        if ui.menu_item("代理设置").icon(IconName::Settings).clicked() {
+                            action = Some(StatusBarAction::OpenSettings(SettingsSection::Proxy));
+                        }
+                    });
                 });
 
-                let intercept_on = app.proxy.intercept_enabled;
                 let intercept_text = if intercept_on {
                     "Intercept ON"
                 } else {
@@ -2320,34 +2451,65 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 } else {
                     t.muted_foreground.alpha(0.45)
                 };
-                let mut intercept_theme = ui.theme();
-                if intercept_on {
-                    intercept_theme.foreground = t.accent;
-                }
-                ui.row()
+                let intercept_theme = if intercept_on {
+                    active_footer_theme
+                } else {
+                    footer_theme
+                };
+                let intercept_btn = ui
+                    .row()
+                    .h(22)
                     .pl(6)
                     .pr(2)
                     .gap(4)
                     .items_center()
                     .rounded(5)
                     .when(intercept_on, |r| {
-                        r.bg(t.accent.alpha(if t.is_dark() { 0.22 } else { 0.12 }))
+                        r.bg(t.accent.alpha(if is_dark { 0.22 } else { 0.12 }))
                     })
                     .children(|ui| {
                         ui.canvas(6, 6).pointer_events_none().paint(|p| {
                             p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, intercept_dot);
                         });
                         ui.with_theme(intercept_theme, |ui| {
-                            let intercept_btn = ui
-                                .button(intercept_text)
+                            ui.button(intercept_text)
                                 .ghost()
                                 .small()
-                                .aria_label("切换拦截状态");
-                            if intercept_btn.clicked() {
-                                toggle_intercept = true;
-                            }
-                        });
+                                .aria_label("切换拦截状态")
+                                .response()
+                        })
                     });
+                if intercept_btn.clicked() {
+                    action = Some(StatusBarAction::ToggleIntercept);
+                }
+                ui.context_menu(&intercept_btn).children(|ui| {
+                    ui.with_theme(t, |ui| {
+                        let toggle_label = if intercept_on {
+                            "关闭拦截"
+                        } else {
+                            "开启拦截"
+                        };
+                        if ui.menu_item(toggle_label).icon(IconName::Zap).clicked() {
+                            action = Some(StatusBarAction::ToggleIntercept);
+                        }
+                        if ui
+                            .menu_item("全部放行")
+                            .icon(IconName::ArrowRight)
+                            .disabled(queue_empty)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::ForwardAllIntercept);
+                        }
+                        ui.menu_separator();
+                        if ui
+                            .menu_item("打开 stream.proxy")
+                            .icon(IconName::Zap)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::OpenProxyTab);
+                        }
+                    });
+                });
             });
 
             ui.row().w_fill().min_w(0).overflow_hidden().children(|ui| {
@@ -2356,7 +2518,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .text_size(11.5)
                         .muted()
                         .truncate();
-                } else if let Some((_, _, _, _, Some(ref crumb), _)) = active_file_meta {
+                } else if let Some((_, Some(ref crumb))) = active_file_meta {
                     ui.text(format_args!("{crumb}"))
                         .text_size(11.5)
                         .muted()
@@ -2364,7 +2526,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 }
             });
 
-            if let Some((line, col, eol, lang, _, true)) = &active_file_meta {
+            if let Some((Some((line, col, eol, lang)), _)) = &active_file_meta {
                 ui.row().gap(10).items_center().children(|ui| {
                     ui.text(format_args!("{line}:{col}"))
                         .text_size(11.5)
@@ -2377,21 +2539,66 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 });
             }
 
-            with_chrome_icons(ui, |ui| {
+            ui.with_theme(footer_theme, |ui| {
                 let ca_btn = ui
                     .button("CA 证书")
                     .icon(IconName::Shield)
                     .ghost()
                     .small()
-                    .aria_label("导出 CA 证书");
+                    .aria_label("导出 CA 证书")
+                    .response();
                 if ca_btn.clicked() {
-                    export_ca_pem = true;
+                    action = Some(StatusBarAction::ExportCa(CaExportFormat::Pem));
                 }
+                ui.context_menu(&ca_btn).children(|ui| {
+                    ui.with_theme(t, |ui| {
+                        if ui
+                            .menu_item("导出 PEM 证书")
+                            .icon(IconName::Shield)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::ExportCa(CaExportFormat::Pem));
+                        }
+                        if ui
+                            .menu_item("导出 DER 证书")
+                            .icon(IconName::Shield)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::ExportCa(CaExportFormat::Der));
+                        }
+                    });
+                });
 
-                ui.text(format_args!("{} 条", app.history.total_count))
-                    .text_size(11.5)
-                    .muted()
-                    .tabular_nums(true);
+                let history_btn = ui
+                    .row()
+                    .h(22)
+                    .items_center()
+                    .tabular_nums(true)
+                    .children(|ui| {
+                        ui.button(format_args!("{} 条", app.history.total_count))
+                            .ghost()
+                            .small()
+                            .aria_label("历史流量统计")
+                            .tooltip("打开 history.flow")
+                            .response()
+                    });
+                if history_btn.clicked() {
+                    action = Some(StatusBarAction::OpenHistoryTab);
+                }
+                ui.context_menu(&history_btn).children(|ui| {
+                    ui.with_theme(t, |ui| {
+                        if ui
+                            .menu_item("打开 history.flow")
+                            .icon(IconName::History)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::OpenHistoryTab);
+                        }
+                        if ui.menu_item("刷新历史").icon(IconName::Refresh).clicked() {
+                            action = Some(StatusBarAction::RefreshHistory);
+                        }
+                    });
+                });
 
                 let (theme_icon, theme_tip) = match app.theme_mode {
                     ThemeMode::Light => (IconName::Moon, "切换为深色主题"),
@@ -2406,109 +2613,367 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .aria_label("切换主题")
                     .tooltip(theme_tip);
                 if theme_btn.clicked() {
-                    toggle_theme = true;
+                    action = Some(StatusBarAction::ToggleTheme);
                 }
 
-                ui.row()
+                let term_theme = if bottom_open {
+                    active_footer_theme
+                } else {
+                    footer_theme
+                };
+                let term_btn = ui
+                    .row()
+                    .h(22)
+                    .items_center()
                     .rounded(5)
-                    .when(app.bottom_terminal_open, |r| {
-                        r.bg(t.accent.alpha(if t.is_dark() { 0.24 } else { 0.14 }))
-                            .text_color(t.accent)
-                    })
+                    .when(bottom_open, |r| r.bg(active_pill_bg))
                     .children(|ui| {
-                        let term_btn = ui
-                            .button("切换底部终端")
+                        ui.with_theme(term_theme, |ui| {
+                            ui.button("切换底部终端")
+                                .icon(IconName::Terminal)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("切换底部终端")
+                                .tooltip(format_args!("切换底部终端 ({bottom_term_key})"))
+                                .response()
+                        })
+                    });
+                if term_btn.clicked() {
+                    action = Some(StatusBarAction::ToggleBottomTerminal);
+                }
+                ui.context_menu(&term_btn).children(|ui| {
+                    ui.with_theme(t, |ui| {
+                        let toggle_label = if bottom_open {
+                            "隐藏终端面板"
+                        } else {
+                            "显示终端面板"
+                        };
+                        if ui
+                            .menu_item(toggle_label)
+                            .icon(IconName::PanelBottom)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::ToggleBottomTerminal);
+                        }
+                        if ui
+                            .menu_item("新建终端标签页")
+                            .icon(IconName::Plus)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::NewBottomTerminal);
+                        }
+                        if ui
+                            .menu_item("在主标签栏新建终端")
                             .icon(IconName::Terminal)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .aria_label("切换底部终端")
-                            .tooltip(format_args!("切换底部终端 ({bottom_term_key})"));
-                        if term_btn.clicked() {
-                            toggle_bottom = true;
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::NewMainTerminalTab);
                         }
                     });
+                });
 
-                ui.row()
+                let ai_theme = if ai_visible {
+                    active_footer_theme
+                } else {
+                    footer_theme
+                };
+                let ai_btn = ui
+                    .row()
+                    .h(22)
+                    .items_center()
                     .rounded(5)
-                    .when(app.ai_panel_visible, |r| {
-                        r.bg(t.accent.alpha(if t.is_dark() { 0.24 } else { 0.14 }))
-                            .text_color(t.accent)
-                    })
+                    .when(ai_visible, |r| r.bg(active_pill_bg))
                     .children(|ui| {
-                        let ai_btn = ui
-                            .button("切换 AI 面板")
+                        ui.with_theme(ai_theme, |ui| {
+                            ui.button("切换 AI 面板")
+                                .icon(IconName::MessageSquare)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("切换 AI 面板")
+                                .tooltip(format_args!("AI 助手 ({toggle_ai_key})"))
+                                .response()
+                        })
+                    });
+                if ai_btn.clicked() {
+                    action = Some(StatusBarAction::ToggleAiPanel);
+                }
+                ui.context_menu(&ai_btn).children(|ui| {
+                    ui.with_theme(t, |ui| {
+                        let toggle_label = if ai_visible {
+                            "隐藏 AI 面板"
+                        } else {
+                            "显示 AI 面板"
+                        };
+                        if ui
+                            .menu_item(toggle_label)
                             .icon(IconName::MessageSquare)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .aria_label("切换 AI 面板")
-                            .tooltip(format_args!("AI 助手 ({toggle_ai_key})"));
-                        if ai_btn.clicked() {
-                            toggle_ai = true;
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::ToggleAiPanel);
+                        }
+                        if ui
+                            .menu_item("新建 AI 会话")
+                            .icon(IconName::Plus)
+                            .disabled(!has_workspace)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::NewAiSession);
+                        }
+                        ui.menu_separator();
+                        if ui
+                            .menu_item("打开 AI 设置")
+                            .icon(IconName::Settings)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::OpenSettings(SettingsSection::Ai));
                         }
                     });
+                });
 
                 let settings_active = app
                     .active_tab_id
                     .and_then(|id| app.tabs.iter().find(|tb| tb.id == id))
                     .is_some_and(|tb| tb.kind == TabKind::Settings);
-                ui.row()
+                let settings_theme = if settings_active {
+                    active_footer_theme
+                } else {
+                    footer_theme
+                };
+                let settings_btn = ui
+                    .row()
+                    .h(22)
+                    .items_center()
                     .rounded(5)
-                    .when(settings_active, |r| {
-                        r.bg(t.accent.alpha(if t.is_dark() { 0.24 } else { 0.14 }))
-                            .text_color(t.accent)
-                    })
+                    .when(settings_active, |r| r.bg(active_pill_bg))
                     .children(|ui| {
-                        let settings_btn = ui
-                            .button("设置")
+                        ui.with_theme(settings_theme, |ui| {
+                            ui.button("设置")
+                                .icon(IconName::Settings)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("设置")
+                                .tooltip(format_args!("工作台与 AI 设置 ({open_settings_key})"))
+                                .response()
+                        })
+                    });
+                if settings_btn.clicked() {
+                    action = Some(StatusBarAction::OpenSettings(app.settings_section));
+                }
+                ui.context_menu(&settings_btn).children(|ui| {
+                    ui.with_theme(t, |ui| {
+                        if ui
+                            .menu_item("AI 助手设置")
+                            .icon(IconName::MessageSquare)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::OpenSettings(SettingsSection::Ai));
+                        }
+                        if ui
+                            .menu_item("代理与 TLS 设置")
+                            .icon(IconName::Zap)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::OpenSettings(SettingsSection::Proxy));
+                        }
+                        if ui
+                            .menu_item("工作台与快捷键")
                             .icon(IconName::Settings)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .aria_label("设置")
-                            .tooltip(format_args!("工作台与 AI 设置 ({open_settings_key})"));
-                        if settings_btn.clicked() {
-                            open_settings = true;
+                            .clicked()
+                        {
+                            action =
+                                Some(StatusBarAction::OpenSettings(SettingsSection::Workbench));
+                        }
+                        if ui.menu_item("插件管理").icon(IconName::Plug).clicked() {
+                            action = Some(StatusBarAction::OpenSettings(SettingsSection::Plugins));
                         }
                     });
+                });
 
-                notice::show_status_bar_notice_button(app, ui);
+                let notice_theme = if notice_panel_open {
+                    active_footer_theme
+                } else {
+                    footer_theme
+                };
+                let notice_icon = if notice_dnd {
+                    IconName::BellOff
+                } else {
+                    IconName::Bell
+                };
+                let highest_tone = app
+                    .notices
+                    .highest_unread_tone()
+                    .unwrap_or(NoticeTone::Info);
+                let badge_bg = match highest_tone {
+                    NoticeTone::Danger => t.danger,
+                    NoticeTone::Warning => t.warning,
+                    NoticeTone::Success => t.success,
+                    NoticeTone::Info | NoticeTone::Neutral => t.accent,
+                };
+                let (notice_btn, notice_row_resp) = ui
+                    .row()
+                    .h(22)
+                    .px(if notice_unread > 0 { 4 } else { 0 })
+                    .gap(4)
+                    .items_center()
+                    .rounded(5)
+                    .when(notice_panel_open, |r| r.bg(active_pill_bg))
+                    .when(!notice_panel_open && notice_unread > 0, |r| {
+                        r.hover(|s| s.bg(t.muted))
+                    })
+                    .children_with_response(|ui| {
+                        let btn = ui.with_theme(notice_theme, |ui| {
+                            let builder = ui
+                                .button("通知中心")
+                                .icon(notice_icon)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("通知中心");
+                            if notice_dnd {
+                                builder
+                                    .tooltip(format_args!(
+                                        "通知中心（免打扰已开启 · {notice_unread} 条未读 / 共 {notice_total} 条）"
+                                    ))
+                                    .response()
+                            } else if notice_unread > 0 {
+                                builder
+                                    .tooltip(format_args!(
+                                        "通知中心（{notice_unread} 条未读 / 共 {notice_total} 条）"
+                                    ))
+                                    .response()
+                            } else {
+                                builder
+                                    .tooltip(format_args!("通知中心（共 {notice_total} 条）"))
+                                    .response()
+                            }
+                        });
+                        if notice_unread > 0 {
+                            ui.row()
+                                .h(15)
+                                .min_w(16)
+                                .px(4)
+                                .center()
+                                .rounded_full()
+                                .bg(badge_bg)
+                                .children(|ui| {
+                                    if notice_unread > 99 {
+                                        ui.text("99+")
+                                            .text_size(10.0)
+                                            .tabular_nums(true)
+                                            .text_color(t.accent_foreground);
+                                    } else {
+                                        ui.text(format_args!("{notice_unread}"))
+                                            .text_size(10.0)
+                                            .tabular_nums(true)
+                                            .text_color(t.accent_foreground);
+                                    }
+                                });
+                        }
+                        btn
+                    });
+                if notice_btn.clicked() || notice_row_resp.clicked() {
+                    action = Some(StatusBarAction::ToggleNoticePanel);
+                }
+                ui.context_menu(&notice_btn).children(|ui| {
+                    ui.with_theme(t, |ui| {
+                        let toggle_label = if notice_panel_open {
+                            "关闭通知中心"
+                        } else {
+                            "打开通知中心"
+                        };
+                        if ui.menu_item(toggle_label).icon(IconName::Bell).clicked() {
+                            action = Some(StatusBarAction::ToggleNoticePanel);
+                        }
+                        let (dnd_label, dnd_icon) = if notice_dnd {
+                            ("关闭免打扰", IconName::Bell)
+                        } else {
+                            ("开启免打扰", IconName::BellOff)
+                        };
+                        if ui.menu_item(dnd_label).icon(dnd_icon).clicked() {
+                            action = Some(StatusBarAction::ToggleNoticeDnd);
+                        }
+                        ui.menu_separator();
+                        if ui
+                            .menu_item("全部标为已读")
+                            .icon(IconName::Check)
+                            .disabled(notice_unread == 0)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::MarkAllNoticesRead);
+                        }
+                        if ui
+                            .menu_item("清空通知")
+                            .icon(IconName::Trash)
+                            .disabled(notice_total == 0)
+                            .clicked()
+                        {
+                            action = Some(StatusBarAction::ClearAllNotices);
+                        }
+                    });
+                });
             });
         });
 
-    if open_proxy_tab {
-        app.open_proxy_tab();
-    }
-    if toggle_intercept {
-        app.toggle_intercept();
-    }
-    if export_ca_pem {
-        app.pending_ca_export_format = Some(CaExportFormat::Pem);
-        app.show_file_dialog(
-            ui,
-            DialogPurpose::ExportCa,
-            FileDialog::save_file()
-                .title("导出 Root CA 证书 (PEM)")
-                .file_name("floatsuite-ca.crt")
-                .filter("PEM Certificate", &["crt", "pem"]),
-        );
-    }
-    if toggle_theme {
-        let next = match app.theme_mode {
-            ThemeMode::Light => ThemeMode::Dark,
-            ThemeMode::Dark => ThemeMode::Light,
-        };
-        settings::apply_theme_mode(app, next, ui);
-    }
-    if toggle_bottom {
-        app.toggle_bottom_terminal();
-    }
-    if toggle_ai {
-        app.toggle_ai_panel();
-    }
-    if open_settings {
-        app.open_settings_tab(app.settings_section);
+    if let Some(act) = action {
+        match act {
+            StatusBarAction::OpenProxyTab => app.open_proxy_tab(),
+            StatusBarAction::ToggleProxy => app.toggle_proxy(),
+            StatusBarAction::ToggleIntercept => app.toggle_intercept(),
+            StatusBarAction::ForwardAllIntercept => app.forward_all_intercept(),
+            StatusBarAction::CopyProxyAddr(addr) => {
+                app.clipboard.write_text(ui, &addr);
+                app.status_message = Some(format!("已复制代理地址: {addr}"));
+            }
+            StatusBarAction::CopyProxyCmd => {
+                let cmd = app.proxy.proxy_cmd_display.clone();
+                app.clipboard.write_text(ui, &cmd);
+                app.status_message = Some("已复制代理环境变量命令到剪贴板".to_owned());
+            }
+            StatusBarAction::OpenSettings(section) => app.open_settings_tab(section),
+            StatusBarAction::ExportCa(format) => {
+                app.pending_ca_export_format = Some(format);
+                let dialog = match format {
+                    CaExportFormat::Pem => FileDialog::save_file()
+                        .title("导出 Root CA 证书 (PEM)")
+                        .file_name("floatsuite-ca.crt")
+                        .filter("PEM Certificate", &["crt", "pem"]),
+                    CaExportFormat::Der => FileDialog::save_file()
+                        .title("导出 Root CA 证书 (DER)")
+                        .file_name("floatsuite-ca.der")
+                        .filter("DER Certificate", &["der", "cer"]),
+                };
+                app.show_file_dialog(ui, DialogPurpose::ExportCa, dialog);
+            }
+            StatusBarAction::OpenHistoryTab => app.open_history_tab(),
+            StatusBarAction::RefreshHistory => {
+                app.refresh_history_query();
+                app.backend.refresh_history_count();
+            }
+            StatusBarAction::ToggleTheme => {
+                let next = match app.theme_mode {
+                    ThemeMode::Light => ThemeMode::Dark,
+                    ThemeMode::Dark => ThemeMode::Light,
+                };
+                settings::apply_theme_mode(app, next, ui);
+            }
+            StatusBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
+            StatusBarAction::NewBottomTerminal => app.add_bottom_terminal(),
+            StatusBarAction::NewMainTerminalTab => app.open_terminal_tab(),
+            StatusBarAction::ToggleAiPanel => app.toggle_ai_panel(),
+            StatusBarAction::NewAiSession => {
+                app.ai_panel_visible = true;
+                app.new_ai_session();
+            }
+            StatusBarAction::ToggleNoticePanel => app.toggle_notice_panel(),
+            StatusBarAction::ToggleNoticeDnd => {
+                app.notices.do_not_disturb = !app.notices.do_not_disturb;
+            }
+            StatusBarAction::MarkAllNoticesRead => app.mark_all_notices_read(),
+            StatusBarAction::ClearAllNotices => app.clear_all_notices(),
+        }
     }
 }
 

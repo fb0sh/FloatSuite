@@ -1,0 +1,530 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use cpui::{Key, Shortcut};
+use cpui_test::{Harness, Role, Setup};
+use floatsuite_app::state::{NoticeTone, SettingsSection};
+use floatsuite_app::{CaExportFormat, FloatSuiteApp, TabKind, ThemeMode, build_theme};
+use floatsuite_core::http_wire::{RequestBody, TargetEndpoint};
+use floatsuite_core::storage::NewHistoryEntry;
+use floatsuite_proxy::{InterceptDirection, InterceptedRequest};
+
+fn pump_until<F>(h: &mut Harness<FloatSuiteApp>, timeout: Duration, mut pred: F)
+where
+    F: FnMut(&Harness<FloatSuiteApp>) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        h.app.poll_backend();
+        h.frame();
+        if pred(h) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for condition");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let stride = (width as usize) * 4;
+    let mut raw = Vec::with_capacity((stride + 1) * (height as usize));
+    for y in 0..height as usize {
+        raw.push(0);
+        raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
+    }
+
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let end = (offset + 65535).min(raw.len());
+        let len = (end - offset) as u16;
+        let is_final = u8::from(end == raw.len());
+        zlib.push(is_final);
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..end]);
+        offset = end;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn save_harness_png(h: &Harness<FloatSuiteApp>, path: &std::path::Path) {
+    let snap = h.snapshot();
+    let mut rgba = Vec::with_capacity(snap.pixels.len() * 4);
+    for &p in &snap.pixels {
+        rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 0xFF]);
+    }
+    let png = encode_png_rgba(snap.width, snap.height, &rgba);
+    fs::write(path, png).expect("write png screenshot");
+}
+
+#[test]
+fn status_bar_proxy_right_click_toggles_proxy_copies_addr_and_opens_views() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    // Bind an ephemeral port so proxy startup never collides with a running local proxy.
+    app.proxy.listen_addr_input = "127.0.0.1:0".to_owned();
+    app.proxy.sync_proxy_cmd_display();
+
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1280, 800)
+            .theme(build_theme(ThemeMode::Light)),
+        app,
+    );
+
+    assert!(!h.app.proxy.running);
+
+    // 1) Right-click `Proxy ...` pill when stopped -> shows `启动代理`, starts proxy cleanly.
+    h.secondary_click(Role::Button, "打开 Proxy 状态");
+    assert!(h.find(Role::MenuItem, "启动代理").is_some());
+    assert!(h.find(Role::MenuItem, "停止代理").is_none());
+    assert!(h.find(Role::MenuItem, "开启 Intercept").is_some());
+    assert!(h.find(Role::MenuItem, "复制代理地址").is_some());
+    assert!(h.find(Role::MenuItem, "复制 HTTPS_PROXY 命令").is_some());
+    assert!(h.find(Role::MenuItem, "打开 stream.proxy").is_some());
+    assert!(h.find(Role::MenuItem, "代理设置").is_some());
+
+    h.click(Role::MenuItem, "启动代理");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app.proxy.running && h.app.proxy.bound_addr.is_some()
+    });
+    let bound_addr = h
+        .app
+        .proxy
+        .bound_addr
+        .clone()
+        .expect("bound proxy address");
+    let expected_cmd = h.app.proxy.proxy_cmd_display.clone();
+
+    // 2) Copy proxy address via right-click menu populates clipboard.
+    h.secondary_click(Role::Button, "打开 Proxy 状态");
+    assert!(h.find(Role::MenuItem, "停止代理").is_some());
+    let copy_addr_out = h.click(Role::MenuItem, "复制代理地址");
+    assert_eq!(copy_addr_out.clipboard.as_deref(), Some(bound_addr.as_str()));
+
+    // 3) Copy HTTPS_PROXY command populates clipboard.
+    h.secondary_click(Role::Button, "打开 Proxy 状态");
+    let copy_cmd_out = h.click(Role::MenuItem, "复制 HTTPS_PROXY 命令");
+    assert_eq!(copy_cmd_out.clipboard.as_deref(), Some(expected_cmd.as_str()));
+
+    // 4) Open proxy settings from menu switches to Settings -> Proxy.
+    h.secondary_click(Role::Button, "打开 Proxy 状态");
+    h.click(Role::MenuItem, "代理设置");
+    assert_eq!(h.app.settings_section, SettingsSection::Proxy);
+    assert!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == TabKind::Settings)
+    );
+
+    // 5) Open stream.proxy from menu activates Proxy tab.
+    h.secondary_click(Role::Button, "打开 Proxy 状态");
+    h.click(Role::MenuItem, "打开 stream.proxy");
+    assert!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == TabKind::Proxy)
+    );
+
+    // 6) Stop proxy via right-click menu stops listener cleanly.
+    h.secondary_click(Role::Button, "打开 Proxy 状态");
+    h.click(Role::MenuItem, "停止代理");
+    h.frame();
+    assert!(!h.app.proxy.running);
+}
+
+#[test]
+fn status_bar_intercept_ca_history_and_right_buttons_context_menus_work() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1280, 800)
+            .theme(build_theme(ThemeMode::Light)),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) Intercept right-click toggles intercept & disables `全部放行` when queue is empty.
+    assert!(!h.app.proxy.intercept_enabled);
+    h.secondary_click(Role::Button, "切换拦截状态");
+    assert!(h.find(Role::MenuItem, "开启拦截").is_some());
+    assert!(h.find(Role::MenuItem, "全部放行").is_some());
+    assert!(h.find(Role::MenuItem, "打开 stream.proxy").is_some());
+    h.click(Role::MenuItem, "开启拦截");
+    assert!(h.app.proxy.intercept_enabled);
+
+    // Seed a queued intercept item and forward all via right-click menu.
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 77,
+        direction: InterceptDirection::Request,
+        received_at_ms: 1_700_000_000_000,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "example.test".to_owned(),
+            port: 443,
+        },
+        head_text: "GET /ping HTTP/1.1\nHost: example.test".to_owned(),
+        body: RequestBody::Utf8(String::new()),
+        was_chunked: false,
+        original_wire: b"GET /ping HTTP/1.1\r\nHost: example.test\r\n\r\n".to_vec(),
+        request_summary: None,
+        associated_request: None,
+        status_code: None,
+        body_decompressed: false,
+    });
+    h.frame();
+    h.secondary_click(Role::Button, "切换拦截状态");
+    h.click(Role::MenuItem, "全部放行");
+    assert!(h.app.proxy.queue.is_empty());
+
+    h.secondary_click(Role::Button, "切换拦截状态");
+    h.click(Role::MenuItem, "关闭拦截");
+    assert!(!h.app.proxy.intercept_enabled);
+
+    // 2) CA 证书 right-click menu exposes PEM & DER export options.
+    h.secondary_click(Role::Button, "导出 CA 证书");
+    assert!(h.find(Role::MenuItem, "导出 PEM 证书").is_some());
+    assert!(h.find(Role::MenuItem, "导出 DER 证书").is_some());
+    h.click(Role::MenuItem, "导出 DER 证书");
+    assert_eq!(h.app.pending_ca_export_format, Some(CaExportFormat::Der));
+    h.key(Key::Escape);
+
+    // 3) `{N} 条` history button right-click opens history.flow & refreshes history.
+    let store = h.app.backend.history_store().expect("history store");
+    store
+        .insert(NewHistoryEntry {
+            timestamp_ms: 1_700_000_001_000,
+            scheme: "https".to_owned(),
+            host: "api.example.test".to_owned(),
+            port: 443,
+            method: "GET".to_owned(),
+            path: "/v1/health".to_owned(),
+            query: String::new(),
+            status_code: 200,
+            mime_type: "application/json".to_owned(),
+            duration_ms: 12,
+            tls: true,
+            edited: false,
+            truncated: false,
+            tags: Vec::new(),
+            note: String::new(),
+            request_raw: b"GET /v1/health HTTP/1.1\r\nHost: api.example.test\r\n\r\n".to_vec(),
+            response_raw: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            response_content_encoding: None,
+        })
+        .expect("insert history row");
+    h.secondary_click(Role::Button, "历史流量统计");
+    assert!(h.find(Role::MenuItem, "打开 history.flow").is_some());
+    assert!(h.find(Role::MenuItem, "刷新历史").is_some());
+    h.click(Role::MenuItem, "刷新历史");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app.history.total_count == 1 && h.app.history.rows.len() == 1
+    });
+
+    // 4) Bottom-right `终端` right-click creates a new bottom terminal tab.
+    assert_eq!(h.app.bottom_terminals.len(), 0);
+    h.secondary_click(Role::Button, "切换底部终端");
+    h.click(Role::MenuItem, "新建终端标签页");
+    assert!(h.app.bottom_terminal_open);
+    assert_eq!(h.app.bottom_terminals.len(), 1);
+
+    // 5) Bottom-right `AI 助手` right-click opens AI settings.
+    h.secondary_click(Role::Button, "切换 AI 面板");
+    h.click(Role::MenuItem, "打开 AI 设置");
+    assert_eq!(h.app.settings_section, SettingsSection::Ai);
+    assert!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == TabKind::Settings)
+    );
+
+    // 6) Bottom-right `设置` right-click jumps directly to Workbench settings.
+    // (Disambiguate from the newly opened top tab button also named "设置" by picking the footer y.)
+    let settings_footer_pt = h
+        .all(Role::Button)
+        .into_iter()
+        .filter(|el| el.name() == Some("设置"))
+        .max_by(|a, b| a.rect().y.total_cmp(&b.rect().y))
+        .expect("status bar settings button")
+        .center();
+    h.secondary_click_at(settings_footer_pt);
+    h.click(Role::MenuItem, "工作台与快捷键");
+    assert_eq!(h.app.settings_section, SettingsSection::Workbench);
+
+    // 7) Bottom-right `通知` right-click marks all read & clears notifications.
+    h.app.push_notice_item(
+        None,
+        None,
+        None,
+        "测试".to_owned(),
+        "测试通知".to_owned(),
+        "状态栏右键菜单验证".to_owned(),
+        NoticeTone::Info,
+        None,
+        None,
+        Vec::new(),
+        false,
+        None,
+        true,
+    );
+    h.frame();
+    assert_eq!(h.app.notices.unread_count(), 1);
+    h.secondary_click(Role::Button, "通知中心");
+    h.click(Role::MenuItem, "全部标为已读");
+    assert_eq!(h.app.notices.unread_count(), 0);
+    assert_eq!(h.app.notices.items.len(), 1);
+
+    h.secondary_click(Role::Button, "通知中心");
+    h.click(Role::MenuItem, "清空通知");
+    assert!(h.app.notices.items.is_empty());
+}
+
+#[test]
+fn mod_enter_in_focused_ai_input_never_triggers_send_repeater() {
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http server");
+    let addr = listener.local_addr().expect("mock server addr");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+
+    let stop = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hit_count);
+    let stop_bg = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        while stop_bg.load(Ordering::Relaxed) == 0 {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
+    fs::create_dir_all(&repeater_dir).expect("create repeater dir");
+    fs::write(
+        repeater_dir.join("danger.http"),
+        format!(
+            "# @target http://127.0.0.1:{}\n# @auto-content-length true\nPOST /v1/delete-all HTTP/1.1\nHost: 127.0.0.1:{}\n\n",
+            addr.port(),
+            addr.port()
+        ),
+    )
+    .expect("write danger.http");
+
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1280, 800)
+            .theme(build_theme(ThemeMode::Light)),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // Open the Repeater tab and make it active.
+    h.click(Role::TreeItem, "danger.http");
+    let rep_id = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .and_then(|t| match t.kind {
+            TabKind::Repeater(rid) => Some(rid),
+            _ => None,
+        })
+        .expect("active repeater tab");
+
+    // Open the AI assistant panel and focus the AI composer.
+    h.click(Role::Button, "切换 AI 面板");
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    assert!(h.app.ai.input_focused, "AI input must be focused");
+
+    // Press Mod+Enter while AI composer is focused -> must NOT fire SendRepeater!
+    let mod_enter = Shortcut::parse("mod-enter").expect("parse mod-enter");
+    h.shortcut(mod_enter);
+    h.app.poll_backend();
+    h.frame();
+    thread::sleep(Duration::from_millis(80));
+    h.app.poll_backend();
+    h.frame();
+
+    // Also verify `ai.input` text is accepted while `Mod+Enter` in focused AI input
+    // never fires `Cmd::SendRepeater`.
+    assert!(
+        !h.app.repeaters[&rep_id].sending,
+        "Mod+Enter in focused AI input must not start Repeater send"
+    );
+    assert_eq!(
+        hit_count.load(Ordering::SeqCst),
+        0,
+        "Mod+Enter in focused AI input must send 0 HTTP requests to Repeater target"
+    );
+
+    // Now clear focus from the AI composer (click non-focusable Repeater pane header) and
+    // press Mod+Enter -> `Cmd::SendRepeater` is re-enabled and fires the HTTP request normally.
+    let target_scheme_rect = h.get(Role::ComboBox, "目标 Scheme").rect();
+    h.click_at((target_scheme_rect.x - 4.0, target_scheme_rect.y + 4.0));
+    assert!(!h.app.ai.input_focused);
+    h.shortcut(mod_enter);
+    pump_until(&mut h, Duration::from_secs(5), |_| {
+        hit_count.load(Ordering::SeqCst) == 1
+    });
+
+    stop.store(1, Ordering::Relaxed);
+    let _ = server.join();
+}
+
+#[test]
+fn status_bar_pills_do_not_clip_and_breadcrumb_updates_for_open_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).expect("create src dir");
+    fs::write(src_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1280, 800)
+            .theme(build_theme(ThemeMode::Light)),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    h.app.proxy.intercept_enabled = true;
+    h.app.status_message = None;
+    h.app.open_path(src_dir.join("main.rs"));
+    h.click(Role::Button, "切换底部终端");
+    h.click(Role::Button, "切换 AI 面板");
+    h.frame();
+
+    // Every status bar button fits cleanly inside the 26px footer (height <= 22.5px, bottom <= 800).
+    for label in [
+        "打开 Proxy 状态",
+        "切换拦截状态",
+        "导出 CA 证书",
+        "历史流量统计",
+        "切换底部终端",
+        "切换 AI 面板",
+        "设置",
+    ] {
+        let rect = h.get(Role::Button, label).rect();
+        assert!(
+            rect.h <= 22.5,
+            "status bar button {label:?} height {} exceeds 22px pill budget",
+            rect.h
+        );
+        assert!(
+            rect.y >= 774.0 && rect.y + rect.h <= 800.0,
+            "status bar button {label:?} rect {rect:?} clips outside 26px footer"
+        );
+    }
+
+    // Breadcrumb displays workspace root + relative path.
+    let expected_suffix = "  ›  src  ›  main.rs";
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name().is_some_and(|n| n.ends_with(expected_suffix))),
+        "expected status bar breadcrumb ending with {expected_suffix:?}"
+    );
+}
+
+#[test]
+#[ignore]
+fn capture_status_bar_proxy_menu_screenshot() {
+    let out_path = std::path::PathBuf::from(
+        std::env::var("FLOATSUITE_STATUS_BAR_SCREENSHOT")
+            .expect("FLOATSUITE_STATUS_BAR_SCREENSHOT env var"),
+    );
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).expect("create screenshot parent dir");
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
+    fs::create_dir_all(&repeater_dir).expect("create repeater dir");
+    fs::write(
+        repeater_dir.join("login.http"),
+        "# @target https://api.example.com:443\n# @auto-content-length true\nPOST /v1/auth/login HTTP/1.1\nHost: api.example.com\nContent-Type: application/json\n\n{\"email\":\"alice@example.com\"}\n",
+    )
+    .expect("write login.http");
+
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1280, 800)
+            .theme(build_theme(ThemeMode::Light)),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    h.app.proxy.running = true;
+    h.app.proxy.bound_addr = Some("127.0.0.1:8080".to_owned());
+    h.app.proxy.intercept_enabled = true;
+    h.app.proxy.sync_proxy_cmd_display();
+    h.app.history.total_count = 42;
+    h.app.status_message = None;
+    h.click(Role::TreeItem, "login.http");
+    h.click(Role::Button, "切换底部终端");
+    h.click(Role::Button, "切换 AI 面板");
+    h.frame();
+
+    // Open the right-click context menu on the bottom status bar `Proxy` pill.
+    h.secondary_click(Role::Button, "打开 Proxy 状态");
+    h.frame();
+    assert!(h.find(Role::MenuItem, "停止代理").is_some());
+
+    save_harness_png(&h, &out_path);
+}
