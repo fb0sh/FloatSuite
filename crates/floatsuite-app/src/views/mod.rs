@@ -901,7 +901,6 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
     let active_id = app.active_tab_id;
     let queue_len = app.proxy.queue.len();
     let sidebar_visible = app.sidebar_visible;
-    let bottom_open = app.bottom_terminal_open;
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
     let mut action: Option<TabBarAction> = None;
 
@@ -1281,25 +1280,6 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                             }
                         }
                     });
-                }
-            });
-
-            let term_icon = if bottom_open {
-                IconName::PanelBottom
-            } else {
-                IconName::PanelBottomCollapsed
-            };
-            let bottom_term_key = cmd_shortcut_label(ui, Cmd::ToggleBottomTerminal);
-            with_top_chrome_icons(ui, |ui| {
-                let term_toggle = ui
-                    .button("切换底部终端")
-                    .icon(term_icon)
-                    .icon_only()
-                    .ghost()
-                    .aria_label("切换底部终端")
-                    .tooltip(format_args!("切换底部终端 ({bottom_term_key})"));
-                if term_toggle.clicked() {
-                    action = Some(TabBarAction::ToggleBottomTerminal);
                 }
             });
 
@@ -2291,17 +2271,25 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     toggle_theme = true;
                 }
 
-                let term_btn = ui
-                    .button("底部终端")
-                    .icon(IconName::Terminal)
-                    .icon_only()
-                    .small()
-                    .ghost()
-                    .aria_label("底部终端")
-                    .tooltip(format_args!("切换底部终端 ({bottom_term_key})"));
-                if term_btn.clicked() {
-                    toggle_bottom = true;
-                }
+                ui.row()
+                    .rounded(5)
+                    .when(app.bottom_terminal_open, |r| {
+                        r.bg(t.accent.alpha(if t.is_dark() { 0.24 } else { 0.14 }))
+                            .text_color(t.accent)
+                    })
+                    .children(|ui| {
+                        let term_btn = ui
+                            .button("切换底部终端")
+                            .icon(IconName::Terminal)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .aria_label("切换底部终端")
+                            .tooltip(format_args!("切换底部终端 ({bottom_term_key})"));
+                        if term_btn.clicked() {
+                            toggle_bottom = true;
+                        }
+                    });
 
                 ui.row()
                     .rounded(5)
