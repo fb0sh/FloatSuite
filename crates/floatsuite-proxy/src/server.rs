@@ -1536,9 +1536,11 @@ where
             }
         };
         let request_summary = format!("{} {}", hc.method, hc.eff_target);
+        let associated_request = Some(format_associated_request_preview(hc.req_head, hc.req_body));
         if let Some(pending) = hc.intercept.enqueue_response(
             hc.target.clone(),
             request_summary,
+            associated_request,
             parsed.status_code,
             head_text,
             editable_body,
@@ -1630,6 +1632,36 @@ where
         plugin_tags,
         plugin_note,
     })
+}
+
+fn format_associated_request_preview(req_head: &[u8], req_body: &[u8]) -> String {
+    const MAX_PREVIEW_BODY: usize = 256 * 1024;
+    let head = String::from_utf8_lossy(req_head).replace("\r\n", "\n");
+    if req_body.is_empty() {
+        return head;
+    }
+    let slice = &req_body[..req_body.len().min(MAX_PREVIEW_BODY)];
+    let truncated = req_body.len() > MAX_PREVIEW_BODY;
+    match std::str::from_utf8(slice) {
+        Ok(text) => {
+            if truncated {
+                format!(
+                    "{head}\n\n{text}\n\n… (已截断，原始请求体共 {} 字节)",
+                    req_body.len()
+                )
+            } else {
+                format!("{head}\n\n{text}")
+            }
+        }
+        Err(err) if err.valid_up_to() > 0 && truncated => {
+            let valid = std::str::from_utf8(&slice[..err.valid_up_to()]).unwrap_or("");
+            format!(
+                "{head}\n\n{valid}\n\n… (已截断，原始请求体共 {} 字节)",
+                req_body.len()
+            )
+        }
+        Err(_) => format!("{head}\n\n<二进制请求体，共 {} 字节>", req_body.len()),
+    }
 }
 
 async fn read_final_response_head<R: AsyncBufRead + Unpin>(

@@ -15,16 +15,37 @@ use base64::Engine as _;
 use cpui::{Bitmap, Color, IconName, Tone, Ui};
 use floatsuite_core::http_wire::{RawHttpResponse, decompress_body_prefix};
 
+use crate::views::webview_host::{
+    PreviewWebViewSlot, hash_webview_content, prepare_webview_html,
+};
+
 const MAX_RENDER_TEXT_BYTES: usize = 256 * 1024;
 const MAX_RENDER_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HTML_BLOCKS: usize = 300;
 const MAX_JSON_NODES: usize = 250;
+
+/// Configuration passed into [`show_rendered_response`].
+#[derive(Debug, Clone, Copy)]
+pub struct RenderViewConfig<'a> {
+    pub base_url: Option<&'a str>,
+    pub allow_external: bool,
+    pub native_webview_available: bool,
+    pub content_key_salt: u64,
+}
 
 /// User action emitted by [`show_rendered_response`].
 #[derive(Debug, Clone)]
 pub enum RenderViewAction {
     OpenInBrowser,
     CopyText(String, &'static str),
+    ToggleExternalResources(bool),
+}
+
+/// Combined outcome of rendering a response in `Render` mode.
+#[derive(Debug, Default)]
+pub struct RenderViewOutcome {
+    pub action: Option<RenderViewAction>,
+    pub webview_slot: Option<PreviewWebViewSlot>,
 }
 
 /// Cached, UI-ready representation of an HTTP response body for `Render` mode.
@@ -58,6 +79,7 @@ pub enum RenderedResponse {
 #[derive(Debug, Clone, Default)]
 pub struct RenderedHtmlDoc {
     pub title: Option<String>,
+    pub raw_html: String,
     pub blocks: Vec<HtmlBlock>,
     pub truncated: bool,
 }
@@ -76,6 +98,7 @@ pub struct HtmlFormField {
     pub tag: String,
     pub field_type: String,
     pub name: String,
+    pub label: String,
     pub placeholder: String,
     pub value: String,
 }
@@ -98,6 +121,7 @@ pub enum HtmlBlock {
         rows: Vec<Vec<String>>,
     },
     Form {
+        heading: Option<String>,
         method: String,
         action: String,
         fields: Vec<HtmlFormField>,
@@ -112,25 +136,34 @@ pub enum HtmlBlock {
 
 /// Parses and decodes a [`RawHttpResponse`] into a cached [`RenderedResponse`].
 pub fn build_rendered_response(resp: &RawHttpResponse) -> RenderedResponse {
-    if resp.body.is_empty() {
+    build_rendered_response_from_parts(
+        &resp.body,
+        resp.content_type.as_deref(),
+        resp.content_encoding.as_deref(),
+    )
+}
+
+/// Parses and decodes raw HTTP response body bytes + headers into a cached [`RenderedResponse`].
+pub fn build_rendered_response_from_parts(
+    body: &[u8],
+    content_type: Option<&str>,
+    content_encoding: Option<&str>,
+) -> RenderedResponse {
+    if body.is_empty() {
         return RenderedResponse::Empty;
     }
 
-    let decompressed = if resp.content_encoding.is_some() {
-        decompress_body_prefix(
-            &resp.body,
-            resp.content_encoding.as_deref(),
-            MAX_RENDER_IMAGE_BYTES,
-        )
+    let decompressed = if content_encoding.is_some() {
+        decompress_body_prefix(body, content_encoding, MAX_RENDER_IMAGE_BYTES)
     } else {
         None
     };
-    let effective: &[u8] = decompressed.as_deref().unwrap_or(&resp.body);
+    let effective: &[u8] = decompressed.as_deref().unwrap_or(body);
     if effective.is_empty() {
         return RenderedResponse::Empty;
     }
 
-    let ct = resp.content_type.as_deref().unwrap_or("");
+    let ct = content_type.unwrap_or("");
     let ct_low = ct.to_ascii_lowercase();
 
     // 1) Native PNG / JPEG / WebP image rendering
@@ -239,11 +272,15 @@ pub fn build_rendered_response(resp: &RawHttpResponse) -> RenderedResponse {
 
 /// Derives a safe temporary preview filename extension from `Content-Type` / body bytes.
 pub fn preview_file_extension(resp: &RawHttpResponse, effective: &[u8]) -> &'static str {
-    let ct = resp
-        .content_type
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    preview_file_extension_from_parts(resp.content_type.as_deref(), effective)
+}
+
+/// Derives a safe temporary preview filename extension from raw `Content-Type` and body bytes.
+pub fn preview_file_extension_from_parts(
+    content_type: Option<&str>,
+    effective: &[u8],
+) -> &'static str {
+    let ct = content_type.unwrap_or("").to_ascii_lowercase();
     if ct.contains("html") || ct.contains("xhtml") {
         return "html";
     }
@@ -312,14 +349,18 @@ fn decode_data_uri_image(src: &str) -> Option<Bitmap> {
     decode_image_bitmap(&decoded, &meta_low).map(|(b, _)| b)
 }
 
-/// Renders the cached [`RenderedResponse`] inside the Repeater Response pane.
+/// Renders the cached [`RenderedResponse`] inside the Repeater or Proxy Response pane.
 pub fn show_rendered_response(
     rendered: &RenderedResponse,
+    cfg: RenderViewConfig<'_>,
     ui: &mut Ui<'_>,
-) -> Option<RenderViewAction> {
+) -> RenderViewOutcome {
     let t = ui.theme();
     let is_dark = t.is_dark();
     let mut action: Option<RenderViewAction> = None;
+    let mut webview_slot: Option<PreviewWebViewSlot> = None;
+    let is_html = matches!(rendered, RenderedResponse::Html(_));
+    let use_native_webview = is_html && cfg.native_webview_available;
 
     let sub_bar_bg = if is_dark {
         Color::hex(0x1b2029)
@@ -349,7 +390,11 @@ pub fn show_rendered_response(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("HTML 页面预览")
                 .to_owned(),
-            "安全离线渲染（不执行 JS）".to_owned(),
+            if use_native_webview {
+                "原生 WebView · 禁用 JS".to_owned()
+            } else {
+                "离线安全渲染（不执行 JS）".to_owned()
+            },
         ),
         RenderedResponse::Json { byte_len, .. } => (
             "JSON 结构视图".to_owned(),
@@ -376,7 +421,7 @@ pub fn show_rendered_response(
     };
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-        // Slim render info bar + "浏览器打开" button
+        // Slim render info bar + external resource toggle (HTML WebView) + "浏览器打开" button
         ui.row()
             .w_fill()
             .min_w(0)
@@ -396,6 +441,19 @@ pub fn show_rendered_response(
                         .truncate();
                 }
                 ui.spacer();
+                if is_html {
+                    let mut allow_ext = cfg.allow_external;
+                    crate::views::with_toolbar_controls(ui, |ui| {
+                        if ui
+                            .checkbox(&mut allow_ext, "外链样式/图片")
+                            .aria_label("允许加载外链样式和图片")
+                            .tooltip("开启后使用目标站点 Base URL 加载外链 CSS 与图片（仍禁用 JS）；关闭则严格离线")
+                            .changed()
+                        {
+                            action = Some(RenderViewAction::ToggleExternalResources(allow_ext));
+                        }
+                    });
+                }
                 if !matches!(rendered, RenderedResponse::Empty)
                     && ui
                         .button("浏览器打开")
@@ -447,6 +505,28 @@ pub fn show_rendered_response(
                                 });
                         });
                     });
+            }
+            RenderedResponse::Html(doc) if use_native_webview => {
+                // Reserve an exact full-bleed viewport rect for the embedded OS WebView.
+                let (_, host_resp) = ui
+                    .column()
+                    .fill()
+                    .min_w(0)
+                    .bg(Color::hex(0xffffff))
+                    .children_with_response(|_| {});
+                let content_key = hash_webview_content(
+                    cfg.content_key_salt,
+                    cfg.allow_external,
+                    cfg.base_url,
+                    &doc.raw_html,
+                );
+                let prepared_html =
+                    prepare_webview_html(&doc.raw_html, cfg.base_url, cfg.allow_external);
+                webview_slot = Some(PreviewWebViewSlot {
+                    rect: host_resp.rect(),
+                    content_key,
+                    prepared_html,
+                });
             }
             RenderedResponse::Html(doc) => {
                 ui.scroll()
@@ -573,7 +653,10 @@ pub fn show_rendered_response(
         }
     });
 
-    action
+    RenderViewOutcome {
+        action,
+        webview_slot,
+    }
 }
 
 fn render_html_block(
@@ -746,18 +829,31 @@ fn render_html_block(
                 });
         }
         HtmlBlock::Form {
+            heading,
             method,
             action: form_action,
             fields,
         } => {
             ui.column()
                 .w_fill()
-                .p(12)
-                .gap(8)
+                .max_w(420)
+                .p(16)
+                .gap(10)
                 .rounded(8)
                 .bg(card_bg)
                 .border(1.0, t.border)
                 .children(|ui| {
+                    if let Some(h) = heading.as_deref()
+                        && !h.is_empty()
+                    {
+                        ui.rich_text::<()>(|rt| {
+                            rt.bold(h);
+                        })
+                        .w_fill()
+                        .text_size(17.0)
+                        .line_height(24.0)
+                        .selectable();
+                    }
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
                         ui.badge(method.as_str()).tone(Tone::Accent);
                         ui.text(if form_action.is_empty() {
@@ -765,12 +861,15 @@ fn render_html_block(
                         } else {
                             form_action.as_str()
                         })
-                        .text_size(11.5)
+                        .text_size(11.0)
                         .mono()
                         .muted()
                         .truncate();
                     });
                     for field in fields.iter().take(30) {
+                        if field.field_type == "hidden" {
+                            continue;
+                        }
                         if field.tag == "button"
                             || field.field_type == "submit"
                             || field.field_type == "button"
@@ -782,55 +881,67 @@ fn render_html_block(
                             } else {
                                 "Submit"
                             };
-                            ui.row().gap(6).items_center().children(|ui| {
-                                ui.badge(btn_label).tone(Tone::Neutral);
-                                if !field.name.is_empty() {
-                                    ui.text(format_args!("name={}", field.name))
-                                        .text_size(11.0)
-                                        .mono()
-                                        .muted();
-                                }
-                            });
-                        } else {
-                            let label = if !field.name.is_empty() {
-                                field.name.as_str()
+                            ui.row()
+                                .w_fill()
+                                .h(34)
+                                .rounded(6)
+                                .bg(t.accent)
+                                .center()
+                                .children(|ui| {
+                                    ui.text(btn_label)
+                                        .text_size(13.0)
+                                        .text_color(Color::hex(0xffffff));
+                                });
+                        } else if field.field_type == "checkbox" || field.field_type == "radio" {
+                            let label = if !field.label.is_empty() {
+                                field.label.as_str()
                             } else if !field.placeholder.is_empty() {
                                 field.placeholder.as_str()
+                            } else if !field.name.is_empty() {
+                                field.name.as_str()
                             } else {
-                                field.tag.as_str()
+                                field.field_type.as_str()
                             };
-                            let val_preview = if !field.value.is_empty() {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.column()
+                                    .w(14)
+                                    .h(14)
+                                    .rounded(if field.field_type == "radio" { 7 } else { 3 })
+                                    .bg(t.background)
+                                    .border(1.0, t.border);
+                                ui.text(label).text_size(12.5);
+                            });
+                        } else {
+                            let placeholder = if !field.value.is_empty() {
                                 field.value.as_str()
                             } else if !field.placeholder.is_empty() {
                                 field.placeholder.as_str()
+                            } else if !field.label.is_empty() {
+                                field.label.as_str()
+                            } else if !field.name.is_empty() {
+                                field.name.as_str()
                             } else {
-                                ""
+                                field.tag.as_str()
                             };
                             ui.row()
                                 .w_fill()
-                                .px(8)
-                                .py(5)
-                                .gap(8)
+                                .h(34)
+                                .px(10)
                                 .items_center()
-                                .rounded(5)
+                                .rounded(6)
                                 .bg(t.background)
                                 .border(1.0, t.border)
                                 .children(|ui| {
-                                    ui.text(label).text_size(11.5).mono();
-                                    ui.badge(field.field_type.as_str()).tone(Tone::Neutral);
-                                    if !val_preview.is_empty() {
-                                        ui.row()
-                                            .w_fill()
-                                            .min_w(0)
-                                            .overflow_hidden()
-                                            .children(|ui| {
-                                                ui.text(val_preview)
-                                                    .text_size(11.5)
-                                                    .mono()
-                                                    .muted()
-                                                    .truncate();
-                                            });
-                                    }
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .overflow_hidden()
+                                        .children(|ui| {
+                                            ui.text(placeholder)
+                                                .text_size(12.5)
+                                                .muted()
+                                                .truncate();
+                                        });
                                 });
                         }
                     }
@@ -999,7 +1110,10 @@ fn format_bytes(bytes: usize) -> String {
 // ---------------------------------------------------------------------------
 
 fn parse_html_document(src: &str) -> RenderedHtmlDoc {
-    let mut doc = RenderedHtmlDoc::default();
+    let mut doc = RenderedHtmlDoc {
+        raw_html: src.to_owned(),
+        ..RenderedHtmlDoc::default()
+    };
     let mut i = 0;
     let len = src.len();
     let mut pending_runs: Vec<HtmlInline> = Vec::new();
@@ -1149,9 +1263,10 @@ fn parse_html_document(src: &str) -> RenderedHtmlDoc {
                     .unwrap_or_else(|| "GET".to_owned());
                 let form_action = extract_attr(raw_tag, "action").unwrap_or_default();
                 let (inner, next) = read_until_close_tag(src, end, "form");
-                let fields = extract_form_fields(inner);
-                if !fields.is_empty() && doc.blocks.len() < MAX_HTML_BLOCKS {
+                let (heading, fields) = extract_form_content(inner);
+                if (!fields.is_empty() || heading.is_some()) && doc.blocks.len() < MAX_HTML_BLOCKS {
                     doc.blocks.push(HtmlBlock::Form {
+                        heading,
                         method,
                         action: decode_html_entities(&form_action),
                         fields,
@@ -1460,7 +1575,8 @@ fn extract_table(inner: &str) -> (Vec<String>, Vec<Vec<String>>) {
     (headers, rows)
 }
 
-fn extract_form_fields(inner: &str) -> Vec<HtmlFormField> {
+fn extract_form_content(inner: &str) -> (Option<String>, Vec<HtmlFormField>) {
+    let mut heading: Option<String> = None;
     let mut fields = Vec::new();
     let mut i = 0;
     while i < inner.len() && fields.len() < 40 {
@@ -1472,6 +1588,28 @@ fn extract_form_fields(inner: &str) -> Vec<HtmlFormField> {
         let raw_tag = &inner[pos..end];
         let name = parse_tag_name(raw_tag);
         match name.as_str() {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let (h_inner, next) = read_until_close_tag(inner, end, &name);
+                let text = collapse_ws(&decode_html_entities(&strip_tags(h_inner)));
+                if !text.is_empty() && heading.is_none() {
+                    heading = Some(text);
+                }
+                i = next;
+            }
+            "label" => {
+                let (lbl_inner, next) = read_until_close_tag(inner, end, "label");
+                let label_text = collapse_ws(&decode_html_entities(&strip_tags(lbl_inner)));
+                let (_, mut nested) = extract_form_content(lbl_inner);
+                if !nested.is_empty() {
+                    for f in &mut nested {
+                        if f.label.is_empty() && !label_text.is_empty() {
+                            f.label = label_text.clone();
+                        }
+                    }
+                    fields.extend(nested);
+                }
+                i = next;
+            }
             "input" => {
                 let field_type = extract_attr(raw_tag, "type")
                     .filter(|s| !s.is_empty())
@@ -1481,6 +1619,7 @@ fn extract_form_fields(inner: &str) -> Vec<HtmlFormField> {
                     tag: "input".to_owned(),
                     field_type,
                     name: decode_html_entities(&extract_attr(raw_tag, "name").unwrap_or_default()),
+                    label: String::new(),
                     placeholder: decode_html_entities(
                         &extract_attr(raw_tag, "placeholder").unwrap_or_default(),
                     ),
@@ -1494,6 +1633,7 @@ fn extract_form_fields(inner: &str) -> Vec<HtmlFormField> {
                     tag: name.clone(),
                     field_type: name,
                     name: decode_html_entities(&extract_attr(raw_tag, "name").unwrap_or_default()),
+                    label: String::new(),
                     placeholder: decode_html_entities(
                         &extract_attr(raw_tag, "placeholder").unwrap_or_default(),
                     ),
@@ -1509,6 +1649,7 @@ fn extract_form_fields(inner: &str) -> Vec<HtmlFormField> {
                     field_type: extract_attr(raw_tag, "type")
                         .unwrap_or_else(|| "submit".to_owned()),
                     name: decode_html_entities(&extract_attr(raw_tag, "name").unwrap_or_default()),
+                    label: String::new(),
                     placeholder: String::new(),
                     value: text,
                 });
@@ -1517,7 +1658,7 @@ fn extract_form_fields(inner: &str) -> Vec<HtmlFormField> {
             _ => i = end,
         }
     }
-    fields
+    (heading, fields)
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -1638,8 +1779,10 @@ mod tests {
               <tr><td>alice</td><td>admin</td></tr>
             </table>
             <form method="post" action="/api/login">
+              <h1>Please sign in</h1>
               <input type="text" name="username" placeholder="Enter user">
               <input type="password" name="password">
+              <label><input type="checkbox" name="remember"> Remember me</label>
               <button type="submit">Login</button>
             </form>
           </body>
@@ -1663,12 +1806,21 @@ mod tests {
             .blocks
             .iter()
             .any(|b| matches!(b, HtmlBlock::Table { headers, rows } if headers == &["User", "Role"] && rows.len() == 1)));
-        assert!(doc
-            .blocks
-            .iter()
-            .any(|b| matches!(b, HtmlBlock::Form { method, action, fields } if method == "POST" && action == "/api/login" && fields.len() == 3)));
+        assert!(doc.blocks.iter().any(|b| matches!(
+            b,
+            HtmlBlock::Form {
+                heading: Some(h),
+                method,
+                action,
+                fields,
+            } if h == "Please sign in"
+                && method == "POST"
+                && action == "/api/login"
+                && fields.len() == 4
+                && fields.iter().any(|f| f.field_type == "checkbox" && f.label == "Remember me")
+        )));
         // Script / style text must never leak into rendered blocks
-        let debug_dump = format!("{doc:?}");
+        let debug_dump = format!("{:?}", doc.blocks);
         assert!(!debug_dump.contains("alert('xss')"));
         assert!(!debug_dump.contains("color: red"));
     }

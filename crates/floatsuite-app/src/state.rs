@@ -683,6 +683,44 @@ impl RepeaterTabState {
         is_inline_editable_body(&self.body)
     }
 
+    /// Computes a `http(s)://host[:port]/path` base URL for native WebView subresource resolution.
+    pub fn active_base_url(&self) -> Option<String> {
+        let host = self.host.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let scheme = if self.scheme.eq_ignore_ascii_case("http") {
+            "http"
+        } else {
+            "https"
+        };
+        let default_port = if scheme == "http" { "80" } else { "443" };
+        let port = self.port.trim();
+        let src = if self.is_inline_editable() {
+            self.raw_editor.as_str()
+        } else {
+            self.head_text.as_str()
+        };
+        let raw_target = src
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        if raw_target.starts_with("http://") || raw_target.starts_with("https://") {
+            return Some(raw_target.to_owned());
+        }
+        let path = if raw_target.starts_with('/') {
+            raw_target.to_owned()
+        } else {
+            format!("/{raw_target}")
+        };
+        if port.is_empty() || port == default_port {
+            Some(format!("{scheme}://{host}{path}"))
+        } else {
+            Some(format!("{scheme}://{host}:{port}{path}"))
+        }
+    }
+
     /// Recomputes cached response preview text from the active history entry and `view_mode`,
     /// reusing memoized `(history_index, view_mode)` entries to avoid re-decompressing or
     /// re-formatting on repeated toggles or frames.
@@ -940,6 +978,9 @@ pub struct ProxyState {
     pub selected_id: Option<u64>,
     pub queue_split_size: f32,
     pub request_view: ProxyRequestViewMode,
+    pub response_view: PayloadViewMode,
+    pub assoc_req_view: PayloadViewMode,
+    pub resp_split_size: f32,
     pub editor_req_id: Option<u64>,
     pub editor_target_display: String,
     pub editor_target_scheme: String,
@@ -953,6 +994,19 @@ pub struct ProxyState {
     pub editor_body_notice: Option<String>,
     pub editor_split_size: f32,
     pub editor_dirty: bool,
+    /// Syntax-highlighted editable canvas for the currently intercepted Request or Response.
+    pub editor_canvas: FileTabState,
+    /// Syntax-highlighted read-only canvas for `Pretty` view of the intercepted message.
+    pub pretty_canvas: FileTabState,
+    pub pretty_text: String,
+    pub pretty_dirty: bool,
+    /// Original Request sent upstream (shown read-only on the left pane when intercepting a Response).
+    pub assoc_req_raw: String,
+    pub assoc_req_display: String,
+    pub assoc_req_canvas: FileTabState,
+    /// Lazily-built Render representation for an intercepted Response.
+    pub resp_rendered: Option<crate::views::response_render::RenderedResponse>,
+    pub resp_rendered_dirty: bool,
     // Inline draft inputs for the `Proxy Settings` sub-tab
     pub new_include_host: String,
     pub new_exclude_host: String,
@@ -1015,6 +1069,131 @@ impl ProxyState {
         self.editor_body_preview.clear();
         self.editor_body_notice = None;
         self.editor_dirty = false;
+        self.editor_canvas = FileTabState::new(PathBuf::from("proxy-msg.http"), String::new(), None, false);
+        self.pretty_canvas = FileTabState::new(PathBuf::from("proxy-pretty.http"), String::new(), None, false);
+        self.pretty_text.clear();
+        self.pretty_dirty = true;
+        self.assoc_req_raw.clear();
+        self.assoc_req_display.clear();
+        self.assoc_req_canvas = FileTabState::new(PathBuf::from("proxy-assoc-req.http"), String::new(), None, false);
+        self.resp_rendered = None;
+        self.resp_rendered_dirty = true;
+    }
+
+    /// Recomputes `pretty_text` from the current intercepted message using the same HTTP/HTML/JSON/
+    /// CSS/JS/Form formatter used by Repeater.
+    pub fn sync_pretty_preview(&mut self) {
+        if !self.pretty_dirty {
+            return;
+        }
+        let inline_editable = self.is_inline_editable();
+        let (head_str, body_bytes): (String, Vec<u8>) = if inline_editable {
+            let (h, b) = split_head_and_body_str(&self.editor_unified);
+            (h, b.into_bytes())
+        } else {
+            let bytes = match &self.editor_body {
+                RequestBody::Utf8(s) => s.as_bytes().to_vec(),
+                RequestBody::RawBytes(b) => b.clone(),
+            };
+            (self.editor_head.clone(), bytes)
+        };
+        let ct = extract_header_value_ci(&head_str, "content-type");
+        let ce = extract_header_value_ci(&head_str, "content-encoding");
+        let body_decompressed = self
+            .selected_request()
+            .is_some_and(|r| r.body_decompressed);
+        let eff_ce = if body_decompressed { None } else { ce.as_deref() };
+        self.pretty_text = floatsuite_core::http_wire::format_pretty_message(
+            head_str.as_bytes(),
+            &body_bytes,
+            eff_ce,
+            ct.as_deref(),
+        );
+        self.pretty_dirty = false;
+    }
+
+    /// Recomputes `assoc_req_display` for the left read-only Request pane during Response interception.
+    pub fn sync_assoc_req_display(&mut self) {
+        if self.assoc_req_raw.is_empty() {
+            self.assoc_req_display.clear();
+            return;
+        }
+        if self.assoc_req_view == PayloadViewMode::Pretty {
+            let (h, b) = split_head_and_body_str(&self.assoc_req_raw);
+            let ct = extract_header_value_ci(&h, "content-type");
+            let ce = extract_header_value_ci(&h, "content-encoding");
+            self.assoc_req_display = floatsuite_core::http_wire::format_pretty_message(
+                h.as_bytes(),
+                b.as_bytes(),
+                ce.as_deref(),
+                ct.as_deref(),
+            );
+        } else {
+            self.assoc_req_display = self.assoc_req_raw.clone();
+        }
+    }
+
+    /// Lazily builds `resp_rendered` for an intercepted Response when `Render` mode is active.
+    pub fn sync_resp_rendered(&mut self) {
+        if !self.resp_rendered_dirty && self.resp_rendered.is_some() {
+            return;
+        }
+        let inline_editable = self.is_inline_editable();
+        let (head_str, body_bytes): (String, Vec<u8>) = if inline_editable {
+            let (h, b) = split_head_and_body_str(&self.editor_unified);
+            (h, b.into_bytes())
+        } else {
+            let bytes = match &self.editor_body {
+                RequestBody::Utf8(s) => s.as_bytes().to_vec(),
+                RequestBody::RawBytes(b) => b.clone(),
+            };
+            (self.editor_head.clone(), bytes)
+        };
+        let ct = extract_header_value_ci(&head_str, "content-type");
+        let ce = extract_header_value_ci(&head_str, "content-encoding");
+        let body_decompressed = self
+            .selected_request()
+            .is_some_and(|r| r.body_decompressed);
+        let eff_ce = if body_decompressed { None } else { ce.as_deref() };
+        self.resp_rendered = Some(
+            crate::views::response_render::build_rendered_response_from_parts(
+                &body_bytes,
+                ct.as_deref(),
+                eff_ce,
+            ),
+        );
+        self.resp_rendered_dirty = false;
+    }
+
+    /// Computes a `http(s)://host[:port]/path` base URL for the currently selected intercepted item.
+    pub fn response_base_url(&self) -> Option<String> {
+        let req = self.selected_request()?;
+        let default_port = if req.target.scheme.eq_ignore_ascii_case("https") {
+            443
+        } else {
+            80
+        };
+        let path = req
+            .request_summary
+            .as_deref()
+            .and_then(|s| s.split_whitespace().nth(1))
+            .unwrap_or("/");
+        if path.starts_with("http://") || path.starts_with("https://") {
+            return Some(path.to_owned());
+        }
+        let norm_path = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        if req.target.port == default_port {
+            Some(format!("{}://{}{}", req.target.scheme, req.target.host, norm_path))
+        } else {
+            Some(format!(
+                "{}://{}:{}{}",
+                req.target.scheme, req.target.host, req.target.port, norm_path
+            ))
+        }
     }
 
     /// Returns the currently selected intercepted request (falling back to the queue head).
@@ -1046,6 +1225,9 @@ impl Default for ProxyState {
             selected_id: None,
             queue_split_size: 230.0,
             request_view: ProxyRequestViewMode::Raw,
+            response_view: PayloadViewMode::Raw,
+            assoc_req_view: PayloadViewMode::Raw,
+            resp_split_size: 460.0,
             editor_req_id: None,
             editor_target_display: String::new(),
             editor_target_scheme: String::new(),
@@ -1059,6 +1241,15 @@ impl Default for ProxyState {
             editor_body_notice: None,
             editor_split_size: 200.0,
             editor_dirty: false,
+            editor_canvas: FileTabState::new(PathBuf::from("proxy-msg.http"), String::new(), None, false),
+            pretty_canvas: FileTabState::new(PathBuf::from("proxy-pretty.http"), String::new(), None, false),
+            pretty_text: String::new(),
+            pretty_dirty: true,
+            assoc_req_raw: String::new(),
+            assoc_req_display: String::new(),
+            assoc_req_canvas: FileTabState::new(PathBuf::from("proxy-assoc-req.http"), String::new(), None, false),
+            resp_rendered: None,
+            resp_rendered_dirty: true,
             new_include_host: String::new(),
             new_exclude_host: String::new(),
             new_exclude_ext: String::new(),
@@ -1803,6 +1994,10 @@ pub struct FloatSuiteApp {
     pub backend: BackendBridge,
     pub clipboard: Clipboard,
     pub file_dialogs: FileDialogChannel,
+    pub preview_webview: crate::views::webview_host::NativePreviewWebViewHost,
+    pub preview_webview_slot: Option<crate::views::webview_host::PreviewWebViewSlot>,
+    pub preview_webview_obscured: bool,
+    pub preview_allow_external: bool,
     temp_config_dir: Option<PathBuf>,
 }
 
@@ -1988,6 +2183,10 @@ impl FloatSuiteApp {
             backend,
             clipboard,
             file_dialogs: FileDialogChannel::new(),
+            preview_webview: crate::views::webview_host::NativePreviewWebViewHost::default(),
+            preview_webview_slot: None,
+            preview_webview_obscured: false,
+            preview_allow_external: true,
             temp_config_dir,
         };
         app.refresh_config_meta();
@@ -7306,6 +7505,7 @@ impl FloatSuiteApp {
         } else {
             format_body_protection_preview(&body)
         };
+        let assoc_req_raw = selected.associated_request.unwrap_or_default();
         self.proxy.editor_req_id = Some(req_id);
         self.proxy.editor_target_display = target_display;
         self.proxy.editor_target_scheme = target_scheme;
@@ -7318,6 +7518,20 @@ impl FloatSuiteApp {
         self.proxy.editor_body_preview = preview;
         self.proxy.editor_body_notice = notice;
         self.proxy.editor_dirty = false;
+        self.proxy.editor_canvas = FileTabState::new(PathBuf::from("proxy-msg.http"), String::new(), None, false);
+        self.proxy.pretty_canvas = FileTabState::new(PathBuf::from("proxy-pretty.http"), String::new(), None, false);
+        self.proxy.pretty_text.clear();
+        self.proxy.pretty_dirty = true;
+        self.proxy.assoc_req_raw = assoc_req_raw;
+        self.proxy.assoc_req_canvas = FileTabState::new(PathBuf::from("proxy-assoc-req.http"), String::new(), None, false);
+        self.proxy.sync_assoc_req_display();
+        self.proxy.resp_rendered = None;
+        self.proxy.resp_rendered_dirty = true;
+        if selected.direction == floatsuite_proxy::InterceptDirection::Response
+            && self.proxy.response_view == PayloadViewMode::Render
+        {
+            self.proxy.sync_resp_rendered();
+        }
     }
 
     fn effective_intercept_target_for(&self, id: u64) -> Option<TargetEndpoint> {
@@ -7514,6 +7728,7 @@ impl FloatSuiteApp {
         self.proxy.editor_body = new_body;
         self.proxy.editor_unified = unified;
         self.proxy.editor_dirty = true;
+        self.proxy.pretty_dirty = true;
         self.status_message = Some("已切换请求方法 (GET ↔ POST)".to_owned());
     }
 
@@ -8109,6 +8324,46 @@ impl FloatSuiteApp {
         };
         let bytes = decompressed.unwrap_or_else(|| resp.body.clone());
         let ext = crate::views::response_render::preview_file_extension(resp, &bytes);
+        let launch_os_browser = self.temp_config_dir.is_none();
+        self.backend
+            .open_preview_in_browser(bytes, ext, launch_os_browser);
+    }
+
+    /// Opens the currently selected intercepted Proxy Response body in the OS default browser.
+    pub fn open_proxy_response_in_browser(&mut self) {
+        let Some(selected) = self.proxy.selected_request().cloned() else {
+            return;
+        };
+        if selected.direction != floatsuite_proxy::InterceptDirection::Response {
+            return;
+        }
+        let inline_editable = self.proxy.is_inline_editable();
+        let (head_str, raw_body): (String, Vec<u8>) = if inline_editable {
+            let (h, b) = split_head_and_body_str(&self.proxy.editor_unified);
+            (h, b.into_bytes())
+        } else {
+            let b = match &self.proxy.editor_body {
+                RequestBody::Utf8(s) => s.as_bytes().to_vec(),
+                RequestBody::RawBytes(raw) => raw.clone(),
+            };
+            (self.proxy.editor_head.clone(), b)
+        };
+        let ct = extract_header_value_ci(&head_str, "content-type");
+        let ce = if selected.body_decompressed {
+            None
+        } else {
+            extract_header_value_ci(&head_str, "content-encoding")
+        };
+        let decompressed = if ce.is_some() {
+            decompress_body_prefix(&raw_body, ce.as_deref(), 16 * 1024 * 1024)
+        } else {
+            None
+        };
+        let bytes = decompressed.unwrap_or(raw_body);
+        let ext = crate::views::response_render::preview_file_extension_from_parts(
+            ct.as_deref(),
+            &bytes,
+        );
         let launch_os_browser = self.temp_config_dir.is_none();
         self.backend
             .open_preview_in_browser(bytes, ext, launch_os_browser);
@@ -9194,6 +9449,17 @@ pub fn is_inline_editable_body(body: &RequestBody) -> bool {
 }
 
 /// Splits a UTF-8 HTTP request editor string using earliest CRLFCRLF or LFLF boundary.
+fn extract_header_value_ci(head: &str, name_lower: &str) -> Option<String> {
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case(name_lower)
+        {
+            return Some(v.trim().to_owned());
+        }
+    }
+    None
+}
+
 pub fn split_head_and_body_str(text: &str) -> (String, String) {
     if let Some((head, body)) = split_head_and_body(text.as_bytes()) {
         let h = std::str::from_utf8(head).unwrap_or(text);

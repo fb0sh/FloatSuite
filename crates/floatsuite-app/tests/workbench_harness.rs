@@ -1296,6 +1296,7 @@ fn capture_visual_screenshots() {
         was_chunked: false,
         original_wire: intercept_wire_1,
         request_summary: None,
+        associated_request: None,
         status_code: None,
         body_decompressed: false,
     });
@@ -1313,6 +1314,7 @@ fn capture_visual_screenshots() {
         was_chunked: false,
         original_wire: intercept_wire_2,
         request_summary: None,
+        associated_request: None,
         status_code: None,
         body_decompressed: false,
     });
@@ -1330,6 +1332,7 @@ fn capture_visual_screenshots() {
         was_chunked: false,
         original_wire: intercept_wire_3,
         request_summary: None,
+        associated_request: None,
         status_code: None,
         body_decompressed: false,
     });
@@ -2374,6 +2377,7 @@ fn stream_proxy_file_opens_burp_queue_table_and_right_click_sends_to_repeater() 
         was_chunked: false,
         original_wire: b"GET /first HTTP/1.1\r\nHost: first.example.com\r\n\r\n".to_vec(),
         request_summary: None,
+        associated_request: None,
         status_code: None,
         body_decompressed: false,
     });
@@ -2392,6 +2396,7 @@ fn stream_proxy_file_opens_burp_queue_table_and_right_click_sends_to_repeater() 
         original_wire:
             b"POST /second HTTP/1.1\r\nHost: second.example.com\r\n\r\n{\"ok\":true}".to_vec(),
         request_summary: None,
+        associated_request: None,
         status_code: None,
         body_decompressed: false,
     });
@@ -4180,6 +4185,7 @@ export function onAction(actionId, ctx) {
             .to_vec(),
         was_chunked: false,
         request_summary: None,
+        associated_request: None,
         status_code: None,
         body_decompressed: false,
     });
@@ -4197,6 +4203,7 @@ export function onAction(actionId, ctx) {
         original_wire: b"GET /v2/status HTTP/1.1\r\nHost: other.example.test\r\n\r\n".to_vec(),
         was_chunked: false,
         request_summary: None,
+        associated_request: None,
         status_code: None,
         body_decompressed: false,
     });
@@ -7334,6 +7341,35 @@ fn burp_proxy_do_intercept_response_action_menu_and_live_settings_rules() {
             .contains("Content-Security-Policy"),
         "Match & Replace preset should already have stripped CSP header"
     );
+
+    // Dual-pane Request | Response layout: left pane preserves the exact POST request sent upstream,
+    // right pane shows editable Response matching Repeater styling (`Raw | Pretty | Render`).
+    assert!(
+        h.app.proxy.assoc_req_raw.contains("POST /search HTTP/1.1")
+            && h.app.proxy.assoc_req_raw.contains("q=1&p=2"),
+        "expected left pane to retain original POST request, got: {}",
+        h.app.proxy.assoc_req_raw
+    );
+    assert!(h.find(Role::MultilineTextInput, "拦截关联请求报文").is_some());
+    assert!(h.find(Role::MultilineTextInput, "拦截响应报文").is_some());
+
+    // Switch right Response pane to Render and verify the "浏览器打开" button is available,
+    // then switch back to Raw before editing and forwarding.
+    h.click(Role::RadioButton, "Render");
+    h.frame();
+    assert!(h.find(Role::Button, "在系统浏览器中打开").is_some());
+    let raw_buttons: Vec<_> = h
+        .all(Role::RadioButton)
+        .into_iter()
+        .filter(|el| el.name() == Some("Raw"))
+        .collect();
+    assert_eq!(raw_buttons.len(), 2, "expected both Request and Response Raw radio buttons");
+    let resp_raw = raw_buttons
+        .into_iter()
+        .max_by(|a, b| a.center().0.total_cmp(&b.center().0))
+        .expect("right-pane Raw button");
+    h.click_at(resp_raw.center());
+    h.frame();
 
     // Edit the intercepted response body and click Forward.
     h.app.proxy.editor_unified = h

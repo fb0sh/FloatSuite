@@ -18,6 +18,7 @@ pub mod syntax;
 pub mod terminal;
 pub mod toml_editor;
 pub mod toml_meta;
+pub mod webview_host;
 
 use std::path::PathBuf;
 
@@ -249,6 +250,8 @@ enum TabBarAction {
 
 /// Renders the entire Winc-style FloatSuite workbench (floating sidebar + main card + shell footer).
 pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    app.preview_webview_slot = None;
+    app.preview_webview_obscured = false;
     if let Some(curl) = app.history.pending_curl_clipboard.take() {
         app.clipboard.write_text(ui, &curl);
         app.status_message = Some("已复制为 curl 命令".to_owned());
@@ -504,6 +507,19 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         });
 
     show_workspace_trust_modal(app, ui);
+
+    let webview_obscured = app.preview_webview_obscured
+        || app.notices.panel_open
+        || app.trust_prompt_pending
+        || ui.is_dialog_open("workspace_trust_modal")
+        || app.rename_tab_id.is_some()
+        || app.sidebar_modal.is_some()
+        || !app.pending_delete_paths.is_empty()
+        || app.sidebar_drag.is_some()
+        || app.bottom_terminal_drag.is_some()
+        || app.ai_panel_drag.is_some();
+    app.preview_webview
+        .sync(app.preview_webview_slot.as_ref(), webview_obscured, ui);
 
     if let Some(act) = ai_action {
         match act {

@@ -7,7 +7,7 @@ use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{FloatSuiteApp, PayloadViewMode};
 use crate::views::file_editor::show_http_pane_canvas;
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
-use crate::views::response_render::{RenderViewAction, show_rendered_response};
+use crate::views::response_render::{RenderViewAction, RenderViewConfig, show_rendered_response};
 use crate::views::{show_quiet_empty, status_tone, with_chrome_icons, with_toolbar_controls};
 
 const SCHEME_OPTIONS: [(&str, &str); 2] = [("https", "https"), ("http", "http")];
@@ -29,6 +29,7 @@ enum RepeaterAction {
     StepPrev,
     StepNext,
     OpenInBrowser,
+    ToggleExternalResources(bool),
     CopyText(String, &'static str),
     RunPluginAction {
         target: ActionTarget,
@@ -57,6 +58,10 @@ pub fn show_repeater_view(
     let repeater_plugin_actions = app.plugin_actions_for_target(ActionTarget::Repeater);
     let repeater_resp_plugin_actions =
         app.plugin_actions_for_target(ActionTarget::RepeaterResponse);
+    let native_webview_available = app.preview_webview.is_available(ui);
+    let allow_external = app.preview_allow_external;
+    let mut webview_slot = None;
+    let mut dropdown_open = false;
 
     let clipboard = &app.clipboard;
     let Some(rep) = app.repeaters.get_mut(&rep_id) else {
@@ -65,6 +70,8 @@ pub fn show_repeater_view(
         });
         return;
     };
+
+    let base_url = rep.active_base_url();
 
     let sending = rep.sending;
     let parse_failed = rep.parse_failed;
@@ -196,6 +203,7 @@ pub fn show_repeater_view(
                         .aria_label("Repeater 插件动作")
                         .response();
                     ui.dropdown_menu(&plugin_btn).children(|ui| {
+                        dropdown_open = true;
                         if let Some(inv) = show_plugin_menu_items(
                             ui,
                             ActionTarget::Repeater,
@@ -428,13 +436,30 @@ pub fn show_repeater_view(
                     } else if active_meta.is_some_and(|m| m.3) {
                         if rep.view_mode == PayloadViewMode::Render {
                             if let Some(rendered) = rep.resp_rendered.as_ref() {
-                                if let Some(ev) = show_rendered_response(rendered, ui) {
+                                let outcome = show_rendered_response(
+                                    rendered,
+                                    RenderViewConfig {
+                                        base_url: base_url.as_deref(),
+                                        allow_external,
+                                        native_webview_available,
+                                        content_key_salt: 0x5245_5045_u64
+                                            ^ rep_id
+                                            ^ ((hist_idx.unwrap_or(0) as u64) << 32),
+                                    },
+                                    ui,
+                                );
+                                webview_slot = outcome.webview_slot;
+                                if let Some(ev) = outcome.action {
                                     match ev {
                                         RenderViewAction::OpenInBrowser => {
                                             action = Some(RepeaterAction::OpenInBrowser);
                                         }
                                         RenderViewAction::CopyText(text, msg) => {
                                             action = Some(RepeaterAction::CopyText(text, msg));
+                                        }
+                                        RenderViewAction::ToggleExternalResources(allow) => {
+                                            action =
+                                                Some(RepeaterAction::ToggleExternalResources(allow));
                                         }
                                     }
                                 }
@@ -503,9 +528,17 @@ pub fn show_repeater_view(
             | RepeaterAction::Cancel
             | RepeaterAction::Save
             | RepeaterAction::OpenInBrowser
+            | RepeaterAction::ToggleExternalResources(_)
             | RepeaterAction::CopyText(..)
             | RepeaterAction::RunPluginAction { .. } => {}
         }
+    }
+
+    if dropdown_open {
+        app.preview_webview_obscured = true;
+    }
+    if webview_slot.is_some() {
+        app.preview_webview_slot = webview_slot;
     }
 
     if let Some(dirty) = dirty_update {
@@ -521,6 +554,9 @@ pub fn show_repeater_view(
             }
             RepeaterAction::OpenInBrowser => {
                 app.open_repeater_response_in_browser(rep_id);
+            }
+            RepeaterAction::ToggleExternalResources(allow) => {
+                app.preview_allow_external = allow;
             }
             RepeaterAction::CopyText(text, msg) => {
                 app.clipboard.write_text(ui, &text);

@@ -33,6 +33,9 @@ pub struct InterceptedRequest {
     pub was_chunked: bool,
     /// Associated request summary (e.g. `"GET /api/user"`) populated when `direction == Response`.
     pub request_summary: Option<String>,
+    /// Formatted original HTTP request text sent upstream, populated when `direction == Response`
+    /// so the Proxy Intercept UI can show a side-by-side `Request | Response` dual-pane view.
+    pub associated_request: Option<String>,
     /// HTTP status code populated when `direction == Response`.
     pub status_code: Option<u16>,
     /// `true` when a compressed response body (`gzip`/`deflate`/`br`) was transparently
@@ -242,6 +245,7 @@ impl InterceptController {
                 original_wire,
                 was_chunked,
                 request_summary: None,
+                associated_request: None,
                 status_code: None,
                 body_decompressed: false,
             };
@@ -270,6 +274,7 @@ impl InterceptController {
         &self,
         target: TargetEndpoint,
         request_summary: String,
+        associated_request: Option<String>,
         status_code: u16,
         head_text: String,
         body: RequestBody,
@@ -303,6 +308,7 @@ impl InterceptController {
                 original_wire,
                 was_chunked,
                 request_summary: Some(request_summary),
+                associated_request,
                 status_code: Some(status_code),
                 body_decompressed,
             };

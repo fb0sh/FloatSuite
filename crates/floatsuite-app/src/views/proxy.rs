@@ -12,12 +12,13 @@ use floatsuite_proxy::{InterceptDirection, InterceptedRequest};
 
 use crate::file_dialog::DialogPurpose;
 use crate::state::{
-    CaExportFormat, FloatSuiteApp, ProxyRequestViewMode, ProxyState, SettingsSection,
+    CaExportFormat, FloatSuiteApp, PayloadViewMode, ProxyRequestViewMode, ProxyState,
+    SettingsSection,
 };
-use crate::views::plugin_menu::{
-    PluginMenuInvocation, show_plugin_menu_items, textarea_selection_text,
-};
-use crate::views::{status_tone, with_chrome_icons};
+use crate::views::file_editor::show_http_pane_canvas;
+use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
+use crate::views::response_render::{RenderViewAction, RenderViewConfig, show_rendered_response};
+use crate::views::{show_quiet_empty, status_tone, with_chrome_icons, with_toolbar_controls};
 
 enum QueueRowAction {
     Select(u64),
@@ -32,6 +33,8 @@ enum QueueRowAction {
     CopyUrl(u64),
     CopyCurl(u64),
     CopyText(String),
+    OpenInBrowser,
+    ToggleExternalResources(bool),
     RunPluginAction {
         req_id: u64,
         target: ActionTarget,
@@ -287,6 +290,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .response();
                     if let Some(sel_id) = selected_id {
                         ui.dropdown_menu(&action_btn).children(|ui| {
+                            app.preview_webview_obscured = true;
                             if selected_is_request {
                                 if ui
                                     .menu_item("Do intercept → 拦截此请求的响应")
@@ -694,6 +698,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
                                         // Burp-style right-click context menu on every intercepted row
                                         ui.context_menu(&resp).children(|ui| {
+                                            app.preview_webview_obscured = true;
                                             if ui
                                                 .menu_item("Forward")
                                                 .icon(IconName::ArrowRight)
@@ -862,6 +867,12 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             QueueRowAction::CopyText(text) => {
                 app.clipboard.write_text(ui, &text);
                 app.status_message = Some("已复制到剪贴板".to_owned());
+            }
+            QueueRowAction::OpenInBrowser => {
+                app.open_proxy_response_in_browser();
+            }
+            QueueRowAction::ToggleExternalResources(allow) => {
+                app.preview_allow_external = allow;
             }
             QueueRowAction::RunPluginAction {
                 req_id,
@@ -1768,6 +1779,16 @@ pub(crate) fn show_proxy_host_overrides_slot(
     });
 }
 
+fn format_wire_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn show_intercept_request_pane(
     app: &mut FloatSuiteApp,
     ui: &mut Ui<'_>,
@@ -1775,6 +1796,12 @@ fn show_intercept_request_pane(
     row_action: &mut Option<QueueRowAction>,
 ) {
     let t = ui.theme();
+    let is_dark = t.is_dark();
+    let pane_hdr_bg = if is_dark {
+        Color::hex(0x1e232d)
+    } else {
+        Color::hex(0xf8f9fb)
+    };
     let Some(selected) = app.proxy.selected_request().cloned() else {
         ui.column().fill().center().bg(t.background).children(|ui| {
             ui.text("选择上方拦截队列中的请求或响应以查看、编辑、放行或发送到 Repeater")
@@ -1789,305 +1816,356 @@ fn show_intercept_request_pane(
     let is_response = selected.direction == InterceptDirection::Response;
     let was_chunked = selected.was_chunked;
     let body_decompressed = selected.body_decompressed;
+    let native_webview_available = app.preview_webview.is_available(ui);
+    let allow_external = app.preview_allow_external;
+    let base_url = app.proxy.response_base_url();
 
-    ui.column().fill().bg(t.background).children(|ui| {
-        // Sub-toolbar: Request/Response #id | Raw / Pretty / Hex | editable Target | Auto Content-Length
+    if is_response {
+        // Dual-pane layout matching Repeater (`Request` read-only left | editable `Response` right)
+        let mut split_w = app.proxy.resp_split_size;
+        let mut assoc_view_changed = false;
+        let mut resp_view_changed = false;
+        let mut webview_slot = None;
+        let clipboard = &app.clipboard;
+        let proxy = &mut app.proxy;
+
+        ui.resizable(&mut split_w)
+            .min(220)
+            .max(960)
+            .min_rest(220)
+            .first(|ui| {
+                ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .h(32)
+                        .px(10)
+                        .gap(6)
+                        .items_center()
+                        .overflow_hidden()
+                        .bg(pane_hdr_bg)
+                        .children(|ui| {
+                            ui.text("Request").text_size(12.0);
+                            ui.text("只读").text_size(11.0).muted();
+                            ui.spacer();
+                            if ui
+                                .segmented(&mut proxy.assoc_req_view)
+                                .small()
+                                .aria_label("拦截关联请求视图模式")
+                                .children(|g| {
+                                    g.item(PayloadViewMode::Raw, "Raw");
+                                    g.item(PayloadViewMode::Pretty, "Pretty");
+                                })
+                            {
+                                assoc_view_changed = true;
+                            }
+                        });
+                    ui.separator();
+
+                    if proxy.assoc_req_display.is_empty() {
+                        ui.column().fill().center().children(|ui| {
+                            show_quiet_empty(ui, IconName::Send, "无关联请求内容");
+                        });
+                    } else {
+                        show_http_pane_canvas(
+                            &mut proxy.assoc_req_canvas,
+                            &mut proxy.assoc_req_display,
+                            "拦截关联请求报文",
+                            true,
+                            "复制请求报文",
+                            ActionTarget::ProxyRequest,
+                            &[],
+                            clipboard,
+                            ui,
+                        );
+                    }
+                });
+            })
+            .second(|ui| {
+                ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .h(32)
+                        .px(10)
+                        .gap(6)
+                        .items_center()
+                        .overflow_hidden()
+                        .bg(pane_hdr_bg)
+                        .children(|ui| {
+                            let code = selected.status_code.unwrap_or(0);
+                            ui.text("Response").text_size(12.0);
+                            if code > 0 {
+                                ui.badge(format_args!("{code}")).tone(status_tone(code));
+                            }
+                            ui.text(format_wire_bytes(selected.original_wire.len()))
+                                .text_size(11.0)
+                                .muted()
+                                .tabular_nums(true);
+                            if was_chunked {
+                                ui.badge("chunked").tone(Tone::Neutral);
+                            }
+                            if body_decompressed {
+                                ui.badge("已解压").tone(Tone::Accent);
+                            }
+                            if proxy.editor_dirty {
+                                ui.badge("已修改").warning();
+                            }
+                            ui.spacer();
+                            with_toolbar_controls(ui, |ui| {
+                                ui.checkbox(&mut proxy.auto_content_length, "Auto CL")
+                                    .aria_label("Proxy Auto Content-Length");
+                            });
+                            if ui
+                                .segmented(&mut proxy.response_view)
+                                .small()
+                                .aria_label("拦截报文视图模式")
+                                .children(|g| {
+                                    g.item(PayloadViewMode::Raw, "Raw");
+                                    g.item(PayloadViewMode::Pretty, "Pretty");
+                                    g.item(PayloadViewMode::Render, "Render");
+                                })
+                            {
+                                resp_view_changed = true;
+                            }
+                        });
+                    ui.separator();
+
+                    match proxy.response_view {
+                        PayloadViewMode::Raw => {
+                            if inline_editable {
+                                let out = show_http_pane_canvas(
+                                    &mut proxy.editor_canvas,
+                                    &mut proxy.editor_unified,
+                                    "拦截响应报文",
+                                    false,
+                                    "复制响应报文",
+                                    ActionTarget::ProxyRequest,
+                                    &[],
+                                    clipboard,
+                                    ui,
+                                );
+                                if out.edited {
+                                    proxy.editor_dirty = true;
+                                    proxy.pretty_dirty = true;
+                                    proxy.resp_rendered_dirty = true;
+                                }
+                            } else {
+                                show_split_binary_editor(proxy, true, &[], req_id, clipboard, ui, row_action);
+                            }
+                        }
+                        PayloadViewMode::Pretty => {
+                            proxy.sync_pretty_preview();
+                            show_http_pane_canvas(
+                                &mut proxy.pretty_canvas,
+                                &mut proxy.pretty_text,
+                                "拦截响应 Pretty 视图",
+                                true,
+                                "复制响应报文",
+                                ActionTarget::ProxyRequest,
+                                &[],
+                                clipboard,
+                                ui,
+                            );
+                        }
+                        PayloadViewMode::Render => {
+                            proxy.sync_resp_rendered();
+                            if let Some(rendered) = proxy.resp_rendered.as_ref() {
+                                let outcome = show_rendered_response(
+                                    rendered,
+                                    RenderViewConfig {
+                                        base_url: base_url.as_deref(),
+                                        allow_external,
+                                        native_webview_available,
+                                        content_key_salt: 0x5052_4F58_u64 ^ req_id,
+                                    },
+                                    ui,
+                                );
+                                webview_slot = outcome.webview_slot;
+                                if let Some(ev) = outcome.action {
+                                    match ev {
+                                        RenderViewAction::OpenInBrowser => {
+                                            *row_action = Some(QueueRowAction::OpenInBrowser);
+                                        }
+                                        RenderViewAction::CopyText(text, _) => {
+                                            *row_action = Some(QueueRowAction::CopyText(text));
+                                        }
+                                        RenderViewAction::ToggleExternalResources(allow) => {
+                                            *row_action =
+                                                Some(QueueRowAction::ToggleExternalResources(allow));
+                                        }
+                                    }
+                                }
+                            } else {
+                                ui.column().fill().center().children(|ui| {
+                                    show_quiet_empty(ui, IconName::Eye, "正在准备渲染预览…");
+                                });
+                            }
+                        }
+                    }
+                });
+            });
+
+        proxy.resp_split_size = split_w;
+        if assoc_view_changed {
+            proxy.sync_assoc_req_display();
+        }
+        if resp_view_changed {
+            match proxy.response_view {
+                PayloadViewMode::Pretty => proxy.sync_pretty_preview(),
+                PayloadViewMode::Render => proxy.sync_resp_rendered(),
+                PayloadViewMode::Raw => {}
+            }
+        }
+        if webview_slot.is_some() {
+            app.preview_webview_slot = webview_slot;
+        }
+        return;
+    }
+
+    // Intercepted Request pane: single full-bleed editor matching Repeater Request styling
+    let clipboard = &app.clipboard;
+    let proxy = &mut app.proxy;
+    let mut req_view_changed = false;
+
+    ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         ui.row()
             .w_fill()
+            .min_w(0)
             .h(32)
             .px(10)
-            .gap(8)
+            .gap(6)
             .items_center()
-            .bg(t.surface)
+            .overflow_hidden()
+            .bg(pane_hdr_bg)
             .children(|ui| {
-                if is_response {
-                    let code = selected.status_code.unwrap_or(0);
-                    ui.text(format_args!("Response #{req_id}")).text_sm();
-                    if code > 0 {
-                        ui.badge(format_args!("{code}")).tone(status_tone(code));
-                    }
-                } else {
-                    ui.text(format_args!("Request #{req_id}")).text_sm();
-                }
-
-                ui.segmented(&mut app.proxy.request_view)
-                    .small()
-                    .aria_label("拦截报文视图模式")
-                    .children(|g| {
-                        g.item(ProxyRequestViewMode::Raw, "Raw");
-                        g.item(ProxyRequestViewMode::Pretty, "Pretty");
-                        g.item(ProxyRequestViewMode::Hex, "Hex");
-                    });
-
+                ui.text("Request").text_size(12.0);
                 if was_chunked {
-                    ui.badge("chunked").primary();
+                    ui.badge("chunked").tone(Tone::Neutral);
                 }
-                if body_decompressed {
-                    ui.badge("已解压编辑").tone(Tone::Accent);
-                }
-                if app.proxy.editor_dirty || app.proxy.editor_target_dirty {
+                if proxy.editor_dirty || proxy.editor_target_dirty {
                     ui.badge("已修改").warning();
                 }
 
-                // Burp-style inline Target override controls for intercepted Requests
-                if !is_response {
-                    let is_https = app
-                        .proxy
-                        .editor_target_scheme
-                        .eq_ignore_ascii_case("https");
+                // Compact inline Target override controls (matching Repeater scheme/host:port)
+                ui.row().gap(4).items_center().children(|ui| {
+                    let is_https = proxy.editor_target_scheme.eq_ignore_ascii_case("https");
                     if ui
-                        .button(if is_https { "HTTPS" } else { "HTTP" })
+                        .button(if is_https { "https" } else { "http" })
                         .small()
                         .ghost()
                         .aria_label("切换拦截目标协议")
                         .tooltip("点击切换 HTTP / HTTPS 目标协议")
                         .clicked()
                     {
-                        app.proxy.editor_target_scheme = if is_https {
+                        proxy.editor_target_scheme = if is_https {
                             "http".to_owned()
                         } else {
                             "https".to_owned()
                         };
-                        if app.proxy.editor_target_port == "443" && is_https {
-                            app.proxy.editor_target_port = "80".to_owned();
-                        } else if app.proxy.editor_target_port == "80" && !is_https {
-                            app.proxy.editor_target_port = "443".to_owned();
+                        if proxy.editor_target_port == "443" && is_https {
+                            proxy.editor_target_port = "80".to_owned();
+                        } else if proxy.editor_target_port == "80" && !is_https {
+                            proxy.editor_target_port = "443".to_owned();
                         }
-                        app.proxy.editor_target_dirty = true;
+                        proxy.editor_target_dirty = true;
                     }
                     if ui
-                        .text_input(&mut app.proxy.editor_target_host)
+                        .text_input(&mut proxy.editor_target_host)
                         .mono()
                         .small()
                         .w(150)
                         .aria_label("拦截目标 Host")
                         .changed()
                     {
-                        app.proxy.editor_target_dirty = true;
+                        proxy.editor_target_dirty = true;
                     }
+                    ui.text(":").text_sm().muted();
                     if ui
-                        .text_input(&mut app.proxy.editor_target_port)
+                        .text_input(&mut proxy.editor_target_port)
                         .mono()
                         .small()
-                        .w(56)
+                        .w(54)
                         .aria_label("拦截目标端口")
                         .changed()
                     {
-                        app.proxy.editor_target_dirty = true;
+                        proxy.editor_target_dirty = true;
                     }
-                } else if let Some(summary) = selected.request_summary.as_deref() {
-                    ui.text(format_args!(
-                        "Response from {} ({summary})",
-                        app.proxy.editor_target_display
-                    ))
-                    .text_size(11.5)
-                    .mono()
-                    .muted()
-                    .truncate();
-                }
+                });
 
                 ui.spacer();
 
-                crate::views::with_toolbar_controls(ui, |ui| {
-                    ui.switch(&mut app.proxy.auto_content_length, "Auto CL")
+                with_toolbar_controls(ui, |ui| {
+                    ui.checkbox(&mut proxy.auto_content_length, "Auto CL")
                         .aria_label("Proxy Auto Content-Length");
                 });
+                if ui
+                    .segmented(&mut proxy.request_view)
+                    .small()
+                    .aria_label("拦截报文视图模式")
+                    .children(|g| {
+                        g.item(ProxyRequestViewMode::Raw, "Raw");
+                        g.item(ProxyRequestViewMode::Pretty, "Pretty");
+                        g.item(ProxyRequestViewMode::Hex, "Hex");
+                    })
+                {
+                    req_view_changed = true;
+                }
             });
 
         ui.separator();
 
-        match app.proxy.request_view {
+        match proxy.request_view {
             ProxyRequestViewMode::Raw => {
                 if inline_editable {
-                    ui.column().w_fill().h_fill().p(6).children(|ui| {
-                        let resp = ui
-                            .textarea(&mut app.proxy.editor_unified)
-                            .unframed()
-                            .mono()
-                            .no_wrap()
-                            .w_fill()
-                            .h_fill()
-                            .aria_label("拦截请求报文")
-                            .response();
-                        if resp.changed() {
-                            app.proxy.editor_dirty = true;
-                        }
-                        let sel = textarea_selection_text(ui, &resp, &app.proxy.editor_unified);
-                        let full_text = app.proxy.editor_unified.clone();
-                        ui.context_menu(&resp).children(|ui| {
-                            if !is_response {
-                                if ui
-                                    .menu_item("Do intercept → 拦截此请求的响应")
-                                    .icon(IconName::ArrowLeft)
-                                    .clicked()
-                                {
-                                    *row_action =
-                                        Some(QueueRowAction::DoInterceptResponse(req_id));
-                                }
-                                if ui
-                                    .menu_item("切换请求方法 (GET ↔ POST)")
-                                    .icon(IconName::Refresh)
-                                    .clicked()
-                                {
-                                    *row_action = Some(QueueRowAction::ToggleMethod(req_id));
-                                }
-                                ui.menu_separator();
-                            }
-                            if let Some(s) = sel.as_ref() {
-                                if ui.menu_item("复制选中内容").icon(IconName::Copy).clicked() {
-                                    *row_action = Some(QueueRowAction::CopyText(s.clone()));
-                                }
-                            } else if ui
-                                .menu_item(if is_response {
-                                    "复制响应报文"
-                                } else {
-                                    "复制请求报文"
-                                })
-                                .icon(IconName::Copy)
-                                .clicked()
-                            {
-                                *row_action = Some(QueueRowAction::CopyText(full_text.clone()));
-                            }
-                            if ui
-                                .menu_item("发送到 AI 助手")
-                                .icon(IconName::MessageSquare)
-                                .clicked()
-                            {
-                                *row_action = Some(QueueRowAction::SendToAi(req_id));
-                            }
-                            if !is_response
-                                && let Some(inv) = show_plugin_menu_items(
-                                    ui,
-                                    ActionTarget::ProxyRequest,
-                                    plugin_actions,
-                                    sel.is_some(),
-                                    true,
-                                )
-                            {
-                                *row_action = Some(QueueRowAction::RunPluginAction {
-                                    req_id,
-                                    target: ActionTarget::ProxyRequest,
-                                    selection: sel.clone(),
-                                    inv,
-                                });
-                            }
+                    let out = show_http_pane_canvas(
+                        &mut proxy.editor_canvas,
+                        &mut proxy.editor_unified,
+                        "拦截请求报文",
+                        false,
+                        "复制请求报文",
+                        ActionTarget::ProxyRequest,
+                        plugin_actions,
+                        clipboard,
+                        ui,
+                    );
+                    if out.edited {
+                        proxy.editor_dirty = true;
+                        proxy.pretty_dirty = true;
+                    }
+                    if let Some((inv, selection)) = out.plugin_action {
+                        *row_action = Some(QueueRowAction::RunPluginAction {
+                            req_id,
+                            target: ActionTarget::ProxyRequest,
+                            selection,
+                            inv,
                         });
-                    });
+                    }
                 } else {
-                    let alert_title = match &app.proxy.editor_body {
-                        RequestBody::RawBytes(_) => "不可变二进制 Body",
-                        RequestBody::Utf8(_) => "不可变超大 Body",
-                    };
-                    ui.column().w_fill().h_fill().p(8).gap(8).children(|ui| {
-                        let notice = app
-                            .proxy
-                            .editor_body_notice
-                            .as_deref()
-                            .unwrap_or("不可变原始 Body — 仅允许编辑报文头");
-                        ui.alert(format_args!("{notice}"))
-                            .title(alert_title)
-                            .warning();
-                        let mut split = app.proxy.editor_split_size;
-                        ui.resizable(&mut split)
-                            .vertical()
-                            .min(100)
-                            .max(520)
-                            .min_rest(100)
-                            .first(|ui| {
-                                ui.column().fill().gap(4).children(|ui| {
-                                    ui.text(if is_response {
-                                        "响应头（可编辑）"
-                                    } else {
-                                        "请求头（可编辑）"
-                                    })
-                                    .text_sm()
-                                    .muted();
-                                    let resp = ui
-                                        .textarea(&mut app.proxy.editor_head)
-                                        .mono()
-                                        .no_wrap()
-                                        .w_fill()
-                                        .h_fill()
-                                        .aria_label("拦截请求头")
-                                        .response();
-                                    if resp.changed() {
-                                        app.proxy.editor_dirty = true;
-                                    }
-                                    let sel = textarea_selection_text(
-                                        ui,
-                                        &resp,
-                                        &app.proxy.editor_head,
-                                    );
-                                    let head_copy = app.proxy.editor_head.clone();
-                                    ui.context_menu(&resp).children(|ui| {
-                                        if let Some(s) = sel.as_ref() {
-                                            if ui
-                                                .menu_item("复制选中内容")
-                                                .icon(IconName::Copy)
-                                                .clicked()
-                                            {
-                                                *row_action =
-                                                    Some(QueueRowAction::CopyText(s.clone()));
-                                            }
-                                        } else if ui
-                                            .menu_item("复制报文头")
-                                            .icon(IconName::Copy)
-                                            .clicked()
-                                        {
-                                            *row_action =
-                                                Some(QueueRowAction::CopyText(head_copy.clone()));
-                                        }
-                                        if !is_response
-                                            && let Some(inv) = show_plugin_menu_items(
-                                                ui,
-                                                ActionTarget::ProxyRequest,
-                                                plugin_actions,
-                                                sel.is_some(),
-                                                true,
-                                            )
-                                        {
-                                            *row_action = Some(QueueRowAction::RunPluginAction {
-                                                req_id,
-                                                target: ActionTarget::ProxyRequest,
-                                                selection: sel.clone(),
-                                                inv,
-                                            });
-                                        }
-                                    });
-                                });
-                            })
-                            .second(|ui| {
-                                ui.column().fill().gap(4).children(|ui| {
-                                    ui.text("原始 Body 预览（只读）").text_sm().muted();
-                                    ui.textarea(&mut app.proxy.editor_body_preview)
-                                        .mono()
-                                        .no_wrap()
-                                        .read_only()
-                                        .w_fill()
-                                        .h_fill()
-                                        .aria_label("只读原始 Body 预览");
-                                });
-                            });
-                        app.proxy.editor_split_size = split;
-                    });
+                    show_split_binary_editor(
+                        proxy,
+                        false,
+                        plugin_actions,
+                        req_id,
+                        clipboard,
+                        ui,
+                        row_action,
+                    );
                 }
             }
             ProxyRequestViewMode::Pretty => {
-                let mut pretty = format_pretty_request(
-                    &app.proxy.editor_unified,
-                    &app.proxy.editor_head,
-                    &app.proxy.editor_body,
-                    inline_editable,
+                proxy.sync_pretty_preview();
+                show_http_pane_canvas(
+                    &mut proxy.pretty_canvas,
+                    &mut proxy.pretty_text,
+                    "拦截请求 Pretty 视图",
+                    true,
+                    "复制请求报文",
+                    ActionTarget::ProxyRequest,
+                    plugin_actions,
+                    clipboard,
+                    ui,
                 );
-                ui.column().w_fill().h_fill().p(6).children(|ui| {
-                    ui.textarea(&mut pretty)
-                        .unframed()
-                        .mono()
-                        .read_only()
-                        .w_fill()
-                        .h_fill()
-                        .aria_label("拦截请求 Pretty 视图");
-                });
             }
             ProxyRequestViewMode::Hex => {
                 let mut hex = format_hex_dump(&selected.original_wire, 16 * 1024);
@@ -2103,6 +2181,80 @@ fn show_intercept_request_pane(
                 });
             }
         }
+    });
+
+    if req_view_changed && proxy.request_view == ProxyRequestViewMode::Pretty {
+        proxy.sync_pretty_preview();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_split_binary_editor(
+    proxy: &mut ProxyState,
+    is_response: bool,
+    plugin_actions: &[ResolvedPluginMenuAction],
+    req_id: u64,
+    clipboard: &crate::clipboard::Clipboard,
+    ui: &mut Ui<'_>,
+    row_action: &mut Option<QueueRowAction>,
+) {
+    let alert_title = match &proxy.editor_body {
+        RequestBody::RawBytes(_) => "不可变二进制 Body",
+        RequestBody::Utf8(_) => "不可变超大 Body",
+    };
+    ui.column().fill().min_w(0).p(8).gap(6).children(|ui| {
+        let notice = proxy
+            .editor_body_notice
+            .as_deref()
+            .unwrap_or("不可变原始 Body — 仅允许编辑报文头");
+        ui.alert(format_args!("{notice}"))
+            .title(alert_title)
+            .warning();
+        ui.text(if is_response {
+            "响应头（可编辑）"
+        } else {
+            "请求头（可编辑）"
+        })
+        .text_size(11.5)
+        .muted();
+        let out = show_http_pane_canvas(
+            &mut proxy.editor_canvas,
+            &mut proxy.editor_head,
+            if is_response {
+                "拦截响应头"
+            } else {
+                "拦截请求头"
+            },
+            false,
+            "复制报文头",
+            ActionTarget::ProxyRequest,
+            plugin_actions,
+            clipboard,
+            ui,
+        );
+        if out.edited {
+            proxy.editor_dirty = true;
+            proxy.pretty_dirty = true;
+            proxy.resp_rendered_dirty = true;
+        }
+        if let Some((inv, selection)) = out.plugin_action {
+            *row_action = Some(QueueRowAction::RunPluginAction {
+                req_id,
+                target: ActionTarget::ProxyRequest,
+                selection,
+                inv,
+            });
+        }
+        ui.separator();
+        ui.text("原始 Body 预览（只读）").text_size(11.5).muted();
+        ui.textarea(&mut proxy.editor_body_preview)
+            .unframed()
+            .mono()
+            .no_wrap()
+            .read_only()
+            .w_fill()
+            .h(140)
+            .aria_label("只读原始 Body 预览");
     });
 }
 
@@ -2172,31 +2324,6 @@ fn method_color(method: &str, t: cpui::Theme) -> Color {
         "PUT" | "PATCH" => t.warning,
         "DELETE" => t.danger,
         _ => t.foreground,
-    }
-}
-
-fn format_pretty_request(
-    unified: &str,
-    head: &str,
-    body: &RequestBody,
-    inline_editable: bool,
-) -> String {
-    if !inline_editable {
-        return format!("{head}\n\n<binary or oversized body>");
-    }
-    if let Some((h, b)) = unified.split_once("\n\n") {
-        let trimmed = b.trim();
-        if (trimmed.starts_with('{') || trimmed.starts_with('['))
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-            && let Ok(pretty_json) = serde_json::to_string_pretty(&val)
-        {
-            return format!("{h}\n\n{pretty_json}");
-        }
-        return unified.to_owned();
-    }
-    match body {
-        RequestBody::Utf8(s) if !s.is_empty() => format!("{head}\n\n{s}"),
-        _ => unified.to_owned(),
     }
 }
 
