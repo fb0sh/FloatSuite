@@ -198,7 +198,7 @@ default = "https://api.openai.com/v1"
 
 [layout.fields.api_key]
 label = "API Key"
-description = "仅保存在当前工作区的 ai.toml；本地无鉴权网关可留空"
+description = "留空自动继承全局 ~/.floatsuite/config/ai.toml；填写后仅覆盖当前工作区"
 widget = "password"
 placeholder = "sk-..."
 locked = true
@@ -477,6 +477,456 @@ impl WorkspaceConfig {
             ai_reasoning_effort: ai.reasoning_effort,
             ai_models_dev_url: ai.models_dev_url,
         }
+    }
+
+    /// Merges a global baseline configuration with workspace-level overrides on a per-field basis.
+    ///
+    /// Any workspace field left empty or equal to its built-in factory default inherits from
+    /// `global`, while explicitly customized workspace fields override `global`.
+    pub fn merge_with_global(global: &Self, workspace: &Self) -> Self {
+        let def = Self::default();
+        let pick_str = |ws_val: &str, global_val: &str, default_val: &str| -> String {
+            let trimmed = ws_val.trim();
+            if trimmed.is_empty() || ws_val == default_val {
+                global_val.to_owned()
+            } else {
+                ws_val.to_owned()
+            }
+        };
+        let mut disabled_plugins = global.disabled_plugins.clone();
+        for id in &workspace.disabled_plugins {
+            if !disabled_plugins.iter().any(|existing| existing == id) {
+                disabled_plugins.push(id.clone());
+            }
+        }
+        Self {
+            listen_addr: pick_str(&workspace.listen_addr, &global.listen_addr, &def.listen_addr),
+            intercept_on_start: workspace.intercept_on_start || global.intercept_on_start,
+            strict_upstream_tls: workspace.strict_upstream_tls || global.strict_upstream_tls,
+            open_tabs: workspace.open_tabs.clone(),
+            disabled_plugins,
+            keymap_preset: pick_str(
+                &workspace.keymap_preset,
+                &global.keymap_preset,
+                &def.keymap_preset,
+            ),
+            ai_base_url: pick_str(&workspace.ai_base_url, &global.ai_base_url, &def.ai_base_url),
+            ai_api_key: if workspace.ai_api_key.trim().is_empty() {
+                global.ai_api_key.clone()
+            } else {
+                workspace.ai_api_key.clone()
+            },
+            ai_model: pick_str(&workspace.ai_model, &global.ai_model, &def.ai_model),
+            ai_max_tokens: if workspace.ai_max_tokens == 0 {
+                global.ai_max_tokens
+            } else {
+                workspace.ai_max_tokens
+            },
+            ai_reasoning_effort: if workspace.ai_reasoning_effort.trim().is_empty() {
+                global.ai_reasoning_effort.clone()
+            } else {
+                workspace.ai_reasoning_effort.clone()
+            },
+            ai_models_dev_url: if workspace.ai_models_dev_url == def.ai_models_dev_url {
+                global.ai_models_dev_url.clone()
+            } else {
+                workspace.ai_models_dev_url.clone()
+            },
+        }
+    }
+}
+
+/// Global user configuration directory (`~/.floatsuite` in production, isolated temp dir in tests).
+///
+/// Mirrors the `<workspace>/.floatsuite/` layout (`config/{ai,proxy,workbench,plugins}.toml`,
+/// `plugins/`, `data.db`) so global settings and plugins are first-class editable files mounted
+/// virtually in the sidebar without creating OS symlinks inside user projects.
+#[derive(Debug, Clone)]
+pub struct GlobalConfigDir {
+    pub root: PathBuf,
+    pub config: WorkspaceConfig,
+}
+
+impl GlobalConfigDir {
+    /// Opens or initializes the global `~/.floatsuite` directory, ensuring `config/*.toml` and
+    /// `plugins/` exist with built-in `[meta]` + `[layout]` blocks.
+    pub fn open(root: PathBuf) -> Result<Self, WorkspaceError> {
+        let cfg_dir = root.join(CONFIG_DIR);
+        fs::create_dir_all(&cfg_dir)?;
+        fs::create_dir_all(root.join(PLUGINS_DIR))?;
+
+        let proxy_path = cfg_dir.join(PROXY_CONFIG_FILENAME);
+        let plugins_path = cfg_dir.join(PLUGINS_CONFIG_FILENAME);
+        let workbench_path = cfg_dir.join(WORKBENCH_CONFIG_FILENAME);
+        let ai_path = cfg_dir.join(AI_CONFIG_FILENAME);
+
+        let proxy: ProxyFileConfig =
+            read_or_create_toml_with_meta(&proxy_path, DEFAULT_PROXY_META_TOML)?;
+        let plugins: PluginsFileConfig =
+            read_or_create_toml_with_meta(&plugins_path, DEFAULT_PLUGINS_META_TOML)?;
+        let workbench: WorkbenchFileConfig =
+            read_or_create_toml_with_meta(&workbench_path, DEFAULT_WORKBENCH_META_TOML)?;
+        let ai: AiFileConfig = read_or_create_toml_with_meta(&ai_path, DEFAULT_AI_META_TOML)?;
+        let config = WorkspaceConfig::from_parts(proxy, plugins, workbench, ai);
+
+        Ok(Self { root, config })
+    }
+
+    /// Returns the path to `<global_root>`.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the path to `<global_root>/config`.
+    pub fn config_dir(&self) -> PathBuf {
+        self.root.join(CONFIG_DIR)
+    }
+
+    /// Returns the path to `<global_root>/plugins`.
+    pub fn plugins_dir(&self) -> PathBuf {
+        self.root.join(PLUGINS_DIR)
+    }
+
+    /// Returns the path to `<global_root>/data.db` (global plugin SQLite store).
+    pub fn data_db_path(&self) -> PathBuf {
+        self.root.join(DATA_DB_FILENAME)
+    }
+
+    /// Returns the path to `<global_root>/config/proxy.toml`.
+    pub fn proxy_config_path(&self) -> PathBuf {
+        self.config_dir().join(PROXY_CONFIG_FILENAME)
+    }
+
+    /// Returns the path to `<global_root>/config/plugins.toml`.
+    pub fn plugins_config_path(&self) -> PathBuf {
+        self.config_dir().join(PLUGINS_CONFIG_FILENAME)
+    }
+
+    /// Returns the path to `<global_root>/config/workbench.toml`.
+    pub fn workbench_config_path(&self) -> PathBuf {
+        self.config_dir().join(WORKBENCH_CONFIG_FILENAME)
+    }
+
+    /// Returns the path to `<global_root>/config/ai.toml`.
+    pub fn ai_config_path(&self) -> PathBuf {
+        self.config_dir().join(AI_CONFIG_FILENAME)
+    }
+
+    /// Returns whether `path` is a protected built-in global item.
+    pub fn is_protected_path(&self, path: &Path) -> bool {
+        path == self.root
+            || path == self.config_dir()
+            || path == self.plugins_dir()
+            || path == self.data_db_path()
+            || path == self.proxy_config_path()
+            || path == self.plugins_config_path()
+            || path == self.workbench_config_path()
+            || path == self.ai_config_path()
+    }
+
+    /// Returns all protected paths inside this global directory.
+    pub fn protected_paths(&self) -> Vec<PathBuf> {
+        vec![
+            self.root.clone(),
+            self.config_dir(),
+            self.plugins_dir(),
+            self.data_db_path(),
+            self.proxy_config_path(),
+            self.plugins_config_path(),
+            self.workbench_config_path(),
+            self.ai_config_path(),
+        ]
+    }
+
+    /// Reloads all modular config files under `<global_root>/config/*.toml` without mutating
+    /// `self.config` if any file fails to parse.
+    pub fn load_config(&mut self) -> Result<WorkspaceConfig, WorkspaceError> {
+        let proxy: ProxyFileConfig = read_or_default_toml(&self.proxy_config_path())?;
+        let plugins: PluginsFileConfig = read_or_default_toml(&self.plugins_config_path())?;
+        let workbench: WorkbenchFileConfig = read_or_default_toml(&self.workbench_config_path())?;
+        let ai: AiFileConfig = read_or_default_toml(&self.ai_config_path())?;
+        let next = WorkspaceConfig::from_parts(proxy, plugins, workbench, ai);
+        self.config = next.clone();
+        Ok(next)
+    }
+
+    /// Computes a lightweight metadata fingerprint over global `config/*.toml` files.
+    pub fn config_mtime_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for path in [
+            self.proxy_config_path(),
+            self.plugins_config_path(),
+            self.workbench_config_path(),
+            self.ai_config_path(),
+        ] {
+            path.hash(&mut hasher);
+            if let Ok(meta) = fs::metadata(&path) {
+                meta.len().hash(&mut hasher);
+                if let Ok(modified) = meta.modified()
+                    && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+                {
+                    dur.as_secs().hash(&mut hasher);
+                    dur.subsec_nanos().hash(&mut hasher);
+                }
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Persists `<global_root>/config/proxy.toml` atomically (preserving custom `[meta]`/`[layout]`).
+    pub fn save_proxy_config(&self) -> Result<(), WorkspaceError> {
+        fs::create_dir_all(self.config_dir())?;
+        let path = self.proxy_config_path();
+        let serialized = serialize_toml_with_meta(
+            &self.config.proxy_file(),
+            DEFAULT_PROXY_META_TOML,
+            Some(&path),
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(())
+    }
+
+    /// Persists `<global_root>/config/plugins.toml` atomically.
+    pub fn save_plugins_config(&self) -> Result<(), WorkspaceError> {
+        fs::create_dir_all(self.config_dir())?;
+        let path = self.plugins_config_path();
+        let serialized = serialize_toml_with_meta(
+            &self.config.plugins_file(),
+            DEFAULT_PLUGINS_META_TOML,
+            Some(&path),
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(())
+    }
+
+    /// Persists `<global_root>/config/workbench.toml` atomically.
+    pub fn save_workbench_config(&self) -> Result<(), WorkspaceError> {
+        fs::create_dir_all(self.config_dir())?;
+        let path = self.workbench_config_path();
+        let serialized = serialize_toml_with_meta(
+            &self.config.workbench_file(),
+            DEFAULT_WORKBENCH_META_TOML,
+            Some(&path),
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(())
+    }
+
+    /// Persists `<global_root>/config/ai.toml` atomically.
+    pub fn save_ai_config(&self) -> Result<(), WorkspaceError> {
+        fs::create_dir_all(self.config_dir())?;
+        let path = self.ai_config_path();
+        let serialized = serialize_toml_with_meta(
+            &self.config.ai_file(),
+            DEFAULT_AI_META_TOML,
+            Some(&path),
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(())
+    }
+
+    /// Resets `<global_root>/config/proxy.toml` on disk to its factory defaults.
+    pub fn reset_proxy_config_file(&self) -> Result<PathBuf, WorkspaceError> {
+        fs::create_dir_all(self.config_dir())?;
+        let path = self.proxy_config_path();
+        let serialized =
+            serialize_toml_with_meta(&ProxyFileConfig::default(), DEFAULT_PROXY_META_TOML, None)?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Resets `<global_root>/config/plugins.toml` on disk to its factory defaults.
+    pub fn reset_plugins_config_file(&self) -> Result<PathBuf, WorkspaceError> {
+        fs::create_dir_all(self.config_dir())?;
+        let path = self.plugins_config_path();
+        let serialized = serialize_toml_with_meta(
+            &PluginsFileConfig::default(),
+            DEFAULT_PLUGINS_META_TOML,
+            None,
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Resets `<global_root>/config/workbench.toml` on disk to its factory defaults.
+    pub fn reset_workbench_config_file(&self) -> Result<PathBuf, WorkspaceError> {
+        fs::create_dir_all(self.config_dir())?;
+        let path = self.workbench_config_path();
+        let serialized = serialize_toml_with_meta(
+            &WorkbenchFileConfig::default(),
+            DEFAULT_WORKBENCH_META_TOML,
+            None,
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Resets `<global_root>/config/ai.toml` on disk to its factory defaults.
+    pub fn reset_ai_config_file(&self) -> Result<PathBuf, WorkspaceError> {
+        fs::create_dir_all(self.config_dir())?;
+        let path = self.ai_config_path();
+        let serialized =
+            serialize_toml_with_meta(&AiFileConfig::default(), DEFAULT_AI_META_TOML, None)?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Recursively scans `<global_root>` as a single virtual mount node (`~/.floatsuite`) for
+    /// the top sidebar section, hiding transient SQLite WAL/SHM/journal and temp files.
+    pub fn scan_tree(&self) -> Result<Vec<FileTreeNode>, WorkspaceError> {
+        if !self.root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let children = scan_floatsuite_dir_recursive(&self.root)?;
+        Ok(vec![FileTreeNode {
+            name: "~/.floatsuite".to_owned(),
+            path: self.root.clone(),
+            is_dir: true,
+            is_http_file: false,
+            children,
+        }])
+    }
+
+    fn ensure_within_global(&self, path: &Path) -> Result<(), WorkspaceError> {
+        if !path.starts_with(&self.root) {
+            return Err(WorkspaceError::OutsideWorkspace(path.to_path_buf()));
+        }
+        Ok(())
+    }
+
+    fn ensure_mutable_entry(&self, path: &Path) -> Result<(), WorkspaceError> {
+        self.ensure_within_global(path)?;
+        if self.is_protected_path(path) {
+            return Err(WorkspaceError::ProtectedPath(path.to_path_buf()));
+        }
+        Ok(())
+    }
+
+    /// Creates a new file inside `parent_dir` (must be within `<global_root>`).
+    pub fn create_file_in(
+        &self,
+        parent_dir: &Path,
+        name: &str,
+    ) -> Result<PathBuf, WorkspaceError> {
+        let name = validate_entry_name(name)?;
+        self.ensure_within_global(parent_dir)?;
+        if !parent_dir.is_dir() {
+            return Err(WorkspaceError::NotADirectory(parent_dir.to_path_buf()));
+        }
+        let dest = parent_dir.join(name);
+        let initial: &[u8] = if dest
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("http"))
+        {
+            b"# @target https://example.com:443\n# @auto-content-length true\nGET / HTTP/1.1\nHost: example.com\n\n"
+        } else {
+            b""
+        };
+        match OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(mut f) => {
+                if !initial.is_empty() {
+                    f.write_all(initial)?;
+                }
+                Ok(dest)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(WorkspaceError::AlreadyExists(dest))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Creates a new subdirectory inside `parent_dir` (must be within `<global_root>`).
+    pub fn create_dir_in(
+        &self,
+        parent_dir: &Path,
+        name: &str,
+    ) -> Result<PathBuf, WorkspaceError> {
+        let name = validate_entry_name(name)?;
+        self.ensure_within_global(parent_dir)?;
+        if !parent_dir.is_dir() {
+            return Err(WorkspaceError::NotADirectory(parent_dir.to_path_buf()));
+        }
+        let dest = parent_dir.join(name);
+        match fs::create_dir(&dest) {
+            Ok(()) => Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(WorkspaceError::AlreadyExists(dest))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Renames a mutable file or directory within `<global_root>`.
+    pub fn rename_entry(&self, src: &Path, new_name: &str) -> Result<PathBuf, WorkspaceError> {
+        let new_name = validate_entry_name(new_name)?;
+        self.ensure_mutable_entry(src)?;
+        let parent = src
+            .parent()
+            .ok_or_else(|| WorkspaceError::OutsideWorkspace(src.to_path_buf()))?;
+        let dest = parent.join(new_name);
+        if dest == src {
+            return Ok(dest);
+        }
+        if dest.exists() {
+            return Err(WorkspaceError::AlreadyExists(dest));
+        }
+        fs::rename(src, &dest)?;
+        Ok(dest)
+    }
+
+    /// Moves a mutable file or directory within `<global_root>`.
+    pub fn move_entry(&self, src: &Path, dest_dir: &Path) -> Result<PathBuf, WorkspaceError> {
+        self.ensure_mutable_entry(src)?;
+        self.ensure_within_global(dest_dir)?;
+        if !dest_dir.is_dir() {
+            return Err(WorkspaceError::NotADirectory(dest_dir.to_path_buf()));
+        }
+        if src.is_dir() && (dest_dir == src || dest_dir.starts_with(src)) {
+            return Err(WorkspaceError::InvalidMoveTarget(dest_dir.to_path_buf()));
+        }
+        let file_name = src
+            .file_name()
+            .ok_or_else(|| WorkspaceError::InvalidName(src.display().to_string()))?;
+        let dest = dest_dir.join(file_name);
+        if dest == src {
+            return Ok(dest);
+        }
+        if dest.exists() {
+            return Err(WorkspaceError::AlreadyExists(dest));
+        }
+        fs::rename(src, &dest)?;
+        Ok(dest)
+    }
+
+    /// Copies a file or directory within `<global_root>`.
+    pub fn copy_entry(&self, src: &Path, dest_dir: &Path) -> Result<PathBuf, WorkspaceError> {
+        self.ensure_within_global(src)?;
+        self.ensure_within_global(dest_dir)?;
+        if src == self.root || src == self.data_db_path() {
+            return Err(WorkspaceError::ProtectedPath(src.to_path_buf()));
+        }
+        if !dest_dir.is_dir() {
+            return Err(WorkspaceError::NotADirectory(dest_dir.to_path_buf()));
+        }
+        if src.is_dir() && (dest_dir == src || dest_dir.starts_with(src)) {
+            return Err(WorkspaceError::InvalidMoveTarget(dest_dir.to_path_buf()));
+        }
+        let dest = unique_copy_destination(src, dest_dir)?;
+        copy_recursive(src, &dest)?;
+        Ok(dest)
+    }
+
+    /// Deletes a mutable file or directory inside `<global_root>`.
+    pub fn delete_entry(&self, target: &Path) -> Result<(), WorkspaceError> {
+        self.ensure_mutable_entry(target)?;
+        if target.is_dir() {
+            fs::remove_dir_all(target)?;
+        } else if target.exists() {
+            fs::remove_file(target)?;
+        }
+        Ok(())
     }
 }
 
@@ -2173,5 +2623,103 @@ mod tests {
         assert!(after_reset.contains("代理与 TLS"));
         assert!(after_reset.contains("columns = 1"));
         assert!(after_reset.contains("listen_addr = \"127.0.0.1:8080\""));
+    }
+
+    #[test]
+    fn global_config_dir_initializes_layout_protects_builtins_and_scans_virtual_tree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let global_root = dir.path().join(".floatsuite");
+        let global = GlobalConfigDir::open(global_root.clone()).expect("open global dir");
+
+        assert!(global.config_dir().is_dir());
+        assert!(global.plugins_dir().is_dir());
+        assert!(global.ai_config_path().is_file());
+        assert!(global.proxy_config_path().is_file());
+        assert!(global.workbench_config_path().is_file());
+        assert!(global.plugins_config_path().is_file());
+
+        // Built-in global items are protected from deletion and rename.
+        assert!(global.is_protected_path(global.root()));
+        assert!(global.is_protected_path(&global.config_dir()));
+        assert!(global.is_protected_path(&global.plugins_dir()));
+        assert!(global.is_protected_path(&global.data_db_path()));
+        assert!(global.is_protected_path(&global.ai_config_path()));
+        assert!(matches!(
+            global.delete_entry(&global.ai_config_path()),
+            Err(WorkspaceError::ProtectedPath(_))
+        ));
+        assert!(matches!(
+            global.rename_entry(&global.config_dir(), "cfg"),
+            Err(WorkspaceError::ProtectedPath(_))
+        ));
+
+        // Custom files inside global config dir can be created, renamed, and deleted.
+        let custom = global
+            .create_file_in(&global.config_dir(), "custom.toml")
+            .expect("create custom global toml");
+        assert!(custom.is_file());
+        let renamed = global
+            .rename_entry(&custom, "custom2.toml")
+            .expect("rename custom global toml");
+        assert!(renamed.is_file());
+
+        let tree = global.scan_tree().expect("scan global tree");
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].name, "~/.floatsuite");
+        assert!(tree[0].children.iter().any(|n| n.name == "config"));
+        assert!(tree[0].children.iter().any(|n| n.name == "plugins"));
+
+        global.delete_entry(&renamed).expect("delete custom toml");
+        assert!(!renamed.exists());
+    }
+
+    #[test]
+    fn workspace_config_merge_with_global_inherits_defaults_and_overrides_customized_fields() {
+        let global = WorkspaceConfig {
+            listen_addr: "127.0.0.1:9090".to_owned(),
+            intercept_on_start: true,
+            strict_upstream_tls: false,
+            open_tabs: vec!["ignored.http".to_owned()],
+            disabled_plugins: vec!["global-off".to_owned()],
+            keymap_preset: "idea".to_owned(),
+            ai_base_url: "https://api.deepseek.com/v1".to_owned(),
+            ai_api_key: "sk-global-key".to_owned(),
+            ai_model: "deepseek-reasoner".to_owned(),
+            ai_max_tokens: 8192,
+            ai_reasoning_effort: "high".to_owned(),
+            ai_models_dev_url: "https://models.dev/api.json".to_owned(),
+        };
+
+        // 1) Fresh workspace with factory defaults inherits all global fields (except open_tabs).
+        let ws_default = WorkspaceConfig::default();
+        let merged_default = WorkspaceConfig::merge_with_global(&global, &ws_default);
+        assert_eq!(merged_default.listen_addr, "127.0.0.1:9090");
+        assert!(merged_default.intercept_on_start);
+        assert_eq!(merged_default.keymap_preset, "idea");
+        assert_eq!(merged_default.disabled_plugins, vec!["global-off"]);
+        assert_eq!(merged_default.ai_base_url, "https://api.deepseek.com/v1");
+        assert_eq!(merged_default.ai_api_key, "sk-global-key");
+        assert_eq!(merged_default.ai_model, "deepseek-reasoner");
+        assert_eq!(merged_default.ai_max_tokens, 8192);
+        assert_eq!(merged_default.ai_reasoning_effort, "high");
+        assert!(merged_default.open_tabs.is_empty());
+
+        // 2) Workspace overriding only `ai_model`, `listen_addr`, `disabled_plugins`, and disabling
+        //    models_dev_url keeps global `ai_api_key`, `ai_base_url`, and `keymap_preset`.
+        let ws_custom = WorkspaceConfig {
+            listen_addr: "127.0.0.1:7777".to_owned(),
+            disabled_plugins: vec!["ws-off".to_owned()],
+            ai_model: "deepseek-chat".to_owned(),
+            ai_models_dev_url: String::new(),
+            ..WorkspaceConfig::default()
+        };
+        let merged_custom = WorkspaceConfig::merge_with_global(&global, &ws_custom);
+        assert_eq!(merged_custom.listen_addr, "127.0.0.1:7777");
+        assert_eq!(merged_custom.keymap_preset, "idea");
+        assert_eq!(merged_custom.ai_base_url, "https://api.deepseek.com/v1");
+        assert_eq!(merged_custom.ai_api_key, "sk-global-key");
+        assert_eq!(merged_custom.ai_model, "deepseek-chat");
+        assert_eq!(merged_custom.ai_models_dev_url, "");
+        assert_eq!(merged_custom.disabled_plugins, vec!["global-off", "ws-off"]);
     }
 }

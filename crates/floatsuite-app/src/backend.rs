@@ -98,6 +98,10 @@ pub enum BackendEvent {
     WorkspaceFilesChanged {
         paths: Vec<PathBuf>,
     },
+    /// One or more files inside global `~/.floatsuite` were added, modified, or removed on disk.
+    GlobalFilesChanged {
+        paths: Vec<PathBuf>,
+    },
     /// Incremental streamed token/reasoning delta from an active AI chat completion.
     AiChatDelta {
         request_id: u64,
@@ -1729,6 +1733,8 @@ pub struct BackendBridge {
     plugin_manager: Arc<PluginManager>,
     plugin_reload_seq: std::sync::atomic::AtomicU64,
     workspace_watch_cancel: Option<Arc<AtomicBool>>,
+    global_root: PathBuf,
+    global_watch_cancel: Option<Arc<AtomicBool>>,
     models_dev_cache: ModelsDevCache,
     ai_cancel_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
 }
@@ -1736,13 +1742,13 @@ pub struct BackendBridge {
 impl BackendBridge {
     /// Creates a new backend bridge backed by `config_dir` (for global Root CA & `recent.json`).
     pub fn new(config_dir: PathBuf) -> Self {
-        let global_plugins_dir = config_dir.join("plugins");
-        Self::new_with_plugins_dir(config_dir, global_plugins_dir)
+        let global_root = config_dir.clone();
+        Self::new_with_global_dir(config_dir, global_root)
     }
 
-    /// Creates a new backend bridge with an explicit global plugins directory
-    /// (`~/.floatsuite/plugins` in production, isolated temp dir in tests).
-    pub fn new_with_plugins_dir(config_dir: PathBuf, global_plugins_dir: PathBuf) -> Self {
+    /// Creates a new backend bridge with an explicit global `~/.floatsuite` directory
+    /// (`~/.floatsuite` in production, isolated temp dir in tests).
+    pub fn new_with_global_dir(config_dir: PathBuf, global_root: PathBuf) -> Self {
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("floatsuite-bg")
@@ -1751,8 +1757,14 @@ impl BackendBridge {
             .expect("failed to build tokio runtime");
         let (event_tx, event_rx) = unbounded();
         let (proxy_ctl_tx, proxy_ctl_rx) = unbounded();
+        let global_plugins_dir = global_root.join("plugins");
         let plugin_manager = Arc::new(PluginManager::new(global_plugins_dir));
-        let global_data_path = config_dir.join("global-data.db");
+        let _ = std::fs::create_dir_all(&global_root);
+        let global_data_path = global_root.join("data.db");
+        let legacy_global_data = config_dir.join("global-data.db");
+        if !global_data_path.exists() && legacy_global_data.is_file() {
+            let _ = std::fs::copy(&legacy_global_data, &global_data_path);
+        }
         if let Ok(global_store) = PluginDataStore::open(&global_data_path) {
             plugin_manager.set_global_data_store(Some(Arc::new(global_store)));
         }
@@ -1786,7 +1798,7 @@ impl BackendBridge {
                 }
             })));
         }
-        Self {
+        let mut bridge = Self {
             runtime,
             config_dir,
             event_tx,
@@ -1809,9 +1821,13 @@ impl BackendBridge {
             plugin_manager,
             plugin_reload_seq: std::sync::atomic::AtomicU64::new(0),
             workspace_watch_cancel: None,
+            global_root: global_root.clone(),
+            global_watch_cancel: None,
             models_dev_cache: Arc::new(Mutex::new(None)),
             ai_cancel_tx: Arc::new(Mutex::new(None)),
-        }
+        };
+        bridge.start_global_watch(&global_root);
+        bridge
     }
 
     /// Returns the shared [`PluginManager`].
@@ -2378,9 +2394,9 @@ impl BackendBridge {
         });
     }
 
-    /// Returns the path to `<config_dir>/global-data.db`.
+    /// Returns the path to `<global_root>/data.db` (`~/.floatsuite/data.db`).
     pub fn global_data_db_path(&self) -> PathBuf {
-        self.config_dir.join("global-data.db")
+        self.global_root.join("data.db")
     }
 
     pub fn open_workspace_store(
@@ -2412,6 +2428,49 @@ impl BackendBridge {
         };
         self.start_workspace_watch(&workspace.root);
         Ok((store, plugin_db_warning))
+    }
+
+    /// Spawns a lightweight background poller for global `~/.floatsuite` changes so edits to
+    /// global config files or plugins hot-reload in real time.
+    fn start_global_watch(&mut self, root: &Path) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(prev) = self.global_watch_cancel.replace(Arc::clone(&cancel)) {
+            prev.store(true, Ordering::Release);
+        }
+        let initial = snapshot_workspace_files(root);
+        let root = root.to_path_buf();
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let mut known = initial;
+            loop {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                let next = snapshot_workspace_files(&root);
+                if next == known {
+                    continue;
+                }
+                let mut paths: Vec<PathBuf> = next
+                    .iter()
+                    .filter(|(path, stamp)| known.get(*path) != Some(*stamp))
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                for path in known.keys() {
+                    if !next.contains_key(path) {
+                        paths.push(path.clone());
+                    }
+                }
+                known = next;
+                if !paths.is_empty() {
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::GlobalFilesChanged { paths },
+                    ));
+                    wake();
+                }
+            }
+        });
     }
 
     /// Spawns a lightweight background poller that detects filesystem changes inside the
@@ -2837,6 +2896,12 @@ impl BackendBridge {
 
 impl Drop for BackendBridge {
     fn drop(&mut self) {
+        if let Some(cancel) = self.workspace_watch_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        if let Some(cancel) = self.global_watch_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
         self.history_cancel.store(true, Ordering::Release);
         for (_, (_, cancel_tx)) in self.repeater_cancels.drain() {
             let _ = cancel_tx.send(true);

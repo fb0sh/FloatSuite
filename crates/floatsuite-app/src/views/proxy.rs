@@ -58,7 +58,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let saved_listen_addr = app
         .workspace
         .as_ref()
-        .map(|ws| ws.config.listen_addr.clone());
+        .map(|_| app.effective_config().listen_addr);
 
     let row_selected_bg = if is_dark {
         Color::hex(0x24314a)

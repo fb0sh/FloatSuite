@@ -150,22 +150,12 @@ pub fn show_ai_panel(
     let toggle_ai_key = cmd_shortcut_label(ui, Cmd::ToggleAiPanel);
     let mut action: Option<AiSidebarAction> = None;
 
-    let (has_workspace, base_url, api_key, model, reasoning_effort) = match app.workspace.as_ref() {
-        Some(ws) => (
-            true,
-            ws.config.ai_base_url.clone(),
-            ws.config.ai_api_key.clone(),
-            ws.config.ai_model.clone(),
-            ws.config.ai_reasoning_effort.clone(),
-        ),
-        None => (
-            false,
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-        ),
-    };
+    let has_workspace = app.workspace.is_some();
+    let eff = app.effective_config();
+    let base_url = eff.ai_base_url;
+    let api_key = eff.ai_api_key;
+    let model = eff.ai_model;
+    let reasoning_effort = eff.ai_reasoning_effort;
     let sending = app.ai.sending;
     let pending_images = app.ai.pending_images.clone();
     let queued_prompts = app.ai.queued_prompts.clone();

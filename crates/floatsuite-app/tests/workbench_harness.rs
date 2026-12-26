@@ -3293,14 +3293,16 @@ fn ai_sidebar_streams_sse_reasoning_markdown_stops_and_attaches_flow_context() {
 fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_and_no_workspace() {
     use floatsuite_app::state::{AiConnectionTestStatus, SettingsSection, ThemeMode};
 
-    // 1) Without an open workspace, Settings still opens cleanly, theme toggle works, and AI asks for workspace.
+    // 1) Without an open workspace, Settings opens directly into Global Settings (`~/.floatsuite/config`)
+    //    with full WYSIWYG TOML forms and working theme toggle.
     let mut h_empty = Harness::with(
         Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(None),
     );
     h_empty.click(Role::Button, "设置");
     h_empty.frame();
-    assert!(h_empty.find(Role::Button, "打开工作区文件夹").is_some());
+    assert!(h_empty.find(Role::Label, "全局设置").is_some());
+    assert!(h_empty.find(Role::TextInput, "TOML base_url").is_some());
     h_empty.click(Role::Button, "工作台与快捷键");
     h_empty.frame();
     assert_eq!(h_empty.app.theme_mode, ThemeMode::Light);
@@ -6593,6 +6595,126 @@ default = "127.0.0.1"
     );
     assert!(parsed.get("meta").is_some(), "saving must preserve [meta]");
     assert!(parsed.get("layout").is_some(), "saving must preserve [layout]");
+}
+
+#[test]
+fn global_virtual_mount_visible_without_workspace_and_opens_global_settings() {
+    let app = FloatSuiteApp::new_headless_for_test(None);
+    let mut h = Harness::new(app);
+    h.frame();
+
+    // Even with NO workspace open, the virtual global mount `~/.floatsuite` is visible and expanded.
+    assert!(
+        h.find(Role::TreeItem, "~/.floatsuite").is_some(),
+        "virtual global mount must appear in sidebar even with no workspace open"
+    );
+    assert!(
+        h.find(Role::TreeItem, "config").is_some(),
+        "global config folder must be visible under ~/.floatsuite"
+    );
+    assert!(
+        h.find(Role::TreeItem, "plugins").is_some(),
+        "global plugins folder must be visible under ~/.floatsuite"
+    );
+
+    // Clicking global `config` opens unified Settings in Global scope with the full TOML form.
+    let cfg_rect = h
+        .find(Role::TreeItem, "config")
+        .expect("global config tree item")
+        .rect();
+    h.click_at((
+        cfg_rect.x + cfg_rect.w * 0.6,
+        cfg_rect.y + cfg_rect.h * 0.5,
+    ));
+    h.frame();
+    assert_eq!(h.app.settings_scope, floatsuite_app::state::SettingsScope::Global);
+    assert_eq!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind),
+        Some(TabKind::Settings)
+    );
+    assert!(
+        h.find(Role::Label, "全局设置").is_some(),
+        "Global Settings header should render"
+    );
+    assert!(
+        h.find(Role::TextInput, "TOML base_url").is_some(),
+        "Global Settings should render full WYSIWYG ai.toml editor"
+    );
+}
+
+#[test]
+fn global_config_baseline_inherited_by_workspace_and_overridden_per_field() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(None);
+
+    // Configure global `~/.floatsuite/config/ai.toml` and `proxy.toml` before opening a workspace.
+    app.global_dir.config.ai_base_url = "https://api.deepseek.com/v1".to_owned();
+    app.global_dir.config.ai_api_key = "sk-global-secret".to_owned();
+    app.global_dir.config.ai_model = "deepseek-reasoner".to_owned();
+    app.global_dir.save_ai_config().expect("save global ai");
+    app.global_dir.config.listen_addr = "127.0.0.1:9099".to_owned();
+    app.global_dir.save_proxy_config().expect("save global proxy");
+    app.reload_global_config().expect("reload global");
+
+    // Open a brand-new workspace whose `.floatsuite/config/*.toml` has factory defaults.
+    app.open_workspace(dir.path().to_path_buf())
+        .expect("open workspace");
+    let mut h = Harness::new(app);
+    h.frame();
+
+    // Workspace automatically inherits global AI + proxy baseline!
+    let eff = h.app.effective_config();
+    assert_eq!(eff.ai_base_url, "https://api.deepseek.com/v1");
+    assert_eq!(eff.ai_api_key, "sk-global-secret");
+    assert_eq!(eff.ai_model, "deepseek-reasoner");
+    assert_eq!(eff.listen_addr, "127.0.0.1:9099");
+    assert_eq!(h.app.proxy.listen_addr_input, "127.0.0.1:9099");
+
+    // Workspace overriding ONLY `ai_model` via select_ai_model does NOT leak global api_key into
+    // `<workspace>/.floatsuite/config/ai.toml` and keeps inheriting global `api_key` & `base_url`.
+    h.app.select_ai_model("deepseek-chat".to_owned());
+    let eff_after = h.app.effective_config();
+    assert_eq!(eff_after.ai_model, "deepseek-chat");
+    assert_eq!(eff_after.ai_api_key, "sk-global-secret");
+    assert_eq!(eff_after.ai_base_url, "https://api.deepseek.com/v1");
+
+    let ws_ai_disk = fs::read_to_string(
+        h.app
+            .workspace
+            .as_ref()
+            .expect("workspace")
+            .ai_config_path(),
+    )
+    .expect("read ws ai.toml");
+    assert!(
+        !ws_ai_disk.contains("sk-global-secret"),
+        "workspace ai.toml must never duplicate global api_key when inheriting it"
+    );
+
+    // Opening Settings shows the `[工作区 | 全局]` scope switcher and clicking `全局` switches cleanly.
+    h.app.open_settings_tab(floatsuite_app::state::SettingsSection::Ai);
+    h.frame();
+    assert_eq!(
+        h.app.settings_scope,
+        floatsuite_app::state::SettingsScope::Workspace
+    );
+    assert!(
+        h.find(Role::TreeItem, "~/.floatsuite").is_some(),
+        "virtual global mount remains visible alongside workspace .floatsuite"
+    );
+    h.app.open_settings_tab_scoped(
+        floatsuite_app::state::SettingsScope::Global,
+        floatsuite_app::state::SettingsSection::Ai,
+    );
+    h.frame();
+    assert_eq!(
+        h.app.settings_scope,
+        floatsuite_app::state::SettingsScope::Global
+    );
+    assert!(h.find(Role::Label, "全局设置").is_some());
 }
 
 

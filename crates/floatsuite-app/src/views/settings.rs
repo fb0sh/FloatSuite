@@ -11,18 +11,18 @@ use std::path::{Path, PathBuf};
 
 use cpui::{Color, FileDialog, IconName, Ui};
 
-use crate::actions::{Cmd, KeymapPreset, build_keymap_for, cmd_shortcut_label};
+use crate::actions::{Cmd, build_keymap_for, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
 use crate::state::{
-    AiConnectionTestStatus, CaExportFormat, FloatSuiteApp, SettingsSection, ThemeMode,
-    TomlEditMode, build_theme,
+    AiConnectionTestStatus, CaExportFormat, FloatSuiteApp, SettingsScope, SettingsSection,
+    ThemeMode, TomlEditMode, build_theme,
 };
 use crate::views::ai_sidebar::format_token_count;
 use crate::views::toml_editor::{
     TomlEditorOutcome, TomlHostBridge, show_toml_editor_with_host, show_toml_visual_canvas,
 };
 use crate::views::toml_meta::TomlMeta;
-use crate::views::{active_tab_bg, show_quiet_empty, with_chrome_icons};
+use crate::views::{active_tab_bg, with_chrome_icons};
 
 /// Read-only host snapshot captured before borrowing `&mut FileTabState` for `TomlHostBridge`.
 struct HostSlotSnapshot {
@@ -383,7 +383,7 @@ fn apply_host_outcomes(
                     .or_else(|| app.config_docs.get(doc_path))
                     .map(|f| f.content.clone())
                     .unwrap_or_default();
-                app.test_ai_connection_from_toml(&raw);
+                app.test_ai_connection_from_toml(doc_path, &raw);
             }
             "plugins.reload" => {
                 app.reload_plugins();
@@ -425,17 +425,20 @@ fn apply_host_outcomes(
     }
     if let Some(plugin_id) = slot_events.toggle_plugin {
         app.toggle_plugin_enabled(&plugin_id);
+        let global_plugins_cfg = app.global_dir.plugins_config_path();
+        app.sync_open_config_file_tab(&global_plugins_cfg);
         if let Some(p) = app.workspace.as_ref().map(|ws| ws.plugins_config_path()) {
             app.sync_open_config_file_tab(&p);
         }
     }
 }
 
-/// Renders the unified Winc two-column Settings tab (`TabKind::Settings`).
+/// Renders the unified Winc two-column Settings tab (`TabKind::Settings`) supporting both
+/// Workspace (`.floatsuite/config/`) and Global (`~/.floatsuite/config/`) scopes.
 ///
-/// When a workspace is open, the left rail dynamically lists every `.toml` file inside
-/// `.floatsuite/config/` and the right pane embeds the exact same `toml_editor` renderer used
-/// when opening any `.floatsuite/config/*.toml` file standalone.
+/// The left rail dynamically lists every `.toml` file inside the active scope's `config/` folder
+/// and the right pane embeds the exact same `toml_editor` renderer used when opening any
+/// `config/*.toml` file standalone.
 pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let is_dark = t.is_dark();
@@ -445,15 +448,23 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         Color::hex(0xf7f8fa)
     };
     let open_settings_key = cmd_shortcut_label(ui, Cmd::OpenSettings);
-
-    if app.workspace.is_none() {
-        show_no_workspace_settings(app, rail_bg, is_dark, &open_settings_key, ui);
-        return;
+    let has_workspace = app.workspace.is_some();
+    let scope = if has_workspace {
+        app.settings_scope
+    } else {
+        SettingsScope::Global
+    };
+    if app.settings_scope != scope {
+        app.settings_scope = scope;
     }
 
-    // Build left-rail navigation entries from `.floatsuite/config/*.toml` (built-in + any custom `.toml`).
-    let nav_items: Vec<(PathBuf, IconName, String, Option<SettingsSection>)> = app
-        .config_nav_paths
+    let source_nav_paths = match scope {
+        SettingsScope::Workspace => &app.config_nav_paths,
+        SettingsScope::Global => &app.global_config_nav_paths,
+    };
+
+    // Build left-rail navigation entries from the active scope's `config/*.toml` files.
+    let nav_items: Vec<(PathBuf, IconName, String, Option<SettingsSection>)> = source_nav_paths
         .iter()
         .map(|path| {
             let sec = app.settings_section_for_path(path);
@@ -489,12 +500,14 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         })
         .collect();
 
-    let active_path: Option<PathBuf> = app
-        .selected_config_path
-        .clone()
+    let selected_for_scope = match scope {
+        SettingsScope::Workspace => app.selected_config_path.clone(),
+        SettingsScope::Global => app.selected_global_config_path.clone(),
+    };
+    let active_path: Option<PathBuf> = selected_for_scope
         .filter(|p| nav_items.iter().any(|(k, _, _, _)| k == p))
         .or_else(|| {
-            app.config_path_for_section(app.settings_section)
+            app.config_path_for_section_in(scope, app.settings_section)
                 .filter(|p| nav_items.iter().any(|(k, _, _, _)| k == p))
         })
         .or_else(|| nav_items.first().map(|(p, _, _, _)| p.clone()));
@@ -510,6 +523,7 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .as_deref()
         .and_then(|p| app.find_dirty_file_tab(p));
 
+    let mut next_scope: Option<SettingsScope> = None;
     let mut next_path: Option<(PathBuf, Option<SettingsSection>)> = None;
     let mut open_source_toml: Option<PathBuf> = None;
     let mut open_reset_confirm = false;
@@ -525,9 +539,40 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .gap(4)
             .bg(rail_bg)
             .children(|ui| {
-                ui.text("设置").text_size(14.5).mx(6).my(4);
+                ui.text(if scope == SettingsScope::Global {
+                    "全局设置"
+                } else {
+                    "设置"
+                })
+                .text_size(14.5)
+                .mx(6)
+                .my(4);
 
-                ui.column().w_fill().gap(2).pt(4).children(|ui| {
+                if has_workspace {
+                    let mut seg_scope = scope;
+                    ui.row().w_fill().px(4).pb(4).children(|ui| {
+                        if ui
+                            .segmented(&mut seg_scope)
+                            .small()
+                            .aria_label("配置作用域")
+                            .children(|s| {
+                                s.item(SettingsScope::Workspace, "工作区");
+                                s.item(SettingsScope::Global, "全局");
+                            })
+                        {
+                            next_scope = Some(seg_scope);
+                        }
+                    });
+                } else {
+                    ui.text("~/.floatsuite/config")
+                        .text_size(11.0)
+                        .mono()
+                        .muted()
+                        .mx(6)
+                        .mb(4);
+                }
+
+                ui.column().w_fill().gap(2).pt(2).children(|ui| {
                     for (path, icon, label, sec) in &nav_items {
                         let is_active = active_path.as_ref() == Some(path);
                         let mut clicked = false;
@@ -630,11 +675,37 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
         // Right pane: 100% unified TOML visual renderer (identical to opening the `.toml` standalone!)
         ui.column().fill().children(|ui| {
+            // Subtle scope strip clarifying Global baseline vs Workspace override
+            ui.row()
+                .w_fill()
+                .px(28)
+                .pt(12)
+                .children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .max_w(680)
+                        .gap(8)
+                        .items_center()
+                        .children(|ui| {
+                            if scope == SettingsScope::Global {
+                                ui.badge("全局 ~/.floatsuite").primary();
+                                ui.text("所有工作区默认继承这里的配置")
+                                    .text_size(11.5)
+                                    .muted();
+                            } else {
+                                ui.badge("当前工作区");
+                                ui.text("未修改或留空的字段自动继承全局 ~/.floatsuite")
+                                    .text_size(11.5)
+                                    .muted();
+                            }
+                        });
+                });
+
             if let Some(tab_id) = dirty_tab_id {
                 ui.row()
                     .w_fill()
                     .px(28)
-                    .pt(14)
+                    .pt(10)
                     .children(|ui| {
                         ui.row()
                             .w_fill()
@@ -724,8 +795,13 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     if open_reset_confirm {
         ui.open_dialog("reset_settings_section_confirm");
     }
+    let scope_label = if scope == SettingsScope::Global {
+        "全局"
+    } else {
+        "当前工作区"
+    };
     let reset_desc = format!(
-        "确定要将 {active_cfg_name} 恢复为默认值吗？当前分组中的自定义配置将被覆盖并立即生效。"
+        "确定要将{scope_label}的 {active_cfg_name} 恢复为默认值吗？当前分组中的自定义配置将被覆盖并立即生效。"
     );
     if ui
         .alert_dialog("reset_settings_section_confirm", "恢复默认配置？")
@@ -740,8 +816,20 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.status_message = Some(err);
     }
 
+    if let Some(sc) = next_scope {
+        app.settings_scope = sc;
+        if let Some(path) = app.config_path_for_section_in(sc, app.settings_section) {
+            match sc {
+                SettingsScope::Workspace => app.selected_config_path = Some(path),
+                SettingsScope::Global => app.selected_global_config_path = Some(path),
+            }
+        }
+    }
     if let Some((path, sec)) = next_path {
-        app.selected_config_path = Some(path);
+        match scope {
+            SettingsScope::Workspace => app.selected_config_path = Some(path),
+            SettingsScope::Global => app.selected_global_config_path = Some(path),
+        }
         if let Some(s) = sec {
             app.settings_section = s;
             if s == SettingsSection::Ai {
@@ -865,213 +953,6 @@ pub fn show_standalone_config_toml_tab(
             inv.plugin_name,
             inv.action_id,
             inv.action_title,
-        );
-    }
-}
-
-fn show_no_workspace_settings(
-    app: &mut FloatSuiteApp,
-    rail_bg: Color,
-    is_dark: bool,
-    open_settings_key: &str,
-    ui: &mut Ui<'_>,
-) {
-    let t = ui.theme();
-    let active_section = app.settings_section;
-    let mut next_section: Option<SettingsSection> = None;
-    let mut new_theme: Option<ThemeMode> = None;
-    let mut new_preset: Option<KeymapPreset> = None;
-
-    ui.row().fill().bg(t.background).children(|ui| {
-        ui.column()
-            .w(196)
-            .h_fill()
-            .p(12)
-            .gap(4)
-            .bg(rail_bg)
-            .children(|ui| {
-                ui.text("设置").text_size(14.5).mx(6).my(4);
-                let nav_items: [(SettingsSection, IconName, &str); 4] = [
-                    (SettingsSection::Ai, IconName::MessageSquare, "AI 助手"),
-                    (SettingsSection::Proxy, IconName::Shield, "代理与 TLS"),
-                    (SettingsSection::Workbench, IconName::Settings, "工作台与快捷键"),
-                    (SettingsSection::Plugins, IconName::Plug, "插件控制"),
-                ];
-                ui.column().w_fill().gap(2).pt(4).children(|ui| {
-                    for (sec, icon, label) in nav_items {
-                        let is_active = active_section == sec;
-                        let mut clicked = false;
-                        let row_resp = ui
-                            .row()
-                            .w_fill()
-                            .h(30)
-                            .px(2)
-                            .items_center()
-                            .rounded(7)
-                            .when(is_active, |r| {
-                                r.bg(active_tab_bg(is_dark)).text_color(t.accent)
-                            })
-                            .when(!is_active, |r| r.hover(|s| s.bg(t.muted)))
-                            .children_with_response(|ui| {
-                                if ui
-                                    .button(label)
-                                    .icon(icon)
-                                    .small()
-                                    .ghost()
-                                    .aria_label(label)
-                                    .clicked()
-                                {
-                                    clicked = true;
-                                }
-                            })
-                            .1;
-                        if clicked || row_resp.clicked() {
-                            next_section = Some(sec);
-                        }
-                    }
-                });
-                ui.spacer();
-                ui.text(format_args!("{open_settings_key}"))
-                    .text_size(10.5)
-                    .muted()
-                    .mx(6)
-                    .my(2);
-            });
-
-        ui.column().w(1).h_fill().bg(t.border).children(|_| {});
-
-        ui.scroll().fill().px(28).py(22).children(|ui| {
-            ui.column().w_fill().max_w(680).gap(16).children(|ui| match active_section {
-                SettingsSection::Ai => show_no_workspace_placeholder(
-                    app,
-                    IconName::MessageSquare,
-                    "打开一个工作区后即可配置 AI 助手（保存至 .floatsuite/config/ai.toml）",
-                    ui,
-                ),
-                SettingsSection::Plugins => show_no_workspace_placeholder(
-                    app,
-                    IconName::Plug,
-                    "打开一个工作区后即可管理 QuickJS 插件启用状态（保存至 plugins.toml）",
-                    ui,
-                ),
-                SettingsSection::Proxy => {
-                    ui.column().w_fill().gap(2).children(|ui| {
-                        ui.text("代理与 TLS").text_size(16.0);
-                        ui.text("当前未打开工作区，修改仅在本次运行生效；打开工作区后持久化至 proxy.toml")
-                            .text_size(12.0)
-                            .muted();
-                    });
-                    ui.separator();
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .justify_between()
-                        .gap(12)
-                        .children(|ui| {
-                            ui.text("默认监听地址").text_sm();
-                            ui.text_input(&mut app.proxy.listen_addr_input)
-                                .mono()
-                                .small()
-                                .w(220)
-                                .aria_label("TOML listen_addr");
-                        });
-                }
-                SettingsSection::Workbench => {
-                    ui.column().w_fill().gap(2).children(|ui| {
-                        ui.text("工作台与快捷键").text_size(16.0);
-                        ui.text("外观与键位方案（打开工作区后持久化至 workbench.toml）")
-                            .text_size(12.0)
-                            .muted();
-                    });
-                    ui.separator();
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .justify_between()
-                        .gap(12)
-                        .children(|ui| {
-                            ui.text("界面外观").text_sm();
-                            let mut mode = app.theme_mode;
-                            if ui
-                                .segmented(&mut mode)
-                                .small()
-                                .aria_label("界面外观")
-                                .children(|s| {
-                                    s.item(ThemeMode::Light, "浅色");
-                                    s.item(ThemeMode::Dark, "深色");
-                                })
-                            {
-                                new_theme = Some(mode);
-                            }
-                        });
-                    ui.separator();
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .justify_between()
-                        .gap(12)
-                        .children(|ui| {
-                            ui.text("键位方案").text_sm();
-                            let mut preset = app.keymap_preset;
-                            if ui
-                                .segmented(&mut preset)
-                                .small()
-                                .aria_label("键位方案")
-                                .children(|s| {
-                                    s.item(KeymapPreset::VsCode, "VS Code");
-                                    s.item(KeymapPreset::Idea, "IntelliJ IDEA");
-                                })
-                            {
-                                new_preset = Some(preset);
-                            }
-                        });
-                }
-            });
-        });
-    });
-
-    if let Some(sec) = next_section {
-        app.settings_section = sec;
-    }
-    if let Some(mode) = new_theme {
-        apply_theme_mode(app, mode, ui);
-    }
-    if let Some(preset) = new_preset {
-        app.set_keymap_preset(preset);
-        ui.set_keymap(build_keymap_for(preset));
-    }
-}
-
-fn show_no_workspace_placeholder(
-    app: &mut FloatSuiteApp,
-    icon: IconName,
-    message: &str,
-    ui: &mut Ui<'_>,
-) {
-    let mut open_folder = false;
-    ui.column()
-        .w_fill()
-        .py(48)
-        .gap(14)
-        .items_center()
-        .children(|ui| {
-            show_quiet_empty(ui, icon, message);
-            if ui
-                .button("打开工作区文件夹")
-                .icon(IconName::FolderOpen)
-                .small()
-                .primary()
-                .aria_label("打开工作区文件夹")
-                .clicked()
-            {
-                open_folder = true;
-            }
-        });
-    if open_folder {
-        app.show_file_dialog(
-            ui,
-            DialogPurpose::OpenFolder,
-            FileDialog::open_folder().title("打开目录"),
         );
     }
 }

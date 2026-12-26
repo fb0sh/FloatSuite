@@ -81,26 +81,26 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let ws_config_dir = app.workspace.as_ref().map(|ws| ws.config_dir());
     let ws_plugins_dir = app.workspace.as_ref().map(|ws| ws.plugins_dir());
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
-    let ws_protected_paths: Vec<PathBuf> = app
-        .workspace
-        .as_ref()
-        .map(|ws| {
-            vec![
-                ws.root.clone(),
-                ws.floatsuite_dir(),
-                ws.config_dir(),
-                ws.plugins_dir(),
-                ws.repeater_dir(),
-                ws.proxy_config_path(),
-                ws.plugins_config_path(),
-                ws.workbench_config_path(),
-                ws.ai_config_path(),
-                ws.history_db_path(),
-                ws.data_db_path(),
-                ws.stream_proxy_path(),
-            ]
-        })
-        .unwrap_or_default();
+    let global_root = app.global_dir.root.clone();
+    let global_config_dir = app.global_dir.config_dir();
+    let global_plugins_dir = app.global_dir.plugins_dir();
+    let mut protected_paths: Vec<PathBuf> = app.global_dir.protected_paths();
+    if let Some(ws) = app.workspace.as_ref() {
+        protected_paths.extend([
+            ws.root.clone(),
+            ws.floatsuite_dir(),
+            ws.config_dir(),
+            ws.plugins_dir(),
+            ws.repeater_dir(),
+            ws.proxy_config_path(),
+            ws.plugins_config_path(),
+            ws.workbench_config_path(),
+            ws.ai_config_path(),
+            ws.history_db_path(),
+            ws.data_db_path(),
+            ws.stream_proxy_path(),
+        ]);
+    }
     let has_clipboard = app.file_clipboard.is_some();
     let selected_snapshot = app.tree_selection.clone();
     let file_plugin_actions = app.plugin_actions_for_target(ActionTarget::File);
@@ -118,10 +118,14 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         let icon = if dragged.len() > 1 {
             IconName::Files
         } else if first.is_dir() {
-            if let Some(kind) = resolve_renderable_dir(
+            if first == &global_root {
+                IconName::Globe
+            } else if let Some(kind) = resolve_renderable_dir(
                 first,
                 ws_config_dir.as_deref(),
                 ws_plugins_dir.as_deref(),
+                Some(global_config_dir.as_path()),
+                Some(global_plugins_dir.as_path()),
             ) {
                 renderable_dir_icon(kind)
             } else {
@@ -425,26 +429,16 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             ui.scroll().w_fill().h_fill().px(6).py(4).children(|ui| {
                 match app.sidebar_mode {
                     SidebarMode::Files => {
-                        if ws_root.is_none() {
-                            ui.column().w_fill().px(2).py(2).gap(4).children(|ui| {
-                                let open_hint = ui
-                                    .button(format_args!("{open_folder_key} 打开目录"))
-                                    .ghost()
-                                    .small()
-                                    .aria_label("侧栏打开目录");
-                                if open_hint.clicked() {
-                                    action = Some(SidebarAction::OpenFolderDialog);
-                                }
-                            });
-                            return;
-                        }
                         let expanded_snapshot = app.tree_expanded.clone();
                         let ctx = TreeRenderCtx {
                             ws_root: ws_root.as_deref(),
                             config_dir: ws_config_dir.as_deref(),
                             plugins_dir: ws_plugins_dir.as_deref(),
+                            global_root: global_root.as_path(),
+                            global_config_dir: global_config_dir.as_path(),
+                            global_plugins_dir: global_plugins_dir.as_path(),
                             history_db: ws_history_db.as_deref(),
-                            protected_paths: &ws_protected_paths,
+                            protected_paths: &protected_paths,
                             has_clipboard,
                             selected_paths: &selected_snapshot,
                             expanded_paths: &expanded_snapshot,
@@ -452,6 +446,33 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             folder_plugin_actions: &folder_plugin_actions,
                         };
                         ui.column().w_fill().gap(4).children(|ui| {
+                            if !app.global_tree.is_empty() {
+                                let global_nodes = &app.global_tree;
+                                ui.key("global_floatsuite_tree", |ui| {
+                                    ui.tree(&mut app.tree_selected)
+                                        .selection(&mut app.tree_selection)
+                                        .expanded(&mut app.tree_expanded)
+                                        .children(|tree| {
+                                            render_tree_nodes(tree, global_nodes, &ctx, &mut action);
+                                        });
+                                });
+                                ui.separator();
+                            }
+
+                            if ws_root.is_none() {
+                                ui.column().w_fill().px(2).py(2).gap(4).children(|ui| {
+                                    let open_hint = ui
+                                        .button(format_args!("{open_folder_key} 打开目录"))
+                                        .ghost()
+                                        .small()
+                                        .aria_label("侧栏打开目录");
+                                    if open_hint.clicked() {
+                                        action = Some(SidebarAction::OpenFolderDialog);
+                                    }
+                                });
+                                return;
+                            }
+
                             if !app.floatsuite_tree.is_empty() {
                                 let fs_nodes = &app.floatsuite_tree;
                                 ui.key("floatsuite_meta_tree", |ui| {
@@ -842,14 +863,15 @@ fn show_sidebar_dialogs(
 
 fn renderable_dir_icon(kind: RenderableDirKind) -> IconName {
     match kind {
-        RenderableDirKind::Config => IconName::Settings,
+        RenderableDirKind::Config | RenderableDirKind::GlobalConfig => IconName::Settings,
         RenderableDirKind::PluginsRoot | RenderableDirKind::PluginBundle => IconName::Plug,
     }
 }
 
 fn renderable_dir_open_label(kind: RenderableDirKind) -> &'static str {
     match kind {
-        RenderableDirKind::Config => "打开设置",
+        RenderableDirKind::Config => "打开工作区设置",
+        RenderableDirKind::GlobalConfig => "打开全局设置",
         RenderableDirKind::PluginsRoot => "打开插件管理",
         RenderableDirKind::PluginBundle => "打开插件页面",
     }
@@ -859,6 +881,9 @@ struct TreeRenderCtx<'a> {
     ws_root: Option<&'a Path>,
     config_dir: Option<&'a Path>,
     plugins_dir: Option<&'a Path>,
+    global_root: &'a Path,
+    global_config_dir: &'a Path,
+    global_plugins_dir: &'a Path,
     history_db: Option<&'a Path>,
     protected_paths: &'a [PathBuf],
     has_clipboard: bool,
@@ -870,7 +895,13 @@ struct TreeRenderCtx<'a> {
 
 impl TreeRenderCtx<'_> {
     fn renderable_kind(&self, path: &Path) -> Option<RenderableDirKind> {
-        resolve_renderable_dir(path, self.config_dir, self.plugins_dir)
+        resolve_renderable_dir(
+            path,
+            self.config_dir,
+            self.plugins_dir,
+            Some(self.global_config_dir),
+            Some(self.global_plugins_dir),
+        )
     }
 
     fn is_protected(&self, path: &Path) -> bool {
@@ -892,6 +923,12 @@ impl TreeRenderCtx<'_> {
     }
 
     fn relative_display(&self, path: &Path) -> String {
+        if path == self.global_root {
+            return "~/.floatsuite".to_owned();
+        }
+        if let Ok(rel) = path.strip_prefix(self.global_root) {
+            return format!("~/.floatsuite/{}", rel.display());
+        }
         self.ws_root
             .and_then(|root| path.strip_prefix(root).ok())
             .map(|rel| rel.display().to_string())
@@ -912,9 +949,13 @@ fn render_tree_nodes(
             let dir_path = path.clone();
             let renderable_kind = ctx.renderable_kind(&dir_path);
             let was_expanded = ctx.expanded_paths.contains(&dir_path);
-            let icon = renderable_kind
-                .map(renderable_dir_icon)
-                .unwrap_or(IconName::Folder);
+            let icon = if dir_path == ctx.global_root {
+                IconName::Globe
+            } else {
+                renderable_kind
+                    .map(renderable_dir_icon)
+                    .unwrap_or(IconName::Folder)
+            };
             let resp = tree
                 .item(path.clone(), format_args!("{}", node.name))
                 .icon(icon)
