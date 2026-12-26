@@ -4406,6 +4406,27 @@ export function onEvent(eventId, payload, ctx) {
             .get(&db_id)
             .is_some_and(|db| db.schema.is_some() && !db.page_loading && db.page.is_some())
     });
+    // Opening `data.db` auto-selects the plugin's custom table first, displays path provenance,
+    // groups internal system tables below, and omits the empty bottom detail inspector until a row
+    // is selected.
+    assert_eq!(
+        h.app
+            .databases
+            .get(&db_id)
+            .and_then(|db| db.selected_table.as_deref()),
+        Some("plugin_sqlite_demo_hosts"),
+        "SQLite viewer should auto-select the first user/plugin table instead of an empty system table"
+    );
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name() == Some(".floatsuite /")),
+        "SQLite viewer header should display .floatsuite / path provenance"
+    );
+    assert!(
+        h.find(Role::Button, "复制整行 JSON").is_none(),
+        "row detail inspector should stay hidden until a row is clicked"
+    );
     assert!(
         h.all(Role::Label)
             .into_iter()
@@ -4422,16 +4443,6 @@ export function onEvent(eventId, payload, ctx) {
             .any(|el| el.name() == Some("plugin_sqlite_demo_hosts")),
         "auto-prefixed plugin_sqlite_demo_hosts table should appear in SQLite viewer"
     );
-
-    // Click custom table `plugin_sqlite_demo_hosts` and verify its row renders in SQLite viewer.
-    h.click(Role::Label, "plugin_sqlite_demo_hosts");
-    pump_until(&mut h, Duration::from_secs(3), |h| {
-        h.app.databases.get(&db_id).is_some_and(|db| {
-            db.selected_table.as_deref() == Some("plugin_sqlite_demo_hosts")
-                && !db.page_loading
-                && db.page.as_ref().is_some_and(|p| p.total_rows == 1)
-        })
-    });
     assert!(
         h.all(Role::Label)
             .into_iter()
@@ -4454,7 +4465,7 @@ export function onEvent(eventId, payload, ctx) {
         .expect("shiro.example.test row label")
         .center();
 
-    // Select row -> lower detail inspector appears -> Copy full row JSON works.
+    // Select row -> lower detail inspector appears -> Copy full row JSON works -> Close dismisses.
     h.click_at(row_center);
     h.frame();
     assert!(h.find(Role::Button, "复制整行 JSON").is_some());
@@ -4467,6 +4478,12 @@ export function onEvent(eventId, payload, ctx) {
         serde_json::from_str(copied).expect("copied row must be valid JSON");
     assert_eq!(parsed_row["host"], "shiro.example.test");
     assert_eq!(parsed_row["summary"], "rememberMe=deleteMe");
+    h.click(Role::Button, "关闭行详情");
+    h.frame();
+    assert!(
+        h.find(Role::Button, "复制整行 JSON").is_none(),
+        "closing row detail inspector should return to full-height table"
+    );
 
     // Switch to Schema view (`结构`) and verify CREATE TABLE DDL is displayed.
     h.click(Role::Button, "SQLite 结构视图");
@@ -6728,7 +6745,20 @@ fn sidebar_drag_and_drop_moves_directories_and_plugins_between_workspace_and_glo
             .any(|p| p.manifest.id == "promote-me")
     });
 
-    // 1) Drag a project directory directly onto `~/.floatsuite` in the sidebar.
+    // Active workspace `.floatsuite` is primary at the top; `~/.floatsuite` sits in the pinned
+    // bottom Global dock (collapsed by default while a workspace is open).
+    let ws_meta_rect = h.get(Role::TreeItem, ".floatsuite").rect();
+    let global_dock_rect = h.get(Role::TreeItem, "~/.floatsuite").rect();
+    assert!(
+        ws_meta_rect.y < global_dock_rect.y,
+        "workspace .floatsuite should sit above the bottom ~/.floatsuite global dock"
+    );
+    assert!(
+        !h.app.tree_expanded.contains(&h.app.global_dir.root),
+        "~/.floatsuite global dock should default to collapsed when a workspace is open"
+    );
+
+    // 1) Drag a project directory directly onto `~/.floatsuite` in the bottom global dock.
     let from = h.get(Role::TreeItem, "my-templates").center();
     let to = h.get(Role::TreeItem, "~/.floatsuite").center();
     h.drag_at(from, to);
@@ -6742,8 +6772,8 @@ fn sidebar_drag_and_drop_moves_directories_and_plugins_between_workspace_and_glo
     );
     assert!(!custom_folder.exists());
 
-    // 2) Drag a `.plugin/` bundle from `.floatsuite/plugins/` onto `~/.floatsuite/plugins/` and
-    //    verify plugins hot-reload with the new global path.
+    // 2) Drag a `.plugin/` bundle from `.floatsuite/plugins/` onto `~/.floatsuite/plugins/` in
+    //    the expanded bottom global dock and verify plugins hot-reload with the new global path.
     h.app
         .tree_expanded
         .insert(dir.path().join(".floatsuite/plugins"));
@@ -6751,12 +6781,12 @@ fn sidebar_drag_and_drop_moves_directories_and_plugins_between_workspace_and_glo
     h.frame();
 
     let plugin_from = h.get(Role::TreeItem, "promote-me.plugin").center();
-    // First `plugins` item in the sidebar belongs to `~/.floatsuite/plugins` (mounted on top).
+    // Bottom-most `plugins` item in the sidebar belongs to `~/.floatsuite/plugins` (global dock).
     let global_plugins_to = h
         .all(Role::TreeItem)
         .into_iter()
         .filter(|e| e.name() == Some("plugins"))
-        .min_by(|a, b| a.rect().y.total_cmp(&b.rect().y))
+        .max_by(|a, b| a.rect().y.total_cmp(&b.rect().y))
         .expect("global plugins tree item")
         .center();
     h.drag_at(plugin_from, global_plugins_to);

@@ -179,6 +179,14 @@ pub enum SqliteViewMode {
     Schema,
 }
 
+/// Built-in internal system tables inside FloatSuite's `data.db` / `global-data.db`.
+pub fn is_sqlite_system_table(name: &str) -> bool {
+    matches!(
+        name,
+        "ai_messages" | "ai_sessions" | "plugin_kv" | "plugin_records" | "plugin_tables"
+    )
+}
+
 /// State owned by one open read-only SQLite preview tab (`TabKind::Database`).
 #[derive(Debug, Clone)]
 pub struct DatabaseTabState {
@@ -188,6 +196,7 @@ pub struct DatabaseTabState {
     pub schema_loading: bool,
     pub schema_req_id: u64,
     pub selected_table: Option<String>,
+    pub show_system_tables: bool,
     pub search_input: String,
     pub page: Option<SqlitePageResult>,
     pub page_loading: bool,
@@ -208,6 +217,7 @@ impl DatabaseTabState {
             schema_loading: true,
             schema_req_id: 0,
             selected_table: None,
+            show_system_tables: true,
             search_input: String::new(),
             page: None,
             page_loading: false,
@@ -3017,7 +3027,11 @@ impl FloatSuiteApp {
             self.refresh_database_tab(tab_id);
             return;
         }
-        let title = file_label(&path);
+        let title = if path.starts_with(self.global_dir.root()) {
+            format!("全局 · {}", file_label(&path))
+        } else {
+            file_label(&path)
+        };
         let id = self.alloc_tab_id();
         self.databases.insert(id, DatabaseTabState::new(path));
         self.tabs
@@ -8723,8 +8737,18 @@ impl FloatSuiteApp {
                                     schema.tables.iter().any(|t| &t.name == cur)
                                 });
                                 if !keep_selected {
-                                    db.selected_table =
-                                        schema.tables.first().map(|t| t.name.clone());
+                                    db.selected_table = schema
+                                        .tables
+                                        .iter()
+                                        .find(|t| !is_sqlite_system_table(&t.name))
+                                        .or_else(|| {
+                                            schema
+                                                .tables
+                                                .iter()
+                                                .find(|t| t.row_count.is_some_and(|c| c > 0))
+                                        })
+                                        .or_else(|| schema.tables.first())
+                                        .map(|t| t.name.clone());
                                     db.page_offset = 0;
                                     db.selected_row = None;
                                 }

@@ -428,39 +428,34 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
 
             // Main scrollable tree or module list
             let open_folder_key = cmd_shortcut_label(ui, Cmd::OpenFolder);
-            ui.scroll().w_fill().h_fill().px(6).py(4).children(|ui| {
-                match app.sidebar_mode {
-                    SidebarMode::Files => {
-                        let expanded_snapshot = app.tree_expanded.clone();
-                        let ctx = TreeRenderCtx {
-                            ws_root: ws_root.as_deref(),
-                            plugins_dir: ws_plugins_dir.as_deref(),
-                            global_root: global_root.as_path(),
-                            global_config_dir: global_config_dir.as_path(),
-                            global_plugins_dir: global_plugins_dir.as_path(),
-                            history_db: ws_history_db.as_deref(),
-                            protected_paths: &protected_paths,
-                            has_clipboard,
-                            selected_paths: &selected_snapshot,
-                            expanded_paths: &expanded_snapshot,
-                            linked_global_bundles: &linked_global_bundles,
-                            file_plugin_actions: &file_plugin_actions,
-                            folder_plugin_actions: &folder_plugin_actions,
-                        };
-                        ui.column().w_fill().gap(4).children(|ui| {
-                            if !app.global_tree.is_empty() {
-                                let global_nodes = &app.global_tree;
-                                ui.key("global_floatsuite_tree", |ui| {
-                                    ui.tree(&mut app.tree_selected)
-                                        .selection(&mut app.tree_selection)
-                                        .expanded(&mut app.tree_expanded)
-                                        .children(|tree| {
-                                            render_tree_nodes(tree, global_nodes, &ctx, &mut action);
-                                        });
-                                });
-                                ui.separator();
-                            }
+            let global_dock_bg = if is_dark {
+                cpui::Color::hex(0x161920)
+            } else {
+                cpui::Color::hex(0xf4f6f9)
+            };
+            let expanded_snapshot = app.tree_expanded.clone();
+            let ctx = TreeRenderCtx {
+                ws_root: ws_root.as_deref(),
+                plugins_dir: ws_plugins_dir.as_deref(),
+                global_root: global_root.as_path(),
+                global_config_dir: global_config_dir.as_path(),
+                global_plugins_dir: global_plugins_dir.as_path(),
+                history_db: ws_history_db.as_deref(),
+                protected_paths: &protected_paths,
+                has_clipboard,
+                selected_paths: &selected_snapshot,
+                expanded_paths: &expanded_snapshot,
+                linked_global_bundles: &linked_global_bundles,
+                file_plugin_actions: &file_plugin_actions,
+                folder_plugin_actions: &folder_plugin_actions,
+            };
 
+            match app.sidebar_mode {
+                SidebarMode::Files => {
+                    // Upper main scroll area: active workspace file tree (or welcome global view
+                    // when no workspace folder is open).
+                    ui.scroll().w_fill().h_fill().px(6).py(4).children(|ui| {
+                        ui.column().w_fill().gap(4).children(|ui| {
                             if ws_root.is_none() {
                                 ui.column().w_fill().px(2).py(2).gap(4).children(|ui| {
                                     let open_hint = ui
@@ -472,6 +467,26 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         action = Some(SidebarAction::OpenFolderDialog);
                                     }
                                 });
+                                if !app.global_tree.is_empty() {
+                                    ui.separator();
+                                    ui.row().w_fill().px(6).pt(2).children(|ui| {
+                                        ui.text("全局").text_size(10.5).muted();
+                                    });
+                                    let global_nodes = &app.global_tree;
+                                    ui.key("global_floatsuite_tree", |ui| {
+                                        ui.tree(&mut app.tree_selected)
+                                            .selection(&mut app.tree_selection)
+                                            .expanded(&mut app.tree_expanded)
+                                            .children(|tree| {
+                                                render_tree_nodes(
+                                                    tree,
+                                                    global_nodes,
+                                                    &ctx,
+                                                    &mut action,
+                                                );
+                                            });
+                                    });
+                                }
                                 return;
                             }
 
@@ -485,14 +500,16 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                             render_tree_nodes(tree, fs_nodes, &ctx, &mut action);
                                         });
                                 });
-                                ui.separator();
                             }
 
                             if app.file_tree.is_empty() {
-                                ui.column().w_fill().px(8).py(6).children(|ui| {
-                                    ui.text("项目目录为空").text_sm().muted();
+                                ui.column().w_fill().px(10).pt(6).children(|ui| {
+                                    ui.text("工作区暂无其他文件").text_size(11.5).muted();
                                 });
                             } else {
+                                if !app.floatsuite_tree.is_empty() {
+                                    ui.separator();
+                                }
                                 let nodes = &app.file_tree;
                                 ui.key("project_files_tree", |ui| {
                                     ui.tree(&mut app.tree_selected)
@@ -504,8 +521,71 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 });
                             }
                         });
+                    });
+
+                    // Bottom pinned collapsible Global dock (`~/.floatsuite`): kept out of the
+                    // active project's top hierarchy so project `.floatsuite` is primary while
+                    // global config & plugins remain one click / drag away.
+                    if ws_root.is_some() && !app.global_tree.is_empty() {
+                        let global_expanded = app.tree_expanded.contains(&global_root);
+                        ui.separator();
+                        ui.column()
+                            .w_fill()
+                            .bg(global_dock_bg)
+                            .children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .px(12)
+                                    .pt(5)
+                                    .pb(1)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.text("全局").text_size(10.5).muted();
+                                    });
+                                let global_nodes = &app.global_tree;
+                                if global_expanded {
+                                    ui.scroll()
+                                        .w_fill()
+                                        .max_h(220)
+                                        .px(6)
+                                        .pb(6)
+                                        .children(|ui| {
+                                            ui.key("global_floatsuite_tree", |ui| {
+                                                ui.tree(&mut app.tree_selected)
+                                                    .selection(&mut app.tree_selection)
+                                                    .expanded(&mut app.tree_expanded)
+                                                    .children(|tree| {
+                                                        render_tree_nodes(
+                                                            tree,
+                                                            global_nodes,
+                                                            &ctx,
+                                                            &mut action,
+                                                        );
+                                                    });
+                                            });
+                                        });
+                                } else {
+                                    ui.column().w_fill().px(6).pb(6).children(|ui| {
+                                        ui.key("global_floatsuite_tree", |ui| {
+                                            ui.tree(&mut app.tree_selected)
+                                                .selection(&mut app.tree_selection)
+                                                .expanded(&mut app.tree_expanded)
+                                                .children(|tree| {
+                                                    render_tree_nodes(
+                                                        tree,
+                                                        global_nodes,
+                                                        &ctx,
+                                                        &mut action,
+                                                    );
+                                                });
+                                        });
+                                    });
+                                }
+                            });
                     }
-                    SidebarMode::Modules => {
+                }
+                SidebarMode::Modules => {
+                    ui.scroll().w_fill().h_fill().px(6).py(4).children(|ui| {
                         // Selection mirrors the active tab so the left list stays in sync with
                         // the workspace, just like the Files tree tracks the active file.
                         let mut selected_module: Option<String> = match active_tab_kind {
@@ -589,9 +669,9 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 });
                             }
                         });
-                    }
+                    });
                 }
-            });
+            }
         });
 
     // Modal dialogs for New File / New Folder / Rename and destructive Delete confirmation
