@@ -4,6 +4,7 @@ pub mod ai_sidebar;
 pub mod file_editor;
 pub mod history;
 pub mod markdown;
+pub mod markdown_doc;
 pub mod notice;
 pub mod plugin_menu;
 pub mod plugin_page;
@@ -31,7 +32,7 @@ use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::file_dialog::{self, DialogPurpose};
 use crate::state::{
     BottomTerminalDrag, CaExportFormat, DEFAULT_BOTTOM_TERMINAL_HEIGHT, DEFAULT_SIDEBAR_WIDTH,
-    FloatSuiteApp, SidebarDrag, TabKind, ThemeMode,
+    FloatSuiteApp, MarkdownViewMode, SidebarDrag, TabKind, ThemeMode,
 };
 
 /// Sidebar expand/collapse slide duration matching Winc (`SIDEBAR_ANIMATION = 200ms`).
@@ -256,6 +257,7 @@ enum TabBarAction {
     ToggleIntercept,
     ToggleSidebar,
     ToggleBottomTerminal,
+    SetMarkdownMode(u64, MarkdownViewMode),
 }
 
 /// Renders the entire Winc-style FloatSuite workbench (floating sidebar + main card + shell footer).
@@ -1310,6 +1312,68 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                 }
             });
 
+            let active_markdown_tab = active_id
+                .and_then(|id| app.tabs.iter().find(|t| t.id == id))
+                .and_then(|tab| match tab.kind {
+                    TabKind::File(fid) => app
+                        .files
+                        .get(&fid)
+                        .filter(|f| f.is_markdown())
+                        .map(|f| (fid, f.md_mode)),
+                    _ => None,
+                });
+            if let Some((md_file_id, current_mode)) = active_markdown_tab {
+                ui.row().gap(2).items_center().children(|ui| {
+                    let modes = [
+                        (
+                            MarkdownViewMode::Source,
+                            IconName::Code,
+                            "Markdown 源码视图",
+                            "源码",
+                        ),
+                        (
+                            MarkdownViewMode::Split,
+                            IconName::Compare,
+                            "Markdown 分栏预览",
+                            "分栏预览",
+                        ),
+                        (
+                            MarkdownViewMode::Preview,
+                            IconName::Eye,
+                            "Markdown 实时预览",
+                            "实时预览",
+                        ),
+                    ];
+                    for (mode, icon, aria, tip) in modes {
+                        let on = current_mode == mode;
+                        let mut mt = ui.theme();
+                        mt.control_height = 28.0;
+                        mt.font_size = 15.0;
+                        mt.radius = 7.0;
+                        mt.foreground = if on { t.foreground } else { chrome_icon(is_dark) };
+                        let fill = if on {
+                            tab_active_fill
+                        } else {
+                            t.background.alpha(0.0)
+                        };
+                        ui.row().rounded(7).bg(fill).children(|ui| {
+                            let clicked = ui.with_theme(mt, |ui| {
+                                ui.button(aria)
+                                    .icon(icon)
+                                    .icon_only()
+                                    .ghost()
+                                    .aria_label(aria)
+                                    .tooltip(tip)
+                                    .clicked()
+                            });
+                            if clicked {
+                                action = Some(TabBarAction::SetMarkdownMode(md_file_id, mode));
+                            }
+                        });
+                    }
+                });
+            }
+
             show_window_controls(ui);
         });
 
@@ -1346,6 +1410,13 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
             TabBarAction::ToggleIntercept => app.toggle_intercept(),
             TabBarAction::ToggleSidebar => app.sidebar_visible = !app.sidebar_visible,
             TabBarAction::ToggleBottomTerminal => app.toggle_bottom_terminal(),
+            TabBarAction::SetMarkdownMode(file_id, mode) => {
+                if let Some(file) = app.files.get_mut(&file_id) {
+                    file.md_mode = mode;
+                    file.md_editing_block = None;
+                    file.md_editing_draft.clear();
+                }
+            }
         }
     }
 
@@ -1685,7 +1756,8 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 | TabBarAction::CloseUnpinned
                 | TabBarAction::TogglePin(_)
                 | TabBarAction::DemoteTerminalToPanel(_)
-                | TabBarAction::PromptRename(_) => {}
+                | TabBarAction::PromptRename(_)
+                | TabBarAction::SetMarkdownMode(_, _) => {}
             }
         }
         return;
@@ -1723,6 +1795,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     plugin_menu::PluginMenuInvocation,
                     Option<String>,
                 )> = None;
+                let mut md_link: Option<(PathBuf, String)> = None;
                 if let Some(file) = app.files.get_mut(&file_id) {
                     let out = file_editor::show_file_editor(
                         file,
@@ -1734,12 +1807,18 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     dirty_update = out.dirty_changed;
                     want_save = out.save_clicked;
                     editor_plugin_act = out.plugin_action;
+                    if let Some(href) = out.markdown_link {
+                        md_link = Some((file.path.clone(), href));
+                    }
                 }
                 if let Some(dirty) = dirty_update {
                     app.set_tab_dirty(tab_id, dirty);
                 }
                 if want_save {
                     app.save_active_tab();
+                }
+                if let Some((src_path, href)) = md_link {
+                    app.open_markdown_link(&src_path, &href);
                 }
                 if let Some((inv, selection)) = editor_plugin_act {
                     app.trigger_editor_plugin_action(

@@ -54,9 +54,11 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) Click notes.md in tree -> opens File tab, edit & Save (mod-s) writes to disk
+    // 1) Click notes.md in tree -> opens File tab (Markdown Preview by default), switch to Source
+    //    mode, edit & Save (mod-s) writes to disk
     assert!(h.find(Role::TreeItem, "notes.md").is_some());
     h.click(Role::TreeItem, "notes.md");
+    h.click(Role::Button, "Markdown 源码视图");
     assert!(h.find(Role::MultilineTextInput, "文件内容 notes.md").is_some());
     h.click(Role::MultilineTextInput, "文件内容 notes.md");
     h.type_text(" world");
@@ -3003,8 +3005,10 @@ fn workspace_file_watcher_live_syncs_open_file_stream_proxy_repeater_and_tree() 
             && h.find(Role::TreeItem, "new-file.md").is_some()
     });
 
-    // Activating the notes tab shows the refreshed content.
+    // Activating the notes tab shows the refreshed content; switch to Source to test dirty edits.
     h.click(Role::Button, "notes.md");
+    h.frame();
+    h.click(Role::Button, "Markdown 源码视图");
     h.frame();
     assert!(h.find(Role::MultilineTextInput, "文件内容 notes.md").is_some());
     assert_eq!(
@@ -7654,6 +7658,138 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
         ai_input.rect()
     );
 }
+
+#[test]
+fn winc_markdown_preview_modes_folding_toc_and_links() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let agents_dir = dir.path().join(".agents");
+    fs::create_dir_all(&agents_dir).expect("create .agents");
+    let arch_md = agents_dir.join("ARCHITECTURE.md");
+    fs::write(&arch_md, "# 架构规范\n\n模块边界说明。\n").expect("write ARCHITECTURE.md");
+    let doc_path = dir.path().join("AGENTS.md");
+    fs::write(
+        &doc_path,
+        r#"# FloatSuite
+
+Rust 桌面 GUI 项目，采用 `cpui`（`0.4.3`）构建 Winc 风格轻量级 HTTP/HTTPS 抓包调试 IDE。
+
+## 主题导航（按需读取）
+
+| 主题 | 文档位置 | 何时阅读 |
+| --- | --- | --- |
+| 架构、模块边界与代码禁区 | [`.agents/ARCHITECTURE.md`](.agents/ARCHITECTURE.md) | 跨 crate 改动、并发/线程通信、安全与大报文不变量 |
+| 工作台、文件优先模型与编辑器 | [`.agents/specs/workbench-and-files.md`](.agents/specs/workbench-and-files.md) | 改动 `.floatsuite/` 结构、侧栏/Tab/分隔条 |
+
+## 项目级硬规则
+
+- **工具链与配置**：Rust `edition = "2024"`、MSRV `1.89`。
+- **交付验证闭环**：执行 `cargo check --all-targets` 与 `cargo test`。
+"#,
+    )
+    .expect("write AGENTS.md");
+
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+
+    // 1) Opening AGENTS.md defaults to Winc Preview mode and shows top-right Source|Split|Preview buttons.
+    h.app.open_path(doc_path.clone());
+    h.frame();
+    h.frame();
+    let file_id = match h.app.active_tab_id.and_then(|id| h.app.tabs.iter().find(|t| t.id == id)).map(|t| t.kind) {
+        Some(TabKind::File(fid)) => fid,
+        other => panic!("expected File tab, got {other:?}"),
+    };
+    assert_eq!(
+        h.app.files.get(&file_id).map(|f| f.md_mode),
+        Some(floatsuite_app::state::MarkdownViewMode::Preview)
+    );
+    assert!(h.find(Role::Button, "Markdown 源码视图").is_some());
+    assert!(h.find(Role::Button, "Markdown 分栏预览").is_some());
+    assert!(h.find(Role::Button, "Markdown 实时预览").is_some());
+
+    // Optional visual verification capture (used during development).
+    if let Ok(dump_path) = std::env::var("FLOATSUITE_DUMP_MD_PNG") {
+        save_harness_png(&h, std::path::Path::new(&dump_path));
+    }
+
+    // 2) Clicking the H2 fold chevron collapses the table beneath it; clicking again expands it.
+    assert!(
+        h.all(Role::Link)
+            .into_iter()
+            .any(|el| el.name() == Some(".agents/ARCHITECTURE.md")),
+        "code-link pill `.agents/ARCHITECTURE.md` should render as a clickable link"
+    );
+    h.click(Role::Button, "折叠标题第 5 行");
+    h.frame();
+    assert!(
+        !h.all(Role::Link)
+            .into_iter()
+            .any(|el| el.name() == Some(".agents/ARCHITECTURE.md")),
+        "folding H2 should hide the table beneath it"
+    );
+    h.click(Role::Button, "展开标题第 5 行");
+    h.frame();
+    assert!(
+        h.all(Role::Link)
+            .into_iter()
+            .any(|el| el.name() == Some(".agents/ARCHITECTURE.md"))
+    );
+
+    // 3) Switching modes via the Winc top-bar buttons works cleanly (Source -> Split -> Preview).
+    h.click(Role::Button, "Markdown 源码视图");
+    h.frame();
+    assert_eq!(
+        h.app.files.get(&file_id).map(|f| f.md_mode),
+        Some(floatsuite_app::state::MarkdownViewMode::Source)
+    );
+    h.click(Role::Button, "Markdown 分栏预览");
+    h.frame();
+    assert_eq!(
+        h.app.files.get(&file_id).map(|f| f.md_mode),
+        Some(floatsuite_app::state::MarkdownViewMode::Split)
+    );
+    h.click(Role::Button, "Markdown 实时预览");
+    h.frame();
+    assert_eq!(
+        h.app.files.get(&file_id).map(|f| f.md_mode),
+        Some(floatsuite_app::state::MarkdownViewMode::Preview)
+    );
+
+    // 4) Clicking the floating TOC bars opens the floating outline card ("目录大纲").
+    let toc_center = h
+        .all(Role::GenericContainer)
+        .into_iter()
+        .chain(h.all(Role::Image))
+        .find(|el| el.name() == Some("展开目录大纲"))
+        .expect("floating TOC bars")
+        .center();
+    h.click_at(toc_center);
+    h.frame();
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name() == Some("目录大纲")),
+        "clicking floating TOC bars should expand the outline card"
+    );
+
+    // 5) Clicking the `.agents/ARCHITECTURE.md` code-link pill opens that file directly in FloatSuite.
+    let link_center = h
+        .all(Role::Link)
+        .into_iter()
+        .find(|el| el.name() == Some(".agents/ARCHITECTURE.md"))
+        .expect("architecture link")
+        .center();
+    h.click_at(link_center);
+    h.frame();
+    assert!(
+        h.app.tabs.iter().any(|t| t.title == "ARCHITECTURE.md"),
+        "clicking relative Markdown link should open ARCHITECTURE.md in FloatSuite"
+    );
+}
+
 
 
 

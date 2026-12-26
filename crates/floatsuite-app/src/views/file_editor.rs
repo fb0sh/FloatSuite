@@ -27,6 +27,7 @@ pub struct EditorCanvasOutcome {
     pub edited: bool,
     pub save_clicked: bool,
     pub plugin_action: Option<(PluginMenuInvocation, Option<String>)>,
+    pub markdown_link: Option<String>,
 }
 
 const EDITOR_FONT_SIZE: f32 = 13.0;
@@ -64,6 +65,16 @@ pub fn show_file_editor(
 
     if file.uses_visual_toml_editor() {
         return super::toml_editor::show_toml_editor(
+            file,
+            title,
+            clipboard,
+            editor_plugin_actions,
+            ui,
+        );
+    }
+
+    if file.is_markdown() {
+        return super::markdown_doc::show_markdown_editor(
             file,
             title,
             clipboard,
@@ -998,6 +1009,7 @@ fn show_code_canvas_core(
         edited,
         save_clicked,
         plugin_action,
+        markdown_link: None,
     }
 }
 

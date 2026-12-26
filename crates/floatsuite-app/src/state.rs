@@ -1,6 +1,6 @@
 //! Application state, tab management, workspace operations, and `cpui::App` impl.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -334,6 +334,16 @@ pub fn resolve_renderable_dir(
     None
 }
 
+/// Active view mode for a Markdown (`.md` / `.markdown`) file tab (matching Winc's top-bar
+/// `Source | Split | Preview` switcher).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MarkdownViewMode {
+    Source,
+    Split,
+    #[default]
+    Preview,
+}
+
 /// State for an open workspace code/text file tab.
 #[derive(Debug, Clone)]
 pub struct FileTabState {
@@ -358,6 +368,14 @@ pub struct FileTabState {
     pub toml_array_drafts: HashMap<String, String>,
     pub toml_add_key: String,
     pub toml_add_val: String,
+    pub md_mode: MarkdownViewMode,
+    pub md_folded_headings: HashSet<usize>,
+    pub md_editing_block: Option<(usize, usize)>,
+    pub md_editing_draft: String,
+    pub md_split_ratio: f32,
+    pub md_toc_open: bool,
+    pub md_jump_line: Option<usize>,
+    pub md_active_heading: Option<usize>,
 }
 
 impl FileTabState {
@@ -398,6 +416,14 @@ impl FileTabState {
             toml_array_drafts: HashMap::new(),
             toml_add_key: String::new(),
             toml_add_val: String::new(),
+            md_mode: MarkdownViewMode::Preview,
+            md_folded_headings: HashSet::new(),
+            md_editing_block: None,
+            md_editing_draft: String::new(),
+            md_split_ratio: 0.48,
+            md_toc_open: false,
+            md_jump_line: None,
+            md_active_heading: None,
         }
     }
 
@@ -415,6 +441,14 @@ impl FileTabState {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+    }
+
+    /// Returns whether this file is a Markdown (`.md` / `.markdown`) document.
+    pub fn is_markdown(&self) -> bool {
+        self.path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
     }
 
     /// Returns whether this file should render the Visual / Source dual-mode TOML editor.
@@ -3352,6 +3386,52 @@ impl FloatSuiteApp {
 
     /// Opens a path from the sidebar tree (`~/.floatsuite/config` -> Settings,
     /// `plugins` -> Plugins overview, `*.plugin/` -> Plugin Render,
+    /// Opens a link clicked inside a Markdown preview tab: `http(s)://` URLs launch in the OS
+    /// browser; relative local paths resolve against the Markdown file's directory (falling back
+    /// to the workspace root) and open directly inside FloatSuite.
+    pub fn open_markdown_link(&mut self, source_file: &Path, href: &str) {
+        let trimmed = href.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let launch_os_browser = self.temp_config_dir.is_none();
+            self.backend
+                .open_url_in_browser(trimmed.to_owned(), launch_os_browser);
+            return;
+        }
+        let without_frag = trimmed.split('#').next().unwrap_or(trimmed).trim();
+        if without_frag.is_empty() {
+            return;
+        }
+        let cleaned = without_frag.trim_end_matches('/');
+        let mut candidates = Vec::new();
+        if let Some(parent) = source_file.parent() {
+            candidates.push(parent.join(cleaned));
+        }
+        if let Some(ws) = &self.workspace {
+            candidates.push(ws.root.join(cleaned));
+        }
+        for cand in candidates {
+            let resolved = std::fs::canonicalize(&cand).unwrap_or(cand);
+            if resolved.is_file() {
+                self.open_path(resolved);
+                return;
+            }
+            if resolved.is_dir() {
+                if self.renderable_dir_kind(&resolved).is_some() {
+                    self.open_path(resolved);
+                } else {
+                    self.tree_expanded.insert(resolved.clone());
+                    self.tree_selected = Some(resolved.clone());
+                    self.status_message = Some(format!("已在侧栏定位目录 {cleaned}"));
+                }
+                return;
+            }
+        }
+        self.status_message = Some(format!("未找到链接目标：{trimmed}"));
+    }
+
     /// `.floatsuite/history.flow` -> History, `.floatsuite/stream.proxy` or `.proxy` -> Proxy
     /// stream, `.db`/`.sqlite` -> SQLite viewer, `.http` -> Repeater, other files -> File / TOML
     /// visual editor).
