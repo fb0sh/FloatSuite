@@ -49,11 +49,6 @@ pub fn show_sqlite_viewer(
     let t = ui.theme();
     let is_dark = t.is_dark();
     let selected_fill = active_tab_bg(is_dark);
-    let bar_bg = if is_dark {
-        Color::hex(0x1c2029)
-    } else {
-        Color::hex(0xfafbfc)
-    };
     let hdr_bg = if is_dark {
         Color::hex(0x222733)
     } else {
@@ -132,7 +127,7 @@ pub fn show_sqlite_viewer(
             .px(12)
             .gap(8)
             .items_center()
-            .bg(bar_bg)
+            .bg(t.background)
             .children(|ui| {
                 ui.icon(IconName::Database).text_color(t.accent);
                 ui.row().gap(4).items_center().children(|ui| {

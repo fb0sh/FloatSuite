@@ -364,6 +364,9 @@ export const manifest = {
 - **`floatsuite.notice`**（右下角交互式小弹窗 + 通知中心未读计数）：
   - `push({ key?, title?, message, tone?, sticky?, durationMs?, progress?, badge?, countUnread?, actions?: [{ id, label, variant?, payload?, dismiss?, remove? }] })` → `key`（同 `key` 原地更新不刷屏）
   - `update(key, patch)` / `dismiss(key)` / `clear()`
+- **`floatsuite.badge`**（侧栏插件条目的实时数字/状态角标，同步显示在「置顶」与 `.floatsuite/plugins/`）：
+  - `set(count | text | { count?, text?, tone? }, tone?)`：传正整数自动格式化（`> 999` 显示 `999+`），传 `0` / `""` / `null` 自动清空；`tone` 支持 `"accent"` / `"info"` / `"success"` / `"warning"` / `"danger"` / `"neutral"`
+  - `clear()`：清空当前插件的侧栏角标
 - **`floatsuite.notify(message, tone?)`**：快捷通知并归入通知中心
 - **`floatsuite.clipboard`**：`read()` / `write(text)`
 - **`floatsuite.repeater.open(spec)`**：直接打开新 Repeater 标签页

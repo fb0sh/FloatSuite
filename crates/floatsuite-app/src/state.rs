@@ -1420,7 +1420,7 @@ pub fn build_theme(mode: ThemeMode) -> Theme {
                 .with_accent(Color::hex(0x3b63f6))
                 .with_font_size(13.0)
                 .with_radius(6.0);
-            t.background = Color::hex(0xfbfbfc);
+            t.background = Color::hex(0xffffff);
             t.foreground = Color::hex(0x1f2329);
             t.surface = Color::hex(0xf5f6f9);
             t.muted = Color::hex(0xeff1f5);
@@ -1775,9 +1775,9 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
   - `floatsuite.exec(program, args?, { cwd?, env?, stdin?, timeoutMs?, maxOutputBytes? })` / `floatsuite.shell(command, opts?)` → `{ ok, code, stdout, stderr, stdoutBytes, durationMs, timedOut, cancelled }`（可直接调用 `nuclei`/`sqlmap`/`python3`/`java`/`nmap`/`curl` 等本机工具，超时或取消自动 kill 子进程）。
   - `floatsuite.file`（自由读写绝对路径、`~/` 或相对工作区路径，单文件上限 64 MiB）：`readText` / `readBytes` / `readLines` / `readJson` / `writeText` / `writeBytes` / `appendText` / `exists` / `stat` / `list` / `mkdir` / `remove(path, { recursive? })`。
   - `floatsuite.env`：`get(name)` / `all()` / `workspaceDir()` / `pluginDir()` / `proxyAddr()` / `os()` / `arch()`。
-- **工作区抓包历史与即时宿主动作 (`floatsuite.history` / `floatsuite.notice` / `floatsuite.notify` / `floatsuite.clipboard` / `floatsuite.repeater` / `floatsuite.terminal`)**：
+- **工作区抓包历史与即时宿主动作 (`floatsuite.history` / `floatsuite.notice` / `floatsuite.badge` / `floatsuite.notify` / `floatsuite.clipboard` / `floatsuite.repeater` / `floatsuite.terminal`)**：
   - `floatsuite.history`：`query({ search?, searchPayload?, method?, statusClass?, hideStatic?, host?, limit?, offset? })`、`get(id)`（含完整 `request`/`response` 头体与原始字节）、`count(filter?)`、`addTag(id, tag)`、`setTags(id, tags[])`、`setNote(id, note)`。
-  - `floatsuite.notice.push({ key?, title?, message, tone?, sticky?, durationMs?, progress?, badge?, countUnread?, actions?: [{ id, label, variant?, payload?, dismiss?, remove? }] })` → `key`（在右下角弹出交互式小弹窗并计入通知中心未读标记数；同 `key` 原地更新不刷屏；点击按钮自动回调本插件 `onEvent("notice:" + action.id, { noticeId, key, actionId, payload }, ctx)`）；`floatsuite.notice.update(key, patch)` / `floatsuite.notice.dismiss(key)` / `floatsuite.notice.clear()`；`floatsuite.notify(message, tone?)`（快捷通知并归入通知中心）；`floatsuite.clipboard.read()` / `write(text)`、`floatsuite.repeater.open(spec)`、`floatsuite.terminal.run(command, { execute?, newTab? })`。`onAction`/`onEvent` 也可直接返回 `{ notice: { title, message, tone, actions } }`。
+  - `floatsuite.notice.push({ key?, title?, message, tone?, sticky?, durationMs?, progress?, badge?, countUnread?, actions?: [{ id, label, variant?, payload?, dismiss?, remove? }] })` → `key`（在右下角弹出交互式小弹窗并计入通知中心未读标记数；同 `key` 原地更新不刷屏；点击按钮自动回调本插件 `onEvent("notice:" + action.id, { noticeId, key, actionId, payload }, ctx)`）；`floatsuite.notice.update(key, patch)` / `floatsuite.notice.dismiss(key)` / `floatsuite.notice.clear()`；`floatsuite.badge.set(count | text | { count?, text?, tone? }, tone?)` / `floatsuite.badge.clear()`（控制左侧侧栏与置顶区该插件条目的实时数字/状态角标，传 `0`/`""`/`null` 自动清空）；`floatsuite.notify(message, tone?)`（快捷通知并归入通知中心）；`floatsuite.clipboard.read()` / `write(text)`、`floatsuite.repeater.open(spec)`、`floatsuite.terminal.run(command, { execute?, newTab? })`。`onAction`/`onEvent` 也可直接返回 `{ notice: { title, message, tone, actions } }`。
 ### 1. 项目级持久化存储（严格隔离于当前工作区 `.floatsuite/data.db`）
 点击侧栏 `.floatsuite/data.db` 可在内置只读 SQLite 预览器中直接查看全部表结构、数据与格式化 JSON。所有写操作均自动刷新打开中的插件页（无全局数据库，所有数据严格按项目隔离）：
 - `floatsuite.state`：项目级持久化 KV（单插件上限 16 MiB）：
@@ -1854,6 +1854,13 @@ pub const MAX_NOTICES: usize = 80;
 pub const MAX_VISIBLE_NOTICE_POPUPS: usize = 3;
 /// Default auto-hide timeout for non-sticky floating notice popups.
 pub const DEFAULT_NOTICE_DURATION_MS: u64 = 5_000;
+
+/// Compact trailing badge shown on a sidebar tree row (built-in counters or `floatsuite.badge`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarBadge {
+    pub text: String,
+    pub tone: NoticeTone,
+}
 
 /// Visual severity tone of a notice card / badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2039,6 +2046,7 @@ pub struct FloatSuiteApp {
     pub history: HistoryState,
     pub plugins: PluginsState,
     pub plugin_pages: HashMap<String, PluginPageState>,
+    pub plugin_badges: HashMap<String, SidebarBadge>,
     pub plugin_page_render_seq: u64,
     pub ai: AiState,
     pub active_history_req_id: u64,
@@ -2230,6 +2238,7 @@ impl FloatSuiteApp {
                 ..Default::default()
             },
             plugin_pages: HashMap::new(),
+            plugin_badges: HashMap::new(),
             plugin_page_render_seq: 0,
             ai: AiState::default(),
             active_history_req_id: 0,
@@ -2316,6 +2325,7 @@ impl FloatSuiteApp {
         self.ai = AiState::default();
         self.backend.load_ai_sessions(true);
         self.plugin_pages.clear();
+        self.plugin_badges.clear();
 
         self.history = HistoryState::default();
         self.active_history_req_id = 0;
@@ -2436,6 +2446,7 @@ impl FloatSuiteApp {
         self.plugins.selected_id = None;
         self.plugins.logs.clear();
         self.plugin_pages.clear();
+        self.plugin_badges.clear();
         self.reload_plugins_with_workspace_config();
         self.status_message = Some(format!("已撤销工作区信任并停用插件: {ws_name}"));
     }
@@ -6584,6 +6595,20 @@ impl FloatSuiteApp {
             PluginHostEvent::NoticeClear { plugin_id } => {
                 self.clear_plugin_notices(&plugin_id);
             }
+            PluginHostEvent::SetBadge { plugin_id, badge } => match badge {
+                Some(spec) => {
+                    self.plugin_badges.insert(
+                        plugin_id,
+                        SidebarBadge {
+                            text: spec.text,
+                            tone: spec.tone.into(),
+                        },
+                    );
+                }
+                None => {
+                    self.plugin_badges.remove(&plugin_id);
+                }
+            },
             PluginHostEvent::CopyClipboard { text } => {
                 self.plugins.pending_clipboard_text = Some(text);
             }
@@ -11004,6 +11029,8 @@ mod tests {
             "floatsuite.notice.push",
             "floatsuite.notice.update",
             "floatsuite.notice.dismiss",
+            "floatsuite.badge.set",
+            "floatsuite.badge.clear",
             "floatsuite.notify",
             "floatsuite.clipboard",
             "floatsuite.repeater.open",

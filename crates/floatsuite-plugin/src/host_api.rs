@@ -35,8 +35,9 @@ use sha2::{Digest, Sha256, Sha512};
 
 use crate::runtime::LogSink;
 use crate::types::{
-    NewRepeaterSpec, PLUGIN_BUNDLE_ENTRY_FILES, PluginLogLevel, PluginNoticeAction,
-    PluginNoticePatch, PluginNoticeSpec, PluginUiButtonVariant, PluginUiTone, SendToTerminalSpec,
+    NewRepeaterSpec, PLUGIN_BUNDLE_ENTRY_FILES, PluginBadgeSpec, PluginLogLevel,
+    PluginNoticeAction, PluginNoticePatch, PluginNoticeSpec, PluginUiButtonVariant, PluginUiTone,
+    SendToTerminalSpec,
 };
 
 /// Maximum decompressed size allowed for `fs.compress.*` (32 MiB) to prevent zip bombs.
@@ -86,6 +87,10 @@ pub enum PluginHostEvent {
     },
     NoticeClear {
         plugin_id: String,
+    },
+    SetBadge {
+        plugin_id: String,
+        badge: Option<PluginBadgeSpec>,
     },
     CopyClipboard {
         text: String,
@@ -1351,6 +1356,10 @@ pub(crate) fn install_host_api<'js>(
         "notice",
         build_notice_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
+    api_obj.set(
+        "badge",
+        build_badge_obj(ctx, active_plugin.clone(), state_store.clone())?,
+    )?;
     crate::net_api::install_net_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
     crate::sys_api::install_sys_api(ctx, &api_obj, active_plugin, state_store)?;
     crate::util_api::install_util_api(ctx, &api_obj)?;
@@ -1756,6 +1765,126 @@ fn build_notice_obj<'js>(
     }
 
     Ok(notice)
+}
+
+fn format_badge_number(n: f64) -> Option<String> {
+    if !n.is_finite() || n <= 0.0 {
+        return None;
+    }
+    let rounded = n.round() as u64;
+    if rounded == 0 {
+        return None;
+    }
+    if rounded > 999 {
+        Some("999+".to_owned())
+    } else {
+        Some(rounded.to_string())
+    }
+}
+
+fn trim_badge_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(12).collect();
+    Some(truncated)
+}
+
+fn parse_badge_spec<'js>(
+    val: Value<'js>,
+    tone_opt: Opt<String>,
+) -> Result<Option<PluginBadgeSpec>> {
+    let fallback_tone = tone_opt
+        .0
+        .as_deref()
+        .map(parse_notice_tone_str)
+        .unwrap_or(PluginUiTone::Accent);
+    if val.is_null() || val.is_undefined() {
+        return Ok(None);
+    }
+    if let Some(n) = val.as_number() {
+        return Ok(format_badge_number(n).map(|text| PluginBadgeSpec {
+            text,
+            tone: fallback_tone,
+        }));
+    }
+    if let Some(s) = val.as_string() {
+        let raw = s.to_string()?;
+        return Ok(trim_badge_text(&raw).map(|text| PluginBadgeSpec {
+            text,
+            tone: fallback_tone,
+        }));
+    }
+    if let Some(obj) = val.as_object() {
+        let tone = obj
+            .get::<_, Value>("tone")
+            .ok()
+            .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+            .map(|s| parse_notice_tone_str(&s))
+            .unwrap_or(fallback_tone);
+        if let Ok(t) = obj.get::<_, Value>("text")
+            && let Some(s) = t.as_string()
+        {
+            let raw = s.to_string()?;
+            return Ok(trim_badge_text(&raw).map(|text| PluginBadgeSpec { text, tone }));
+        }
+        if let Ok(c) = obj.get::<_, Value>("count")
+            && let Some(n) = c.as_number()
+        {
+            return Ok(format_badge_number(n).map(|text| PluginBadgeSpec { text, tone }));
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+fn build_badge_obj<'js>(
+    ctx: &Ctx<'js>,
+    active_plugin: ActiveInvocationContext,
+    state_store: PluginStateStore,
+) -> Result<Object<'js>> {
+    let badge = Object::new(ctx.clone())?;
+
+    {
+        let inv = active_plugin.clone();
+        let st = state_store.clone();
+        badge.set(
+            "set",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, value: Value<'js>, tone: Opt<String>| -> Result<bool> {
+                    inv.ensure_not_render("floatsuite.badge.set")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let spec = parse_badge_spec(value, tone)?;
+                    st.emit_host_event(PluginHostEvent::SetBadge {
+                        plugin_id: inv.get(),
+                        badge: spec,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let inv = active_plugin;
+        let st = state_store;
+        badge.set(
+            "clear",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<bool> {
+                inv.ensure_not_render("floatsuite.badge.clear")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                st.emit_host_event(PluginHostEvent::SetBadge {
+                    plugin_id: inv.get(),
+                    badge: None,
+                });
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    Ok(badge)
 }
 
 fn build_history_obj<'js>(
@@ -3965,6 +4094,9 @@ mod tests {
                         fs.notice.update(k, { message: "已完成验证", progress: 1.0, badge: "3", reopenPopup: true });
                         fs.notice.dismiss(k);
                         fs.notice.clear();
+                        floatsuite.badge.set(7);
+                        floatsuite.badge.set({ text: "3", tone: "warning" });
+                        floatsuite.badge.clear();
                         return k;
                     })()"#,
                 )
@@ -3977,6 +4109,8 @@ mod tests {
                 r#"fs.notice.update("k", { message: "y" })"#,
                 r#"fs.notice.dismiss("k")"#,
                 r#"fs.notice.clear()"#,
+                r#"floatsuite.badge.set(1)"#,
+                r#"floatsuite.badge.clear()"#,
             ] {
                 assert!(
                     c.eval::<Value, _>(call).is_err(),
@@ -4014,6 +4148,21 @@ mod tests {
         assert!(emitted.iter().any(|e| matches!(
             e,
             PluginHostEvent::NoticeClear { plugin_id } if plugin_id == "shiro-detect"
+        )));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::SetBadge { plugin_id, badge: Some(b) }
+                if plugin_id == "shiro-detect" && b.text == "7" && b.tone == PluginUiTone::Accent
+        )));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::SetBadge { plugin_id, badge: Some(b) }
+                if plugin_id == "shiro-detect" && b.text == "3" && b.tone == PluginUiTone::Warning
+        )));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::SetBadge { plugin_id, badge: None }
+                if plugin_id == "shiro-detect"
         )));
     }
 }

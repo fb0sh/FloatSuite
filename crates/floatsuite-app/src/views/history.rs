@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use cpui::{Align, Color, IconName, TableColumn, Theme, Tone, Ui};
+use cpui::{Align, IconName, TableColumn, Theme, Tone, Ui};
 use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
 use crate::state::{FloatSuiteApp, PayloadViewMode, format_history_url};
@@ -478,12 +478,6 @@ fn show_inspector(
     resp_view_changed: &mut bool,
 ) {
     let t = ui.theme();
-    let is_dark = t.is_dark();
-    let pane_hdr_bg = if is_dark {
-        Color::hex(0x1e232d)
-    } else {
-        Color::hex(0xf8f9fb)
-    };
     let Some(detail) = app.history.selected_detail.as_ref() else {
         ui.column().fill().center().bg(t.background).children(|ui| {
             if app.history.selected_id.is_some() {
@@ -526,7 +520,7 @@ fn show_inspector(
                 .py(4)
                 .gap(6)
                 .items_center()
-                .bg(pane_hdr_bg)
+                .bg(t.background)
                 .children(|ui| {
                     for tag in &tags {
                         ui.badge(format_args!("{tag}")).tone(Tone::Warning);
@@ -554,7 +548,7 @@ fn show_inspector(
                         .gap(6)
                         .items_center()
                         .overflow_hidden()
-                        .bg(pane_hdr_bg)
+                        .bg(t.background)
                         .children(|ui| {
                             ui.text("Request").text_size(12.0);
                             if req_w >= 340.0 {
@@ -649,7 +643,7 @@ fn show_inspector(
                         .gap(6)
                         .items_center()
                         .overflow_hidden()
-                        .bg(pane_hdr_bg)
+                        .bg(t.background)
                         .children(|ui| {
                             ui.text("Response").text_size(12.0);
                             if status_code > 0 {

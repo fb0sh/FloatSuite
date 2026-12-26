@@ -381,7 +381,7 @@ pub fn show_terminal_pane(
                 .px(12)
                 .gap(8)
                 .items_center()
-                .bg(t.surface)
+                .bg(t.background)
                 .children(|ui| {
                     ui.badge("已退出").warning();
                     ui.text("终端进程已退出").text_sm().muted();

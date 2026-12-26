@@ -1,6 +1,6 @@
 //! Repeater view: target controls, send/cancel/save, session history stepper, and split editor.
 
-use cpui::{Color, IconName, Ui};
+use cpui::{IconName, Ui};
 use floatsuite_plugin::ActionTarget;
 
 use crate::actions::{Cmd, cmd_shortcut_label};
@@ -50,12 +50,6 @@ pub fn show_repeater_view(
     ui: &mut Ui<'_>,
 ) {
     let t = ui.theme();
-    let is_dark = t.is_dark();
-    let pane_hdr_bg = if is_dark {
-        Color::hex(0x1e232d)
-    } else {
-        Color::hex(0xf8f9fb)
-    };
     let mut action: Option<RepeaterAction> = None;
     let mut dirty_update: Option<bool> = None;
     let repeater_plugin_actions = app.plugin_actions_for_target(ActionTarget::Repeater);
@@ -293,7 +287,7 @@ pub fn show_repeater_view(
                         .gap(6)
                         .items_center()
                         .overflow_hidden()
-                        .bg(pane_hdr_bg)
+                        .bg(t.background)
                         .children(|ui| {
                             ui.text("Request").text_size(12.0);
                             if rep.dirty {
@@ -396,7 +390,7 @@ pub fn show_repeater_view(
                         .gap(6)
                         .items_center()
                         .overflow_hidden()
-                        .bg(pane_hdr_bg)
+                        .bg(t.background)
                         .children(|ui| {
                             ui.text("Response").text_size(12.0);
                             if let Some((status_code, duration_ms, response_len, _)) = active_meta

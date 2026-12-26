@@ -30,7 +30,7 @@
   - `floatsuite.net.{tcpSend, tlsSend, udpSend, probePort}`（TLS 附带对端证书 SHA-256 摘要）与 `floatsuite.dns.lookup`。
 - **后台任务与休眠**：`floatsuite.task.{spawn, list, get, cancel, cancelAll, clearFinished}` 与可取消的 `floatsuite.sleep(ms)`。
 - **本机命令与自由文件**：`floatsuite.exec` / `floatsuite.shell`（超时与取消自动 kill 子进程）、`floatsuite.file.*`（自由读写绝对路径/`~/`/相对工作区路径，单文件上限 `64 MiB`）、`floatsuite.env.*`。
-- **工作台联动**：`floatsuite.history.{query, get, count, addTag, setTags, setNote}`、`floatsuite.notice.{push, list, clear, markRead}`、`floatsuite.notify(msg, tone?)`（原生 `cpui` Toast + 状态栏）、`floatsuite.clipboard.{read, write}`、`floatsuite.repeater.open`、`floatsuite.terminal.run`。
+- **工作台联动**：`floatsuite.history.{query, get, count, addTag, setTags, setNote}`、`floatsuite.notice.{push, list, clear, markRead}`、`floatsuite.badge.{set, clear}`（控制侧栏插件条目的实时数字/状态角标）、`floatsuite.notify(msg, tone?)`（原生 `cpui` Toast + 状态栏）、`floatsuite.clipboard.{read, write}`、`floatsuite.repeater.open`、`floatsuite.terminal.run`。
 - **项目级持久化存储与目录资源**：全部落在当前工作区 `.floatsuite/data.db`（不再维护全局数据库），提供 `floatsuite.state`（上限 `16 MiB`）、`floatsuite.records`、`floatsuite.db`（`registerPluginTable` 自动加 `plugin_<id>` 前缀，上限 `20,000` 行 / `5s`）、`floatsuite.bundle`（`.plugin/` 包内资源读写，上限 `16 MiB`）。
 - **渗透工具库**：`floatsuite.crypto`（哈希/HMAC/`pbkdf2Sha256`/`murmur3`/AES/`uuid`/`randomString`）、`floatsuite.encoding`（Base64/Hex/UTF-8/URL/HTML/Unicode/`jwtDecode`）、`floatsuite.compress`（gzip/deflate/brotli）、`floatsuite.httpUtil`（URL/Query/Cookie/原始 HTTP 解析与构造）、`floatsuite.log`。（兼容期保留 `globalThis.fs` 指向同一对象。）
 - **`check_plugin` `DryRun` 保护**：AI 调用 `check_plugin` 时自动切入 `PluginHostMode::DryRun`（网络/命令返回合成模拟结果、文件写入走内存覆盖层、剪贴板走内存实现，并同步试跑派发的 `onTask`），不污染磁盘或发真实流量。

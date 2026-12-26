@@ -102,7 +102,6 @@ pub fn show_plugin_bundle_tab(
     ui: &mut Ui<'_>,
 ) {
     let t = ui.theme();
-    let is_dark = t.is_dark();
 
     let (bundle_dir, entry_path) = match app.plugin_tabs.get(&plugin_tab_id) {
         Some(pt) => (pt.bundle_dir.clone(), pt.entry_path.clone()),
@@ -135,12 +134,6 @@ pub fn show_plugin_bundle_tab(
         .cloned();
     let plugin_id = plugin_info.as_ref().map(|p| p.manifest.id.clone());
 
-    let bar_bg = if is_dark {
-        Color::hex(0x1c2029)
-    } else {
-        Color::hex(0xfafbfc)
-    };
-
     let mut page_action: Option<PluginPageAction> = None;
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
@@ -152,7 +145,7 @@ pub fn show_plugin_bundle_tab(
             .px(12)
             .gap(8)
             .items_center()
-            .bg(bar_bg)
+            .bg(t.background)
             .children(|ui| {
                 let icon_color = match plugin_info.as_ref() {
                     Some(p) if matches!(p.status, PluginStatus::Error(_)) => t.danger,

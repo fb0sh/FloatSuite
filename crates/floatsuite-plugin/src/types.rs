@@ -680,6 +680,14 @@ pub struct PluginNoticePatch {
     pub reopen_popup: bool,
 }
 
+/// Compact trailing badge shown on a plugin's sidebar item via `floatsuite.badge.set(...)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginBadgeSpec {
+    pub text: String,
+    #[serde(default)]
+    pub tone: PluginUiTone,
+}
+
 /// Structured effects returned by `onAction(actionId, ctx)` or `onEvent(eventId, payload, ctx)`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActionEffects {

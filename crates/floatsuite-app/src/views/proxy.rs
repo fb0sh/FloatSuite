@@ -449,7 +449,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 .px(12)
                 .gap(12)
                 .items_center()
-                .bg(table_header_bg)
+                .bg(t.background)
                 .children(|ui| {
                     crate::views::with_toolbar_controls(ui, |ui| {
                         ui.row().gap(12).items_center().children(|ui| {
@@ -566,7 +566,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             .px(10)
                             .gap(8)
                             .items_center()
-                            .bg(table_header_bg)
+                            .bg(t.background)
                             .children(|ui| {
                                 ui.row().w(74).children(|ui| {
                                     ui.text("Time").text_size(11.5).muted();
@@ -1804,12 +1804,6 @@ fn show_intercept_request_pane(
     row_action: &mut Option<QueueRowAction>,
 ) {
     let t = ui.theme();
-    let is_dark = t.is_dark();
-    let pane_hdr_bg = if is_dark {
-        Color::hex(0x1e232d)
-    } else {
-        Color::hex(0xf8f9fb)
-    };
     let Some(selected) = app.proxy.selected_request().cloned() else {
         ui.column().fill().center().bg(t.background).children(|ui| {
             ui.text("选择上方拦截队列中的请求或响应以查看、编辑、放行或发送到 Repeater")
@@ -1856,7 +1850,7 @@ fn show_intercept_request_pane(
                         .gap(6)
                         .items_center()
                         .overflow_hidden()
-                        .bg(pane_hdr_bg)
+                        .bg(t.background)
                         .children(|ui| {
                             ui.text("Request").text_size(12.0);
                             if req_w >= 260.0 {
@@ -1907,7 +1901,7 @@ fn show_intercept_request_pane(
                         .gap(6)
                         .items_center()
                         .overflow_hidden()
-                        .bg(pane_hdr_bg)
+                        .bg(t.background)
                         .children(|ui| {
                             let code = selected.status_code.unwrap_or(0);
                             ui.text("Response").text_size(12.0);
@@ -2059,7 +2053,7 @@ fn show_intercept_request_pane(
             .gap(6)
             .items_center()
             .overflow_hidden()
-            .bg(pane_hdr_bg)
+            .bg(t.background)
             .children(|ui| {
                 ui.text("Request").text_size(12.0);
                 if was_chunked {

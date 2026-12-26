@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use cpui::{Key, Shortcut};
 use cpui_test::{Harness, Role, Setup};
 use floatsuite_app::{FloatSuiteApp, KeymapPreset, SidebarMode, TabKind};
+use floatsuite_core::http_wire::{RequestBody, TargetEndpoint};
 use floatsuite_core::storage::NewHistoryEntry;
+use floatsuite_proxy::InterceptedRequest;
 
 fn tree_item_centers(h: &Harness<FloatSuiteApp>, name: &str) -> Vec<(f32, f32)> {
     let mut pts: Vec<(f32, f32)> = h
@@ -7873,21 +7875,148 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     );
 }
 
+#[test]
+fn sidebar_trailing_badges_and_winc_bottom_global_dock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repeater_dir = dir.path().join(".floatsuite/repeater");
+    fs::create_dir_all(&repeater_dir).expect("create repeater dir");
+    fs::write(
+        repeater_dir.join("probe.http"),
+        "# @target https://api.example.com:443\nGET /v1/health HTTP/1.1\nHost: api.example.com\n\n",
+    )
+    .expect("write probe.http");
+    let bundle_dir = dir
+        .path()
+        .join(".floatsuite/plugins/badge-demo.plugin");
+    fs::create_dir_all(&bundle_dir).expect("create plugin bundle dir");
+    fs::write(
+        bundle_dir.join("index.js"),
+        r#"
+export const manifest = {
+  id: "badge-demo",
+  name: "角标演示插件",
+  version: "0.1.0",
+  scopes: [],
+};
 
+export function render() {
+  return {
+    title: "角标演示",
+    body: [
+      { type: "button", id: "set_num", label: "设数字角标" },
+      { type: "button", id: "set_warn", label: "设告警角标" },
+      { type: "button", id: "clear_badge", label: "清空角标" },
+    ],
+  };
+}
 
+export function onEvent(eventId) {
+  if (eventId === "set_num") {
+    floatsuite.badge.set(7);
+  } else if (eventId === "set_warn") {
+    floatsuite.badge.set({ text: "3", tone: "warning" });
+  } else if (eventId === "clear_badge") {
+    floatsuite.badge.clear();
+  }
+}
+"#,
+    )
+    .expect("write badge-demo plugin");
 
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.trust_current_workspace();
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "badge-demo")
+    });
 
+    // Pin the plugin so it appears in both "置顶" and ".floatsuite/plugins/".
+    h.app.toggle_sidebar_pin(bundle_dir.clone());
+    // Seed built-in counters: history total = 12, proxy queue = 1.
+    h.app.history.total_count = 12;
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 1,
+        direction: floatsuite_proxy::InterceptDirection::Request,
+        received_at_ms: 1_700_039_880_000,
+        target: TargetEndpoint {
+            scheme: "http".to_owned(),
+            host: "example.com".to_owned(),
+            port: 80,
+        },
+        head_text: "GET /test HTTP/1.1\nHost: example.com".to_owned(),
+        body: RequestBody::Utf8(String::new()),
+        was_chunked: false,
+        original_wire: b"GET /test HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
+        request_summary: None,
+        associated_request: None,
+        status_code: None,
+        body_decompressed: false,
+    });
+    h.frame();
+    h.frame();
 
+    // 1) Built-in badges render for stream.proxy (1), history.flow (12), repeater (1).
+    let has_badge = |h: &Harness<FloatSuiteApp>, needle: &str| {
+        h.all(Role::Canvas)
+            .into_iter()
+            .chain(h.all(Role::Image))
+            .chain(h.all(Role::GenericContainer))
+            .any(|el| el.name() == Some(needle))
+    };
+    assert!(has_badge(&h, "角标 stream.proxy: 1"));
+    assert!(has_badge(&h, "角标 history.flow: 12"));
+    assert!(has_badge(&h, "角标 repeater: 1"));
 
+    // Bottom global dock matches Winc's single-row `> 大纲` (no redundant "全局" label row).
+    assert!(
+        !h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name() == Some("全局")),
+        "workspace bottom global dock should omit the redundant '全局' label row"
+    );
+    assert!(h.find(Role::TreeItem, "~/.floatsuite").is_some());
 
+    // 2) Open plugin page and trigger floatsuite.badge.set(7) -> badge renders on pinned plugin!
+    h.app.open_path(bundle_dir.clone());
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Button, "设数字角标").is_some()
+    });
+    h.click(Role::Button, "设数字角标");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugin_badges
+            .get("badge-demo")
+            .is_some_and(|b| b.text == "7")
+    });
+    h.frame();
+    assert!(has_badge(&h, "角标 badge-demo.plugin: 7"));
 
+    if let Ok(dump_path) = std::env::var("FLOATSUITE_DUMP_BADGE_PNG") {
+        save_harness_png(&h, std::path::Path::new(&dump_path));
+    }
 
+    // 3) Plugin updates badge tone/text, then clears it completely.
+    h.click(Role::Button, "设告警角标");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugin_badges
+            .get("badge-demo")
+            .is_some_and(|b| b.text == "3")
+    });
+    h.frame();
+    assert!(has_badge(&h, "角标 badge-demo.plugin: 3"));
 
-
-
-
-
-
-
-
+    h.click(Role::Button, "清空角标");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        !h.app.plugin_badges.contains_key("badge-demo")
+    });
+    h.frame();
+    assert!(!has_badge(&h, "角标 badge-demo.plugin: 3"));
+}
 

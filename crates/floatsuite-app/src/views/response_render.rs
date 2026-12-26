@@ -313,11 +313,6 @@ pub fn show_rendered_response(
     let is_html = matches!(rendered, RenderedResponse::Html(_));
     let use_native_webview = is_html && cfg.native_webview_available;
 
-    let sub_bar_bg = if is_dark {
-        Color::hex(0x1b2029)
-    } else {
-        Color::hex(0xfafbfc)
-    };
     let card_bg = if is_dark {
         Color::hex(0x1e2430)
     } else {
@@ -380,7 +375,7 @@ pub fn show_rendered_response(
             .px(12)
             .gap(8)
             .items_center()
-            .bg(sub_bar_bg)
+            .bg(t.background)
             .children(|ui| {
                 ui.row().min_w(0).overflow_hidden().children(|ui| {
                     ui.text(summary_title.as_str()).text_size(11.5).truncate();

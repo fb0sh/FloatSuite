@@ -86,11 +86,6 @@ pub fn show_toml_editor_with_host(
     let is_dark = t.is_dark();
     let mut outcome = TomlEditorOutcome::default();
 
-    let bar_bg = if is_dark {
-        Color::hex(0x1c2029)
-    } else {
-        Color::hex(0xfafbfc)
-    };
     let seg_bg = if is_dark {
         Color::hex(0x252a36)
     } else {
@@ -124,7 +119,7 @@ pub fn show_toml_editor_with_host(
             .px(12)
             .gap(8)
             .items_center()
-            .bg(bar_bg)
+            .bg(t.background)
             .children(|ui| {
                 ui.icon(header_icon).text_color(t.muted_foreground);
                 ui.text(title).text_size(12.5);

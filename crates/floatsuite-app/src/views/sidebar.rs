@@ -2,18 +2,18 @@
 //! compact project selector, Winc file-type icons, full context menu, drag-and-drop move,
 //! copy/cut/paste/rename/delete dialogs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use cpui::{Color, FileDialog, IconName, Key, Place, Sizing, Ui};
+use cpui::{Color, FileDialog, Font, IconName, Key, Place, Rect, Sizing, Ui};
 use floatsuite_core::workspace::FileTreeNode;
-use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
+use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction, bundle_dir_for_entry};
 
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
 use crate::state::{
-    CaExportFormat, FloatSuiteApp, RenderableDirKind, SidebarModal, SidebarMode, TabKind,
-    resolve_renderable_dir,
+    CaExportFormat, FloatSuiteApp, NoticeTone, RenderableDirKind, SidebarBadge, SidebarModal,
+    SidebarMode, TabKind, resolve_renderable_dir,
 };
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::{
@@ -495,11 +495,10 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
 
             // Main scrollable tree or module list
             let open_folder_key = cmd_shortcut_label(ui, Cmd::OpenFolder);
-            let global_dock_bg = if is_dark {
-                cpui::Color::hex(0x161920)
-            } else {
-                cpui::Color::hex(0xf4f6f9)
-            };
+            let sidebar_badges = collect_sidebar_badges(app);
+            let pinned_clip = ui.local("sb_pinned_clip", || Option::<Rect>::None);
+            let main_clip = ui.local("sb_main_clip", || Option::<Rect>::None);
+            let global_clip = ui.local("sb_global_clip", || Option::<Rect>::None);
             let expanded_snapshot = app.tree_expanded.clone();
             let ctx = TreeRenderCtx {
                 ws_root: ws_root.as_deref(),
@@ -518,6 +517,8 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 linked_global_bundles: &linked_global_bundles,
                 file_plugin_actions: &file_plugin_actions,
                 folder_plugin_actions: &folder_plugin_actions,
+                badges: &sidebar_badges,
+                clip_rect: main_clip,
                 in_pinned_section: false,
             };
 
@@ -553,6 +554,11 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         let pinned_expanded_snapshot = app.pinned_tree_expanded.clone();
                         let pinned_ctx = TreeRenderCtx {
                             expanded_paths: &pinned_expanded_snapshot,
+                            clip_rect: if pinned_expanded_snapshot.is_empty() && pinned_nodes.len() <= 6 {
+                                None
+                            } else {
+                                pinned_clip
+                            },
                             in_pinned_section: true,
                             ..ctx
                         };
@@ -574,22 +580,32 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         ui.text("置顶").text_size(10.5).muted();
                                     });
                                 if needs_scroll {
-                                    ui.scroll().w_fill().max_h(260).children(|ui| {
-                                        ui.key("sidebar_pinned_tree", |ui| {
-                                            ui.tree(&mut app.tree_selected)
-                                                .selection(&mut app.tree_selection)
-                                                .expanded(&mut app.pinned_tree_expanded)
-                                                .children(|tree| {
-                                                    render_tree_nodes(
-                                                        tree,
-                                                        &pinned_nodes,
-                                                        &pinned_ctx,
-                                                        0,
-                                                        &mut action,
-                                                    );
-                                                });
+                                    let (_, sp_resp) = ui
+                                        .scroll()
+                                        .w_fill()
+                                        .max_h(260)
+                                        .children_with_response(|ui| {
+                                            ui.key("sidebar_pinned_tree", |ui| {
+                                                ui.tree(&mut app.tree_selected)
+                                                    .selection(&mut app.tree_selection)
+                                                    .expanded(&mut app.pinned_tree_expanded)
+                                                    .children(|tree| {
+                                                        render_tree_nodes(
+                                                            tree,
+                                                            &pinned_nodes,
+                                                            &pinned_ctx,
+                                                            0,
+                                                            &mut action,
+                                                        );
+                                                    });
+                                            });
                                         });
-                                    });
+                                    let r = sp_resp.rect();
+                                    if r.h > 0.0 {
+                                        ui.local_mut("sb_pinned_clip", || Option::<Rect>::None, |c| {
+                                            *c = Some(r);
+                                        });
+                                    }
                                 } else {
                                     ui.key("sidebar_pinned_tree", |ui| {
                                         ui.tree(&mut app.tree_selected)
@@ -612,7 +628,13 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
 
                     // Upper main scroll area: active workspace file tree (or welcome global view
                     // when no workspace folder is open).
-                    ui.scroll().w_fill().h_fill().px(6).py(4).children(|ui| {
+                    let (_, main_scroll_resp) = ui
+                        .scroll()
+                        .w_fill()
+                        .h_fill()
+                        .px(6)
+                        .py(4)
+                        .children_with_response(|ui| {
                         ui.column().w_fill().gap(4).children(|ui| {
                             if ws_root.is_none() {
                                 ui.column().w_fill().px(2).py(2).gap(4).children(|ui| {
@@ -769,28 +791,29 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             }
                         });
                     });
+                    let mr = main_scroll_resp.rect();
+                    if mr.h > 0.0 {
+                        ui.local_mut("sb_main_clip", || Option::<Rect>::None, |c| {
+                            *c = Some(mr);
+                        });
+                    }
 
-                    // Bottom pinned collapsible Global dock (`~/.floatsuite`): kept out of the
-                    // active project's top hierarchy so project `.floatsuite` is primary while
-                    // global config & plugins remain one click / drag away.
+                    // Bottom collapsible Global dock (`~/.floatsuite`): matches Winc's bottom
+                    // `> 大纲` panel — pure seamless sidebar background (`sb_bg`), crisp hairline
+                    // top divider, single compact collapsible row without a grey background band
+                    // or redundant second header line.
                     if ws_root.is_some() && !app.global_tree.is_empty() {
                         let global_expanded = app.tree_expanded.contains(&global_root);
+                        let global_ctx = TreeRenderCtx {
+                            clip_rect: if global_expanded { global_clip } else { None },
+                            ..ctx
+                        };
                         ui.separator();
                         ui.column()
                             .w_fill()
-                            .bg(global_dock_bg)
                             .children(|ui| {
-                                ui.row()
-                                    .w_fill()
-                                    .px(12)
-                                    .pt(5)
-                                    .pb(1)
-                                    .items_center()
-                                    .children(|ui| {
-                                        ui.text("全局").text_size(10.5).muted();
-                                    });
                                 if inline_in_global {
-                                    ui.column().w_fill().px(6).pb(2).children(|ui| {
+                                    ui.column().w_fill().px(6).pt(4).pb(2).children(|ui| {
                                         render_inline_entry_input(
                                             app,
                                             ui,
@@ -805,12 +828,13 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 }
                                 let global_nodes = &app.global_tree;
                                 if global_expanded {
-                                    ui.scroll()
+                                    let (_, gs_resp) = ui
+                                        .scroll()
                                         .w_fill()
                                         .max_h(220)
                                         .px(6)
-                                        .pb(6)
-                                        .children(|ui| {
+                                        .py(4)
+                                        .children_with_response(|ui| {
                                             ui.key("global_floatsuite_tree", |ui| {
                                                 ui.tree(&mut app.tree_selected)
                                                     .selection(&mut app.tree_selection)
@@ -819,15 +843,21 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                         render_tree_nodes(
                                                             tree,
                                                             global_nodes,
-                                                            &ctx,
+                                                            &global_ctx,
                                                             0,
                                                             &mut action,
                                                         );
                                                     });
                                             });
                                         });
+                                    let gr = gs_resp.rect();
+                                    if gr.h > 0.0 {
+                                        ui.local_mut("sb_global_clip", || Option::<Rect>::None, |c| {
+                                            *c = Some(gr);
+                                        });
+                                    }
                                 } else {
-                                    ui.column().w_fill().px(6).pb(6).children(|ui| {
+                                    ui.column().w_fill().px(6).py(4).children(|ui| {
                                         ui.key("global_floatsuite_tree", |ui| {
                                             ui.tree(&mut app.tree_selected)
                                                 .selection(&mut app.tree_selection)
@@ -836,7 +866,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                     render_tree_nodes(
                                                         tree,
                                                         global_nodes,
-                                                        &ctx,
+                                                        &global_ctx,
                                                         0,
                                                         &mut action,
                                                     );
@@ -1421,6 +1451,8 @@ struct TreeRenderCtx<'a> {
     linked_global_bundles: &'a BTreeSet<PathBuf>,
     file_plugin_actions: &'a [ResolvedPluginMenuAction],
     folder_plugin_actions: &'a [ResolvedPluginMenuAction],
+    badges: &'a HashMap<PathBuf, SidebarBadge>,
+    clip_rect: Option<Rect>,
     in_pinned_section: bool,
 }
 
@@ -1469,6 +1501,152 @@ impl TreeRenderCtx<'_> {
             .map(|rel| rel.display().to_string())
             .unwrap_or_else(|| path.display().to_string())
     }
+}
+
+fn format_badge_count(n: usize) -> String {
+    if n > 999 {
+        "999+".to_owned()
+    } else {
+        n.to_string()
+    }
+}
+
+fn count_http_files_in_node(node: &FileTreeNode) -> usize {
+    if !node.is_dir {
+        return usize::from(node.is_http_file);
+    }
+    node.children.iter().map(count_http_files_in_node).sum()
+}
+
+/// Computes live trailing sidebar badges without any disk IO:
+/// - `stream.proxy`: active intercept queue length (`Info` / accent blue when > 0)
+/// - `history.flow`: captured history count (`Neutral` muted pill when > 0)
+/// - `repeater`: `.http` request count (`Neutral` muted pill when > 0)
+/// - `*.plugin/`: plugin-controlled badge via `floatsuite.badge.set/clear`
+fn collect_sidebar_badges(app: &FloatSuiteApp) -> HashMap<PathBuf, SidebarBadge> {
+    let mut map = HashMap::new();
+    let Some(ws) = app.workspace.as_ref() else {
+        return map;
+    };
+    let q_len = app.proxy.queue.len();
+    if q_len > 0 {
+        map.insert(
+            ws.stream_proxy_path(),
+            SidebarBadge {
+                text: format_badge_count(q_len),
+                tone: NoticeTone::Info,
+            },
+        );
+    }
+    if app.history.total_count > 0 {
+        map.insert(
+            ws.history_db_path(),
+            SidebarBadge {
+                text: format_badge_count(app.history.total_count),
+                tone: NoticeTone::Neutral,
+            },
+        );
+    }
+    let repeater_dir = ws.repeater_dir();
+    if let Some(rep_node) = find_node_in_tree(&app.floatsuite_tree, &repeater_dir) {
+        let http_count = count_http_files_in_node(rep_node);
+        if http_count > 0 {
+            map.insert(
+                repeater_dir,
+                SidebarBadge {
+                    text: format_badge_count(http_count),
+                    tone: NoticeTone::Neutral,
+                },
+            );
+        }
+    }
+    for plugin in &app.plugins.list {
+        if !plugin.enabled {
+            continue;
+        }
+        if let Some(badge) = app.plugin_badges.get(&plugin.manifest.id) {
+            let bundle = bundle_dir_for_entry(&plugin.path)
+                .unwrap_or_else(|| plugin.path.clone());
+            map.insert(bundle, badge.clone());
+        }
+    }
+    map
+}
+
+fn render_trailing_badge(
+    ui: &mut Ui<'_>,
+    resp: &cpui::Response,
+    item_name: &str,
+    badge: &SidebarBadge,
+    clip_rect: Option<Rect>,
+) {
+    let rect = resp.rect();
+    if rect.w < 48.0 || rect.h < 14.0 {
+        return;
+    }
+    if let Some(clip) = clip_rect
+        && (rect.y + 4.0 < clip.y || rect.y + rect.h - 4.0 > clip.y + clip.h)
+    {
+        return;
+    }
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let (bg, fg) = match badge.tone {
+        NoticeTone::Info => (t.accent, Color::hex(0xffffff)),
+        NoticeTone::Danger => (t.danger, Color::hex(0xffffff)),
+        NoticeTone::Success => (
+            if is_dark {
+                Color::hex(0x16a34a).alpha(0.28)
+            } else {
+                Color::hex(0x16a34a).alpha(0.14)
+            },
+            if is_dark {
+                Color::hex(0x4ade80)
+            } else {
+                Color::hex(0x15803d)
+            },
+        ),
+        NoticeTone::Warning => (
+            if is_dark {
+                Color::hex(0xd97706).alpha(0.28)
+            } else {
+                Color::hex(0xd97706).alpha(0.15)
+            },
+            if is_dark {
+                Color::hex(0xfbbf24)
+            } else {
+                Color::hex(0xb45309)
+            },
+        ),
+        NoticeTone::Neutral => (
+            if is_dark {
+                Color::hex(0x2b3342)
+            } else {
+                Color::hex(0xe8ecf2)
+            },
+            t.muted_foreground,
+        ),
+    };
+    let pill_h = 17.0_f32;
+    let pill_w = (badge.text.chars().count() as f32 * 6.4 + 10.0)
+        .clamp(18.0, 66.0)
+        .round();
+    let x = (rect.x + rect.w - pill_w - 6.0).max(rect.x + 24.0);
+    let y = (rect.y + (rect.h - pill_h) * 0.5).round();
+    let text = badge.text.clone();
+    let label = format!("角标 {item_name}: {text}");
+    ui.overlay(Place::At(x, y)).children(|ui| {
+        ui.canvas(pill_w, pill_h)
+            .pointer_events_none()
+            .aria_label(label.as_str())
+            .paint(move |p| {
+                let font = Font::ui(10.5).bold();
+                let tw = p.measure(font, &text);
+                p.rounded(Rect::new(0.0, 0.0, pill_w, pill_h), pill_h * 0.5, bg);
+                let tx = ((pill_w - tw) * 0.5).max(3.0);
+                p.text(font, (tx, 2.0), &text, fg);
+            });
+    });
 }
 
 fn handle_pinned_reorder_dnd(
@@ -1618,6 +1796,9 @@ fn render_tree_nodes(
                     });
                 }
             }
+            if let Some(badge) = ctx.badges.get(&dir_path) {
+                render_trailing_badge(ui, &resp, &node.name, badge, ctx.clip_rect);
+            }
             render_dir_context_menu(
                 ui,
                 &resp,
@@ -1652,6 +1833,9 @@ fn render_tree_nodes(
                 if !drag_batch.is_empty() {
                     ui.drag_source(&resp, || DraggedTreePaths(drag_batch));
                 }
+            }
+            if let Some(badge) = ctx.badges.get(&path) {
+                render_trailing_badge(ui, &resp, &node.name, badge, ctx.clip_rect);
             }
             render_file_context_menu(ui, &resp, &path, protected, is_top_pinned, ctx, action);
         }

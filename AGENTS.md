@@ -19,4 +19,5 @@ Rust 桌面 GUI 项目，采用 `cpui`（`0.4.3`）构建 Winc 风格轻量级 H
 
 - **工具链与配置**：Rust `edition = "2024"`、MSRV `1.89`（本地版本锁定见 [`.mise.toml`](.mise.toml)）；根 [`Cargo.toml`](Cargo.toml) 必须保留 `[profile.dev.package."*"] opt-level = 2`。
 - **逻辑与 UI 解耦**：核心业务逻辑独立于 `cpui` 视图层，禁止在 `App::ui` 或 `App::paint` 中执行磁盘 IO、网络请求、SQLite 查询或耗时计算。
+- **Winc 留白与无灰条准则**：卡片内工具栏、子面板标题栏与侧栏底部折叠区一律直接落在主卡片底色（`t.background` / `sb_bg`）上，禁止铺灰色背景条，以留白、细分隔线与按钮悬停态区分层级（细则见 [`.agents/specs/workbench-and-files.md`](.agents/specs/workbench-and-files.md)）。
 - **交付验证闭环**：有 Rust 代码改动时，结束前执行 `cargo check --all-targets`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`；新增或改动的 UI 交互必须附带 `cpui-test::Harness` 行为测试。

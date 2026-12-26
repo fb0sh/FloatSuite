@@ -45,7 +45,7 @@ pub use types::{
     MAX_PLUGIN_UI_MENU_DEPTH, MAX_PLUGIN_UI_NODES, NewRepeaterSpec, OpenDatabaseSpec,
     OpenFileSpec, OpenHistorySpec, OpenPluginSpec, PLUGIN_BUNDLE_ENTRY_FILES, PluginActionSpec,
     PluginEventOutcome, PluginInfo, PluginLogEntry, PluginLogLevel, PluginManifest,
-    PluginNoticeAction, PluginNoticePatch, PluginNoticeSpec, PluginOrigin,
+    PluginBadgeSpec, PluginNoticeAction, PluginNoticePatch, PluginNoticeSpec, PluginOrigin,
     PluginStatus, PluginTaskStatus, PluginTaskSummary, PluginUiBoxDirection, PluginUiButtonVariant, PluginUiContext, PluginUiHttpMode,
     PluginUiItemContext, PluginUiJustify, PluginUiKvItem, PluginUiMenuItem, PluginUiNode,
     PluginUiOption, PluginUiPage, PluginUiPageLayout, PluginUiRequestRef, PluginUiResponseRef,

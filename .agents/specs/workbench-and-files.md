@@ -17,7 +17,14 @@
 
 ## Winc 风格界面与交互约定
 
-视觉配色与尺寸对齐 Winc（浮岛卡片 `#FFFFFF` / `#181C23`，外框托盘 `#F1F2F5` / `#101318`，卡片间距 `ISLAND_GAP = 6pt`）：
+视觉配色与尺寸对齐 Winc（浮岛主卡片 `#FFFFFF` / `#181C23`，侧栏纸面 `#FBFBFC` / `#1B1F27`，外框托盘 `#E8EBF0` / `#13161B`，卡片间距 `ISLAND_GAP = 6pt`）：
+
+- **无灰条留白准则（全局视觉硬规则）**：
+  - 浮岛卡片内部的各类工具栏、子面板顶栏（`history.flow` 筛选栏与 Request/Response 标题栏、`stream.proxy` 快捷条与队列列头、`Repeater` 标题栏、`Render` 信息栏、`SQLite` / `Plugin` / `TOML` 顶栏、浮动终端栏、侧栏底部 `~/.floatsuite` 折叠区等）**禁止铺灰色背景条**（不设 `bg(t.surface)` / `pane_hdr_bg` / `bar_bg`）。
+  - 控件文字与图标直接落在纯白/纯深卡片底色（`t.background` / `sb_bg`）上，通过留白与 `1px` 细分隔线建立层级，按钮与图标默认透明，仅在鼠标悬停（hover）或选中态呈现柔和底色。
+  - 侧栏底部全局区采用与 Winc「`> 大纲`」一致的单行折叠样式（细顶线 + 无底色 + 单行 `> ~/.floatsuite`），不额外堆叠标题行或灰底条。
+- **侧栏行尾实时角标**：
+  - 统一渲染在条目行尾右侧（不遮挡目录/插件左侧展开箭头），支持点击穿透：`stream.proxy` 显示拦截队列数（蓝色高亮）、`history.flow` 显示已抓包条数、`repeater` 显示 `.http` 数量、`*.plugin/` 由插件通过 `floatsuite.badge.set/clear` 自由控制（同步呈现在「置顶」与 `.floatsuite/plugins/`）。
 
 - **左侧文件栏**（[sidebar.rs](../../crates/floatsuite-app/src/views/sidebar.rs)）：
   - 上区默认展开 `.floatsuite` 与 `.floatsuite/repeater`，细横线分隔下区项目文件树（跳过 `.git`、`target`、`node_modules`）。
