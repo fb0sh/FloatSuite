@@ -1460,7 +1460,7 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
   2. 每次通过 `write_file` 或 `edit_file` 创建或修改 `.floatsuite/plugins/<name>.plugin/index.js`（或包内资源）后，**必须**调用 `check_plugin` 验证；若插件导出了 `onRequest`/`onResponse`，应同时传入贴近场景的 `test_request` / `test_response` 以触发写入数据后的 `render(ctx)` 复测。
   3. 若 `check_plugin` 返回 `ok: false`，立即根据报错信息（及出错位置 JSON 片段）调用 `edit_file` 修复，再重新调用 `check_plugin`，直到 `ok: true` 后再回复用户。
   4. 大字典、密钥表、Payload 列表等资源直接用 `write_file` 写入 `.floatsuite/plugins/<name>.plugin/<resource>` 并用 `fs.bundle.readText/readJson` 读取；写入后 FloatSuite 会自动刷新文件树并立即热重载生效，无需用户再手动复制保存。
-  5. 若插件或项目需要可视化 `.toml` 配置文件，可在 `.toml` 中添加顶层 `[meta]` 与 `[layout]` 块声明页面文案、排版、锁定与默认值：`[meta]` 负责页面信息与策略（`title`/`subtitle`/`description`/`badge`/`badge_tone`/`icon`/`notice`/`locked`/`allow_add`/`allow_delete`/`show_keys`）；`[layout]` 负责排版与控件（`columns`=`1|2`/`max_width`/`general_title`/`general_description`/`order`、分组 `[layout.sections.<sec>]` 含 `title`/`description`/`columns`/`order`/`locked`/`collapsible`/`collapsed`/`hidden`、字段 `[layout.fields.<key>]` 或 `[layout.fields.<sec>.<key>]` 含 `label`/`description`/`placeholder`/`widget`=`text|password|textarea|select|segmented|switch`/`options`/`unit`/`min`/`max`/`rows`/`span`/`full_width`/`locked`（或 `required`，禁止删除）/`default`（支持单字段与整页一键恢复默认）/`readonly`/`hidden`）；仅当 `[meta]`/`[layout]` 全部为规范键时才按 UI 元数据解析且保存时原样保留，避免与外部项目业务表撞名。
+  5. 若插件或项目需要可视化 `.toml` 配置文件，可在 `.toml` 中添加顶层 `[meta]` 与扁平 `[layout]` 块声明页面文案、排版、锁定与默认值（避免深层嵌套数组表）：`[meta]` 负责页面信息与策略（`title`/`subtitle`/`description`/`badge`/`badge_tone`/`icon`/`notice`/`locked`/`auto_save`/`allow_add`/`allow_delete`/`show_keys`）；`[layout]` 负责排版与控件（`columns`=`1|2`/`max_width`/`group_order`、`[layout.groups.<id>]` 含 `title`/`description`/`columns`/`collapsible`/`collapsed`/`items`（支持字段路径、`"@@"` 指令 `"@action:id|label|variant|icon"` 与 `"@slot:id"`）、分组 `[layout.sections.<sec>]`、字段 `[layout.fields.<key>]` 或 `[layout.fields.<sec>.<key>]` 含 `label`/`description`/`placeholder`/`presets_label`/`presets`=`["标签 | 值"]`/`widget`=`text|password|textarea|select|segmented|switch|ai_model`/`options`=`["标签 | 值"]`/`unit`/`min`/`max`/`rows`/`span`/`full_width`/`locked`（或 `required`）/`default`/`readonly`/`hidden`）；仅当 `[meta]`/`[layout]` 全部为规范键时才按 UI 元数据解析且保存时原样保留。
 
 ## 输出插件代码的格式要求
 当不需要直接改盘、仅在回复中展示插件代码时，只输出一个 ```js 代码块，第一行写包名注释（`.plugin` 后缀，点击「保存插件」会自动保存为 `.floatsuite/plugins/<name>.plugin/index.js` 目录包），例如：
@@ -1511,6 +1511,13 @@ pub struct FloatSuiteApp {
     /// Cached `[meta]` + `[layout]` parsed from `.floatsuite/config/{ai,proxy,workbench,plugins}.toml`
     /// so `App::ui` renders WYSIWYG headings/descriptions with zero disk IO.
     pub config_meta: HashMap<SettingsSection, crate::views::toml_meta::TomlMeta>,
+    /// Ordered list of `.toml` files discovered inside `<workspace>/.floatsuite/config/`
+    /// (built-in `ai`/`proxy`/`workbench`/`plugins` first, then any custom user `.toml`s).
+    pub config_nav_paths: Vec<PathBuf>,
+    /// Currently selected config file path inside the unified Settings tab (`TabKind::Settings`).
+    pub selected_config_path: Option<PathBuf>,
+    /// Live in-memory TOML documents for `.floatsuite/config/*.toml` when not open in `self.files`.
+    pub config_docs: HashMap<PathBuf, FileTabState>,
     pub tabs: Vec<TabEntry>,
     pub active_tab_id: Option<u64>,
     pub rename_tab_id: Option<u64>,
@@ -1647,6 +1654,9 @@ impl FloatSuiteApp {
             ai_panel_drag: None,
             settings_section: SettingsSection::Ai,
             config_meta: HashMap::new(),
+            config_nav_paths: Vec::new(),
+            selected_config_path: None,
+            config_docs: HashMap::new(),
             tabs: Vec::new(),
             active_tab_id: None,
             rename_tab_id: None,
@@ -2493,11 +2503,17 @@ impl FloatSuiteApp {
         let is_config_toml = self.is_config_toml_path(&path);
         let builtin_section = self.settings_section_for_path(&path);
         let id = self.alloc_tab_id();
-        let mut file_state = FileTabState::new(path, content, error, load_failed);
-        file_state.is_config_toml = is_config_toml;
+        let file_state = if let Some(existing_doc) = self.config_docs.remove(&path) {
+            existing_doc
+        } else {
+            let mut st = FileTabState::new(path, content, error, load_failed);
+            st.is_config_toml = is_config_toml;
+            st
+        };
+        let is_dirty = file_state.dirty;
         self.files.insert(id, file_state);
         self.tabs
-            .push(TabEntry::new(id, TabKind::File(id), title, false));
+            .push(TabEntry::new(id, TabKind::File(id), title, is_dirty));
         self.active_tab_id = Some(id);
         match builtin_section {
             Some(SettingsSection::Ai) => self.on_ai_panel_opened(),
@@ -2511,6 +2527,9 @@ impl FloatSuiteApp {
     /// Focuses or opens the unified Winc Settings tab at `section`.
     pub fn open_settings_tab(&mut self, section: SettingsSection) {
         self.settings_section = section;
+        if let Some(path) = self.config_path_for_section(section) {
+            self.selected_config_path = Some(path);
+        }
         if let Some(existing) = self
             .tabs
             .iter()
@@ -2706,6 +2725,17 @@ impl FloatSuiteApp {
         self.backend.check_plugin_mtime_and_reload(ws_dir);
     }
 
+    /// Returns the built-in config file path corresponding to `section`, if a workspace is open.
+    pub fn config_path_for_section(&self, section: SettingsSection) -> Option<PathBuf> {
+        let ws = self.workspace.as_ref()?;
+        Some(match section {
+            SettingsSection::Ai => ws.ai_config_path(),
+            SettingsSection::Proxy => ws.proxy_config_path(),
+            SettingsSection::Workbench => ws.workbench_config_path(),
+            SettingsSection::Plugins => ws.plugins_config_path(),
+        })
+    }
+
     /// Returns which built-in Settings section owns `path` if it is one of
     /// `.floatsuite/config/{ai,proxy,workbench,plugins}.toml`.
     pub fn settings_section_for_path(&self, path: &Path) -> Option<SettingsSection> {
@@ -2723,28 +2753,232 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Refreshes cached `[meta]` + `[layout]` metadata for the 4 built-in config files off `App::ui`.
+    /// Refreshes `.floatsuite/config/*.toml` discovery, cached `[meta]` + `[layout]` metadata, and
+    /// clean in-memory config documents off `App::ui`.
     pub fn refresh_config_meta(&mut self) {
         self.config_meta.clear();
+        self.config_nav_paths.clear();
         let Some(ws) = self.workspace.as_ref() else {
+            self.config_docs.clear();
+            self.selected_config_path = None;
             return;
         };
-        let entries = [
+
+        let builtins = [
             (SettingsSection::Ai, ws.ai_config_path()),
             (SettingsSection::Proxy, ws.proxy_config_path()),
             (SettingsSection::Workbench, ws.workbench_config_path()),
             (SettingsSection::Plugins, ws.plugins_config_path()),
         ];
-        for (sec, path) in entries {
-            if let Ok(raw) = fs::read_to_string(&path)
-                && let Ok(tbl) = toml::from_str::<toml::Table>(&raw)
-            {
-                let meta = crate::views::toml_meta::TomlMeta::from_table(&tbl);
-                if meta.present {
-                    self.config_meta.insert(sec, meta);
+
+        for (sec, path) in &builtins {
+            if path.is_file() {
+                self.config_nav_paths.push(path.clone());
+                if let Ok(raw) = fs::read_to_string(path)
+                    && let Ok(tbl) = toml::from_str::<toml::Table>(&raw)
+                {
+                    let meta = crate::views::toml_meta::TomlMeta::from_table(&tbl);
+                    if meta.present {
+                        self.config_meta.insert(*sec, meta);
+                    }
                 }
             }
         }
+
+        // Also discover any user-created `.toml` files inside `.floatsuite/config/`.
+        let mut custom_paths: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(ws.config_dir()) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                    && !self.config_nav_paths.iter().any(|existing| existing == &p)
+                {
+                    custom_paths.push(p);
+                }
+            }
+        }
+        custom_paths.sort();
+        self.config_nav_paths.extend(custom_paths);
+
+        // Keep clean `config_docs` synced with disk; drop deleted paths.
+        self.config_docs
+            .retain(|p, _| self.config_nav_paths.iter().any(|k| k == p));
+        for path in &self.config_nav_paths {
+            let open_in_files = self.files.values().any(|f| &f.path == path);
+            if open_in_files {
+                continue;
+            }
+            let keep_dirty = self.config_docs.get(path).is_some_and(|d| d.dirty);
+            if keep_dirty {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(path) {
+                let mut doc = FileTabState::new(path.clone(), raw, None, false);
+                doc.is_config_toml = true;
+                self.config_docs.insert(path.clone(), doc);
+            }
+        }
+
+        let sel_valid = self
+            .selected_config_path
+            .as_ref()
+            .is_some_and(|sel| self.config_nav_paths.iter().any(|p| p == sel));
+        if !sel_valid {
+            self.selected_config_path = self
+                .config_path_for_section(self.settings_section)
+                .filter(|p| self.config_nav_paths.iter().any(|k| k == p))
+                .or_else(|| self.config_nav_paths.first().cloned());
+        }
+    }
+
+    /// Saves a `.floatsuite/config/*.toml` document (from `self.files` if open as a tab, else from
+    /// `self.config_docs`) to disk and immediately hot-reloads workspace config.
+    pub fn save_config_doc_path(&mut self, path: &Path) -> Result<(), String> {
+        let open_file_id = self
+            .files
+            .iter()
+            .find(|(_, f)| f.path == path)
+            .map(|(&id, _)| id);
+        let content = if let Some(fid) = open_file_id {
+            self.files
+                .get(&fid)
+                .map(|f| f.content.clone())
+                .ok_or_else(|| "找不到配置标签状态".to_owned())?
+        } else {
+            self.config_docs
+                .get(path)
+                .map(|f| f.content.clone())
+                .ok_or_else(|| "找不到配置文档状态".to_owned())?
+        };
+
+        // Guard against writing broken TOML syntax from visual/source edits.
+        toml::from_str::<toml::Table>(&content)
+            .map_err(|err| format!("TOML 语法错误，未保存: {err}"))?;
+
+        fs::write(path, &content).map_err(|err| format!("保存配置失败: {err}"))?;
+
+        if let Some(fid) = open_file_id {
+            if let Some(f) = self.files.get_mut(&fid) {
+                f.saved_content = content.clone();
+                f.dirty = false;
+                f.error = None;
+            }
+            if let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.kind == TabKind::File(fid))
+            {
+                tab.dirty = false;
+            }
+        }
+        if let Some(doc) = self.config_docs.get_mut(path) {
+            doc.saved_content = content;
+            doc.dirty = false;
+            doc.error = None;
+        }
+
+        self.reload_workspace_config()?;
+        if self.settings_section_for_path(path) == Some(SettingsSection::Ai) {
+            self.sync_ai_settings_draft_from_workspace(true);
+            self.ai.settings_draft.save_notice = Some("已同步到 ai.toml".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Discards unsaved edits on a `.floatsuite/config/*.toml` document.
+    pub fn revert_config_doc_path(&mut self, path: &Path) {
+        let mut clean_tab_ids = Vec::new();
+        for (&fid, file) in &mut self.files {
+            if file.path == path {
+                file.content = file.saved_content.clone();
+                file.dirty = false;
+                file.clamp_offsets();
+                clean_tab_ids.push(fid);
+            }
+        }
+        for fid in clean_tab_ids {
+            if let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.kind == TabKind::File(fid))
+            {
+                tab.dirty = false;
+            }
+        }
+        if let Some(doc) = self.config_docs.get_mut(path) {
+            doc.content = doc.saved_content.clone();
+            doc.dirty = false;
+            doc.clamp_offsets();
+        }
+        if self.settings_section_for_path(path) == Some(SettingsSection::Ai) {
+            self.sync_ai_settings_draft_from_workspace(true);
+            self.ai.settings_draft.test_status = AiConnectionTestStatus::Idle;
+        }
+    }
+
+    /// Tests an AI connection using the current in-memory `ai.toml` text without writing to disk
+    /// until the test succeeds.
+    pub fn test_ai_connection_from_toml(&mut self, toml_content: &str) {
+        if let Ok(tbl) = toml::from_str::<toml::Table>(toml_content) {
+            if let Some(url) = tbl.get("base_url").and_then(toml::Value::as_str) {
+                self.ai.settings_draft.base_url = url.to_owned();
+            }
+            if let Some(key) = tbl.get("api_key").and_then(toml::Value::as_str) {
+                self.ai.settings_draft.api_key = key.to_owned();
+            }
+            if let Some(mdu) = tbl.get("models_dev_url").and_then(toml::Value::as_str) {
+                self.ai.settings_draft.models_dev_url = mdu.to_owned();
+            }
+            self.ai.settings_draft.dirty_connection = true;
+        }
+        self.test_ai_connection_from_draft();
+    }
+
+    /// Resets any `.floatsuite/config/*.toml` file back to defaults (built-in files reset both
+    /// values & default `[meta]`/`[layout]`; custom files reset fields with declared `default`).
+    pub fn reset_config_path_to_defaults(&mut self, path: &Path) -> Result<(), String> {
+        if let Some(section) = self.settings_section_for_path(path) {
+            return self.reset_settings_section_to_defaults(section);
+        }
+        let open_fid = self
+            .files
+            .iter()
+            .find(|(_, f)| f.path == path)
+            .map(|(&id, _)| id);
+        let raw = if let Some(fid) = open_fid {
+            self.files
+                .get(&fid)
+                .map(|f| f.content.clone())
+                .unwrap_or_default()
+        } else {
+            self.config_docs
+                .get(path)
+                .map(|f| f.content.clone())
+                .unwrap_or_default()
+        };
+        let mut tbl =
+            toml::from_str::<toml::Table>(&raw).map_err(|e| format!("TOML 解析失败: {e}"))?;
+        let meta = crate::views::toml_meta::TomlMeta::from_table(&tbl);
+        if meta.reset_table_to_defaults(&mut tbl)
+            && let Ok(serialized) = toml::to_string_pretty(&tbl)
+        {
+            if let Some(fid) = open_fid
+                && let Some(f) = self.files.get_mut(&fid)
+            {
+                f.content = serialized.clone();
+                f.dirty = true;
+            }
+            if let Some(doc) = self.config_docs.get_mut(path) {
+                doc.content = serialized;
+                doc.dirty = true;
+            }
+            self.save_config_doc_path(path)?;
+            self.status_message = Some("配置已恢复默认".to_owned());
+        }
+        Ok(())
     }
 
     /// Returns whether `path` is a `.toml` config file inside `<workspace>/.floatsuite/config/`.
@@ -2884,7 +3118,7 @@ impl FloatSuiteApp {
             self.ai.model_info_error = None;
         }
 
-        // Sync any open source tab for this config file so it reflects the restored defaults.
+        // Sync any open source tab and cached config_doc so both reflect the restored defaults.
         if let Ok(fresh) = fs::read_to_string(&path) {
             let mut synced_tab_ids = Vec::new();
             for (&fid, file) in &mut self.files {
@@ -2908,6 +3142,16 @@ impl FloatSuiteApp {
                 {
                     tab.dirty = false;
                 }
+            }
+            if let Some(doc) = self.config_docs.get_mut(&path) {
+                doc.content = fresh.clone();
+                doc.saved_content = fresh;
+                doc.dirty = false;
+                doc.error = None;
+                doc.load_failed = false;
+                doc.undo_stack.clear();
+                doc.redo_stack.clear();
+                doc.clamp_offsets();
             }
         }
 
@@ -3353,7 +3597,8 @@ impl FloatSuiteApp {
         self.backend.test_ai_connection(req_id, cfg);
     }
 
-    /// Refreshes an already-open, unmodified `TabKind::File` tab if Settings wrote `path` to disk.
+    /// Refreshes an already-open, unmodified `TabKind::File` tab (and `config_docs`) if Settings
+    /// wrote `path` to disk.
     pub fn sync_open_config_file_tab(&mut self, path: &Path) {
         let Ok(disk) = fs::read_to_string(path) else {
             return;
@@ -3364,6 +3609,13 @@ impl FloatSuiteApp {
                 file.saved_content = disk.clone();
                 file.clamp_offsets();
             }
+        }
+        if let Some(doc) = self.config_docs.get_mut(path)
+            && !doc.dirty
+        {
+            doc.content = disk.clone();
+            doc.saved_content = disk;
+            doc.clamp_offsets();
         }
     }
 
@@ -6905,11 +7157,40 @@ impl FloatSuiteApp {
                                 // Commit the verified connection draft to ai.toml and update cache key.
                                 self.commit_ai_settings_draft(false);
                                 if let Some(ws) = self.workspace.as_ref() {
+                                    let ai_path = ws.ai_config_path();
                                     self.ai.models_key = Some(format!(
                                         "{}|{}",
                                         ws.config.ai_base_url.trim(),
                                         ws.config.ai_api_key.trim()
                                     ));
+                                    // Force-sync open ai.toml tabs & config_docs to the verified saved disk state.
+                                    if let Ok(fresh) = fs::read_to_string(&ai_path) {
+                                        let mut synced_fids = Vec::new();
+                                        for (&fid, file) in &mut self.files {
+                                            if file.path == ai_path {
+                                                file.content = fresh.clone();
+                                                file.saved_content = fresh.clone();
+                                                file.dirty = false;
+                                                file.clamp_offsets();
+                                                synced_fids.push(fid);
+                                            }
+                                        }
+                                        for fid in synced_fids {
+                                            if let Some(tab) = self
+                                                .tabs
+                                                .iter_mut()
+                                                .find(|t| t.kind == TabKind::File(fid))
+                                            {
+                                                tab.dirty = false;
+                                            }
+                                        }
+                                        if let Some(doc) = self.config_docs.get_mut(&ai_path) {
+                                            doc.content = fresh.clone();
+                                            doc.saved_content = fresh;
+                                            doc.dirty = false;
+                                            doc.clamp_offsets();
+                                        }
+                                    }
                                 }
                             }
                             Err(err) => {

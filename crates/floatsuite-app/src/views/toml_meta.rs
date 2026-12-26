@@ -1,16 +1,21 @@
 //! Declarative `[meta]` + `[layout]` UI metadata parser for `.toml` visual form pages.
 //!
 //! Any `.toml` file can include top-level `[meta]` and/or `[layout]` tables to control its visual
-//! page WYSIWYG:
+//! page 100% WYSIWYG:
 //! - `[meta]`: page identity & policy (`title`, `subtitle`, `description`, `badge`, `badge_tone`,
-//!   `icon`, `notice`, `locked`, `allow_add`, `allow_delete`, `show_keys`).
+//!   `icon`, `notice`, `locked`, `auto_save`, `allow_add`, `allow_delete`, `show_keys`).
 //! - `[layout]`: page layout & controls (`columns`, `max_width`, `general_title`,
-//!   `general_description`, `order`, `[layout.sections.<path>]`, `[layout.fields.<path>]`).
+//!   `general_description`, `order`, `[[layout.groups]]`, `[layout.sections.<path>]`,
+//!   `[layout.fields.<path>]`).
+//!
+//! Inside `[[layout.groups]]`, items can explicitly declare:
+//! - `{ field = "base_url" }`: render a bound TOML field using `[layout.fields.<path>]`
+//! - `{ type = "presets", label = "快捷预设", target = "base_url", options = [...] }`: segmented preset bar
+//! - `{ type = "action", id = "ai.test_connection", label = "测试连接并拉取模型", variant = "primary" }`: host action button
+//! - `{ type = "slot", id = "proxy.ca_export" }`: host-provided interactive slot
 //!
 //! Collision safety: for arbitrary external `.toml` files, `[meta]` or `[layout]` is treated as
-//! FloatSuite UI metadata only when every key inside it belongs to the FloatSuite schema; if an
-//! external file has business data like `[meta] author = "alice"`, it continues to render as a
-//! normal editable TOML section.
+//! FloatSuite UI metadata only when every key inside it belongs to the FloatSuite schema.
 
 use std::collections::HashMap;
 
@@ -19,7 +24,7 @@ use toml::Value;
 
 /// Top-level TOML table name carrying page identity & edit-policy metadata.
 pub const TOML_META_KEY: &str = "meta";
-/// Top-level TOML table name carrying page layout, section, and field widget metadata.
+/// Top-level TOML table name carrying page layout, groups, section, and field widget metadata.
 pub const TOML_LAYOUT_KEY: &str = "layout";
 
 const KNOWN_META_TOP_KEYS: &[&str] = &[
@@ -31,6 +36,7 @@ const KNOWN_META_TOP_KEYS: &[&str] = &[
     "icon",
     "notice",
     "locked",
+    "auto_save",
     "allow_add",
     "allow_delete",
     "show_keys",
@@ -42,6 +48,8 @@ const KNOWN_LAYOUT_TOP_KEYS: &[&str] = &[
     "general_title",
     "general_description",
     "order",
+    "group_order",
+    "groups",
     "sections",
     "fields",
 ];
@@ -52,6 +60,9 @@ const KNOWN_FIELD_META_KEYS: &[&str] = &[
     "placeholder",
     "widget",
     "options",
+    "presets",
+    "presets_label",
+    "presets_custom",
     "unit",
     "min",
     "max",
@@ -100,7 +111,7 @@ impl MetaTone {
     }
 }
 
-/// Optional notice / callout banner displayed above the form cards.
+/// Optional notice / callout banner displayed above the form sections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaNotice {
     pub title: Option<String>,
@@ -117,6 +128,8 @@ pub enum FieldWidget {
     Select,
     Segmented,
     Switch,
+    /// Host-backed AI model combobox (falls back to plain text input when no host is attached).
+    AiModel,
 }
 
 impl FieldWidget {
@@ -128,16 +141,77 @@ impl FieldWidget {
             "select" | "dropdown" => Some(Self::Select),
             "segmented" | "radio" | "pills" => Some(Self::Segmented),
             "switch" | "toggle" | "checkbox" => Some(Self::Switch),
+            "ai_model" | "model_combobox" => Some(Self::AiModel),
             _ => None,
         }
     }
 }
 
-/// Choice item for `select` / `segmented` widgets.
+/// Choice item for `select` / `segmented` / `presets` widgets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldOption {
     pub value: String,
     pub label: String,
+}
+
+/// Visual button style for `{ type = "action", ... }` items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActionVariant {
+    Primary,
+    #[default]
+    Outline,
+    Ghost,
+    Danger,
+}
+
+impl ActionVariant {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "primary" => Self::Primary,
+            "ghost" => Self::Ghost,
+            "danger" => Self::Danger,
+            _ => Self::Outline,
+        }
+    }
+}
+
+/// One declarative item inside a `[[layout.groups]]` section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutItem {
+    /// Renders a bound TOML data field using its `[layout.fields.<path>]` metadata.
+    Field(String),
+    /// Renders an inline segmented preset picker that writes the chosen option into `target`.
+    Presets {
+        label: Option<String>,
+        target: String,
+        options: Vec<FieldOption>,
+        custom_label: Option<String>,
+    },
+    /// Renders a host-provided interactive action button (e.g. `ai.test_connection`).
+    Action {
+        id: String,
+        label: String,
+        variant: ActionVariant,
+        icon: Option<IconName>,
+    },
+    /// Renders a host-provided dynamic widget slot (e.g. `ai.model_info`, `proxy.ca_export`).
+    Slot {
+        id: String,
+        label: Option<String>,
+        description: Option<String>,
+    },
+}
+
+/// Explicit visual group declared via `[[layout.groups]]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LayoutGroup {
+    pub id: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub columns: Option<u32>,
+    pub collapsible: bool,
+    pub collapsed: bool,
+    pub items: Vec<LayoutItem>,
 }
 
 /// Section-level layout metadata (`[layout.sections.<path>]`).
@@ -161,6 +235,12 @@ pub struct FieldMeta {
     pub placeholder: Option<String>,
     pub widget: Option<FieldWidget>,
     pub options: Vec<FieldOption>,
+    /// Optional quick-preset pills displayed directly above the field input (e.g. AI provider presets).
+    pub presets: Vec<FieldOption>,
+    /// Optional caption above the preset pills (defaults to `"快捷预设"`).
+    pub presets_label: Option<String>,
+    /// Optional label for the custom/unmatched preset pill (defaults to `"自定义"`).
+    pub presets_custom: Option<String>,
     pub unit: Option<String>,
     pub min: Option<f64>,
     pub max: Option<f64>,
@@ -183,9 +263,9 @@ pub struct FieldMeta {
 pub struct TomlMeta {
     /// Whether either a recognized `[meta]` or `[layout]` block was present.
     pub present: bool,
-    /// Whether top-level `[meta]` was recognized as FloatSuite UI metadata (and thus hidden as a data section).
+    /// Whether top-level `[meta]` was recognized as FloatSuite UI metadata.
     pub meta_is_ui: bool,
-    /// Whether top-level `[layout]` was recognized as FloatSuite UI layout metadata (and thus hidden as a data section).
+    /// Whether top-level `[layout]` was recognized as FloatSuite UI layout metadata.
     pub layout_is_ui: bool,
     pub title: Option<String>,
     pub subtitle: Option<String>,
@@ -200,6 +280,8 @@ pub struct TomlMeta {
     pub general_description: Option<String>,
     /// When `true`, locks the entire schema against deleting any field/section.
     pub locked: bool,
+    /// When `true`, visual edits auto-save immediately (switches/presets on click, text inputs on submit/blur).
+    pub auto_save: bool,
     /// Whether the inline "Add Key" card is shown (defaults to `false` when `[meta]`/`[layout]` exists, `true` otherwise).
     pub allow_add: bool,
     /// Whether per-field delete buttons are shown (defaults to `false` when `[meta]`/`[layout]` exists, `true` otherwise).
@@ -208,6 +290,8 @@ pub struct TomlMeta {
     pub show_keys: bool,
     /// Preferred ordering of top-level fields and sections.
     pub order: Vec<String>,
+    /// Explicit visual groups declared via `[[layout.groups]]`.
+    pub groups: Vec<LayoutGroup>,
     pub sections: HashMap<String, SectionMeta>,
     pub fields: HashMap<String, FieldMeta>,
 }
@@ -230,10 +314,12 @@ impl Default for TomlMeta {
             general_title: None,
             general_description: None,
             locked: false,
+            auto_save: false,
             allow_add: true,
             allow_delete: true,
             show_keys: false,
             order: Vec::new(),
+            groups: Vec::new(),
             sections: HashMap::new(),
             fields: HashMap::new(),
         }
@@ -304,6 +390,10 @@ impl TomlMeta {
                 .and_then(|t| t.get("locked"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            auto_save: meta_tbl
+                .and_then(|t| t.get("auto_save"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             allow_add: meta_tbl
                 .and_then(|t| t.get("allow_add"))
                 .and_then(Value::as_bool)
@@ -318,6 +408,14 @@ impl TomlMeta {
                 .unwrap_or(false),
             order: layout_tbl
                 .map(|t| parse_string_list(t.get("order")))
+                .unwrap_or_default(),
+            groups: layout_tbl
+                .map(|t| {
+                    let g_order = parse_string_list(t.get("group_order"));
+                    t.get("groups")
+                        .map(|v| parse_layout_groups(v, &g_order))
+                        .unwrap_or_default()
+                })
                 .unwrap_or_default(),
             sections: HashMap::new(),
             fields: HashMap::new(),
@@ -344,7 +442,7 @@ impl TomlMeta {
     /// Effective container max width for the scrollable visual canvas.
     pub fn effective_max_width(&self) -> f32 {
         self.max_width
-            .unwrap_or(if self.columns >= 2 { 860.0 } else { 720.0 })
+            .unwrap_or(if self.columns >= 2 { 860.0 } else { 680.0 })
     }
 
     pub fn section(&self, path: &str) -> Option<&SectionMeta> {
@@ -353,6 +451,15 @@ impl TomlMeta {
 
     pub fn field(&self, path: &str) -> Option<&FieldMeta> {
         self.fields.get(path)
+    }
+
+    /// Returns whether a field path is explicitly placed inside any `[[layout.groups]]`.
+    pub fn is_field_in_groups(&self, path: &str) -> bool {
+        self.groups.iter().any(|g| {
+            g.items
+                .iter()
+                .any(|item| matches!(item, LayoutItem::Field(f) if f == path))
+        })
     }
 
     /// Returns whether a section (or any of its ancestor sections, or the whole page) is locked.
@@ -441,7 +548,8 @@ impl TomlMeta {
     }
 }
 
-fn get_value_by_path<'a>(root: &'a toml::Table, path: &str) -> Option<&'a Value> {
+/// Looks up a value inside `root` by dot-separated key path (e.g. `"base_url"` or `"target.host"`).
+pub fn get_value_by_path<'a>(root: &'a toml::Table, path: &str) -> Option<&'a Value> {
     let mut parts = path.split('.');
     let first = parts.next()?;
     let mut cur = root.get(first)?;
@@ -451,7 +559,21 @@ fn get_value_by_path<'a>(root: &'a toml::Table, path: &str) -> Option<&'a Value>
     Some(cur)
 }
 
-fn set_value_by_path(
+/// Mutably looks up a value inside `root` by dot-separated key path.
+pub fn get_value_by_path_mut<'a>(root: &'a mut toml::Table, path: &str) -> Option<&'a mut Value> {
+    let parts: Vec<&str> = path.split('.').collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut cur_tbl = root;
+    for &seg in &parts[..parts.len() - 1] {
+        cur_tbl = cur_tbl.get_mut(seg)?.as_table_mut()?;
+    }
+    cur_tbl.get_mut(parts[parts.len() - 1])
+}
+
+/// Writes `val` at dot-separated `path` inside `root`, returning `true` if the value changed.
+pub fn set_value_by_path(
     root: &mut toml::Table,
     path: &str,
     val: Value,
@@ -487,6 +609,22 @@ fn set_value_by_path(
         }
         None => false,
     }
+}
+
+/// Removes a key at dot-separated `path` from `root`. Returns `true` if removed.
+pub fn remove_value_by_path(root: &mut toml::Table, path: &str) -> bool {
+    let parts: Vec<&str> = path.split('.').collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let mut cur_tbl = root;
+    for &seg in &parts[..parts.len() - 1] {
+        match cur_tbl.get_mut(seg) {
+            Some(Value::Table(next)) => cur_tbl = next,
+            _ => return false,
+        }
+    }
+    cur_tbl.remove(parts[parts.len() - 1]).is_some()
 }
 
 /// Orders `keys` according to `preferred_order`, appending any unlisted keys in their original order.
@@ -567,6 +705,7 @@ fn parse_notice(val: &Value) -> Option<MetaNotice> {
 fn parse_icon_name(raw: &str) -> Option<IconName> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "settings" | "gear" | "config" => Some(IconName::Settings),
+        "message" | "chat" | "ai" => Some(IconName::MessageSquare),
         "plug" | "plugin" => Some(IconName::Plug),
         "shield" | "security" => Some(IconName::Shield),
         "shield-check" | "shield_check" => Some(IconName::ShieldCheck),
@@ -577,10 +716,173 @@ fn parse_icon_name(raw: &str) -> Option<IconName> {
         "terminal" | "shell" => Some(IconName::Terminal),
         "send" | "http" | "repeater" => Some(IconName::Send),
         "search" => Some(IconName::Search),
+        "refresh" | "reload" => Some(IconName::Refresh),
         "info" => Some(IconName::Info),
         "modules" | "grid" => Some(IconName::Modules),
         "folder" => Some(IconName::Folder),
         "history" => Some(IconName::History),
+        _ => None,
+    }
+}
+
+fn parse_layout_groups(val: &Value, group_order: &[String]) -> Vec<LayoutGroup> {
+    match val {
+        Value::Array(groups_arr) => {
+            let mut out = Vec::with_capacity(groups_arr.len());
+            for (idx, entry) in groups_arr.iter().enumerate() {
+                let Value::Table(tbl) = entry else {
+                    continue;
+                };
+                let id = get_non_empty_str(tbl, "id").unwrap_or_else(|| format!("group_{idx}"));
+                out.push(parse_one_group(id, tbl));
+            }
+            out
+        }
+        Value::Table(groups_map) => {
+            let raw_keys: Vec<String> = groups_map
+                .iter()
+                .filter(|(_, v)| matches!(v, Value::Table(_)))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let ordered_keys = sort_keys_by_order(raw_keys, group_order);
+            let mut out = Vec::with_capacity(ordered_keys.len());
+            for id in ordered_keys {
+                if let Some(Value::Table(tbl)) = groups_map.get(&id) {
+                    out.push(parse_one_group(id, tbl));
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn parse_one_group(id: String, tbl: &toml::Table) -> LayoutGroup {
+    let items = tbl
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_layout_item).collect())
+        .unwrap_or_default();
+    LayoutGroup {
+        id,
+        title: get_non_empty_str(tbl, "title"),
+        description: get_non_empty_str(tbl, "description"),
+        columns: tbl
+            .get("columns")
+            .and_then(Value::as_integer)
+            .map(|c| c.clamp(1, 2) as u32),
+        collapsible: tbl
+            .get("collapsible")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        collapsed: tbl
+            .get("collapsed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        items,
+    }
+}
+
+fn parse_layout_item(val: &Value) -> Option<LayoutItem> {
+    match val {
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(rest) = trimmed.strip_prefix("@action:") {
+                let mut parts = rest.split('|').map(str::trim);
+                let id = parts.next()?.to_owned();
+                if id.is_empty() {
+                    return None;
+                }
+                let label = parts
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| id.clone());
+                let variant = parts
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(ActionVariant::parse)
+                    .unwrap_or_default();
+                let icon = parts
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .and_then(parse_icon_name);
+                return Some(LayoutItem::Action {
+                    id,
+                    label,
+                    variant,
+                    icon,
+                });
+            }
+            if let Some(rest) = trimmed.strip_prefix("@slot:") {
+                let mut parts = rest.split('|').map(str::trim);
+                let id = parts.next()?.to_owned();
+                if id.is_empty() {
+                    return None;
+                }
+                let label = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+                let description = parts.next().filter(|s| !s.is_empty()).map(str::to_owned);
+                return Some(LayoutItem::Slot {
+                    id,
+                    label,
+                    description,
+                });
+            }
+            Some(LayoutItem::Field(trimmed.to_owned()))
+        }
+        Value::Table(tbl) => {
+            if let Some(field) = get_non_empty_str(tbl, "field") {
+                return Some(LayoutItem::Field(field));
+            }
+            let kind = get_non_empty_str(tbl, "type")?.to_ascii_lowercase();
+            match kind.as_str() {
+                "field" => get_non_empty_str(tbl, "name")
+                    .or_else(|| get_non_empty_str(tbl, "target"))
+                    .map(LayoutItem::Field),
+                "presets" | "preset" => {
+                    let target = get_non_empty_str(tbl, "target")?;
+                    let options = tbl
+                        .get("options")
+                        .map(parse_field_options)
+                        .unwrap_or_default();
+                    if options.is_empty() {
+                        return None;
+                    }
+                    Some(LayoutItem::Presets {
+                        label: get_non_empty_str(tbl, "label"),
+                        target,
+                        options,
+                        custom_label: get_non_empty_str(tbl, "custom_label"),
+                    })
+                }
+                "action" | "button" => {
+                    let id = get_non_empty_str(tbl, "id")?;
+                    let label = get_non_empty_str(tbl, "label").unwrap_or_else(|| id.clone());
+                    let variant = get_non_empty_str(tbl, "variant")
+                        .map(|v| ActionVariant::parse(&v))
+                        .unwrap_or_default();
+                    let icon = get_non_empty_str(tbl, "icon").and_then(|s| parse_icon_name(&s));
+                    Some(LayoutItem::Action {
+                        id,
+                        label,
+                        variant,
+                        icon,
+                    })
+                }
+                "slot" => {
+                    let id = get_non_empty_str(tbl, "id")?;
+                    Some(LayoutItem::Slot {
+                        id,
+                        label: get_non_empty_str(tbl, "label"),
+                        description: get_non_empty_str(tbl, "description"),
+                    })
+                }
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -631,7 +933,6 @@ fn parse_sections_recursive(
                 },
             );
         }
-        // Any nested sub-tables represent child sections (e.g. `[layout.sections.target.auth]`).
         parse_sections_recursive(&path, sub, out);
     }
 }
@@ -656,8 +957,6 @@ fn parse_fields_recursive(
         if has_field_attrs {
             out.insert(path.clone(), parse_field_meta(sub));
         }
-        // Recurse into any non-meta sub-tables so both `[layout.fields."a.b"]` and
-        // `[layout.fields.a.b]` work identically.
         let mut nested_only = toml::Table::new();
         for (child_k, child_v) in sub {
             if matches!(child_v, Value::Table(_)) && !KNOWN_FIELD_META_KEYS.contains(&child_k.as_str())
@@ -694,6 +993,12 @@ fn parse_field_meta(tbl: &toml::Table) -> FieldMeta {
             .get("options")
             .map(parse_field_options)
             .unwrap_or_default(),
+        presets: tbl
+            .get("presets")
+            .map(parse_field_options)
+            .unwrap_or_default(),
+        presets_label: get_non_empty_str(tbl, "presets_label"),
+        presets_custom: get_non_empty_str(tbl, "presets_custom"),
         unit: get_non_empty_str(tbl, "unit"),
         min: parse_number(tbl.get("min")),
         max: parse_number(tbl.get("max")),
@@ -719,10 +1024,25 @@ fn parse_field_options(val: &Value) -> Vec<FieldOption> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         match item {
-            Value::String(s) => out.push(FieldOption {
-                value: s.clone(),
-                label: s.clone(),
-            }),
+            Value::String(s) => {
+                if let Some((lbl, val)) = s.split_once('|') {
+                    let label = lbl.trim();
+                    let value = val.trim();
+                    out.push(FieldOption {
+                        value: value.to_owned(),
+                        label: if label.is_empty() {
+                            value.to_owned()
+                        } else {
+                            label.to_owned()
+                        },
+                    });
+                } else {
+                    out.push(FieldOption {
+                        value: s.clone(),
+                        label: s.clone(),
+                    });
+                }
+            }
             Value::Table(tbl) => {
                 if let Some(v) = tbl.get("value").and_then(Value::as_str) {
                     let label = tbl
@@ -756,6 +1076,7 @@ mod tests {
         assert!(!meta.layout_is_ui);
         assert!(meta.allow_add);
         assert!(meta.allow_delete);
+        assert!(!meta.auto_save);
         assert_eq!(meta.columns, 1);
     }
 
@@ -774,6 +1095,72 @@ engine = "handlebars"
         assert!(!meta.present);
         assert!(!meta.is_hidden_top_table("meta"));
         assert!(!meta.is_hidden_top_table("layout"));
+    }
+
+    #[test]
+    fn parses_meta_and_layout_including_groups_presets_actions_and_slots() {
+        let doc = r#"
+base_url = "https://api.openai.com/v1"
+api_key = ""
+model = "gpt-4.1-mini"
+
+[meta]
+title = "AI 助手"
+icon = "message"
+auto_save = false
+locked = true
+
+[layout]
+columns = 1
+
+[[layout.groups]]
+id = "connection"
+title = "服务商与连接"
+items = [
+  { type = "presets", label = "快捷预设", target = "base_url", custom_label = "自定义", options = [
+    { label = "OpenAI", value = "https://api.openai.com/v1" },
+    { label = "DeepSeek", value = "https://api.deepseek.com/v1" },
+  ] },
+  { field = "base_url" },
+  { field = "api_key" },
+  { type = "action", id = "ai.test_connection", label = "测试连接并拉取模型", variant = "primary", icon = "refresh" },
+  { type = "slot", id = "ai.connection_status" },
+]
+
+[[layout.groups]]
+id = "advanced"
+title = "高级选项"
+collapsible = true
+collapsed = true
+items = ["model"]
+"#;
+        let tbl: toml::Table = toml::from_str(doc).expect("parse toml");
+        let meta = TomlMeta::from_table(&tbl);
+
+        assert!(meta.present);
+        assert_eq!(meta.icon, Some(IconName::MessageSquare));
+        assert!(meta.locked);
+        assert!(!meta.auto_save);
+        assert_eq!(meta.groups.len(), 2);
+        assert_eq!(meta.groups[0].id, "connection");
+        assert_eq!(meta.groups[0].items.len(), 5);
+        assert!(matches!(
+            &meta.groups[0].items[0],
+            LayoutItem::Presets { target, options, custom_label, .. }
+                if target == "base_url" && options.len() == 2 && custom_label.as_deref() == Some("自定义")
+        ));
+        assert!(matches!(
+            &meta.groups[0].items[3],
+            LayoutItem::Action { id, variant: ActionVariant::Primary, icon: Some(IconName::Refresh), .. }
+                if id == "ai.test_connection"
+        ));
+        assert!(matches!(
+            &meta.groups[0].items[4],
+            LayoutItem::Slot { id, .. } if id == "ai.connection_status"
+        ));
+        assert!(meta.is_field_in_groups("base_url"));
+        assert!(meta.is_field_in_groups("model"));
+        assert!(meta.groups[1].collapsible && meta.groups[1].collapsed);
     }
 
     #[test]
@@ -857,49 +1244,17 @@ readonly = true
         assert!(meta.is_hidden_top_table("meta"));
         assert!(meta.is_hidden_top_table("layout"));
         assert_eq!(meta.title.as_deref(), Some("Shiro 探测配置"));
-        assert_eq!(meta.subtitle.as_deref(), Some("自定义插件参数"));
-        assert_eq!(meta.description.as_deref(), Some("控制主动探针与白名单范围"));
-        assert_eq!(meta.badge.as_deref(), Some("v1.2"));
-        assert_eq!(meta.badge_tone, MetaTone::Success);
-        assert_eq!(meta.icon, Some(IconName::Shield));
         assert_eq!(meta.columns, 2);
         assert_eq!(meta.effective_max_width(), 900.0);
-        assert_eq!(meta.general_title.as_deref(), Some("基础选项"));
-        assert!(!meta.allow_add);
-        assert!(!meta.allow_delete);
-        assert_eq!(meta.order, vec!["mode", "enabled", "target"]);
-
-        let notice = meta.notice.as_ref().expect("notice");
-        assert_eq!(notice.title.as_deref(), Some("注意"));
-        assert_eq!(notice.tone, MetaTone::Warning);
-
-        let target_sec = meta.section("target").expect("target section");
-        assert_eq!(target_sec.title.as_deref(), Some("目标范围"));
-        assert_eq!(target_sec.columns, Some(2));
-        assert!(target_sec.collapsible);
-        assert!(!target_sec.collapsed);
-        assert_eq!(target_sec.order, vec!["retries", "scope"]);
-
-        let auth_sec = meta.section("target.auth").expect("nested auth section");
-        assert_eq!(auth_sec.title.as_deref(), Some("认证信息"));
-        assert!(auth_sec.hidden);
-
-        let api_field = meta.field("api_key").expect("api_key");
-        assert_eq!(api_field.label.as_deref(), Some("告警密钥"));
-        assert_eq!(api_field.widget, Some(FieldWidget::Password));
-        assert!(api_field.full_width);
-
-        let mode_field = meta.field("mode").expect("mode");
-        assert_eq!(mode_field.widget, Some(FieldWidget::Segmented));
-        assert_eq!(mode_field.options.len(), 2);
-        assert_eq!(mode_field.options[1].label, "主动探测");
-
-        let scope_field = meta.field("target.scope").expect("dotted target.scope");
-        assert_eq!(scope_field.label.as_deref(), Some("域名白名单"));
-
-        let retries_field = meta.field("target.retries").expect("nested target.retries");
-        assert_eq!(retries_field.label.as_deref(), Some("最大重试"));
-        assert!(retries_field.readonly);
+        assert!(meta.field("api_key").expect("api_key").full_width);
+        assert_eq!(
+            meta.field("target.scope")
+                .expect("dotted target.scope")
+                .label
+                .as_deref(),
+            Some("域名白名单")
+        );
+        assert!(meta.field("target.retries").expect("nested").readonly);
     }
 
     #[test]

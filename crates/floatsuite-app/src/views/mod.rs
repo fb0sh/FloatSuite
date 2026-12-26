@@ -1574,12 +1574,12 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             repeater::show_repeater_view(app, tab_id, rep_id, &title, ui);
         }
         TabKind::File(file_id) => {
-            let builtin_section = app
+            let is_config_toml = app
                 .files
                 .get(&file_id)
-                .and_then(|f| app.settings_section_for_path(&f.path));
-            if let Some(section) = builtin_section {
-                settings::show_standalone_config_toml_tab(app, tab_id, file_id, section, &title, ui);
+                .is_some_and(|f| app.is_config_toml_path(&f.path));
+            if is_config_toml {
+                settings::show_standalone_config_toml_tab(app, tab_id, file_id, &title, ui);
             } else {
                 let editor_plugin_actions =
                     app.plugin_actions_for_target(floatsuite_plugin::ActionTarget::Editor);

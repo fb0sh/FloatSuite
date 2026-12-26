@@ -24,19 +24,28 @@ const AI_CONFIG_FILENAME: &str = "ai.toml";
 
 const DEFAULT_PROXY_META_TOML: &str = r#"
 [meta]
-title = "代理与 TLS 配置"
+title = "代理与 TLS"
 subtitle = "保存后自动热重载"
 description = "配置本地代理监听地址、启动拦截策略与上游 TLS 证书校验。"
 icon = "shield"
 locked = true
+auto_save = true
 
 [layout]
 columns = 1
-order = ["listen_addr", "intercept_on_start", "strict_upstream_tls"]
+group_order = ["proxy", "ca"]
+
+[layout.groups.proxy]
+title = "监听与拦截"
+items = ["listen_addr", "intercept_on_start", "strict_upstream_tls"]
+
+[layout.groups.ca]
+title = "根证书"
+items = ["@slot:proxy.ca_export"]
 
 [layout.fields.listen_addr]
-label = "监听地址"
-description = "代理服务器绑定的本地 IP 与端口，例如 127.0.0.1:8080"
+label = "默认监听地址"
+description = "代理服务器绑定的本地 IP 与端口，按回车或失焦后保存"
 placeholder = "127.0.0.1:8080"
 mono = true
 locked = true
@@ -57,19 +66,33 @@ default = false
 
 const DEFAULT_PLUGINS_META_TOML: &str = r#"
 [meta]
-title = "插件启用控制"
+title = "插件控制"
 subtitle = "保存后自动热重载"
-description = "下方列出的插件 ID 将被禁用，不会在 Proxy、History 或右键菜单中执行。"
+description = "启用或禁用已加载的 QuickJS 插件，状态同步至 plugins.toml。"
 icon = "plug"
 locked = true
+auto_save = true
 
 [layout]
 columns = 1
-order = ["disabled"]
+group_order = ["installed", "disabled_raw"]
+
+[layout.groups.installed]
+title = "工作区与全局插件"
+items = [
+  "@action:plugins.reload|重新加载|outline|refresh",
+  "@slot:plugins.list",
+]
+
+[layout.groups.disabled_raw]
+title = "已禁用插件 ID 列表"
+collapsible = true
+collapsed = true
+items = ["disabled"]
 
 [layout.fields.disabled]
 label = "已禁用插件 ID"
-description = "添加要禁用的插件 manifest.id，移除后自动重新启用"
+description = "下方列出的插件 ID 将被禁用，不会在 Proxy、History 或右键菜单中执行"
 placeholder = "输入要禁用的插件 ID..."
 locked = true
 default = []
@@ -79,21 +102,36 @@ const DEFAULT_WORKBENCH_META_TOML: &str = r#"
 [meta]
 title = "工作台与快捷键"
 subtitle = "保存后自动热重载"
-description = "配置全局键位方案与工作区恢复标签页列表。"
+description = "外观主题为即时切换，键位方案同步至 workbench.toml。"
 icon = "settings"
 locked = true
+auto_save = true
 
 [layout]
 columns = 1
-order = ["keymap_preset", "open_tabs"]
+group_order = ["appearance_and_keymap", "shortcuts", "session"]
+
+[layout.groups.appearance_and_keymap]
+title = "外观与键位"
+items = ["@slot:workbench.appearance", "keymap_preset"]
+
+[layout.groups.shortcuts]
+title = "当前键位快捷键速查"
+items = ["@slot:workbench.shortcuts"]
+
+[layout.groups.session]
+title = "恢复标签页"
+collapsible = true
+collapsed = true
+items = ["open_tabs"]
 
 [layout.fields.keymap_preset]
 label = "键位方案"
 description = "切换 VS Code 或 IntelliJ IDEA (Winc) 风格快捷键"
 widget = "segmented"
 options = [
-  { value = "vscode", label = "VS Code" },
-  { value = "idea", label = "IntelliJ IDEA" },
+  "VS Code | vscode",
+  "IntelliJ IDEA | idea",
 ]
 locked = true
 default = "vscode"
@@ -108,20 +146,52 @@ default = []
 
 const DEFAULT_AI_META_TOML: &str = r#"
 [meta]
-title = "AI 助手配置"
+title = "AI 助手"
 subtitle = "OpenAI 兼容接口 · 保存后自动热重载"
-description = "配置对话接口地址、API Key、默认模型、推理档位与模型元数据目录。"
-icon = "settings"
+description = "配置 OpenAI 兼容对话接口、模型能力与推理强度，保存后立即生效。"
+icon = "message"
 locked = true
+auto_save = false
 
 [layout]
 columns = 1
-order = ["base_url", "api_key", "model", "reasoning_effort", "max_tokens", "models_dev_url"]
+group_order = ["connection", "generation", "advanced"]
+
+[layout.groups.connection]
+title = "服务商与连接"
+items = [
+  "base_url",
+  "api_key",
+  "@action:ai.test_connection|测试连接并拉取模型|primary|refresh",
+  "@slot:ai.connection_status",
+]
+
+[layout.groups.generation]
+title = "模型与生成参数"
+items = [
+  "model",
+  "@slot:ai.model_info",
+  "reasoning_effort",
+  "max_tokens",
+]
+
+[layout.groups.advanced]
+title = "高级选项（models.dev 元数据目录）"
+collapsible = true
+collapsed = true
+items = ["models_dev_url"]
 
 [layout.fields.base_url]
-label = "接口地址"
-description = "请求会发往 {base_url}/chat/completions，可指向任意 OpenAI 兼容服务或本地网关"
+label = "接口地址 (Base URL)"
+description = "请求会发往 {base_url}/chat/completions 与 {base_url}/models"
 placeholder = "https://api.openai.com/v1"
+presets_label = "快捷预设"
+presets = [
+  "OpenAI | https://api.openai.com/v1",
+  "DeepSeek | https://api.deepseek.com/v1",
+  "OpenRouter | https://openrouter.ai/api/v1",
+  "Ollama | http://127.0.0.1:11434/v1",
+]
 mono = true
 locked = true
 default = "https://api.openai.com/v1"
@@ -136,35 +206,36 @@ default = ""
 
 [layout.fields.model]
 label = "默认模型"
-description = "例如 gpt-4.1-mini、deepseek-chat 或本地模型 ID"
+description = "可从接口返回的模型列表筛选，或直接输入任意模型 ID"
 placeholder = "gpt-4.1-mini"
+widget = "ai_model"
 mono = true
 locked = true
 default = "gpt-4.1-mini"
 
 [layout.fields.reasoning_effort]
-label = "推理档位"
-description = "留空表示不传，由服务端默认决定"
+label = "推理强度"
+description = "推理模型启用思考深度；不传则由服务端默认决定"
 widget = "segmented"
 options = [
-  { value = "", label = "不传" },
-  { value = "low", label = "低" },
-  { value = "medium", label = "中" },
-  { value = "high", label = "高" },
+  "不传 | ",
+  "低 | low",
+  "中 | medium",
+  "高 | high",
 ]
 locked = true
 default = ""
 
 [layout.fields.max_tokens]
 label = "最大输出 Tokens"
-description = "0 表示不传；选择模型后可按 models.dev 输出上限自动填写"
+description = "0 表示不传；支持 models.dev 的模型会自动按输出上限填充"
 placeholder = "0"
 min = 0
 locked = true
 default = 0
 
 [layout.fields.models_dev_url]
-label = "模型元数据目录"
+label = "models.dev 目录地址"
 description = "用于自动匹配上下文/输出上限与推理档位；留空可关闭 models.dev 查询"
 placeholder = "https://models.dev/api.json"
 mono = true
@@ -1133,13 +1204,34 @@ where
             let has_legacy = raw_tbl.remove("_meta").is_some();
             let has_meta = matches!(raw_tbl.get("meta"), Some(toml::Value::Table(_)));
             let has_layout = matches!(raw_tbl.get("layout"), Some(toml::Value::Table(_)));
-            if (has_legacy || !has_meta || !has_layout)
+            // Also upgrade earlier pre-groups built-in config files once (detected by the exact
+            // old built-in titles without `layout.groups`).
+            let is_pre_groups_builtin = !raw_tbl
+                .get("layout")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|l| l.contains_key("groups"))
+                && raw_tbl
+                    .get("meta")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|m| m.get("title"))
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|t| {
+                        matches!(
+                            t,
+                            "代理与 TLS 配置" | "AI 助手配置" | "插件启用控制" | "工作台与快捷键"
+                        )
+                    });
+            if (has_legacy || !has_meta || !has_layout || is_pre_groups_builtin)
                 && let Ok(mut default_doc) = toml::from_str::<toml::Table>(default_meta_toml)
             {
-                if !has_meta && let Some(v) = default_doc.remove("meta") {
+                if (!has_meta || is_pre_groups_builtin)
+                    && let Some(v) = default_doc.remove("meta")
+                {
                     raw_tbl.insert("meta".to_owned(), v);
                 }
-                if !has_layout && let Some(v) = default_doc.remove("layout") {
+                if (!has_layout || is_pre_groups_builtin)
+                    && let Some(v) = default_doc.remove("layout")
+                {
                     raw_tbl.insert("layout".to_owned(), v);
                 }
                 if let Ok(updated) = toml::to_string_pretty(&raw_tbl) {
@@ -2065,7 +2157,7 @@ mod tests {
         // Customizing `[meta]` title and `[layout]` columns is preserved when saving data fields,
         // and reset restores factory defaults.
         let customized = backfilled
-            .replace("代理与 TLS 配置", "我的定制代理页")
+            .replace("代理与 TLS", "我的定制代理页")
             .replace("columns = 1", "columns = 2");
         fs::write(reopened.proxy_config_path(), customized).expect("write custom meta/layout");
         reopened.config.listen_addr = "127.0.0.1:9292".to_owned();
@@ -2078,7 +2170,7 @@ mod tests {
         reopened.reset_proxy_config_file().expect("reset proxy");
         let after_reset =
             fs::read_to_string(reopened.proxy_config_path()).expect("read after reset");
-        assert!(after_reset.contains("代理与 TLS 配置"));
+        assert!(after_reset.contains("代理与 TLS"));
         assert!(after_reset.contains("columns = 1"));
         assert!(after_reset.contains("listen_addr = \"127.0.0.1:8080\""));
     }

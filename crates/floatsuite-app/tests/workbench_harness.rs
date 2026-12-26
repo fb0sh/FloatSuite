@@ -100,7 +100,7 @@ fn terminal_tab_keeps_focus_and_settings_listen_addr_saves_on_submit() {
     assert!(initial_cfg.contains("127.0.0.1:8080"));
     h.click(Role::Button, "设置");
     h.click(Role::Button, "代理与 TLS");
-    h.click(Role::TextInput, "默认监听地址");
+    h.click(Role::TextInput, "TOML listen_addr");
     h.shortcut(Shortcut::command('a'));
     h.type_text("127.0.0.1:9090");
     let mid_cfg = fs::read_to_string(&config_path).expect("read mid config.toml");
@@ -823,7 +823,7 @@ fn listen_addr_blur_without_change_skips_persisting_config_toml() {
     // Same check in Settings tab.
     h.click(Role::Button, "设置");
     h.click(Role::Button, "代理与 TLS");
-    h.click(Role::TextInput, "默认监听地址");
+    h.click(Role::TextInput, "TOML listen_addr");
     h.key(Key::Enter);
     let after_settings_submit =
         fs::read_to_string(&config_path).expect("read config after settings submit");
@@ -2539,17 +2539,17 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) Clicking `.floatsuite/config/ai.toml` standalone renders the exact same AI Settings view
-    //    embedded inside `.floatsuite/config` (presets, Base URL, masked API Key, Test button, model).
+    // 1) Clicking `.floatsuite/config/ai.toml` standalone renders the exact same TOML-driven AI
+    //    Settings view embedded inside `.floatsuite/config` (presets, Base URL, masked API Key, Test button, model).
     h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
     h.frame();
     h.click(Role::TreeItem, "ai.toml");
     h.frame();
-    assert!(h.find(Role::Label, "AI 助手配置").is_some());
-    assert!(h.find(Role::TextInput, "AI 接口地址").is_some());
-    assert!(h.find(Role::PasswordInput, "AI API Key").is_some());
-    assert!(h.find(Role::Button, "测试 AI 连接").is_some());
-    assert!(h.find(Role::TextInput, "AI 最大输出 Tokens").is_some());
+    assert!(h.find(Role::Label, "AI 助手").is_some());
+    assert!(h.find(Role::TextInput, "TOML base_url").is_some());
+    assert!(h.find(Role::PasswordInput, "TOML api_key").is_some());
+    assert!(h.find(Role::Button, "测试连接并拉取模型").is_some());
+    assert!(h.find(Role::TextInput, "TOML max_tokens").is_some());
     assert!(h.find(Role::Button, "TOML 源码模式").is_some());
 
     // 2) Right-side AI panel opens via the status-bar toggle as a floating card on the right.
@@ -3031,20 +3031,20 @@ fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) `.floatsuite/config/proxy.toml` standalone renders the exact same Proxy Settings view
-    //    as embedded `.floatsuite/config` (instant save & live hot-reload + `可视化 | 源码` toggle).
+    // 1) `.floatsuite/config/proxy.toml` standalone renders the exact same TOML-driven Proxy view
+    //    as embedded `.floatsuite/config` (`auto_save = true` + `可视化 | 源码` toggle).
     h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
     h.frame();
     h.click(Role::TreeItem, "proxy.toml");
-    assert!(h.find(Role::Label, "代理与 TLS 配置").is_some());
-    assert!(h.find(Role::TextInput, "默认监听地址").is_some());
-    assert!(h.find(Role::Switch, "启动时自动开启拦截").is_some());
-    assert!(h.find(Role::Switch, "严格校验上游 TLS 证书").is_some());
+    assert!(h.find(Role::Label, "代理与 TLS").is_some());
+    assert!(h.find(Role::TextInput, "TOML listen_addr").is_some());
+    assert!(h.find(Role::Switch, "TOML intercept_on_start").is_some());
+    assert!(h.find(Role::Switch, "TOML strict_upstream_tls").is_some());
     assert!(h.find(Role::Button, "设置页导出 CA 证书").is_some());
 
     // Toggle switches visually -> persists immediately to proxy.toml while preserving `[meta]` + `[layout]`.
-    h.click(Role::Switch, "启动时自动开启拦截");
-    h.click(Role::Switch, "严格校验上游 TLS 证书");
+    h.click(Role::Switch, "TOML intercept_on_start");
+    h.click(Role::Switch, "TOML strict_upstream_tls");
     h.frame();
     assert!(
         h.app
@@ -3349,16 +3349,15 @@ fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_a
     assert_eq!(h.app.settings_section, SettingsSection::Ai);
 
     // API key is password-masked by default; toggling shows plaintext input.
-    assert!(h.find(Role::PasswordInput, "AI API Key").is_some());
-    h.click(Role::Button, "切换 API Key 显隐");
+    assert!(h.find(Role::PasswordInput, "TOML api_key").is_some());
+    h.click(Role::Button, "切换 api_key 显隐");
     h.frame();
-    assert!(h.find(Role::TextInput, "AI API Key").is_some());
+    assert!(h.find(Role::TextInput, "TOML api_key").is_some());
 
-    // Clicking DeepSeek provider preset ONLY edits the uncommitted draft (must NOT overwrite ai.toml or leak key).
+    // Clicking DeepSeek provider preset (declared in ai.toml `presets`) ONLY edits the uncommitted
+    // document (must NOT overwrite ai.toml or leak key before explicit save/test).
     h.click(Role::RadioButton, "DeepSeek");
     h.frame();
-    assert!(h.app.ai.settings_draft.dirty_connection);
-    assert!(h.app.ai.settings_draft.host_changed_since_save);
     assert_eq!(
         fs::read_to_string(&ai_toml_path).expect("read ai.toml"),
         ai_toml_before_preset,
@@ -3369,8 +3368,8 @@ fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_a
     // Revert restores the mock endpoint draft, then explicit connection test succeeds with 2 models.
     h.click(Role::Button, "撤销 AI 连接修改");
     h.frame();
-    assert!(!h.app.ai.settings_draft.dirty_connection);
-    h.click(Role::Button, "测试 AI 连接");
+    assert!(h.find(Role::Button, "保存 AI 连接配置").is_none());
+    h.click(Role::Button, "测试连接并拉取模型");
     pump_until(&mut h, Duration::from_secs(5), |h| {
         matches!(
             h.app.ai.settings_draft.test_status,
@@ -3391,6 +3390,46 @@ fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_a
     h.shortcut(Shortcut::command(','));
     h.frame();
     assert!(h.find(Role::Button, "跳转到未保存配置标签").is_some());
+
+    // True WYSIWYG proof: removing `presets` from ai.toml removes the preset bar from Settings
+    // (nothing is hardcoded!), and adding `.floatsuite/config/custom.toml` adds it to Settings!
+    let custom_cfg = dir.path().join(".floatsuite/config/custom.toml");
+    fs::write(
+        &custom_cfg,
+        "flag = true\n\n[meta]\ntitle = \"自定义配置\"\n\n[layout.fields.flag]\nlabel = \"自定义开关\"\n",
+    )
+    .expect("write custom.toml");
+    let mut ai_tbl: toml::Table =
+        toml::from_str(&fs::read_to_string(&ai_toml_path).expect("read ai.toml"))
+            .expect("parse ai.toml");
+    if let Some(base_url_meta) = ai_tbl
+        .get_mut("layout")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|l| l.get_mut("fields"))
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|f| f.get_mut("base_url"))
+        .and_then(toml::Value::as_table_mut)
+    {
+        base_url_meta.remove("presets");
+        base_url_meta.remove("presets_label");
+    }
+    fs::write(
+        &ai_toml_path,
+        toml::to_string_pretty(&ai_tbl).expect("serialize stripped ai.toml"),
+    )
+    .expect("write ai.toml without presets");
+    h.app.revert_config_doc_path(&ai_toml_path);
+    h.app.reload_workspace_config().expect("reload config");
+    h.app.sync_open_config_file_tab(&ai_toml_path);
+    h.frame();
+    assert!(
+        h.find(Role::RadioButton, "DeepSeek").is_none(),
+        "deleting presets from ai.toml must remove the preset bar in Settings (no hardcoded presets)"
+    );
+    assert!(
+        h.find(Role::Button, "自定义配置").is_some(),
+        "custom .floatsuite/config/custom.toml must automatically appear in Settings left rail"
+    );
 }
 
 #[test]
@@ -6179,10 +6218,10 @@ export function render() {
     h.click(Role::TreeItem, "proxy.toml");
     h.frame();
     assert!(
-        h.find(Role::Label, "代理与 TLS 配置").is_some(),
-        "built-in proxy.toml should render the same Proxy Settings visual page with its [meta] title"
+        h.find(Role::Label, "代理与 TLS").is_some(),
+        "built-in proxy.toml should render the same TOML-driven Proxy Settings visual page"
     );
-    assert!(h.find(Role::TextInput, "默认监听地址").is_some());
+    assert!(h.find(Role::TextInput, "TOML listen_addr").is_some());
     assert!(h.find(Role::Button, "设置页导出 CA 证书").is_some());
     assert!(h.find(Role::Button, "TOML 源码模式").is_some());
 
