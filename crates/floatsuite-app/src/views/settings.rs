@@ -6,8 +6,7 @@ use cpui::{Color, FileDialog, IconName, Ui};
 use crate::actions::{Cmd, KeymapPreset, build_keymap_for, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
 use crate::state::{
-    AiConnectionTestStatus, CaExportFormat, FloatSuiteApp, SettingsSection, ThemeMode,
-    TomlEditMode, build_theme,
+    AiConnectionTestStatus, CaExportFormat, FloatSuiteApp, SettingsSection, ThemeMode, build_theme,
 };
 use crate::views::ai_sidebar::{format_token_count, reasoning_label};
 use crate::views::{active_tab_bg, show_quiet_empty, with_chrome_icons};
@@ -240,14 +239,7 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
     }
     if let Some(path) = open_source_toml {
-        app.open_file_tab(path.clone());
-        if let Some(tid) = app.active_tab_id
-            && let Some(tab) = app.tabs.iter().find(|tb| tb.id == tid)
-            && let crate::state::TabKind::File(fid) = tab.kind
-            && let Some(file) = app.files.get_mut(&fid)
-        {
-            file.toml_mode = TomlEditMode::Source;
-        }
+        app.open_file_tab(path);
     }
     if let Some(tid) = jump_dirty_tab {
         app.active_tab_id = Some(tid);

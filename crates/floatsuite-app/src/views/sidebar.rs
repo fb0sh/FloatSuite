@@ -11,7 +11,10 @@ use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
-use crate::state::{CaExportFormat, FloatSuiteApp, SidebarModal, SidebarMode, TabKind};
+use crate::state::{
+    CaExportFormat, FloatSuiteApp, RenderableDirKind, SidebarModal, SidebarMode, TabKind,
+    resolve_renderable_dir,
+};
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::{
     CARD_RADIUS, TopBarChrome, card_border, card_shadow, path_name_cow, sidebar_bg,
@@ -77,6 +80,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let ws_root = app.workspace.as_ref().map(|ws| ws.root.clone());
     let ws_floatsuite_dir = app.workspace.as_ref().map(|ws| ws.floatsuite_dir());
     let ws_config_dir = app.workspace.as_ref().map(|ws| ws.config_dir());
+    let ws_plugins_dir = app.workspace.as_ref().map(|ws| ws.plugins_dir());
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
     let ws_data_db = app.workspace.as_ref().map(|ws| ws.data_db_path());
     let has_clipboard = app.file_clipboard.is_some();
@@ -96,8 +100,12 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         let icon = if dragged.len() > 1 {
             IconName::Files
         } else if first.is_dir() {
-            if is_package_dir(first) {
-                package_dir_icon(first)
+            if let Some(kind) = resolve_renderable_dir(
+                first,
+                ws_config_dir.as_deref(),
+                ws_plugins_dir.as_deref(),
+            ) {
+                renderable_dir_icon(kind)
             } else {
                 IconName::Folder
             }
@@ -417,6 +425,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             ws_root: ws_root.as_deref(),
                             floatsuite_dir: ws_floatsuite_dir.as_deref(),
                             config_dir: ws_config_dir.as_deref(),
+                            plugins_dir: ws_plugins_dir.as_deref(),
                             history_db: ws_history_db.as_deref(),
                             data_db: ws_data_db.as_deref(),
                             has_clipboard,
@@ -814,24 +823,26 @@ fn show_sidebar_dialogs(
     }
 }
 
-/// Designated directory suffixes treated as self-contained packages/bundles in the sidebar.
-/// Clicking the row selects & opens the package without expanding; only clicking the leading
-/// disclosure chevron arrow (or Left/Right keys) expands/collapses it.
-/// All other directories keep standard click-to-expand folder behavior.
-fn is_package_dir(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("plugin"))
+fn renderable_dir_icon(kind: RenderableDirKind) -> IconName {
+    match kind {
+        RenderableDirKind::Config => IconName::Settings,
+        RenderableDirKind::PluginsRoot | RenderableDirKind::PluginBundle => IconName::Plug,
+    }
 }
 
-fn package_dir_icon(_path: &Path) -> IconName {
-    IconName::Plug
+fn renderable_dir_open_label(kind: RenderableDirKind) -> &'static str {
+    match kind {
+        RenderableDirKind::Config => "打开设置",
+        RenderableDirKind::PluginsRoot => "打开插件管理",
+        RenderableDirKind::PluginBundle => "打开插件页面",
+    }
 }
 
 struct TreeRenderCtx<'a> {
     ws_root: Option<&'a Path>,
     floatsuite_dir: Option<&'a Path>,
     config_dir: Option<&'a Path>,
+    plugins_dir: Option<&'a Path>,
     history_db: Option<&'a Path>,
     data_db: Option<&'a Path>,
     has_clipboard: bool,
@@ -842,6 +853,10 @@ struct TreeRenderCtx<'a> {
 }
 
 impl TreeRenderCtx<'_> {
+    fn renderable_kind(&self, path: &Path) -> Option<RenderableDirKind> {
+        resolve_renderable_dir(path, self.config_dir, self.plugins_dir)
+    }
+
     fn is_protected(&self, path: &Path) -> bool {
         self.ws_root == Some(path)
             || self.floatsuite_dir == Some(path)
@@ -883,13 +898,11 @@ fn render_tree_nodes(
         let protected = ctx.is_protected(&path);
         if node.is_dir {
             let dir_path = path.clone();
-            let is_pkg = is_package_dir(&dir_path);
+            let renderable_kind = ctx.renderable_kind(&dir_path);
             let was_expanded = ctx.expanded_paths.contains(&dir_path);
-            let icon = if is_pkg {
-                package_dir_icon(&dir_path)
-            } else {
-                IconName::Folder
-            };
+            let icon = renderable_kind
+                .map(renderable_dir_icon)
+                .unwrap_or(IconName::Folder);
             let resp = tree
                 .item(path.clone(), format_args!("{}", node.name))
                 .icon(icon)
@@ -898,10 +911,10 @@ fn render_tree_nodes(
                 });
             let ui = tree.ui();
             let mods = ui.input().shift || ui.input().command;
-            if is_pkg {
+            if renderable_kind.is_some() {
                 // Undo any pending double-click/Enter auto-toggle scheduled by cpui::Tree on the
                 // previous frame so ONLY the leading chevron arrow (or Left/Right) expands a
-                // package directory.
+                // renderable directory (`.floatsuite/config`, `.floatsuite/plugins`, `*.plugin/`).
                 let mut restore_target: Option<bool> = None;
                 ui.local_mut(
                     ("pkg_expand_lock", dir_path.clone()),
@@ -920,7 +933,7 @@ fn render_tree_nodes(
                         |slot| *slot = Some(was_expanded),
                     );
                 }
-                // Clicking a package dir row selects & opens it directly without expanding.
+                // Clicking a renderable dir row selects & opens its rendered view without expanding.
                 if (resp.clicked() && !mods) || resp.submitted() {
                     *action = Some(SidebarAction::OpenPath(dir_path.clone()));
                 }
@@ -947,7 +960,7 @@ fn render_tree_nodes(
                     });
                 }
             }
-            render_dir_context_menu(ui, &resp, &dir_path, protected, ctx, action);
+            render_dir_context_menu(ui, &resp, &dir_path, protected, renderable_kind, ctx, action);
         } else {
             let icon = icon_for_file(&path, ctx.history_db);
             let resp = tree
@@ -976,6 +989,7 @@ fn render_dir_context_menu(
     resp: &cpui::Response,
     dir_path: &Path,
     protected: bool,
+    renderable_kind: Option<RenderableDirKind>,
     ctx: &TreeRenderCtx<'_>,
     action: &mut Option<SidebarAction>,
 ) {
@@ -986,6 +1000,16 @@ fn render_dir_context_menu(
     let rel_text = ctx.relative_display(dir_path);
 
     ui.context_menu(resp).children(|ui| {
+        if let Some(kind) = renderable_kind {
+            if ui
+                .menu_item(renderable_dir_open_label(kind))
+                .icon(renderable_dir_icon(kind))
+                .clicked()
+            {
+                *action = Some(SidebarAction::OpenPath(dir_buf.clone()));
+            }
+            ui.menu_separator();
+        }
         if ui
             .menu_item("新建 Repeater (.http)")
             .icon(IconName::Send)

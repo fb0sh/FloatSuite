@@ -1044,10 +1044,12 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_f
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // `.floatsuite`, `.floatsuite/config`, and `.floatsuite/repeater` are expanded by default at the top of the sidebar.
+    // `.floatsuite` and `.floatsuite/repeater` are expanded by default at the top of the sidebar;
+    // renderable directories (`config`, `plugins`) start collapsed until their chevron is clicked.
     assert!(h.find(Role::TreeItem, ".floatsuite").is_some());
     assert!(h.find(Role::TreeItem, "config").is_some());
-    assert!(h.find(Role::TreeItem, "proxy.toml").is_some());
+    assert!(h.find(Role::TreeItem, "plugins").is_some());
+    assert!(h.find(Role::TreeItem, "proxy.toml").is_none());
     assert!(h.find(Role::TreeItem, "repeater").is_some());
     assert!(h.find(Role::TreeItem, "history.flow").is_some());
     // Project files appear below the horizontal divider, with zero top-level `repeater/` pollution.
@@ -1374,11 +1376,13 @@ fn capture_visual_screenshots() {
     h.frame();
     save_harness_png(&h, &out_dir.join("proxy_stream_light.png"));
 
-    h.click(Role::TreeItem, "proxy.toml");
+    h.click(Role::TreeItem, "config");
     h.frame();
     save_harness_png(&h, &out_dir.join("toml_visual_light.png"));
 
-    h.click(Role::Button, "TOML 源码模式");
+    h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
+    h.frame();
+    h.click(Role::TreeItem, "proxy.toml");
     h.frame();
     // Place caret on line 2 so current-line highlight + active gutter number + Ln:Col are visible
     h.click(Role::MultilineTextInput, "文件内容 proxy.toml");
@@ -2000,15 +2004,15 @@ fn sidebar_single_click_expands_folder_shift_multi_select_and_config_hot_reload(
     );
 
     // 1) Clicking `.floatsuite` folder row body collapses it; clicking again expands it.
-    assert!(h.find(Role::TreeItem, "proxy.toml").is_some());
+    assert!(h.find(Role::TreeItem, "config").is_some());
     h.click(Role::TreeItem, ".floatsuite");
     assert!(
-        h.find(Role::TreeItem, "proxy.toml").is_none(),
+        h.find(Role::TreeItem, "config").is_none(),
         "single-clicking folder row body must collapse it"
     );
     h.click(Role::TreeItem, ".floatsuite");
     assert!(
-        h.find(Role::TreeItem, "proxy.toml").is_some(),
+        h.find(Role::TreeItem, "config").is_some(),
         "single-clicking collapsed folder row body must expand it"
     );
 
@@ -2078,9 +2082,10 @@ fn sidebar_single_click_expands_folder_shift_multi_select_and_config_hot_reload(
     assert_eq!(h.app.history.rows.len(), 1);
     assert_eq!(h.app.history.rows[0].path, "/one");
 
-    // 4) In-app edit & save of `.floatsuite/config/proxy.toml` (in Source mode) hot-reloads proxy settings live.
+    // 4) In-app edit & save of `.floatsuite/config/proxy.toml` (opens directly in plain source editor) hot-reloads proxy settings live.
+    h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
+    h.frame();
     h.click(Role::TreeItem, "proxy.toml");
-    h.click(Role::Button, "TOML 源码模式");
     assert!(h.find(Role::MultilineTextInput, "文件内容 proxy.toml").is_some());
     replace_multiline_text(
         &mut h,
@@ -2533,17 +2538,18 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) ai.toml opens in the visual TOML editor with dedicated AI fields (api_key masked by default,
-    //    and no stray generic "Add Key" bar on built-in config files).
+    // 1) Clicking `.floatsuite/config` opens the unified Settings tab (AI visual config),
+    //    while expanding `config` and clicking `ai.toml` opens plain syntax-highlighted TOML source.
+    h.click(Role::TreeItem, "config");
+    h.frame();
+    assert!(h.find(Role::TextInput, "AI 接口地址").is_some());
+    assert!(h.find(Role::PasswordInput, "AI API Key").is_some());
+    h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
+    h.frame();
     h.click(Role::TreeItem, "ai.toml");
     h.frame();
-    assert!(h.find(Role::TextInput, "TOML base_url").is_some());
-    assert!(h.find(Role::TextInput, "TOML model").is_some());
-    assert!(h.find(Role::PasswordInput, "TOML api_key").is_some());
-    assert!(h.find(Role::TextInput, "TOML max_tokens").is_some());
-    assert!(h.find(Role::TextInput, "TOML reasoning_effort").is_some());
-    assert!(h.find(Role::TextInput, "TOML models_dev_url").is_some());
-    assert!(h.find(Role::TextInput, "新增 TOML 键名").is_none());
+    assert!(h.find(Role::MultilineTextInput, "文件内容 ai.toml").is_some());
+    assert!(h.find(Role::Button, "TOML 可视化模式").is_none());
 
     // 2) Right-side AI panel opens via the status-bar toggle as a floating card on the right.
     h.click(Role::Button, "切换 AI 面板");
@@ -3024,16 +3030,33 @@ fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) `.floatsuite/config/proxy.toml` opens in Visual mode by default.
+    // 1) `.floatsuite/config` opens unified Settings; expanding `config` and clicking `proxy.toml`
+    //    opens plain TOML source directly (no Visual/Source toggle) and Save hot-reloads proxy state.
+    h.click(Role::TreeItem, "config");
+    h.frame();
+    assert_eq!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind),
+        Some(TabKind::Settings)
+    );
+    h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
+    h.frame();
     h.click(Role::TreeItem, "proxy.toml");
-    assert!(h.find(Role::TextInput, "TOML listen_addr").is_some());
-    assert!(h.find(Role::Switch, "TOML intercept_on_start").is_some());
-    assert!(h.find(Role::Switch, "TOML strict_upstream_tls").is_some());
-
-    // Toggle switches visually -> marks dirty, updates TOML content, and Save hot-reloads proxy state.
-    h.click(Role::Switch, "TOML intercept_on_start");
-    h.click(Role::Switch, "TOML strict_upstream_tls");
-    h.click(Role::Button, "保存 proxy.toml");
+    assert!(h.find(Role::MultilineTextInput, "文件内容 proxy.toml").is_some());
+    assert!(h.find(Role::Button, "TOML 源码模式").is_none());
+    assert!(h.find(Role::Button, "TOML 可视化模式").is_none());
+    replace_multiline_text(
+        &mut h,
+        "文件内容 proxy.toml",
+        &[
+            "listen_addr = \"127.0.0.1:8080\"",
+            "intercept_on_start = true",
+            "strict_upstream_tls = true",
+        ],
+    );
+    h.shortcut(Shortcut::command('s'));
     assert!(h.app.proxy.intercept_enabled);
     assert!(h.app.proxy.strict_upstream_tls);
     let saved_proxy =
@@ -3041,14 +3064,11 @@ fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_
     assert!(saved_proxy.contains("intercept_on_start = true"));
     assert!(saved_proxy.contains("strict_upstream_tls = true"));
 
-    // Switching to Source mode shows the live synchronized TOML text.
-    h.click(Role::Button, "TOML 源码模式");
-    assert!(h.find(Role::MultilineTextInput, "文件内容 proxy.toml").is_some());
-
-    // 2) Generic project `.mise.toml` also opens in Visual mode with `[tools]` section & Add Key support.
+    // 2) Generic project `.mise.toml` still opens in Visual mode with `[tools]` section & Add Key support.
     h.click(Role::TreeItem, ".mise.toml");
     assert!(h.find(Role::Label, "[tools]").is_some());
     assert!(h.find(Role::TextInput, "TOML tools.rust").is_some());
+    assert!(h.find(Role::Button, "TOML 源码模式").is_some());
 
     // Add a new top-level boolean key visually and verify live TOML sync + save.
     h.click(Role::TextInput, "新增 TOML 键名");
@@ -3352,11 +3372,13 @@ fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_a
         )
     });
 
-    // Making an unsaved edit in ai.toml file tab surfaces a dirty conflict warning in Settings.
+    // Making an unsaved edit in ai.toml source tab surfaces a dirty conflict warning in Settings.
+    h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
+    h.frame();
     h.click(Role::TreeItem, "ai.toml");
     h.frame();
-    h.click(Role::TextInput, "TOML model");
-    h.type_text("-dirty");
+    h.click(Role::MultilineTextInput, "文件内容 ai.toml");
+    h.type_text("# dirty\n");
     h.frame();
     h.shortcut(Shortcut::command(','));
     h.frame();
@@ -6063,6 +6085,157 @@ export function render() {{
     stop_srv.store(true, Ordering::Release);
     srv.join().expect("srv join");
 }
+
+#[test]
+fn floatsuite_renderable_dirs_config_and_plugins_render_on_click_and_expand_only_on_chevron() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_dir = dir.path().join(".floatsuite/config");
+    let plugins_dir = dir.path().join(".floatsuite/plugins");
+    let bundle_dir = plugins_dir.join("demo-tool.plugin");
+    fs::create_dir_all(&bundle_dir).expect("create bundle dir");
+    fs::write(
+        bundle_dir.join("index.js"),
+        r#"
+export const manifest = { id: "demo-tool", name: "Demo Tool", version: "1.0.0", scopes: ["*"] };
+export function render() {
+  return { title: "Demo Tool", body: [{ type: "text", text: "渲染目录测试成功" }] };
+}
+"#,
+    )
+    .expect("write index.js");
+
+    let docs_dir = dir.path().join("notes");
+    fs::create_dir_all(&docs_dir).expect("create notes dir");
+    fs::write(docs_dir.join("todo.md"), "# todo\n").expect("write todo.md");
+
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "demo-tool")
+    });
+
+    // Both designated `.floatsuite/` renderable directories start collapsed.
+    assert!(!h.app.tree_expanded.contains(&config_dir));
+    assert!(!h.app.tree_expanded.contains(&plugins_dir));
+    assert!(h.find(Role::TreeItem, "proxy.toml").is_none());
+    assert!(h.find(Role::TreeItem, "demo-tool.plugin").is_none());
+
+    // 1) Clicking the row body of `.floatsuite/config` opens Settings WITHOUT expanding `config`.
+    let cfg_rect = h
+        .find(Role::TreeItem, "config")
+        .expect("config tree item")
+        .rect();
+    h.click_at((
+        cfg_rect.x + cfg_rect.w * 0.6,
+        cfg_rect.y + cfg_rect.h * 0.5,
+    ));
+    h.frame();
+    assert_eq!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind),
+        Some(TabKind::Settings)
+    );
+    assert!(
+        !h.app.tree_expanded.contains(&config_dir),
+        "clicking .floatsuite/config row must render Settings without expanding"
+    );
+    assert!(h.find(Role::TreeItem, "proxy.toml").is_none());
+
+    // 2) Clicking ONLY the leading chevron arrow of `config` (depth 1: PAD(6) + 1*INDENT(16) + 8 = 30px)
+    //    expands it to reveal raw TOML config files, and clicking `proxy.toml` opens plain source editor.
+    let cfg_rect = h
+        .find(Role::TreeItem, "config")
+        .expect("config tree item")
+        .rect();
+    h.click_at((
+        cfg_rect.x + 6.0 + 16.0 + 8.0,
+        cfg_rect.y + cfg_rect.h * 0.5,
+    ));
+    h.frame();
+    h.frame();
+    assert!(
+        h.app.tree_expanded.contains(&config_dir),
+        "clicking leading chevron arrow must expand .floatsuite/config"
+    );
+    assert!(h.find(Role::TreeItem, "proxy.toml").is_some());
+    assert!(h.find(Role::TreeItem, "ai.toml").is_some());
+
+    h.click(Role::TreeItem, "proxy.toml");
+    h.frame();
+    assert!(h.find(Role::MultilineTextInput, "文件内容 proxy.toml").is_some());
+    assert!(
+        h.find(Role::Button, "TOML 可视化模式").is_none(),
+        "config TOMLs should open directly in plain syntax-highlighted source editor"
+    );
+
+    // 3) Clicking the row body of `.floatsuite/plugins` opens Plugins management WITHOUT expanding `plugins`.
+    let plugins_rect = h
+        .find(Role::TreeItem, "plugins")
+        .expect("plugins tree item")
+        .rect();
+    h.click_at((
+        plugins_rect.x + plugins_rect.w * 0.6,
+        plugins_rect.y + plugins_rect.h * 0.5,
+    ));
+    h.frame();
+    assert_eq!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind),
+        Some(TabKind::Plugins)
+    );
+    assert!(
+        !h.app.tree_expanded.contains(&plugins_dir),
+        "clicking .floatsuite/plugins row must open Plugins tab without expanding"
+    );
+    assert!(h.find(Role::TreeItem, "demo-tool.plugin").is_none());
+
+    // 4) Clicking ONLY the leading chevron arrow of `plugins` expands it to show `demo-tool.plugin`,
+    //    and clicking `demo-tool.plugin` opens its pure Render page without expanding the bundle.
+    let plugins_rect = h
+        .find(Role::TreeItem, "plugins")
+        .expect("plugins tree item")
+        .rect();
+    h.click_at((
+        plugins_rect.x + 6.0 + 16.0 + 8.0,
+        plugins_rect.y + plugins_rect.h * 0.5,
+    ));
+    h.frame();
+    h.frame();
+    assert!(
+        h.app.tree_expanded.contains(&plugins_dir),
+        "clicking leading chevron arrow must expand .floatsuite/plugins"
+    );
+    let demo_rect = h
+        .find(Role::TreeItem, "demo-tool.plugin")
+        .expect("demo-tool.plugin visible after expanding plugins")
+        .rect();
+    h.click_at((
+        demo_rect.x + demo_rect.w * 0.6,
+        demo_rect.y + demo_rect.h * 0.5,
+    ));
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "渲染目录测试成功").is_some()
+    });
+    assert!(!h.app.tree_expanded.contains(&bundle_dir));
+
+    // 5) Ordinary folder `notes` keeps standard single-click expand/collapse behavior.
+    assert!(!h.app.tree_expanded.contains(&docs_dir));
+    h.click(Role::TreeItem, "notes");
+    h.frame();
+    assert!(h.app.tree_expanded.contains(&docs_dir));
+    assert!(h.find(Role::TreeItem, "todo.md").is_some());
+}
+
 
 
 

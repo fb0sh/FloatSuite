@@ -9,20 +9,20 @@
 | `.floatsuite/stream.proxy` | 代理拦截流入口（文件内容保存空闲态使用说明模板，`{{HTTPS_PROXY_CMD}}` / `{{ROOT_CA_PATH}}` 由 Proxy 视图替换为实时值；旧占位注释自动升级） | `TabKind::Proxy`（Burp 风格拦截队列） | 是 |
 | `.floatsuite/history.flow` | SQLite WAL 流量历史库（自动迁移旧版 `history.db`） | `TabKind::History` | 是 |
 | `.floatsuite/data.db` | SQLite WAL 插件数据与历史记录库（`plugin_kv`、`plugin_records`、`plugin_tables` 及插件注册的自定义 `plugin_*` 业务表，对应 `fs.state` / `fs.records` / `fs.db`；全局数据位于 `<config_dir>/global-data.db`） | `TabKind::Database`（只读 Winc SQLite 预览器） | 是 |
-| `.floatsuite/config/proxy.toml` | 代理监听、拦截开关与 TLS 校验配置 | `.toml` 可视化 / 源码双模式，保存或外部改写后热加载 | 目录受保护 |
-| `.floatsuite/config/plugins.toml` | 禁用插件 ID 列表 | `.toml` 可视化 / 源码双模式，热加载 | 目录受保护 |
-| `.floatsuite/config/workbench.toml` | 键位预设与恢复标签页（自动迁移旧版 `config.toml`） | `.toml` 可视化 / 源码双模式，热加载 | 目录受保护 |
-| `.floatsuite/config/ai.toml` | AI 助手配置（`base_url` / `api_key` / `model` / `max_tokens` / `reasoning_effort` / `models_dev_url`） | `.toml` 可视化 / 源码双模式，热加载 | 目录受保护 |
+| `.floatsuite/config` | 工作区配置目录（内含 `proxy.toml` / `plugins.toml` / `workbench.toml` / `ai.toml`） | 可渲染目录：单击直接打开 `TabKind::Settings` 统一可视化设置页，仅点击左侧小箭头展开查看源码 | 是 |
+| `.floatsuite/config/*.toml` | 代理、插件禁用、工作台键位与 AI 助手配置文件 | 纯 TOML 语法高亮源码编辑器，保存或外部改写后热加载 | 目录受保护 |
+| `.floatsuite/plugins` | 工作区插件目录（内含 `*.plugin/` 目录包） | 可渲染目录：单击直接打开 `TabKind::Plugins` 插件管理页，仅点击左侧小箭头展开 | 否 |
 | `.floatsuite/repeater/*.http`（及工作区任意 `.http`） | HTTP 重放请求文件（二进制 Body 自动 `# @body-encoding base64`） | `TabKind::Repeater` | 否 |
-| `.floatsuite/plugins/*.plugin`（及兼容的 `*.js`） | 工作区单文件 QuickJS-NG 插件（覆盖同名全局插件，同目录 `.plugin` 覆盖 `.js`） | `渲染 \| 源码` 双模式插件页（默认渲染，源码按 JS 语法高亮，保存自动重载） | 否 |
+| `.floatsuite/plugins/*.plugin/` | 工作区 QuickJS-NG 目录包插件（入口 `index.js`，可内置资源 via `fs.bundle`） | 可渲染目录：单击直接打开 `TabKind::Plugin` 纯渲染页，仅点击左侧小箭头展开编辑源码 | 否 |
 
 ## Winc 风格界面与交互约定
 
 视觉配色与尺寸对齐 Winc（浮岛卡片 `#FFFFFF` / `#181C23`，外框托盘 `#F1F2F5` / `#101318`，卡片间距 `ISLAND_GAP = 6pt`）：
 
 - **左侧文件栏**（[sidebar.rs](../../crates/floatsuite-app/src/views/sidebar.rs)）：
-  - 上区默认展开 `.floatsuite`，细横线分隔下区项目文件树（跳过 `.git`、`target`、`node_modules`）。
-  - **单击文件夹**（整行任意位置，不仅限于箭头）立即展开/折叠；**单击文件**直接打开对应视图；方向键仅浏览选中，不触发打开。
+  - 上区默认展开 `.floatsuite` 与 `.floatsuite/repeater`，细横线分隔下区项目文件树（跳过 `.git`、`target`、`node_modules`）。
+  - **指定可渲染目录**（`RenderableDirKind`：`.floatsuite/config` → `TabKind::Settings`、`.floatsuite/plugins` → `TabKind::Plugins`、`*.plugin/` → `TabKind::Plugin`）默认折叠；**单击整行**直接选中并打开对应渲染视图，**仅点击左侧小箭头（或左右方向键）**才展开/折叠查看内部文件。
+  - **普通文件夹**保持单击整行任意位置立即展开/折叠；**单击文件**直接打开对应视图；方向键仅浏览选中，不触发打开。
   - 支持 `Shift` 连续多选与 `Cmd/Ctrl` 离散多选（多选修饰键按下时不打开文件），右键菜单与拖拽移动支持批量操作。
   - **功能模块模式**（Files/Modules 切换）：使用与文件树一致的扁平 `ui.tree` 行（左对齐图标 + 标签、整行命中、悬停/选中底色，选中态随当前活动标签同步），列出 `Proxy` / `History` / `Plugins` 与 `Repeater 请求`（带计数）下的 `.http` 文件；不再放置「导出 CA 证书」行（导出统一走底部状态栏「CA 证书」与项目 `···` 菜单）。
   - 不再提供底部 `Proxy` 摘要区：代理启停、监听地址与 Intercept 开关统一收敛在 `stream.proxy` 顶部控制条与底部状态栏（`Proxy {addr}` 胶囊点击打开 Proxy 标签）。
@@ -54,9 +54,9 @@
 - **`.plugin` 渲染与源码双模式**（[plugin_page.rs](../../crates/floatsuite-app/src/views/plugin_page.rs)）：
   - 任意 `.plugin` 文件（以及工作区/全局 `plugins/` 目录下的 `.js` 插件）默认以 **渲染** 模式打开，顶部提供启停开关、刷新/清空会话状态、`渲染 | 源码` 切换与 `保存` 按钮。
   - 导出 `render(ctx)` 的插件异步渲染原生 Winc 声明式组件树并支持 `onEvent` 交互；未导出 `render` 的插件展示内置概览页；编译失败时展示错误诊断卡片与「切换到源码修复」入口；未保存在 `plugins/` 目录的 `.plugin` 提示加载位置并提供「切换到源码查看」。
-- **`.toml` 可视化与源码双模式**（[toml_editor.rs](../../crates/floatsuite-app/src/views/toml_editor.rs)）：
-  - 任意 `.toml` 文件默认以 **可视化** 模式打开，顶部提供 `可视化 | 源码` 切换与 `保存` 按钮，双向实时同步 `file.content`；TOML 解析失败时提供一键切回源码修复。
-  - `.floatsuite/config/{proxy,plugins,workbench,ai}.toml` 渲染带说明的专用表单（`ai.toml` 提供服务商预设、`base_url`、带显隐切换的密码遮罩 `api_key`、`model`、分段快捷推理档位 `reasoning_effort`、`max_tokens`、`models_dev_url` 字段，且隐藏通用「添加配置项」噪声块），保存后触发配置热重载；通用 `.toml` 递归渲染顶层字段、`[section]` 卡片与“添加配置项”行。
+- **`.toml` 编辑器**（[toml_editor.rs](../../crates/floatsuite-app/src/views/toml_editor.rs)）：
+  - `.floatsuite/config/{proxy,plugins,workbench,ai}.toml` 的可视化编辑统一收口到 `.floatsuite/config` 渲染页（`TabKind::Settings`），展开后点击具体 `.toml` 直接进入纯语法高亮源码编辑器，保存后触发配置热重载。
+  - 项目内通用 `.toml` 文件（如 `.mise.toml`、`Cargo.toml`）默认以 `可视化 | 源码` 双模式打开，递归渲染顶层字段、`[section]` 卡片与“添加配置项”行，并支持一键切换源码模式。
 - **只读 Winc SQLite 预览器**（[sqlite_viewer.rs](../../crates/floatsuite-app/src/views/sqlite_viewer.rs)、[sqlite_viewer.rs (core)](../../crates/floatsuite-core/src/sqlite_viewer.rs)）：
   - 单击 `.floatsuite/data.db` 或工作区任意 `.db` / `.sqlite` / `.sqlite3` 文件打开 `TabKind::Database` 只读预览标签；所有查询在后台 blocking 线程池执行，强制 `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` 并按单格 `256 KiB` 截断大字段。
   - 左侧展示表与视图清单（含精确行数），右侧顶部提供文件大小/只读标签、`数据 | 结构` 切换、搜索筛选与刷新按钮，数据视图支持分页浏览、选中行查看底部字段详情（自动 Pretty-Print JSON 单元格）以及一键复制单字段值或整行 JSON；结构视图展示列定义与原始 `CREATE TABLE` DDL。

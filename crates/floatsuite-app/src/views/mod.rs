@@ -2035,12 +2035,8 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 Err(_) => file.path.display().to_string(),
             }
         });
-        let is_toml = file
-            .path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
-        let show_editor_metrics = !(is_toml && file.toml_mode == crate::state::TomlEditMode::Visual);
+        let show_editor_metrics = !(file.uses_visual_toml_editor()
+            && file.toml_mode == crate::state::TomlEditMode::Visual);
         Some((line, col, eol, lang, breadcrumb, show_editor_metrics))
     });
 

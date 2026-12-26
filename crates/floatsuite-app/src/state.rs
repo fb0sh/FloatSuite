@@ -282,6 +282,39 @@ pub struct PluginPageState {
     pub latest_state_rev: u64,
 }
 
+/// Kind of sidebar directory that renders a dedicated rich view on click instead of expanding.
+///
+/// Only directories matching this registry use "click row to render, click leading chevron to
+/// expand"; all other folders keep standard single-click expand/collapse behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderableDirKind {
+    /// `<workspace>/.floatsuite/config` -> unified visual Settings tab (`TabKind::Settings`).
+    Config,
+    /// `<workspace>/.floatsuite/plugins` -> Plugins management overview tab (`TabKind::Plugins`).
+    PluginsRoot,
+    /// Any `*.plugin/` directory bundle -> pure declarative Plugin Render tab (`TabKind::Plugin`).
+    PluginBundle,
+}
+
+/// Resolves whether `path` is a designated renderable directory (either a named `.floatsuite/`
+/// metadata directory or a designated package suffix such as `*.plugin/`).
+pub fn resolve_renderable_dir(
+    path: &Path,
+    config_dir: Option<&Path>,
+    plugins_dir: Option<&Path>,
+) -> Option<RenderableDirKind> {
+    if config_dir == Some(path) {
+        return Some(RenderableDirKind::Config);
+    }
+    if plugins_dir == Some(path) {
+        return Some(RenderableDirKind::PluginsRoot);
+    }
+    if is_plugin_bundle_dir(path) {
+        return Some(RenderableDirKind::PluginBundle);
+    }
+    None
+}
+
 /// State for an open workspace code/text file tab.
 #[derive(Debug, Clone)]
 pub struct FileTabState {
@@ -301,6 +334,7 @@ pub struct FileTabState {
     pub last_metrics: (f32, f32),
     pub undo_stack: Vec<EditorSnapshot>,
     pub redo_stack: Vec<EditorSnapshot>,
+    pub is_config_toml: bool,
     pub toml_mode: TomlEditMode,
     pub toml_array_drafts: HashMap<String, String>,
     pub toml_add_key: String,
@@ -336,6 +370,7 @@ impl FileTabState {
             last_metrics: (7.8, 20.0),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            is_config_toml: false,
             toml_mode: if is_toml {
                 TomlEditMode::Visual
             } else {
@@ -355,12 +390,21 @@ impl FileTabState {
             .is_some_and(|e| e.eq_ignore_ascii_case("plugin"))
     }
 
-    /// Returns whether this file is a `.toml` document eligible for Visual / Source dual-mode editing.
+    /// Returns whether this file is a `.toml` document.
     pub fn is_toml(&self) -> bool {
         self.path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+    }
+
+    /// Returns whether this file should render the Visual / Source dual-mode TOML editor.
+    ///
+    /// Built-in `.floatsuite/config/*.toml` files open directly in the plain syntax-highlighted
+    /// source editor because their visual configuration UI lives on the `.floatsuite/config`
+    /// renderable directory (`TabKind::Settings`).
+    pub fn uses_visual_toml_editor(&self) -> bool {
+        self.is_toml() && !self.is_config_toml
     }
 
     /// Clamps `cursor` and `anchor` to valid UTF-8 char boundaries within `content`.
@@ -1658,7 +1702,6 @@ impl FloatSuiteApp {
             .map_err(|err| format!("扫描 .floatsuite 目录失败: {err}"))?;
         let mut expanded = BTreeSet::new();
         expanded.insert(ws.floatsuite_dir());
-        expanded.insert(ws.config_dir());
         expanded.insert(ws.repeater_dir());
         for node in &tree {
             if node.is_dir && node.name.eq_ignore_ascii_case("repeater") {
@@ -2268,10 +2311,29 @@ impl FloatSuiteApp {
         self.active_tab_id = Some(id);
     }
 
-    /// Opens a path from the sidebar tree (`.floatsuite/history.flow` -> History,
-    /// `.floatsuite/stream.proxy` or `.proxy` -> Proxy stream, `.http` -> Repeater,
-    /// other files -> File / TOML visual editor).
+    /// Classifies `path` if it belongs to the renderable directory registry
+    /// (`.floatsuite/config`, `.floatsuite/plugins`, or any `*.plugin/` bundle).
+    pub fn renderable_dir_kind(&self, path: &Path) -> Option<RenderableDirKind> {
+        let config_dir = self.workspace.as_ref().map(|ws| ws.config_dir());
+        let plugins_dir = self.workspace.as_ref().map(|ws| ws.plugins_dir());
+        resolve_renderable_dir(path, config_dir.as_deref(), plugins_dir.as_deref())
+    }
+
+    /// Opens a path from the sidebar tree (`.floatsuite/config` -> Settings,
+    /// `.floatsuite/plugins` -> Plugins overview, `*.plugin/` -> Plugin Render,
+    /// `.floatsuite/history.flow` -> History, `.floatsuite/stream.proxy` or `.proxy` -> Proxy
+    /// stream, `.db`/`.sqlite` -> SQLite viewer, `.http` -> Repeater, `.floatsuite/config/*.toml`
+    /// -> plain TOML source editor, other files -> File / TOML visual editor).
     pub fn open_path(&mut self, path: PathBuf) {
+        if let Some(kind) = self.renderable_dir_kind(&path) {
+            self.tree_selected = Some(path.clone());
+            match kind {
+                RenderableDirKind::Config => self.open_settings_tab(self.settings_section),
+                RenderableDirKind::PluginsRoot => self.open_plugins_tab(),
+                RenderableDirKind::PluginBundle => self.open_plugin_bundle_tab(path),
+            }
+            return;
+        }
         if self
             .workspace
             .as_ref()
@@ -2304,10 +2366,6 @@ impl FloatSuiteApp {
             });
         if is_sqlite {
             self.open_database_tab(path);
-            return;
-        }
-        if is_plugin_bundle_dir(&path) {
-            self.open_plugin_bundle_tab(path);
             return;
         }
         let is_http = path
@@ -2427,11 +2485,14 @@ impl FloatSuiteApp {
             Ok(text) => (text, None, false),
             Err(err) => (String::new(), Some(format!("读取文件失败: {err}")), true),
         };
+        let is_config_toml = self.is_config_toml_path(&path);
         let id = self.alloc_tab_id();
-        self.files.insert(
-            id,
-            FileTabState::new(path, content, error, load_failed),
-        );
+        let mut file_state = FileTabState::new(path, content, error, load_failed);
+        if is_config_toml {
+            file_state.is_config_toml = true;
+            file_state.toml_mode = TomlEditMode::Source;
+        }
+        self.files.insert(id, file_state);
         self.tabs
             .push(TabEntry::new(id, TabKind::File(id), title, false));
         self.active_tab_id = Some(id);

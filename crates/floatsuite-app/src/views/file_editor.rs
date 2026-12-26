@@ -58,7 +58,7 @@ pub fn show_file_editor(
         return EditorCanvasOutcome::default();
     }
 
-    if file.is_toml() {
+    if file.uses_visual_toml_editor() {
         return super::toml_editor::show_toml_editor(
             file,
             title,
