@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use cpui::{FileDialog, IconName, Ui};
+use cpui::{FileDialog, IconName, Sizing, Ui};
 use floatsuite_core::workspace::FileTreeNode;
 use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
@@ -81,6 +81,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
 
     let ws_root = app.workspace.as_ref().map(|ws| ws.root.clone());
     let ws_plugins_dir = app.workspace.as_ref().map(|ws| ws.plugins_dir());
+    let ws_repeater_dir = app.workspace.as_ref().map(|ws| ws.repeater_dir());
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
     let global_root = app.global_dir.root.clone();
     let global_config_dir = app.global_dir.config_dir();
@@ -314,22 +315,24 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         });
 
                     if has_workspace {
-                        let new_rep_key = cmd_shortcut_label(ui, Cmd::NewRepeater);
                         with_chrome_icons(ui, |ui| {
                             ui.row().gap(2).items_center().children(|ui| {
-                                let new_btn = ui
-                                    .button("新建 Repeater 请求")
-                                    .icon(IconName::FilePlus)
-                                    .icon_only()
-                                    .small()
-                                    .ghost()
-                                    .aria_label("新建 Repeater 请求")
-                                    .tooltip(format_args!("新建 Repeater 请求 ({new_rep_key})"));
-                                if new_btn.clicked() {
-                                    action = Some(SidebarAction::NewRepeater);
-                                }
-
                                 if let Some(root) = ws_root.as_ref() {
+                                    let new_btn = ui
+                                        .button("新建文件")
+                                        .icon(IconName::FilePlus)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label("新建文件")
+                                        .tooltip("在工作区根目录新建文件");
+                                    if new_btn.clicked() {
+                                        action = Some(SidebarAction::PromptNewFile {
+                                            parent_dir: root.clone(),
+                                            is_http: false,
+                                        });
+                                    }
+
                                     let new_dir_btn = ui
                                         .button("新建文件夹")
                                         .icon(IconName::FolderPlus)
@@ -437,6 +440,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             let ctx = TreeRenderCtx {
                 ws_root: ws_root.as_deref(),
                 plugins_dir: ws_plugins_dir.as_deref(),
+                repeater_dir: ws_repeater_dir.as_deref(),
                 global_root: global_root.as_path(),
                 global_config_dir: global_config_dir.as_path(),
                 global_plugins_dir: global_plugins_dir.as_path(),
@@ -502,11 +506,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 });
                             }
 
-                            if app.file_tree.is_empty() {
-                                ui.column().w_fill().px(10).pt(6).children(|ui| {
-                                    ui.text("工作区暂无其他文件").text_size(11.5).muted();
-                                });
-                            } else {
+                            if !app.file_tree.is_empty() {
                                 if !app.floatsuite_tree.is_empty() {
                                     ui.separator();
                                 }
@@ -518,6 +518,80 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         .children(|tree| {
                                             render_tree_nodes(tree, nodes, &ctx, &mut action);
                                         });
+                                });
+                            }
+
+                            // Interactive empty canvas below the tree: double-click to create a
+                            // new file in the workspace root (matching Winc), or right-click for
+                            // workspace root actions.
+                            if let Some(root) = ws_root.as_ref() {
+                                ui.stack().w_fill().h(180).children(|ui| {
+                                    if app.file_tree.is_empty() {
+                                        ui.column().w_fill().px(10).pt(6).children(|ui| {
+                                            ui.text("双击空白处新建文件")
+                                                .text_size(11.5)
+                                                .muted();
+                                        });
+                                    }
+                                    let empty_resp = ui
+                                        .canvas(Sizing::FILL, Sizing::FILL)
+                                        .track_pointer()
+                                        .aria_role(cpui::accesskit::Role::Canvas)
+                                        .aria_label("侧栏空白区")
+                                        .paint(|_| {});
+                                    if empty_resp.double_clicked() {
+                                        action = Some(SidebarAction::PromptNewFile {
+                                            parent_dir: root.clone(),
+                                            is_http: false,
+                                        });
+                                    }
+                                    let mut empty_drop =
+                                        ui.drop_target::<DraggedTreePaths>(&empty_resp);
+                                    if let Some(DraggedTreePaths(srcs)) = empty_drop.drop() {
+                                        action = Some(SidebarAction::MoveEntries {
+                                            srcs,
+                                            dest_dir: root.clone(),
+                                        });
+                                    }
+                                    ui.context_menu(&empty_resp).children(|ui| {
+                                        if ui
+                                            .menu_item("新建文件")
+                                            .icon(IconName::FilePlus)
+                                            .clicked()
+                                        {
+                                            action = Some(SidebarAction::PromptNewFile {
+                                                parent_dir: root.clone(),
+                                                is_http: false,
+                                            });
+                                        }
+                                        if ui
+                                            .menu_item("新建文件夹")
+                                            .icon(IconName::FolderPlus)
+                                            .clicked()
+                                        {
+                                            action = Some(SidebarAction::PromptNewFolder {
+                                                parent_dir: root.clone(),
+                                            });
+                                        }
+                                        if has_clipboard
+                                            && ui
+                                                .menu_item("粘贴")
+                                                .icon(IconName::Clipboard)
+                                                .clicked()
+                                        {
+                                            action = Some(SidebarAction::PasteInto {
+                                                dest_dir: root.clone(),
+                                            });
+                                        }
+                                        ui.menu_separator();
+                                        if ui
+                                            .menu_item("刷新文件树")
+                                            .icon(IconName::Refresh)
+                                            .clicked()
+                                        {
+                                            action = Some(SidebarAction::RefreshTree);
+                                        }
+                                    });
                                 });
                             }
                         });
@@ -1040,6 +1114,7 @@ fn renderable_dir_open_label(kind: RenderableDirKind) -> &'static str {
 struct TreeRenderCtx<'a> {
     ws_root: Option<&'a Path>,
     plugins_dir: Option<&'a Path>,
+    repeater_dir: Option<&'a Path>,
     global_root: &'a Path,
     global_config_dir: &'a Path,
     global_plugins_dir: &'a Path,
@@ -1065,6 +1140,11 @@ impl TreeRenderCtx<'_> {
 
     fn is_protected(&self, path: &Path) -> bool {
         self.protected_paths.iter().any(|p| p.as_path() == path)
+    }
+
+    fn is_in_repeater_dir(&self, path: &Path) -> bool {
+        self.repeater_dir
+            .is_some_and(|rep_dir| path == rep_dir || path.starts_with(rep_dir))
     }
 
     fn mutable_batch_for(&self, path: &Path) -> Vec<PathBuf> {
@@ -1147,13 +1227,23 @@ fn render_tree_nodes(
                         |slot| *slot = Some(was_expanded),
                     );
                 }
-                // Clicking a renderable dir row selects & opens its rendered view without expanding.
-                if (resp.clicked() && !mods) || resp.submitted() {
+                // Double-clicking a mutable renderable dir (e.g. `*.plugin/` bundle) prompts
+                // rename (matching Winc); single-click selects & opens its rendered view.
+                if resp.double_clicked() && !mods && !protected {
+                    *action = Some(SidebarAction::PromptRename {
+                        target: dir_path.clone(),
+                    });
+                } else if (resp.clicked() && !mods) || resp.submitted() {
                     *action = Some(SidebarAction::OpenPath(dir_path.clone()));
                 }
             } else {
-                // Ordinary folders keep single-click expand/collapse matching Winc.
-                if resp.clicked() && !resp.double_clicked() && !mods {
+                // Ordinary folders: single-click expands/collapses; double-click on a non-protected
+                // folder prompts rename (matching Winc) without leaving expansion flipped.
+                if resp.double_clicked() && !mods && !protected {
+                    *action = Some(SidebarAction::PromptRename {
+                        target: dir_path.clone(),
+                    });
+                } else if resp.clicked() && !resp.double_clicked() && !mods {
                     *action = Some(SidebarAction::ToggleDir(dir_path.clone()));
                 }
             }
@@ -1191,10 +1281,13 @@ fn render_tree_nodes(
                 .show();
             let ui = tree.ui();
             // Single-click (without Shift/Cmd multi-select modifiers) or Enter opens immediately
-            // (matching Winc); Shift/Cmd-click only modifies multi-selection, and arrow keys
-            // browse selection without opening every file.
+            // (matching Winc); double-click on any non-protected file prompts rename!
             let mods = ui.input().shift || ui.input().command;
-            if (resp.clicked() && !mods) || resp.submitted() {
+            if resp.double_clicked() && !mods && !protected {
+                *action = Some(SidebarAction::PromptRename {
+                    target: path.clone(),
+                });
+            } else if (resp.clicked() && !mods) || resp.submitted() {
                 *action = Some(SidebarAction::OpenPath(path.clone()));
             }
             let drag_batch = ctx.mutable_batch_for(&path);
@@ -1269,10 +1362,11 @@ fn render_dir_context_menu(
             }
             ui.menu_separator();
         }
-        if ui
-            .menu_item("新建 Repeater (.http)")
-            .icon(IconName::Send)
-            .clicked()
+        if ctx.is_in_repeater_dir(dir_path)
+            && ui
+                .menu_item("新建 Repeater (.http)")
+                .icon(IconName::Send)
+                .clicked()
         {
             *action = Some(SidebarAction::PromptNewFile {
                 parent_dir: dir_buf.clone(),
@@ -1410,10 +1504,11 @@ fn render_file_context_menu(
             *action = Some(SidebarAction::OpenPath(file_buf.clone()));
         }
         if let Some(parent) = parent_dir.as_ref() {
-            if ui
-                .menu_item("在此目录新建 Repeater (.http)")
-                .icon(IconName::Send)
-                .clicked()
+            if ctx.is_in_repeater_dir(parent)
+                && ui
+                    .menu_item("在此目录新建 Repeater (.http)")
+                    .icon(IconName::Send)
+                    .clicked()
             {
                 *action = Some(SidebarAction::PromptNewFile {
                     parent_dir: parent.clone(),

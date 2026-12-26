@@ -2062,6 +2062,9 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                 });
 
             if let Some(term) = app.bottom_terminals.get_mut(active_idx) {
+                if !app.bottom_terminal_open {
+                    term.pending_focus = false;
+                }
                 term_ev = terminal::show_terminal_pane(term, &app.backend, &app.clipboard, ui);
             } else {
                 ui.column().fill().center().children(|ui| {
@@ -2090,6 +2093,9 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
             BottomTermAction::Activate(idx) => {
                 if idx < app.bottom_terminals.len() {
                     app.active_bottom_terminal = idx;
+                    if let Some(term) = app.bottom_terminals.get_mut(idx) {
+                        term.pending_focus = true;
+                    }
                 }
             }
             BottomTermAction::CloseTab(idx) => app.close_bottom_terminal(idx),
@@ -2097,10 +2103,17 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
             BottomTermAction::PromoteToTab => app.promote_bottom_terminal_to_tab(),
             BottomTermAction::ToggleMaximize => {
                 app.bottom_terminal_maximized = !app.bottom_terminal_maximized;
+                if let Some(term) = app.active_bottom_terminal_mut() {
+                    term.pending_focus = true;
+                }
             }
             BottomTermAction::HidePanel => {
                 app.bottom_terminal_open = false;
                 app.bottom_terminal_maximized = false;
+                app.terminal_focused = false;
+                for term in &mut app.bottom_terminals {
+                    term.pending_focus = false;
+                }
             }
         }
     }

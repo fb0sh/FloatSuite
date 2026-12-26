@@ -35,9 +35,9 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) Double-click notes.md in tree -> opens File tab, edit & Save (mod-s) writes to disk
+    // 1) Click notes.md in tree -> opens File tab, edit & Save (mod-s) writes to disk
     assert!(h.find(Role::TreeItem, "notes.md").is_some());
-    h.double_click(Role::TreeItem, "notes.md");
+    h.click(Role::TreeItem, "notes.md");
     assert!(h.find(Role::MultilineTextInput, "文件内容 notes.md").is_some());
     h.click(Role::MultilineTextInput, "文件内容 notes.md");
     h.type_text(" world");
@@ -45,9 +45,9 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
     let saved_notes = fs::read_to_string(&notes_path).expect("read saved notes.md");
     assert_eq!(saved_notes, "hello world");
 
-    // Double-clicking login.http in tree opens a Repeater tab
+    // Clicking login.http in tree opens a Repeater tab
     assert!(h.find(Role::TreeItem, "login.http").is_some());
-    h.double_click(Role::TreeItem, "login.http");
+    h.click(Role::TreeItem, "login.http");
     assert!(h.find(Role::Button, "发送").is_some());
     assert!(h.find(Role::MultilineTextInput, "Repeater 请求报文").is_some());
 
@@ -545,7 +545,7 @@ fn repeater_sends_request_to_local_mock_server_and_steps_session_history() {
         Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
-    h.double_click(Role::TreeItem, "test.http");
+    h.click(Role::TreeItem, "test.http");
     assert!(h.find(Role::Button, "发送").is_some());
 
     // First send
@@ -641,7 +641,7 @@ fn unreadable_file_shows_banner_and_repeater_rejects_invalid_port_in_ui() {
     );
 
     // 1) Unreadable/non-UTF-8 file shows danger alert banner and omits editable textarea.
-    h.double_click(Role::TreeItem, "raw.bin");
+    h.click(Role::TreeItem, "raw.bin");
     assert!(h.find(Role::MultilineTextInput, "文件内容 raw.bin").is_none());
     assert!(
         h.all(Role::Alert)
@@ -661,7 +661,7 @@ fn unreadable_file_shows_banner_and_repeater_rejects_invalid_port_in_ui() {
 
     // 2) Repeater refuses to send or save when port input is invalid ("+443" / "abc").
     let orig_http = fs::read_to_string(&http_path).expect("read original bad-port.http");
-    h.double_click(Role::TreeItem, "bad-port.http");
+    h.click(Role::TreeItem, "bad-port.http");
     h.click(Role::TextInput, "目标 Port");
     h.shortcut(Shortcut::command('a'));
     h.type_text("+443");
@@ -1057,8 +1057,17 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_f
     assert!(h.find(Role::TreeItem, "README.md").is_some());
     assert!(!dir.path().join("repeater").exists());
 
-    // Creating a new Repeater request writes into `.floatsuite/repeater/` and switches active tab.
-    h.click(Role::Button, "新建 Repeater 请求");
+    // Only right-clicking `.floatsuite/repeater` offers `新建 Repeater (.http)`; ordinary folders
+    // like `src` do not.
+    h.secondary_click(Role::TreeItem, "src");
+    assert!(
+        h.find(Role::MenuItem, "新建 Repeater (.http)").is_none(),
+        "ordinary folders must not expose 新建 Repeater (.http)"
+    );
+    h.key(cpui::Key::Escape);
+    h.secondary_click(Role::TreeItem, "repeater");
+    h.click(Role::MenuItem, "新建 Repeater (.http)");
+    h.key(cpui::Key::Enter);
     assert!(!dir.path().join("repeater").exists());
     let created_count = fs::read_dir(dir.path().join(".floatsuite/repeater"))
         .expect("read .floatsuite/repeater")
@@ -1106,7 +1115,7 @@ fn sidebar_context_menu_copy_rename_delete_drag_move_and_spring_motion() {
     assert!(dir.path().join("scripts/notes.md").is_file());
 
     // 3) Open `notes copy.md` tab, then right-click -> Rename to `guide.md` (tab title & path remap)
-    h.double_click(Role::TreeItem, "notes copy.md");
+    h.click(Role::TreeItem, "notes copy.md");
     assert!(h.app.tabs.iter().any(|t| t.title == "notes copy.md"));
     h.secondary_click(Role::TreeItem, "notes copy.md");
     h.click(Role::MenuItem, "重命名");
@@ -5768,7 +5777,8 @@ fn bottom_terminal_popup_and_hide_animate_smoothly() {
         "interactive splitter waits until slide-up settles"
     );
 
-    // After full 200ms motion, terminal settles higher at its target height with splitter active.
+    // After full 200ms motion, terminal settles higher at its target height with splitter active
+    // AND is already auto-focused without requiring a mouse click on the canvas.
     h.advance(Duration::from_millis(200));
     let settled_y = h.get(Role::Button, "关闭底部终端").rect().y;
     assert!(
@@ -5776,6 +5786,10 @@ fn bottom_terminal_popup_and_hide_animate_smoothly() {
         "terminal header should rise upward during pop-up (mid={mid_open_y}, settled={settled_y})"
     );
     assert!(h.find(Role::Splitter, "终端高度分隔条").is_some());
+    assert!(
+        h.app.terminal_focused,
+        "opening bottom terminal via Mod+J should auto-focus the terminal canvas"
+    );
 
     // 2) Hiding bottom terminal slides smoothly back down before disappearing.
     h.click(Role::Button, "关闭底部终端");
@@ -7341,6 +7355,67 @@ fn burp_proxy_do_intercept_response_action_menu_and_live_settings_rules() {
 
     h.app.toggle_proxy();
 }
+
+#[test]
+fn sidebar_double_click_creates_file_renames_entry_and_cmd_j_autofocuses_terminal() {
+    use cpui::Key;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) Double-clicking the empty space below the sidebar tree opens the New File dialog and
+    //    creates a file in the workspace root (matching Winc).
+    h.double_click(Role::Canvas, "侧栏空白区");
+    assert!(
+        h.find(Role::TextInput, "侧栏名称输入").is_some(),
+        "double-clicking sidebar empty space must open New File dialog"
+    );
+    h.type_text("poc.py");
+    h.key(Key::Enter);
+    assert!(
+        dir.path().join("poc.py").is_file(),
+        "double-click create must write poc.py in workspace root"
+    );
+    assert!(h.find(Role::TreeItem, "poc.py").is_some());
+
+    // 2) Double-clicking a mutable file in the sidebar prompts Rename (matching Winc).
+    h.double_click(Role::TreeItem, "poc.py");
+    assert!(
+        h.find(Role::TextInput, "侧栏名称输入").is_some(),
+        "double-clicking a mutable file must open Rename dialog"
+    );
+    h.shortcut(Shortcut::command('a'));
+    h.type_text("exploit.py");
+    h.key(Key::Enter);
+    assert!(dir.path().join("exploit.py").is_file());
+    assert!(!dir.path().join("poc.py").exists());
+    assert!(h.find(Role::TreeItem, "exploit.py").is_some());
+
+    // 3) Mod+J opens the bottom terminal AND auto-focuses the terminal canvas immediately without
+    //    requiring any mouse click; closing and re-opening via Mod+J also re-focuses it.
+    h.shortcut(Shortcut::parse("mod-j").expect("parse mod-j"));
+    h.frame();
+    assert!(h.app.bottom_terminal_open);
+    assert!(
+        h.app.terminal_focused,
+        "Mod+J must auto-focus bottom terminal on initial open"
+    );
+    h.shortcut(Shortcut::parse("mod-j").expect("parse mod-j"));
+    h.frame();
+    assert!(!h.app.bottom_terminal_open);
+    assert!(!h.app.terminal_focused);
+    h.shortcut(Shortcut::parse("mod-j").expect("parse mod-j"));
+    h.frame();
+    assert!(h.app.bottom_terminal_open);
+    assert!(
+        h.app.terminal_focused,
+        "Mod+J must re-focus bottom terminal on subsequent re-open"
+    );
+}
+
 
 
 

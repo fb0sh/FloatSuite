@@ -857,6 +857,7 @@ pub struct TerminalTabState {
     pub cached_snapshot: Option<TerminalSnapshot>,
     pub cached_revision: u64,
     pub snapshot_builds: u64,
+    pub pending_focus: bool,
 }
 
 impl TerminalTabState {
@@ -6775,6 +6776,7 @@ impl FloatSuiteApp {
         }
         let tab_id = self.alloc_tab_id();
         term.id = tab_id;
+        term.pending_focus = true;
         let title = term.display_label().to_owned();
         self.terminals.insert(tab_id, term);
         self.tabs
@@ -6784,9 +6786,10 @@ impl FloatSuiteApp {
 
     /// Moves an open main Terminal tab down into the floating bottom terminal panel.
     pub fn demote_terminal_tab_to_panel(&mut self, tab_id: u64) {
-        let Some(term) = self.terminals.remove(&tab_id) else {
+        let Some(mut term) = self.terminals.remove(&tab_id) else {
             return;
         };
+        term.pending_focus = true;
         if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
             self.tabs.remove(pos);
             if self.active_tab_id == Some(tab_id) {
@@ -6802,15 +6805,22 @@ impl FloatSuiteApp {
         self.bottom_terminal_open = true;
     }
 
-    /// Toggles the floating bottom terminal panel, spawning its initial shell on first open.
+    /// Toggles the floating bottom terminal panel, spawning its initial shell on first open
+    /// and automatically focusing the terminal canvas when shown.
     pub fn toggle_bottom_terminal(&mut self) {
         self.bottom_terminal_open = !self.bottom_terminal_open;
         if self.bottom_terminal_open {
             if self.bottom_terminals.is_empty() {
                 self.add_bottom_terminal();
+            } else if let Some(term) = self.active_bottom_terminal_mut() {
+                term.pending_focus = true;
             }
         } else {
             self.bottom_terminal_maximized = false;
+            self.terminal_focused = false;
+            for term in &mut self.bottom_terminals {
+                term.pending_focus = false;
+            }
         }
     }
 
@@ -6829,6 +6839,7 @@ impl FloatSuiteApp {
                 term.scrollbar_drag = false;
                 term.cached_snapshot = None;
                 term.cached_revision = 0;
+                term.pending_focus = true;
             }
             Err(err) => {
                 term.session = None;
@@ -6867,6 +6878,7 @@ impl FloatSuiteApp {
             cached_snapshot: None,
             cached_revision: 0,
             snapshot_builds: 0,
+            pending_focus: true,
         }
     }
 
@@ -6903,6 +6915,11 @@ impl FloatSuiteApp {
             Some(TabKind::Plugins) => {
                 self.plugins.list = self.backend.plugin_manager().list_plugins();
                 self.refresh_selected_plugin_logs();
+            }
+            Some(TabKind::Terminal(id)) => {
+                if let Some(term) = self.terminals.get_mut(&id) {
+                    term.pending_focus = true;
+                }
             }
             _ => {}
         }

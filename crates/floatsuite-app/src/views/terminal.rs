@@ -572,7 +572,13 @@ pub fn show_terminal_pane(
     let mut clear_screen = false;
 
     // Handle keyboard / IME / Winc-aligned terminal shortcuts when focused.
-    events.focused = res.focused();
+    let mut just_focused = false;
+    if term.pending_focus {
+        ui.focus(&res);
+        term.pending_focus = false;
+        just_focused = true;
+    }
+    events.focused = res.focused() || just_focused;
     if res.focused() {
         let mut to_send: Vec<u8> = Vec::new();
         let mut ime_pasted = false;
