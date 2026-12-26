@@ -225,14 +225,6 @@ pub enum SettingsSection {
     Plugins,
 }
 
-/// Active configuration scope displayed in the unified Winc Settings tab (`TabKind::Settings`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum SettingsScope {
-    #[default]
-    Workspace,
-    Global,
-}
-
 /// Metadata for a single tab displayed in the unified tab bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabEntry {
@@ -298,32 +290,26 @@ pub struct PluginPageState {
 /// expand"; all other folders keep standard single-click expand/collapse behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderableDirKind {
-    /// `<workspace>/.floatsuite/config` -> unified visual Workspace Settings tab (`TabKind::Settings`).
+    /// `~/.floatsuite/config` -> unified visual Settings tab (`TabKind::Settings`).
     Config,
-    /// `~/.floatsuite/config` -> unified visual Global Settings tab (`TabKind::Settings`).
-    GlobalConfig,
     /// `<workspace>/.floatsuite/plugins` or `~/.floatsuite/plugins` -> Plugins management overview tab.
     PluginsRoot,
     /// Any `*.plugin/` directory bundle -> pure declarative Plugin Render tab (`TabKind::Plugin`).
     PluginBundle,
 }
 
-/// Resolves whether `path` is a designated renderable directory (either a named `.floatsuite/` or
-/// `~/.floatsuite/` metadata directory, or a designated package suffix such as `*.plugin/`).
+/// Resolves whether `path` is a designated renderable directory (`~/.floatsuite/config`,
+/// workspace/global `plugins`, or any `*.plugin/` bundle).
 pub fn resolve_renderable_dir(
     path: &Path,
-    config_dir: Option<&Path>,
-    plugins_dir: Option<&Path>,
+    ws_plugins_dir: Option<&Path>,
     global_config_dir: Option<&Path>,
     global_plugins_dir: Option<&Path>,
 ) -> Option<RenderableDirKind> {
-    if config_dir == Some(path) {
+    if global_config_dir == Some(path) {
         return Some(RenderableDirKind::Config);
     }
-    if global_config_dir == Some(path) {
-        return Some(RenderableDirKind::GlobalConfig);
-    }
-    if plugins_dir == Some(path) || global_plugins_dir == Some(path) {
+    if ws_plugins_dir == Some(path) || global_plugins_dir == Some(path) {
         return Some(RenderableDirKind::PluginsRoot);
     }
     if is_plugin_bundle_dir(path) {
@@ -1518,7 +1504,6 @@ pub struct FloatSuiteApp {
     pub sidebar_modal_input: String,
     pub sidebar_modal_error: Option<String>,
     pub pending_delete_paths: Vec<PathBuf>,
-    config_fingerprint: u64,
     global_config_fingerprint: u64,
     pub recent_workspaces: Vec<PathBuf>,
     pub sidebar_visible: bool,
@@ -1528,21 +1513,16 @@ pub struct FloatSuiteApp {
     pub ai_panel_visible: bool,
     pub ai_panel_width: f32,
     pub ai_panel_drag: Option<SidebarDrag>,
-    pub settings_scope: SettingsScope,
     pub settings_section: SettingsSection,
-    /// Cached `[meta]` + `[layout]` parsed from `.floatsuite/config/{ai,proxy,workbench,plugins}.toml`
+    /// Cached `[meta]` + `[layout]` parsed from `~/.floatsuite/config/{ai,proxy,workbench,plugins}.toml`
     /// so `App::ui` renders WYSIWYG headings/descriptions with zero disk IO.
     pub config_meta: HashMap<SettingsSection, crate::views::toml_meta::TomlMeta>,
-    /// Ordered list of `.toml` files discovered inside `<workspace>/.floatsuite/config/`
+    /// Ordered list of `.toml` files discovered inside `~/.floatsuite/config/`
     /// (built-in `ai`/`proxy`/`workbench`/`plugins` first, then any custom user `.toml`s).
     pub config_nav_paths: Vec<PathBuf>,
-    /// Ordered list of `.toml` files discovered inside global `~/.floatsuite/config/`.
-    pub global_config_nav_paths: Vec<PathBuf>,
-    /// Currently selected config file path inside Workspace Settings.
+    /// Currently selected config file path inside the unified Settings tab (`TabKind::Settings`).
     pub selected_config_path: Option<PathBuf>,
-    /// Currently selected config file path inside Global Settings.
-    pub selected_global_config_path: Option<PathBuf>,
-    /// Live in-memory TOML documents for workspace and global `config/*.toml` when not open in `self.files`.
+    /// Live in-memory TOML documents for `~/.floatsuite/config/*.toml` when not open in `self.files`.
     pub config_docs: HashMap<PathBuf, FileTabState>,
     pub tabs: Vec<TabEntry>,
     pub active_tab_id: Option<u64>,
@@ -1688,7 +1668,6 @@ impl FloatSuiteApp {
             sidebar_modal_input: String::new(),
             sidebar_modal_error: None,
             pending_delete_paths: Vec::new(),
-            config_fingerprint: 0,
             global_config_fingerprint,
             recent_workspaces: Vec::new(),
             sidebar_visible: true,
@@ -1698,13 +1677,10 @@ impl FloatSuiteApp {
             ai_panel_visible: false,
             ai_panel_width: DEFAULT_AI_PANEL_WIDTH,
             ai_panel_drag: None,
-            settings_scope: SettingsScope::Global,
             settings_section: SettingsSection::Ai,
             config_meta: HashMap::new(),
             config_nav_paths: Vec::new(),
-            global_config_nav_paths: Vec::new(),
             selected_config_path: None,
-            selected_global_config_path: None,
             config_docs: HashMap::new(),
             tabs: Vec::new(),
             active_tab_id: None,
@@ -1748,13 +1724,9 @@ impl FloatSuiteApp {
         app
     }
 
-    /// Returns the effective merged runtime configuration (global `~/.floatsuite/config/*.toml`
-    /// baseline overridden per-field by workspace `.floatsuite/config/*.toml` when open).
+    /// Returns the active runtime configuration loaded from `~/.floatsuite/config/*.toml`.
     pub fn effective_config(&self) -> WorkspaceConfig {
-        match self.workspace.as_ref() {
-            Some(ws) => WorkspaceConfig::merge_with_global(&self.global_dir.config, &ws.config),
-            None => self.global_dir.config.clone(),
-        }
+        self.global_dir.config.clone()
     }
 
     /// Returns whether `path` resides inside the global `~/.floatsuite` virtual mount.
@@ -1787,13 +1759,11 @@ impl FloatSuiteApp {
                 expanded.insert(node.path.clone());
             }
         }
-        let config_fp = ws.config_mtime_fingerprint();
-
         if let Ok(recent) = RecentWorkspaces::record_and_save(self.backend.config_dir(), root) {
             self.recent_workspaces = recent.paths;
         }
 
-        let effective = WorkspaceConfig::merge_with_global(&self.global_dir.config, &ws.config);
+        let effective = self.global_dir.config.clone();
         self.proxy.running = false;
         self.proxy.bound_addr = None;
         self.proxy.listen_addr_input = effective.listen_addr.clone();
@@ -1832,7 +1802,6 @@ impl FloatSuiteApp {
         self.bottom_terminal_drag = None;
 
         self.workspace = Some(ws);
-        self.settings_scope = SettingsScope::Workspace;
         if let Ok(g_tree) = self.global_dir.scan_tree() {
             self.global_tree = g_tree;
         }
@@ -1847,7 +1816,6 @@ impl FloatSuiteApp {
         self.sidebar_modal_input.clear();
         self.sidebar_modal_error = None;
         self.pending_delete_paths.clear();
-        self.config_fingerprint = config_fp;
         self.refresh_config_meta();
 
         self.open_history_tab();
@@ -2461,36 +2429,29 @@ impl FloatSuiteApp {
     }
 
     /// Classifies `path` if it belongs to the renderable directory registry
-    /// (`.floatsuite/config`, `~/.floatsuite/config`, `plugins`, or any `*.plugin/` bundle).
+    /// (`~/.floatsuite/config`, workspace/global `plugins`, or any `*.plugin/` bundle).
     pub fn renderable_dir_kind(&self, path: &Path) -> Option<RenderableDirKind> {
-        let config_dir = self.workspace.as_ref().map(|ws| ws.config_dir());
         let plugins_dir = self.workspace.as_ref().map(|ws| ws.plugins_dir());
         let global_config_dir = self.global_dir.config_dir();
         let global_plugins_dir = self.global_dir.plugins_dir();
         resolve_renderable_dir(
             path,
-            config_dir.as_deref(),
             plugins_dir.as_deref(),
             Some(global_config_dir.as_path()),
             Some(global_plugins_dir.as_path()),
         )
     }
 
-    /// Opens a path from the sidebar tree (`.floatsuite/config` -> Workspace Settings,
-    /// `~/.floatsuite/config` -> Global Settings, `plugins` -> Plugins overview,
-    /// `*.plugin/` -> Plugin Render, `.floatsuite/history.flow` -> History,
-    /// `.floatsuite/stream.proxy` or `.proxy` -> Proxy stream, `.db`/`.sqlite` -> SQLite viewer,
-    /// `.http` -> Repeater, other files -> File / TOML visual editor).
+    /// Opens a path from the sidebar tree (`~/.floatsuite/config` -> Settings,
+    /// `plugins` -> Plugins overview, `*.plugin/` -> Plugin Render,
+    /// `.floatsuite/history.flow` -> History, `.floatsuite/stream.proxy` or `.proxy` -> Proxy
+    /// stream, `.db`/`.sqlite` -> SQLite viewer, `.http` -> Repeater, other files -> File / TOML
+    /// visual editor).
     pub fn open_path(&mut self, path: PathBuf) {
         if let Some(kind) = self.renderable_dir_kind(&path) {
             self.tree_selected = Some(path.clone());
             match kind {
-                RenderableDirKind::Config => {
-                    self.open_settings_tab_scoped(SettingsScope::Workspace, self.settings_section)
-                }
-                RenderableDirKind::GlobalConfig => {
-                    self.open_settings_tab_scoped(SettingsScope::Global, self.settings_section)
-                }
+                RenderableDirKind::Config => self.open_settings_tab(self.settings_section),
                 RenderableDirKind::PluginsRoot => self.open_plugins_tab(),
                 RenderableDirKind::PluginBundle => self.open_plugin_bundle_tab(path),
             }
@@ -2550,12 +2511,7 @@ impl FloatSuiteApp {
             self.refresh_database_tab(tab_id);
             return;
         }
-        let base_title = file_label(&path);
-        let title = if self.is_global_path(&path) {
-            format!("{base_title} (全局)")
-        } else {
-            base_title
-        };
+        let title = file_label(&path);
         let id = self.alloc_tab_id();
         self.databases.insert(id, DatabaseTabState::new(path));
         self.tabs
@@ -2649,12 +2605,7 @@ impl FloatSuiteApp {
         }
         let is_config_toml = self.is_config_toml_path(&path);
         let builtin_section = self.settings_section_for_path(&path);
-        let base_title = file_label(&path);
-        let title = if is_config_toml && self.is_global_path(&path) {
-            format!("{base_title} (全局)")
-        } else {
-            base_title
-        };
+        let title = file_label(&path);
         let (content, error, load_failed) = match fs::read_to_string(&path) {
             Ok(text) => (text, None, false),
             Err(err) => (String::new(), Some(format!("读取文件失败: {err}")), true),
@@ -2681,31 +2632,11 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Focuses or opens the unified Winc Settings tab at `section` (Workspace scope when a
-    /// workspace is open, otherwise Global scope).
+    /// Focuses or opens the unified Winc Settings tab (`~/.floatsuite/config`) at `section`.
     pub fn open_settings_tab(&mut self, section: SettingsSection) {
-        let scope = if self.workspace.is_some() {
-            self.settings_scope
-        } else {
-            SettingsScope::Global
-        };
-        self.open_settings_tab_scoped(scope, section);
-    }
-
-    /// Focuses or opens the unified Winc Settings tab at `scope` (`Workspace` or `Global`) and `section`.
-    pub fn open_settings_tab_scoped(&mut self, scope: SettingsScope, section: SettingsSection) {
-        let resolved_scope = if scope == SettingsScope::Workspace && self.workspace.is_none() {
-            SettingsScope::Global
-        } else {
-            scope
-        };
-        self.settings_scope = resolved_scope;
         self.settings_section = section;
-        if let Some(path) = self.config_path_for_section_in(resolved_scope, section) {
-            match resolved_scope {
-                SettingsScope::Workspace => self.selected_config_path = Some(path),
-                SettingsScope::Global => self.selected_global_config_path = Some(path),
-            }
+        if let Some(path) = self.config_path_for_section(section) {
+            self.selected_config_path = Some(path);
         }
         if let Some(existing) = self
             .tabs
@@ -2898,90 +2829,39 @@ impl FloatSuiteApp {
         self.backend.check_plugin_mtime_and_reload(ws_dir);
     }
 
-    /// Returns the built-in config file path corresponding to `section` in the active scope.
+    /// Returns the built-in global config file path corresponding to `section`.
     pub fn config_path_for_section(&self, section: SettingsSection) -> Option<PathBuf> {
-        self.config_path_for_section_in(self.settings_scope, section)
-    }
-
-    /// Returns the built-in config file path corresponding to `section` inside `scope`.
-    pub fn config_path_for_section_in(
-        &self,
-        scope: SettingsScope,
-        section: SettingsSection,
-    ) -> Option<PathBuf> {
-        match scope {
-            SettingsScope::Global => Some(match section {
-                SettingsSection::Ai => self.global_dir.ai_config_path(),
-                SettingsSection::Proxy => self.global_dir.proxy_config_path(),
-                SettingsSection::Workbench => self.global_dir.workbench_config_path(),
-                SettingsSection::Plugins => self.global_dir.plugins_config_path(),
-            }),
-            SettingsScope::Workspace => {
-                let ws = self.workspace.as_ref()?;
-                Some(match section {
-                    SettingsSection::Ai => ws.ai_config_path(),
-                    SettingsSection::Proxy => ws.proxy_config_path(),
-                    SettingsSection::Workbench => ws.workbench_config_path(),
-                    SettingsSection::Plugins => ws.plugins_config_path(),
-                })
-            }
-        }
-    }
-
-    /// Returns which Settings scope (`Global` or `Workspace`) owns `path`, if it lies inside
-    /// `~/.floatsuite/config/` or `<workspace>/.floatsuite/config/`.
-    pub fn settings_scope_for_path(&self, path: &Path) -> Option<SettingsScope> {
-        if path.starts_with(self.global_dir.config_dir()) {
-            Some(SettingsScope::Global)
-        } else if self
-            .workspace
-            .as_ref()
-            .is_some_and(|ws| path.starts_with(ws.config_dir()))
-        {
-            Some(SettingsScope::Workspace)
-        } else {
-            None
-        }
+        Some(match section {
+            SettingsSection::Ai => self.global_dir.ai_config_path(),
+            SettingsSection::Proxy => self.global_dir.proxy_config_path(),
+            SettingsSection::Workbench => self.global_dir.workbench_config_path(),
+            SettingsSection::Plugins => self.global_dir.plugins_config_path(),
+        })
     }
 
     /// Returns which built-in Settings section owns `path` if it is one of
-    /// `{ai,proxy,workbench,plugins}.toml` in either the workspace or global config directory.
+    /// `~/.floatsuite/config/{ai,proxy,workbench,plugins}.toml`.
     pub fn settings_section_for_path(&self, path: &Path) -> Option<SettingsSection> {
         if path == self.global_dir.ai_config_path() {
-            return Some(SettingsSection::Ai);
-        }
-        if path == self.global_dir.proxy_config_path() {
-            return Some(SettingsSection::Proxy);
-        }
-        if path == self.global_dir.workbench_config_path() {
-            return Some(SettingsSection::Workbench);
-        }
-        if path == self.global_dir.plugins_config_path() {
-            return Some(SettingsSection::Plugins);
-        }
-        let ws = self.workspace.as_ref()?;
-        if path == ws.ai_config_path() {
             Some(SettingsSection::Ai)
-        } else if path == ws.proxy_config_path() {
+        } else if path == self.global_dir.proxy_config_path() {
             Some(SettingsSection::Proxy)
-        } else if path == ws.workbench_config_path() {
+        } else if path == self.global_dir.workbench_config_path() {
             Some(SettingsSection::Workbench)
-        } else if path == ws.plugins_config_path() {
+        } else if path == self.global_dir.plugins_config_path() {
             Some(SettingsSection::Plugins)
         } else {
             None
         }
     }
 
-    /// Refreshes both workspace `.floatsuite/config/*.toml` and global `~/.floatsuite/config/*.toml`
-    /// discovery, cached `[meta]` + `[layout]` metadata, and clean in-memory config documents off `App::ui`.
+    /// Refreshes `~/.floatsuite/config/*.toml` discovery, cached `[meta]` + `[layout]` metadata,
+    /// and clean in-memory config documents off `App::ui`.
     pub fn refresh_config_meta(&mut self) {
         self.config_meta.clear();
         self.config_nav_paths.clear();
-        self.global_config_nav_paths.clear();
 
-        // 1) Global `~/.floatsuite/config/*.toml` (always available, even with no workspace open).
-        let global_builtins = [
+        let builtins = [
             (SettingsSection::Ai, self.global_dir.ai_config_path()),
             (SettingsSection::Proxy, self.global_dir.proxy_config_path()),
             (
@@ -2993,11 +2873,10 @@ impl FloatSuiteApp {
                 self.global_dir.plugins_config_path(),
             ),
         ];
-        for (sec, path) in &global_builtins {
+        for (sec, path) in &builtins {
             if path.is_file() {
-                self.global_config_nav_paths.push(path.clone());
-                if self.workspace.is_none()
-                    && let Ok(raw) = fs::read_to_string(path)
+                self.config_nav_paths.push(path.clone());
+                if let Ok(raw) = fs::read_to_string(path)
                     && let Ok(tbl) = toml::from_str::<toml::Table>(&raw)
                 {
                     let meta = crate::views::toml_meta::TomlMeta::from_table(&tbl);
@@ -3007,7 +2886,8 @@ impl FloatSuiteApp {
                 }
             }
         }
-        let mut custom_global_paths: Vec<PathBuf> = Vec::new();
+
+        let mut custom_paths: Vec<PathBuf> = Vec::new();
         if let Ok(entries) = fs::read_dir(self.global_dir.config_dir()) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -3015,73 +2895,18 @@ impl FloatSuiteApp {
                     && p.extension()
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-                    && !self
-                        .global_config_nav_paths
-                        .iter()
-                        .any(|existing| existing == &p)
+                    && !self.config_nav_paths.iter().any(|existing| existing == &p)
                 {
-                    custom_global_paths.push(p);
+                    custom_paths.push(p);
                 }
             }
         }
-        custom_global_paths.sort();
-        self.global_config_nav_paths.extend(custom_global_paths);
+        custom_paths.sort();
+        self.config_nav_paths.extend(custom_paths);
 
-        // 2) Workspace `<root>/.floatsuite/config/*.toml` (when a workspace is open).
-        if let Some(ws) = self.workspace.as_ref() {
-            let builtins = [
-                (SettingsSection::Ai, ws.ai_config_path()),
-                (SettingsSection::Proxy, ws.proxy_config_path()),
-                (SettingsSection::Workbench, ws.workbench_config_path()),
-                (SettingsSection::Plugins, ws.plugins_config_path()),
-            ];
-
-            for (sec, path) in &builtins {
-                if path.is_file() {
-                    self.config_nav_paths.push(path.clone());
-                    if let Ok(raw) = fs::read_to_string(path)
-                        && let Ok(tbl) = toml::from_str::<toml::Table>(&raw)
-                    {
-                        let meta = crate::views::toml_meta::TomlMeta::from_table(&tbl);
-                        if meta.present {
-                            self.config_meta.insert(*sec, meta);
-                        }
-                    }
-                }
-            }
-
-            let mut custom_paths: Vec<PathBuf> = Vec::new();
-            if let Ok(entries) = fs::read_dir(ws.config_dir()) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-                        && !self.config_nav_paths.iter().any(|existing| existing == &p)
-                    {
-                        custom_paths.push(p);
-                    }
-                }
-            }
-            custom_paths.sort();
-            self.config_nav_paths.extend(custom_paths);
-        } else {
-            self.selected_config_path = None;
-        }
-
-        // Keep clean `config_docs` synced with disk across both global & workspace config paths.
-        self.config_docs.retain(|p, _| {
-            self.config_nav_paths.iter().any(|k| k == p)
-                || self.global_config_nav_paths.iter().any(|k| k == p)
-        });
-        let all_nav_paths: Vec<PathBuf> = self
-            .global_config_nav_paths
-            .iter()
-            .chain(self.config_nav_paths.iter())
-            .cloned()
-            .collect();
-        for path in &all_nav_paths {
+        self.config_docs
+            .retain(|p, _| self.config_nav_paths.iter().any(|k| k == p));
+        for path in &self.config_nav_paths {
             let open_in_files = self.files.values().any(|f| &f.path == path);
             if open_in_files {
                 continue;
@@ -3097,31 +2922,20 @@ impl FloatSuiteApp {
             }
         }
 
-        let ws_sel_valid = self
+        let sel_valid = self
             .selected_config_path
             .as_ref()
             .is_some_and(|sel| self.config_nav_paths.iter().any(|p| p == sel));
-        if !ws_sel_valid {
+        if !sel_valid {
             self.selected_config_path = self
-                .config_path_for_section_in(SettingsScope::Workspace, self.settings_section)
+                .config_path_for_section(self.settings_section)
                 .filter(|p| self.config_nav_paths.iter().any(|k| k == p))
                 .or_else(|| self.config_nav_paths.first().cloned());
         }
-
-        let global_sel_valid = self
-            .selected_global_config_path
-            .as_ref()
-            .is_some_and(|sel| self.global_config_nav_paths.iter().any(|p| p == sel));
-        if !global_sel_valid {
-            self.selected_global_config_path = self
-                .config_path_for_section_in(SettingsScope::Global, self.settings_section)
-                .filter(|p| self.global_config_nav_paths.iter().any(|k| k == p))
-                .or_else(|| self.global_config_nav_paths.first().cloned());
-        }
     }
 
-    /// Saves a workspace or global `config/*.toml` document (from `self.files` if open as a tab,
-    /// else from `self.config_docs`) to disk and immediately hot-reloads effective config.
+    /// Saves a `~/.floatsuite/config/*.toml` document (from `self.files` if open as a tab,
+    /// else from `self.config_docs`) to disk and immediately hot-reloads global config.
     pub fn save_config_doc_path(&mut self, path: &Path) -> Result<(), String> {
         let open_file_id = self
             .files
@@ -3166,24 +2980,15 @@ impl FloatSuiteApp {
             doc.error = None;
         }
 
-        if self.is_global_path(path) {
-            self.reload_global_config()?;
-        } else {
-            self.reload_workspace_config()?;
-        }
+        self.reload_global_config()?;
         if self.settings_section_for_path(path) == Some(SettingsSection::Ai) {
             self.sync_ai_settings_draft_from_workspace(true);
-            let notice = if self.is_global_path(path) {
-                "已同步到全局 ai.toml"
-            } else {
-                "已同步到 ai.toml"
-            };
-            self.ai.settings_draft.save_notice = Some(notice.to_owned());
+            self.ai.settings_draft.save_notice = Some("已同步到 ai.toml".to_owned());
         }
         Ok(())
     }
 
-    /// Discards unsaved edits on a workspace or global `config/*.toml` document.
+    /// Discards unsaved edits on a `~/.floatsuite/config/*.toml` document.
     pub fn revert_config_doc_path(&mut self, path: &Path) {
         let mut clean_tab_ids = Vec::new();
         for (&fid, file) in &mut self.files {
@@ -3233,14 +3038,11 @@ impl FloatSuiteApp {
         self.test_ai_connection_from_draft();
     }
 
-    /// Resets any workspace or global `config/*.toml` file back to defaults (built-in files reset
+    /// Resets any `~/.floatsuite/config/*.toml` file back to defaults (built-in files reset
     /// both values & default `[meta]`/`[layout]`; custom files reset fields with declared `default`).
     pub fn reset_config_path_to_defaults(&mut self, path: &Path) -> Result<(), String> {
         if let Some(section) = self.settings_section_for_path(path) {
-            let scope = self
-                .settings_scope_for_path(path)
-                .unwrap_or(SettingsScope::Workspace);
-            return self.reset_settings_section_to_defaults_in(scope, section);
+            return self.reset_settings_section_to_defaults(section);
         }
         let open_fid = self
             .files
@@ -3280,46 +3082,26 @@ impl FloatSuiteApp {
         Ok(())
     }
 
-    /// Returns whether `path` is a `.toml` config file inside `<workspace>/.floatsuite/config/`
-    /// or global `~/.floatsuite/config/`.
+    /// Returns whether `path` is a `.toml` config file inside global `~/.floatsuite/config/`.
     pub fn is_config_toml_path(&self, path: &Path) -> bool {
         let is_toml = path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
-        is_toml
-            && (path.starts_with(self.global_dir.config_dir())
-                || self
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|ws| path.starts_with(ws.config_dir())))
+        is_toml && path.starts_with(self.global_dir.config_dir())
     }
 
-    /// Hot-reloads `<workspace>/.floatsuite/config/*.toml` and applies the resulting merged
-    /// effective config live.
+    /// Hot-reloads `~/.floatsuite/config/*.toml` and applies changes live.
     pub fn reload_workspace_config(&mut self) -> Result<(), String> {
-        if self.workspace.is_none() {
-            return Ok(());
-        }
-        let prev = self.effective_config();
-        let next_fp = {
-            let ws = self.workspace.as_mut().expect("checked workspace");
-            ws.load_config()
-                .map_err(|err| format!("配置文件解析失败: {err}"))?;
-            ws.config_mtime_fingerprint()
-        };
-        self.config_fingerprint = next_fp;
-        self.refresh_config_meta();
-        self.apply_effective_config_diff(prev)
+        self.reload_global_config()
     }
 
-    /// Hot-reloads global `~/.floatsuite/config/*.toml` and applies the resulting merged
-    /// effective config live.
+    /// Hot-reloads global `~/.floatsuite/config/*.toml` and applies changes live.
     pub fn reload_global_config(&mut self) -> Result<(), String> {
         let prev = self.effective_config();
         self.global_dir
             .load_config()
-            .map_err(|err| format!("全局配置文件解析失败: {err}"))?;
+            .map_err(|err| format!("配置文件解析失败: {err}"))?;
         self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
         self.refresh_config_meta();
         self.apply_effective_config_diff(prev)
@@ -3386,82 +3168,40 @@ impl FloatSuiteApp {
         Ok(())
     }
 
-    /// Resets the specified built-in workspace `.floatsuite/config/*.toml` section back to its
-    /// factory defaults on disk.
+    /// Resets the specified built-in `~/.floatsuite/config/*.toml` section back to its factory
+    /// defaults on disk, hot-reloads live state, and refreshes open editor buffers.
     pub fn reset_settings_section_to_defaults(
         &mut self,
         section: SettingsSection,
     ) -> Result<(), String> {
-        self.reset_settings_section_to_defaults_in(SettingsScope::Workspace, section)
-    }
-
-    /// Resets the specified built-in config section in `scope` (`Workspace` or `Global`) back to
-    /// its factory defaults on disk, hot-reloads live state, and refreshes open editor buffers.
-    pub fn reset_settings_section_to_defaults_in(
-        &mut self,
-        scope: SettingsScope,
-        section: SettingsSection,
-    ) -> Result<(), String> {
-        let (path, label) = match scope {
-            SettingsScope::Global => match section {
-                SettingsSection::Ai => (
-                    self.global_dir
-                        .reset_ai_config_file()
-                        .map_err(|err| format!("重置全局 ai.toml 失败: {err}"))?,
-                    "全局 AI 配置已恢复默认",
-                ),
-                SettingsSection::Proxy => (
-                    self.global_dir
-                        .reset_proxy_config_file()
-                        .map_err(|err| format!("重置全局 proxy.toml 失败: {err}"))?,
-                    "全局代理配置已恢复默认",
-                ),
-                SettingsSection::Workbench => (
-                    self.global_dir
-                        .reset_workbench_config_file()
-                        .map_err(|err| format!("重置全局 workbench.toml 失败: {err}"))?,
-                    "全局工作台配置已恢复默认",
-                ),
-                SettingsSection::Plugins => (
-                    self.global_dir
-                        .reset_plugins_config_file()
-                        .map_err(|err| format!("重置全局 plugins.toml 失败: {err}"))?,
-                    "全局插件配置已恢复默认",
-                ),
-            },
-            SettingsScope::Workspace => {
-                let Some(ws) = self.workspace.as_ref() else {
-                    return Err("请先打开一个工作区".to_owned());
-                };
-                match section {
-                    SettingsSection::Ai => (
-                        ws.reset_ai_config_file()
-                            .map_err(|err| format!("重置 ai.toml 失败: {err}"))?,
-                        "AI 配置已恢复默认",
-                    ),
-                    SettingsSection::Proxy => (
-                        ws.reset_proxy_config_file()
-                            .map_err(|err| format!("重置 proxy.toml 失败: {err}"))?,
-                        "代理配置已恢复默认",
-                    ),
-                    SettingsSection::Workbench => (
-                        ws.reset_workbench_config_file()
-                            .map_err(|err| format!("重置 workbench.toml 失败: {err}"))?,
-                        "工作台配置已恢复默认",
-                    ),
-                    SettingsSection::Plugins => (
-                        ws.reset_plugins_config_file()
-                            .map_err(|err| format!("重置 plugins.toml 失败: {err}"))?,
-                        "插件配置已恢复默认",
-                    ),
-                }
-            }
+        let (path, label) = match section {
+            SettingsSection::Ai => (
+                self.global_dir
+                    .reset_ai_config_file()
+                    .map_err(|err| format!("重置 ai.toml 失败: {err}"))?,
+                "AI 配置已恢复默认",
+            ),
+            SettingsSection::Proxy => (
+                self.global_dir
+                    .reset_proxy_config_file()
+                    .map_err(|err| format!("重置 proxy.toml 失败: {err}"))?,
+                "代理配置已恢复默认",
+            ),
+            SettingsSection::Workbench => (
+                self.global_dir
+                    .reset_workbench_config_file()
+                    .map_err(|err| format!("重置 workbench.toml 失败: {err}"))?,
+                "工作台配置已恢复默认",
+            ),
+            SettingsSection::Plugins => (
+                self.global_dir
+                    .reset_plugins_config_file()
+                    .map_err(|err| format!("重置 plugins.toml 失败: {err}"))?,
+                "插件配置已恢复默认",
+            ),
         };
 
-        match scope {
-            SettingsScope::Global => self.reload_global_config()?,
-            SettingsScope::Workspace => self.reload_workspace_config()?,
-        }
+        self.reload_global_config()?;
 
         if section == SettingsSection::Ai {
             self.sync_ai_settings_draft_from_workspace(true);
@@ -3516,17 +3256,13 @@ impl FloatSuiteApp {
     }
 
     /// Lightweight `mtime` check invoked on window focus gain to hot-reload external edits to
-    /// `.floatsuite/config/*.toml` and refresh any unmodified open editor tabs for those files.
+    /// `~/.floatsuite/config/*.toml` and refresh any unmodified open editor tabs for those files.
     pub fn check_config_mtime_on_focus(&mut self) {
-        let Some(ws) = &self.workspace else {
-            return;
-        };
-        let fp = ws.config_mtime_fingerprint();
-        if fp == self.config_fingerprint {
+        let fp = self.global_dir.config_mtime_fingerprint();
+        if fp == self.global_config_fingerprint {
             return;
         }
-        // Sync any unmodified open File tabs under `.floatsuite/config/`.
-        let cfg_dir = ws.config_dir();
+        let cfg_dir = self.global_dir.config_dir();
         for file in self.files.values_mut() {
             if !file.dirty
                 && file.path.starts_with(&cfg_dir)
@@ -3539,7 +3275,7 @@ impl FloatSuiteApp {
                 file.clamp_offsets();
             }
         }
-        match self.reload_workspace_config() {
+        match self.reload_global_config() {
             Ok(()) => {
                 self.status_message = Some("检测到外部配置改动，已自动热重载".to_owned());
             }
@@ -3551,16 +3287,15 @@ impl FloatSuiteApp {
 
     /// Applies external workspace filesystem changes in real time: refreshes clean open File
     /// and Repeater tabs from disk, re-renders the `.floatsuite/stream.proxy` template, hot-reloads
-    /// changed config TOMLs and plugins, and rescans the file tree. Dirty buffers are preserved.
+    /// workspace plugins, and rescans the file tree. Dirty buffers are preserved.
     pub fn sync_workspace_files_changed(&mut self, changed_paths: &[PathBuf]) {
         if changed_paths.is_empty() || self.workspace.is_none() {
             return;
         }
-        let (streams_changed, config_changed, plugins_changed) = {
+        let (streams_changed, plugins_changed) = {
             let ws = self.workspace.as_ref().expect("checked workspace");
             (
                 changed_paths.contains(&ws.stream_proxy_path()),
-                changed_paths.iter().any(|p| p.starts_with(ws.config_dir())),
                 changed_paths.iter().any(|p| p.starts_with(ws.plugins_dir())),
             )
         };
@@ -3624,22 +3359,6 @@ impl FloatSuiteApp {
 
         if plugins_changed {
             self.reload_plugins_with_workspace_config();
-        }
-        if config_changed {
-            let fingerprint_changed = self.workspace.as_ref().is_some_and(|ws| {
-                ws.config_mtime_fingerprint() != self.config_fingerprint
-            });
-            if fingerprint_changed {
-                match self.reload_workspace_config() {
-                    Ok(()) => {
-                        self.status_message =
-                            Some("检测到外部配置改动，已自动热重载".to_owned());
-                    }
-                    Err(err) => {
-                        self.status_message = Some(err);
-                    }
-                }
-            }
         }
 
         self.refresh_file_tree();
@@ -3709,81 +3428,35 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Toggles a plugin's enabled state, persists `disabled` to workspace or global `plugins.toml`,
+    /// Toggles a plugin's enabled state, persists `disabled` to `~/.floatsuite/config/plugins.toml`,
     /// and updates the live proxy registry immediately.
     pub fn toggle_plugin_enabled(&mut self, plugin_id: &str) {
-        let currently_disabled = self
-            .effective_config()
+        if let Some(pos) = self
+            .global_dir
+            .config
             .disabled_plugins
             .iter()
-            .any(|id| id == plugin_id);
-        if currently_disabled {
-            // Re-enabling removes the ID from whichever scope disabled it so the toggle always works.
-            if let Some(ws) = &mut self.workspace
-                && let Some(pos) = ws
-                    .config
-                    .disabled_plugins
-                    .iter()
-                    .position(|id| id == plugin_id)
-            {
-                ws.config.disabled_plugins.remove(pos);
-                let _ = ws.save_plugins_config();
-                self.config_fingerprint = ws.config_mtime_fingerprint();
-            }
-            if let Some(pos) = self
-                .global_dir
-                .config
-                .disabled_plugins
-                .iter()
-                .position(|id| id == plugin_id)
-            {
-                self.global_dir.config.disabled_plugins.remove(pos);
-                let _ = self.global_dir.save_plugins_config();
-                self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
-            }
-        } else if self.settings_scope == SettingsScope::Global || self.workspace.is_none() {
-            if !self
-                .global_dir
-                .config
-                .disabled_plugins
-                .iter()
-                .any(|id| id == plugin_id)
-            {
-                self.global_dir
-                    .config
-                    .disabled_plugins
-                    .push(plugin_id.to_owned());
-                let _ = self.global_dir.save_plugins_config();
-                self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
-            }
-        } else if let Some(ws) = &mut self.workspace
-            && !ws
-                .config
-                .disabled_plugins
-                .iter()
-                .any(|id| id == plugin_id)
+            .position(|id| id == plugin_id)
         {
-            ws.config.disabled_plugins.push(plugin_id.to_owned());
-            let _ = ws.save_plugins_config();
-            self.config_fingerprint = ws.config_mtime_fingerprint();
+            self.global_dir.config.disabled_plugins.remove(pos);
+        } else {
+            self.global_dir
+                .config
+                .disabled_plugins
+                .push(plugin_id.to_owned());
         }
-        let disabled = self.effective_config().disabled_plugins;
+        let _ = self.global_dir.save_plugins_config();
+        self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
+        let disabled = self.global_dir.config.disabled_plugins.clone();
         self.plugins.list = self.backend.set_disabled_plugins(&disabled);
     }
 
-    /// Persists the mutated `ai_*` fields into workspace `.floatsuite/config/ai.toml` (when open)
-    /// or global `~/.floatsuite/config/ai.toml` (when no workspace is open).
+    /// Persists the mutated `ai_*` fields into `~/.floatsuite/config/ai.toml`.
     pub(crate) fn persist_ai_config(&mut self) -> Result<(), String> {
-        if let Some(ws) = self.workspace.as_ref() {
-            ws.save_ai_config()
-                .map_err(|err| format!("保存 ai.toml 失败: {err}"))?;
-            self.config_fingerprint = ws.config_mtime_fingerprint();
-        } else {
-            self.global_dir
-                .save_ai_config()
-                .map_err(|err| format!("保存全局 ai.toml 失败: {err}"))?;
-            self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
-        }
+        self.global_dir
+            .save_ai_config()
+            .map_err(|err| format!("保存 ai.toml 失败: {err}"))?;
+        self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
         Ok(())
     }
 
@@ -3858,21 +3531,17 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Selects a model returned by the API listing, persists `ai.toml`, and looks up its
-    /// models.dev metadata + auto-fills reasoning levels / output limit.
+    /// Selects a model returned by the API listing, persists `~/.floatsuite/config/ai.toml`,
+    /// and looks up its models.dev metadata + auto-fills reasoning levels / output limit.
     pub fn select_ai_model(&mut self, model: String) {
         let model = model.trim().to_owned();
         if model.is_empty() {
             return;
         }
-        if self.effective_config().ai_model == model {
+        if self.global_dir.config.ai_model == model {
             return;
         }
-        if let Some(ws) = self.workspace.as_mut() {
-            ws.config.ai_model = model;
-        } else {
-            self.global_dir.config.ai_model = model;
-        }
+        self.global_dir.config.ai_model = model;
         self.ai.model_info = None;
         self.ai.model_info_not_found = false;
         self.ai.model_info_error = None;
@@ -3885,14 +3554,10 @@ impl FloatSuiteApp {
 
     /// Selects a reasoning effort level (advertised by models.dev) and persists `ai.toml`.
     pub fn set_ai_reasoning_effort(&mut self, effort: String) {
-        if self.effective_config().ai_reasoning_effort == effort {
+        if self.global_dir.config.ai_reasoning_effort == effort {
             return;
         }
-        if let Some(ws) = self.workspace.as_mut() {
-            ws.config.ai_reasoning_effort = effort;
-        } else {
-            self.global_dir.config.ai_reasoning_effort = effort;
-        }
+        self.global_dir.config.ai_reasoning_effort = effort;
         if let Err(err) = self.persist_ai_config() {
             self.ai.last_error = Some(err);
         }
@@ -3902,20 +3567,16 @@ impl FloatSuiteApp {
     /// `limit.output`) and `reasoning_effort` (default reasoning level) when unset/incompatible.
     fn apply_ai_model_info(&mut self, info: AiModelInfo) {
         let mut config_changed = false;
-        let eff = self.effective_config();
-        let target_cfg = match self.workspace.as_mut() {
-            Some(ws) => &mut ws.config,
-            None => &mut self.global_dir.config,
-        };
+        let target_cfg = &mut self.global_dir.config;
         if info.reasoning_options.is_empty() {
-            if !info.reasoning && !eff.ai_reasoning_effort.is_empty() {
+            if !info.reasoning && !target_cfg.ai_reasoning_effort.is_empty() {
                 target_cfg.ai_reasoning_effort.clear();
                 config_changed = true;
             }
         } else if !info
             .reasoning_options
             .iter()
-            .any(|level| level == &eff.ai_reasoning_effort)
+            .any(|level| level == &target_cfg.ai_reasoning_effort)
         {
             let default_level = info
                 .reasoning_options
@@ -3940,9 +3601,9 @@ impl FloatSuiteApp {
         if let Some(limit_output) = info.limit_output {
             let limit = limit_output.clamp(1, 1_000_000);
             let previous_auto = self.ai.auto_max_tokens;
-            if eff.ai_max_tokens == 0
-                || Some(eff.ai_max_tokens) == previous_auto
-                || eff.ai_max_tokens > limit
+            if target_cfg.ai_max_tokens == 0
+                || Some(target_cfg.ai_max_tokens) == previous_auto
+                || target_cfg.ai_max_tokens > limit
             {
                 target_cfg.ai_max_tokens = limit;
                 config_changed = true;
@@ -3958,14 +3619,9 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Synchronizes `ai.settings_draft` from the active effective config when switching workspaces
-    /// or discarding uncommitted edits.
+    /// Synchronizes `ai.settings_draft` from `~/.floatsuite/config/ai.toml`.
     pub fn sync_ai_settings_draft_from_workspace(&mut self, force: bool) {
-        let sync_root = self
-            .workspace
-            .as_ref()
-            .map(|ws| ws.root.clone())
-            .unwrap_or_else(|| self.global_dir.root.clone());
+        let sync_root = self.global_dir.root.clone();
         if !force
             && self.ai.settings_draft.synced_workspace.as_deref() == Some(sync_root.as_path())
             && self.ai.settings_draft.dirty_connection
@@ -3984,53 +3640,22 @@ impl FloatSuiteApp {
     }
 
     /// Commits the uncommitted AI Settings connection draft (`base_url` / `api_key` / `models_dev_url`)
-    /// to whichever `ai.toml` (global or workspace) was being tested, then refreshes `/models`.
+    /// to `~/.floatsuite/config/ai.toml`, then refreshes `/models`.
     pub fn commit_ai_settings_draft(&mut self, fetch_models: bool) {
         let (base_url, api_key, models_dev_url) = (
             self.ai.settings_draft.base_url.trim().to_owned(),
             self.ai.settings_draft.api_key.trim().to_owned(),
             self.ai.settings_draft.models_dev_url.trim().to_owned(),
         );
-        let save_to_global = self
-            .ai
-            .settings_draft
-            .target_ai_path
-            .as_deref()
-            .is_some_and(|p| self.is_global_path(p))
-            || self.workspace.is_none();
-        let (ai_path, persist_res) = if save_to_global {
-            self.global_dir.config.ai_base_url = base_url;
-            self.global_dir.config.ai_api_key = api_key;
-            self.global_dir.config.ai_models_dev_url = models_dev_url;
-            let p = self.global_dir.ai_config_path();
-            let res = self
-                .global_dir
-                .save_ai_config()
-                .map_err(|err| format!("保存全局 ai.toml 失败: {err}"));
-            if res.is_ok() {
-                self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
-            }
-            (p, res)
-        } else if let Some(ws) = self.workspace.as_mut() {
-            ws.config.ai_base_url = base_url;
-            ws.config.ai_api_key = api_key;
-            ws.config.ai_models_dev_url = models_dev_url;
-            let p = ws.ai_config_path();
-            let res = self.persist_ai_config();
-            (p, res)
-        } else {
-            return;
-        };
-        match persist_res {
+        self.global_dir.config.ai_base_url = base_url;
+        self.global_dir.config.ai_api_key = api_key;
+        self.global_dir.config.ai_models_dev_url = models_dev_url;
+        let ai_path = self.global_dir.ai_config_path();
+        match self.persist_ai_config() {
             Ok(()) => {
                 self.ai.settings_draft.dirty_connection = false;
                 self.ai.settings_draft.host_changed_since_save = false;
-                let notice = if save_to_global {
-                    "已同步到全局 ai.toml"
-                } else {
-                    "已同步到 ai.toml"
-                };
-                self.ai.settings_draft.save_notice = Some(notice.to_owned());
+                self.ai.settings_draft.save_notice = Some("已同步到 ai.toml".to_owned());
                 self.sync_open_config_file_tab(&ai_path);
                 if fetch_models {
                     self.refresh_ai_models();
@@ -6381,15 +6006,7 @@ impl FloatSuiteApp {
                         .as_deref()
                         .is_some_and(|p| self.is_config_toml_path(p))
                     {
-                        let reload_res = if saved_path
-                            .as_deref()
-                            .is_some_and(|p| self.is_global_path(p))
-                        {
-                            self.reload_global_config()
-                        } else {
-                            self.reload_workspace_config()
-                        };
-                        match reload_res {
+                        match self.reload_global_config() {
                             Ok(()) => {
                                 self.status_message =
                                     Some(format!("已保存并热重载配置 {label}"));
@@ -7209,33 +6826,30 @@ impl FloatSuiteApp {
     }
 
     pub fn persist_workspace_config(&mut self) {
-        let Some(ws) = &mut self.workspace else {
-            return;
-        };
         let trimmed = self.proxy.listen_addr_input.trim();
         let preset_key = self.keymap_preset.as_key();
-        let proxy_changed = ws.config.listen_addr != trimmed
-            || ws.config.strict_upstream_tls != self.proxy.strict_upstream_tls;
-        let workbench_changed = ws.config.keymap_preset != preset_key;
+        let proxy_changed = self.global_dir.config.listen_addr != trimmed
+            || self.global_dir.config.strict_upstream_tls != self.proxy.strict_upstream_tls;
+        let workbench_changed = self.global_dir.config.keymap_preset != preset_key;
         if !proxy_changed && !workbench_changed {
             return;
         }
         if proxy_changed {
-            ws.config.listen_addr = trimmed.to_owned();
-            ws.config.strict_upstream_tls = self.proxy.strict_upstream_tls;
-            if let Err(err) = ws.save_proxy_config() {
+            self.global_dir.config.listen_addr = trimmed.to_owned();
+            self.global_dir.config.strict_upstream_tls = self.proxy.strict_upstream_tls;
+            if let Err(err) = self.global_dir.save_proxy_config() {
                 self.status_message = Some(format!("保存代理配置失败: {err}"));
                 return;
             }
         }
         if workbench_changed {
-            ws.config.keymap_preset = preset_key.to_owned();
-            if let Err(err) = ws.save_workbench_config() {
+            self.global_dir.config.keymap_preset = preset_key.to_owned();
+            if let Err(err) = self.global_dir.save_workbench_config() {
                 self.status_message = Some(format!("保存工作台配置失败: {err}"));
                 return;
             }
         }
-        self.config_fingerprint = ws.config_mtime_fingerprint();
+        self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
     }
 
     /// Opens a platform-native file or folder dialog (uses Winc-style persistent STA `rfd` on
@@ -7630,13 +7244,7 @@ impl FloatSuiteApp {
                                     eff.ai_base_url.trim(),
                                     eff.ai_api_key.trim()
                                 ));
-                                let ai_path = self
-                                    .ai
-                                    .settings_draft
-                                    .target_ai_path
-                                    .clone()
-                                    .or_else(|| self.workspace.as_ref().map(|ws| ws.ai_config_path()))
-                                    .unwrap_or_else(|| self.global_dir.ai_config_path());
+                                let ai_path = self.global_dir.ai_config_path();
                                 if let Ok(fresh) = fs::read_to_string(&ai_path) {
                                     let mut synced_fids = Vec::new();
                                     for (&fid, file) in &mut self.files {

@@ -75,12 +75,12 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
 #[test]
 fn terminal_tab_keeps_focus_and_settings_listen_addr_saves_on_submit() {
     let dir = tempfile::tempdir().expect("create temp workspace");
-    let config_path = dir.path().join(".floatsuite/config/proxy.toml");
 
     let mut h = Harness::with(
         Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
+    let config_path = h.app.global_dir.proxy_config_path();
 
     // Tab while terminal canvas is focused must keep focus inside the terminal.
     h.click(Role::Button, "切换底部终端");
@@ -796,12 +796,12 @@ fn history_empty_state_in_place_and_copy_curl_autoloads_unselected_row() {
 #[test]
 fn listen_addr_blur_without_change_skips_persisting_config_toml() {
     let dir = tempfile::tempdir().expect("create temp workspace");
-    let config_path = dir.path().join(".floatsuite/config/proxy.toml");
 
     let mut h = Harness::with(
         Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
+    let config_path = h.app.global_dir.proxy_config_path();
     h.app.open_proxy_tab();
     h.frame();
 
@@ -1044,10 +1044,11 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_f
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // `.floatsuite` and `.floatsuite/repeater` are expanded by default at the top of the sidebar;
-    // renderable directories (`config`, `plugins`) start collapsed until their chevron is clicked.
+    // Virtual global `~/.floatsuite` is mounted above project `.floatsuite` (which has `plugins`,
+    // `repeater`, `history.flow`, and NO `config/` folder).
+    assert!(h.find(Role::TreeItem, "~/.floatsuite").is_some());
     assert!(h.find(Role::TreeItem, ".floatsuite").is_some());
-    assert!(h.find(Role::TreeItem, "config").is_some());
+    assert!(h.find(Role::TreeItem, "config").is_none());
     assert!(h.find(Role::TreeItem, "plugins").is_some());
     assert!(h.find(Role::TreeItem, "proxy.toml").is_none());
     assert!(h.find(Role::TreeItem, "repeater").is_some());
@@ -1476,7 +1477,7 @@ fn plugins_tab_creates_template_toggles_and_reloads() {
         .expect("api-signer present");
     assert!(!signer.enabled);
     let cfg_toml =
-        std::fs::read_to_string(dir.path().join(".floatsuite/config/plugins.toml")).expect("read plugins config");
+        std::fs::read_to_string(h.app.global_dir.plugins_config_path()).expect("read plugins config");
     assert!(cfg_toml.contains("api-signer"));
 
     // Write a broken syntax `.plugin/` bundle and click reload -> error surfaced without breaking valid plugin
@@ -1801,7 +1802,7 @@ fn winc_keymap_presets_tab_switching_and_terminal_focus_arbitration() {
     // Switch keymap preset to IntelliJ IDEA (Winc default) and verify persistence + new bindings.
     h.app.set_keymap_preset(KeymapPreset::Idea);
     h.frame();
-    let cfg = fs::read_to_string(dir.path().join(".floatsuite/config/workbench.toml"))
+    let cfg = fs::read_to_string(h.app.global_dir.workbench_config_path())
         .expect("read workbench.toml");
     assert!(cfg.contains("keymap_preset = \"idea\""));
 
@@ -2004,15 +2005,15 @@ fn sidebar_single_click_expands_folder_shift_multi_select_and_config_hot_reload(
     );
 
     // 1) Clicking `.floatsuite` folder row body collapses it; clicking again expands it.
-    assert!(h.find(Role::TreeItem, "config").is_some());
+    assert!(h.find(Role::TreeItem, "repeater").is_some());
     h.click(Role::TreeItem, ".floatsuite");
     assert!(
-        h.find(Role::TreeItem, "config").is_none(),
+        h.find(Role::TreeItem, "repeater").is_none(),
         "single-clicking folder row body must collapse it"
     );
     h.click(Role::TreeItem, ".floatsuite");
     assert!(
-        h.find(Role::TreeItem, "config").is_some(),
+        h.find(Role::TreeItem, "repeater").is_some(),
         "single-clicking collapsed folder row body must expand it"
     );
 
@@ -2082,8 +2083,9 @@ fn sidebar_single_click_expands_folder_shift_multi_select_and_config_hot_reload(
     assert_eq!(h.app.history.rows.len(), 1);
     assert_eq!(h.app.history.rows[0].path, "/one");
 
-    // 4) In-app edit & save of `.floatsuite/config/proxy.toml` (via Source mode) hot-reloads proxy settings live.
-    h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
+    // 4) In-app edit & save of `~/.floatsuite/config/proxy.toml` (via Source mode) hot-reloads proxy settings live.
+    h.app.tree_expanded.insert(h.app.global_dir.root.clone());
+    h.app.tree_expanded.insert(h.app.global_dir.config_dir());
     h.frame();
     h.click(Role::TreeItem, "proxy.toml");
     h.click(Role::Button, "TOML 源码模式");
@@ -2102,10 +2104,10 @@ fn sidebar_single_click_expands_folder_shift_multi_select_and_config_hot_reload(
     assert!(h.app.proxy.intercept_enabled);
     assert!(h.app.proxy.strict_upstream_tls);
 
-    // 5) External edit to `.floatsuite/config/workbench.toml` hot-reloads automatically on focus gain.
+    // 5) External edit to `~/.floatsuite/config/workbench.toml` hot-reloads automatically on focus gain.
     fs::write(
-        dir.path().join(".floatsuite/config/workbench.toml"),
-        "keymap_preset = \"idea\"\nopen_tabs = []\n",
+        h.app.global_dir.workbench_config_path(),
+        "keymap_preset = \"idea\"\n",
     )
     .expect("externally edit workbench.toml");
     h.app.plugins.was_window_focused = false;
@@ -2526,22 +2528,23 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
     });
 
     let dir = tempfile::tempdir().expect("tempdir");
-    fs::create_dir_all(dir.path().join(".floatsuite/config")).expect("config dir");
-    fs::write(
-        dir.path().join(".floatsuite/config/ai.toml"),
-        format!(
-            "base_url = \"http://127.0.0.1:{mock_port}/v1\"\napi_key = \"test-key\"\nmodel = \"mock-model\"\nmax_tokens = 0\nreasoning_effort = \"\"\nmodels_dev_url = \"http://127.0.0.1:{mock_port}/models-dev/api.json\"\n"
-        ),
-    )
-    .expect("write ai.toml");
-    let mut h = Harness::with(
-        Setup::new().size(1280, 800),
-        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
-    );
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    let ai_toml_path = app.global_dir.ai_config_path();
+    app.global_dir.config.ai_base_url = format!("http://127.0.0.1:{mock_port}/v1");
+    app.global_dir.config.ai_api_key = "test-key".to_owned();
+    app.global_dir.config.ai_model = "mock-model".to_owned();
+    app.global_dir.config.ai_max_tokens = 0;
+    app.global_dir.config.ai_reasoning_effort.clear();
+    app.global_dir.config.ai_models_dev_url =
+        format!("http://127.0.0.1:{mock_port}/models-dev/api.json");
+    app.global_dir.save_ai_config().expect("save global ai.toml");
+    app.reload_global_config().expect("reload global config");
+    let mut h = Harness::with(Setup::new().size(1280, 800), app);
 
-    // 1) Clicking `.floatsuite/config/ai.toml` standalone renders the exact same TOML-driven AI
-    //    Settings view embedded inside `.floatsuite/config` (presets, Base URL, masked API Key, Test button, model).
-    h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
+    // 1) Clicking `~/.floatsuite/config/ai.toml` standalone renders the exact same TOML-driven AI
+    //    Settings view embedded inside `~/.floatsuite/config` (presets, Base URL, masked API Key, Test button, model).
+    h.app.tree_expanded.insert(h.app.global_dir.root.clone());
+    h.app.tree_expanded.insert(h.app.global_dir.config_dir());
     h.frame();
     h.click(Role::TreeItem, "ai.toml");
     h.frame();
@@ -2569,7 +2572,7 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
     pump_until(&mut h, Duration::from_secs(5), |h| {
         h.app.ai.models.len() == 2
             && h.app.ai.model_info.is_some()
-            && h.app.workspace.as_ref().is_some_and(|ws| ws.config.ai_max_tokens == 16384)
+            && h.app.global_dir.config.ai_max_tokens == 16384
     });
     assert_eq!(h.app.ai.models, vec!["mock-model", "mock-reasoner"]);
     let info = h.app.ai.model_info.clone().expect("models.dev info");
@@ -2579,8 +2582,7 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
     assert_eq!(info.limit_output, Some(16384));
     assert!(info.temperature && info.tool_call && !info.reasoning);
     assert!(h.find(Role::Button, "AI 模型选择").is_some());
-    let ai_toml_after_autofill = fs::read_to_string(dir.path().join(".floatsuite/config/ai.toml"))
-        .expect("read ai.toml");
+    let ai_toml_after_autofill = fs::read_to_string(&ai_toml_path).expect("read ai.toml");
     assert!(ai_toml_after_autofill.contains("max_tokens = 16384"));
     let initial_reqs = recorded
         .lock()
@@ -2602,11 +2604,9 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
     h.frame();
     pump_until(&mut h, Duration::from_secs(5), |h| {
         h.app.ai.model_info.as_ref().is_some_and(|i| i.name == "Mock Reasoner")
-            && h.app.workspace.as_ref().is_some_and(|ws| {
-                ws.config.ai_model == "mock-reasoner"
-                    && ws.config.ai_reasoning_effort == "medium"
-                    && ws.config.ai_max_tokens == 131072
-            })
+            && h.app.global_dir.config.ai_model == "mock-reasoner"
+            && h.app.global_dir.config.ai_reasoning_effort == "medium"
+            && h.app.global_dir.config.ai_max_tokens == 131072
     });
     h.frame();
     // Choosing another reasoning tier via the compact left-aligned reasoning popover persists it.
@@ -2617,12 +2617,8 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
     assert!(h.find(Role::Label, "高").is_some());
     h.click(Role::Label, "高");
     h.frame();
-    assert_eq!(
-        h.app.workspace.as_ref().map(|ws| ws.config.ai_reasoning_effort.clone()),
-        Some("high".to_owned())
-    );
-    let ai_toml_after_model_switch =
-        fs::read_to_string(dir.path().join(".floatsuite/config/ai.toml")).expect("read ai.toml");
+    assert_eq!(h.app.global_dir.config.ai_reasoning_effort, "high");
+    let ai_toml_after_model_switch = fs::read_to_string(&ai_toml_path).expect("read ai.toml");
     assert!(ai_toml_after_model_switch.contains("model = \"mock-reasoner\""));
     assert!(ai_toml_after_model_switch.contains("max_tokens = 131072"));
     assert!(ai_toml_after_model_switch.contains("reasoning_effort = \"high\""));
@@ -3031,9 +3027,10 @@ fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) `.floatsuite/config/proxy.toml` standalone renders the exact same TOML-driven Proxy view
-    //    as embedded `.floatsuite/config` (`auto_save = true` + `可视化 | 源码` toggle).
-    h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
+    // 1) `~/.floatsuite/config/proxy.toml` standalone renders the exact same TOML-driven Proxy view
+    //    as embedded `~/.floatsuite/config` (`auto_save = true` + `可视化 | 源码` toggle).
+    h.app.tree_expanded.insert(h.app.global_dir.root.clone());
+    h.app.tree_expanded.insert(h.app.global_dir.config_dir());
     h.frame();
     h.click(Role::TreeItem, "proxy.toml");
     assert!(h.find(Role::Label, "代理与 TLS").is_some());
@@ -3046,17 +3043,10 @@ fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_
     h.click(Role::Switch, "TOML intercept_on_start");
     h.click(Role::Switch, "TOML strict_upstream_tls");
     h.frame();
-    assert!(
-        h.app
-            .workspace
-            .as_ref()
-            .expect("workspace")
-            .config
-            .intercept_on_start
-    );
+    assert!(h.app.global_dir.config.intercept_on_start);
     assert!(h.app.proxy.strict_upstream_tls);
     let saved_proxy =
-        fs::read_to_string(dir.path().join(".floatsuite/config/proxy.toml")).expect("read proxy.toml");
+        fs::read_to_string(h.app.global_dir.proxy_config_path()).expect("read proxy.toml");
     assert!(saved_proxy.contains("intercept_on_start = true"));
     assert!(saved_proxy.contains("strict_upstream_tls = true"));
     assert!(saved_proxy.contains("[meta]"));
@@ -3205,14 +3195,6 @@ fn ai_sidebar_streams_sse_reasoning_markdown_stops_and_attaches_flow_context() {
     });
 
     let dir = tempfile::tempdir().expect("tempdir");
-    fs::create_dir_all(dir.path().join(".floatsuite/config")).expect("config dir");
-    fs::write(
-        dir.path().join(".floatsuite/config/ai.toml"),
-        format!(
-            "base_url = \"http://127.0.0.1:{mock_port}/v1\"\napi_key = \"\"\nmodel = \"sse-reasoner\"\nmax_tokens = 0\nreasoning_effort = \"\"\nmodels_dev_url = \"\"\n"
-        ),
-    )
-    .expect("write ai.toml");
     let http_path = dir.path().join(".floatsuite/repeater/demo.http");
     fs::create_dir_all(http_path.parent().unwrap()).expect("rep dir");
     fs::write(
@@ -3221,10 +3203,16 @@ fn ai_sidebar_streams_sse_reasoning_markdown_stops_and_attaches_flow_context() {
     )
     .expect("write repeater");
 
-    let mut h = Harness::with(
-        Setup::new().size(1280, 800),
-        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
-    );
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    app.global_dir.config.ai_base_url = format!("http://127.0.0.1:{mock_port}/v1");
+    app.global_dir.config.ai_api_key.clear();
+    app.global_dir.config.ai_model = "sse-reasoner".to_owned();
+    app.global_dir.config.ai_max_tokens = 0;
+    app.global_dir.config.ai_reasoning_effort.clear();
+    app.global_dir.config.ai_models_dev_url.clear();
+    app.global_dir.save_ai_config().expect("save global ai.toml");
+    app.reload_global_config().expect("reload global");
+    let mut h = Harness::with(Setup::new().size(1280, 800), app);
     h.app.open_repeater_file(http_path);
     h.frame();
 
@@ -3293,7 +3281,7 @@ fn ai_sidebar_streams_sse_reasoning_markdown_stops_and_attaches_flow_context() {
 fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_and_no_workspace() {
     use floatsuite_app::state::{AiConnectionTestStatus, SettingsSection, ThemeMode};
 
-    // 1) Without an open workspace, Settings opens directly into Global Settings (`~/.floatsuite/config`)
+    // 1) Without an open workspace, Settings opens directly into unified Settings (`~/.floatsuite/config`)
     //    with full WYSIWYG TOML forms and working theme toggle.
     let mut h_empty = Harness::with(
         Setup::new().size(1280, 800),
@@ -3301,7 +3289,7 @@ fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_a
     );
     h_empty.click(Role::Button, "设置");
     h_empty.frame();
-    assert!(h_empty.find(Role::Label, "全局设置").is_some());
+    assert!(h_empty.find(Role::Label, "~/.floatsuite/config").is_some());
     assert!(h_empty.find(Role::TextInput, "TOML base_url").is_some());
     h_empty.click(Role::Button, "工作台与快捷键");
     h_empty.frame();
@@ -3329,18 +3317,18 @@ fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_a
     });
 
     let dir = tempfile::tempdir().expect("tempdir");
-    fs::create_dir_all(dir.path().join(".floatsuite/config")).expect("config dir");
-    let ai_toml_path = dir.path().join(".floatsuite/config/ai.toml");
-    let initial_ai_toml = format!(
-        "base_url = \"http://127.0.0.1:{mock_port}/v1\"\napi_key = \"sk-secret-key\"\nmodel = \"gpt-test-1\"\nmax_tokens = 0\nreasoning_effort = \"\"\nmodels_dev_url = \"\"\n"
-    );
-    fs::write(&ai_toml_path, &initial_ai_toml).expect("write ai.toml");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    let ai_toml_path = app.global_dir.ai_config_path();
+    app.global_dir.config.ai_base_url = format!("http://127.0.0.1:{mock_port}/v1");
+    app.global_dir.config.ai_api_key = "sk-secret-key".to_owned();
+    app.global_dir.config.ai_model = "gpt-test-1".to_owned();
+    app.global_dir.config.ai_max_tokens = 0;
+    app.global_dir.config.ai_reasoning_effort.clear();
+    app.global_dir.config.ai_models_dev_url.clear();
+    app.global_dir.save_ai_config().expect("save ai.toml");
+    app.reload_global_config().expect("reload global");
 
-    let mut h = Harness::with(
-        Setup::new().size(1280, 800),
-        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
-    );
-    // Opening a legacy workspace backfills `[meta]` + `[layout]` into ai.toml while preserving all values.
+    let mut h = Harness::with(Setup::new().size(1280, 800), app);
     let ai_toml_before_preset = fs::read_to_string(&ai_toml_path).expect("read backfilled ai.toml");
     assert!(ai_toml_before_preset.contains("[meta]"));
     assert!(ai_toml_before_preset.contains("[layout]"));
@@ -3380,7 +3368,8 @@ fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_a
     });
 
     // Making an unsaved edit in ai.toml Source tab surfaces a dirty conflict warning in Settings.
-    h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
+    h.app.tree_expanded.insert(h.app.global_dir.root.clone());
+    h.app.tree_expanded.insert(h.app.global_dir.config_dir());
     h.frame();
     h.click(Role::TreeItem, "ai.toml");
     h.frame();
@@ -3394,8 +3383,8 @@ fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_a
     assert!(h.find(Role::Button, "跳转到未保存配置标签").is_some());
 
     // True WYSIWYG proof: removing `presets` from ai.toml removes the preset bar from Settings
-    // (nothing is hardcoded!), and adding `.floatsuite/config/custom.toml` adds it to Settings!
-    let custom_cfg = dir.path().join(".floatsuite/config/custom.toml");
+    // (nothing is hardcoded!), and adding `~/.floatsuite/config/custom.toml` adds it to Settings!
+    let custom_cfg = h.app.global_dir.config_dir().join("custom.toml");
     fs::write(
         &custom_cfg,
         "flag = true\n\n[meta]\ntitle = \"自定义配置\"\n\n[layout.fields.flag]\nlabel = \"自定义开关\"\n",
@@ -3430,7 +3419,7 @@ fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_a
     );
     assert!(
         h.find(Role::Button, "自定义配置").is_some(),
-        "custom .floatsuite/config/custom.toml must automatically appear in Settings left rail"
+        "custom ~/.floatsuite/config/custom.toml must automatically appear in Settings left rail"
     );
 }
 
@@ -3468,20 +3457,18 @@ fn ai_composer_is_tall_allows_reasoning_without_models_dev_and_enter_sends_while
     });
 
     let dir = tempfile::tempdir().expect("tempdir");
-    fs::create_dir_all(dir.path().join(".floatsuite/config")).expect("config dir");
-    let ai_toml_path = dir.path().join(".floatsuite/config/ai.toml");
-    fs::write(
-        &ai_toml_path,
-        format!(
-            "base_url = \"http://127.0.0.1:{mock_port}/v1\"\napi_key = \"\"\nmodel = \"auto/deepseek-v4.1-flash\"\nmax_tokens = 0\nreasoning_effort = \"\"\nmodels_dev_url = \"\"\n"
-        ),
-    )
-    .expect("write ai.toml");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    let ai_toml_path = app.global_dir.ai_config_path();
+    app.global_dir.config.ai_base_url = format!("http://127.0.0.1:{mock_port}/v1");
+    app.global_dir.config.ai_api_key.clear();
+    app.global_dir.config.ai_model = "auto/deepseek-v4.1-flash".to_owned();
+    app.global_dir.config.ai_max_tokens = 0;
+    app.global_dir.config.ai_reasoning_effort.clear();
+    app.global_dir.config.ai_models_dev_url.clear();
+    app.global_dir.save_ai_config().expect("save ai.toml");
+    app.reload_global_config().expect("reload global");
 
-    let mut h = Harness::with(
-        Setup::new().size(1280, 800),
-        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
-    );
+    let mut h = Harness::with(Setup::new().size(1280, 800), app);
     h.click(Role::Button, "切换 AI 面板");
     h.frame();
 
@@ -3501,13 +3488,7 @@ fn ai_composer_is_tall_allows_reasoning_without_models_dev_and_enter_sends_while
     h.frame();
     h.click(Role::Label, "高");
     h.frame();
-    assert_eq!(
-        h.app
-            .workspace
-            .as_ref()
-            .map(|ws| ws.config.ai_reasoning_effort.as_str()),
-        Some("high")
-    );
+    assert_eq!(h.app.global_dir.config.ai_reasoning_effort.as_str(), "high");
     assert!(
         fs::read_to_string(&ai_toml_path)
             .expect("read ai.toml")
@@ -4665,20 +4646,15 @@ fn ai_sidebar_supports_queue_follow_up_interrupt_steer_and_clipboard_image_paste
     });
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let config_dir = dir.path().join(".floatsuite/config");
-    fs::create_dir_all(&config_dir).expect("config dir");
-    fs::write(
-        config_dir.join("ai.toml"),
-        format!(
-            "base_url = \"http://{addr}/v1\"\napi_key = \"sk-test\"\nmodel = \"vision-demo\"\nmax_tokens = 2048\n"
-        ),
-    )
-    .expect("write ai.toml");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    app.global_dir.config.ai_base_url = format!("http://{addr}/v1");
+    app.global_dir.config.ai_api_key = "sk-test".to_owned();
+    app.global_dir.config.ai_model = "vision-demo".to_owned();
+    app.global_dir.config.ai_max_tokens = 2048;
+    app.global_dir.save_ai_config().expect("save ai.toml");
+    app.reload_global_config().expect("reload global");
 
-    let mut h = Harness::with(
-        Setup::new().size(1360, 860),
-        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
-    );
+    let mut h = Harness::with(Setup::new().size(1360, 860), app);
     h.click(Role::Button, "切换 AI 面板");
     for _ in 0..25 {
         h.advance(Duration::from_millis(20));
@@ -4928,17 +4904,8 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
     });
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let config_dir = dir.path().join(".floatsuite/config");
     let plugins_dir = dir.path().join(".floatsuite/plugins");
-    fs::create_dir_all(&config_dir).expect("config dir");
     fs::create_dir_all(&plugins_dir).expect("plugins dir");
-    fs::write(
-        config_dir.join("ai.toml"),
-        format!(
-            "base_url = \"http://{addr}/v1\"\napi_key = \"sk-test\"\nmodel = \"agent-model\"\nmax_tokens = 2048\n"
-        ),
-    )
-    .expect("write ai.toml");
     let plugin_bundle = plugins_dir.join("shiro-demo.plugin");
     fs::create_dir_all(&plugin_bundle).expect("shiro-demo bundle");
     let plugin_path = plugin_bundle.join("index.js");
@@ -4948,10 +4915,15 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
     )
     .expect("write shiro-demo.plugin/index.js");
 
-    let mut h = Harness::with(
-        Setup::new().size(1360, 860),
-        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
-    );
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    app.global_dir.config.ai_base_url = format!("http://{addr}/v1");
+    app.global_dir.config.ai_api_key = "sk-test".to_owned();
+    app.global_dir.config.ai_model = "agent-model".to_owned();
+    app.global_dir.config.ai_max_tokens = 2048;
+    app.global_dir.save_ai_config().expect("save ai.toml");
+    app.reload_global_config().expect("reload global");
+
+    let mut h = Harness::with(Setup::new().size(1360, 860), app);
     pump_until(&mut h, Duration::from_secs(3), |h| {
         h.app
             .plugins
@@ -5210,17 +5182,8 @@ fn plugin_render_error_one_click_ai_fix_loops_check_plugin_and_recovers() {
     });
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let config_dir = dir.path().join(".floatsuite/config");
     let plugins_dir = dir.path().join(".floatsuite/plugins");
-    fs::create_dir_all(&config_dir).expect("config dir");
     fs::create_dir_all(&plugins_dir).expect("plugins dir");
-    fs::write(
-        config_dir.join("ai.toml"),
-        format!(
-            "base_url = \"http://{addr}/v1\"\napi_key = \"sk-test\"\nmodel = \"fix-model\"\nmax_tokens = 2048\n"
-        ),
-    )
-    .expect("write ai.toml");
     let plugin_path = plugins_dir.join("broken-table.plugin");
     fs::create_dir_all(&plugin_path).expect("broken-table bundle");
     fs::write(
@@ -5246,10 +5209,15 @@ export function render() {
     )
     .expect("write broken-table.plugin");
 
-    let mut h = Harness::with(
-        Setup::new().size(1360, 860),
-        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
-    );
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    app.global_dir.config.ai_base_url = format!("http://{addr}/v1");
+    app.global_dir.config.ai_api_key = "sk-test".to_owned();
+    app.global_dir.config.ai_model = "fix-model".to_owned();
+    app.global_dir.config.ai_max_tokens = 2048;
+    app.global_dir.save_ai_config().expect("save ai.toml");
+    app.reload_global_config().expect("reload global");
+
+    let mut h = Harness::with(Setup::new().size(1360, 860), app);
     pump_until(&mut h, Duration::from_secs(3), |h| {
         h.app
             .plugins
@@ -6138,7 +6106,6 @@ export function render() {{
 #[test]
 fn floatsuite_renderable_dirs_config_and_plugins_render_on_click_and_expand_only_on_chevron() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let config_dir = dir.path().join(".floatsuite/config");
     let plugins_dir = dir.path().join(".floatsuite/plugins");
     let bundle_dir = plugins_dir.join("demo-tool.plugin");
     fs::create_dir_all(&bundle_dir).expect("create bundle dir");
@@ -6161,6 +6128,9 @@ export function render() {
         Setup::new().size(1360, 860),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
+    let config_dir = h.app.global_dir.config_dir();
+    h.app.tree_expanded.insert(h.app.global_dir.root.clone());
+    h.frame();
     pump_until(&mut h, Duration::from_secs(3), |h| {
         h.app
             .plugins
@@ -6169,13 +6139,13 @@ export function render() {
             .any(|p| p.manifest.id == "demo-tool")
     });
 
-    // Both designated `.floatsuite/` renderable directories start collapsed.
+    // Both designated renderable directories (`~/.floatsuite/config` and `.floatsuite/plugins`) start collapsed.
     assert!(!h.app.tree_expanded.contains(&config_dir));
     assert!(!h.app.tree_expanded.contains(&plugins_dir));
     assert!(h.find(Role::TreeItem, "proxy.toml").is_none());
     assert!(h.find(Role::TreeItem, "demo-tool.plugin").is_none());
 
-    // 1) Clicking the row body of `.floatsuite/config` opens Settings WITHOUT expanding `config`.
+    // 1) Clicking the row body of `~/.floatsuite/config` opens Settings WITHOUT expanding `config`.
     let cfg_rect = h
         .find(Role::TreeItem, "config")
         .expect("config tree item")
@@ -6194,12 +6164,12 @@ export function render() {
     );
     assert!(
         !h.app.tree_expanded.contains(&config_dir),
-        "clicking .floatsuite/config row must render Settings without expanding"
+        "clicking ~/.floatsuite/config row must render Settings without expanding"
     );
     assert!(h.find(Role::TreeItem, "proxy.toml").is_none());
 
     // 2) Clicking ONLY the leading chevron arrow of `config` (depth 1: PAD(6) + 1*INDENT(16) + 8 = 30px)
-    //    expands it to reveal raw TOML config files, and clicking `proxy.toml` opens plain source editor.
+    //    expands it to reveal raw TOML config files, and clicking `proxy.toml` opens visual editor.
     let cfg_rect = h
         .find(Role::TreeItem, "config")
         .expect("config tree item")
@@ -6212,7 +6182,7 @@ export function render() {
     h.frame();
     assert!(
         h.app.tree_expanded.contains(&config_dir),
-        "clicking leading chevron arrow must expand .floatsuite/config"
+        "clicking leading chevron arrow must expand ~/.floatsuite/config"
     );
     assert!(h.find(Role::TreeItem, "proxy.toml").is_some());
     assert!(h.find(Role::TreeItem, "ai.toml").is_some());
@@ -6226,6 +6196,10 @@ export function render() {
     assert!(h.find(Role::TextInput, "TOML listen_addr").is_some());
     assert!(h.find(Role::Button, "设置页导出 CA 证书").is_some());
     assert!(h.find(Role::Button, "TOML 源码模式").is_some());
+
+    // Collapse `~/.floatsuite` so `plugins` uniquely resolves to `.floatsuite/plugins` below.
+    h.app.tree_expanded.remove(&h.app.global_dir.root);
+    h.frame();
 
     // 3) Clicking the row body of `.floatsuite/plugins` opens Plugins management WITHOUT expanding `plugins`.
     let plugins_rect = h
@@ -6465,12 +6439,6 @@ label = "最大重试次数"
 #[test]
 fn config_locks_and_restore_defaults_work_for_builtin_settings_and_toml_meta() {
     let dir = tempfile::tempdir().expect("tempdir");
-    fs::create_dir_all(dir.path().join(".floatsuite/config")).expect("create config dir");
-    fs::write(
-        dir.path().join(".floatsuite/config/proxy.toml"),
-        "listen_addr = \"127.0.0.1:9999\"\nintercept_on_start = true\nstrict_upstream_tls = true\n",
-    )
-    .expect("write custom proxy.toml");
 
     let custom_toml = dir.path().join("locked-demo.toml");
     fs::write(
@@ -6505,13 +6473,21 @@ default = "127.0.0.1"
     )
     .expect("write locked-demo.toml");
 
-    let mut h = Harness::with(
-        Setup::new().size(1280, 900),
-        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
-    );
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    let proxy_path = app.global_dir.proxy_config_path();
+    let updated_proxy = fs::read_to_string(&proxy_path)
+        .expect("read proxy.toml")
+        .replace("127.0.0.1:8080", "127.0.0.1:9999")
+        .replace("intercept_on_start = false", "intercept_on_start = true")
+        .replace("strict_upstream_tls = false", "strict_upstream_tls = true");
+    fs::write(&proxy_path, updated_proxy).expect("write custom proxy.toml");
+    app.reload_global_config().expect("reload global");
 
-    // 1) Built-in config files and core `.floatsuite/` directories are protected (no Delete/Rename).
-    h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
+    let mut h = Harness::with(Setup::new().size(1280, 900), app);
+
+    // 1) Built-in global config files are protected (no Delete/Rename).
+    h.app.tree_expanded.insert(h.app.global_dir.root.clone());
+    h.app.tree_expanded.insert(h.app.global_dir.config_dir());
     h.frame();
     h.secondary_click(Role::TreeItem, "proxy.toml");
     h.frame();
@@ -6543,7 +6519,7 @@ default = "127.0.0.1"
     assert!(!h.app.proxy.intercept_enabled);
     assert!(!h.app.proxy.strict_upstream_tls);
     let proxy_disk =
-        fs::read_to_string(dir.path().join(".floatsuite/config/proxy.toml")).expect("read proxy.toml");
+        fs::read_to_string(h.app.global_dir.proxy_config_path()).expect("read proxy.toml");
     assert!(proxy_disk.contains("listen_addr = \"127.0.0.1:8080\""));
     assert!(proxy_disk.contains("intercept_on_start = false"));
 
@@ -6598,12 +6574,13 @@ default = "127.0.0.1"
 }
 
 #[test]
-fn global_virtual_mount_visible_without_workspace_and_opens_global_settings() {
+fn global_virtual_mount_visible_without_workspace_and_opens_unified_settings() {
     let app = FloatSuiteApp::new_headless_for_test(None);
     let mut h = Harness::new(app);
     h.frame();
 
-    // Even with NO workspace open, the virtual global mount `~/.floatsuite` is visible and expanded.
+    // Even with NO workspace open, the virtual global mount `~/.floatsuite` is visible and expanded,
+    // holding ONLY `config` and `plugins` (no global `data.db` or AI logs).
     assert!(
         h.find(Role::TreeItem, "~/.floatsuite").is_some(),
         "virtual global mount must appear in sidebar even with no workspace open"
@@ -6616,8 +6593,12 @@ fn global_virtual_mount_visible_without_workspace_and_opens_global_settings() {
         h.find(Role::TreeItem, "plugins").is_some(),
         "global plugins folder must be visible under ~/.floatsuite"
     );
+    assert!(
+        h.find(Role::TreeItem, "data.db").is_none(),
+        "global ~/.floatsuite must not expose a data.db in the sidebar"
+    );
 
-    // Clicking global `config` opens unified Settings in Global scope with the full TOML form.
+    // Clicking global `config` opens unified Settings backed by `~/.floatsuite/config`.
     let cfg_rect = h
         .find(Role::TreeItem, "config")
         .expect("global config tree item")
@@ -6627,7 +6608,6 @@ fn global_virtual_mount_visible_without_workspace_and_opens_global_settings() {
         cfg_rect.y + cfg_rect.h * 0.5,
     ));
     h.frame();
-    assert_eq!(h.app.settings_scope, floatsuite_app::state::SettingsScope::Global);
     assert_eq!(
         h.app
             .active_tab_id
@@ -6636,17 +6616,17 @@ fn global_virtual_mount_visible_without_workspace_and_opens_global_settings() {
         Some(TabKind::Settings)
     );
     assert!(
-        h.find(Role::Label, "全局设置").is_some(),
-        "Global Settings header should render"
+        h.find(Role::Label, "~/.floatsuite/config").is_some(),
+        "Settings rail should show ~/.floatsuite/config path"
     );
     assert!(
         h.find(Role::TextInput, "TOML base_url").is_some(),
-        "Global Settings should render full WYSIWYG ai.toml editor"
+        "Settings should render full WYSIWYG ai.toml editor"
     );
 }
 
 #[test]
-fn global_config_baseline_inherited_by_workspace_and_overridden_per_field() {
+fn workspace_omits_config_dir_and_uses_global_config_across_projects() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut app = FloatSuiteApp::new_headless_for_test(None);
 
@@ -6659,13 +6639,17 @@ fn global_config_baseline_inherited_by_workspace_and_overridden_per_field() {
     app.global_dir.save_proxy_config().expect("save global proxy");
     app.reload_global_config().expect("reload global");
 
-    // Open a brand-new workspace whose `.floatsuite/config/*.toml` has factory defaults.
+    // Open a brand-new workspace: it must NOT auto-create `.floatsuite/config/`.
     app.open_workspace(dir.path().to_path_buf())
         .expect("open workspace");
+    assert!(
+        !dir.path().join(".floatsuite/config").exists(),
+        "project .floatsuite/ must not auto-create a duplicate config/ folder"
+    );
     let mut h = Harness::new(app);
     h.frame();
 
-    // Workspace automatically inherits global AI + proxy baseline!
+    // Workspace runtime uses global AI + proxy config directly.
     let eff = h.app.effective_config();
     assert_eq!(eff.ai_base_url, "https://api.deepseek.com/v1");
     assert_eq!(eff.ai_api_key, "sk-global-secret");
@@ -6673,48 +6657,18 @@ fn global_config_baseline_inherited_by_workspace_and_overridden_per_field() {
     assert_eq!(eff.listen_addr, "127.0.0.1:9099");
     assert_eq!(h.app.proxy.listen_addr_input, "127.0.0.1:9099");
 
-    // Workspace overriding ONLY `ai_model` via select_ai_model does NOT leak global api_key into
-    // `<workspace>/.floatsuite/config/ai.toml` and keeps inheriting global `api_key` & `base_url`.
+    // Selecting a new model persists directly to `~/.floatsuite/config/ai.toml` without creating
+    // any `.floatsuite/config/` inside the project folder.
     h.app.select_ai_model("deepseek-chat".to_owned());
-    let eff_after = h.app.effective_config();
-    assert_eq!(eff_after.ai_model, "deepseek-chat");
-    assert_eq!(eff_after.ai_api_key, "sk-global-secret");
-    assert_eq!(eff_after.ai_base_url, "https://api.deepseek.com/v1");
+    assert_eq!(h.app.effective_config().ai_model, "deepseek-chat");
+    assert!(!dir.path().join(".floatsuite/config").exists());
+    let global_ai_disk =
+        fs::read_to_string(h.app.global_dir.ai_config_path()).expect("read global ai.toml");
+    assert!(global_ai_disk.contains("deepseek-chat"));
 
-    let ws_ai_disk = fs::read_to_string(
-        h.app
-            .workspace
-            .as_ref()
-            .expect("workspace")
-            .ai_config_path(),
-    )
-    .expect("read ws ai.toml");
-    assert!(
-        !ws_ai_disk.contains("sk-global-secret"),
-        "workspace ai.toml must never duplicate global api_key when inheriting it"
-    );
-
-    // Opening Settings shows the `[工作区 | 全局]` scope switcher and clicking `全局` switches cleanly.
-    h.app.open_settings_tab(floatsuite_app::state::SettingsSection::Ai);
-    h.frame();
-    assert_eq!(
-        h.app.settings_scope,
-        floatsuite_app::state::SettingsScope::Workspace
-    );
-    assert!(
-        h.find(Role::TreeItem, "~/.floatsuite").is_some(),
-        "virtual global mount remains visible alongside workspace .floatsuite"
-    );
-    h.app.open_settings_tab_scoped(
-        floatsuite_app::state::SettingsScope::Global,
-        floatsuite_app::state::SettingsSection::Ai,
-    );
-    h.frame();
-    assert_eq!(
-        h.app.settings_scope,
-        floatsuite_app::state::SettingsScope::Global
-    );
-    assert!(h.find(Role::Label, "全局设置").is_some());
+    // Virtual `~/.floatsuite` remains visible alongside project `.floatsuite`.
+    assert!(h.find(Role::TreeItem, "~/.floatsuite").is_some());
+    assert!(h.find(Role::TreeItem, ".floatsuite").is_some());
 }
 
 

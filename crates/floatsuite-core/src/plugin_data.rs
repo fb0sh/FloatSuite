@@ -44,7 +44,7 @@ const MAX_SQL_IDENT_LEN: usize = 64;
 
 const BUSY_TIMEOUT_SECS: u64 = 5;
 
-const INIT_SQL: &str = r#"
+const INIT_PLUGIN_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA temp_store = MEMORY;
@@ -77,6 +77,15 @@ CREATE TABLE IF NOT EXISTS plugin_tables (
     created_at INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_plugin_records_plugin_id
+    ON plugin_records (plugin_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_plugin_records_plugin_kind
+    ON plugin_records (plugin_id, kind, id DESC);
+CREATE INDEX IF NOT EXISTS idx_plugin_records_plugin_host
+    ON plugin_records (plugin_id, host COLLATE NOCASE, id DESC);
+"#;
+
+const INIT_AI_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS ai_sessions (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     title       TEXT NOT NULL DEFAULT '新会话',
@@ -101,13 +110,6 @@ CREATE TABLE IF NOT EXISTS ai_messages (
 
 CREATE INDEX IF NOT EXISTS idx_ai_messages_session_seq
     ON ai_messages (session_id, seq ASC);
-
-CREATE INDEX IF NOT EXISTS idx_plugin_records_plugin_id
-    ON plugin_records (plugin_id, id DESC);
-CREATE INDEX IF NOT EXISTS idx_plugin_records_plugin_kind
-    ON plugin_records (plugin_id, kind, id DESC);
-CREATE INDEX IF NOT EXISTS idx_plugin_records_plugin_host
-    ON plugin_records (plugin_id, host COLLATE NOCASE, id DESC);
 "#;
 
 /// Errors returned by [`PluginDataStore`].
@@ -402,14 +404,33 @@ fn build_record_where(
 }
 
 impl PluginDataStore {
-    /// Opens or creates the SQLite WAL database at `path` and initializes the plugin tables.
+    /// Opens or creates the workspace SQLite WAL database at `path` and initializes all plugin
+    /// and AI session tables.
     pub fn open(path: &Path) -> Result<Self, PluginDataError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
-        conn.execute_batch(INIT_SQL)?;
+        conn.execute_batch(INIT_PLUGIN_SQL)?;
+        conn.execute_batch(INIT_AI_SQL)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Opens or creates the global plugin SQLite WAL database at `path` (for `fs.global.*` only,
+    /// without workspace-scoped `ai_sessions` / `ai_messages` tables).
+    pub fn open_global(path: &Path) -> Result<Self, PluginDataError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
+        conn.execute_batch(INIT_PLUGIN_SQL)?;
+        let _ = conn.execute_batch(
+            "DROP TABLE IF EXISTS ai_messages; DROP TABLE IF EXISTS ai_sessions;",
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -420,7 +441,8 @@ impl PluginDataStore {
     pub fn open_in_memory() -> Result<Self, PluginDataError> {
         let conn = Connection::open_in_memory()?;
         conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
-        conn.execute_batch(INIT_SQL)?;
+        conn.execute_batch(INIT_PLUGIN_SQL)?;
+        conn.execute_batch(INIT_AI_SQL)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -2389,5 +2411,34 @@ mod tests {
         assert!(store.delete_ai_session(s1.id).expect("delete s1"));
         assert!(store.load_ai_session_messages(s1.id).expect("load after del").is_empty());
         assert_eq!(store.list_ai_sessions(20).expect("list after del").len(), 1);
+    }
+
+    #[test]
+    fn open_global_omits_and_drops_ai_session_tables() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("global-data.db");
+
+        // Pre-seed legacy workspace-style schema containing ai_sessions/ai_messages.
+        let _legacy = PluginDataStore::open(&db_path).expect("open legacy");
+        drop(_legacy);
+
+        // Re-opening via open_global keeps plugin_kv working while dropping AI tables.
+        let global = PluginDataStore::open_global(&db_path).expect("open global");
+        global
+            .set_kv("demo", "k", "\"v\"", 3)
+            .expect("global kv write");
+
+        let conn = Connection::open(&db_path).expect("inspect sqlite");
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .expect("prepare");
+        let tables: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .filter_map(Result::ok)
+            .collect();
+        assert!(tables.iter().any(|t| t == "plugin_kv"));
+        assert!(!tables.iter().any(|t| t == "ai_sessions"));
+        assert!(!tables.iter().any(|t| t == "ai_messages"));
     }
 }

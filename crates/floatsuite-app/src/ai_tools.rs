@@ -75,7 +75,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "list_files",
-                "description": "列出当前工作区目录或指定相对子目录中的文件和文件夹（包含 .floatsuite/plugins、.floatsuite/repeater、.floatsuite/config 及用户项目文件）。",
+                "description": "列出当前工作区目录或指定相对子目录中的文件和文件夹（包含 .floatsuite/plugins、.floatsuite/repeater 及用户项目文件）。",
                 "parameters": {
                     "type": "object",
                     "properties": {

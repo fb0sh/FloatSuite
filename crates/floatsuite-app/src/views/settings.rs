@@ -14,8 +14,8 @@ use cpui::{Color, FileDialog, IconName, Ui};
 use crate::actions::{Cmd, build_keymap_for, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
 use crate::state::{
-    AiConnectionTestStatus, CaExportFormat, FloatSuiteApp, SettingsScope, SettingsSection,
-    ThemeMode, TomlEditMode, build_theme,
+    AiConnectionTestStatus, CaExportFormat, FloatSuiteApp, SettingsSection, ThemeMode,
+    TomlEditMode, build_theme,
 };
 use crate::views::ai_sidebar::format_token_count;
 use crate::views::toml_editor::{
@@ -427,17 +427,14 @@ fn apply_host_outcomes(
         app.toggle_plugin_enabled(&plugin_id);
         let global_plugins_cfg = app.global_dir.plugins_config_path();
         app.sync_open_config_file_tab(&global_plugins_cfg);
-        if let Some(p) = app.workspace.as_ref().map(|ws| ws.plugins_config_path()) {
-            app.sync_open_config_file_tab(&p);
-        }
     }
 }
 
-/// Renders the unified Winc two-column Settings tab (`TabKind::Settings`) supporting both
-/// Workspace (`.floatsuite/config/`) and Global (`~/.floatsuite/config/`) scopes.
+/// Renders the unified Winc two-column Settings tab (`TabKind::Settings`) backed by global
+/// `~/.floatsuite/config/*.toml`.
 ///
-/// The left rail dynamically lists every `.toml` file inside the active scope's `config/` folder
-/// and the right pane embeds the exact same `toml_editor` renderer used when opening any
+/// The left rail dynamically lists every `.toml` file inside `~/.floatsuite/config/` and the
+/// right pane embeds the exact same `toml_editor` renderer used when opening any
 /// `config/*.toml` file standalone.
 pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
@@ -448,23 +445,10 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         Color::hex(0xf7f8fa)
     };
     let open_settings_key = cmd_shortcut_label(ui, Cmd::OpenSettings);
-    let has_workspace = app.workspace.is_some();
-    let scope = if has_workspace {
-        app.settings_scope
-    } else {
-        SettingsScope::Global
-    };
-    if app.settings_scope != scope {
-        app.settings_scope = scope;
-    }
 
-    let source_nav_paths = match scope {
-        SettingsScope::Workspace => &app.config_nav_paths,
-        SettingsScope::Global => &app.global_config_nav_paths,
-    };
-
-    // Build left-rail navigation entries from the active scope's `config/*.toml` files.
-    let nav_items: Vec<(PathBuf, IconName, String, Option<SettingsSection>)> = source_nav_paths
+    // Build left-rail navigation entries from `~/.floatsuite/config/*.toml` (built-in + custom).
+    let nav_items: Vec<(PathBuf, IconName, String, Option<SettingsSection>)> = app
+        .config_nav_paths
         .iter()
         .map(|path| {
             let sec = app.settings_section_for_path(path);
@@ -500,14 +484,12 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         })
         .collect();
 
-    let selected_for_scope = match scope {
-        SettingsScope::Workspace => app.selected_config_path.clone(),
-        SettingsScope::Global => app.selected_global_config_path.clone(),
-    };
-    let active_path: Option<PathBuf> = selected_for_scope
+    let active_path: Option<PathBuf> = app
+        .selected_config_path
+        .clone()
         .filter(|p| nav_items.iter().any(|(k, _, _, _)| k == p))
         .or_else(|| {
-            app.config_path_for_section_in(scope, app.settings_section)
+            app.config_path_for_section(app.settings_section)
                 .filter(|p| nav_items.iter().any(|(k, _, _, _)| k == p))
         })
         .or_else(|| nav_items.first().map(|(p, _, _, _)| p.clone()));
@@ -523,7 +505,6 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .as_deref()
         .and_then(|p| app.find_dirty_file_tab(p));
 
-    let mut next_scope: Option<SettingsScope> = None;
     let mut next_path: Option<(PathBuf, Option<SettingsSection>)> = None;
     let mut open_source_toml: Option<PathBuf> = None;
     let mut open_reset_confirm = false;
@@ -539,38 +520,13 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .gap(4)
             .bg(rail_bg)
             .children(|ui| {
-                ui.text(if scope == SettingsScope::Global {
-                    "全局设置"
-                } else {
-                    "设置"
-                })
-                .text_size(14.5)
-                .mx(6)
-                .my(4);
-
-                if has_workspace {
-                    let mut seg_scope = scope;
-                    ui.row().w_fill().px(4).pb(4).children(|ui| {
-                        if ui
-                            .segmented(&mut seg_scope)
-                            .small()
-                            .aria_label("配置作用域")
-                            .children(|s| {
-                                s.item(SettingsScope::Workspace, "工作区");
-                                s.item(SettingsScope::Global, "全局");
-                            })
-                        {
-                            next_scope = Some(seg_scope);
-                        }
-                    });
-                } else {
-                    ui.text("~/.floatsuite/config")
-                        .text_size(11.0)
-                        .mono()
-                        .muted()
-                        .mx(6)
-                        .mb(4);
-                }
+                ui.text("设置").text_size(14.5).mx(6).mt(4);
+                ui.text("~/.floatsuite/config")
+                    .text_size(11.0)
+                    .mono()
+                    .muted()
+                    .mx(6)
+                    .mb(4);
 
                 ui.column().w_fill().gap(2).pt(2).children(|ui| {
                     for (path, icon, label, sec) in &nav_items {
@@ -675,37 +631,11 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
         // Right pane: 100% unified TOML visual renderer (identical to opening the `.toml` standalone!)
         ui.column().fill().children(|ui| {
-            // Subtle scope strip clarifying Global baseline vs Workspace override
-            ui.row()
-                .w_fill()
-                .px(28)
-                .pt(12)
-                .children(|ui| {
-                    ui.row()
-                        .w_fill()
-                        .max_w(680)
-                        .gap(8)
-                        .items_center()
-                        .children(|ui| {
-                            if scope == SettingsScope::Global {
-                                ui.badge("全局 ~/.floatsuite").primary();
-                                ui.text("所有工作区默认继承这里的配置")
-                                    .text_size(11.5)
-                                    .muted();
-                            } else {
-                                ui.badge("当前工作区");
-                                ui.text("未修改或留空的字段自动继承全局 ~/.floatsuite")
-                                    .text_size(11.5)
-                                    .muted();
-                            }
-                        });
-                });
-
             if let Some(tab_id) = dirty_tab_id {
                 ui.row()
                     .w_fill()
                     .px(28)
-                    .pt(10)
+                    .pt(14)
                     .children(|ui| {
                         ui.row()
                             .w_fill()
@@ -795,13 +725,8 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     if open_reset_confirm {
         ui.open_dialog("reset_settings_section_confirm");
     }
-    let scope_label = if scope == SettingsScope::Global {
-        "全局"
-    } else {
-        "当前工作区"
-    };
     let reset_desc = format!(
-        "确定要将{scope_label}的 {active_cfg_name} 恢复为默认值吗？当前分组中的自定义配置将被覆盖并立即生效。"
+        "确定要将 {active_cfg_name} 恢复为默认值吗？当前分组中的自定义配置将被覆盖并立即生效。"
     );
     if ui
         .alert_dialog("reset_settings_section_confirm", "恢复默认配置？")
@@ -816,20 +741,8 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.status_message = Some(err);
     }
 
-    if let Some(sc) = next_scope {
-        app.settings_scope = sc;
-        if let Some(path) = app.config_path_for_section_in(sc, app.settings_section) {
-            match sc {
-                SettingsScope::Workspace => app.selected_config_path = Some(path),
-                SettingsScope::Global => app.selected_global_config_path = Some(path),
-            }
-        }
-    }
     if let Some((path, sec)) = next_path {
-        match scope {
-            SettingsScope::Workspace => app.selected_config_path = Some(path),
-            SettingsScope::Global => app.selected_global_config_path = Some(path),
-        }
+        app.selected_config_path = Some(path);
         if let Some(s) = sec {
             app.settings_section = s;
             if s == SettingsSection::Ai {

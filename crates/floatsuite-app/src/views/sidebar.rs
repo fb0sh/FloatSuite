@@ -78,7 +78,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     };
 
     let ws_root = app.workspace.as_ref().map(|ws| ws.root.clone());
-    let ws_config_dir = app.workspace.as_ref().map(|ws| ws.config_dir());
     let ws_plugins_dir = app.workspace.as_ref().map(|ws| ws.plugins_dir());
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
     let global_root = app.global_dir.root.clone();
@@ -89,13 +88,8 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         protected_paths.extend([
             ws.root.clone(),
             ws.floatsuite_dir(),
-            ws.config_dir(),
             ws.plugins_dir(),
             ws.repeater_dir(),
-            ws.proxy_config_path(),
-            ws.plugins_config_path(),
-            ws.workbench_config_path(),
-            ws.ai_config_path(),
             ws.history_db_path(),
             ws.data_db_path(),
             ws.stream_proxy_path(),
@@ -122,7 +116,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 IconName::Globe
             } else if let Some(kind) = resolve_renderable_dir(
                 first,
-                ws_config_dir.as_deref(),
                 ws_plugins_dir.as_deref(),
                 Some(global_config_dir.as_path()),
                 Some(global_plugins_dir.as_path()),
@@ -432,7 +425,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         let expanded_snapshot = app.tree_expanded.clone();
                         let ctx = TreeRenderCtx {
                             ws_root: ws_root.as_deref(),
-                            config_dir: ws_config_dir.as_deref(),
                             plugins_dir: ws_plugins_dir.as_deref(),
                             global_root: global_root.as_path(),
                             global_config_dir: global_config_dir.as_path(),
@@ -863,15 +855,14 @@ fn show_sidebar_dialogs(
 
 fn renderable_dir_icon(kind: RenderableDirKind) -> IconName {
     match kind {
-        RenderableDirKind::Config | RenderableDirKind::GlobalConfig => IconName::Settings,
+        RenderableDirKind::Config => IconName::Settings,
         RenderableDirKind::PluginsRoot | RenderableDirKind::PluginBundle => IconName::Plug,
     }
 }
 
 fn renderable_dir_open_label(kind: RenderableDirKind) -> &'static str {
     match kind {
-        RenderableDirKind::Config => "打开工作区设置",
-        RenderableDirKind::GlobalConfig => "打开全局设置",
+        RenderableDirKind::Config => "打开设置",
         RenderableDirKind::PluginsRoot => "打开插件管理",
         RenderableDirKind::PluginBundle => "打开插件页面",
     }
@@ -879,7 +870,6 @@ fn renderable_dir_open_label(kind: RenderableDirKind) -> &'static str {
 
 struct TreeRenderCtx<'a> {
     ws_root: Option<&'a Path>,
-    config_dir: Option<&'a Path>,
     plugins_dir: Option<&'a Path>,
     global_root: &'a Path,
     global_config_dir: &'a Path,
@@ -897,7 +887,6 @@ impl TreeRenderCtx<'_> {
     fn renderable_kind(&self, path: &Path) -> Option<RenderableDirKind> {
         resolve_renderable_dir(
             path,
-            self.config_dir,
             self.plugins_dir,
             Some(self.global_config_dir),
             Some(self.global_plugins_dir),

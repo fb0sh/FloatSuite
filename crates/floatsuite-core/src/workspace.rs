@@ -16,7 +16,6 @@ use crate::http_file::{HttpFileDoc, serialize_http_file};
 
 const WORKSPACE_META_DIR: &str = ".floatsuite";
 const CONFIG_DIR: &str = "config";
-const LEGACY_CONFIG_FILENAME: &str = "config.toml";
 const PROXY_CONFIG_FILENAME: &str = "proxy.toml";
 const PLUGINS_CONFIG_FILENAME: &str = "plugins.toml";
 const WORKBENCH_CONFIG_FILENAME: &str = "workbench.toml";
@@ -109,7 +108,7 @@ auto_save = true
 
 [layout]
 columns = 1
-group_order = ["appearance_and_keymap", "shortcuts", "session"]
+group_order = ["appearance_and_keymap", "shortcuts"]
 
 [layout.groups.appearance_and_keymap]
 title = "外观与键位"
@@ -118,12 +117,6 @@ items = ["@slot:workbench.appearance", "keymap_preset"]
 [layout.groups.shortcuts]
 title = "当前键位快捷键速查"
 items = ["@slot:workbench.shortcuts"]
-
-[layout.groups.session]
-title = "恢复标签页"
-collapsible = true
-collapsed = true
-items = ["open_tabs"]
 
 [layout.fields.keymap_preset]
 label = "键位方案"
@@ -135,13 +128,6 @@ options = [
 ]
 locked = true
 default = "vscode"
-
-[layout.fields.open_tabs]
-label = "恢复标签页列表"
-description = "打开工作区时自动恢复的标签路径或名称"
-placeholder = "输入标签路径或名称..."
-locked = true
-default = []
 "#;
 
 const DEFAULT_AI_META_TOML: &str = r#"
@@ -198,7 +184,7 @@ default = "https://api.openai.com/v1"
 
 [layout.fields.api_key]
 label = "API Key"
-description = "留空自动继承全局 ~/.floatsuite/config/ai.toml；填写后仅覆盖当前工作区"
+description = "保存在 ~/.floatsuite/config/ai.toml；本地无鉴权网关可留空"
 widget = "password"
 placeholder = "sk-..."
 locked = true
@@ -327,12 +313,13 @@ pub struct PluginsFileConfig {
     pub disabled: Vec<String>,
 }
 
-/// Workbench UI/keymap settings persisted in `<root>/.floatsuite/config/workbench.toml`.
+/// Workbench UI/keymap settings persisted in `~/.floatsuite/config/workbench.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkbenchFileConfig {
     #[serde(default = "default_keymap_preset")]
     pub keymap_preset: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_tabs: Vec<String>,
 }
 
@@ -587,11 +574,6 @@ impl GlobalConfigDir {
         self.root.join(PLUGINS_DIR)
     }
 
-    /// Returns the path to `<global_root>/data.db` (global plugin SQLite store).
-    pub fn data_db_path(&self) -> PathBuf {
-        self.root.join(DATA_DB_FILENAME)
-    }
-
     /// Returns the path to `<global_root>/config/proxy.toml`.
     pub fn proxy_config_path(&self) -> PathBuf {
         self.config_dir().join(PROXY_CONFIG_FILENAME)
@@ -612,12 +594,12 @@ impl GlobalConfigDir {
         self.config_dir().join(AI_CONFIG_FILENAME)
     }
 
-    /// Returns whether `path` is a protected built-in global item.
+    /// Returns whether `path` is a protected built-in global item (`~/.floatsuite`, `config`,
+    /// `plugins`, and the 4 built-in `config/*.toml` files).
     pub fn is_protected_path(&self, path: &Path) -> bool {
         path == self.root
             || path == self.config_dir()
             || path == self.plugins_dir()
-            || path == self.data_db_path()
             || path == self.proxy_config_path()
             || path == self.plugins_config_path()
             || path == self.workbench_config_path()
@@ -630,7 +612,6 @@ impl GlobalConfigDir {
             self.root.clone(),
             self.config_dir(),
             self.plugins_dir(),
-            self.data_db_path(),
             self.proxy_config_path(),
             self.plugins_config_path(),
             self.workbench_config_path(),
@@ -904,7 +885,7 @@ impl GlobalConfigDir {
     pub fn copy_entry(&self, src: &Path, dest_dir: &Path) -> Result<PathBuf, WorkspaceError> {
         self.ensure_within_global(src)?;
         self.ensure_within_global(dest_dir)?;
-        if src == self.root || src == self.data_db_path() {
+        if src == self.root {
             return Err(WorkspaceError::ProtectedPath(src.to_path_buf()));
         }
         if !dest_dir.is_dir() {
@@ -980,36 +961,22 @@ pub enum WorkspaceError {
 }
 
 impl Workspace {
-    /// Opens an existing folder as a FloatSuite workspace, creating `.floatsuite/config/*.toml`,
-    /// `.floatsuite/plugins/`, and `.floatsuite/repeater/` if they do not yet exist.
+    /// Opens an existing folder as a FloatSuite workspace, creating `.floatsuite/plugins/`,
+    /// `.floatsuite/repeater/`, and `.floatsuite/stream.proxy` if they do not yet exist.
     ///
-    /// Automatically migrates legacy `.floatsuite/config.toml` and `.floatsuite/history.db`.
+    /// Configuration lives globally in `~/.floatsuite/config/`; project workspaces do not
+    /// auto-create `.floatsuite/config/`.
     pub fn open(root: PathBuf) -> Result<Self, WorkspaceError> {
         if !root.is_dir() {
             return Err(WorkspaceError::NotADirectory(root));
         }
 
         let meta_dir = root.join(WORKSPACE_META_DIR);
-        let cfg_dir = meta_dir.join(CONFIG_DIR);
-        fs::create_dir_all(&cfg_dir)?;
         fs::create_dir_all(meta_dir.join(REPEATER_DIR))?;
         fs::create_dir_all(meta_dir.join(PLUGINS_DIR))?;
         migrate_legacy_history_db(&meta_dir)?;
-        migrate_legacy_config_toml(&meta_dir, &cfg_dir)?;
 
-        let proxy_path = cfg_dir.join(PROXY_CONFIG_FILENAME);
-        let plugins_path = cfg_dir.join(PLUGINS_CONFIG_FILENAME);
-        let workbench_path = cfg_dir.join(WORKBENCH_CONFIG_FILENAME);
-        let ai_path = cfg_dir.join(AI_CONFIG_FILENAME);
-
-        let proxy: ProxyFileConfig =
-            read_or_create_toml_with_meta(&proxy_path, DEFAULT_PROXY_META_TOML)?;
-        let plugins: PluginsFileConfig =
-            read_or_create_toml_with_meta(&plugins_path, DEFAULT_PLUGINS_META_TOML)?;
-        let workbench: WorkbenchFileConfig =
-            read_or_create_toml_with_meta(&workbench_path, DEFAULT_WORKBENCH_META_TOML)?;
-        let ai: AiFileConfig = read_or_create_toml_with_meta(&ai_path, DEFAULT_AI_META_TOML)?;
-        let config = WorkspaceConfig::from_parts(proxy, plugins, workbench, ai);
+        let config = WorkspaceConfig::default();
 
         let stream_proxy_path = meta_dir.join(STREAM_PROXY_FILENAME);
         if !stream_proxy_path.exists() {
@@ -1580,18 +1547,12 @@ impl Workspace {
     }
 
     /// Returns whether `path` is a protected workspace metadata item (`.floatsuite`, built-in
-    /// metadata directories `config`/`plugins`/`repeater`, built-in `.floatsuite/config/*.toml`
-    /// files, `history.flow`, `data.db`, or `stream.proxy`).
+    /// metadata directories `plugins`/`repeater`, `history.flow`, `data.db`, or `stream.proxy`).
     pub fn is_protected_path(&self, path: &Path) -> bool {
         path == self.root
             || path == self.floatsuite_dir()
-            || path == self.config_dir()
             || path == self.plugins_dir()
             || path == self.repeater_dir()
-            || path == self.proxy_config_path()
-            || path == self.plugins_config_path()
-            || path == self.workbench_config_path()
-            || path == self.ai_config_path()
             || path == self.history_db_path()
             || path == self.data_db_path()
             || path == self.stream_proxy_path()
@@ -1708,36 +1669,6 @@ where
     } else {
         Ok(T::default())
     }
-}
-
-fn migrate_legacy_config_toml(meta_dir: &Path, cfg_dir: &Path) -> Result<(), WorkspaceError> {
-    let legacy = meta_dir.join(LEGACY_CONFIG_FILENAME);
-    let proxy_path = cfg_dir.join(PROXY_CONFIG_FILENAME);
-    if !legacy.is_file() || proxy_path.exists() {
-        return Ok(());
-    }
-    let content = fs::read_to_string(&legacy)?;
-    let parsed: WorkspaceConfig = toml::from_str(&content)?;
-    atomic_write(
-        &proxy_path,
-        toml::to_string_pretty(&parsed.proxy_file())?.as_bytes(),
-    )?;
-    let plugins_path = cfg_dir.join(PLUGINS_CONFIG_FILENAME);
-    if !plugins_path.exists() {
-        atomic_write(
-            &plugins_path,
-            toml::to_string_pretty(&parsed.plugins_file())?.as_bytes(),
-        )?;
-    }
-    let workbench_path = cfg_dir.join(WORKBENCH_CONFIG_FILENAME);
-    if !workbench_path.exists() {
-        atomic_write(
-            &workbench_path,
-            toml::to_string_pretty(&parsed.workbench_file())?.as_bytes(),
-        )?;
-    }
-    let _ = fs::remove_file(&legacy);
-    Ok(())
 }
 
 fn migrate_legacy_history_db(meta_dir: &Path) -> Result<(), std::io::Error> {
@@ -2059,9 +1990,7 @@ mod tests {
             .expect("write probe.HTTP");
 
         let ws = Workspace::open(dir.path().to_path_buf()).expect("workspace open");
-        assert!(ws.proxy_config_path().is_file());
-        assert!(ws.plugins_config_path().is_file());
-        assert!(ws.workbench_config_path().is_file());
+        assert!(!ws.config_dir().exists(), "workspace must not auto-create .floatsuite/config");
         assert_eq!(ws.history_db_path(), dir.path().join(".floatsuite/history.flow"));
 
         let tree = ws.scan_tree().expect("scan tree");
@@ -2112,8 +2041,8 @@ mod tests {
         let project_names: Vec<&str> = updated_tree.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(project_names, vec!["notes.md", "probe.HTTP"]);
 
-        // `.floatsuite` tree exposes `config/`, `plugins/`, and `repeater/` (with both `.http`
-        // files), skipping SQLite WAL/SHM transient files.
+        // `.floatsuite` tree exposes `plugins/`, `repeater/`, and `stream.proxy` (no `config/`),
+        // skipping SQLite WAL/SHM transient files.
         std::fs::write(dir.path().join(".floatsuite/history.flow-wal"), "").expect("wal");
         std::fs::write(dir.path().join(".floatsuite/history.flow-shm"), "").expect("shm");
         let fs_tree = ws.scan_floatsuite_tree().expect("scan floatsuite tree");
@@ -2124,17 +2053,8 @@ mod tests {
             .iter()
             .map(|n| n.name.as_str())
             .collect();
-        assert_eq!(meta_names, vec!["config", "plugins", "repeater", "stream.proxy"]);
-        let cfg_names: Vec<&str> = fs_tree[0].children[0]
-            .children
-            .iter()
-            .map(|n| n.name.as_str())
-            .collect();
-        assert_eq!(
-            cfg_names,
-            vec!["ai.toml", "plugins.toml", "proxy.toml", "workbench.toml"]
-        );
-        assert_eq!(fs_tree[0].children[2].children.len(), 2);
+        assert_eq!(meta_names, vec!["plugins", "repeater", "stream.proxy"]);
+        assert_eq!(fs_tree[0].children[1].children.len(), 2);
 
         // RecentWorkspaces round-trip and deduplication.
         let cfg_dir = tempfile::tempdir().expect("cfg tempdir");
@@ -2152,30 +2072,16 @@ mod tests {
     #[test]
     fn config_and_recent_writes_are_atomic_and_leave_no_temp_files() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut ws = Workspace::open(dir.path().to_path_buf()).expect("open");
-        ws.config.listen_addr = "127.0.0.1:9090".to_string();
-        ws.config.strict_upstream_tls = true;
-        ws.save_config().expect("save_config");
+        let mut global = GlobalConfigDir::open(dir.path().join("global")).expect("open global");
+        global.config.listen_addr = "127.0.0.1:9090".to_string();
+        global.config.strict_upstream_tls = true;
+        global.save_proxy_config().expect("save_proxy_config");
 
-        let reopened = Workspace::open(dir.path().to_path_buf()).expect("reopen");
-        assert_eq!(reopened.config, ws.config);
+        let reopened = GlobalConfigDir::open(dir.path().join("global")).expect("reopen global");
+        assert_eq!(reopened.config, global.config);
 
-        let mut meta_entries: Vec<String> = std::fs::read_dir(dir.path().join(WORKSPACE_META_DIR))
-            .expect("read .floatsuite")
-            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-            .collect();
-        meta_entries.sort();
-        assert_eq!(
-            meta_entries,
-            vec![
-                CONFIG_DIR.to_string(),
-                PLUGINS_DIR.to_string(),
-                REPEATER_DIR.to_string(),
-                STREAM_PROXY_FILENAME.to_string(),
-            ]
-        );
         let mut cfg_entries: Vec<String> = std::fs::read_dir(reopened.config_dir())
-            .expect("read .floatsuite/config")
+            .expect("read global config")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
         cfg_entries.sort();
@@ -2186,6 +2092,22 @@ mod tests {
                 PLUGINS_CONFIG_FILENAME.to_string(),
                 PROXY_CONFIG_FILENAME.to_string(),
                 WORKBENCH_CONFIG_FILENAME.to_string(),
+            ]
+        );
+
+        let ws_dir = tempfile::tempdir().expect("ws tempdir");
+        let _ws = Workspace::open(ws_dir.path().to_path_buf()).expect("open ws");
+        let mut meta_entries: Vec<String> = std::fs::read_dir(ws_dir.path().join(WORKSPACE_META_DIR))
+            .expect("read .floatsuite")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        meta_entries.sort();
+        assert_eq!(
+            meta_entries,
+            vec![
+                PLUGINS_DIR.to_string(),
+                REPEATER_DIR.to_string(),
+                STREAM_PROXY_FILENAME.to_string(),
             ]
         );
 
@@ -2287,16 +2209,11 @@ mod tests {
             Err(WorkspaceError::InvalidMoveTarget(_))
         ));
 
-        // Protected paths (including built-in config files and core `.floatsuite/` dirs) cannot be deleted or renamed
+        // Protected paths (core `.floatsuite/` project dirs & files) cannot be deleted or renamed
         for protected in [
             ws.floatsuite_dir(),
-            ws.config_dir(),
             ws.plugins_dir(),
             ws.repeater_dir(),
-            ws.proxy_config_path(),
-            ws.plugins_config_path(),
-            ws.workbench_config_path(),
-            ws.ai_config_path(),
             ws.history_db_path(),
             ws.data_db_path(),
             ws.stream_proxy_path(),
@@ -2324,16 +2241,19 @@ mod tests {
     }
 
     #[test]
-    fn workspace_open_creates_plugins_dir_and_persists_disabled_plugins() {
+    fn workspace_open_creates_plugins_dir_and_global_persists_disabled_plugins() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut ws = Workspace::open(dir.path().to_path_buf()).expect("open");
+        let ws = Workspace::open(dir.path().to_path_buf()).expect("open");
         assert!(ws.plugins_dir().is_dir());
-        assert!(ws.config.disabled_plugins.is_empty());
 
-        ws.config.disabled_plugins = vec!["noisy-plugin".to_string()];
-        ws.save_config().expect("save");
+        let gdir = tempfile::tempdir().expect("global tempdir");
+        let mut global = GlobalConfigDir::open(gdir.path().to_path_buf()).expect("open global");
+        assert!(global.config.disabled_plugins.is_empty());
 
-        let reopened = Workspace::open(dir.path().to_path_buf()).expect("reopen");
+        global.config.disabled_plugins = vec!["noisy-plugin".to_string()];
+        global.save_plugins_config().expect("save");
+
+        let reopened = GlobalConfigDir::open(gdir.path().to_path_buf()).expect("reopen global");
         assert_eq!(reopened.config.disabled_plugins, vec!["noisy-plugin"]);
 
         // Legacy TOML without disabled_plugins deserializes cleanly
@@ -2434,36 +2354,41 @@ mod tests {
 
     #[test]
     fn ai_config_round_trips_and_write_workspace_plugin_sanitizes_and_avoids_overwrites() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut ws = Workspace::open(dir.path().to_path_buf()).expect("open");
-        assert!(ws.ai_config_path().is_file());
-        assert_eq!(ws.config.ai_base_url, "https://api.openai.com/v1");
-        assert_eq!(ws.config.ai_model, "gpt-4.1-mini");
-        assert!(ws.config.ai_api_key.is_empty());
-        assert_eq!(ws.config.ai_max_tokens, 0);
-        assert!(ws.config.ai_reasoning_effort.is_empty());
-        assert_eq!(ws.config.ai_models_dev_url, "https://models.dev/api.json");
+        let gdir = tempfile::tempdir().expect("global tempdir");
+        let mut global = GlobalConfigDir::open(gdir.path().to_path_buf()).expect("open global");
+        assert!(global.ai_config_path().is_file());
+        assert_eq!(global.config.ai_base_url, "https://api.openai.com/v1");
+        assert_eq!(global.config.ai_model, "gpt-4.1-mini");
+        assert!(global.config.ai_api_key.is_empty());
+        assert_eq!(global.config.ai_max_tokens, 0);
+        assert!(global.config.ai_reasoning_effort.is_empty());
+        assert_eq!(global.config.ai_models_dev_url, "https://models.dev/api.json");
 
-        ws.config.ai_base_url = "http://127.0.0.1:9000/v1".to_string();
-        ws.config.ai_api_key = "sk-test".to_string();
-        ws.config.ai_model = "local-model".to_string();
-        ws.config.ai_max_tokens = 65536;
-        ws.config.ai_reasoning_effort = "high".to_string();
-        ws.config.ai_models_dev_url = "http://127.0.0.1:9000/api.json".to_string();
-        ws.save_config().expect("save config");
+        global.config.ai_base_url = "http://127.0.0.1:9000/v1".to_string();
+        global.config.ai_api_key = "sk-test".to_string();
+        global.config.ai_model = "local-model".to_string();
+        global.config.ai_max_tokens = 65536;
+        global.config.ai_reasoning_effort = "high".to_string();
+        global.config.ai_models_dev_url = "http://127.0.0.1:9000/api.json".to_string();
+        global.save_ai_config().expect("save ai config");
 
-        let mut reopened = Workspace::open(dir.path().to_path_buf()).expect("reopen");
+        let mut reopened = GlobalConfigDir::open(gdir.path().to_path_buf()).expect("reopen");
         assert_eq!(reopened.config.ai_base_url, "http://127.0.0.1:9000/v1");
         assert_eq!(reopened.config.ai_api_key, "sk-test");
         assert_eq!(reopened.config.ai_model, "local-model");
         assert_eq!(reopened.config.ai_max_tokens, 65536);
         assert_eq!(reopened.config.ai_reasoning_effort, "high");
-        assert_eq!(reopened.config.ai_models_dev_url, "http://127.0.0.1:9000/api.json");
+        assert_eq!(
+            reopened.config.ai_models_dev_url,
+            "http://127.0.0.1:9000/api.json"
+        );
         let reloaded = reopened.load_config().expect("reload config");
         assert_eq!(reloaded.ai_model, "local-model");
         assert_eq!(reloaded.ai_max_tokens, 65536);
         assert_eq!(reloaded.ai_reasoning_effort, "high");
 
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::open(dir.path().to_path_buf()).expect("open");
         let p1 = ws
             .write_workspace_plugin("../escape/evil name.js", "export const manifest = {};")
             .expect("write plugin");
@@ -2491,40 +2416,24 @@ mod tests {
     }
 
     #[test]
-    fn workspace_open_migrates_legacy_config_toml_into_config_dir_and_reloads() {
+    fn global_config_reloads_and_preserves_state_on_parse_error() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let meta = dir.path().join(".floatsuite");
-        fs::create_dir_all(&meta).expect("create .floatsuite");
-        fs::write(
-            meta.join("config.toml"),
-            "listen_addr = \"127.0.0.1:9999\"\nstrict_upstream_tls = true\ndisabled_plugins = [\"demo\"]\nkeymap_preset = \"idea\"\n",
-        )
-        .expect("write legacy config.toml");
-
-        let mut ws = Workspace::open(dir.path().to_path_buf()).expect("open");
-        assert!(!meta.join("config.toml").exists());
-        assert!(ws.proxy_config_path().is_file());
-        assert!(ws.plugins_config_path().is_file());
-        assert!(ws.workbench_config_path().is_file());
-        assert_eq!(ws.config.listen_addr, "127.0.0.1:9999");
-        assert!(ws.config.strict_upstream_tls);
-        assert_eq!(ws.config.disabled_plugins, vec!["demo"]);
-        assert_eq!(ws.config.keymap_preset, "idea");
+        let mut global = GlobalConfigDir::open(dir.path().to_path_buf()).expect("open");
 
         // Editing proxy.toml directly on disk reloads cleanly via load_config().
         fs::write(
-            ws.proxy_config_path(),
+            global.proxy_config_path(),
             "listen_addr = \"127.0.0.1:7777\"\nintercept_on_start = true\nstrict_upstream_tls = false\n",
         )
         .expect("rewrite proxy.toml");
-        let reloaded = ws.load_config().expect("reload config");
+        let reloaded = global.load_config().expect("reload config");
         assert_eq!(reloaded.listen_addr, "127.0.0.1:7777");
         assert!(reloaded.intercept_on_start);
         assert!(!reloaded.strict_upstream_tls);
         // Invalid TOML returns error without corrupting existing in-memory config.
-        fs::write(ws.proxy_config_path(), "listen_addr = [broken").expect("corrupt proxy.toml");
-        assert!(ws.load_config().is_err());
-        assert_eq!(ws.config.listen_addr, "127.0.0.1:7777");
+        fs::write(global.proxy_config_path(), "listen_addr = [broken").expect("corrupt proxy.toml");
+        assert!(global.load_config().is_err());
+        assert_eq!(global.config.listen_addr, "127.0.0.1:7777");
     }
 
     #[test]
@@ -2565,14 +2474,14 @@ mod tests {
     #[test]
     fn builtin_config_tomls_include_default_meta_backfill_legacy_and_preserve_custom_meta() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let ws = Workspace::open(dir.path().to_path_buf()).expect("open");
+        let global = GlobalConfigDir::open(dir.path().to_path_buf()).expect("open global");
 
         // All 4 built-in config TOMLs ship with `[meta]` + `[layout]` by default.
         for path in [
-            ws.proxy_config_path(),
-            ws.plugins_config_path(),
-            ws.workbench_config_path(),
-            ws.ai_config_path(),
+            global.proxy_config_path(),
+            global.plugins_config_path(),
+            global.workbench_config_path(),
+            global.ai_config_path(),
         ] {
             let raw = fs::read_to_string(&path).expect("read config toml");
             let parsed: toml::Table = toml::from_str(&raw).expect("parse config toml");
@@ -2591,11 +2500,11 @@ mod tests {
 
         // Legacy bare proxy.toml (and legacy `[_meta]`) gets upgraded on reopen without losing values.
         fs::write(
-            ws.proxy_config_path(),
+            global.proxy_config_path(),
             "listen_addr = \"127.0.0.1:9191\"\nintercept_on_start = true\nstrict_upstream_tls = false\n\n[_meta]\ntitle = \"old\"\n",
         )
         .expect("write legacy proxy.toml");
-        let mut reopened = Workspace::open(dir.path().to_path_buf()).expect("reopen");
+        let mut reopened = GlobalConfigDir::open(dir.path().to_path_buf()).expect("reopen");
         assert_eq!(reopened.config.listen_addr, "127.0.0.1:9191");
         assert!(reopened.config.intercept_on_start);
         let backfilled = fs::read_to_string(reopened.proxy_config_path()).expect("read backfilled");
@@ -2642,7 +2551,6 @@ mod tests {
         assert!(global.is_protected_path(global.root()));
         assert!(global.is_protected_path(&global.config_dir()));
         assert!(global.is_protected_path(&global.plugins_dir()));
-        assert!(global.is_protected_path(&global.data_db_path()));
         assert!(global.is_protected_path(&global.ai_config_path()));
         assert!(matches!(
             global.delete_entry(&global.ai_config_path()),
