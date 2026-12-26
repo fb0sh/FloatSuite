@@ -9,19 +9,178 @@
 //! locks, defaults, and optional host actions/slots render strictly from what `[meta]` + `[layout]`
 //! declares.
 
+use std::collections::HashMap;
+use std::hash::Hasher as _;
+use std::sync::Arc;
+
 use cpui::{Color, IconName, Ui};
 use floatsuite_plugin::ResolvedPluginMenuAction;
 use toml::Value;
 
 use crate::clipboard::Clipboard;
-use crate::state::{FileTabState, TomlEditMode};
+use crate::state::{EditorSnapshot, FileTabState, TomlEditMode};
 
-use super::file_editor::{EditorCanvasOutcome, show_code_canvas};
+use super::file_editor::{ContentFingerprint, EditorCanvasOutcome, show_code_canvas};
 use super::toml_meta::{
     ActionVariant, FieldMeta, FieldWidget, LayoutGroup, LayoutItem, MetaTone, TomlMeta,
-    get_value_by_path, get_value_by_path_mut, remove_value_by_path, set_value_by_path,
-    sort_keys_by_order,
+    get_value_by_path, remove_value_by_path, set_value_by_path, sort_keys_by_order,
 };
+use super::with_chrome_icons;
+
+const MAX_TOML_UNDO: usize = 200;
+
+/// Cached parsed TOML document + metadata keyed by content fingerprint so steady-state UI frames
+/// perform zero `toml::from_str`, zero `TomlMeta::from_table`, and zero `toml::Table` clones.
+pub(crate) struct CachedTomlDoc {
+    pub parsed: Result<Arc<toml::Table>, String>,
+    pub meta: Arc<TomlMeta>,
+    pub has_defaults: bool,
+    pub has_non_default: bool,
+    pub uses_ai_models: bool,
+    pub uses_plugins_slot: bool,
+}
+
+#[derive(Default)]
+struct CachedTomlSlot {
+    fp: ContentFingerprint,
+    valid: bool,
+    doc: Option<Arc<CachedTomlDoc>>,
+}
+
+#[derive(Default)]
+struct ScalarDraftState {
+    last_canonical: String,
+    text: String,
+}
+
+enum TomlMutation {
+    SetPath {
+        path: String,
+        value: Value,
+        create_missing: bool,
+    },
+    RemovePath {
+        path: String,
+    },
+    InsertTop {
+        key: String,
+        value: Value,
+    },
+}
+
+fn hash_key<T: std::hash::Hash>(v: &T) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+/// Returns an `Arc<CachedTomlDoc>` parsed from `content`, hitting an O(1) `ui.local_mut` cache
+/// whenever `content` is unchanged.
+pub(crate) fn get_or_parse_toml_cached(
+    ui: &mut Ui<'_>,
+    cache_salt: u64,
+    content: &str,
+) -> Arc<CachedTomlDoc> {
+    let fp = ContentFingerprint::compute(content, 0, 0);
+    ui.local_mut(("toml_doc_cache", cache_salt), CachedTomlSlot::default, |slot| {
+        if !slot.valid || slot.fp != fp || slot.doc.is_none() {
+            let parsed = match toml::from_str::<toml::Table>(content) {
+                Ok(tbl) => Ok(Arc::new(tbl)),
+                Err(err) => Err(err.to_string()),
+            };
+            let meta = parsed
+                .as_ref()
+                .map(|tbl| TomlMeta::from_table(tbl))
+                .unwrap_or_default();
+            let has_defaults = meta.has_any_defaults();
+            let has_non_default = parsed
+                .as_ref()
+                .is_ok_and(|tbl| meta.has_non_default_values(tbl));
+            let uses_ai_models = meta
+                .fields
+                .values()
+                .any(|f| f.widget == Some(FieldWidget::AiModel))
+                || meta.groups.iter().any(|g| {
+                    g.items.iter().any(|it| {
+                        matches!(it, LayoutItem::Slot { id, .. } if id.starts_with("ai."))
+                    })
+                });
+            let uses_plugins_slot = meta.groups.iter().any(|g| {
+                g.items
+                    .iter()
+                    .any(|it| matches!(it, LayoutItem::Slot { id, .. } if id == "plugins.list"))
+            });
+            slot.fp = fp;
+            slot.valid = true;
+            slot.doc = Some(Arc::new(CachedTomlDoc {
+                parsed,
+                meta: Arc::new(meta),
+                has_defaults,
+                has_non_default,
+                uses_ai_models,
+                uses_plugins_slot,
+            }));
+        }
+        Arc::clone(slot.doc.as_ref().expect("toml doc cache initialized"))
+    })
+}
+
+fn invalidate_toml_cache(ui: &mut Ui<'_>, cache_salt: u64) {
+    ui.local_mut(("toml_doc_cache", cache_salt), CachedTomlSlot::default, |slot| {
+        slot.valid = false;
+    });
+}
+
+fn push_toml_undo(file: &mut FileTabState) {
+    if file.undo_stack.len() >= MAX_TOML_UNDO {
+        file.undo_stack.remove(0);
+    }
+    file.undo_stack.push(EditorSnapshot {
+        content: file.content.clone(),
+        cursor: file.cursor,
+        anchor: file.anchor,
+    });
+    file.redo_stack.clear();
+}
+
+/// Serializes `table` via `toml::to_string_pretty` while preserving any leading `#` file-header
+/// comment block from `prev_content`.
+fn serialize_toml_preserving_header_comments(
+    prev_content: &str,
+    table: &toml::Table,
+) -> Result<String, toml::ser::Error> {
+    let serialized = toml::to_string_pretty(table)?;
+    let mut header_end = 0usize;
+    let mut has_comment = false;
+    let mut offset = 0usize;
+    for raw_line in prev_content.split_inclusive('\n') {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('#') {
+            has_comment = true;
+            offset += raw_line.len();
+            header_end = offset;
+        } else if trimmed.is_empty() {
+            offset += raw_line.len();
+            if has_comment {
+                header_end = offset;
+            }
+        } else {
+            break;
+        }
+    }
+    if has_comment && header_end > 0 && !serialized.trim_start().starts_with('#') {
+        let prefix = &prev_content[..header_end];
+        let mut out = String::with_capacity(prefix.len() + serialized.len() + 1);
+        out.push_str(prefix);
+        if !prefix.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&serialized);
+        Ok(out)
+    } else {
+        Ok(serialized)
+    }
+}
 
 /// Callback type for rendering a `{ type = "slot", id = "..." }` / `"@slot:id"` block.
 pub type HostSlotRenderer<'a> = &'a mut dyn FnMut(&str, Option<&str>, Option<&str>, &mut Ui<'_>);
@@ -59,7 +218,7 @@ pub fn show_toml_editor(
     editor_plugin_actions: &[ResolvedPluginMenuAction],
     ui: &mut Ui<'_>,
 ) -> EditorCanvasOutcome {
-    let out = show_toml_editor_with_host(
+    let mut out = show_toml_editor_with_host(
         file,
         title,
         clipboard,
@@ -68,6 +227,17 @@ pub fn show_toml_editor(
         false,
         ui,
     );
+    if out.revert_clicked {
+        push_toml_undo(file);
+        file.content = file.saved_content.clone();
+        file.dirty = false;
+        file.clamp_offsets();
+        invalidate_toml_cache(ui, hash_key(&file.path));
+        out.canvas.dirty_changed = Some(false);
+    }
+    if out.auto_save_now {
+        out.canvas.save_clicked = true;
+    }
     out.canvas
 }
 
@@ -86,26 +256,11 @@ pub fn show_toml_editor_with_host(
     let is_dark = t.is_dark();
     let mut outcome = TomlEditorOutcome::default();
 
-    let seg_bg = if is_dark {
-        Color::hex(0x252a36)
-    } else {
-        Color::hex(0xedeff3)
-    };
-    let seg_active_bg = if is_dark {
-        Color::hex(0x323949)
-    } else {
-        Color::hex(0xffffff)
-    };
-
-    let parsed_doc = toml::from_str::<toml::Table>(&file.content);
-    let meta = parsed_doc
-        .as_ref()
-        .map(TomlMeta::from_table)
-        .unwrap_or_default();
-    let has_defaults = meta.has_any_defaults();
-    let has_non_default = parsed_doc
-        .as_ref()
-        .is_ok_and(|tbl| meta.has_non_default_values(tbl));
+    let cache_salt = hash_key(&file.path);
+    let cached = get_or_parse_toml_cached(ui, cache_salt, &file.content);
+    let meta = &cached.meta;
+    let has_defaults = cached.has_defaults;
+    let has_non_default = cached.has_non_default;
     let mut want_reset_all = false;
 
     let header_icon = meta.icon.unwrap_or(IconName::FileConfig);
@@ -115,63 +270,89 @@ pub fn show_toml_editor_with_host(
         // Slim Winc dual-mode switcher bar
         ui.row()
             .w_fill()
+            .min_w(0)
             .h(34)
             .px(12)
             .gap(8)
             .items_center()
+            .overflow_hidden()
             .bg(t.background)
             .children(|ui| {
-                ui.icon(header_icon).text_color(t.muted_foreground);
-                ui.text(title).text_size(12.5);
-                if meta.title.is_none()
-                    && let Some(badge) = meta.badge.as_deref()
-                {
-                    ui.badge(badge).tone(meta.badge_tone.to_cpui());
-                }
-                ui.text(header_subtitle).text_size(11.5).muted();
+                ui.icon(header_icon).size(14).text_color(t.muted_foreground);
+                ui.row().min_w(0).overflow_hidden().gap(8).items_center().children(|ui| {
+                    ui.text(title).text_size(12.5).truncate();
+                    if meta.title.is_none()
+                        && let Some(badge) = meta.badge.as_deref()
+                    {
+                        ui.badge(badge).tone(meta.badge_tone.to_cpui());
+                    }
+                    ui.text(header_subtitle).text_size(11.5).muted().truncate();
+                });
                 if file.dirty {
                     ui.badge("未保存").warning();
                 }
 
                 ui.spacer();
 
-                // Segmented pill: 可视化 | 源码
+                // Segmented pill aligned with native `ui.segmented` styling while preserving
+                // explicit `Role::Button` aria labels (`TOML 可视化模式` / `TOML 源码模式`).
+                let seg_active_bg = if is_dark { t.surface } else { t.background };
                 ui.row()
                     .p(2)
                     .gap(2)
-                    .rounded(7)
-                    .bg(seg_bg)
+                    .rounded(t.radius)
+                    .bg(t.muted)
                     .items_center()
                     .children(|ui| {
                         let vis_active = file.toml_mode == TomlEditMode::Visual;
                         let src_active = file.toml_mode == TomlEditMode::Source;
 
+                        let mut active_btn_theme = ui.theme();
+                        active_btn_theme.muted = Color::hex(0x000000).alpha(0.0);
+                        let mut inactive_btn_theme = ui.theme();
+                        inactive_btn_theme.foreground = t.muted_foreground;
+                        inactive_btn_theme.muted = Color::hex(0x000000).alpha(0.0);
+
                         ui.row()
-                            .rounded(5)
-                            .when(vis_active, |r| r.bg(seg_active_bg))
+                            .rounded((t.radius - 2.0).max(4.0))
+                            .when(vis_active, |r| {
+                                let r = r.bg(seg_active_bg);
+                                if !is_dark { r.shadow_sm() } else { r }
+                            })
                             .children(|ui| {
-                                if ui
-                                    .button("可视化")
-                                    .small()
-                                    .ghost()
-                                    .aria_label("TOML 可视化模式")
-                                    .clicked()
-                                {
+                                let clicked = ui.with_theme(
+                                    if vis_active { active_btn_theme } else { inactive_btn_theme },
+                                    |ui| {
+                                        ui.button("可视化")
+                                            .small()
+                                            .ghost()
+                                            .aria_label("TOML 可视化模式")
+                                            .clicked()
+                                    },
+                                );
+                                if clicked {
                                     file.toml_mode = TomlEditMode::Visual;
                                 }
                             });
 
                         ui.row()
-                            .rounded(5)
-                            .when(src_active, |r| r.bg(seg_active_bg))
+                            .rounded((t.radius - 2.0).max(4.0))
+                            .when(src_active, |r| {
+                                let r = r.bg(seg_active_bg);
+                                if !is_dark { r.shadow_sm() } else { r }
+                            })
                             .children(|ui| {
-                                if ui
-                                    .button("源码")
-                                    .small()
-                                    .ghost()
-                                    .aria_label("TOML 源码模式")
-                                    .clicked()
-                                {
+                                let clicked = ui.with_theme(
+                                    if src_active { active_btn_theme } else { inactive_btn_theme },
+                                    |ui| {
+                                        ui.button("源码")
+                                            .small()
+                                            .ghost()
+                                            .aria_label("TOML 源码模式")
+                                            .clicked()
+                                    },
+                                );
+                                if clicked {
                                     file.toml_mode = TomlEditMode::Source;
                                 }
                             });
@@ -229,23 +410,28 @@ pub fn show_toml_editor_with_host(
         ui.separator();
 
         if want_reset_all
-            && let Ok(mut tbl) = parsed_doc.clone()
-            && meta.reset_table_to_defaults(&mut tbl)
-            && let Ok(serialized) = toml::to_string_pretty(&tbl)
+            && let Ok(tbl_arc) = &cached.parsed
         {
-            file.content = serialized;
-            file.dirty = file.content != file.saved_content;
-            file.clamp_offsets();
-            outcome.canvas.dirty_changed = Some(file.dirty);
-            if meta.auto_save {
-                outcome.auto_save_now = true;
+            let mut tbl = (**tbl_arc).clone();
+            if meta.reset_table_to_defaults(&mut tbl)
+                && let Ok(serialized) = serialize_toml_preserving_header_comments(&file.content, &tbl)
+            {
+                push_toml_undo(file);
+                file.content = serialized;
+                file.dirty = file.content != file.saved_content;
+                file.clamp_offsets();
+                invalidate_toml_cache(ui, cache_salt);
+                outcome.canvas.dirty_changed = Some(file.dirty);
+                if meta.auto_save {
+                    outcome.auto_save_now = true;
+                }
             }
         }
 
-        let effective_parsed = if want_reset_all {
-            toml::from_str::<toml::Table>(&file.content)
+        let effective_cached = if want_reset_all {
+            get_or_parse_toml_cached(ui, cache_salt, &file.content)
         } else {
-            parsed_doc
+            Arc::clone(&cached)
         };
 
         match file.toml_mode {
@@ -262,11 +448,12 @@ pub fn show_toml_editor_with_host(
                 }
             }
             TomlEditMode::Visual => {
-                let vis = show_toml_visual_canvas(
+                let vis = show_toml_visual_canvas_cached(
                     file,
-                    effective_parsed,
-                    &meta,
+                    &effective_cached,
+                    cache_salt,
                     host,
+                    false,
                     false,
                     ui,
                 );
@@ -300,17 +487,19 @@ pub fn show_toml_editor_with_host(
 /// Called both inside [`show_toml_editor_with_host`] (standalone `.toml` tab) and directly inside
 /// the unified Settings tab (`TabKind::Settings`) so embedded and standalone views are 100%
 /// identical pixel-for-pixel.
-pub fn show_toml_visual_canvas(
+pub(crate) fn show_toml_visual_canvas_cached(
     file: &mut FileTabState,
-    parsed: Result<toml::Table, toml::de::Error>,
-    meta: &TomlMeta,
+    cached: &CachedTomlDoc,
+    cache_salt: u64,
     mut host: Option<TomlHostBridge<'_>>,
     show_inline_save_bar: bool,
+    force_readonly: bool,
     ui: &mut Ui<'_>,
 ) -> TomlEditorOutcome {
     let mut outcome = TomlEditorOutcome::default();
+    let meta = cached.meta.as_ref();
 
-    let mut table = match parsed {
+    let table_arc = match &cached.parsed {
         Ok(tbl) => tbl,
         Err(err) => {
             ui.column().fill().center().p(24).gap(12).children(|ui| {
@@ -334,10 +523,10 @@ pub fn show_toml_visual_canvas(
             return outcome;
         }
     };
+    let table: &toml::Table = table_arc.as_ref();
 
-    let mut changed = false;
+    let mut mutations: Vec<TomlMutation> = Vec::new();
     let mut immediate_commit = false;
-    let mut remove_paths: Vec<String> = Vec::new();
     let file_was_dirty = file.dirty;
 
     // Left-aligned frameless Winc Settings aesthetic (`px(28) py(22)`)
@@ -354,7 +543,9 @@ pub fn show_toml_visual_canvas(
                         || meta.description.is_some()
                         || meta.notice.is_some()
                         || meta.locked);
-                if has_heading || (show_inline_save_bar && file_was_dirty && !meta.auto_save) {
+                if has_heading
+                    || (show_inline_save_bar && file_was_dirty && !meta.auto_save && !force_readonly)
+                {
                     ui.row().w_fill().items_center().gap(10).children(|ui| {
                         ui.column().w_fill().gap(2).children(|ui| {
                             if meta.title.is_some() || meta.locked {
@@ -374,7 +565,11 @@ pub fn show_toml_visual_canvas(
                                 ui.text(desc).text_size(12.0).muted();
                             }
                         });
-                        if show_inline_save_bar && file_was_dirty && !meta.auto_save {
+                        if show_inline_save_bar
+                            && file_was_dirty
+                            && !meta.auto_save
+                            && !force_readonly
+                        {
                             ui.row().gap(6).items_center().children(|ui| {
                                 ui.badge("有未保存变更").warning();
                                 if ui
@@ -429,17 +624,15 @@ pub fn show_toml_visual_canvas(
                     }
                     let grp_out = show_layout_group(
                         group,
-                        &mut table,
+                        table,
                         meta,
                         &mut file.toml_array_drafts,
                         &mut host,
                         file_was_dirty,
-                        &mut remove_paths,
+                        force_readonly,
+                        &mut mutations,
                         ui,
                     );
-                    if grp_out.changed {
-                        changed = true;
-                    }
                     if grp_out.immediate_commit {
                         immediate_commit = true;
                     }
@@ -487,18 +680,16 @@ pub fn show_toml_visual_canvas(
                         let list_out = render_field_list_in_columns(
                             None,
                             &scalar_keys,
-                            &mut table,
+                            table,
                             meta,
                             meta.columns,
                             &mut file.toml_array_drafts,
                             &mut host,
                             file_was_dirty,
-                            &mut remove_paths,
+                            force_readonly,
+                            &mut mutations,
                             ui,
                         );
-                        if list_out.changed {
-                            changed = true;
-                        }
                         if list_out.immediate_commit {
                             immediate_commit = true;
                         }
@@ -513,9 +704,12 @@ pub fn show_toml_visual_canvas(
                     table
                         .iter()
                         .filter(|(k, v)| {
-                            !meta.is_hidden_top_table(k)
-                                && matches!(v, Value::Table(_))
-                                && !meta.section(k).is_some_and(|s| s.hidden)
+                            if meta.is_hidden_top_table(k)
+                                || meta.section(k).is_some_and(|s| s.hidden)
+                            {
+                                return false;
+                            }
+                            matches!(v, Value::Table(sub) if section_should_render(k, sub, meta))
                         })
                         .map(|(k, _)| k.clone())
                         .collect(),
@@ -526,7 +720,7 @@ pub fn show_toml_visual_canvas(
                     if rendered_any_group || !scalar_keys.is_empty() || sec_idx > 0 {
                         ui.separator();
                     }
-                    if let Some(Value::Table(sub)) = table.get_mut(sec_key) {
+                    if let Some(Value::Table(sub)) = table.get(sec_key) {
                         let sec_out = show_toml_section_card(
                             sec_key,
                             sub,
@@ -534,11 +728,10 @@ pub fn show_toml_visual_canvas(
                             &mut file.toml_array_drafts,
                             &mut host,
                             file_was_dirty,
+                            force_readonly,
+                            &mut mutations,
                             ui,
                         );
-                        if sec_out.changed {
-                            changed = true;
-                        }
                         if sec_out.immediate_commit {
                             immediate_commit = true;
                         }
@@ -549,7 +742,7 @@ pub fn show_toml_visual_canvas(
                 }
 
                 // 4) Inline "Add Key" bar when `meta.allow_add` is enabled
-                if meta.allow_add {
+                if meta.allow_add && !force_readonly {
                     if rendered_any_group || !scalar_keys.is_empty() || !table_keys.is_empty() {
                         ui.separator();
                     }
@@ -580,10 +773,9 @@ pub fn show_toml_visual_canvas(
                             {
                                 let k = file.toml_add_key.trim().to_owned();
                                 let v = parse_scalar_guess(file.toml_add_val.trim());
-                                table.insert(k, v);
+                                mutations.push(TomlMutation::InsertTop { key: k, value: v });
                                 file.toml_add_key.clear();
                                 file.toml_add_val.clear();
-                                changed = true;
                                 immediate_commit = true;
                             }
                         });
@@ -592,30 +784,84 @@ pub fn show_toml_visual_canvas(
             });
     });
 
-    for path in remove_paths {
-        if remove_value_by_path(&mut table, &path) {
-            changed = true;
-            immediate_commit = true;
+    // Clone & re-serialize the TOML table ONLY when an actual mutation occurred!
+    if !force_readonly && !mutations.is_empty() {
+        let mut next_table = (**table_arc).clone();
+        let mut actually_changed = false;
+        for m in mutations {
+            match m {
+                TomlMutation::SetPath {
+                    path,
+                    value,
+                    create_missing,
+                } => {
+                    if set_value_by_path(&mut next_table, &path, value, create_missing) {
+                        actually_changed = true;
+                    }
+                }
+                TomlMutation::RemovePath { path } => {
+                    if remove_value_by_path(&mut next_table, &path) {
+                        actually_changed = true;
+                    }
+                }
+                TomlMutation::InsertTop { key, value } => {
+                    next_table.insert(key, value);
+                    actually_changed = true;
+                }
+            }
+        }
+        if actually_changed
+            && let Ok(serialized) =
+                serialize_toml_preserving_header_comments(&file.content, &next_table)
+        {
+            push_toml_undo(file);
+            file.content = serialized;
+            file.dirty = file.content != file.saved_content;
+            file.clamp_offsets();
+            invalidate_toml_cache(ui, cache_salt);
+            outcome.canvas.dirty_changed = Some(file.dirty);
         }
     }
 
-    if changed && let Ok(serialized) = toml::to_string_pretty(&table) {
-        file.content = serialized;
-        file.dirty = file.content != file.saved_content;
-        file.clamp_offsets();
-        outcome.canvas.dirty_changed = Some(file.dirty);
-    }
-
-    if meta.auto_save && immediate_commit && file.dirty {
+    if !force_readonly && meta.auto_save && immediate_commit && file.dirty {
         outcome.auto_save_now = true;
     }
 
     outcome
 }
 
+/// Returns whether a nested `[prefix]` section table has any visible content to render (or is an
+/// explicitly empty user table with zero keys). Avoids emitting bogus `（空表）` cards for
+/// non-empty tables whose keys are all placed in `[[layout.groups]]` or hidden.
+fn section_should_render(prefix: &str, sub: &toml::Table, meta: &TomlMeta) -> bool {
+    if meta.section(prefix).is_some_and(|s| s.hidden) {
+        return false;
+    }
+    if sub.is_empty() {
+        return true;
+    }
+    for (k, v) in sub {
+        let full_id = format!("{prefix}.{k}");
+        match v {
+            Value::Table(child) => {
+                if section_should_render(&full_id, child, meta) {
+                    return true;
+                }
+            }
+            _ => {
+                if !meta.field(&full_id).is_some_and(|f| f.hidden)
+                    && !meta.is_field_in_groups(&full_id)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[derive(Default)]
 struct GroupRenderOut {
-    changed: bool,
     immediate_commit: bool,
     action_clicked: Option<String>,
     refresh_ai_models: bool,
@@ -624,19 +870,20 @@ struct GroupRenderOut {
 #[allow(clippy::too_many_arguments)]
 fn show_layout_group(
     group: &LayoutGroup,
-    table: &mut toml::Table,
+    table: &toml::Table,
     meta: &TomlMeta,
-    array_drafts: &mut std::collections::HashMap<String, String>,
+    array_drafts: &mut HashMap<String, String>,
     host: &mut Option<TomlHostBridge<'_>>,
     file_was_dirty: bool,
-    remove_paths: &mut Vec<String>,
+    force_readonly: bool,
+    mutations: &mut Vec<TomlMutation>,
     ui: &mut Ui<'_>,
 ) -> GroupRenderOut {
     let mut out = GroupRenderOut::default();
-    let open_key = ("toml_grp_open", group.id.clone());
+    let open_key = ("toml_grp_open", hash_key(&group.id));
     let default_open = !group.collapsed;
     let is_open = if group.collapsible {
-        ui.local(open_key.clone(), || default_open)
+        ui.local(open_key, || default_open)
     } else {
         true
     };
@@ -678,15 +925,24 @@ fn show_layout_group(
 
             if is_open {
                 let cols = group.columns.unwrap_or(meta.columns);
+                // Filter out hidden fields BEFORE 2-column pairing so hidden fields never leak in
+                // 2-col groups and visible fields pair cleanly without gaps.
+                let visible_items: Vec<&LayoutItem> = group
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        !matches!(item, LayoutItem::Field(p) if meta.field(p).is_some_and(|f| f.hidden))
+                    })
+                    .collect();
+
                 let mut idx = 0usize;
                 let mut rendered_row = 0usize;
-                while idx < group.items.len() {
-                    // When in 2-column mode, pair consecutive compact field items into a 2-col row.
+                while idx < visible_items.len() {
                     if cols >= 2
-                        && let LayoutItem::Field(path_a) = &group.items[idx]
+                        && let LayoutItem::Field(path_a) = visible_items[idx]
                         && !is_wide_field(path_a, table, meta)
-                        && idx + 1 < group.items.len()
-                        && let LayoutItem::Field(path_b) = &group.items[idx + 1]
+                        && idx + 1 < visible_items.len()
+                        && let LayoutItem::Field(path_b) = visible_items[idx + 1]
                         && !is_wide_field(path_b, table, meta)
                     {
                         if rendered_row > 0 {
@@ -707,12 +963,10 @@ fn show_layout_group(
                                             array_drafts,
                                             host,
                                             file_was_dirty,
-                                            remove_paths,
+                                            force_readonly,
+                                            mutations,
                                             ui,
                                         );
-                                        if fo.changed {
-                                            out.changed = true;
-                                        }
                                         if fo.immediate_commit {
                                             out.immediate_commit = true;
                                         }
@@ -727,13 +981,9 @@ fn show_layout_group(
                         continue;
                     }
 
-                    let item = &group.items[idx];
+                    let item = visible_items[idx];
                     match item {
                         LayoutItem::Field(path) => {
-                            if meta.field(path).is_some_and(|f| f.hidden) {
-                                idx += 1;
-                                continue;
-                            }
                             if rendered_row > 0 {
                                 ui.separator();
                             }
@@ -744,12 +994,10 @@ fn show_layout_group(
                                 array_drafts,
                                 host,
                                 file_was_dirty,
-                                remove_paths,
+                                force_readonly,
+                                mutations,
                                 ui,
                             );
-                            if fo.changed {
-                                out.changed = true;
-                            }
                             if fo.immediate_commit {
                                 out.immediate_commit = true;
                             }
@@ -788,22 +1036,20 @@ fn show_layout_group(
                                     .aria_label(aria)
                                     .children(|seg| {
                                         for opt in options {
-                                            seg.item(opt.value.clone(), opt.label.as_str());
+                                            seg.item(opt.value.clone(), opt.label.as_str())
+                                                .disabled(force_readonly);
                                         }
                                         if let Some(cl) = custom_label.as_deref() {
-                                            seg.item(custom_sentinel.clone(), cl);
+                                            seg.item(custom_sentinel.clone(), cl)
+                                                .disabled(force_readonly);
                                         }
                                     });
-                                if changed
-                                    && picked != custom_sentinel
-                                    && set_value_by_path(
-                                        table,
-                                        target,
-                                        Value::String(picked),
-                                        true,
-                                    )
-                                {
-                                    out.changed = true;
+                                if changed && !force_readonly && picked != custom_sentinel {
+                                    mutations.push(TomlMutation::SetPath {
+                                        path: target.clone(),
+                                        value: Value::String(picked),
+                                        create_missing: true,
+                                    });
                                     out.immediate_commit = true;
                                 }
                             });
@@ -819,6 +1065,7 @@ fn show_layout_group(
                                 let mut btn = ui
                                     .button(label.as_str())
                                     .small()
+                                    .disabled(force_readonly)
                                     .aria_label(label.as_str());
                                 if let Some(ic) = *icon {
                                     btn = btn.icon(ic);
@@ -829,7 +1076,7 @@ fn show_layout_group(
                                     ActionVariant::Ghost => btn.ghost().clicked(),
                                     ActionVariant::Danger => btn.danger().clicked(),
                                 };
-                                if clicked {
+                                if clicked && !force_readonly {
                                     out.action_clicked = Some(id.clone());
                                 }
                             });
@@ -872,16 +1119,17 @@ fn is_wide_field(path: &str, table: &toml::Table, meta: &TomlMeta) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn render_group_field(
     path: &str,
-    table: &mut toml::Table,
+    table: &toml::Table,
     meta: &TomlMeta,
-    array_drafts: &mut std::collections::HashMap<String, String>,
+    array_drafts: &mut HashMap<String, String>,
     host: &mut Option<TomlHostBridge<'_>>,
     file_was_dirty: bool,
-    remove_paths: &mut Vec<String>,
+    force_readonly: bool,
+    mutations: &mut Vec<TomlMutation>,
     ui: &mut Ui<'_>,
 ) -> FieldRenderOut {
     let leaf_key = path.rsplit('.').next().unwrap_or(path);
-    let Some(val) = get_value_by_path_mut(table, path) else {
+    let Some(val) = get_value_by_path(table, path) else {
         return FieldRenderOut::default();
     };
     let fo = show_generic_field(
@@ -893,10 +1141,14 @@ fn render_group_field(
         array_drafts,
         host.as_ref(),
         file_was_dirty,
+        force_readonly,
+        mutations,
         ui,
     );
-    if fo.delete {
-        remove_paths.push(path.to_owned());
+    if fo.delete && !force_readonly {
+        mutations.push(TomlMutation::RemovePath {
+            path: path.to_owned(),
+        });
     }
     fo
 }
@@ -904,21 +1156,22 @@ fn render_group_field(
 #[allow(clippy::too_many_arguments)]
 fn show_toml_section_card(
     prefix: &str,
-    sub: &mut toml::Table,
+    sub: &toml::Table,
     meta: &TomlMeta,
-    array_drafts: &mut std::collections::HashMap<String, String>,
+    array_drafts: &mut HashMap<String, String>,
     host: &mut Option<TomlHostBridge<'_>>,
     file_was_dirty: bool,
+    force_readonly: bool,
+    mutations: &mut Vec<TomlMutation>,
     ui: &mut Ui<'_>,
 ) -> GroupRenderOut {
     let mut out = GroupRenderOut::default();
     let sec_meta = meta.section(prefix);
-    if sec_meta.is_some_and(|s| s.hidden) {
+    if !section_should_render(prefix, sub, meta) {
         return out;
     }
 
     let sec_order = sec_meta.map(|s| s.order.as_slice()).unwrap_or(&[]);
-    let mut remove_keys: Vec<String> = Vec::new();
     let scalar_keys: Vec<String> = sort_keys_by_order(
         sub.iter()
             .filter(|(k, v)| {
@@ -935,8 +1188,7 @@ fn show_toml_section_card(
         sub.iter()
             .filter(|(k, v)| {
                 let child_prefix = format!("{prefix}.{k}");
-                matches!(v, Value::Table(_))
-                    && !meta.section(&child_prefix).is_some_and(|s| s.hidden)
+                matches!(v, Value::Table(child) if section_should_render(&child_prefix, child, meta))
             })
             .map(|(k, _)| k.clone())
             .collect(),
@@ -945,16 +1197,16 @@ fn show_toml_section_card(
 
     let collapsible = sec_meta.is_some_and(|s| s.collapsible);
     let default_open = sec_meta.map(|s| !s.collapsed).unwrap_or(true);
-    let sec_open_key = ("toml_sec_open", prefix.to_owned());
+    let sec_open_key = ("toml_sec_open", hash_key(&prefix));
     let is_open = if collapsible {
-        ui.local(sec_open_key.clone(), || default_open)
+        ui.local(sec_open_key, || default_open)
     } else {
         true
     };
     let mut toggle_sec_open = false;
 
     ui.key(("toml_section", prefix), |ui| {
-        if !scalar_keys.is_empty() || nested_keys.is_empty() {
+        if !scalar_keys.is_empty() || (nested_keys.is_empty() && sub.is_empty()) {
             ui.column().w_fill().gap(12).children(|ui| {
                 ui.row()
                     .w_fill()
@@ -1018,12 +1270,10 @@ fn show_toml_section_card(
                             array_drafts,
                             host,
                             file_was_dirty,
-                            &mut remove_keys,
+                            force_readonly,
+                            mutations,
                             ui,
                         );
-                        if list_out.changed {
-                            out.changed = true;
-                        }
                         if list_out.immediate_commit {
                             out.immediate_commit = true;
                         }
@@ -1036,10 +1286,12 @@ fn show_toml_section_card(
         }
 
         if is_open {
-            for nested in &nested_keys {
-                if let Some(Value::Table(child)) = sub.get_mut(nested) {
+            for (n_idx, nested) in nested_keys.iter().enumerate() {
+                if let Some(Value::Table(child)) = sub.get(nested) {
                     let child_prefix = format!("{prefix}.{nested}");
-                    ui.separator();
+                    if !scalar_keys.is_empty() || n_idx > 0 {
+                        ui.separator();
+                    }
                     let child_out = show_toml_section_card(
                         &child_prefix,
                         child,
@@ -1047,11 +1299,10 @@ fn show_toml_section_card(
                         array_drafts,
                         host,
                         file_was_dirty,
+                        force_readonly,
+                        mutations,
                         ui,
                     );
-                    if child_out.changed {
-                        out.changed = true;
-                    }
                     if child_out.immediate_commit {
                         out.immediate_commit = true;
                     }
@@ -1067,11 +1318,6 @@ fn show_toml_section_card(
         ui.local_mut(sec_open_key, || default_open, |v| *v = !*v);
     }
 
-    for k in remove_keys {
-        sub.remove(&k);
-        out.changed = true;
-        out.immediate_commit = true;
-    }
     out
 }
 
@@ -1079,13 +1325,14 @@ fn show_toml_section_card(
 fn render_field_list_in_columns(
     section_prefix: Option<&str>,
     keys: &[String],
-    table: &mut toml::Table,
+    table: &toml::Table,
     meta: &TomlMeta,
     columns: u32,
-    array_drafts: &mut std::collections::HashMap<String, String>,
+    array_drafts: &mut HashMap<String, String>,
     host: &mut Option<TomlHostBridge<'_>>,
     file_was_dirty: bool,
-    remove_keys: &mut Vec<String>,
+    force_readonly: bool,
+    mutations: &mut Vec<TomlMutation>,
     ui: &mut Ui<'_>,
 ) -> GroupRenderOut {
     let mut out = GroupRenderOut::default();
@@ -1098,7 +1345,7 @@ fn render_field_list_in_columns(
                 Some(prefix) => format!("{prefix}.{key}"),
                 None => key.clone(),
             };
-            if let Some(val) = table.get_mut(key) {
+            if let Some(val) = table.get(key) {
                 let fo = show_generic_field(
                     &full_id,
                     key,
@@ -1108,19 +1355,19 @@ fn render_field_list_in_columns(
                     array_drafts,
                     host.as_ref(),
                     file_was_dirty,
+                    force_readonly,
+                    mutations,
                     ui,
                 );
-                if fo.changed {
-                    out.changed = true;
-                }
                 if fo.immediate_commit {
                     out.immediate_commit = true;
                 }
                 if fo.refresh_ai_models {
                     out.refresh_ai_models = true;
                 }
-                if fo.delete {
-                    remove_keys.push(key.clone());
+                if fo.delete && !force_readonly {
+                    mutations.push(TomlMutation::RemovePath { path: full_id });
+                    out.immediate_commit = true;
                 }
             }
         }
@@ -1171,7 +1418,7 @@ fn render_field_list_in_columns(
                             None => key.clone(),
                         };
                         ui.column().w_fill().min_w(0).children(|ui| {
-                            if let Some(val) = table.get_mut(key) {
+                            if let Some(val) = table.get(key) {
                                 let fo = show_generic_field(
                                     &full_id,
                                     key,
@@ -1181,19 +1428,19 @@ fn render_field_list_in_columns(
                                     array_drafts,
                                     host.as_ref(),
                                     file_was_dirty,
+                                    force_readonly,
+                                    mutations,
                                     ui,
                                 );
-                                if fo.changed {
-                                    out.changed = true;
-                                }
                                 if fo.immediate_commit {
                                     out.immediate_commit = true;
                                 }
                                 if fo.refresh_ai_models {
                                     out.refresh_ai_models = true;
                                 }
-                                if fo.delete {
-                                    remove_keys.push(key.clone());
+                                if fo.delete && !force_readonly {
+                                    mutations.push(TomlMutation::RemovePath { path: full_id });
+                                    out.immediate_commit = true;
                                 }
                             }
                         });
@@ -1204,7 +1451,7 @@ fn render_field_list_in_columns(
                 Some(prefix) => format!("{prefix}.{key}"),
                 None => key.clone(),
             };
-            if let Some(val) = table.get_mut(key) {
+            if let Some(val) = table.get(key) {
                 let fo = show_generic_field(
                     &full_id,
                     key,
@@ -1214,19 +1461,19 @@ fn render_field_list_in_columns(
                     array_drafts,
                     host.as_ref(),
                     file_was_dirty,
+                    force_readonly,
+                    mutations,
                     ui,
                 );
-                if fo.changed {
-                    out.changed = true;
-                }
                 if fo.immediate_commit {
                     out.immediate_commit = true;
                 }
                 if fo.refresh_ai_models {
                     out.refresh_ai_models = true;
                 }
-                if fo.delete {
-                    remove_keys.push(key.clone());
+                if fo.delete && !force_readonly {
+                    mutations.push(TomlMutation::RemovePath { path: full_id });
+                    out.immediate_commit = true;
                 }
             }
         }
@@ -1275,19 +1522,20 @@ fn show_field_delete_button(full_id: &str, allow_delete: bool, ui: &mut Ui<'_>) 
     if !allow_delete {
         return false;
     }
-    ui.button("删除")
-        .icon(IconName::Close)
-        .icon_only()
-        .small()
-        .ghost()
-        .aria_label(format_args!("删除字段 {full_id}"))
-        .tooltip("删除此字段")
-        .clicked()
+    with_chrome_icons(ui, |ui| {
+        ui.button("删除")
+            .icon(IconName::Close)
+            .icon_only()
+            .small()
+            .ghost()
+            .aria_label(format_args!("删除字段 {full_id}"))
+            .tooltip("删除此字段")
+            .clicked()
+    })
 }
 
 #[derive(Default)]
 struct FieldRenderOut {
-    changed: bool,
     immediate_commit: bool,
     delete: bool,
     refresh_ai_models: bool,
@@ -1297,16 +1545,21 @@ struct FieldRenderOut {
 fn show_generic_field(
     full_id: &str,
     key: &str,
-    val: &mut Value,
+    val: &Value,
     meta: &TomlMeta,
     field_meta: Option<&FieldMeta>,
-    array_drafts: &mut std::collections::HashMap<String, String>,
+    array_drafts: &mut HashMap<String, String>,
     host: Option<&TomlHostBridge<'_>>,
     file_was_dirty: bool,
+    force_readonly: bool,
+    mutations: &mut Vec<TomlMutation>,
     ui: &mut Ui<'_>,
 ) -> FieldRenderOut {
     let mut out = FieldRenderOut::default();
-    let readonly = field_meta.is_some_and(|f| f.readonly);
+    if field_meta.is_some_and(|f| f.hidden) {
+        return out;
+    }
+    let readonly = force_readonly || field_meta.is_some_and(|f| f.readonly);
     let allow_delete = !readonly && meta.can_delete_field(full_id);
     let placeholder = field_meta.and_then(|f| f.placeholder.as_deref());
     let widget = field_meta.and_then(|f| f.widget);
@@ -1328,6 +1581,7 @@ fn show_generic_field(
             .and_then(|f| f.default.as_ref())
             .is_some_and(|def| val != def);
     let mut want_reset_field = false;
+    let mut field_changed = false;
 
     ui.key(("toml_field", full_id), |ui| {
         match val {
@@ -1361,8 +1615,12 @@ fn show_generic_field(
                                 .aria_label(format_args!("TOML {full_id}"))
                                 .changed()
                             {
-                                *b = cur;
-                                out.changed = true;
+                                mutations.push(TomlMutation::SetPath {
+                                    path: full_id.to_owned(),
+                                    value: Value::Boolean(cur),
+                                    create_missing: false,
+                                });
+                                field_changed = true;
                                 out.immediate_commit = true;
                             }
                             if show_field_delete_button(full_id, allow_delete, ui) {
@@ -1425,8 +1683,12 @@ fn show_generic_field(
                                                 }
                                             })
                                         {
-                                            *s = cur;
-                                            out.changed = true;
+                                            mutations.push(TomlMutation::SetPath {
+                                                path: full_id.to_owned(),
+                                                value: Value::String(cur),
+                                                create_missing: false,
+                                            });
+                                            field_changed = true;
                                             out.immediate_commit = true;
                                         }
                                     }
@@ -1468,8 +1730,12 @@ fn show_generic_field(
                                             seg.item(custom_sentinel.clone(), custom_lbl);
                                         });
                                     if changed && picked != custom_sentinel && *s != picked {
-                                        *s = picked;
-                                        out.changed = true;
+                                        mutations.push(TomlMutation::SetPath {
+                                            path: full_id.to_owned(),
+                                            value: Value::String(picked),
+                                            create_missing: false,
+                                        });
+                                        field_changed = true;
                                         out.immediate_commit = true;
                                     }
                                 });
@@ -1503,8 +1769,8 @@ fn show_generic_field(
 
                             match effective_widget {
                                 FieldWidget::Password => {
-                                    let reveal_key = ("toml_secret_vis", full_id.to_owned());
-                                    let revealed = ui.local(reveal_key.clone(), || false);
+                                    let reveal_key = ("toml_secret_vis", hash_key(&full_id));
+                                    let revealed = ui.local(reveal_key, || false);
                                     let mut toggle_reveal = false;
                                     let mut cur = s.clone();
                                     ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -1525,11 +1791,15 @@ fn show_generic_field(
                                         }
                                         let resp = inp.response();
                                         if resp.changed() && !readonly {
-                                            *s = cur;
-                                            out.changed = true;
+                                            mutations.push(TomlMutation::SetPath {
+                                                path: full_id.to_owned(),
+                                                value: Value::String(cur),
+                                                create_missing: false,
+                                            });
+                                            field_changed = true;
                                         }
                                         if (resp.submitted() || resp.lost_focus())
-                                            && (out.changed || file_was_dirty)
+                                            && (field_changed || file_was_dirty)
                                         {
                                             out.immediate_commit = true;
                                         }
@@ -1561,8 +1831,8 @@ fn show_generic_field(
                                         {
                                             pairs.insert(0, (cur.clone(), cur.clone()));
                                         }
-                                        if pairs.is_empty() {
-                                            let resp = ui
+                                        if pairs.is_empty() || readonly {
+                                            let mut inp = ui
                                                 .text_input(&mut cur)
                                                 .mono()
                                                 .small()
@@ -1570,14 +1840,21 @@ fn show_generic_field(
                                                 .placeholder(
                                                     placeholder.unwrap_or("输入模型 ID…"),
                                                 )
-                                                .aria_label(format_args!("TOML {full_id}"))
-                                                .response();
+                                                .aria_label(format_args!("TOML {full_id}"));
+                                            if readonly {
+                                                inp = inp.read_only();
+                                            }
+                                            let resp = inp.response();
                                             if resp.changed() && !readonly {
-                                                *s = cur;
-                                                out.changed = true;
+                                                mutations.push(TomlMutation::SetPath {
+                                                    path: full_id.to_owned(),
+                                                    value: Value::String(cur),
+                                                    create_missing: false,
+                                                });
+                                                field_changed = true;
                                             }
                                             if (resp.submitted() || resp.lost_focus())
-                                                && (out.changed || file_was_dirty)
+                                                && (field_changed || file_was_dirty)
                                             {
                                                 out.immediate_commit = true;
                                             }
@@ -1592,24 +1869,31 @@ fn show_generic_field(
                                                 .aria_label(format_args!("TOML {full_id}"))
                                                 .response();
                                             if resp.changed() && !readonly {
-                                                *s = cur;
-                                                out.changed = true;
+                                                mutations.push(TomlMutation::SetPath {
+                                                    path: full_id.to_owned(),
+                                                    value: Value::String(cur),
+                                                    create_missing: false,
+                                                });
+                                                field_changed = true;
                                                 out.immediate_commit = true;
                                             }
                                         }
-                                        if host.is_some()
-                                            && ui
-                                                .button("刷新模型")
-                                                .icon(IconName::Refresh)
-                                                .icon_only()
-                                                .small()
-                                                .ghost()
-                                                .loading(loading)
-                                                .aria_label("刷新设置模型列表")
-                                                .tooltip("从 /models 刷新模型列表")
-                                                .clicked()
-                                        {
-                                            out.refresh_ai_models = true;
+                                        if host.is_some() && !readonly {
+                                            with_chrome_icons(ui, |ui| {
+                                                if ui
+                                                    .button("刷新模型")
+                                                    .icon(IconName::Refresh)
+                                                    .icon_only()
+                                                    .small()
+                                                    .ghost()
+                                                    .loading(loading)
+                                                    .aria_label("刷新设置模型列表")
+                                                    .tooltip("从 /models 刷新模型列表")
+                                                    .clicked()
+                                                {
+                                                    out.refresh_ai_models = true;
+                                                }
+                                            });
                                         }
                                     });
                                 }
@@ -1633,10 +1917,14 @@ fn show_generic_field(
                                     }
                                     let resp = area.response();
                                     if resp.changed() && !readonly {
-                                        *s = cur;
-                                        out.changed = true;
+                                        mutations.push(TomlMutation::SetPath {
+                                            path: full_id.to_owned(),
+                                            value: Value::String(cur),
+                                            create_missing: false,
+                                        });
+                                        field_changed = true;
                                     }
-                                    if resp.lost_focus() && (out.changed || file_was_dirty) {
+                                    if resp.lost_focus() && (field_changed || file_was_dirty) {
                                         out.immediate_commit = true;
                                     }
                                 }
@@ -1662,8 +1950,12 @@ fn show_generic_field(
                                                 }
                                             })
                                         {
-                                            *s = cur;
-                                            out.changed = true;
+                                            mutations.push(TomlMutation::SetPath {
+                                                path: full_id.to_owned(),
+                                                value: Value::String(cur),
+                                                create_missing: false,
+                                            });
+                                            field_changed = true;
                                             out.immediate_commit = true;
                                         }
                                     }
@@ -1690,8 +1982,12 @@ fn show_generic_field(
                                             .aria_label(format_args!("TOML {full_id}"))
                                             .changed()
                                         {
-                                            *s = cur;
-                                            out.changed = true;
+                                            mutations.push(TomlMutation::SetPath {
+                                                path: full_id.to_owned(),
+                                                value: Value::String(cur),
+                                                create_missing: false,
+                                            });
+                                            field_changed = true;
                                             out.immediate_commit = true;
                                         }
                                     }
@@ -1714,11 +2010,15 @@ fn show_generic_field(
                                     }
                                     let resp = inp.response();
                                     if resp.changed() && !readonly {
-                                        *s = cur;
-                                        out.changed = true;
+                                        mutations.push(TomlMutation::SetPath {
+                                            path: full_id.to_owned(),
+                                            value: Value::String(cur),
+                                            create_missing: false,
+                                        });
+                                        field_changed = true;
                                     }
                                     if (resp.submitted() || resp.lost_focus())
-                                        && (out.changed || file_was_dirty)
+                                        && (field_changed || file_was_dirty)
                                     {
                                         out.immediate_commit = true;
                                     }
@@ -1732,19 +2032,26 @@ fn show_generic_field(
                         ui.row().w(180).overflow_hidden().children(|ui| {
                             ui.text(key).mono().text_sm().truncate();
                         });
-                        let resp = ui
+                        let mut inp = ui
                             .text_input(&mut cur)
                             .mono()
                             .small()
                             .w_fill()
-                            .aria_label(format_args!("TOML {full_id}"))
-                            .response();
-                        if resp.changed() {
-                            *s = cur;
-                            out.changed = true;
+                            .aria_label(format_args!("TOML {full_id}"));
+                        if readonly {
+                            inp = inp.read_only();
+                        }
+                        let resp = inp.response();
+                        if resp.changed() && !readonly {
+                            mutations.push(TomlMutation::SetPath {
+                                path: full_id.to_owned(),
+                                value: Value::String(cur),
+                                create_missing: false,
+                            });
+                            field_changed = true;
                         }
                         if (resp.submitted() || resp.lost_focus())
-                            && (out.changed || file_was_dirty)
+                            && (field_changed || file_was_dirty)
                         {
                             out.immediate_commit = true;
                         }
@@ -1755,7 +2062,16 @@ fn show_generic_field(
                 }
             }
             Value::Integer(n) => {
-                let mut cur = n.to_string();
+                let canonical = n.to_string();
+                let draft_key = ("toml_int_draft", hash_key(&full_id));
+                let mut cur = ui.local_mut(draft_key, ScalarDraftState::default, |d| {
+                    if d.last_canonical != canonical {
+                        d.last_canonical = canonical.clone();
+                        d.text = canonical.clone();
+                    }
+                    d.text.clone()
+                });
+                let mut sync_draft: Option<(String, String)> = None;
                 ui.row()
                     .w_fill()
                     .items_center()
@@ -1783,23 +2099,53 @@ fn show_generic_field(
                                 inp = inp.read_only();
                             }
                             let resp = inp.response();
-                            if resp.changed()
-                                && !readonly
-                                && let Ok(mut parsed) = cur.trim().parse::<i64>()
-                            {
-                                if let Some(min_v) = min_bound {
-                                    parsed = parsed.max(min_v.ceil() as i64);
+                            if resp.changed() && !readonly {
+                                let trimmed = cur.trim();
+                                if let Ok(parsed) = trimmed.parse::<i64>() {
+                                    let min_ok = min_bound.is_none_or(|m| parsed >= m.ceil() as i64);
+                                    let max_ok = max_bound.is_none_or(|m| parsed <= m.floor() as i64);
+                                    if min_ok && max_ok {
+                                        if parsed != *n {
+                                            mutations.push(TomlMutation::SetPath {
+                                                path: full_id.to_owned(),
+                                                value: Value::Integer(parsed),
+                                                create_missing: false,
+                                            });
+                                            field_changed = true;
+                                        }
+                                        sync_draft = Some((parsed.to_string(), cur.clone()));
+                                    } else {
+                                        sync_draft = Some((canonical.clone(), cur.clone()));
+                                    }
+                                } else {
+                                    sync_draft = Some((canonical.clone(), cur.clone()));
                                 }
-                                if let Some(max_v) = max_bound {
-                                    parsed = parsed.min(max_v.floor() as i64);
-                                }
-                                *n = parsed;
-                                out.changed = true;
                             }
-                            if (resp.submitted() || resp.lost_focus())
-                                && (out.changed || file_was_dirty)
-                            {
-                                out.immediate_commit = true;
+                            if (resp.submitted() || resp.lost_focus()) && !readonly {
+                                if let Ok(mut parsed) = cur.trim().parse::<i64>() {
+                                    if let Some(min_v) = min_bound {
+                                        parsed = parsed.max(min_v.ceil() as i64);
+                                    }
+                                    if let Some(max_v) = max_bound {
+                                        parsed = parsed.min(max_v.floor() as i64);
+                                    }
+                                    if parsed != *n {
+                                        mutations.push(TomlMutation::SetPath {
+                                            path: full_id.to_owned(),
+                                            value: Value::Integer(parsed),
+                                            create_missing: false,
+                                        });
+                                        field_changed = true;
+                                    }
+                                    let norm = parsed.to_string();
+                                    sync_draft = Some((norm.clone(), norm));
+                                    if field_changed || file_was_dirty {
+                                        out.immediate_commit = true;
+                                    }
+                                } else {
+                                    // Invalid intermediate draft on blur/submit: restore canonical
+                                    sync_draft = Some((canonical.clone(), canonical.clone()));
+                                }
                             }
                             if let Some(u) = unit {
                                 ui.text(u).text_size(11.5).muted();
@@ -1821,9 +2167,24 @@ fn show_generic_field(
                             }
                         });
                     });
+                if let Some((canon, text)) = sync_draft {
+                    ui.local_mut(draft_key, ScalarDraftState::default, |d| {
+                        d.last_canonical = canon;
+                        d.text = text;
+                    });
+                }
             }
             Value::Float(f) => {
-                let mut cur = f.to_string();
+                let canonical = f.to_string();
+                let draft_key = ("toml_flt_draft", hash_key(&full_id));
+                let mut cur = ui.local_mut(draft_key, ScalarDraftState::default, |d| {
+                    if d.last_canonical != canonical {
+                        d.last_canonical = canonical.clone();
+                        d.text = canonical.clone();
+                    }
+                    d.text.clone()
+                });
+                let mut sync_draft: Option<(String, String)> = None;
                 ui.row()
                     .w_fill()
                     .items_center()
@@ -1851,24 +2212,58 @@ fn show_generic_field(
                                 inp = inp.read_only();
                             }
                             let resp = inp.response();
-                            if resp.changed()
-                                && !readonly
-                                && let Ok(mut parsed) = cur.trim().parse::<f64>()
-                                && parsed.is_finite()
-                            {
-                                if let Some(min_v) = min_bound {
-                                    parsed = parsed.max(min_v);
+                            if resp.changed() && !readonly {
+                                let trimmed = cur.trim();
+                                let trailing_dot = trimmed.ends_with('.');
+                                if !trailing_dot
+                                    && let Ok(parsed) = trimmed.parse::<f64>()
+                                    && parsed.is_finite()
+                                {
+                                    let min_ok = min_bound.is_none_or(|m| parsed >= m);
+                                    let max_ok = max_bound.is_none_or(|m| parsed <= m);
+                                    if min_ok && max_ok {
+                                        if parsed != *f {
+                                            mutations.push(TomlMutation::SetPath {
+                                                path: full_id.to_owned(),
+                                                value: Value::Float(parsed),
+                                                create_missing: false,
+                                            });
+                                            field_changed = true;
+                                        }
+                                        sync_draft = Some((parsed.to_string(), cur.clone()));
+                                    } else {
+                                        sync_draft = Some((canonical.clone(), cur.clone()));
+                                    }
+                                } else {
+                                    sync_draft = Some((canonical.clone(), cur.clone()));
                                 }
-                                if let Some(max_v) = max_bound {
-                                    parsed = parsed.min(max_v);
-                                }
-                                *f = parsed;
-                                out.changed = true;
                             }
-                            if (resp.submitted() || resp.lost_focus())
-                                && (out.changed || file_was_dirty)
-                            {
-                                out.immediate_commit = true;
+                            if (resp.submitted() || resp.lost_focus()) && !readonly {
+                                if let Ok(mut parsed) = cur.trim().parse::<f64>()
+                                    && parsed.is_finite()
+                                {
+                                    if let Some(min_v) = min_bound {
+                                        parsed = parsed.max(min_v);
+                                    }
+                                    if let Some(max_v) = max_bound {
+                                        parsed = parsed.min(max_v);
+                                    }
+                                    if parsed != *f {
+                                        mutations.push(TomlMutation::SetPath {
+                                            path: full_id.to_owned(),
+                                            value: Value::Float(parsed),
+                                            create_missing: false,
+                                        });
+                                        field_changed = true;
+                                    }
+                                    let norm = parsed.to_string();
+                                    sync_draft = Some((norm.clone(), norm));
+                                    if field_changed || file_was_dirty {
+                                        out.immediate_commit = true;
+                                    }
+                                } else {
+                                    sync_draft = Some((canonical.clone(), canonical.clone()));
+                                }
                             }
                             if let Some(u) = unit {
                                 ui.text(u).text_size(11.5).muted();
@@ -1890,8 +2285,23 @@ fn show_generic_field(
                             }
                         });
                     });
+                if let Some((canon, text)) = sync_draft {
+                    ui.local_mut(draft_key, ScalarDraftState::default, |d| {
+                        d.last_canonical = canon;
+                        d.text = text;
+                    });
+                }
             }
             Value::Array(arr) => {
+                let prefer_string = (!arr.is_empty()
+                    && arr.iter().all(|v| matches!(v, Value::String(_))))
+                    || (arr.is_empty()
+                        && (meta.present
+                            || field_meta
+                                .and_then(|f| f.default.as_ref())
+                                .is_some_and(|d| {
+                                    matches!(d, Value::Array(v) if v.is_empty() || v.iter().all(|x| matches!(x, Value::String(_))))
+                                })));
                 ui.column().w_fill().gap(6).children(|ui| {
                     ui.row()
                         .w_fill()
@@ -1917,21 +2327,35 @@ fn show_generic_field(
                                 }
                             });
                         });
-                    if show_string_array_editor_with_readonly(
+                    if let Some(next_arr) = show_string_array_editor_with_readonly(
                         full_id,
                         arr,
                         array_drafts,
                         placeholder.unwrap_or("输入新元素..."),
                         readonly,
+                        prefer_string,
                         ui,
                     ) {
-                        out.changed = true;
+                        mutations.push(TomlMutation::SetPath {
+                            path: full_id.to_owned(),
+                            value: Value::Array(next_arr),
+                            create_missing: false,
+                        });
                         out.immediate_commit = true;
                     }
                 });
             }
             Value::Datetime(dt) => {
-                let mut cur = dt.to_string();
+                let canonical = dt.to_string();
+                let draft_key = ("toml_dt_draft", hash_key(&full_id));
+                let mut cur = ui.local_mut(draft_key, ScalarDraftState::default, |d| {
+                    if d.last_canonical != canonical {
+                        d.last_canonical = canonical.clone();
+                        d.text = canonical.clone();
+                    }
+                    d.text.clone()
+                });
+                let mut sync_draft: Option<(String, String)> = None;
                 ui.row()
                     .w_fill()
                     .items_center()
@@ -1959,17 +2383,39 @@ fn show_generic_field(
                                 inp = inp.read_only();
                             }
                             let resp = inp.response();
-                            if resp.changed()
-                                && !readonly
-                                && let Ok(parsed) = cur.trim().parse::<toml::value::Datetime>()
-                            {
-                                *dt = parsed;
-                                out.changed = true;
+                            if resp.changed() && !readonly {
+                                if let Ok(parsed) = cur.trim().parse::<toml::value::Datetime>() {
+                                    if parsed != *dt {
+                                        mutations.push(TomlMutation::SetPath {
+                                            path: full_id.to_owned(),
+                                            value: Value::Datetime(parsed),
+                                            create_missing: false,
+                                        });
+                                        field_changed = true;
+                                    }
+                                    sync_draft = Some((parsed.to_string(), cur.clone()));
+                                } else {
+                                    sync_draft = Some((canonical.clone(), cur.clone()));
+                                }
                             }
-                            if (resp.submitted() || resp.lost_focus())
-                                && (out.changed || file_was_dirty)
-                            {
-                                out.immediate_commit = true;
+                            if (resp.submitted() || resp.lost_focus()) && !readonly {
+                                if let Ok(parsed) = cur.trim().parse::<toml::value::Datetime>() {
+                                    if parsed != *dt {
+                                        mutations.push(TomlMutation::SetPath {
+                                            path: full_id.to_owned(),
+                                            value: Value::Datetime(parsed),
+                                            create_missing: false,
+                                        });
+                                        field_changed = true;
+                                    }
+                                    let norm = parsed.to_string();
+                                    sync_draft = Some((norm.clone(), norm));
+                                    if field_changed || file_was_dirty {
+                                        out.immediate_commit = true;
+                                    }
+                                } else {
+                                    sync_draft = Some((canonical.clone(), canonical.clone()));
+                                }
                             }
                             if can_reset
                                 && ui
@@ -1988,16 +2434,26 @@ fn show_generic_field(
                             }
                         });
                     });
+                if let Some((canon, text)) = sync_draft {
+                    ui.local_mut(draft_key, ScalarDraftState::default, |d| {
+                        d.last_canonical = canon;
+                        d.text = text;
+                    });
+                }
             }
             Value::Table(_) => {}
         }
     });
 
     if want_reset_field
+        && !readonly
         && let Some(def) = field_meta.and_then(|f| f.default.as_ref())
     {
-        *val = def.clone();
-        out.changed = true;
+        mutations.push(TomlMutation::SetPath {
+            path: full_id.to_owned(),
+            value: def.clone(),
+            create_missing: false,
+        });
         out.immediate_commit = true;
     }
 
@@ -2006,15 +2462,16 @@ fn show_generic_field(
 
 fn show_string_array_editor_with_readonly(
     field_id: &str,
-    arr: &mut Vec<Value>,
-    drafts: &mut std::collections::HashMap<String, String>,
+    arr: &[Value],
+    drafts: &mut HashMap<String, String>,
     placeholder: &str,
     readonly: bool,
+    prefer_string: bool,
     ui: &mut Ui<'_>,
-) -> bool {
+) -> Option<Vec<Value>> {
     let t = ui.theme();
-    let mut changed = false;
     let mut remove_idx: Option<usize> = None;
+    let mut append_val: Option<Value> = None;
 
     ui.column().w_fill().gap(6).children(|ui| {
         if arr.is_empty() {
@@ -2037,18 +2494,21 @@ fn show_string_array_editor_with_readonly(
                             .bg(t.muted)
                             .children(|ui| {
                                 ui.text(label.clone()).mono().text_size(11.5);
-                                if !readonly
-                                    && ui
-                                        .button("移除")
-                                        .icon(IconName::Close)
-                                        .icon_only()
-                                        .small()
-                                        .ghost()
-                                        .aria_label(format_args!("移除 {field_id} {label}"))
-                                        .tooltip("移除此项")
-                                        .clicked()
-                                {
-                                    remove_idx = Some(idx);
+                                if !readonly {
+                                    with_chrome_icons(ui, |ui| {
+                                        if ui
+                                            .button("移除")
+                                            .icon(IconName::Close)
+                                            .icon_only()
+                                            .small()
+                                            .ghost()
+                                            .aria_label(format_args!("移除 {field_id} {label}"))
+                                            .tooltip("移除此项")
+                                            .clicked()
+                                        {
+                                            remove_idx = Some(idx);
+                                        }
+                                    });
                                 }
                             });
                     });
@@ -2076,20 +2536,33 @@ fn show_string_array_editor_with_readonly(
                     .aria_label(format_args!("添加 {field_id} 项"))
                     .clicked();
                 if (clicked || input.submitted()) && !draft.trim().is_empty() {
-                    arr.push(parse_scalar_guess(draft.trim()));
+                    let trimmed = draft.trim();
+                    let next_item = if prefer_string {
+                        Value::String(trimmed.to_owned())
+                    } else {
+                        parse_scalar_guess(trimmed)
+                    };
+                    append_val = Some(next_item);
                     draft.clear();
-                    changed = true;
                 }
             });
         }
     });
 
-    if let Some(idx) = remove_idx {
-        arr.remove(idx);
-        changed = true;
+    if remove_idx.is_some() || append_val.is_some() {
+        let mut next = arr.to_vec();
+        if let Some(idx) = remove_idx
+            && idx < next.len()
+        {
+            next.remove(idx);
+        }
+        if let Some(v) = append_val {
+            next.push(v);
+        }
+        Some(next)
+    } else {
+        None
     }
-
-    changed
 }
 
 fn parse_scalar_guess(raw: &str) -> Value {

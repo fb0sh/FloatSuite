@@ -23,6 +23,49 @@ const MAX_RENDER_TEXT_BYTES: usize = 256 * 1024;
 const MAX_RENDER_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HTML_BLOCKS: usize = 300;
 const MAX_JSON_NODES: usize = 250;
+const MAX_FORM_RECURSION_DEPTH: usize = 8;
+
+#[derive(Default)]
+struct CachedPreparedWebView {
+    raw_len: usize,
+    raw_ptr: usize,
+    raw_hash: u64,
+    salt: u64,
+    allow_external: bool,
+    base_url: Option<String>,
+    content_key: u64,
+    prepared_html: String,
+}
+
+fn fast_str_sample_hash(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut h: u64 = 0xcbf29ce484222325 ^ (bytes.len() as u64);
+    let mix = |acc: &mut u64, chunk: &[u8]| {
+        let mut i = 0;
+        while i + 8 <= chunk.len() {
+            let v = u64::from_ne_bytes(chunk[i..i + 8].try_into().unwrap());
+            *acc = (*acc ^ v).wrapping_mul(0x100000001b3);
+            i += 8;
+        }
+        while i < chunk.len() {
+            *acc = (*acc ^ chunk[i] as u64).wrapping_mul(0x100000001b3);
+            i += 1;
+        }
+    };
+    if bytes.len() <= 8192 {
+        mix(&mut h, bytes);
+    } else {
+        mix(&mut h, &bytes[..1024]);
+        mix(&mut h, &bytes[bytes.len() - 1024..]);
+        let stride = bytes.len() / 32;
+        for step in 1..32 {
+            let start = step * stride;
+            let end = (start + 32).min(bytes.len());
+            mix(&mut h, &bytes[start..end]);
+        }
+    }
+    h
+}
 
 /// Configuration passed into [`show_rendered_response`].
 #[derive(Debug, Clone, Copy)]
@@ -375,6 +418,7 @@ pub fn show_rendered_response(
             .px(12)
             .gap(8)
             .items_center()
+            .overflow_hidden()
             .bg(t.background)
             .children(|ui| {
                 ui.row().min_w(0).overflow_hidden().children(|ui| {
@@ -454,20 +498,49 @@ pub fn show_rendered_response(
             }
             RenderedResponse::Html(doc) if use_native_webview => {
                 // Reserve an exact full-bleed viewport rect for the embedded OS WebView.
+                // Use theme background (never hardcoded #FFFFFF) so Dark mode never glares while
+                // WebView initializes or is hidden behind an overlay/dialog.
                 let (_, host_resp) = ui
                     .column()
                     .fill()
                     .min_w(0)
-                    .bg(Color::hex(0xffffff))
+                    .bg(t.background)
                     .children_with_response(|_| {});
-                let content_key = hash_webview_content(
-                    cfg.content_key_salt,
-                    cfg.allow_external,
-                    cfg.base_url,
-                    &doc.raw_html,
+                let raw_len = doc.raw_html.len();
+                let raw_ptr = doc.raw_html.as_ptr() as usize;
+                let raw_hash = fast_str_sample_hash(&doc.raw_html);
+                let (content_key, prepared_html) = ui.local_mut(
+                    ("wv_prep_cache", cfg.content_key_salt),
+                    CachedPreparedWebView::default,
+                    |cache| {
+                        let same = cache.raw_len == raw_len
+                            && cache.raw_ptr == raw_ptr
+                            && cache.raw_hash == raw_hash
+                            && cache.salt == cfg.content_key_salt
+                            && cache.allow_external == cfg.allow_external
+                            && cache.base_url.as_deref() == cfg.base_url;
+                        if !same {
+                            cache.raw_len = raw_len;
+                            cache.raw_ptr = raw_ptr;
+                            cache.raw_hash = raw_hash;
+                            cache.salt = cfg.content_key_salt;
+                            cache.allow_external = cfg.allow_external;
+                            cache.base_url = cfg.base_url.map(ToOwned::to_owned);
+                            cache.content_key = hash_webview_content(
+                                cfg.content_key_salt,
+                                cfg.allow_external,
+                                cfg.base_url,
+                                &doc.raw_html,
+                            );
+                            cache.prepared_html = prepare_webview_html(
+                                &doc.raw_html,
+                                cfg.base_url,
+                                cfg.allow_external,
+                            );
+                        }
+                        (cache.content_key, cache.prepared_html.clone())
+                    },
                 );
-                let prepared_html =
-                    prepare_webview_html(&doc.raw_html, cfg.base_url, cfg.allow_external);
                 webview_slot = Some(PreviewWebViewSlot {
                     rect: host_resp.rect(),
                     content_key,
@@ -743,6 +816,7 @@ fn render_html_block(
             ui.column()
                 .w_fill()
                 .rounded(7)
+                .overflow_hidden()
                 .border(1.0, t.border)
                 .children(|ui| {
                     if !headers.is_empty() {
@@ -836,7 +910,7 @@ fn render_html_block(
                                 .children(|ui| {
                                     ui.text(btn_label)
                                         .text_size(13.0)
-                                        .text_color(Color::hex(0xffffff));
+                                        .text_color(t.accent_foreground);
                                 });
                         } else if field.field_type == "checkbox" || field.field_type == "radio" {
                             let label = if !field.label.is_empty() {
@@ -1522,6 +1596,13 @@ fn extract_table(inner: &str) -> (Vec<String>, Vec<Vec<String>>) {
 }
 
 fn extract_form_content(inner: &str) -> (Option<String>, Vec<HtmlFormField>) {
+    extract_form_content_with_depth(inner, 0)
+}
+
+fn extract_form_content_with_depth(
+    inner: &str,
+    depth: usize,
+) -> (Option<String>, Vec<HtmlFormField>) {
     let mut heading: Option<String> = None;
     let mut fields = Vec::new();
     let mut i = 0;
@@ -1544,15 +1625,17 @@ fn extract_form_content(inner: &str) -> (Option<String>, Vec<HtmlFormField>) {
             }
             "label" => {
                 let (lbl_inner, next) = read_until_close_tag(inner, end, "label");
-                let label_text = collapse_ws(&decode_html_entities(&strip_tags(lbl_inner)));
-                let (_, mut nested) = extract_form_content(lbl_inner);
-                if !nested.is_empty() {
-                    for f in &mut nested {
-                        if f.label.is_empty() && !label_text.is_empty() {
-                            f.label = label_text.clone();
+                if depth < MAX_FORM_RECURSION_DEPTH {
+                    let label_text = collapse_ws(&decode_html_entities(&strip_tags(lbl_inner)));
+                    let (_, mut nested) = extract_form_content_with_depth(lbl_inner, depth + 1);
+                    if !nested.is_empty() {
+                        for f in &mut nested {
+                            if f.label.is_empty() && !label_text.is_empty() {
+                                f.label = label_text.clone();
+                            }
                         }
+                        fields.extend(nested);
                     }
-                    fields.extend(nested);
                 }
                 i = next;
             }
@@ -1652,7 +1735,9 @@ fn decode_html_entities(s: &str) -> String {
     while i < s.len() {
         let rest = &s[i..];
         if rest.starts_with('&')
-            && let Some(semi) = rest[..rest.len().min(16)].find(';')
+            && let Some(semi) = rest.as_bytes()[..rest.len().min(16)]
+                .iter()
+                .position(|&b| b == b';')
         {
             let entity = &rest[1..semi];
             let decoded = match entity {

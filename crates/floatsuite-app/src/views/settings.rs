@@ -7,15 +7,17 @@
 //! - Opening any individual `.floatsuite/config/*.toml` tab renders `toml_editor::show_toml_editor_with_host`
 //!   with the exact same `TomlHostBridge` slots & actions — guaranteed 100% WYSIWYG visual parity!
 
+use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cpui::{Color, FileDialog, IconName, Ui};
 
 use crate::actions::{Cmd, build_keymap_for, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
 use crate::state::{
-    AiConnectionTestStatus, CaExportFormat, FloatSuiteApp, ProxyState, SettingsSection, ThemeMode,
-    TomlEditMode, build_theme,
+    AiConnectionTestStatus, CaExportFormat, FileTabState, FloatSuiteApp, ProxyState,
+    SettingsSection, ThemeMode, TomlEditMode, build_theme,
 };
 use crate::views::ai_sidebar::format_token_count;
 use crate::views::proxy::{
@@ -24,10 +26,16 @@ use crate::views::proxy::{
     show_proxy_tls_passthrough_slot, show_proxy_upstream_slot,
 };
 use crate::views::toml_editor::{
-    TomlEditorOutcome, TomlHostBridge, show_toml_editor_with_host, show_toml_visual_canvas,
+    CachedTomlDoc, TomlEditorOutcome, TomlHostBridge, get_or_parse_toml_cached,
+    show_toml_editor_with_host, show_toml_visual_canvas_cached,
 };
-use crate::views::toml_meta::TomlMeta;
-use crate::views::{active_tab_bg, with_chrome_icons};
+use crate::views::{active_tab_bg, sidebar_bg, with_chrome_icons};
+
+fn hash_path(p: &Path) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    p.hash(&mut h);
+    h.finish()
+}
 
 /// Read-only host snapshot captured before borrowing `&mut FileTabState` for `TomlHostBridge`.
 struct HostSlotSnapshot {
@@ -66,34 +74,57 @@ fn capture_host_snapshot(
     doc_path: &Path,
     doc_dirty: bool,
     is_dark: bool,
+    need_ai: bool,
+    need_plugins: bool,
 ) -> HostSlotSnapshot {
+    let doc_is_ai = app.settings_section_for_path(doc_path) == Some(SettingsSection::Ai);
+    let include_ai = need_ai || doc_is_ai;
     HostSlotSnapshot {
         is_dark,
         ca_cert_path: app.backend.ca_cert_path().display().to_string(),
         theme_mode: app.theme_mode,
-        ai_test_status: app.ai.settings_draft.test_status.clone(),
-        ai_model_info: app.ai.model_info.clone(),
-        ai_model_info_loading: app.ai.model_info_loading,
-        ai_models: app.ai.models.clone(),
-        ai_models_loading: app.ai.models_loading,
-        ai_save_notice: app.ai.settings_draft.save_notice.clone(),
+        ai_test_status: if include_ai {
+            app.ai.settings_draft.test_status.clone()
+        } else {
+            AiConnectionTestStatus::Idle
+        },
+        ai_model_info: if include_ai {
+            app.ai.model_info.clone()
+        } else {
+            None
+        },
+        ai_model_info_loading: include_ai && app.ai.model_info_loading,
+        ai_models: if include_ai {
+            app.ai.models.clone()
+        } else {
+            Vec::new()
+        },
+        ai_models_loading: include_ai && app.ai.models_loading,
+        ai_save_notice: if include_ai {
+            app.ai.settings_draft.save_notice.clone()
+        } else {
+            None
+        },
         doc_dirty,
-        doc_is_ai: app.settings_section_for_path(doc_path) == Some(SettingsSection::Ai),
+        doc_is_ai,
         has_workspace: app.workspace.is_some(),
         workspace_trusted: app.workspace_trusted,
-        plugins: app
-            .plugins
-            .list
-            .iter()
-            .map(|p| {
-                (
-                    p.manifest.id.clone(),
-                    p.manifest.name.clone(),
-                    p.manifest.description.clone(),
-                    p.enabled,
-                )
-            })
-            .collect(),
+        plugins: if need_plugins {
+            app.plugins
+                .list
+                .iter()
+                .map(|p| {
+                    (
+                        p.manifest.id.clone(),
+                        p.manifest.name.clone(),
+                        p.manifest.description.clone(),
+                        p.enabled,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         global_catalog_count: app.plugins.global_catalog.len(),
     }
 }
@@ -416,7 +447,15 @@ fn apply_host_outcomes(
     }
 
     if outcome.canvas.save_clicked || outcome.auto_save_now || slot_events.save_doc {
-        if let Err(err) = app.save_config_doc_path(doc_path) {
+        let is_load_failed = app
+            .files
+            .values()
+            .find(|f| f.path == doc_path)
+            .or_else(|| app.config_docs.get(doc_path))
+            .is_some_and(|f| f.load_failed);
+        if is_load_failed {
+            app.status_message = Some("配置文件读取失败，已阻止保存以避免覆盖原文件".to_owned());
+        } else if let Err(err) = app.save_config_doc_path(doc_path) {
             app.status_message = Some(err);
         } else if app.keymap_preset != prev_preset {
             ui.set_keymap(build_keymap_for(app.keymap_preset));
@@ -486,6 +525,15 @@ fn apply_host_outcomes(
     }
 }
 
+struct SettingsNavItem {
+    path: PathBuf,
+    path_hash: u64,
+    icon: IconName,
+    label: String,
+    section: Option<SettingsSection>,
+    cached: Option<Arc<CachedTomlDoc>>,
+}
+
 /// Renders the unified Winc two-column Settings tab (`TabKind::Settings`) backed by global
 /// `~/.floatsuite/config/*.toml`.
 ///
@@ -495,60 +543,87 @@ fn apply_host_outcomes(
 pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let is_dark = t.is_dark();
-    let rail_bg = if is_dark {
-        Color::hex(0x14171d)
-    } else {
-        Color::hex(0xf7f8fa)
-    };
+    let rail_bg = sidebar_bg(is_dark);
     let open_settings_key = cmd_shortcut_label(ui, Cmd::OpenSettings);
 
-    // Build left-rail navigation entries from `~/.floatsuite/config/*.toml` (built-in + custom).
-    let nav_items: Vec<(PathBuf, IconName, String, Option<SettingsSection>)> = app
+    // Recover any `~/.floatsuite/config/*.toml` entry removed from `app.config_docs` when a
+    // standalone tab was opened and then closed (prevents permanently blank Settings panes).
+    let missing_paths: Vec<PathBuf> = app
         .config_nav_paths
         .iter()
-        .map(|path| {
-            let sec = app.settings_section_for_path(path);
-            let raw_doc = app
-                .files
-                .values()
-                .find(|f| &f.path == path)
-                .or_else(|| app.config_docs.get(path));
-            let parsed_meta = raw_doc
-                .and_then(|d| toml::from_str::<toml::Table>(&d.content).ok())
-                .map(|tbl| TomlMeta::from_table(&tbl))
-                .filter(|m| m.present);
-            let default_icon = match sec {
-                Some(SettingsSection::Ai) => IconName::MessageSquare,
-                Some(SettingsSection::Proxy) => IconName::Shield,
-                Some(SettingsSection::Workbench) => IconName::Settings,
-                Some(SettingsSection::Plugins) => IconName::Plug,
-                None => IconName::FileConfig,
-            };
-            let icon = parsed_meta
-                .as_ref()
-                .and_then(|m| m.icon)
-                .unwrap_or(default_icon);
-            let fallback_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("config.toml")
-                .to_owned();
-            let label = parsed_meta
-                .and_then(|m| m.title)
-                .unwrap_or(fallback_name);
-            (path.clone(), icon, label, sec)
+        .filter(|path| {
+            !app.files.values().any(|f| &f.path == *path) && !app.config_docs.contains_key(*path)
         })
+        .cloned()
         .collect();
+    for path in missing_paths {
+        let mut doc = match std::fs::read_to_string(&path) {
+            Ok(raw) => FileTabState::new(path.clone(), raw, None, false),
+            Err(err) => FileTabState::new(
+                path.clone(),
+                String::new(),
+                Some(format!("无法读取配置文件: {err}")),
+                true,
+            ),
+        };
+        doc.is_config_toml = true;
+        app.config_docs.insert(path, doc);
+    }
 
-    let active_path: Option<PathBuf> = app
+    // Build left-rail navigation entries from `~/.floatsuite/config/*.toml` (built-in + custom)
+    // using O(1) cached TOML parse results (zero per-frame `toml::from_str`).
+    let mut nav_items: Vec<SettingsNavItem> = Vec::with_capacity(app.config_nav_paths.len());
+    for path in &app.config_nav_paths {
+        let sec = app.settings_section_for_path(path);
+        let p_hash = hash_path(path);
+        let cached = app
+            .files
+            .values()
+            .find(|f| &f.path == path)
+            .or_else(|| app.config_docs.get(path))
+            .filter(|d| !d.load_failed)
+            .map(|d| get_or_parse_toml_cached(ui, p_hash, &d.content));
+        let default_icon = match sec {
+            Some(SettingsSection::Ai) => IconName::MessageSquare,
+            Some(SettingsSection::Proxy) => IconName::Shield,
+            Some(SettingsSection::Workbench) => IconName::Settings,
+            Some(SettingsSection::Plugins) => IconName::Plug,
+            None => IconName::FileConfig,
+        };
+        let meta = cached.as_ref().map(|c| c.meta.as_ref()).filter(|m| m.present);
+        let icon = meta.and_then(|m| m.icon).unwrap_or(default_icon);
+        let fallback_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml")
+            .to_owned();
+        let label = meta
+            .and_then(|m| m.title.clone())
+            .unwrap_or(fallback_name);
+        nav_items.push(SettingsNavItem {
+            path: path.clone(),
+            path_hash: p_hash,
+            icon,
+            label,
+            section: sec,
+            cached,
+        });
+    }
+
+    let active_idx: Option<usize> = app
         .selected_config_path
-        .clone()
-        .filter(|p| nav_items.iter().any(|(k, _, _, _)| k == p))
+        .as_ref()
+        .and_then(|sel| nav_items.iter().position(|item| &item.path == sel))
         .or_else(|| {
             app.config_path_for_section(app.settings_section)
-                .filter(|p| nav_items.iter().any(|(k, _, _, _)| k == p))
+                .and_then(|p| nav_items.iter().position(|item| item.path == p))
         })
-        .or_else(|| nav_items.first().map(|(p, _, _, _)| p.clone()));
+        .or_else(|| (!nav_items.is_empty()).then_some(0));
+
+    let active_path: Option<PathBuf> = active_idx.map(|i| nav_items[i].path.clone());
+    let active_hash: u64 = active_idx.map(|i| nav_items[i].path_hash).unwrap_or(0);
+    let active_cached: Option<Arc<CachedTomlDoc>> =
+        active_idx.and_then(|i| nav_items[i].cached.clone());
 
     let active_cfg_name = active_path
         .as_ref()
@@ -565,11 +640,19 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut open_source_toml: Option<PathBuf> = None;
     let mut open_reset_confirm = false;
     let mut jump_dirty_tab: Option<u64> = None;
+    let mut save_dirty_config: Option<PathBuf> = None;
+    let mut discard_dirty_config: Option<PathBuf> = None;
     let mut embedded_outcome: Option<(PathBuf, TomlEditorOutcome, HostSlotEvents)> = None;
 
     ui.row().fill().bg(t.background).children(|ui| {
         // Left navigation rail (responsive width so narrow middle pane stays spacious)
         let rail_w = if ui.available_width() < 740.0 { 168 } else { 196 };
+        // Suppress inner ghost button hover so the outer row supplies ONE clean full-width hover box.
+        let mut rail_btn_theme = t;
+        rail_btn_theme.muted = Color::hex(0x000000).alpha(0.0);
+        let mut active_rail_btn_theme = rail_btn_theme;
+        active_rail_btn_theme.foreground = t.accent;
+
         ui.column()
             .w(rail_w)
             .h_fill()
@@ -586,9 +669,14 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .mb(4);
 
                 ui.column().w_fill().gap(2).pt(2).children(|ui| {
-                    for (path, icon, label, sec) in &nav_items {
-                        let is_active = active_path.as_ref() == Some(path);
+                    for item in &nav_items {
+                        let is_active = active_path.as_ref() == Some(&item.path);
                         let mut clicked = false;
+                        let btn_theme = if is_active {
+                            active_rail_btn_theme
+                        } else {
+                            rail_btn_theme
+                        };
                         let row_resp = ui
                             .row()
                             .w_fill()
@@ -596,25 +684,25 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             .px(2)
                             .items_center()
                             .rounded(7)
-                            .when(is_active, |r| {
-                                r.bg(active_tab_bg(is_dark)).text_color(t.accent)
-                            })
+                            .when(is_active, |r| r.bg(active_tab_bg(is_dark)))
                             .when(!is_active, |r| r.hover(|s| s.bg(t.muted)))
                             .children_with_response(|ui| {
-                                if ui
-                                    .button(label.as_str())
-                                    .icon(*icon)
-                                    .small()
-                                    .ghost()
-                                    .aria_label(label.as_str())
-                                    .clicked()
-                                {
-                                    clicked = true;
-                                }
+                                ui.with_theme(btn_theme, |ui| {
+                                    if ui
+                                        .button(item.label.as_str())
+                                        .icon(item.icon)
+                                        .small()
+                                        .ghost()
+                                        .aria_label(item.label.as_str())
+                                        .clicked()
+                                    {
+                                        clicked = true;
+                                    }
+                                });
                             })
                             .1;
                         if clicked || row_resp.clicked() {
-                            next_path = Some((path.clone(), *sec));
+                            next_path = Some((item.path.clone(), item.section));
                         }
                     }
                 });
@@ -633,16 +721,18 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .rounded(7)
                         .hover(|s| s.bg(t.muted))
                         .children_with_response(|ui| {
-                            if ui
-                                .button("恢复默认配置")
-                                .icon(IconName::Refresh)
-                                .small()
-                                .ghost()
-                                .aria_label("恢复当前配置默认值")
-                                .clicked()
-                            {
-                                reset_clicked = true;
-                            }
+                            ui.with_theme(rail_btn_theme, |ui| {
+                                if ui
+                                    .button("恢复默认配置")
+                                    .icon(IconName::Refresh)
+                                    .small()
+                                    .ghost()
+                                    .aria_label("恢复当前配置默认值")
+                                    .clicked()
+                                {
+                                    reset_clicked = true;
+                                }
+                            });
                         })
                         .1;
                     if reset_clicked || reset_row.clicked() {
@@ -659,16 +749,18 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .rounded(7)
                         .hover(|s| s.bg(t.muted))
                         .children_with_response(|ui| {
-                            if ui
-                                .button(format_args!("查看 {active_cfg_name} 源码"))
-                                .icon(IconName::FileCode)
-                                .small()
-                                .ghost()
-                                .aria_label("查看当前配置文件源码")
-                                .clicked()
-                            {
-                                src_clicked = true;
-                            }
+                            ui.with_theme(rail_btn_theme, |ui| {
+                                if ui
+                                    .button(format_args!("查看 {active_cfg_name} 源码"))
+                                    .icon(IconName::FileCode)
+                                    .small()
+                                    .ghost()
+                                    .aria_label("查看当前配置文件源码")
+                                    .clicked()
+                                {
+                                    src_clicked = true;
+                                }
+                            });
                         })
                         .1;
                     if src_clicked || src_row.clicked() {
@@ -699,13 +791,13 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             .max_w(680)
                             .px(12)
                             .py(8)
-                            .gap(10)
+                            .gap(8)
                             .rounded(8)
                             .bg(t.warning.alpha(if is_dark { 0.16 } else { 0.10 }))
                             .items_center()
                             .children(|ui| {
                                 ui.text(format_args!(
-                                    "{active_cfg_name} 在独立标签页存在未保存修改"
+                                    "{active_cfg_name} 在独立标签页存在未保存修改，已锁定设置编辑以防覆盖"
                                 ))
                                 .text_size(11.5)
                                 .w_fill();
@@ -718,6 +810,26 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 {
                                     jump_dirty_tab = Some(tab_id);
                                 }
+                                if ui
+                                    .button("保存并继续")
+                                    .small()
+                                    .primary()
+                                    .aria_label("保存未保存配置标签并继续")
+                                    .clicked()
+                                    && let Some(p) = active_path.clone()
+                                {
+                                    save_dirty_config = Some(p);
+                                }
+                                if ui
+                                    .button("放弃修改")
+                                    .small()
+                                    .ghost()
+                                    .aria_label("放弃未保存配置标签修改")
+                                    .clicked()
+                                    && let Some(p) = active_path.clone()
+                                {
+                                    discard_dirty_config = Some(p);
+                                }
                             });
                     });
             }
@@ -728,30 +840,61 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .iter()
                     .find(|(_, f)| &f.path == path)
                     .map(|(&id, _)| id);
-                let doc_dirty = open_fid
-                    .and_then(|fid| app.files.get(&fid).map(|f| f.dirty))
-                    .or_else(|| app.config_docs.get(path).map(|f| f.dirty))
-                    .unwrap_or(false);
-                let snap = capture_host_snapshot(app, path, doc_dirty, is_dark);
-                let mut slot_events = HostSlotEvents::default();
-
-                let doc_mut = if let Some(fid) = open_fid {
-                    app.files.get_mut(&fid)
-                } else {
-                    app.config_docs.get_mut(path)
+                let (doc_dirty, load_failed, load_err) = {
+                    let doc_ref = open_fid
+                        .and_then(|fid| app.files.get(&fid))
+                        .or_else(|| app.config_docs.get(path));
+                    doc_ref
+                        .map(|f| (f.dirty, f.load_failed, f.error.clone()))
+                        .unwrap_or((false, false, None))
                 };
 
-                if let Some(doc) = doc_mut {
-                    let parsed = toml::from_str::<toml::Table>(&doc.content);
-                    let meta = parsed
-                        .as_ref()
-                        .map(TomlMeta::from_table)
-                        .unwrap_or_default();
-                    let ai_models = snap.ai_models.as_slice();
-                    let ai_models_loading = snap.ai_models_loading;
-                    let proxy_mut = &mut app.proxy;
-                    let mut render_slot =
-                        |slot_id: &str, lbl: Option<&str>, desc: Option<&str>, ui: &mut Ui<'_>| {
+                if load_failed {
+                    let msg = load_err
+                        .as_deref()
+                        .unwrap_or("配置文件读取失败，已阻止编辑与保存以避免覆盖原文件");
+                    ui.column().fill().bg(t.background).p(24).children(|ui| {
+                        ui.alert(format_args!("{msg}"))
+                            .title("无法读取文件")
+                            .danger();
+                    });
+                } else {
+                    let need_ai = active_cached.as_ref().is_some_and(|c| c.uses_ai_models);
+                    let need_plugins = active_cached.as_ref().is_some_and(|c| c.uses_plugins_slot);
+                    let snap = capture_host_snapshot(
+                        app,
+                        path,
+                        doc_dirty,
+                        is_dark,
+                        need_ai,
+                        need_plugins,
+                    );
+                    let mut slot_events = HostSlotEvents::default();
+                    let force_readonly = dirty_tab_id.is_some();
+
+                    let doc_mut = if let Some(fid) = open_fid {
+                        app.files.get_mut(&fid)
+                    } else {
+                        app.config_docs.get_mut(path)
+                    };
+
+                    if let Some(doc) = doc_mut {
+                        let cached = active_cached
+                            .clone()
+                            .unwrap_or_else(|| get_or_parse_toml_cached(ui, active_hash, &doc.content));
+                        let ai_models = snap.ai_models.as_slice();
+                        let ai_models_loading = snap.ai_models_loading;
+                        let proxy_mut = &mut app.proxy;
+                        let mut render_slot = |slot_id: &str,
+                                               lbl: Option<&str>,
+                                               desc: Option<&str>,
+                                               ui: &mut Ui<'_>| {
+                            if force_readonly {
+                                ui.text("请先保存或放弃独立源码标签页中的未保存修改后再调整此项")
+                                    .text_size(11.5)
+                                    .muted();
+                                return;
+                            }
                             render_host_slot(
                                 slot_id,
                                 lbl,
@@ -762,27 +905,47 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 ui,
                             );
                         };
-                    let host = TomlHostBridge {
-                        ai_models,
-                        ai_models_loading,
-                        render_slot: &mut render_slot,
-                    };
-                    let out =
-                        show_toml_visual_canvas(doc, parsed, &meta, Some(host), true, ui);
-                    if let Some(fid) = open_fid
-                        && let Some(dirty) = out.canvas.dirty_changed
-                        && let Some(tab) = app
-                            .tabs
-                            .iter_mut()
-                            .find(|tb| tb.kind == crate::state::TabKind::File(fid))
-                    {
-                        tab.dirty = dirty;
+                        let host = TomlHostBridge {
+                            ai_models,
+                            ai_models_loading,
+                            render_slot: &mut render_slot,
+                        };
+                        let out = show_toml_visual_canvas_cached(
+                            doc,
+                            &cached,
+                            active_hash,
+                            Some(host),
+                            true,
+                            force_readonly,
+                            ui,
+                        );
+                        if !force_readonly
+                            && let Some(fid) = open_fid
+                            && let Some(dirty) = out.canvas.dirty_changed
+                            && let Some(tab) = app
+                                .tabs
+                                .iter_mut()
+                                .find(|tb| tb.kind == crate::state::TabKind::File(fid))
+                        {
+                            tab.dirty = dirty;
+                        }
+                        if !force_readonly {
+                            embedded_outcome = Some((path.clone(), out, slot_events));
+                        }
                     }
-                    embedded_outcome = Some((path.clone(), out, slot_events));
                 }
             }
         });
     });
+
+    if let Some(path) = save_dirty_config
+        && let Err(err) = app.save_config_doc_path(&path)
+    {
+        app.status_message = Some(err);
+    }
+    if let Some(path) = discard_dirty_config {
+        app.revert_config_doc_path(&path);
+    }
 
     if let Some((path, out, slot_events)) = embedded_outcome {
         apply_host_outcomes(app, &path, &out, slot_events, ui);
@@ -871,7 +1034,13 @@ pub fn show_standalone_config_toml_tab(
 
     let editor_plugin_actions =
         app.plugin_actions_for_target(floatsuite_plugin::ActionTarget::Editor);
-    let snap = capture_host_snapshot(app, &doc_path, doc_dirty, is_dark);
+    let cached_preview = app
+        .files
+        .get(&file_id)
+        .map(|f| get_or_parse_toml_cached(ui, hash_path(&doc_path), &f.content));
+    let need_ai = cached_preview.as_ref().is_some_and(|c| c.uses_ai_models);
+    let need_plugins = cached_preview.as_ref().is_some_and(|c| c.uses_plugins_slot);
+    let snap = capture_host_snapshot(app, &doc_path, doc_dirty, is_dark, need_ai, need_plugins);
     let mut slot_events = HostSlotEvents::default();
 
     let outcome = if let Some(file) = app.files.get_mut(&file_id) {

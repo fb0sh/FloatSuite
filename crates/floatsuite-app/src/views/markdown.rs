@@ -3,6 +3,8 @@
 //! Renders prose via selectable `cpui::Ui::rich_text` and fenced code blocks via the workbench's
 //! existing `views::syntax` highlighter with inline copy and FloatSuite plugin save actions.
 
+use std::sync::Arc;
+
 use cpui::{Color, IconName, Ui};
 
 use super::syntax::{HighlightSpan, SyntaxLang, highlight_line, token_style};
@@ -397,6 +399,108 @@ fn render_inline_rich_text(
     }
 }
 
+struct CachedMdCodeBlock {
+    code: String,
+    badge_label: String,
+    line_count: usize,
+    plugin_file: Option<String>,
+    /// Pre-lexed syntax spans for each line of `code`.
+    line_spans: Vec<Vec<HighlightSpan>>,
+}
+
+enum CachedMdBlock {
+    Heading { level: u8, text: String },
+    Paragraph(String),
+    BulletList(Vec<String>),
+    OrderedList(Vec<(String, String)>),
+    Blockquote(String),
+    Rule,
+    CodeBlock(CachedMdCodeBlock),
+}
+
+#[derive(Default)]
+struct CachedMarkdownState {
+    src_len: usize,
+    src_hash: u64,
+    blocks: Arc<Vec<CachedMdBlock>>,
+}
+
+fn fast_md_hash(src: &str) -> u64 {
+    let bytes = src.as_bytes();
+    let mut h: u64 = 0xcbf29ce484222325 ^ (bytes.len() as u64);
+    let mix = |acc: &mut u64, chunk: &[u8]| {
+        let mut i = 0;
+        while i + 8 <= chunk.len() {
+            let v = u64::from_ne_bytes(chunk[i..i + 8].try_into().unwrap());
+            *acc = (*acc ^ v).wrapping_mul(0x100000001b3);
+            i += 8;
+        }
+        while i < chunk.len() {
+            *acc = (*acc ^ chunk[i] as u64).wrapping_mul(0x100000001b3);
+            i += 1;
+        }
+    };
+    if bytes.len() <= 16_384 {
+        mix(&mut h, bytes);
+    } else {
+        mix(&mut h, &bytes[..1024]);
+        mix(&mut h, &bytes[bytes.len() - 1024..]);
+        let stride = bytes.len() / 32;
+        for step in 1..32 {
+            let start = step * stride;
+            let end = (start + 32).min(bytes.len());
+            mix(&mut h, &bytes[start..end]);
+        }
+    }
+    h
+}
+
+fn build_cached_md_blocks(src: &str) -> Vec<CachedMdBlock> {
+    parse_markdown(src)
+        .into_iter()
+        .map(|blk| match blk {
+            MdBlock::Heading { level, text } => CachedMdBlock::Heading { level, text },
+            MdBlock::Paragraph(text) => CachedMdBlock::Paragraph(text),
+            MdBlock::BulletList(items) => CachedMdBlock::BulletList(items),
+            MdBlock::OrderedList(items) => CachedMdBlock::OrderedList(items),
+            MdBlock::Blockquote(lines) => CachedMdBlock::Blockquote(lines.join("\n")),
+            MdBlock::Rule => CachedMdBlock::Rule,
+            MdBlock::CodeBlock {
+                lang,
+                code,
+                plugin_file,
+            } => {
+                let syntax_lang = lang_from_fence(&lang);
+                let badge_label = if let Some(fname) = plugin_file.as_deref() {
+                    fname.to_owned()
+                } else if !lang.trim().is_empty() {
+                    lang.trim().to_ascii_lowercase()
+                } else {
+                    "code".to_owned()
+                };
+                let line_count = code.lines().count().max(1);
+                let line_spans: Vec<Vec<HighlightSpan>> = code
+                    .split('\n')
+                    .map(|line| {
+                        let mut spans = Vec::new();
+                        if !line.is_empty() {
+                            highlight_line(syntax_lang, line, &mut spans);
+                        }
+                        spans
+                    })
+                    .collect();
+                CachedMdBlock::CodeBlock(CachedMdCodeBlock {
+                    code,
+                    badge_label,
+                    line_count,
+                    plugin_file,
+                    line_spans,
+                })
+            }
+        })
+        .collect()
+}
+
 /// Renders Markdown content inside the AI assistant panel, returning any user-triggered code
 /// block action (copy code / save FloatSuite plugin).
 pub fn show_markdown(
@@ -407,12 +511,25 @@ pub fn show_markdown(
 ) {
     let t = ui.theme();
     let is_dark = t.is_dark();
-    let blocks = parse_markdown(src);
+    let src_len = src.len();
+    let src_hash = fast_md_hash(src);
+    let blocks = ui.local_mut(
+        ("md_parse_cache", msg_id),
+        CachedMarkdownState::default,
+        |cache| {
+            if cache.src_len != src_len || cache.src_hash != src_hash || cache.blocks.is_empty() && !src.trim().is_empty() {
+                cache.src_len = src_len;
+                cache.src_hash = src_hash;
+                cache.blocks = Arc::new(build_cached_md_blocks(src));
+            }
+            Arc::clone(&cache.blocks)
+        },
+    );
 
     ui.column().w_fill().gap(7).children(|ui| {
         for (idx, block) in blocks.iter().enumerate() {
             ui.key(("md_blk", msg_id, idx), |ui| match block {
-                MdBlock::Heading { level, text } => {
+                CachedMdBlock::Heading { level, text } => {
                     let (sz, lh) = match level {
                         1 => (14.5, 21.0),
                         2 => (13.5, 20.0),
@@ -422,10 +539,10 @@ pub fn show_markdown(
                         render_inline_rich_text(ui, text, sz, lh, true, false);
                     });
                 }
-                MdBlock::Paragraph(text) => {
+                CachedMdBlock::Paragraph(text) => {
                     render_inline_rich_text(ui, text, 12.5, 19.0, false, false);
                 }
-                MdBlock::BulletList(items) => {
+                CachedMdBlock::BulletList(items) => {
                     ui.column().w_fill().gap(4).pl(4).children(|ui| {
                         for (item_i, item) in items.iter().enumerate() {
                             ui.key(("md_ul", msg_id, idx, item_i), |ui| {
@@ -439,7 +556,7 @@ pub fn show_markdown(
                         }
                     });
                 }
-                MdBlock::OrderedList(items) => {
+                CachedMdBlock::OrderedList(items) => {
                     ui.column().w_fill().gap(4).pl(2).children(|ui| {
                         for (item_i, (num, item)) in items.iter().enumerate() {
                             ui.key(("md_ol", msg_id, idx, item_i), |ui| {
@@ -457,32 +574,20 @@ pub fn show_markdown(
                         }
                     });
                 }
-                MdBlock::Blockquote(lines) => {
+                CachedMdBlock::Blockquote(joined) => {
                     let rail = t.border_strong;
                     ui.row().w_fill().gap(8).items_stretch().children(|ui| {
                         ui.column().w(2).rounded(1).bg(rail).children(|_| {});
                         ui.column().w_fill().min_w(0).py(1).gap(3).children(|ui| {
-                            let joined = lines.join("\n");
-                            render_inline_rich_text(ui, &joined, 12.0, 18.0, false, true);
+                            render_inline_rich_text(ui, joined, 12.0, 18.0, false, true);
                         });
                     });
                 }
-                MdBlock::Rule => {
+                CachedMdBlock::Rule => {
                     ui.separator();
                 }
-                MdBlock::CodeBlock {
-                    lang,
-                    code,
-                    plugin_file,
-                } => {
-                    show_code_card(
-                        ui,
-                        lang,
-                        code,
-                        plugin_file.as_deref(),
-                        is_dark,
-                        out_action,
-                    );
+                CachedMdBlock::CodeBlock(cb) => {
+                    show_code_card(ui, cb, is_dark, out_action);
                 }
             });
         }
@@ -491,9 +596,7 @@ pub fn show_markdown(
 
 fn show_code_card(
     ui: &mut Ui<'_>,
-    lang: &str,
-    code: &str,
-    plugin_file: Option<&str>,
+    cb: &CachedMdCodeBlock,
     is_dark: bool,
     out_action: &mut Option<MarkdownAction>,
 ) {
@@ -508,19 +611,11 @@ fn show_code_card(
     } else {
         Color::hex(0xf7f8fb)
     };
-    let syntax_lang = lang_from_fence(lang);
-    let badge_label = if let Some(fname) = plugin_file {
-        fname.to_owned()
-    } else if !lang.trim().is_empty() {
-        lang.trim().to_ascii_lowercase()
-    } else {
-        "code".to_owned()
-    };
 
-    let line_count = code.lines().count().max(1);
     ui.column()
         .w_fill()
         .rounded(8)
+        .overflow_hidden()
         .bg(code_bg)
         .border(1, t.border)
         .children(|ui| {
@@ -531,41 +626,39 @@ fn show_code_card(
                 .px(9)
                 .gap(6)
                 .items_center()
-                .rounded(7)
+                .rounded_t(7)
                 .bg(header_bg)
                 .children(|ui| {
-                    if plugin_file.is_some() {
+                    if cb.plugin_file.is_some() {
                         ui.icon(IconName::FileCode).size(13).text_color(t.accent);
                     }
                     ui.row().w_fill().min_w(0).children(|ui| {
-                        ui.text(format_args!("{badge_label}"))
+                        ui.text(cb.badge_label.as_str())
                             .text_size(11.0)
                             .mono()
                             .muted()
                             .truncate();
                     });
-                    ui.text(format_args!("{line_count} 行"))
+                    ui.text(format_args!("{} 行", cb.line_count))
                         .text_size(10.5)
                         .tabular_nums(true)
                         .muted();
                 });
+            ui.separator();
 
-            // Highlighted code body using views::syntax Winc palette
+            // Highlighted code body using cached views::syntax spans
             ui.column().w_fill().px(10).py(8).children(|ui| {
-                let mut spans = Vec::<HighlightSpan>::new();
                 ui.rich_text::<()>(|rt| {
-                    let lines: Vec<&str> = code.split('\n').collect();
-                    for (line_idx, line) in lines.iter().enumerate() {
+                    for (line_idx, line) in cb.code.split('\n').enumerate() {
                         if line_idx > 0 {
                             rt.text("\n").mono();
                         }
                         if line.is_empty() {
                             continue;
                         }
-                        spans.clear();
-                        highlight_line(syntax_lang, line, &mut spans);
+                        let spans = cb.line_spans.get(line_idx).map(Vec::as_slice).unwrap_or(&[]);
                         let mut cursor = 0usize;
-                        for span in &spans {
+                        for span in spans {
                             let start = span.range.start.min(line.len());
                             let end = span.range.end.min(line.len());
                             if start > cursor {
@@ -590,6 +683,7 @@ fn show_code_card(
                 .line_height(17.5)
                 .selectable();
             });
+            ui.separator();
 
             // Bottom action footer bar: right where the user finishes reading the code.
             ui.row()
@@ -598,7 +692,7 @@ fn show_code_card(
                 .px(9)
                 .gap(6)
                 .items_center()
-                .rounded(7)
+                .rounded_b(7)
                 .bg(header_bg)
                 .children(|ui| {
                     ui.spacer();
@@ -612,10 +706,10 @@ fn show_code_card(
                             .tooltip("复制代码块")
                             .clicked()
                         {
-                            *out_action = Some(MarkdownAction::CopyCode(code.to_owned()));
+                            *out_action = Some(MarkdownAction::CopyCode(cb.code.clone()));
                         }
                     });
-                    if let Some(fname) = plugin_file
+                    if let Some(fname) = cb.plugin_file.as_deref()
                         && ui
                             .button("保存插件")
                             .icon(IconName::Plug)
@@ -627,7 +721,7 @@ fn show_code_card(
                     {
                         *out_action = Some(MarkdownAction::SavePlugin {
                             file_name: fname.to_owned(),
-                            source: code.to_owned(),
+                            source: cb.code.clone(),
                         });
                     }
                 });

@@ -15,15 +15,18 @@
 //!   lines inline, or toggle checkboxes directly in place; use `Split` mode for side-by-side live
 //!   editing with a draggable splitter.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpui::{Color, CursorIcon, FontWeight, IconName, Key, KeyCode, Rect, Scrollbar, Ui};
 use floatsuite_plugin::ResolvedPluginMenuAction;
 
+use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::clipboard::Clipboard;
 use crate::state::{EditorSnapshot, FileTabState, MarkdownViewMode};
-use crate::views::file_editor::{EditorCanvasOutcome, show_code_canvas};
+use crate::views::file_editor::{ContentFingerprint, EditorCanvasOutcome, show_code_canvas};
 use crate::views::syntax::{HighlightSpan, SyntaxLang, highlight_line, token_style};
 use crate::views::with_chrome_icons;
 
@@ -375,7 +378,10 @@ fn parse_bullet_line(line: &str) -> Option<(u8, Option<bool>, String)> {
     let rest = trimmed
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("* "))
-        .or_else(|| trimmed.strip_prefix("+ "))?;
+        .or_else(|| trimmed.strip_prefix("+ "))
+        .or_else(|| trimmed.strip_prefix("-\t"))
+        .or_else(|| trimmed.strip_prefix("*\t"))
+        .or_else(|| trimmed.strip_prefix("+\t"))?;
     if let Some(after) = rest
         .strip_prefix("[ ] ")
         .or_else(|| rest.strip_prefix("[ ]\t"))
@@ -385,6 +391,8 @@ fn parse_bullet_line(line: &str) -> Option<(u8, Option<bool>, String)> {
     if let Some(after) = rest
         .strip_prefix("[x] ")
         .or_else(|| rest.strip_prefix("[X] "))
+        .or_else(|| rest.strip_prefix("[x]\t"))
+        .or_else(|| rest.strip_prefix("[X]\t"))
     {
         return Some((indent, Some(true), after.trim().to_owned()));
     }
@@ -823,7 +831,7 @@ fn plain_heading_text(text: &str) -> String {
 }
 
 /// Computes which block indices are hidden because an ancestor heading is folded.
-fn compute_hidden_blocks(blocks: &[MdDocBlock], folded: &HashSet<usize>) -> Vec<bool> {
+pub fn compute_hidden_blocks(blocks: &[MdDocBlock], folded: &HashSet<usize>) -> Vec<bool> {
     let mut hidden = vec![false; blocks.len()];
     let mut active_fold_level: Option<u8> = None;
     for (idx, block) in blocks.iter().enumerate() {
@@ -882,22 +890,157 @@ fn extract_source_lines(content: &str, start_line: usize, end_line: usize) -> St
 }
 
 /// Toggles a GFM checkbox (`- [ ]` <-> `- [x]`) on the given 1-based source line.
-fn toggle_checkbox_line(content: &str, line_no: usize) -> Option<String> {
+/// Anchors strictly after leading whitespace and a list marker (`-`/`*`/`+` + space/tab) so prose
+/// containing `[ ] ` is never corrupted and tab-separated checkboxes (`- [ ]\t`) toggle properly.
+pub fn toggle_checkbox_line(content: &str, line_no: usize) -> Option<String> {
     let had_trailing_nl = content.ends_with('\n');
     let mut lines: Vec<String> = content.lines().map(ToOwned::to_owned).collect();
     let idx = line_no.checked_sub(1)?;
     let line = lines.get_mut(idx)?;
-    if let Some(pos) = line.find("[ ] ") {
-        line.replace_range(pos..pos + 3, "[x]");
+    let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let after_indent = &line[indent_len..];
+    let marker_len = if after_indent.starts_with("- ")
+        || after_indent.starts_with("* ")
+        || after_indent.starts_with("+ ")
+        || after_indent.starts_with("-\t")
+        || after_indent.starts_with("*\t")
+        || after_indent.starts_with("+\t")
+    {
+        2
     } else {
-        let pos = line.find("[x] ").or_else(|| line.find("[X] "))?;
-        line.replace_range(pos..pos + 3, "[ ]");
+        return None;
+    };
+    let box_start = indent_len + marker_len;
+    let rest = &line[box_start..];
+    if rest.starts_with("[ ] ") || rest.starts_with("[ ]\t") {
+        line.replace_range(box_start..box_start + 3, "[x]");
+    } else if rest.starts_with("[x] ")
+        || rest.starts_with("[X] ")
+        || rest.starts_with("[x]\t")
+        || rest.starts_with("[X]\t")
+    {
+        line.replace_range(box_start..box_start + 3, "[ ]");
+    } else {
+        return None;
     }
     let mut out = lines.join("\n");
     if had_trailing_nl && !out.is_empty() {
         out.push('\n');
     }
     Some(out)
+}
+
+/// Unfolds any ancestor headings in `folded` that currently cover `target_line`.
+pub fn unfold_ancestors_for_line(
+    blocks: &[MdDocBlock],
+    folded: &mut HashSet<usize>,
+    target_line: usize,
+) {
+    if folded.is_empty() {
+        return;
+    }
+    let Some((target_idx, target_level)) = blocks.iter().enumerate().find_map(|(i, b)| match b {
+        MdDocBlock::Heading {
+            level, start_line, ..
+        } if *start_line == target_line => Some((i, *level)),
+        _ => None,
+    }) else {
+        return;
+    };
+    let mut min_level = target_level;
+    for blk in blocks[..target_idx].iter().rev() {
+        if let MdDocBlock::Heading {
+            level, start_line, ..
+        } = blk
+            && *level < min_level
+        {
+            folded.remove(start_line);
+            min_level = *level;
+            if min_level <= 1 {
+                break;
+            }
+        }
+    }
+}
+
+struct CachedMdDoc {
+    blocks: Arc<Vec<MdDocBlock>>,
+    headings: Arc<Vec<(u8, String, String, usize)>>,
+    table_weights: Arc<HashMap<usize, Vec<f32>>>,
+    code_spans: Arc<HashMap<usize, Vec<Vec<HighlightSpan>>>>,
+}
+
+#[derive(Default)]
+struct MdDocCacheSlot {
+    fp: ContentFingerprint,
+    valid: bool,
+    doc: Option<Arc<CachedMdDoc>>,
+    fold_hash: u64,
+    hidden_valid: bool,
+    visible_indices: Arc<Vec<usize>>,
+}
+
+fn hash_path(path: &std::path::Path) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    h.finish()
+}
+
+fn hash_folded_set(folded: &HashSet<usize>) -> u64 {
+    let mut acc: u64 = (folded.len() as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    for &line in folded {
+        // Order-independent XOR+rotate mix so HashSet iteration order does not churn cache.
+        acc ^= (line as u64)
+            .wrapping_mul(0x517cc1b727220a95)
+            .rotate_left(13);
+    }
+    acc
+}
+
+fn build_cached_md_doc(content: &str) -> CachedMdDoc {
+    let blocks = parse_markdown_doc(content);
+    let mut headings = Vec::new();
+    let mut table_weights = HashMap::new();
+    let mut code_spans = HashMap::new();
+
+    for (idx, b) in blocks.iter().enumerate() {
+        match b {
+            MdDocBlock::Heading {
+                level,
+                text,
+                slug,
+                start_line,
+                ..
+            } => {
+                headings.push((*level, plain_heading_text(text), slug.clone(), *start_line));
+            }
+            MdDocBlock::Table { header, rows, .. } => {
+                table_weights.insert(idx, table_column_weights(header, rows));
+            }
+            MdDocBlock::CodeBlock { lang, code, .. } => {
+                let syntax_lang = lang_from_fence(lang);
+                let lines: Vec<Vec<HighlightSpan>> = code
+                    .lines()
+                    .map(|code_line| {
+                        let mut spans = Vec::new();
+                        if !code_line.is_empty() {
+                            highlight_line(syntax_lang, code_line, &mut spans);
+                        }
+                        spans
+                    })
+                    .collect();
+                code_spans.insert(idx, lines);
+            }
+            _ => {}
+        }
+    }
+
+    CachedMdDoc {
+        blocks: Arc::new(blocks),
+        headings: Arc::new(headings),
+        table_weights: Arc::new(table_weights),
+        code_spans: Arc::new(code_spans),
+    }
 }
 
 /// Computes proportional column weights for a GFM table, matching Winc's column sizing so narrow
@@ -955,9 +1098,10 @@ fn show_markdown_split(
     let t = ui.theme();
     let is_dark = t.is_dark();
     let mut outcome = EditorCanvasOutcome::default();
-    let split_key = ("md_split_drag", file.path.clone());
-    let mut dragging = ui.local(split_key.clone(), || Option::<(f32, f32)>::None);
-    let container_w = ui.local(("md_split_w", file.path.clone()), || 720.0_f32);
+    let path_hash = hash_path(&file.path);
+    let split_key = ("md_split_drag", path_hash);
+    let mut dragging = ui.local(split_key, || Option::<(f32, f32)>::None);
+    let container_w = ui.local(("md_split_w", path_hash), || 720.0_f32);
 
     let ratio = file.md_split_ratio.clamp(0.25, 0.75);
     let max_left = (container_w - 220.0).max(160.0);
@@ -980,6 +1124,11 @@ fn show_markdown_split(
                         show_code_canvas(file, title, clipboard, editor_plugin_actions, ui);
                     if src_out.dirty_changed.is_some() {
                         outcome.dirty_changed = src_out.dirty_changed;
+                    }
+                    if src_out.edited {
+                        // Editing in the Split source pane invalidates any armed inline preview block range.
+                        file.md_editing_block = None;
+                        file.md_editing_draft.clear();
                     }
                     outcome.edited |= src_out.edited;
                     outcome.save_clicked |= src_out.save_clicked;
@@ -1046,7 +1195,7 @@ fn show_markdown_split(
         });
 
     if outer_resp.rect().w > 100.0 {
-        ui.local_mut(("md_split_w", file.path.clone()), || 720.0_f32, |w| {
+        ui.local_mut(("md_split_w", path_hash), || 720.0_f32, |w| {
             *w = outer_resp.rect().w;
         });
     }
@@ -1066,23 +1215,62 @@ fn show_markdown_preview(
     let t = ui.theme();
     let colors = WincMdColors::from_theme(&t);
     let mut outcome = EditorCanvasOutcome::default();
+    let path_hash = hash_path(&file.path);
+    let content_fp = ContentFingerprint::compute(&file.content, 0, 0);
 
-    let blocks = parse_markdown_doc(&file.content);
-    let hidden = compute_hidden_blocks(&blocks, &file.md_folded_headings);
-    let headings: Vec<(u8, String, String, usize)> = blocks
-        .iter()
-        .filter_map(|b| match b {
-            MdDocBlock::Heading {
-                level,
-                text,
-                slug,
-                start_line,
-                ..
-            } => Some((*level, plain_heading_text(text), slug.clone(), *start_line)),
-            _ => None,
-        })
-        .collect();
+    // O(1) cached parse of blocks, headings, table column weights, and code highlight spans.
+    let cached_doc: Arc<CachedMdDoc> = ui.local_mut(
+        ("md_doc_cache", path_hash),
+        MdDocCacheSlot::default,
+        |slot| {
+            if !slot.valid || slot.fp != content_fp || slot.doc.is_none() {
+                slot.fp = content_fp;
+                slot.valid = true;
+                slot.hidden_valid = false;
+                slot.doc = Some(Arc::new(build_cached_md_doc(&file.content)));
+            }
+            Arc::clone(slot.doc.as_ref().expect("md doc cache initialized"))
+        },
+    );
+    let blocks = &cached_doc.blocks;
+    let headings = &cached_doc.headings;
     let show_toc = headings.len() >= 2;
+
+    // Guard against stale inline-edit ranges after external disk reloads or source edits.
+    if let Some((es, ee)) = file.md_editing_block {
+        let origin_fp = ui.local(("md_edit_origin", path_hash), || Option::<ContentFingerprint>::None);
+        let range_exists = blocks
+            .iter()
+            .any(|b| b.start_line() == es && b.end_line() == ee);
+        if !range_exists || origin_fp.is_some_and(|ofp| ofp != content_fp) {
+            file.md_editing_block = None;
+            file.md_editing_draft.clear();
+            ui.local_mut(("md_edit_origin", path_hash), || Option::<ContentFingerprint>::None, |s| *s = None);
+        }
+    }
+
+    let mut jump_heading_line: Option<usize> = file.md_jump_line.take();
+    // Unfold any ancestor headings covering `jump_heading_line` BEFORE computing hidden blocks
+    // so TOC / `#anchor` jumps to folded subheadings reveal and scroll reliably.
+    if let Some(target_line) = jump_heading_line {
+        unfold_ancestors_for_line(blocks, &mut file.md_folded_headings, target_line);
+    }
+
+    let fold_hash = hash_folded_set(&file.md_folded_headings);
+    let visible_indices: Arc<Vec<usize>> = ui.local_mut(
+        ("md_doc_cache", path_hash),
+        MdDocCacheSlot::default,
+        |slot| {
+            if !slot.hidden_valid || slot.fold_hash != fold_hash {
+                let hidden = compute_hidden_blocks(blocks, &file.md_folded_headings);
+                let vis: Vec<usize> = (0..blocks.len()).filter(|&i| !hidden[i]).collect();
+                slot.fold_hash = fold_hash;
+                slot.hidden_valid = true;
+                slot.visible_indices = Arc::new(vis);
+            }
+            Arc::clone(&slot.visible_indices)
+        },
+    );
 
     let mut clicked_link: Option<String> = None;
     let mut toggle_fold: Option<usize> = None;
@@ -1091,31 +1279,32 @@ fn show_markdown_preview(
     let mut commit_edit = false;
     let mut cancel_edit = false;
     let mut copied_code: Option<(usize, String)> = None;
-    let mut jump_heading_line: Option<usize> = file.md_jump_line.take();
-    let copied_badge = ui.local(("md_copied_block", file.path.clone()), || {
+    let copied_badge = ui.local(("md_copied_block", path_hash), || {
         Option::<(usize, Instant)>::None
     });
     let active_copied = copied_badge.and_then(|(line, at)| {
         (at.elapsed() < Duration::from_secs(2)).then_some(line)
     });
 
-    // Global keyboard shortcut: Cmd/Ctrl+S commits inline edit + triggers save
-    let cmd_s = ui.input().shortcuts.iter().any(|sc| {
-        let cmd = if cfg!(target_os = "macos") {
-            sc.mods.cmd && !sc.mods.ctrl && !sc.mods.alt
-        } else {
-            sc.mods.ctrl && !sc.mods.cmd && !sc.mods.alt
-        };
-        cmd && matches!(sc.key, KeyCode::Char('s' | 'S'))
-    });
-    if cmd_s {
-        if file.md_editing_block.is_some() {
+    // Only intercept Cmd/Ctrl+S when an inline block editor is actively open (so its draft gets
+    // committed and persisted); normal Preview/Split saves go strictly through Cmd::SaveActiveTab
+    // in dispatch_actions without duplicate disk writes.
+    if file.md_editing_block.is_some() {
+        let cmd_s = ui.input().shortcuts.iter().any(|sc| {
+            let cmd = if cfg!(target_os = "macos") {
+                sc.mods.cmd && !sc.mods.ctrl && !sc.mods.alt
+            } else {
+                sc.mods.ctrl && !sc.mods.cmd && !sc.mods.alt
+            };
+            cmd && matches!(sc.key, KeyCode::Char('s' | 'S'))
+        });
+        if cmd_s {
             commit_edit = true;
+            outcome.save_clicked = true;
         }
-        outcome.save_clicked = true;
     }
 
-    let outer_w = ui.local(("md_preview_w", file.path.clone()), || 680.0_f32);
+    let outer_w = ui.local(("md_preview_w", path_hash), || 680.0_f32);
     let wide = outer_w >= 640.0;
     let h_pad = if wide { 36.0 } else { 14.0 };
     let show_gutter = outer_w >= 420.0;
@@ -1124,6 +1313,12 @@ fn show_markdown_preview(
         - h_pad * 2.0
         - if show_gutter { GUTTER_W + GUTTER_GAP } else { 0.0 })
     .clamp(220.0, READING_MAX_W);
+    let content_max_w = if show_gutter {
+        READING_MAX_W + GUTTER_W + GUTTER_GAP
+    } else {
+        READING_MAX_W
+    };
+    let use_virtual_list = visible_indices.len() > 80;
 
     let (_, outer_resp) = ui
         .row()
@@ -1132,205 +1327,117 @@ fn show_markdown_preview(
         .overflow_hidden()
         .bg(colors.bg)
         .children_with_response(|ui| {
-            // Scrollable centered reading surface
-            ui.scroll()
-                .fill()
-                .min_w(0)
-                .scrollbar(Scrollbar::Auto)
-                .children(|ui| {
-                    ui.column()
-                        .w_fill()
-                        .pt(26)
-                        .pb(64)
-                        .px(h_pad)
-                        .items_center()
-                        .children(|ui| {
-                            let content_max_w = if show_gutter {
-                                READING_MAX_W + GUTTER_W + GUTTER_GAP
-                            } else {
-                                READING_MAX_W
-                            };
-                            ui.column()
-                                .w_fill()
-                                .max_w(content_max_w)
-                                .gap(14)
-                                .children(|ui| {
-                                    for (idx, block) in blocks.iter().enumerate() {
-                                        if hidden[idx] {
-                                            continue;
-                                        }
-                                        let b_start = block.start_line();
-                                        let b_end = block.end_line();
-                                        let is_editing =
-                                            file.md_editing_block == Some((b_start, b_end));
-
-                                        if is_editing {
-                                            render_inline_block_editor(
+            if use_virtual_list {
+                let vis_len = visible_indices.len();
+                let list_resp = ui
+                    .list(vis_len)
+                    .estimated_row_height(46.0)
+                    .fill()
+                    .scrollbar(Scrollbar::Auto)
+                    .show(|ui, vis_pos| {
+                        let idx = visible_indices[vis_pos];
+                        let block = &blocks[idx];
+                        let pt = if vis_pos == 0 { 26.0 } else { 7.0 };
+                        let pb = if vis_pos + 1 == vis_len { 64.0 } else { 7.0 };
+                        ui.column()
+                            .w_fill()
+                            .px(h_pad)
+                            .pt(pt)
+                            .pb(pb)
+                            .items_center()
+                            .children(|ui| {
+                                ui.column().w_fill().max_w(content_max_w).children(|ui| {
+                                    let _ = render_preview_block(
+                                        idx,
+                                        block,
+                                        file,
+                                        &cached_doc,
+                                        avail_table_w,
+                                        show_gutter,
+                                        active_copied,
+                                        &colors,
+                                        &mut toggle_fold,
+                                        &mut toggle_checkbox,
+                                        &mut clicked_link,
+                                        &mut start_edit,
+                                        &mut commit_edit,
+                                        &mut cancel_edit,
+                                        &mut copied_code,
+                                        ui,
+                                    );
+                                });
+                            });
+                    });
+                if let Some(target_line) = jump_heading_line.take()
+                    && let Some(row_pos) = visible_indices
+                        .iter()
+                        .position(|&b_idx| blocks[b_idx].start_line() == target_line)
+                {
+                    ui.scroll_to_row(&list_resp, row_pos);
+                    file.md_active_heading = Some(target_line);
+                }
+            } else {
+                // Scrollable centered reading surface (standard docs <= 80 visible blocks)
+                ui.scroll()
+                    .fill()
+                    .min_w(0)
+                    .scrollbar(Scrollbar::Auto)
+                    .children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .pt(26)
+                            .pb(64)
+                            .px(h_pad)
+                            .items_center()
+                            .children(|ui| {
+                                ui.column()
+                                    .w_fill()
+                                    .max_w(content_max_w)
+                                    .gap(14)
+                                    .children(|ui| {
+                                        for &idx in visible_indices.iter() {
+                                            let block = &blocks[idx];
+                                            let block_resp_for_jump = render_preview_block(
+                                                idx,
+                                                block,
                                                 file,
-                                                b_start,
+                                                &cached_doc,
+                                                avail_table_w,
                                                 show_gutter,
+                                                active_copied,
                                                 &colors,
+                                                &mut toggle_fold,
+                                                &mut toggle_checkbox,
+                                                &mut clicked_link,
+                                                &mut start_edit,
                                                 &mut commit_edit,
                                                 &mut cancel_edit,
+                                                &mut copied_code,
                                                 ui,
                                             );
-                                            continue;
-                                        }
-
-                                        let mut block_resp_for_jump = None;
-                                        match block {
-                                            MdDocBlock::Heading {
-                                                level,
-                                                text,
-                                                start_line,
-                                                ..
-                                            } => {
-                                                let folded = file
-                                                    .md_folded_headings
-                                                    .contains(start_line);
-                                                let resp = render_heading_block(
-                                                    *level,
-                                                    text,
-                                                    *start_line,
-                                                    folded,
-                                                    show_gutter,
-                                                    &colors,
-                                                    &mut toggle_fold,
-                                                    &mut clicked_link,
-                                                    ui,
-                                                );
-                                                if resp.double_clicked() {
-                                                    start_edit = Some((b_start, b_end));
-                                                }
-                                                block_resp_for_jump = Some((*start_line, resp));
-                                            }
-                                            MdDocBlock::Paragraph {
-                                                text, start_line, ..
-                                            } => {
-                                                let resp = render_paragraph_block(
-                                                    text,
-                                                    *start_line,
-                                                    show_gutter,
-                                                    &colors,
-                                                    &mut clicked_link,
-                                                    ui,
-                                                );
-                                                if resp.double_clicked() {
-                                                    start_edit = Some((b_start, b_end));
-                                                }
-                                            }
-                                            MdDocBlock::Table {
-                                                aligns,
-                                                header_line,
-                                                header,
-                                                rows,
-                                                ..
-                                            } => {
-                                                render_table_block(
-                                                    aligns,
-                                                    *header_line,
-                                                    header,
-                                                    rows,
-                                                    avail_table_w,
-                                                    show_gutter,
-                                                    &colors,
-                                                    &mut clicked_link,
-                                                    ui,
-                                                );
-                                            }
-                                            MdDocBlock::BulletList { items, .. } => {
-                                                let resp = render_bullet_list_block(
-                                                    items,
-                                                    show_gutter,
-                                                    &colors,
-                                                    &mut toggle_checkbox,
-                                                    &mut clicked_link,
-                                                    ui,
-                                                );
-                                                if resp.double_clicked() {
-                                                    start_edit = Some((b_start, b_end));
-                                                }
-                                            }
-                                            MdDocBlock::OrderedList { items, .. } => {
-                                                let resp = render_ordered_list_block(
-                                                    items,
-                                                    show_gutter,
-                                                    &colors,
-                                                    &mut clicked_link,
-                                                    ui,
-                                                );
-                                                if resp.double_clicked() {
-                                                    start_edit = Some((b_start, b_end));
-                                                }
-                                            }
-                                            MdDocBlock::Blockquote {
-                                                alert,
-                                                lines,
-                                                start_line,
-                                                ..
-                                            } => {
-                                                let resp = render_blockquote_block(
-                                                    *alert,
-                                                    lines,
-                                                    *start_line,
-                                                    show_gutter,
-                                                    &colors,
-                                                    &mut clicked_link,
-                                                    ui,
-                                                );
-                                                if resp.double_clicked() {
-                                                    start_edit = Some((b_start, b_end));
-                                                }
-                                            }
-                                            MdDocBlock::CodeBlock {
-                                                lang,
-                                                code,
-                                                start_line,
-                                                ..
-                                            } => {
-                                                render_code_block(
-                                                    lang,
-                                                    code,
-                                                    *start_line,
-                                                    show_gutter,
-                                                    active_copied == Some(*start_line),
-                                                    &colors,
-                                                    &mut copied_code,
-                                                    ui,
-                                                );
-                                            }
-                                            MdDocBlock::Rule { start_line } => {
-                                                render_rule_block(
-                                                    *start_line,
-                                                    show_gutter,
-                                                    &colors,
-                                                    ui,
-                                                );
+                                            if let Some((line, resp)) = block_resp_for_jump
+                                                && jump_heading_line == Some(line)
+                                            {
+                                                ui.scroll_into_view(&resp);
+                                                file.md_active_heading = Some(line);
+                                                jump_heading_line = None;
                                             }
                                         }
 
-                                        if let Some((line, resp)) = block_resp_for_jump
-                                            && jump_heading_line == Some(line)
-                                        {
-                                            ui.scroll_into_view(&resp);
-                                            file.md_active_heading = Some(line);
-                                            jump_heading_line = None;
+                                        if blocks.is_empty() {
+                                            ui.text("空白 Markdown 文档（双击或切换顶部源码按钮开始编辑）")
+                                                .text_size(14)
+                                                .muted();
                                         }
-                                    }
-
-                                    if blocks.is_empty() {
-                                        ui.text("空白 Markdown 文档（双击或切换顶部源码按钮开始编辑）")
-                                            .text_size(14)
-                                            .muted();
-                                    }
-                                });
-                        });
-                });
+                                    });
+                            });
+                    });
+            }
 
             // Far-left floating Winc TOC indicator bars & expandable outline card
             if show_toc_bars {
                 render_floating_toc(
-                    &headings,
+                    headings,
                     file.md_active_heading.or_else(|| headings.first().map(|h| h.3)),
                     &mut file.md_toc_open,
                     &mut file.md_jump_line,
@@ -1341,7 +1448,7 @@ fn show_markdown_preview(
         });
 
     if outer_resp.rect().w > 80.0 {
-        ui.local_mut(("md_preview_w", file.path.clone()), || 680.0_f32, |w| {
+        ui.local_mut(("md_preview_w", path_hash), || 680.0_f32, |w| {
             *w = outer_resp.rect().w;
         });
     }
@@ -1357,12 +1464,15 @@ fn show_markdown_preview(
         && let Some(updated) = toggle_checkbox_line(&file.content, line)
     {
         push_undo_and_replace(file, updated, &mut outcome);
+        ui.local_mut(("md_doc_cache", path_hash), MdDocCacheSlot::default, |s| {
+            s.valid = false;
+        });
     }
 
     if let Some((line, code)) = copied_code {
         clipboard.write_text(ui, &code);
         ui.local_mut(
-            ("md_copied_block", file.path.clone()),
+            ("md_copied_block", path_hash),
             || Option::<(usize, Instant)>::None,
             |slot| *slot = Some((line, Instant::now())),
         );
@@ -1371,13 +1481,18 @@ fn show_markdown_preview(
     if cancel_edit {
         file.md_editing_block = None;
         file.md_editing_draft.clear();
+        ui.local_mut(("md_edit_origin", path_hash), || Option::<ContentFingerprint>::None, |s| *s = None);
     } else if commit_edit
         && let Some((s, e)) = file.md_editing_block.take()
     {
         let updated = replace_source_lines(&file.content, s, e, &file.md_editing_draft);
         file.md_editing_draft.clear();
+        ui.local_mut(("md_edit_origin", path_hash), || Option::<ContentFingerprint>::None, |slot| *slot = None);
         if updated != file.content {
             push_undo_and_replace(file, updated, &mut outcome);
+            ui.local_mut(("md_doc_cache", path_hash), MdDocCacheSlot::default, |slot| {
+                slot.valid = false;
+            });
         }
     } else if let Some((s, e)) = start_edit {
         // Commit any previous inline edit first
@@ -1385,10 +1500,17 @@ fn show_markdown_preview(
             let updated = replace_source_lines(&file.content, ps, pe, &file.md_editing_draft);
             if updated != file.content {
                 push_undo_and_replace(file, updated, &mut outcome);
+                ui.local_mut(("md_doc_cache", path_hash), MdDocCacheSlot::default, |slot| {
+                    slot.valid = false;
+                });
             }
         }
         file.md_editing_draft = extract_source_lines(&file.content, s, e);
         file.md_editing_block = Some((s, e));
+        let next_fp = ContentFingerprint::compute(&file.content, 0, 0);
+        ui.local_mut(("md_edit_origin", path_hash), || Option::<ContentFingerprint>::None, |slot| {
+            *slot = Some(next_fp);
+        });
     }
 
     if let Some(href) = clicked_link {
@@ -1407,6 +1529,161 @@ fn show_markdown_preview(
     }
 
     outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_preview_block(
+    idx: usize,
+    block: &MdDocBlock,
+    file: &mut FileTabState,
+    cached_doc: &CachedMdDoc,
+    avail_table_w: f32,
+    show_gutter: bool,
+    active_copied: Option<usize>,
+    colors: &WincMdColors,
+    toggle_fold: &mut Option<usize>,
+    toggle_checkbox: &mut Option<usize>,
+    clicked_link: &mut Option<String>,
+    start_edit: &mut Option<(usize, usize)>,
+    commit_edit: &mut bool,
+    cancel_edit: &mut bool,
+    copied_code: &mut Option<(usize, String)>,
+    ui: &mut Ui<'_>,
+) -> Option<(usize, cpui::Response)> {
+    let b_start = block.start_line();
+    let b_end = block.end_line();
+    if file.md_editing_block == Some((b_start, b_end)) {
+        render_inline_block_editor(
+            file,
+            b_start,
+            show_gutter,
+            colors,
+            commit_edit,
+            cancel_edit,
+            ui,
+        );
+        return None;
+    }
+
+    match block {
+        MdDocBlock::Heading {
+            level,
+            text,
+            start_line,
+            ..
+        } => {
+            let folded = file.md_folded_headings.contains(start_line);
+            let resp = render_heading_block(
+                *level,
+                text,
+                *start_line,
+                folded,
+                show_gutter,
+                colors,
+                toggle_fold,
+                clicked_link,
+                ui,
+            );
+            if resp.double_clicked() {
+                *start_edit = Some((b_start, b_end));
+            }
+            Some((*start_line, resp))
+        }
+        MdDocBlock::Paragraph {
+            text, start_line, ..
+        } => {
+            let resp = render_paragraph_block(text, *start_line, show_gutter, colors, clicked_link, ui);
+            if resp.double_clicked() {
+                *start_edit = Some((b_start, b_end));
+            }
+            None
+        }
+        MdDocBlock::Table {
+            aligns,
+            header_line,
+            header,
+            rows,
+            ..
+        } => {
+            render_table_block(
+                aligns,
+                *header_line,
+                header,
+                rows,
+                cached_doc.table_weights.get(&idx).map(Vec::as_slice),
+                avail_table_w,
+                show_gutter,
+                colors,
+                clicked_link,
+                ui,
+            );
+            None
+        }
+        MdDocBlock::BulletList { items, .. } => {
+            let resp = render_bullet_list_block(
+                items,
+                show_gutter,
+                colors,
+                toggle_checkbox,
+                clicked_link,
+                ui,
+            );
+            if resp.double_clicked() {
+                *start_edit = Some((b_start, b_end));
+            }
+            None
+        }
+        MdDocBlock::OrderedList { items, .. } => {
+            let resp = render_ordered_list_block(items, show_gutter, colors, clicked_link, ui);
+            if resp.double_clicked() {
+                *start_edit = Some((b_start, b_end));
+            }
+            None
+        }
+        MdDocBlock::Blockquote {
+            alert,
+            lines,
+            start_line,
+            ..
+        } => {
+            let resp = render_blockquote_block(
+                *alert,
+                lines,
+                *start_line,
+                show_gutter,
+                colors,
+                clicked_link,
+                ui,
+            );
+            if resp.double_clicked() {
+                *start_edit = Some((b_start, b_end));
+            }
+            None
+        }
+        MdDocBlock::CodeBlock {
+            lang,
+            code,
+            start_line,
+            ..
+        } => {
+            render_code_block(
+                lang,
+                code,
+                cached_doc.code_spans.get(&idx).map(Vec::as_slice),
+                *start_line,
+                show_gutter,
+                active_copied == Some(*start_line),
+                colors,
+                copied_code,
+                ui,
+            );
+            None
+        }
+        MdDocBlock::Rule { start_line } => {
+            render_rule_block(*start_line, show_gutter, colors, ui);
+            None
+        }
+    }
 }
 
 fn push_undo_and_replace(
@@ -1488,9 +1765,9 @@ fn render_heading_block(
         _ => 8.0,
     };
     let chevron_top = match level {
-        1 => 4.0,
-        2 => 0.0,
-        _ => 0.0,
+        1 => 8.0,
+        2 => 4.0,
+        _ => 1.0,
     };
 
     let (_, resp) = ui
@@ -1594,6 +1871,7 @@ fn render_table_block(
     header_line: usize,
     header: &[String],
     rows: &[(usize, Vec<String>)],
+    cached_weights: Option<&[f32]>,
     avail_table_w: f32,
     show_gutter: bool,
     colors: &WincMdColors,
@@ -1601,7 +1879,14 @@ fn render_table_block(
     ui: &mut Ui<'_>,
 ) {
     let table_size = (BODY_SIZE * 0.88).round();
-    let weights = table_column_weights(header, rows);
+    let owned_weights;
+    let weights: &[f32] = match cached_weights {
+        Some(w) => w,
+        None => {
+            owned_weights = table_column_weights(header, rows);
+            &owned_weights
+        }
+    };
     let total_weight: f32 = weights.iter().sum::<f32>().max(1.0);
     let table_w = avail_table_w.max(200.0);
     let inner_w = (table_w - 24.0 - 12.0 * (header.len().saturating_sub(1) as f32)).max(120.0);
@@ -1940,6 +2225,7 @@ fn render_blockquote_block(
 fn render_code_block(
     lang: &str,
     code: &str,
+    cached_spans: Option<&[Vec<HighlightSpan>]>,
     start_line: usize,
     show_gutter: bool,
     just_copied: bool,
@@ -1974,17 +2260,23 @@ fn render_code_block(
                             .text_color(colors.muted);
 
                         if just_copied {
+                            let pill_bg = colors.alert_color(MdAlert::Tip);
+                            let pill_fg = if colors.is_dark {
+                                Color::hex(0x0d1117)
+                            } else {
+                                ui.theme().accent_foreground
+                            };
                             ui.row()
                                 .px(8)
                                 .py(3)
                                 .rounded(5)
-                                .bg(Color::hex(0x1a7f37))
+                                .bg(pill_bg)
                                 .items_center()
                                 .gap(4)
                                 .children(|ui| {
                                     ui.text("已复制")
                                         .text_size(11.5)
-                                        .text_color(Color::hex(0xffffff));
+                                        .text_color(pill_fg);
                                 });
                         } else {
                             with_chrome_icons(ui, |ui| {
@@ -2004,23 +2296,29 @@ fn render_code_block(
                         }
                     });
 
-                // Syntax-highlighted code lines
+                // Syntax-highlighted code lines (O(1) cached spans, comments italic not bold)
                 ui.column().w_fill().gap(1).children(|ui| {
-                    let mut spans: Vec<HighlightSpan> = Vec::new();
-                    for code_line in code.lines() {
-                        spans.clear();
-                        highlight_line(syntax_lang, code_line, &mut spans);
+                    let mut fallback_spans: Vec<HighlightSpan> = Vec::new();
+                    for (line_idx, code_line) in code.lines().enumerate() {
+                        let line_spans: &[HighlightSpan] =
+                            if let Some(sp) = cached_spans.and_then(|all| all.get(line_idx)) {
+                                sp.as_slice()
+                            } else {
+                                fallback_spans.clear();
+                                highlight_line(syntax_lang, code_line, &mut fallback_spans);
+                                fallback_spans.as_slice()
+                            };
                         ui.rich_text::<()>(|rt| {
                             if code_line.is_empty() {
                                 rt.text(" ").mono();
                                 return;
                             }
-                            for span in &spans {
+                            for span in line_spans {
                                 if let Some(slice) = code_line.get(span.range.clone()) {
-                                    let (color, bold) = token_style(span.kind, colors.is_dark);
+                                    let (color, italic) = token_style(span.kind, colors.is_dark);
                                     let run = rt.text(slice).mono().text_color(color);
-                                    if bold {
-                                        run.font_bold();
+                                    if italic {
+                                        run.italic();
                                     }
                                 }
                             }
@@ -2092,9 +2390,16 @@ fn render_inline_block_editor(
                     .justify_between()
                     .items_center()
                     .children(|ui| {
-                        ui.text("Esc 取消 · 点击「完成」或 ⌘S 保存")
-                            .text_size(11.5)
-                            .text_color(colors.muted);
+                        let save_key = cmd_shortcut_label(ui, Cmd::SaveActiveTab);
+                        if save_key.is_empty() {
+                            ui.text("Esc 取消 · 点击「完成」保存")
+                                .text_size(11.5)
+                                .text_color(colors.muted);
+                        } else {
+                            ui.text(format_args!("Esc 取消 · 点击「完成」或 {save_key} 保存"))
+                                .text_size(11.5)
+                                .text_color(colors.muted);
+                        }
                         ui.row().gap(6).children(|ui| {
                             if ui.button("取消").small().ghost().clicked() {
                                 *cancel_edit = true;

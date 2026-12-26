@@ -25,36 +25,72 @@ pub enum SyntaxLang {
 }
 
 impl SyntaxLang {
-    /// Infers syntax language from a file's extension or filename.
+    /// Infers syntax language from a file's extension or filename without heap allocation.
     pub fn from_path(path: &Path) -> Self {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase());
-        match ext.as_deref() {
-            Some("toml") => Self::Toml,
-            Some("json" | "jsonc") => Self::Json,
-            Some("js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "plugin") => Self::JavaScript,
-            Some("rs") => Self::Rust,
-            Some("py" | "pyi") => Self::Python,
-            Some("yml" | "yaml") => Self::Yaml,
-            Some("sh" | "bash" | "zsh" | "fish") => Self::Shell,
-            Some("md" | "markdown") => Self::Markdown,
-            Some("html" | "htm" | "xml" | "svg" | "xhtml") => Self::Html,
-            Some("css" | "scss" | "less") => Self::Css,
-            Some("http") => Self::Http,
-            _ => {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                if name == "dockerfile" || name.ends_with("rc") {
-                    Self::Shell
-                } else {
-                    Self::Plain
-                }
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if ext.eq_ignore_ascii_case("toml") {
+                return Self::Toml;
             }
+            if ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("jsonc") {
+                return Self::Json;
+            }
+            if ext.eq_ignore_ascii_case("js")
+                || ext.eq_ignore_ascii_case("mjs")
+                || ext.eq_ignore_ascii_case("cjs")
+                || ext.eq_ignore_ascii_case("ts")
+                || ext.eq_ignore_ascii_case("tsx")
+                || ext.eq_ignore_ascii_case("jsx")
+                || ext.eq_ignore_ascii_case("plugin")
+            {
+                return Self::JavaScript;
+            }
+            if ext.eq_ignore_ascii_case("rs") {
+                return Self::Rust;
+            }
+            if ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyi") {
+                return Self::Python;
+            }
+            if ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml") {
+                return Self::Yaml;
+            }
+            if ext.eq_ignore_ascii_case("sh")
+                || ext.eq_ignore_ascii_case("bash")
+                || ext.eq_ignore_ascii_case("zsh")
+                || ext.eq_ignore_ascii_case("fish")
+            {
+                return Self::Shell;
+            }
+            if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+                return Self::Markdown;
+            }
+            if ext.eq_ignore_ascii_case("html")
+                || ext.eq_ignore_ascii_case("htm")
+                || ext.eq_ignore_ascii_case("xml")
+                || ext.eq_ignore_ascii_case("svg")
+                || ext.eq_ignore_ascii_case("xhtml")
+            {
+                return Self::Html;
+            }
+            if ext.eq_ignore_ascii_case("css")
+                || ext.eq_ignore_ascii_case("scss")
+                || ext.eq_ignore_ascii_case("less")
+            {
+                return Self::Css;
+            }
+            if ext.eq_ignore_ascii_case("http") {
+                return Self::Http;
+            }
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if name.eq_ignore_ascii_case("dockerfile")
+            || (name.len() >= 2 && name.as_bytes()[name.len() - 2..].eq_ignore_ascii_case(b"rc"))
+        {
+            Self::Shell
+        } else {
+            Self::Plain
         }
     }
 
@@ -187,16 +223,18 @@ pub fn detect_http_body_section(text: &str) -> (usize, SyntaxLang) {
     };
 
     let lang = if let Some(ct) = content_type {
-        let low = ct.to_ascii_lowercase();
-        if low.contains("json") {
+        if contains_ascii_ci(ct, b"json") {
             SyntaxLang::Json
-        } else if low.contains("html") || low.contains("xml") || low.contains("svg") {
+        } else if contains_ascii_ci(ct, b"html")
+            || contains_ascii_ci(ct, b"xml")
+            || contains_ascii_ci(ct, b"svg")
+        {
             SyntaxLang::Html
-        } else if low.contains("javascript") || low.contains("ecmascript") {
+        } else if contains_ascii_ci(ct, b"javascript") || contains_ascii_ci(ct, b"ecmascript") {
             SyntaxLang::JavaScript
-        } else if low.contains("css") {
+        } else if contains_ascii_ci(ct, b"css") {
             SyntaxLang::Css
-        } else if low.contains("x-www-form-urlencoded") {
+        } else if contains_ascii_ci(ct, b"x-www-form-urlencoded") {
             SyntaxLang::FormUrlEncoded
         } else {
             sniff_body_lang(first_body_line)
@@ -206,6 +244,15 @@ pub fn detect_http_body_section(text: &str) -> (usize, SyntaxLang) {
     };
 
     (start, lang)
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    if needle_lower.is_empty() || h.len() < needle_lower.len() {
+        return false;
+    }
+    h.windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
 fn sniff_body_lang(first_line: Option<&str>) -> SyntaxLang {
@@ -638,9 +685,13 @@ fn highlight_html(line: &str, out: &mut Vec<HighlightSpan>) {
                     let ns = i;
                     while i < bytes.len()
                         && (bytes[i].is_ascii_alphanumeric()
-                            || matches!(bytes[i], b'-' | b'_' | b':' | b'.'))
+                            || matches!(bytes[i], b'-' | b'_' | b':' | b'.' | b'@'))
                     {
                         i += 1;
+                    }
+                    debug_assert!(i > ns, "highlight_html attribute loop must advance");
+                    if i == ns {
+                        i = next_char_boundary(line, i);
                     }
                     push_span(out, ns..i, TokenKind::Property);
                 } else {

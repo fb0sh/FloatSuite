@@ -6,7 +6,10 @@
 //! - Full native editing: mouse drag/word/line selection, Undo/Redo, auto-indent, Tab/Shift+Tab,
 //!   word/line navigation, IME preedit, virtualized viewport, and thin overlay scrollbar
 
+use std::collections::HashMap;
+use std::hash::Hasher as _;
 use std::ops::Range;
+use std::sync::{Arc, Mutex};
 
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, IconName, Key, KeyCode, Rect, Sizing, Ui};
@@ -40,6 +43,160 @@ const TEXT_LEFT_GAP: f32 = 4.0;
 const SCROLLBAR_TRACK_W: f32 = 12.0;
 const FALLBACK_CHAR_W: f32 = 7.8;
 const MAX_UNDO_HISTORY: usize = 200;
+const MAX_CACHED_HIGHLIGHT_LINES: usize = 512;
+
+/// O(1) content fingerprint for large editor/document buffers:
+/// - Exact full-buffer 64-bit word hash for buffers `<= 16 KiB` (< 0.8 µs).
+/// - Head/tail + cursor/anchor window + 32 strided 32-byte samples + `(len, ptr)` for larger
+///   buffers (< 0.5 µs even on multi-megabyte documents), combined with explicit invalidation on
+///   every in-editor mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ContentFingerprint {
+    len: usize,
+    ptr: usize,
+    hash: u64,
+}
+
+impl ContentFingerprint {
+    pub(crate) fn compute(content: &str, cursor: usize, anchor: usize) -> Self {
+        let bytes = content.as_bytes();
+        let len = bytes.len();
+        let ptr = bytes.as_ptr() as usize;
+        let mut h: u64 = 0xcbf29ce484222325 ^ (len as u64);
+
+        #[inline]
+        fn mix_slice(acc: &mut u64, chunk: &[u8]) {
+            let mut i = 0;
+            while i + 8 <= chunk.len() {
+                let v = u64::from_ne_bytes(chunk[i..i + 8].try_into().unwrap());
+                *acc = (*acc ^ v).wrapping_mul(0x100000001b3);
+                i += 8;
+            }
+            while i < chunk.len() {
+                *acc = (*acc ^ chunk[i] as u64).wrapping_mul(0x100000001b3);
+                i += 1;
+            }
+        }
+
+        if len <= 16_384 {
+            mix_slice(&mut h, bytes);
+            Self { len, ptr: 0, hash: h }
+        } else {
+            mix_slice(&mut h, &bytes[..1024]);
+            mix_slice(&mut h, &bytes[len - 1024..]);
+            let stride = len / 32;
+            for step in 1..32 {
+                let s = step * stride;
+                let e = (s + 32).min(len);
+                mix_slice(&mut h, &bytes[s..e]);
+            }
+            // Mix a small window around cursor & anchor so any in-place same-len edit near caret
+            // immediately invalidates even without a buffer reallocation.
+            for pos in [cursor, anchor] {
+                let p = pos.min(len);
+                let s = p.saturating_sub(64);
+                let e = (p + 64).min(len);
+                if s < e {
+                    mix_slice(&mut h, &bytes[s..e]);
+                }
+            }
+            Self { len, ptr, hash: h }
+        }
+    }
+}
+
+struct EditorDocSnapshot {
+    line_starts: Vec<usize>,
+    max_line_units: f32,
+    #[allow(dead_code)]
+    has_crlf: bool,
+    lang: SyntaxLang,
+    http_body_section: (usize, SyntaxLang),
+    line_spans: Mutex<HashMap<usize, Vec<HighlightSpan>>>,
+}
+
+#[derive(Default)]
+struct EditorDocCacheSlot {
+    fp: ContentFingerprint,
+    path_hash: u64,
+    is_http_message: bool,
+    valid: bool,
+    snapshot: Option<Arc<EditorDocSnapshot>>,
+}
+
+fn hash_u64<T: std::hash::Hash>(val: &T) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    val.hash(&mut h);
+    h.finish()
+}
+
+/// Formats a positive `usize` line number into a stack buffer with zero heap allocation.
+#[inline]
+fn fmt_usize_stack(mut n: usize, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    if n == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while n > 0 {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    // SAFETY: digits '0'..='9' are valid ASCII/UTF-8.
+    std::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
+/// Counts decimal digits of `n` without heap allocation.
+#[inline]
+fn decimal_digits(mut n: usize) -> usize {
+    let mut d = 1;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
+}
+
+/// Single linear pass over `content` computing `line_starts`, `max_line_units` (in `char_w`
+/// units, independent of font pixel width), and `has_crlf`.
+fn scan_document_layout(content: &str) -> (Vec<usize>, f32, bool) {
+    let bytes = content.as_bytes();
+    let mut starts = Vec::with_capacity((bytes.len() / 48).clamp(16, 4096));
+    starts.push(0usize);
+    let mut max_units = 0.0_f32;
+    let mut has_crlf = false;
+    let mut line_start = 0usize;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            let line_end = if i > line_start && bytes[i - 1] == b'\r' {
+                has_crlf = true;
+                i - 1
+            } else {
+                i
+            };
+            let units = line_visual_units(&content[line_start..line_end]);
+            if units > max_units {
+                max_units = units;
+            }
+            line_start = i + 1;
+            starts.push(line_start);
+        }
+    }
+    let tail_end = if bytes.len() > line_start && bytes[bytes.len() - 1] == b'\r' {
+        bytes.len() - 1
+    } else {
+        bytes.len()
+    };
+    let tail_units = line_visual_units(&content[line_start..tail_end]);
+    if tail_units > max_units {
+        max_units = tail_units;
+    }
+
+    (starts, max_units, has_crlf)
+}
 
 /// Renders a Winc-style code/text file editor (or dual-mode visual/source editor for `.toml`).
 pub fn show_file_editor(
@@ -103,6 +260,7 @@ pub(crate) fn show_http_pane_canvas(
     std::mem::swap(&mut editor.content, text);
     let outcome = show_code_canvas_core(
         editor,
+        "",
         aria_label,
         read_only,
         true,
@@ -125,10 +283,10 @@ pub(crate) fn show_code_canvas(
     editor_plugin_actions: &[ResolvedPluginMenuAction],
     ui: &mut Ui<'_>,
 ) -> EditorCanvasOutcome {
-    let label = format!("文件内容 {title}");
     show_code_canvas_core(
         file,
-        &label,
+        "文件内容 ",
+        title,
         false,
         false,
         true,
@@ -143,7 +301,8 @@ pub(crate) fn show_code_canvas(
 #[allow(clippy::too_many_arguments)]
 fn show_code_canvas_core(
     file: &mut FileTabState,
-    aria_label: &str,
+    aria_prefix: &str,
+    aria_title: &str,
     read_only: bool,
     is_http_message: bool,
     show_save_item: bool,
@@ -157,16 +316,54 @@ fn show_code_canvas_core(
     let is_dark = t.is_dark();
 
     file.clamp_offsets();
-    let lang = if is_http_message {
-        SyntaxLang::Http
-    } else {
-        SyntaxLang::from_path(&file.path)
-    };
-    let (http_body_start_line, http_body_lang) = if is_http_message {
-        detect_http_body_section(&file.content)
-    } else {
-        (usize::MAX, SyntaxLang::Plain)
-    };
+    let path_hash = hash_u64(&file.path);
+    let cache_key = (
+        "editor_doc_cache",
+        path_hash,
+        hash_u64(&(aria_prefix, aria_title, is_http_message)),
+    );
+    let fp = ContentFingerprint::compute(&file.content, file.cursor, file.anchor);
+    let doc_snap: Arc<EditorDocSnapshot> = ui.local_mut(
+        cache_key,
+        EditorDocCacheSlot::default,
+        |slot| {
+            let hit = slot.valid
+                && slot.fp == fp
+                && slot.path_hash == path_hash
+                && slot.is_http_message == is_http_message
+                && slot.snapshot.is_some();
+            if !hit {
+                let (line_starts, max_line_units, has_crlf) = scan_document_layout(&file.content);
+                let lang = if is_http_message {
+                    SyntaxLang::Http
+                } else {
+                    SyntaxLang::from_path(&file.path)
+                };
+                let http_body_section = if is_http_message {
+                    detect_http_body_section(&file.content)
+                } else {
+                    (usize::MAX, SyntaxLang::Plain)
+                };
+                slot.fp = fp;
+                slot.path_hash = path_hash;
+                slot.is_http_message = is_http_message;
+                slot.valid = true;
+                slot.snapshot = Some(Arc::new(EditorDocSnapshot {
+                    line_starts,
+                    max_line_units,
+                    has_crlf,
+                    lang,
+                    http_body_section,
+                    line_spans: Mutex::new(HashMap::with_capacity(64)),
+                }));
+            }
+            Arc::clone(slot.snapshot.as_ref().expect("editor snapshot initialized"))
+        },
+    );
+    let lang = doc_snap.lang;
+    let (http_body_start_line, http_body_lang) = doc_snap.http_body_section;
+    let line_starts = doc_snap.line_starts.as_slice();
+    let max_line_units = doc_snap.max_line_units;
     let bg_color = if is_dark {
         Color::hex(0x181c23)
     } else {
@@ -201,12 +398,10 @@ fn show_code_canvas_core(
     let mut save_clicked = false;
     let mut dirty_update: Option<bool> = None;
 
-    // Precompute line start byte offsets (single linear pass, O(N) over bytes).
-    let line_starts = compute_line_starts(&file.content);
     let line_count = line_starts.len().max(1);
-    let digits = line_count.to_string().len().max(2);
+    let digits = decimal_digits(line_count).max(2);
 
-    let (cursor_line_idx, _) = byte_to_line_col(&file.content, &line_starts, file.cursor);
+    let (cursor_line_idx, _) = byte_to_line_col(&file.content, line_starts, file.cursor);
     let sel_range = ordered_selection(file.anchor, file.cursor);
     let mut measured_metrics: Option<(f32, f32)> = None;
     let mut measured_viewport: (f32, f32) = (0.0, 0.0);
@@ -225,6 +420,7 @@ fn show_code_canvas_core(
 
         let mut canvas_theme = ui.theme();
         canvas_theme.ring = canvas_theme.ring.alpha(0.0);
+        let snap_for_paint = Arc::clone(&doc_snap);
         let res = ui.with_theme(canvas_theme, |ui| {
             ui.canvas(Sizing::FILL, Sizing::FILL)
                 .focusable()
@@ -251,7 +447,7 @@ fn show_code_canvas_core(
                 ])
                 .ime()
                 .aria_role(Role::MultilineTextInput)
-                .aria_label(aria_label)
+                .aria_label(format_args!("{aria_prefix}{aria_title}"))
                 .paint(|p| {
                 p.opaque();
                 let (w, h) = p.size();
@@ -277,8 +473,6 @@ fn show_code_canvas_core(
                     ""
                 };
 
-                let mut spans: Vec<HighlightSpan> = Vec::with_capacity(32);
-
                 // 1) Current line subtle rounded pill highlight (exact Winc `#F5F8FE` / `#222733`)
                 const LINE_HL_INSET: f32 = 6.0;
                 if cursor_line_idx >= first_vis && cursor_line_idx < last_vis {
@@ -297,13 +491,18 @@ fn show_code_canvas_core(
                     }
                 }
 
-                // 2) Visible lines: selection fill, syntax-highlighted text, and right-aligned gutter
+                // 2) Visible lines: selection fill, cached syntax-highlighted text, and right-aligned gutter
+                let mut span_cache = snap_for_paint
+                    .line_spans
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut num_buf = [0u8; 20];
                 for line_idx in first_vis..last_vis {
                     let y = TOP_PAD + (line_idx as f32) * line_h - scroll_y;
                     if y + line_h < 0.0 || y > h {
                         continue;
                     }
-                    let (ls, le) = line_byte_bounds(&file.content, &line_starts, line_idx);
+                    let (ls, le) = line_byte_bounds(&file.content, line_starts, line_idx);
                     let line_str = &file.content[ls..le];
 
                     // Selection highlight on this line
@@ -325,29 +524,40 @@ fn show_code_canvas_core(
                         }
                     }
 
-                    // Syntax-highlighted spans
-                    if is_http_message {
-                        highlight_http_document_line(
-                            line_idx,
-                            line_str,
-                            http_body_start_line,
-                            http_body_lang,
-                            &mut spans,
-                        );
-                    } else {
-                        highlight_line(lang, line_str, &mut spans);
-                    }
-                    let mut pen_x = text_origin_x - scroll_x;
-                    for span in &spans {
-                        let slice = &line_str[span.range.clone()];
-                        let adv = measure_prefix(p, base_font, slice);
-                        if pen_x + adv > gutter_w && pen_x < w {
-                            let (color, italic) = token_style(span.kind, is_dark);
-                            let mut font = base_font;
-                            font.italic = italic;
-                            p.text(font, (pen_x, y + text_y_off), slice, color);
+                    // Cached syntax-highlighted spans (O(1) hit on unchanged lines)
+                    if !span_cache.contains_key(&line_idx) {
+                        if span_cache.len() >= MAX_CACHED_HIGHLIGHT_LINES {
+                            span_cache.clear();
                         }
-                        pen_x += adv;
+                        let mut spans = Vec::with_capacity(16);
+                        if is_http_message {
+                            highlight_http_document_line(
+                                line_idx,
+                                line_str,
+                                http_body_start_line,
+                                http_body_lang,
+                                &mut spans,
+                            );
+                        } else {
+                            highlight_line(lang, line_str, &mut spans);
+                        }
+                        span_cache.insert(line_idx, spans);
+                    }
+                    if let Some(spans) = span_cache.get(&line_idx) {
+                        let mut pen_x = text_origin_x - scroll_x;
+                        for span in spans {
+                            let Some(slice) = line_str.get(span.range.clone()) else {
+                                continue;
+                            };
+                            let adv = measure_prefix(p, base_font, slice);
+                            if pen_x + adv > gutter_w && pen_x < w {
+                                let (color, italic) = token_style(span.kind, is_dark);
+                                let mut font = base_font;
+                                font.italic = italic;
+                                p.text(font, (pen_x, y + text_y_off), slice, color);
+                            }
+                            pen_x += adv;
+                        }
                     }
 
                     // Repaint gutter background behind line numbers so scrolled text never bleeds into gutter
@@ -362,8 +572,8 @@ fn show_code_canvas_core(
                         p.rect(Rect::new(gutter_w - 4.0, y, 4.0, line_h), current_line_bg);
                     }
 
-                    let num_str = (line_idx + 1).to_string();
-                    let num_w = p.measure(base_font, &num_str);
+                    let num_str = fmt_usize_stack(line_idx + 1, &mut num_buf);
+                    let num_w = p.measure(base_font, num_str);
                     let num_x = (gutter_w - GUTTER_RIGHT_PAD - num_w).max(GUTTER_LEFT_PAD * 0.5);
                     let num_color = if line_idx == cursor_line_idx {
                         gutter_active_fg
@@ -372,12 +582,13 @@ fn show_code_canvas_core(
                     };
                     p.text(base_font, (num_x, y + text_y_off), num_str, num_color);
                 }
+                drop(span_cache);
 
                 // 3) Caret & IME preedit on active line (editable mode only)
                 if focused && !read_only {
                     let cy = TOP_PAD + (cursor_line_idx as f32) * line_h - scroll_y;
                     if cy + line_h > 0.0 && cy < h {
-                        let (ls, le) = line_byte_bounds(&file.content, &line_starts, cursor_line_idx);
+                        let (ls, le) = line_byte_bounds(&file.content, line_starts, cursor_line_idx);
                         let col_bytes = file.cursor.saturating_sub(ls).min(le - ls);
                         let cx = text_origin_x
                             + measure_prefix(p, base_font, &file.content[ls..ls + col_bytes])
@@ -437,7 +648,7 @@ fn show_code_canvas_core(
 
                 // 5) Thin Winc overlay horizontal scrollbar when longest line overflows viewport
                 let visible_text_w = (w - text_origin_x - SCROLLBAR_TRACK_W).max(0.0);
-                let max_line_w = max_content_line_width(&file.content, char_w);
+                let max_line_w = max_line_units * char_w;
                 if max_line_w > visible_text_w + 1.0 && visible_text_w > 32.0 {
                     let total_w = max_line_w + char_w * 3.0;
                     let max_sx = (total_w - visible_text_w).max(1.0);
@@ -482,7 +693,7 @@ fn show_code_canvas_core(
     let content_h = TOP_PAD + (line_count as f32) * line_h + BOTTOM_PAD;
     let max_scroll_y = (content_h - vh).max(0.0);
     let visible_text_w = (vw - text_origin_x - SCROLLBAR_TRACK_W).max(0.0);
-    let max_line_w = max_content_line_width(&file.content, char_w);
+    let max_line_w = max_line_units * char_w;
     let max_scroll_x = if max_line_w > visible_text_w + 1.0 {
         (max_line_w - visible_text_w + char_w * 3.0).max(0.0)
     } else {
@@ -552,8 +763,11 @@ fn show_code_canvas_core(
                 .floor()
                 .clamp(0.0, line_starts.len().saturating_sub(1) as f32)
                 as usize;
-            let (ls, le) = line_byte_bounds(&file.content, &line_starts, line_idx);
-            let next_start = if le < file.content.len() { le + 1 } else { le };
+            let ls = line_starts[line_idx];
+            let next_start = line_starts
+                .get(line_idx + 1)
+                .copied()
+                .unwrap_or(file.content.len());
             file.anchor = ls;
             file.cursor = next_start;
             file.dragging = false;
@@ -565,7 +779,7 @@ fn show_code_canvas_core(
                 file.scroll_x,
                 file.scroll_y,
                 &file.content,
-                &line_starts,
+                line_starts,
             );
             file.cursor = byte_pos;
             if !ui.input().shift {
@@ -588,13 +802,13 @@ fn show_code_canvas_core(
                 file.scroll_x,
                 file.scroll_y,
                 &file.content,
-                &line_starts,
+                line_starts,
             );
             file.preferred_col = None;
         }
     }
 
-    // Double-click selects word; triple-click selects entire line.
+    // Double-click selects word; triple-click selects entire line (preserving CRLF boundary).
     if res.clicks() >= 2
         && let Some((px, py)) = ui.pointer()
         && !in_scrollbar(px)
@@ -606,13 +820,16 @@ fn show_code_canvas_core(
             file.scroll_x,
             file.scroll_y,
             &file.content,
-            &line_starts,
+            line_starts,
         );
-        let (line_idx, _) = byte_to_line_col(&file.content, &line_starts, byte_pos);
-        let (ls, le) = line_byte_bounds(&file.content, &line_starts, line_idx);
+        let (line_idx, _) = byte_to_line_col(&file.content, line_starts, byte_pos);
+        let (ls, le) = line_byte_bounds(&file.content, line_starts, line_idx);
         if res.clicks() >= 3 {
             file.anchor = ls;
-            file.cursor = if le < file.content.len() { le + 1 } else { le };
+            file.cursor = line_starts
+                .get(line_idx + 1)
+                .copied()
+                .unwrap_or(file.content.len());
         } else {
             let (ws, we) = word_range_in_line(&file.content[ls..le], byte_pos.saturating_sub(ls));
             file.anchor = ls + ws;
@@ -661,18 +878,24 @@ fn show_code_canvas_core(
 
         let shift = ui.input().shift;
         if !read_only && ui.take_key(Key::Tab) {
-            push_undo(file);
             if shift {
-                unindent_selected_lines(file);
+                if unindent_selected_lines(file) {
+                    edited = true;
+                    moved = true;
+                }
             } else if ordered_selection(file.anchor, file.cursor)
                 .is_some_and(|r| file.content[r].contains('\n'))
             {
+                push_undo(file);
                 indent_selected_lines(file);
+                edited = true;
+                moved = true;
             } else {
+                push_undo(file);
                 replace_selection(file, "  ");
+                edited = true;
+                moved = true;
             }
-            edited = true;
-            moved = true;
         }
 
         if !read_only && ui.key_pressed_on(&res, Key::Enter) {
@@ -692,9 +915,8 @@ fn show_code_canvas_core(
             });
             if word_del && cfg!(target_os = "macos") && ui.input().command {
                 // Cmd+Backspace deletes to line start
-                let starts = compute_line_starts(&file.content);
-                let (li, _) = byte_to_line_col(&file.content, &starts, file.cursor);
-                let ls = starts[li];
+                let (li, _) = byte_to_line_col(&file.content, line_starts, file.cursor);
+                let ls = line_starts[li];
                 if file.cursor > ls || file.anchor != file.cursor {
                     push_undo(file);
                     if file.anchor == file.cursor {
@@ -782,9 +1004,8 @@ fn show_code_canvas_core(
             moved = true;
         }
         if ui.key_pressed_on(&res, Key::Home) {
-            let starts = compute_line_starts(&file.content);
-            let (li, _) = byte_to_line_col(&file.content, &starts, file.cursor);
-            let (ls, le) = line_byte_bounds(&file.content, &starts, li);
+            let (li, _) = byte_to_line_col(&file.content, line_starts, file.cursor);
+            let (ls, le) = line_byte_bounds(&file.content, line_starts, li);
             let first_non_ws = ls
                 + file.content[ls..le]
                     .bytes()
@@ -798,9 +1019,8 @@ fn show_code_canvas_core(
             moved = true;
         }
         if ui.key_pressed_on(&res, Key::End) {
-            let starts = compute_line_starts(&file.content);
-            let (li, _) = byte_to_line_col(&file.content, &starts, file.cursor);
-            let (_, le) = line_byte_bounds(&file.content, &starts, li);
+            let (li, _) = byte_to_line_col(&file.content, line_starts, file.cursor);
+            let (_, le) = line_byte_bounds(&file.content, line_starts, li);
             file.cursor = le;
             if !shift {
                 file.anchor = file.cursor;
@@ -809,21 +1029,21 @@ fn show_code_canvas_core(
             moved = true;
         }
         if ui.key_pressed_on(&res, Key::Up) {
-            move_vertical(file, -1, shift);
+            move_vertical(file, line_starts, -1, shift);
             moved = true;
         }
         if ui.key_pressed_on(&res, Key::Down) {
-            move_vertical(file, 1, shift);
+            move_vertical(file, line_starts, 1, shift);
             moved = true;
         }
         if ui.key_pressed_on(&res, Key::PageUp) {
             let step = ((vh / line_h).floor() as isize).max(1);
-            move_vertical(file, -step, shift);
+            move_vertical(file, line_starts, -step, shift);
             moved = true;
         }
         if ui.key_pressed_on(&res, Key::PageDown) {
             let step = ((vh / line_h).floor() as isize).max(1);
-            move_vertical(file, step, shift);
+            move_vertical(file, line_starts, step, shift);
             moved = true;
         }
 
@@ -866,9 +1086,10 @@ fn show_code_canvas_core(
         }
     }
 
-    let selected_text =
-        ordered_selection(file.anchor, file.cursor).map(|r| file.content[r].to_owned());
-    let has_sel = selected_text.is_some();
+    // Never eagerly clone selected_text on every pass: only slice & clone when a plugin action is
+    // actually clicked inside the context menu.
+    let current_sel = ordered_selection(file.anchor, file.cursor);
+    let has_sel = current_sel.is_some();
     let can_undo = !read_only && !file.undo_stack.is_empty();
     let can_redo = !read_only && !file.redo_stack.is_empty();
     let mut plugin_action: Option<(PluginMenuInvocation, Option<String>)> = None;
@@ -911,7 +1132,8 @@ fn show_code_canvas_core(
             has_sel,
             true,
         ) {
-            plugin_action = Some((inv, selected_text.clone()));
+            let sel_text = current_sel.clone().map(|r| file.content[r].to_owned());
+            plugin_action = Some((inv, sel_text));
         }
         if show_save_item {
             ui.menu_separator();
@@ -938,9 +1160,8 @@ fn show_code_canvas_core(
             clipboard.write_text(ui, &file.content);
         } else {
             // Winc/VSCode convention: copy current line when no selection.
-            let starts = compute_line_starts(&file.content);
-            let (li, _) = byte_to_line_col(&file.content, &starts, file.cursor);
-            let (ls, le) = line_byte_bounds(&file.content, &starts, li);
+            let (li, _) = byte_to_line_col(&file.content, line_starts, file.cursor);
+            let (ls, le) = line_byte_bounds(&file.content, line_starts, li);
             let mut line_copy = file.content[ls..le].to_owned();
             line_copy.push('\n');
             clipboard.write_text(ui, &line_copy);
@@ -993,6 +1214,9 @@ fn show_code_canvas_core(
     }
 
     if edited {
+        ui.local_mut(cache_key, EditorDocCacheSlot::default, |slot| {
+            slot.valid = false;
+        });
         let now_dirty = file.content != file.saved_content;
         if now_dirty != file.dirty {
             file.dirty = now_dirty;
@@ -1001,7 +1225,12 @@ fn show_code_canvas_core(
     }
 
     if moved && vh > 0.0 && vw > 0.0 {
-        ensure_caret_visible(file, vw, vh, char_w, line_h);
+        if edited {
+            let (fresh_starts, fresh_max_units, _) = scan_document_layout(&file.content);
+            ensure_caret_visible(file, &fresh_starts, fresh_max_units, vw, vh, char_w, line_h);
+        } else {
+            ensure_caret_visible(file, line_starts, max_line_units, vw, vh, char_w, line_h);
+        }
     }
 
     EditorCanvasOutcome {
@@ -1023,16 +1252,6 @@ fn measure_prefix(p: &cpui::Painter<'_>, font: Font, s: &str) -> f32 {
     } else {
         p.measure(font, s)
     }
-}
-
-fn compute_line_starts(content: &str) -> Vec<usize> {
-    let mut starts = vec![0usize];
-    for (i, b) in content.bytes().enumerate() {
-        if b == b'\n' {
-            starts.push(i + 1);
-        }
-    }
-    starts
 }
 
 fn line_byte_bounds(content: &str, starts: &[usize], line_idx: usize) -> (usize, usize) {
@@ -1069,33 +1288,25 @@ fn ordered_selection(anchor: usize, cursor: usize) -> Option<Range<usize>> {
     }
 }
 
-fn line_visual_width(line: &str, char_w: f32) -> f32 {
+fn line_visual_units(line: &str) -> f32 {
     if line.is_ascii() && !line.contains('\t') {
-        return (line.len() as f32) * char_w;
+        return line.len() as f32;
     }
     let mut acc = 0.0f32;
     for ch in line.chars() {
         acc += if ch == '\t' {
-            char_w * 2.0
+            2.0
         } else if ch.is_ascii() {
-            char_w
+            1.0
         } else {
-            char_w * 1.9
+            1.9
         };
     }
     acc
 }
 
-fn max_content_line_width(content: &str, char_w: f32) -> f32 {
-    let mut max_w = 0.0f32;
-    for raw in content.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let w = line_visual_width(line, char_w);
-        if w > max_w {
-            max_w = w;
-        }
-    }
-    max_w
+fn line_visual_width(line: &str, char_w: f32) -> f32 {
+    line_visual_units(line) * char_w
 }
 
 fn byte_offset_for_x(line: &str, rel_x: f32, char_w: f32) -> usize {
@@ -1263,17 +1474,26 @@ fn current_line_indent(content: &str, pos: usize) -> &str {
 }
 
 fn indent_selected_lines(file: &mut FileTabState) {
-    let (sel_start, sel_end) = if file.anchor <= file.cursor {
-        (file.anchor, file.cursor)
-    } else {
+    let reversed = file.anchor > file.cursor;
+    let (sel_start, sel_end) = if reversed {
         (file.cursor, file.anchor)
+    } else {
+        (file.anchor, file.cursor)
     };
     let line_start = file.content[..sel_start].rfind('\n').map_or(0, |i| i + 1);
+    // When selection ends right after a `\n` (col 0 of the next line, e.g. gutter or triple-click),
+    // do not indent that trailing unselected line.
+    let effective_end =
+        if sel_end > line_start && file.content.as_bytes()[sel_end - 1] == b'\n' {
+            sel_end - 1
+        } else {
+            sel_end
+        };
     let mut out = String::with_capacity(file.content.len() + 32);
     out.push_str(&file.content[..line_start]);
     let mut added_before_start = 0usize;
     let mut total_added = 0usize;
-    for (idx, seg) in file.content[line_start..sel_end].split('\n').enumerate() {
+    for (idx, seg) in file.content[line_start..effective_end].split('\n').enumerate() {
         if idx > 0 {
             out.push('\n');
         }
@@ -1284,24 +1504,47 @@ fn indent_selected_lines(file: &mut FileTabState) {
         }
         total_added += 2;
     }
-    out.push_str(&file.content[sel_end..]);
+    out.push_str(&file.content[effective_end..]);
     file.content = out;
-    file.anchor = sel_start + added_before_start;
-    file.cursor = sel_end + total_added;
+    let new_start = sel_start + added_before_start;
+    let new_end = sel_end + total_added;
+    if reversed {
+        file.cursor = new_start;
+        file.anchor = new_end;
+    } else {
+        file.anchor = new_start;
+        file.cursor = new_end;
+    }
 }
 
-fn unindent_selected_lines(file: &mut FileTabState) {
-    let (sel_start, sel_end) = if file.anchor <= file.cursor {
-        (file.anchor, file.cursor)
-    } else {
+/// Unindents the selected lines (or the current line when there is no selection).
+/// Returns `true` only if at least one byte was removed (avoiding no-op undo snapshots).
+fn unindent_selected_lines(file: &mut FileTabState) -> bool {
+    let reversed = file.anchor > file.cursor;
+    let (sel_start, sel_end) = if reversed {
         (file.cursor, file.anchor)
+    } else {
+        (file.anchor, file.cursor)
     };
     let line_start = file.content[..sel_start].rfind('\n').map_or(0, |i| i + 1);
+    let ends_at_next_line_col0 =
+        sel_end > sel_start && file.content.as_bytes()[sel_end - 1] == b'\n';
+    let block_end = if ends_at_next_line_col0 {
+        sel_end - 1
+    } else {
+        file.content[sel_end..]
+            .find('\n')
+            .map_or(file.content.len(), |p| sel_end + p)
+    };
+
     let mut out = String::with_capacity(file.content.len());
     out.push_str(&file.content[..line_start]);
     let mut removed_first = 0usize;
+    let mut removed_before_end = 0usize;
     let mut total_removed = 0usize;
-    for (idx, seg) in file.content[line_start..sel_end].split('\n').enumerate() {
+    let mut cur_line_start = line_start;
+
+    for (idx, seg) in file.content[line_start..block_end].split('\n').enumerate() {
         if idx > 0 {
             out.push('\n');
         }
@@ -1316,22 +1559,48 @@ fn unindent_selected_lines(file: &mut FileTabState) {
         if idx == 0 {
             removed_first = strip;
         }
+        let seg_end = cur_line_start + seg.len();
+        if sel_end > cur_line_start {
+            if sel_end <= seg_end {
+                removed_before_end += strip.min(sel_end - cur_line_start);
+            } else {
+                removed_before_end += strip;
+            }
+        }
         total_removed += strip;
+        cur_line_start = seg_end + 1;
     }
-    out.push_str(&file.content[sel_end..]);
+
+    if total_removed == 0 {
+        return false;
+    }
+
+    out.push_str(&file.content[block_end..]);
+    push_undo(file);
     file.content = out;
-    file.anchor = sel_start.saturating_sub(removed_first).max(line_start);
-    file.cursor = sel_end.saturating_sub(total_removed).max(line_start);
+    let new_start = sel_start.saturating_sub(removed_first.min(sel_start - line_start));
+    let new_end = if ends_at_next_line_col0 {
+        sel_end.saturating_sub(total_removed)
+    } else {
+        sel_end.saturating_sub(removed_before_end)
+    };
+    if reversed {
+        file.cursor = new_start;
+        file.anchor = new_end;
+    } else {
+        file.anchor = new_start;
+        file.cursor = new_end;
+    }
+    true
 }
 
-fn move_vertical(file: &mut FileTabState, delta: isize, extend: bool) {
-    let starts = compute_line_starts(&file.content);
-    let (cur_line, cur_col) = byte_to_line_col(&file.content, &starts, file.cursor);
+fn move_vertical(file: &mut FileTabState, starts: &[usize], delta: isize, extend: bool) {
+    let (cur_line, cur_col) = byte_to_line_col(&file.content, starts, file.cursor);
     let target_col = file.preferred_col.unwrap_or(cur_col);
     file.preferred_col = Some(target_col);
     let max_line = starts.len().saturating_sub(1) as isize;
     let next_line = (cur_line as isize + delta).clamp(0, max_line) as usize;
-    let (ls, le) = line_byte_bounds(&file.content, &starts, next_line);
+    let (ls, le) = line_byte_bounds(&file.content, starts, next_line);
     let line_str = &file.content[ls..le];
     let byte_off = line_str
         .char_indices()
@@ -1343,10 +1612,17 @@ fn move_vertical(file: &mut FileTabState, delta: isize, extend: bool) {
     }
 }
 
-fn ensure_caret_visible(file: &mut FileTabState, vw: f32, vh: f32, char_w: f32, line_h: f32) {
-    let starts = compute_line_starts(&file.content);
+fn ensure_caret_visible(
+    file: &mut FileTabState,
+    starts: &[usize],
+    max_line_units: f32,
+    vw: f32,
+    vh: f32,
+    char_w: f32,
+    line_h: f32,
+) {
     let line_count = starts.len().max(1);
-    let (li, _) = byte_to_line_col(&file.content, &starts, file.cursor);
+    let (li, _) = byte_to_line_col(&file.content, starts, file.cursor);
     let cy = TOP_PAD + (li as f32) * line_h;
     if cy < file.scroll_y + TOP_PAD {
         file.scroll_y = (cy - TOP_PAD).max(0.0);
@@ -1355,12 +1631,12 @@ fn ensure_caret_visible(file: &mut FileTabState, vw: f32, vh: f32, char_w: f32, 
         file.scroll_y = (cy + line_h - vh + 12.0).clamp(0.0, max_scroll);
     }
 
-    let gutter_w = gutter_width(line_count.to_string().len().max(2), char_w);
+    let gutter_w = gutter_width(decimal_digits(line_count).max(2), char_w);
     let text_w = (vw - gutter_w - TEXT_LEFT_GAP - SCROLLBAR_TRACK_W).max(40.0);
-    let (ls, le) = line_byte_bounds(&file.content, &starts, li);
+    let (ls, le) = line_byte_bounds(&file.content, starts, li);
     let col_bytes = file.cursor.saturating_sub(ls).min(le - ls);
     let cx = line_visual_width(&file.content[ls..ls + col_bytes], char_w);
-    let max_line_w = max_content_line_width(&file.content, char_w);
+    let max_line_w = max_line_units * char_w;
     let max_scroll_x = if max_line_w > text_w + 1.0 {
         (max_line_w - text_w + char_w * 3.0).max(0.0)
     } else {

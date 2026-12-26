@@ -81,8 +81,7 @@ impl NativePreviewWebViewHost {
             };
             if obscured
                 || self.init_failed
-                || slot.rect.w < 20.0
-                || slot.rect.h < 20.0
+                || !(slot.rect.w >= 20.0 && slot.rect.h >= 20.0)
                 || ui.window_handle().is_err()
             {
                 self.hide();
@@ -303,6 +302,7 @@ fn strip_script_blocks(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let hay = src.as_bytes();
     let mut i = 0;
+    let mut copy_start = 0;
     while i < hay.len() {
         if i + 7 <= hay.len()
             && hay[i] == b'<'
@@ -312,6 +312,9 @@ fn strip_script_blocks(src: &str) -> String {
                 || hay[i + 7] == b'>'
                 || hay[i + 7] == b'/')
         {
+            if copy_start < i {
+                out.push_str(&src[copy_start..i]);
+            }
             // Advance past closing `</script>`
             let mut j = i + 7;
             let mut found_end = hay.len();
@@ -319,6 +322,7 @@ fn strip_script_blocks(src: &str) -> String {
                 if hay[j] == b'<'
                     && hay[j + 1] == b'/'
                     && hay[j + 2..j + 8].eq_ignore_ascii_case(b"script")
+                    && (hay[j + 8].is_ascii_whitespace() || hay[j + 8] == b'>')
                 {
                     let mut k = j + 8;
                     while k < hay.len() && hay[k] != b'>' {
@@ -330,11 +334,13 @@ fn strip_script_blocks(src: &str) -> String {
                 j += 1;
             }
             i = found_end;
+            copy_start = i;
             continue;
         }
-        let ch = src[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        i += 1;
+    }
+    if copy_start < src.len() {
+        out.push_str(&src[copy_start..]);
     }
     out
 }
