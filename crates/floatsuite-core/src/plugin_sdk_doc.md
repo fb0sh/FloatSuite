@@ -1,60 +1,136 @@
 <!-- FloatSuite 内置维护文档：每次启动时自动与当前版本同步至 ~/.floatsuite/docs/PLUGIN_SDK.md -->
 
-# FloatSuite 插件开发手册（Plugin SDK）
+# FloatSuite 插件开发手册（Plugin SDK v2）
 
 > 适用对象：人类开发者与 AI 编程助手（内置 AI / Claude Code / Cursor / Codex / Antigravity 等）。  
-> 命名空间：`globalThis.floatsuite`（以及全局 `fetch()` 兼容层；短期兼容别名 `globalThis.fs` 指向同一对象，新插件请统一使用 `floatsuite.*`）。
+> 命名空间：`globalThis.floatsuite`（以及全局 `fetch()` 与完整 `async`/`await` 支持；兼容别名 `globalThis.fs` 指向同一对象，新插件请统一使用 `floatsuite.*`）。
 
 ---
 
-## 1. 目录包结构与启用规则
+## 1. HTTP v2 黄金路径（先看这里）
 
-FloatSuite **仅支持 `.plugin/` 目录包格式**（不支持旧的单文件 `.plugin` 或独立 `.js`）：
+**所有 HTTP / HTTPS 主动探测请统一使用 `floatsuite.http.*` 或 `fetch()`**（支持自动 Cookie Jar、超时/空闲读取保护、不抛错 `try*`、一键重放、并发批处理、以及显式代理控制）。
+
+> ⚠️ **何时才需要 `floatsuite.net.tcpSend` / `tlsSend`？**  
+> **仅用于非 HTTP 原始协议**（如 Redis / MySQL / SSH / SMTP / 自定义二进制 TCP 协议）。请**永远不要**为了绕过 HTTP 超时而手拼 `tcpSend` 发 HTTP——SDK v2 的 `floatsuite.http.*` 已内置空闲读截断（`readIdleTimeoutMs` 默认 `2000ms`）、`Connection: close` 自动注入、宽容畸形响应头解析以及 `proxy: "direct"` 直连绕过。
+
+### 1.1 最推荐的 5 种 HTTP 写法
+
+```js
+// 1) 不抛错请求（推荐用于扫描与探测：失败时返回 { ok: false, status: 0, error }）
+const res = floatsuite.http.tryGet("https://target.local/admin", {
+  params: { page: 1, debug: true },
+  cookies: { role: "guest" },
+  auth: { bearer: "eyJ..." },       // 或 { username: "admin", password: "123" }
+  proxy: "direct",                  // 强制直连，绕过 proxy.toml 上游代理
+  timeoutMs: 8000,
+  retries: 1,
+});
+if (res.ok) {
+  const ct = res.contentType;       // "application/json"
+  const server = res.header("server");
+  const data = res.json(null);      // 解析失败返回 fallback null，不抛异常
+  const title = res.title;          // 自动提取 HTML <title>
+}
+
+// 2) 带自动 Cookie Jar 的会话客户端（登录 -> 302 Set-Cookie -> 后续请求自动带 Cookie）
+const api = floatsuite.http.client({
+  baseUrl: "https://target.local",
+  headers: { "X-Scanner": "1" },
+  proxy: "direct",
+  timeoutMs: 8000,
+  followRedirects: true,
+  retries: 1,
+});
+api.tryPost("/login", { user: "admin", pass: "secret" }); // 自动捕获 Set-Cookie
+const me = api.tryGet("/api/me");                         // 自动携带 Cookie
+api.jar.set("theme", "dark");                             // 手动读写 Cookie Jar
+
+// 3) 一行重放并篡改抓包请求（支持 hook req / history.get(id) / historyId / 原始报文）
+const replayed = floatsuite.http.replay(req, {
+  headers: { Authorization: "Bearer new-token", "X-Remove": null },
+  params: { id: 42 },
+  throwOnError: false,
+});
+
+// 4) 原生 Tokio 高并发批处理 + 共享 defaults + 自动上报 task 进度
+const results = floatsuite.http.batch(["/admin", "/robots.txt", "/.env"], {
+  concurrency: 16,
+  defaults: { baseUrl: "https://target.local", proxy: "direct", timeoutMs: 5000 },
+  task, // 自动调用 task.progress(done, total)
+  onProgress(done, total, item) { /* 可选进度回调 */ },
+  stopOnMatch: { status: 200, bodyIncludes: "DB_PASSWORD" },
+});
+
+// 5) 标准 async/await + fetch()（onTask / onEvent / onAction 均完整支持 Promise 排空）
+export async function onTask(name, payload, task) {
+  const r = await fetch(`https://${payload.host}/api/status`, { proxy: "direct" });
+  const data = await r.json();
+  return { status: r.status, data };
+}
+```
+
+### 1.2 `proxy` 路由语义（重要）
+
+| `proxy` 取值 | 行为 |
+| --- | --- |
+| `undefined` / `"upstream"`（默认） | 遵循全局 `~/.floatsuite/config/proxy.toml` 的 `upstream_proxies` 与 `host_overrides` 规则 |
+| `"direct"` / `false` | **强制直连**，绕过全局 `upstream_proxies`（仍默认保留 `host_overrides`，除非传 `bypassHostOverrides: true`） |
+| `"self"` / `true` | 走 FloatSuite 本机代理（自动归一化 `0.0.0.0`→`127.0.0.1`、`[::]`→`[::1]`，附加内部标头防拦截死锁） |
+| `"http://[user:pass@]host:port"` | 走指定外部 HTTP 代理（支持 Basic 认证；明文 HTTP 走绝对 URI 转发，HTTPS 走 `CONNECT`） |
+| `"socks5://[user:pass@]host:port"` | 走指定外部 SOCKS5 代理（支持 RFC 1929 用户名/密码认证） |
+
+### 1.3 错误处理与时间预算
+
+- **抛错 vs 不抛错**：
+  - `http.request` / `get` / `post` / `put` / `patch` / `delete` / `head` / `options` / `raw` 默认 `throwOnError: true`（保持向后兼容，传输/超时错误抛异常）。
+  - 传入 `{ throwOnError: false }` 或直接使用 `http.tryRequest` / `tryGet` / `tryPost` / `tryPut` / `tryPatch` / `tryDelete` / `tryHead` / `tryOptions` / `tryRaw`（以及 `batch`）永远返回 `{ ok: false, status: 0, error: "...", ... }` 而**不抛异常**。
+- **钩子时间预算**：
+  - `onRequest` / `onResponse` 仅有 **`200 ms`** 预算——请勿在代理热路径直接发慢网络包，改用 `floatsuite.task.spawn(...)`。
+  - `onAction` / `onEvent` 有 **`30 s`** 预算；`onTask` 默认 **`10 min`**（上限 `30 min`）。超时错误信息会明确区分「钩子预算耗尽」与「网络超时」。
+- **空闲读截断（`readIdleTimeoutMs`）**：默认 `2000 ms`。当服务端不返回 `Content-Length` 且忽略 `Connection: close` 保持连接时，收到响应头/部分体后等待 `readIdleTimeoutMs` 即返回已收到的完整响应（`truncated: true`），不再苦等 `timeoutMs` 后丢弃数据。
+
+---
+
+## 2. 目录包结构与启用规则
+
+FloatSuite **仅支持 `.plugin/` 目录包格式**：
 
 ```text
 <workspace>/.floatsuite/plugins/
 └── my-scanner.plugin/
     ├── index.js          # 入口文件（标准 JavaScript ESM，禁止 import / require）
-    ├── rules.json        # 可选：任意内置资源，通过 floatsuite.bundle.readJson("rules.json") 读取
+    ├── rules.json        # 可选：内置资源，通过 floatsuite.bundle.readJson("rules.json") 读取
     └── dicts/
         └── keys.txt      # 可选：子目录字典，通过 floatsuite.bundle.readText("dicts/keys.txt") 读取
 ```
 
-- **热重载与渲染**：单击侧栏 `.plugin/` 目录直接打开插件渲染页；点击目录左侧小箭头展开后编辑 `index.js` 或资源文件，保存即自动热重载。
-- **工作区信任（Workspace Trust）**：工作区必须先由用户手动信任才会加载和执行任何插件。
-- **全局插件库（`~/.floatsuite/plugins/`）**：仅作为全局插件仓库，**不会**自动在项目工作区继承生效；需在已信任工作区中手动「在当前工作区启用」，通过软链接挂入 `<workspace>/.floatsuite/plugins/` 后才生效。
-- **项目级数据隔离**：所有插件存储（`floatsuite.state` / `floatsuite.records` / `floatsuite.db`）严格落在当前工作区 `<workspace>/.floatsuite/data.db`（无全局插件数据库），单击侧栏 `data.db` 可在内置只读 SQLite 预览器中直接查看。
+- **热重载与渲染**：单击侧栏 `.plugin/` 目录直接打开插件渲染页；展开后编辑 `index.js` 或资源文件，保存自动热重载。
+- **工作区信任**：工作区须由用户手动信任才会加载和执行插件。
+- **全局插件库（`~/.floatsuite/plugins/`）**：不会自动继承，需在已信任工作区中手动「在当前工作区启用」（软链接到 `<workspace>/.floatsuite/plugins/`）。
+- **项目级数据隔离**：`floatsuite.state` / `records` / `db` 均落在 `<workspace>/.floatsuite/data.db`。
 
 ---
 
-## 2. 快速上手：最小完整插件骨架
+## 3. 快速上手：SDK v2 推荐完整骨架
 
 ```js
-// 保存到 <workspace>/.floatsuite/plugins/hello-probe.plugin/index.js
+// <workspace>/.floatsuite/plugins/hello-v2.plugin/index.js
+const ui = floatsuite.ui;
 
 export const manifest = {
-  id: "hello-probe",
-  name: "示例探测插件",
-  version: "0.1.0",
-  description: "演示被动流量捕获、后台主动探测、自定义数据表、右键菜单与声明式页面",
-  priority: 100,
-  scopes: ["*"], // 留空 [] 表示不拦截代理流量
-  methods: ["GET", "POST"],
-  contentTypes: ["text/", "application/json"],
-  maxBodyBytes: 1048576,
+  id: "hello-v2",
+  name: "SDK v2 示例探测插件",
+  version: "0.2.0",
+  description: "演示 http.client、db.table、async onTask、ui.* DSL、taskList 与确认按钮",
+  scopes: ["*"],
   actions: [
-    {
-      id: "probe_now",
-      title: "发起后台探测",
-      group: ["探测"],
-      order: 10,
-      targets: ["history", "proxy", "repeater"],
-    },
+    { id: "probe_now", title: "后台探测目标", group: ["探测"], targets: ["history", "proxy", "repeater"] },
   ],
 };
 
-function ensureTable() {
-  const { table } = floatsuite.db.registerPluginTable("hits", {
+function hitsTable() {
+  return floatsuite.db.table("hits", {
     columns: {
       host: "TEXT PRIMARY KEY",
       status: "INTEGER NOT NULL",
@@ -63,12 +139,10 @@ function ensureTable() {
     },
     indexes: ["updated_at"],
   });
-  return table;
 }
 
 export function onResponse(req, res) {
   if (res.status !== 200) return;
-  // 热路径 200ms 限制：主动发包请直接丢给后台任务池（按 host 去重）
   floatsuite.task.spawn(
     "probe_host",
     { scheme: req.scheme, host: req.host, port: req.port },
@@ -76,27 +150,25 @@ export function onResponse(req, res) {
   );
 }
 
-export function onTask(name, payload, task) {
+export async function onTask(name, payload, task) {
   if (name !== "probe_host") return;
-  const url = `${payload.scheme}://${payload.host}:${payload.port}/robots.txt`;
-  task.progress(1, 2, `请求 ${url}`);
-  const resp = floatsuite.http.get(url, { timeoutMs: 5000, recordToHistory: false });
+  const api = floatsuite.http.client({
+    baseUrl: `${payload.scheme}://${payload.host}:${payload.port}`,
+    proxy: "direct",
+    timeoutMs: 5000,
+    retries: 1,
+  });
+  task.progress(1, 2, `探测 ${payload.host}`);
+  const resp = api.tryGet("/robots.txt");
   if (task.isCancelled()) return;
 
-  const table = ensureTable();
-  floatsuite.db.exec(
-    `INSERT OR REPLACE INTO ${table} (host, status, title, updated_at) VALUES (?, ?, ?, ?)`,
-    [payload.host, resp.status || 0, (resp.body || "").slice(0, 80), Date.now()]
-  );
+  hitsTable().upsert({
+    host: payload.host,
+    status: resp.status,
+    title: resp.title || resp.text().slice(0, 60),
+    updated_at: Date.now(),
+  });
   task.progress(2, 2, `完成 HTTP ${resp.status}`);
-  if (resp.status === 200) {
-    floatsuite.notice.push({
-      key: `hit:${payload.host}`,
-      title: "发现 robots.txt",
-      message: `${payload.host} 返回 200 (${resp.body.length} B)`,
-      tone: "success",
-    });
-  }
   return { status: resp.status };
 }
 
@@ -108,216 +180,98 @@ export function onAction(actionId, ctx) {
       { scheme: r.scheme, host: r.host, port: r.port },
       { title: `探测 ${r.host}`, dedupeKey: `probe:${r.host}` }
     );
-    return { notify: `已派发后台探测：${r.host}` };
+    ctx.notify(`已派发后台探测：${r.host}`, "info");
   }
 }
 
 export function render(ctx) {
-  const table = ensureTable();
-  const rows = floatsuite.db.query(
-    `SELECT host, status, title, updated_at FROM ${table} ORDER BY updated_at DESC LIMIT 100`
-  );
-  return {
+  const rows = hitsTable().find({ orderBy: "updated_at DESC", limit: 100 });
+  return ui.page({
     title: manifest.name,
     subtitle: manifest.description,
     layout: "full",
     body: [
-      {
-        type: "row",
-        justify: "between",
-        children: [
-          { type: "stat", label: "已探测主机", value: String(rows.length), tone: "accent" },
-          { type: "button", id: "clear_all", label: "清空记录", variant: "outline" },
-        ],
-      },
-      {
-        type: "table",
-        id: "hits_table",
-        columns: [
+      ui.row([
+        ui.stat("已探测主机", rows.length, { tone: "accent" }),
+        ui.button("clear_all", "清空记录", { variant: "danger", confirm: "确定清空全部探测记录吗？" }),
+      ], { justify: "between" }),
+      ui.taskList({ title: "后台探测任务" }),
+      ui.table(
+        [
           { key: "host", title: "Host", width: 220, mono: true },
           { key: "status", title: "Status", width: 80, mono: true },
-          { key: "title", title: "摘要", mono: true },
+          { key: "title", title: "标题 / 摘要", mono: true },
         ],
-        rows: rows.map((r) => ({
-          id: String(r.host),
-          cells: {
-            host: String(r.host),
-            status: String(r.status),
-            title: String(r.title || ""),
-          },
-          context: { host: String(r.host), url: `https://${r.host}/robots.txt` },
+        rows.map((r) => ({
+          id: r.host,
+          cells: { host: r.host, status: r.status, title: r.title || "" }, // 数字/布尔自动转字符串
+          actions: [
+            { id: "open_rep", label: "Repeater", payload: { host: r.host } },
+            { id: "del_row", label: "删除", variant: "danger", confirm: `删除 ${r.host}？`, payload: { host: r.host } },
+          ],
+          context: ui.requestContext({ scheme: "https", host: r.host, port: 443, path: "/robots.txt" }),
         })),
-        emptyText: "暂无命中记录",
-      },
+        { id: "hits_table", emptyText: "暂无命中记录" }
+      ),
     ],
-  };
+  });
 }
 
-export function onEvent(eventId) {
+export function onEvent(eventId, payload, ctx) {
   if (eventId === "clear_all") {
-    const table = ensureTable();
-    floatsuite.db.exec(`DELETE FROM ${table}`);
-    return { notify: "已清空探测记录" };
+    hitsTable().clear();
+    ctx.notify("已清空全部记录", "success");
+  } else if (eventId === "del_row" && payload?.host) {
+    hitsTable().delete({ host: payload.host });
+  } else if (eventId === "open_rep" && payload?.host) {
+    floatsuite.repeater.open({ url: `https://${payload.host}/robots.txt` });
   }
 }
 ```
 
 ---
 
-## 3. 运行环境与三池资源上限
-
-内嵌 **QuickJS-NG** 引擎，面向本机安全调试完全放开网络、命令与文件能力，**禁止 `import` / `require`**，所有原生能力均通过 `globalThis.floatsuite` 调用。
+## 4. 运行环境与三池资源上限
 
 | 执行池 | 覆盖钩子 | 默认/最大超时 | 说明与限制 |
 | --- | --- | --- | --- |
-| **Fast 池**（2..6 线程） | `onRequest` / `onResponse` | `200 ms` | 代理热路径；需要主动探测请用 `floatsuite.task.spawn` 派发后台任务 |
-| **Fast 池** | `render(ctx)` | `500 ms` | **纯视图计算**：禁止网络发包、`exec`/`shell`/`sleep`、写文件及 `notify`/`repeater.open`/`terminal.run` 等副作用 |
-| **Interactive 池**（2 线程） | `onEvent` / `onAction` | `30 s` | 支持直接同步调用 `floatsuite.http.*` / `floatsuite.exec(...)` |
-| **Background Task 池**（4 线程） | `onTask(name, payload, task)` | 默认 `10 min`，上限 `30 min` | 单插件最多 8 个在途任务，全局上限 64；停用/重载/切换工作区自动取消 |
+| **Fast 池**（2..6 线程） | `onRequest` / `onResponse` | `200 ms` | 代理热路径；需要主动探测请用 `floatsuite.task.spawn` |
+| **Fast 池** | `render(ctx)` | `500 ms` | **纯视图计算**：禁止网络发包、`exec`/`shell`/`sleep`、写文件及工作台副作用 |
+| **Interactive 池**（2 线程） | `onEvent` / `onAction` | `30 s` | 支持同步/`async` 发包、轻量外部命令与工作台交互 |
+| **Background Task 池**（4 线程） | `onTask(name, payload, task)` | 默认 `10 min`，上限 `30 min` | 单插件上限 8 个在途任务，全局上限 64；停用/重载/切换工作区自动取消 |
 
-其他关键上限：
-- 单 VM 内存：`128 MiB`（栈 `1 MiB`）
-- `floatsuite.state` / `floatsuite.bundle` 单插件/单文件：`16 MiB`
-- `floatsuite.file` 单文件：`64 MiB`；压缩解压上限：`32 MiB`
-- `floatsuite.records`：单条 `256 KiB`，单插件最多 `50,000` 条（自动淘汰最旧）
-- `floatsuite.db`：单插件最多 `32` 张表，单次查询上限 `20,000` 行 / `5 s`
+其他硬上限：单 VM 内存 `128 MiB`（栈 `1 MiB`）；`state` / `bundle` `16 MiB`；`file` 单文件 `64 MiB`；`records` `50,000` 条；`db` 单插件 `32` 张表、单次查询 `20,000` 行 / `5 s`。
 
 ---
 
-## 4. `export const manifest` 规范
+## 5. `manifest` 与导出钩子
 
-```js
-export const manifest = {
-  id: "my-plugin",              // 必填，字母/数字/-/_，作为 state/records/db 命名空间
-  name: "显示名称",
-  version: "1.0.0",
-  description: "简短描述",
-  priority: 100,                // 默认 100，越小越先执行
-  scopes: [],                   // 代理匹配范围：[] 不拦截；"*" 全部；"api.example.com"；"*.example.com"；"host:8443/v1/*"
-  methods: [],                  // 如 ["POST", "PUT"]；留空或 ["*"] 表示全部方法
-  contentTypes: [],             // 如 ["application/json", "text/"]；留空或 ["*"] 表示不限
-  maxBodyBytes: 1048576,        // 单报文检查上限（默认 1 MiB，硬上限 10 MiB）
-  actions: [                    // 可选：右键菜单注册
-    {
-      id: "action_id",
-      title: "菜单显示名称",
-      targets: ["history", "proxy", "repeater"], // 或对象 { target, group?, placement?, title?, order? }
-      group: ["一级分组", "二级分组"],            // 字符串或最多 3 级数组
-      placement: "auto",                         // "auto" | "plugin_root" | "top"（单插件顶层槽位上限 2）
-      order: 100,
-      danger: false,
-      separatorBefore: false,
-      requiresSelection: false,                  // 为 true 时无选区置灰（列表/目录自动隐藏）
-    },
-  ],
-};
-```
+### 5.1 `export const manifest`
+字段：`id`（必填）、`name`、`version`、`description`、`priority`（默认 `100`）、`scopes`（`[]` 不拦截，`"*"` 全部，`"*.example.com"`，`"host:8443/v1/*"`）、`methods`、`contentTypes`、`maxBodyBytes`（默认 `1 MiB`，上限 `10 MiB`）、`actions`（10 处右键目标：`"history"`, `"history.request"`, `"history.response"`, `"proxy"`, `"proxy.request"`, `"repeater"`, `"repeater.response"`, `"file"`, `"folder"`, `"editor"`）。
 
-可用的右键 `targets`（共 10 种）：
-`"history"` · `"history.request"` · `"history.response"` · `"proxy"`（同时覆盖拦截行与请求编辑区）· `"proxy.request"` · `"repeater"`（别名 `"repeater.request"`）· `"repeater.response"` · `"file"` · `"folder"` · `"editor"`
+### 5.2 Hook 对象便捷方法（SDK v2）
+- **`req`**（`onRequest` / `onResponse` / `onAction`）：
+  - 原有属性：`scheme`, `host`, `port`, `method`, `path`, `query`, `target`, `url`, `bodyLen`, `headers`, `getHeader(name)`, 懒加载 `body` / `bodyBytes`
+  - **v2 便捷方法**：`req.header(name)`（大小写不敏感，返回 `string | null`）、`req.headersAll(name)`、`req.json(fallback?)`、`req.params`（解析后的 query 对象）、`req.cookies`（解析后的 Cookie 对象）、`req.replay(overrides?)`、`req.openInRepeater(overrides?)`、`req.toCurl()`
+- **`res`**（`onResponse` / `onAction`）：
+  - 原有属性：`status`, `reason`, `bodyLen`, `headers`, `getHeader(name)`, 自动解压懒加载 `body` / `bodyBytes`
+  - **v2 便捷方法**：`res.header(name)`、`res.headersAll(name)`、`res.json(fallback?)`、`res.cookies`、`res.setCookies`
+- **`ctx`**（`onAction` / `onEvent`）：
+  - **v2 便捷方法**：`ctx.notify(msg, tone?)`、`ctx.copy(text)`、`ctx.setBadge(val, tone?)`、`ctx.openRepeater(overrides?)`、`ctx.sendToTerminal(cmd, opts?)`
+- **`async` 钩子支持**：`onAction` / `onEvent` / `onTask`（及短耗时 `onRequest` / `onResponse`）均支持 `export async function ...` 与 `await fetch(...)`；QuickJS 会自动排空微任务队列并解包最终返回值。
 
----
+### 5.3 声明式页面与 `floatsuite.ui.*` DSL
 
-## 5. 导出钩子（按需导出）
+`render(ctx)` 返回 `{ title?, subtitle?, layout?: "centered"|"full", padding?, body: [Node...] }`（上限 `1000` 节点 / `12` 层深度 / 单表 `200` 行）。
 
-### 5.1 `export function onRequest(req)`
-- **入参 `req`**：`{ scheme, host, port, method, path, query, target, url, bodyLen, headers, getHeader(name), body, bodyBytes }`
-  - `body`（UTF-8 字符串）与 `bodyBytes`（`Uint8Array`）均为懒加载 getter/setter，不读取即零拷贝。
-  - 同名多值 Header 在 `headers` 中为 `string[]`，`getHeader(name)` 大小写不敏感。
-- **返回值**：
-  - `undefined`：放行
-  - `{ drop: true }`：丢弃该请求
-  - Patch 对象 `{ method?, path?, query?, headers?: { "X-Add": "1", "X-Remove": null }, body?, bodyBytes?, autoContentLength? }`（`autoContentLength` 默认 `true`），或直接原地修改 `req` 并 `return req`。
-
-### 5.2 `export function onResponse(req, res)`
-- **入参 `res`**：`{ status, reason, bodyLen, headers, getHeader(name), body, bodyBytes }`（读取 `body` / `bodyBytes` 自动解压 gzip / deflate / brotli）。
-- **返回值**：`{ status?, reason?, headers?, body?, bodyBytes?, autoContentLength?, tags?: string[], tag?: string, note?: string }`。
-
-### 5.3 `export function onAction(actionId, ctx)`
-- **入参 `ctx`**：`{ target, request?, response?, file?: { path, relativePath, name, content, bytes }, folder?: { path, relativePath, name }, selection: string | null }`。
-- **返回值（`ActionEffects`）**：
-  - `notify?: string` 或 `notice?: { key?, title?, message, tone?, sticky?, durationMs?, actions? }`
-  - `copy?: string`
-  - `replaceRepeater?: { scheme?, host?, port?, method?, path?, query?, headers?, body?, bodyBytes?, autoContentLength? }`
-  - `replaceProxy?: { ... }`
-  - `openRepeater?: { scheme?, host?, port?, method?, path?, query?, headers?, body?, bodyBytes?, name? }`（缺省字段自动继承 `ctx.request`）
-  - `saveFile?: { relativePath, content?, bytes?, overwrite?, open? }`（严格限当前工作区根目录内，禁止 `..` 与 `.floatsuite/`）
-  - `sendToAi?: { prompt?, context?, contextLabel?, autoSend? }`
-  - `sendToTerminal?: { command, run?, newTab? }`
-  - `openHistory?: { search?, method?, statusClass? }`
-  - `openFile?: { relativePath }`
-  - `openDatabase?: { table? }`
-  - `openPlugin?: { pluginId, eventId?, payload? }`
-
-### 5.4 `export function render(ctx)`（声明式页面，上限 1000 节点 / 12 层深度 / 单表 200 行）
-- **入参 `ctx`**：
-  ```js
-  {
-    workspace: { name } | null,
-    plugin: { id, name, version, description, enabled, hits, avgUs, lastError },
-    values: { /* 页面各交互控件当前值 */ },
-    logs: [{ timestampMs, level, message }],
-    tasks: [{ id, name, title, status, progress, total, message, createdAtMs, startedAtMs, finishedAtMs, error, result }],
-  }
-  ```
-- **返回页面对象**：`{ title?, subtitle?, layout?: "centered" | "full", padding?, body: [Node...] }`
-  - `layout: "centered"`（默认，980px 居中）｜ `"full"`（铺满整个标签页，适合分栏、主从表与报文检视）。
-- **布局节点**：
-  - `column`：`{ type: "column", gap?, children }`
-  - `row`：`{ type: "row", gap?, justify?: "start"|"between"|"end", children }`
-  - `grid`：`{ type: "grid", cols: 1..4, gap?, children }`
-  - `split`：`{ type: "split", id?, direction?: "horizontal"|"vertical", size?, min?, max?, first: [Node], second: [Node] }`（可拖拽分隔条）
-  - `tabs`：`{ type: "tabs", id, active?, event?, items: [{ id, label, badge?, children }] }`
-  - `scroll`：`{ type: "scroll", height?, children }`
-  - `box`：`{ type: "box", id?, direction?: "column"|"row", gap?, padding?, bordered?, surface?, fill?, minHeight?, maxHeight?, children, contextMenu?, context? }`
-  - `collapse`：`{ type: "collapse", id, title, subtitle?, defaultOpen?, children }`
-  - `card`：`{ type: "card", title?, subtitle?, children, contextMenu?, context? }`
-  - `divider`：`{ type: "divider" }`
-- **内容与专业组件**：
-  - `heading`：`{ type: "heading", text, level?: 1..3 }`
-  - `text`：`{ type: "text", text, muted?, mono?, tone? }`
-  - `badge`：`{ type: "badge", text, tone? }`
-  - `tags`：`{ type: "tags", items: [{ text, tone? }] }`
-  - `stat`：`{ type: "stat", label, value, hint?, tone? }`
-  - `progress`：`{ type: "progress", value: 0..100, label?, hint?, tone? }`
-  - `alert`：`{ type: "alert", title?, text, tone? }`
-  - `code`：`{ type: "code", code, lang?, title?, copyable?, contextMenu?, context? }`
-  - `httpView`：`{ type: "httpView", id?, title?, raw?, method?, path?, status?, headers?, body?, mode?: "raw"|"pretty"|"headers", maxHeight?, contextMenu?, context? }`
-  - `markdown`：`{ type: "markdown", content }`
-  - `kv`：`{ type: "kv", items: [{ key, value, mono?, copyable? }] }`
-  - `table`：`{ type: "table", id?, columns: [{ key, title, width?, mono? }], rows: [{ id?, cells, tone?, payload?, action?: { id, label, payload?, variant? }, contextMenu?, context? }], emptyText?, selectedId?, selectEvent?, maxHeight? }`
-    - ⚠️ **注意**：`rows[].id` 必须为字符串（如 `String(r.id)`）；`rows[].cells` 必须为 `{ [colKey]: "字符串" }` 对象而非数组。
-  - `empty`：`{ type: "empty", title, subtitle? }`
-- **交互控件**：
-  - `button`：`{ type: "button", id, label, variant?, payload?, disabled? }`
-  - `input`：`{ type: "input", id, label?, value?, placeholder?, multiline?, mono?, submitEvent? }`
-  - `switch`：`{ type: "switch", id, label, checked?, event? }`
-  - `select`：`{ type: "select", id, label?, value?, options: [{ value, label }], event? }`
-  - `segmented`：`{ type: "segmented", id, value?, options: [{ value, label }], event? }`
-- **页内右键菜单与跨模块上下文**（支持挂载在表格行、`card`、`box`、`code`、`httpView`）：
-  - `contextMenu: [{ id, label, payload?, danger?, disabled?, separatorBefore?, children?: [...] }]`（点击触发 `onEvent(item.id, item.payload, ctx)`）
-  - `context: { request?: { scheme?, host?, port?, method?, path?, query?, headers?, body?, name? }, response?: { status?, reason?, headers?, body? }, text?, host?, url?, label? }`——挂载后右键自动提供「发送到 Repeater / AI 助手 / 终端 / History 筛选 / 复制 cURL」及其他已启用插件动作。
-- **枚举值**：
-  - `tone`：`"default" | "neutral" | "accent" | "info" | "success" | "warning" | "danger"`
-  - `variant`：`"primary" | "outline" | "ghost" | "danger"`
-
-### 5.5 `export function onEvent(eventId, payload, ctx)`
-响应页面控件交互、页内右键菜单及右下角 Notice 按钮回调，执行完毕自动重调 `render(ctx)`。
-- **事件触发约定**：
-  - `button` / `contextMenu` → `eventId = id`, `payload = payload`
-  - 表格行点击 → `eventId = selectEvent`, `payload = { id, row, payload }`
-  - 表格行 `action` → `eventId = action.id`, `payload = action.payload`
-  - `tabs` 切换 → `eventId = event`, `payload = { id, value }`
-  - 单行 `input` 回车 → `eventId = submitEvent`, `payload = { id, value }`
-  - `switch` → `eventId = event || id`, `payload = { id, value: boolean }`
-  - `select` / `segmented` → `eventId = event || id`, `payload = { id, value: string }`
-  - Notice 按钮 → `eventId = "notice:" + action.id`, `payload = { noticeId, key, actionId, payload }`
-- **返回值**：支持 `onAction` 的全部跨模块动作（除 `replaceRepeater` / `replaceProxy`），另额外支持 `setValues?: { [id]: any }`。
-
-### 5.6 `export function onTask(name, payload, task)`
-由 `floatsuite.task.spawn(name, payload, opts?)` 派发到后台 4 线程池执行。
-- `task` 对象：`{ id, name, title, progress(done, total, message?), isCancelled(), log(msg) }`
-- 调用 `task.progress(...)` 自动节流刷新插件页面；返回值写入 `task.result`。
+- **宽容类型解析**：`table.rows[].id`、`table.rows[].cells[col]`、`stat.value`、`kv[].value` 均自动将数字/布尔/`null` 转为字符串，传 `{ id: 1, cells: { status: 200 } }` 不再崩溃！
+- **v2 新增交互节点与属性**：
+  - `type: "taskList"`：`{ type: "taskList", title?, emptyText?, showFinished?: true, maxItems?: 20 }`——零样板代码自动渲染当前插件的后台任务进度条、状态角标、取消按钮与「清理已完成」按钮。
+  - `table.rows[].actions?: RowAction[]`：单行支持多个紧凑内联操作按钮，每项支持 `{ id, label, variant?, payload?, confirm? }`（向后兼容旧的单个 `action` 字段）。
+  - `button.confirm?: string`：点击按钮时弹出内联确认浮层，用户点击「确认」后才触发 `onEvent`。
+  - `input.changeEvent?: string`：输入框内容变化时实时派发 `onEvent(changeEvent, { id, value }, ctx)`（适用于即时搜索过滤）。
+- **`floatsuite.ui.*` 构建器**：
+  `ui.page(opts)` · `ui.row(children, opts?)` · `ui.col(children, opts?)` · `ui.grid(cols, children, opts?)` · `ui.split(first, second, opts?)` · `ui.card(title, children, opts?)` · `ui.stat(label, value, opts?)` · `ui.table(columns, rows, opts?)` · `ui.httpView(reqOrRes, opts?)` · `ui.button(id, label, opts?)` · `ui.input(id, opts?)` · `ui.select(id, options, opts?)` · `ui.segmented(id, options, opts?)` · `ui.switch(id, label, opts?)` · `ui.taskList(opts?)` · `ui.requestContext(req, res?, extra?)` · `ui.text` · `ui.heading` · `ui.badge` · `ui.alert` · `ui.code` · `ui.kv` · `ui.progress` · `ui.tags` · `ui.empty` · `ui.divider` · `ui.tabs` · `ui.scroll` · `ui.box` · `ui.collapse` · `ui.markdown` · `ui.refresh()`（主动触发当前插件页面刷新）。
 
 ---
 
@@ -325,98 +279,39 @@ export const manifest = {
 
 ### 6.1 主动网络：`floatsuite.http` / `fetch()` / `floatsuite.net` / `floatsuite.dns`
 
-- **`floatsuite.http.request(opts)`** 及快捷方法：`get(url, opts?)`、`post(url, body?, opts?)`、`put`、`patch`、`delete`、`head`、`options`
-  - `opts`：`{ url | { scheme, host, port, path, query }, method?, headers?, body?, json?, timeoutMs?: 10000, followRedirects?: false, maxRedirects?: 5, insecure?: true, sni?, connectHost?, autoContentLength?: true, recordToHistory?: false, historyTags?, proxy?: string | true, decompress?: true, maxResponseBytes? }`
-  - 返回：`{ ok, status, statusText, httpVersion, url, headers, headersList, body, bodyBytes, rawHead, rawBytes, durationMs, redirects, error }`
-  - `recordToHistory: true` 直接写入工作区 `history.flow`（不触发拦截死锁）；`proxy: true` 走本机代理时自动跳过 Intercept 与插件钩子防递归。
-- **`floatsuite.http.raw(opts)`**：`{ scheme?, host, port?, raw, timeoutMs?, insecure?, sni?, connectHost?, autoContentLength?: false, recordToHistory?, proxy? }`，发送任意原始 HTTP/1.1 报文。
-- **`floatsuite.http.batch(requests, opts?)`**：Rust Tokio 原生并发发包池（单批上限 `2000`，`concurrency: 1..=64`，`delayMs?`，`recordToHistory?`，`onResult?: (res, idx) => void`，`stopOnMatch?: true | { status?, bodyIncludes?, headerIncludes? } | ((res, idx) => boolean)`）。
-- **全局 `fetch(url, init?)`**：标准风格便捷封装，底层复用 `floatsuite.http.request`。
-- **`floatsuite.net`**：
-  - `tcpSend({ host, port, data?, timeoutMs?, readTimeoutMs?, maxBytes?, readUntil? })` → `{ connected, data, text, bytesRead, durationMs }`
-  - `tlsSend({ ..., sni?, insecure?: true })` → 同上，额外返回 `tlsCert: { sha256, derLen }`
-  - `udpSend({ host, port, data, timeoutMs?, maxBytes?, waitResponse?: true })`
-  - `probePort(host, port, timeoutMs?)` → `{ open, durationMs, error? }`
-- **`floatsuite.dns.lookup(host)`** → `{ host, addresses, ipv4, ipv6, durationMs }`
+- **请求方法**：
+  - 抛错版（默认 `throwOnError: true`）：`request(opts)`、`get(url, opts?)`、`post(url, body?, opts?)`、`put`、`patch`、`delete`、`head`、`options`、`raw(opts)`
+  - 不抛错版（默认 `throwOnError: false`）：`tryRequest`、`tryGet`、`tryPost`、`tryPut`、`tryPatch`、`tryDelete`、`tryHead`、`tryOptions`、`tryRaw`
+- **请求选项 `opts`**：
+  `url`（或 `{ scheme, host, port, path, query }`）、`method`、`headers`、`params`（query 对象）、`json`、`form`（`application/x-www-form-urlencoded`）、`body`、`cookies`（Cookie 对象）、`auth`（`{ bearer }` 或 `{ username, password }` 或 `{ basic: [u, p] }`）、`proxy`（`"upstream" | "direct" | "self" | false | true | "http://..." | "socks5://..."`）、`timeoutMs`（默认 `10000`）、`readIdleTimeoutMs`（默认 `2000`，`0` 关闭空闲截断）、`retries`（`0..5`）、`retryDelayMs`（默认 `250`）、`throwOnError`、`followRedirects`、`maxRedirects`、`insecure`（默认 `true`）、`sni`、`connectHost`、`autoContentLength`、`recordToHistory` / `recordHistory`、`historyTags`、`decompress`（默认 `true`）、`maxResponseBytes`。
+- **增强响应对象 `HttpResponse`**：
+  - 属性：`ok`, `status`, `statusText`, `httpVersion`, `url`, `durationMs`, `headers`, `headersList`, `body`, `bodyBytes`, `bytes`（`bodyBytes` 别名）, `rawHead`, `rawBytes`, `raw`（完整 UTF-8 报文，可直接交给 `httpView`）, `cookies`（解析后的 `Set-Cookie` 对象）, `setCookies`, `contentType`, `title`, `redirects`（每跳含 `status`, `location`, `setCookies`）, `truncated`, `error`
+  - 方法：`header(name)`, `headersAll(name)`, `text()`, `json(fallback?)`
+- **会话客户端与辅助工具**：
+  - `floatsuite.http.client(defaults?)`：返回带自动 Cookie Jar（`client.jar.{get,set,delete,clear,toHeader}`）的可复用客户端，支持 `baseUrl`、`headers`、`cookies`、`proxy`、`timeoutMs`、`retries`、`followRedirects`（跨 302 自动捕获并传递 `Set-Cookie`），提供 `.get/.post/.put/.delete/.patch/.head/.options/.request/.raw/.batch/.tryGet/.tryPost/.tryRequest/.setHeader/.setCookie/.cookies/.clearCookies/.extend`。
+  - `floatsuite.http.parseRaw(raw)` / `buildRaw(req)` / `toCurl(req)` / `replay(reqOrHistoryOrId, overrides?)`
+  - `floatsuite.http.batch(reqs, { concurrency?, delayMs?, defaults?, onResult?, onProgress?, task?, stopOnMatch?, recordToHistory? })`
+- **原始非 HTTP 协议与 DNS**：
+  - `floatsuite.net.{tcpSend, tlsSend, udpSend, probePort}`（仅用于非 HTTP 原始协议探测）
+  - `floatsuite.dns.lookup(host)`
 
-### 6.2 后台任务与休眠：`floatsuite.task` / `floatsuite.sleep`
+### 6.2 存储与数据库：`floatsuite.state` / `records` / `db`
 
-- `floatsuite.task.spawn(name, payload?, { title?, timeoutMs?, dedupeKey? })` → `{ id, name, title, status, ... }`（同 `dedupeKey` 在途任务自动去重）
-- `floatsuite.task.list()`（`render()` 中可读）/ `get(id)` / `cancel(id)` / `cancelAll()` / `clearFinished()`
-- `floatsuite.sleep(ms)`（可被任务取消即时唤醒）
+- **`floatsuite.state`**（项目级持久化 KV）：
+  - 基础：`get(key, def?)`, `set(key, val)`, `delete(key)`, `clear()`, `keys()`, `push(key, item, maxLen?)`
+  - **v2 便捷方法**：`update(key, fn, defaultVal?)`, `inc(key, delta = 1)`, `getOrSet(key, defaultVal)`
+- **`floatsuite.db.table(name, schema)`**（推荐！类型化参数化 CRUD，零 SQL 拼接）：
+  - 自动调用 `registerPluginTable(name, schema)` 并校验全部列名，所有值均走 `?` 参数绑定防注入。
+  - 返回句柄：`{ name, insert(obj), upsert(obj), update(where, patch), delete(where), find({ where?, orderBy?, limit?, offset?, columns? }?), findOne(where), count(where?), clear(), query(sql, params?) }`（`query` 内支持 `$table` 自动替换为带前缀表名）。
+- **底层 SQL 与记录流**：`floatsuite.db.{registerPluginTable, tableName, exec, query, queryOne, tables, dropTable}` 与 `floatsuite.records.{append, query, count, get, delete, clear}`。
 
-### 6.3 本机命令、自由文件与环境：`floatsuite.exec` / `shell` / `file` / `env`
+### 6.3 工作台联动、后台任务与渗透工具库
 
-- `floatsuite.exec(program, args?, { cwd?, env?, stdin?, timeoutMs?, maxOutputBytes? })`
-- `floatsuite.shell(command, opts?)`
-  - 均返回 `{ ok, code, stdout, stderr, stdoutBytes, durationMs, timedOut, cancelled }`，超时或任务取消自动终止子进程。
-- `floatsuite.file`（支持绝对路径、`~/` 或相对工作区路径，单文件上限 `64 MiB`）：
-  `readText` / `readBytes` / `readLines` / `readJson` / `writeText` / `writeBytes` / `appendText` / `exists` / `stat` / `list` / `mkdir` / `remove(path, { recursive? })`
-- `floatsuite.env`：
-  `get(name)` / `all()` / `workspaceDir()` / `pluginDir()` / `proxyAddr()` / `os()` / `arch()`
-
-### 6.4 工作台联动：`floatsuite.history` / `notice` / `notify` / `clipboard` / `repeater` / `terminal`
-
-- **`floatsuite.history`**：
-  - `query({ search?, searchPayload?, method?, statusClass?, hideStatic?, host?, limit?, offset? })`
-  - `get(id)`（含完整 `request` / `response` 头体与原始字节）
-  - `count(filter?)` / `addTag(id, tag)` / `setTags(id, tags[])` / `setNote(id, note)`
-- **`floatsuite.notice`**（右下角交互式小弹窗 + 通知中心未读计数）：
-  - `push({ key?, title?, message, tone?, sticky?, durationMs?, progress?, badge?, countUnread?, actions?: [{ id, label, variant?, payload?, dismiss?, remove? }] })` → `key`（同 `key` 原地更新不刷屏）
-  - `update(key, patch)` / `dismiss(key)` / `clear()`
-- **`floatsuite.badge`**（侧栏插件条目的实时数字/状态角标，同步显示在「置顶」与 `.floatsuite/plugins/`）：
-  - `set(count | text | { count?, text?, tone? }, tone?)`：传正整数自动格式化（`> 999` 显示 `999+`），传 `0` / `""` / `null` 自动清空；`tone` 支持 `"accent"` / `"info"` / `"success"` / `"warning"` / `"danger"` / `"neutral"`
-  - `clear()`：清空当前插件的侧栏角标
-- **`floatsuite.notify(message, tone?)`**：快捷通知并归入通知中心
-- **`floatsuite.clipboard`**：`read()` / `write(text)`
-- **`floatsuite.repeater.open(spec)`**：直接打开新 Repeater 标签页
-- **`floatsuite.terminal.run(command, { execute?, newTab? })`**：向浮动终端发送/执行命令
-
-### 6.5 项目级持久化（`.floatsuite/data.db`）：`floatsuite.state` / `records` / `db`
-
-| 存储层 | 适用场景 | 核心方法 |
-| --- | --- | --- |
-| **`floatsuite.state`** | 配置、开关、小型缓存（KV，单插件上限 `16 MiB`） | `get(key, def?)`, `set(key, val)`, `delete(key)`, `clear()`, `keys()`, `push(key, item, maxLen?)` |
-| **`floatsuite.records`** | 通用时间线日志、被动命中流（`plugin_records` 表，上限 `50,000` 条） | `append({ kind?, host?, path?, title?, summary?, tags?, data? })`, `query({ kind?, host?, tag?, search?, limit?, offset?, order? })`, `count(filter?)`, `get(id)`, `delete(id)`, `clear()` |
-| **`floatsuite.db`** | 结构化实体、主键去重、索引与 SQL 聚合分析（自动加 `plugin_<id>[_<name>]` 前缀） | `registerPluginTable(name?, schemaOrColumns)`, `tableName(name?)`, `exec(sql, params?)`, `query(sql, params?)`, `queryOne(sql, params?)`, `tables()`, `dropTable(name?)` |
-
-`floatsuite.db` 守卫规则：
-- 自动按 `manifest.id` 拼接前缀（如 `id = "shiro-detect"` 传 `"hosts"` → `"plugin_shiro_detect_hosts"`，重复调用幂等）。
-- 跨插件只读共享，写/改/删仅限所属插件；严格禁止访问系统表（`plugin_kv` / `plugin_records` / `plugin_tables` / `ai_*` / `sqlite_*`）以及 `PRAGMA` / `ATTACH` / `TRIGGER` / `VIEW` / 多语句。
-
-### 6.6 插件包内置资源：`floatsuite.bundle`
-
-严格沙箱在当前 `.plugin/` 目录内（禁止 `..` 与符号链接逃逸，单文件上限 `16 MiB`，禁止覆写 `index.js`），顶层加载与全部钩子均可调用：
-- `readText(rel)` → `string`
-- `readBytes(rel)` → `Uint8Array`
-- `readJson(rel)` → JS 对象
-- `exists(rel)` → `boolean`
-- `list(subDir?)` → `string[]`（目录以 `/` 结尾）
-- `writeText(rel, text)` / `writeBytes(rel, bytes)` → 写入字节数
-
-### 6.7 渗透工具库：`crypto` / `encoding` / `compress` / `httpUtil` / `log`
-
-加解密 / 编码 / 压缩的输入参数均同时接受 `string | Uint8Array | ArrayBuffer`：
-- **`floatsuite.crypto`**：
-  - 哈希与指纹：`md5`、`sha1`、`sha256`、`sha512`（hex）；`md5Bytes`、`sha1Bytes`、`sha256Bytes`、`sha512Bytes`（`Uint8Array`）；`murmur3(data, seed?)`（有符号 32 位，与 Shodan/FOFA `mmh3` favicon hash 一致）
-  - HMAC & KDF：`hmacSha1`、`hmacSha256`、`hmacSha512(key, data)`；`pbkdf2Sha256(password, salt, iterations, keyLen)`
-  - AES（均返回 `Uint8Array`）：`aesCbcEncrypt` / `aesCbcDecrypt(key, iv, data)`、`aesEcbEncrypt` / `aesEcbDecrypt(key, data)`、`aesGcmEncrypt` / `aesGcmDecrypt(key, nonce, data, aad?)`
-  - 随机：`randomBytes(n)`、`uuid()`、`randomString(len, charset?)`
-- **`floatsuite.encoding`**：
-  `base64Encode` / `base64UrlEncode` / `hexEncode` / `base64Decode` / `base64UrlDecode` / `hexDecode` / `utf8Encode` / `utf8Decode` / `urlEncode` / `urlDecode` / `htmlEncode` / `htmlDecode` / `unicodeEncode` / `unicodeDecode` / `jwtDecode(token)`
-- **`floatsuite.compress`**：
-  `gzipCompress` / `gzipDecompress`、`deflate` / `inflate`、`brotliCompress` / `brotliDecompress`
-- **`floatsuite.httpUtil`**：
-  `parseUrl(url)`、`parseQuery(q)`、`buildQuery(obj)`、`parseCookies(hdr)`、`parseSetCookie(hdr)`、`parseRawHttp(raw)`、`buildRawHttp(spec)`
-- **`floatsuite.log`**：
-  `info(msg)` / `warn(msg)` / `error(msg)`（实时输出到 Plugins 面板与插件页 `ctx.logs`）
-
----
-
-## 7. 常见避坑清单
-
-1. **`scopes: []` 不会拦截任何代理流量**：开发被动扫描插件时请设置为 `["*"]` 或目标域名（如 `["*.target.local"]`）。
-2. **`render(ctx)` 禁止副作用**：不要在 `render()` 里调用 `floatsuite.http.*`、`exec`、`sleep`、写文件或 `notify`；只需读取 `state` / `records` / `db.query` / `ctx.tasks` 并返回 UI 树。
-3. **`table` 行结构要求**：每行 `id` 必须是字符串，`cells` 必须是按列 `key` 映射的对象（不能是数组）。
-4. **耗时操作走 `onTask`**：在 `onRequest` / `onResponse` 中不要直接同步发包，改用 `floatsuite.task.spawn(..., { dedupeKey })`。
-5. **沙箱自检**：内置 AI 助手修改插件后会自动运行 `check_plugin`（独立 QuickJS + 内存 SQLite + DryRun 模拟网络/命令/文件覆盖层），零副作用验证语法、Schema 与事件重渲染。
+- **后台任务**：`floatsuite.task.{spawn, list, get, cancel, cancelAll, clearFinished}`、`floatsuite.sleep(ms)`
+- **工作台联动**：
+  - `floatsuite.repeater.open(spec)`：支持传 URL 字符串、`{ url, params?, cookies?, json?, form?, headers?, method? }`、`{ raw, scheme?, host?, port? }`、或 `req` / `history.get(id)` 对象（完整支持多值数组 Header）。
+  - `floatsuite.history.{query, get, count, addTag, setTags, setNote}`
+  - `floatsuite.notice.{push, update, dismiss, clear}`、`floatsuite.notify(msg, tone?)`
+  - `floatsuite.badge.{set, clear}`、`floatsuite.clipboard.{read, write}`、`floatsuite.terminal.run(cmd, opts?)`
+- **本机命令与文件**：`floatsuite.exec`、`floatsuite.shell`、`floatsuite.file.*`、`floatsuite.env.*`、`floatsuite.bundle.*`
+- **渗透工具库**：`floatsuite.crypto.*`、`floatsuite.encoding.*`、`floatsuite.compress.*`、`floatsuite.httpUtil.*`、`floatsuite.log.{info, warn, error}`

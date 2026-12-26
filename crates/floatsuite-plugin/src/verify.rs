@@ -1022,8 +1022,8 @@ export function render(ctx) {
     fn check_plugin_catches_post_hook_render_bug_when_records_populate_table() {
         let src = r#"
 export const manifest = {
-  id: "shiro-int-id",
-  name: "Shiro Int Id",
+  id: "shiro-bad-cells",
+  name: "Shiro Bad Cells",
   version: "1.0.0",
   scopes: ["*"],
   methods: ["GET"]
@@ -1038,13 +1038,13 @@ export function render(ctx) {
     body: [{
       type: "table",
       columns: [{ key: "host", title: "Host" }],
-      rows: rows.map(r => ({ id: r.id, cells: { host: r.host } }))
+      rows: rows.map(r => ({ id: r.id, cells: [r.host] }))
     }]
   };
 }
 "#;
         let report = check_plugin_source(
-            PathBuf::from("shiro-int-id.plugin"),
+            PathBuf::from("shiro-bad-cells.plugin"),
             src.to_owned(),
             PluginCheckOptions {
                 test_request: Some(PluginCheckHttpRequest {
@@ -1060,7 +1060,7 @@ export function render(ctx) {
                 ..Default::default()
             },
         );
-        // Empty-state render passes (0 rows), but post-hook render FAILS because r.id is an integer!
+        // Empty-state render passes (0 rows), but post-hook render FAILS because cells is an array!
         assert!(report.render_check.as_ref().is_some_and(|r| r.ok));
         assert!(!report.ok);
         assert_eq!(report.stage_failed.as_deref(), Some("render"));
@@ -1071,9 +1071,56 @@ export function render(ctx) {
                 .is_some_and(|r| !r.ok)
         );
         assert!(
-            report.errors.join("\n").contains("expected a string"),
+            report.errors.join("\n").contains("expected a map"),
             "errors={:?}",
             report.errors
+        );
+
+        // Meanwhile, SDK v2 lenient serde accepts numeric TableRow.id and numeric/bool cells!
+        let lenient_src = r#"
+export const manifest = {
+  id: "lenient-row-ok",
+  name: "Lenient Row OK",
+  version: "1.0.0",
+  scopes: ["*"],
+  methods: ["GET"]
+};
+export function onResponse(req, res) {
+  fs.records.append({ kind: "hit", host: req.host, path: req.path, summary: "found" });
+}
+export function render(ctx) {
+  const rows = fs.records.query({ kind: "hit", limit: 20 });
+  return {
+    title: "Hits",
+    body: [{
+      type: "table",
+      columns: [{ key: "host", title: "Host" }, { key: "status", title: "Status" }],
+      rows: rows.map(r => ({ id: r.id, cells: { host: r.host, status: 200 } }))
+    }]
+  };
+}
+"#;
+        let lenient_report = check_plugin_source(
+            PathBuf::from("lenient-row-ok.plugin"),
+            lenient_src.to_owned(),
+            PluginCheckOptions {
+                test_request: Some(PluginCheckHttpRequest {
+                    host: Some("target.local".to_owned()),
+                    method: Some("GET".to_owned()),
+                    path: Some("/login".to_owned()),
+                    ..Default::default()
+                }),
+                test_response: Some(PluginCheckHttpResponse {
+                    status: Some(200),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(
+            lenient_report.ok,
+            "numeric TableRow.id & cells should pass lenient serde: {:?}",
+            lenient_report.errors
         );
     }
 

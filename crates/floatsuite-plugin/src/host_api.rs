@@ -1258,10 +1258,17 @@ impl ActiveInvocationContext {
     }
 
     /// Clamps `requested_ms` against the active hook's remaining deadline and checks cancellation.
-    pub(crate) fn remaining_timeout(&self, requested_ms: u64) -> std::result::Result<Duration, String> {
-        let (deadline, cancel) = {
+    ///
+    /// Returns `(effective_duration, clamped_by_hook_budget, hook_kind)` so callers can format
+    /// actionable timeout diagnostics distinguishing hook-budget expiry (`200ms` in
+    /// `onRequest`/`onResponse`, `30s` in `onAction`/`onEvent`) from network timeouts.
+    pub(crate) fn remaining_timeout_detailed(
+        &self,
+        requested_ms: u64,
+    ) -> std::result::Result<(Duration, bool, HookKind), String> {
+        let (deadline, cancel, hook_kind) = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.deadline, Arc::clone(&guard.cancel))
+            (guard.deadline, Arc::clone(&guard.cancel), guard.hook_kind)
         };
         if cancel.load(Ordering::Acquire) {
             return Err("operation cancelled".to_owned());
@@ -1270,12 +1277,30 @@ impl ActiveInvocationContext {
         if let Some(dl) = deadline {
             let now = Instant::now();
             if now >= dl {
-                return Err("hook deadline exceeded".to_owned());
+                let msg = match hook_kind {
+                    HookKind::Request | HookKind::Response => {
+                        "hook deadline exceeded (200ms limit in onRequest/onResponse; use floatsuite.task.spawn() for active network requests)"
+                    }
+                    HookKind::Action | HookKind::Event => {
+                        "hook deadline exceeded (30s limit in onAction/onEvent; use floatsuite.task.spawn() for long-running operations)"
+                    }
+                    HookKind::Task => "task deadline exceeded",
+                    HookKind::Render => "render() deadline exceeded (500ms limit)",
+                    HookKind::Load => "plugin load deadline exceeded (1000ms limit)",
+                };
+                return Err(msg.to_owned());
             }
-            Ok(requested.min(dl.saturating_duration_since(now)))
+            let rem = dl.saturating_duration_since(now);
+            let clamped = rem < requested;
+            Ok((requested.min(rem), clamped, hook_kind))
         } else {
-            Ok(requested)
+            Ok((requested, false, hook_kind))
         }
+    }
+
+    /// Clamps `requested_ms` against the active hook's remaining deadline and checks cancellation.
+    pub(crate) fn remaining_timeout(&self, requested_ms: u64) -> std::result::Result<Duration, String> {
+        self.remaining_timeout_detailed(requested_ms).map(|(d, _, _)| d)
     }
 }
 
@@ -1418,12 +1443,31 @@ pub(crate) fn install_host_api<'js>(
         "badge",
         build_badge_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
+    {
+        let ui_obj = Object::new(ctx.clone())?;
+        let inv = active_plugin.clone();
+        let st = state_store.clone();
+        ui_obj.set(
+            "refresh",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<bool> {
+                inv.ensure_not_render("floatsuite.ui.refresh")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let pid = inv.get();
+                if !pid.is_empty() {
+                    st.notify_plugin_changed(&pid);
+                }
+                Ok(true)
+            })?,
+        )?;
+        api_obj.set("ui", ui_obj)?;
+    }
     crate::net_api::install_net_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
     crate::sys_api::install_sys_api(ctx, &api_obj, active_plugin.clone(), state_store)?;
     crate::util_api::install_util_api(ctx, &api_obj, active_plugin)?;
     ctx.globals().set("floatsuite", api_obj.clone())?;
     // Temporary compatibility alias for existing `.plugin` bundles written against `fs.*`.
     ctx.globals().set("fs", api_obj)?;
+    crate::sdk_v2_js::install_sdk_v2_js(ctx)?;
     Ok(())
 }
 
@@ -2343,6 +2387,112 @@ fn build_clipboard_obj<'js>(
     Ok(clip)
 }
 
+fn parse_url_parts_simple(raw: &str) -> std::result::Result<(String, String, u16, String, String), String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https".to_owned(), r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http".to_owned(), r)
+    } else if let Some((sc, r)) = trimmed.split_once("://") {
+        let low = sc.to_ascii_lowercase();
+        if low == "http" || low == "https" {
+            (low, r)
+        } else {
+            return Err(format!("unsupported URL scheme '{sc}'"));
+        }
+    } else {
+        return Err(format!("invalid URL '{trimmed}': expected http:// or https://"));
+    };
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let (authority, path_q) = match rest.find(['/', '?']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let auth = authority.rsplit('@').next().unwrap_or(authority);
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if let Some(after) = auth.strip_prefix('[') {
+        let end = after
+            .find(']')
+            .ok_or_else(|| format!("invalid IPv6 host in URL '{trimmed}'"))?;
+        let h = after[..end].to_owned();
+        let p = after[end + 1..]
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (h, p)
+    } else if let Some((h, p)) = auth.rsplit_once(':') {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port '{p}' in URL '{trimmed}'"))?;
+        (h.to_owned(), port)
+    } else {
+        (auth.to_owned(), default_port)
+    };
+    if host.is_empty() {
+        return Err(format!("invalid URL '{trimmed}': empty host"));
+    }
+    let (path, query) = if let Some(q) = path_q.strip_prefix('?') {
+        ("/".to_owned(), q.to_owned())
+    } else if let Some((p, q)) = path_q.split_once('?') {
+        (
+            if p.is_empty() { "/".to_owned() } else { p.to_owned() },
+            q.to_owned(),
+        )
+    } else {
+        (
+            if path_q.is_empty() { "/".to_owned() } else { path_q.to_owned() },
+            String::new(),
+        )
+    };
+    Ok((scheme, host, port, path, query))
+}
+
+fn encode_js_query_params<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<String> {
+    let Some(obj) = val.as_object() else {
+        return Ok(String::new());
+    };
+    let mut parts = Vec::new();
+    for prop in obj.props::<String, Value<'js>>() {
+        let (k, v) = prop?;
+        if v.is_undefined() || v.is_null() {
+            continue;
+        }
+        if let Some(arr) = v.as_array() {
+            for i in 0..arr.len() {
+                let elem: Value = arr.get(i)?;
+                if elem.is_undefined() || elem.is_null() {
+                    continue;
+                }
+                let s = js_scalar_to_string(ctx, elem)?;
+                parts.push(format!("{}={}", percent_encode(&k), percent_encode(&s)));
+            }
+        } else {
+            let s = js_scalar_to_string(ctx, v)?;
+            parts.push(format!("{}={}", percent_encode(&k), percent_encode(&s)));
+        }
+    }
+    Ok(parts.join("&"))
+}
+
+fn js_scalar_to_string<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> Result<String> {
+    if let Some(s) = v.as_string() {
+        return s.to_string();
+    }
+    if let Some(b) = v.as_bool() {
+        return Ok(b.to_string());
+    }
+    if let Some(i) = v.as_int() {
+        return Ok(i.to_string());
+    }
+    if let Some(f) = v.as_float() {
+        return Ok(f.to_string());
+    }
+    if let Some(js) = ctx.json_stringify(v)? {
+        return js.to_string();
+    }
+    Ok(String::new())
+}
+
 fn build_repeater_obj<'js>(
     ctx: &Ctx<'js>,
     inv: ActiveInvocationContext,
@@ -2354,76 +2504,319 @@ fn build_repeater_obj<'js>(
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, val: Value<'js>| -> Result<bool> {
             inv.ensure_not_render("fs.repeater.open")
                 .map_err(|e| throw_err(&ctx, e))?;
-            let Some(obj) = val.as_object() else {
-                return Err(throw_err(&ctx, "fs.repeater.open expects an object"));
+
+            let obj = if let Some(s) = val.as_string() {
+                let o = Object::new(ctx.clone())?;
+                o.set("url", s.to_string()?)?;
+                o
+            } else if let Some(o) = val.as_object() {
+                o.clone()
+            } else {
+                return Err(throw_err(&ctx, "fs.repeater.open expects an object or URL string"));
             };
-            let scheme = obj
+
+            // Allow passing a `floatsuite.history.get(id)` object `{ scheme, host, port, request: { ... } }`.
+            let req_sub: Option<Object<'js>> = obj
+                .get::<_, Value>("request")?
+                .as_object()
+                .cloned();
+
+            let mut scheme = obj
                 .get::<_, Value>("scheme")?
                 .as_string()
-                .and_then(|s| s.to_string().ok())
-                .unwrap_or_else(|| "http".to_owned());
-            let host = obj
+                .and_then(|s| s.to_string().ok());
+            let mut host = obj
                 .get::<_, Value>("host")?
                 .as_string()
-                .and_then(|s| s.to_string().ok())
-                .unwrap_or_default();
-            if host.trim().is_empty() {
-                return Err(throw_err(&ctx, "fs.repeater.open requires 'host'"));
-            }
-            let default_port = if scheme.eq_ignore_ascii_case("https") {
-                443
-            } else {
-                80
-            };
-            let port = obj
+                .and_then(|s| s.to_string().ok());
+            let mut port = obj
                 .get::<_, Value>("port")?
                 .as_int()
                 .filter(|&p| (1..=65535).contains(&p))
-                .map(|p| p as u16)
-                .unwrap_or(default_port);
-            let method = obj
+                .map(|p| p as u16);
+            let mut method = obj
                 .get::<_, Value>("method")?
                 .as_string()
                 .and_then(|s| s.to_string().ok())
-                .unwrap_or_else(|| "GET".to_owned());
-            let path = obj
+                .or_else(|| {
+                    req_sub.as_ref().and_then(|r| {
+                        r.get::<_, Value>("method")
+                            .ok()
+                            .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                    })
+                });
+            let mut path = obj
                 .get::<_, Value>("path")?
                 .as_string()
                 .and_then(|s| s.to_string().ok())
-                .unwrap_or_else(|| "/".to_owned());
-            let query = obj
+                .or_else(|| {
+                    req_sub.as_ref().and_then(|r| {
+                        r.get::<_, Value>("path")
+                            .ok()
+                            .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                    })
+                });
+            let mut query = obj
                 .get::<_, Value>("query")?
                 .as_string()
                 .and_then(|s| s.to_string().ok())
-                .unwrap_or_default();
+                .or_else(|| {
+                    req_sub.as_ref().and_then(|r| {
+                        r.get::<_, Value>("query")
+                            .ok()
+                            .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                    })
+                });
             let name = obj
                 .get::<_, Value>("name")?
                 .as_string()
                 .and_then(|s| s.to_string().ok());
-            let mut headers = Vec::new();
-            let hval: Value = obj.get("headers")?;
-            if let Some(hobj) = hval.as_object() {
+
+            let mut headers: Vec<(String, String)> = Vec::new();
+            let mut body: Vec<u8> = Vec::new();
+            let mut body_set = false;
+
+            // 1) Parse `url` if provided
+            if let Some(url_str) = obj
+                .get::<_, Value>("url")?
+                .as_string()
+                .and_then(|s| s.to_string().ok())
+                .filter(|s| !s.trim().is_empty())
+            {
+                let (u_scheme, u_host, u_port, u_path, u_query) =
+                    parse_url_parts_simple(&url_str).map_err(|e| throw_err(&ctx, e))?;
+                if scheme.is_none() {
+                    scheme = Some(u_scheme);
+                }
+                if host.is_none() {
+                    host = Some(u_host);
+                }
+                if port.is_none() {
+                    port = Some(u_port);
+                }
+                if path.is_none() {
+                    path = Some(u_path);
+                }
+                if query.is_none() {
+                    query = Some(u_query);
+                }
+            }
+
+            // 2) Parse `raw` HTTP wire request if provided
+            let raw_val: Value = obj.get("raw")?;
+            if !raw_val.is_undefined() && !raw_val.is_null() {
+                let raw_bytes = value_to_bytes(&ctx, raw_val)?;
+                let (head_bytes, body_bytes) = split_head_and_body(&raw_bytes)
+                    .unwrap_or((raw_bytes.as_slice(), &[][..]));
+                let head_str = String::from_utf8_lossy(head_bytes);
+                let mut lines = head_str.lines();
+                if let Some(first) = lines.next() {
+                    let mut parts = first.split_whitespace();
+                    if let Some(m) = parts.next()
+                        && method.is_none()
+                    {
+                        method = Some(m.to_ascii_uppercase());
+                    }
+                    if let Some(tgt) = parts.next() {
+                        let (tp, tq) = match tgt.split_once('?') {
+                            Some((p, q)) => (p.to_owned(), q.to_owned()),
+                            None => (tgt.to_owned(), String::new()),
+                        };
+                        if path.is_none() {
+                            path = Some(tp);
+                        }
+                        if query.is_none() {
+                            query = Some(tq);
+                        }
+                    }
+                }
+                for line in lines {
+                    let trimmed = line.trim_end_matches('\r');
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        let k_t = k.trim().to_owned();
+                        let v_t = v.trim().to_owned();
+                        if k_t.eq_ignore_ascii_case("host") && host.is_none() {
+                            if let Some(after) = v_t.strip_prefix('[') {
+                                if let Some(end) = after.find(']') {
+                                    host = Some(after[..end].to_owned());
+                                    if port.is_none()
+                                        && let Some(p_str) = after[end + 1..].strip_prefix(':')
+                                        && let Ok(p) = p_str.parse::<u16>()
+                                    {
+                                        port = Some(p);
+                                    }
+                                }
+                            } else if let Some((h, p_str)) = v_t.rsplit_once(':')
+                                && let Ok(p) = p_str.parse::<u16>()
+                            {
+                                host = Some(h.to_owned());
+                                if port.is_none() {
+                                    port = Some(p);
+                                }
+                            } else {
+                                host = Some(v_t.clone());
+                            }
+                        }
+                        headers.push((k_t, v_t));
+                    }
+                }
+                if !body_bytes.is_empty() {
+                    body = body_bytes.to_vec();
+                    body_set = true;
+                }
+            }
+
+            // 3) Parse `headers` (supporting single values, `string[]`, and `[k, v][]`)
+            let hval: Value = {
+                let top: Value = obj.get("headers")?;
+                if (!top.is_undefined() && !top.is_null()) || req_sub.is_none() {
+                    top
+                } else {
+                    req_sub
+                        .as_ref()
+                        .and_then(|r| r.get::<_, Value>("headers").ok())
+                        .unwrap_or_else(|| Value::new_undefined(ctx.clone()))
+                }
+            };
+            if let Some(arr) = hval.as_array() {
+                for idx in 0..arr.len() {
+                    let pair_val: Value = arr.get(idx)?;
+                    if let Some(pair) = pair_val.as_array()
+                        && pair.len() >= 2
+                    {
+                        let k = js_scalar_to_string(&ctx, pair.get(0)?)?;
+                        let v = js_scalar_to_string(&ctx, pair.get(1)?)?;
+                        headers.push((k, v));
+                    }
+                }
+            } else if let Some(hobj) = hval.as_object() {
                 for prop in hobj.props::<String, Value>() {
                     let (k, v) = prop?;
-                    if let Some(s) = v.as_string() {
-                        headers.push((k, s.to_string()?));
+                    if v.is_undefined() || v.is_null() {
+                        continue;
+                    }
+                    if let Some(arr) = v.as_array() {
+                        for idx in 0..arr.len() {
+                            let el: Value = arr.get(idx)?;
+                            if !el.is_undefined() && !el.is_null() {
+                                headers.push((k.clone(), js_scalar_to_string(&ctx, el)?));
+                            }
+                        }
+                    } else {
+                        headers.push((k, js_scalar_to_string(&ctx, v)?));
                     }
                 }
             }
+
+            // 4) Merge `params` into `query`
+            let params_val: Value = obj.get("params")?;
+            if !params_val.is_undefined() && !params_val.is_null() {
+                let extra_q = encode_js_query_params(&ctx, params_val)?;
+                if !extra_q.is_empty() {
+                    let existing = query.unwrap_or_default();
+                    query = Some(if existing.is_empty() {
+                        extra_q
+                    } else {
+                        format!("{existing}&{extra_q}")
+                    });
+                }
+            }
+
+            // 5) Merge `cookies` into `Cookie` header
+            let cookies_val: Value = obj.get("cookies")?;
+            if let Some(cobj) = cookies_val.as_object() {
+                let mut pairs = Vec::new();
+                for prop in cobj.props::<String, Value>() {
+                    let (k, v) = prop?;
+                    if !v.is_undefined() && !v.is_null() {
+                        pairs.push(format!("{k}={}", js_scalar_to_string(&ctx, v)?));
+                    }
+                }
+                if !pairs.is_empty() {
+                    let added = pairs.join("; ");
+                    if let Some((_, existing)) = headers
+                        .iter_mut()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                    {
+                        if existing.trim().is_empty() {
+                            *existing = added;
+                        } else {
+                            existing.push_str("; ");
+                            existing.push_str(&added);
+                        }
+                    } else {
+                        headers.push(("Cookie".to_owned(), added));
+                    }
+                }
+            }
+
+            // 6) Body (`json` > `form` > `body` > `req.body`)
+            let json_val: Value = obj.get("json")?;
+            let form_val: Value = obj.get("form")?;
             let bval: Value = obj.get("body")?;
-            let body = if bval.is_undefined() || bval.is_null() {
-                Vec::new()
+            if !json_val.is_undefined() && !json_val.is_null() {
+                let text = ctx
+                    .json_stringify(json_val)?
+                    .ok_or_else(|| throw_err(&ctx, "fs.repeater.open: failed to serialize json"))?
+                    .to_string()?;
+                if !headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                {
+                    headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+                }
+                body = text.into_bytes();
+            } else if !form_val.is_undefined() && !form_val.is_null() {
+                let encoded = encode_js_query_params(&ctx, form_val)?;
+                if !headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                {
+                    headers.push((
+                        "Content-Type".to_owned(),
+                        "application/x-www-form-urlencoded".to_owned(),
+                    ));
+                }
+                body = encoded.into_bytes();
+            } else if !bval.is_undefined() && !bval.is_null() {
+                body = value_to_bytes(&ctx, bval)?;
+            } else if !body_set
+                && let Some(sub) = req_sub.as_ref()
+                && let Ok(sb) = sub.get::<_, Value>("body")
+                && !sb.is_undefined()
+                && !sb.is_null()
+            {
+                body = value_to_bytes(&ctx, sb)?;
+            }
+
+            let resolved_scheme = scheme.unwrap_or_else(|| "http".to_owned());
+            let resolved_host = host.unwrap_or_default();
+            if resolved_host.trim().is_empty() {
+                return Err(throw_err(
+                    &ctx,
+                    "fs.repeater.open requires 'url', 'host', or a 'raw' request with Host header",
+                ));
+            }
+            let default_port = if resolved_scheme.eq_ignore_ascii_case("https") {
+                443
             } else {
-                value_to_bytes(&ctx, bval)?
+                80
             };
+            let resolved_port = port.unwrap_or(default_port);
+            let resolved_method = method.unwrap_or_else(|| "GET".to_owned()).to_ascii_uppercase();
+            let resolved_path = path
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "/".to_owned());
+            let resolved_query = query.unwrap_or_default();
+
             state.emit_host_event(PluginHostEvent::OpenRepeater(NewRepeaterSpec {
                 name,
-                scheme,
-                host,
-                port,
-                method,
-                path,
-                query,
+                scheme: resolved_scheme,
+                host: resolved_host,
+                port: resolved_port,
+                method: resolved_method,
+                path: resolved_path,
+                query: resolved_query,
                 headers,
                 body,
             }));

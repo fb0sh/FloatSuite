@@ -13,31 +13,40 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use floatsuite_core::http_wire::{
-    MAX_CAPTURE_BODY_BYTES, RawHttpResponse, TargetEndpoint, apply_auto_content_length,
-    decompress_body_prefix, parse_response_head, read_raw_response,
+    MAX_CAPTURE_BODY_BYTES, RawHttpResponse, ReadResponseOptions, TargetEndpoint,
+    apply_auto_content_length, decompress_body_prefix, parse_response_head_lenient,
+    read_raw_response_with_options,
 };
-use floatsuite_core::repeater::{
-    SendOptions, build_tls_client_config, send_raw_request_with_overrides,
-};
+use floatsuite_core::proxy_rules::{ProxyRuntimeRules, UpstreamProxyKind};
+use floatsuite_core::repeater::build_tls_client_config;
 use floatsuite_core::storage::NewHistoryEntry;
+use floatsuite_core::upstream::{
+    connect_direct_with_overrides, connect_via_http_proxy_direct, connect_via_socks5_direct,
+    format_proxy_authorization_basic,
+};
 use rquickjs::function::Opt;
 use rquickjs::{Array, Ctx, Function, Object, Result, Value};
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 
 use crate::host_api::{
-    ActiveInvocationContext, PluginHostEvent, PluginStateStore, bytes_to_js, throw_err,
+    ActiveInvocationContext, HookKind, PluginHostEvent, PluginStateStore, bytes_to_js, throw_err,
     value_to_bytes,
 };
 
 const DEFAULT_HTTP_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_HTTP_READ_IDLE_TIMEOUT_MS: u64 = 2_000;
 const MAX_HTTP_TIMEOUT_MS: u64 = 120_000;
+const MAX_HTTP_RETRIES: usize = 5;
+const DEFAULT_HTTP_RETRY_DELAY_MS: u64 = 250;
+const MAX_HTTP_RETRY_DELAY_MS: u64 = 10_000;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = MAX_CAPTURE_BODY_BYTES;
 const HARD_MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BATCH_REQUESTS: usize = 2_000;
@@ -291,11 +300,32 @@ fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> std::result::Result
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyKind {
+    Http,
+    Socks5,
+}
+
+#[derive(Debug, Clone)]
+struct ExternalProxy {
+    kind: ProxyKind,
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+}
+
 #[derive(Debug, Clone)]
 enum ProxySpec {
-    None,
-    External(ParsedUrl),
-    LocalInternal(ParsedUrl),
+    /// Default (`undefined | null | "upstream"`): honors global `proxy.toml` rules.
+    Upstream,
+    /// Explicit direct (`false | "direct"`): bypasses `proxy.toml` `upstream_proxies`.
+    Direct,
+    /// Explicit external HTTP or SOCKS5 proxy URL (with optional Basic / RFC 1929 auth).
+    External(ExternalProxy),
+    /// FloatSuite's local MITM proxy (`true | "self"`), with wildcard listen host normalized
+    /// (`0.0.0.0` -> `127.0.0.1`, `[::]` -> `::1`) and internal bypass header injected.
+    LocalInternal(ExternalProxy),
 }
 
 #[derive(Debug, Clone)]
@@ -314,6 +344,7 @@ enum HttpRequestKind {
         query: String,
         raw_wire: Vec<u8>,
         auto_content_length: bool,
+        auto_connection_close: bool,
     },
 }
 
@@ -321,6 +352,7 @@ enum HttpRequestKind {
 struct HttpRequestSpec {
     kind: HttpRequestKind,
     timeout_ms: u64,
+    read_idle_timeout_ms: Option<u64>,
     follow_redirects: bool,
     max_redirects: usize,
     insecure: bool,
@@ -329,14 +361,19 @@ struct HttpRequestSpec {
     record_to_history: bool,
     history_tags: Vec<String>,
     proxy: ProxySpec,
+    bypass_host_overrides: bool,
     decompress: bool,
     max_response_bytes: usize,
+    retries: usize,
+    retry_delay_ms: u64,
+    throw_on_error: bool,
 }
 
 #[derive(Debug, Clone)]
 struct RedirectHop {
     status: u16,
     location: String,
+    set_cookies: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -498,6 +535,146 @@ fn opt_u64<'js>(obj: &Object<'js>, key: &str, default: u64) -> Result<u64> {
     Ok(default)
 }
 
+fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn percent_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_local_proxy_host(host: &str) -> String {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    match trimmed {
+        "0.0.0.0" => "127.0.0.1".to_owned(),
+        "::" | "0:0:0:0:0:0:0:0" => "::1".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn parse_proxy_url(raw: &str) -> std::result::Result<ExternalProxy, String> {
+    let trimmed = raw.trim();
+    let (kind, rest, default_port) = if let Some((sc, after)) = trimmed.split_once("://") {
+        match sc.to_ascii_lowercase().as_str() {
+            "http" => (ProxyKind::Http, after, 80u16),
+            "socks5" | "socks5h" => (ProxyKind::Socks5, after, 1080u16),
+            other => {
+                return Err(format!(
+                    "unsupported proxy scheme '{other}': expected http:// or socks5://"
+                ));
+            }
+        }
+    } else {
+        (ProxyKind::Http, trimmed, 8080u16)
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest).trim();
+    if authority.is_empty() {
+        return Err(format!("invalid proxy URL '{trimmed}': missing host"));
+    }
+
+    let (creds, host_port) = match authority.rsplit_once('@') {
+        Some((uinfo, hp)) => (Some(uinfo), hp),
+        None => (None, authority),
+    };
+    let (username, password) = match creds {
+        Some(uinfo) => match uinfo.split_once(':') {
+            Some((u, p)) => (percent_decode_simple(u), percent_decode_simple(p)),
+            None => (percent_decode_simple(uinfo), String::new()),
+        },
+        None => (String::new(), String::new()),
+    };
+
+    let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let end = after_bracket
+            .find(']')
+            .ok_or_else(|| format!("invalid IPv6 proxy host in '{trimmed}'"))?;
+        let ipv6 = &after_bracket[..end];
+        let rem = &after_bracket[end + 1..];
+        let port = if let Some(p_str) = rem.strip_prefix(':') {
+            p_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid proxy port '{p_str}' in '{trimmed}'"))?
+        } else if rem.is_empty() {
+            default_port
+        } else {
+            return Err(format!("invalid proxy authority '{authority}'"));
+        };
+        (ipv6.to_owned(), port)
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        let port = p_str
+            .parse::<u16>()
+            .map_err(|_| format!("invalid proxy port '{p_str}' in '{trimmed}'"))?;
+        (h.to_owned(), port)
+    } else {
+        (host_port.to_owned(), default_port)
+    };
+
+    if host.is_empty() || port == 0 {
+        return Err(format!("invalid proxy URL '{trimmed}'"));
+    }
+
+    Ok(ExternalProxy {
+        kind,
+        host,
+        port,
+        username,
+        password,
+    })
+}
+
+fn resolve_local_proxy_spec<'js>(
+    ctx: &Ctx<'js>,
+    state: &PluginStateStore,
+) -> Result<ProxySpec> {
+    if state.is_dry_run() {
+        return Ok(ProxySpec::LocalInternal(ExternalProxy {
+            kind: ProxyKind::Http,
+            host: "127.0.0.1".to_owned(),
+            port: 8080,
+            username: String::new(),
+            password: String::new(),
+        }));
+    }
+    let Some(addr) = state.proxy_addr() else {
+        return Err(throw_err(
+            ctx,
+            "proxy: true / \"self\" requested, but local proxy is not running; pass recordToHistory: true to log without proxy",
+        ));
+    };
+    let mut parsed = parse_proxy_url(&addr).map_err(|e| throw_err(ctx, e))?;
+    parsed.host = normalize_local_proxy_host(&parsed.host);
+    Ok(ProxySpec::LocalInternal(parsed))
+}
+
 fn parse_proxy_spec<'js>(
     ctx: &Ctx<'js>,
     obj: &Object<'js>,
@@ -505,50 +682,155 @@ fn parse_proxy_spec<'js>(
 ) -> Result<ProxySpec> {
     let v: Value = obj.get("proxy")?;
     if v.is_undefined() || v.is_null() {
-        return Ok(ProxySpec::None);
+        return Ok(ProxySpec::Upstream);
     }
     if let Some(b) = v.as_bool() {
         if !b {
-            return Ok(ProxySpec::None);
+            return Ok(ProxySpec::Direct);
         }
-        if state.is_dry_run() {
-            let synthetic = ParsedUrl {
-                scheme: "http".to_owned(),
-                host: "127.0.0.1".to_owned(),
-                port: 8080,
-                path: "/".to_owned(),
-                query: String::new(),
-            };
-            return Ok(ProxySpec::LocalInternal(synthetic));
-        }
-        let Some(addr) = state.proxy_addr() else {
-            return Err(throw_err(
-                ctx,
-                "proxy: true requested, but local proxy is not running; pass recordToHistory: true to log without proxy",
-            ));
-        };
-        let normalized = if addr.contains("://") {
-            addr
-        } else {
-            format!("http://{addr}")
-        };
-        let parsed = parse_http_url(&normalized).map_err(|e| throw_err(ctx, e))?;
-        return Ok(ProxySpec::LocalInternal(parsed));
+        return resolve_local_proxy_spec(ctx, state);
     }
     if let Some(s) = v.as_string() {
         let raw = s.to_string()?;
-        if raw.trim().is_empty() {
-            return Ok(ProxySpec::None);
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("upstream")
+            || trimmed.eq_ignore_ascii_case("auto")
+            || trimmed.eq_ignore_ascii_case("default")
+        {
+            return Ok(ProxySpec::Upstream);
         }
-        let normalized = if raw.contains("://") {
-            raw
-        } else {
-            format!("http://{raw}")
-        };
-        let parsed = parse_http_url(&normalized).map_err(|e| throw_err(ctx, e))?;
+        if trimmed.eq_ignore_ascii_case("direct") || trimmed.eq_ignore_ascii_case("none") {
+            return Ok(ProxySpec::Direct);
+        }
+        if trimmed.eq_ignore_ascii_case("self") || trimmed.eq_ignore_ascii_case("local") {
+            return resolve_local_proxy_spec(ctx, state);
+        }
+        let parsed = parse_proxy_url(trimmed).map_err(|e| throw_err(ctx, e))?;
         return Ok(ProxySpec::External(parsed));
     }
-    Err(throw_err(ctx, "proxy must be a URL string or boolean"))
+    Err(throw_err(
+        ctx,
+        "proxy must be \"direct\" | \"upstream\" | \"self\" | boolean | \"http://...\" | \"socks5://...\"",
+    ))
+}
+
+fn encode_js_params_map<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<String> {
+    let Some(obj) = val.as_object() else {
+        return Ok(String::new());
+    };
+    let mut parts = Vec::new();
+    for prop in obj.props::<String, Value<'js>>() {
+        let (k, v) = prop?;
+        if v.is_undefined() || v.is_null() {
+            continue;
+        }
+        if let Some(arr) = v.as_array() {
+            for i in 0..arr.len() {
+                let elem: Value = arr.get(i)?;
+                if elem.is_undefined() || elem.is_null() {
+                    continue;
+                }
+                let s = js_val_to_string(ctx, elem)?;
+                parts.push(format!(
+                    "{}={}",
+                    percent_encode_component(&k),
+                    percent_encode_component(&s)
+                ));
+            }
+        } else {
+            let s = js_val_to_string(ctx, v)?;
+            parts.push(format!(
+                "{}={}",
+                percent_encode_component(&k),
+                percent_encode_component(&s)
+            ));
+        }
+    }
+    Ok(parts.join("&"))
+}
+
+fn merge_cookies_into_headers<'js>(
+    ctx: &Ctx<'js>,
+    val: Value<'js>,
+    headers: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let Some(cobj) = val.as_object() else {
+        return Ok(());
+    };
+    let mut pairs = Vec::new();
+    for prop in cobj.props::<String, Value<'js>>() {
+        let (k, v) = prop?;
+        if v.is_undefined() || v.is_null() {
+            continue;
+        }
+        pairs.push(format!("{k}={}", js_val_to_string(ctx, v)?));
+    }
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let added = pairs.join("; ");
+    if let Some((_, existing)) = headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+    {
+        if existing.trim().is_empty() {
+            *existing = added;
+        } else {
+            existing.push_str("; ");
+            existing.push_str(&added);
+        }
+    } else {
+        headers.push(("Cookie".to_owned(), added));
+    }
+    Ok(())
+}
+
+fn apply_auth_into_headers<'js>(
+    ctx: &Ctx<'js>,
+    val: Value<'js>,
+    headers: &mut Vec<(String, String)>,
+) -> Result<()> {
+    if val.is_undefined() || val.is_null() {
+        return Ok(());
+    }
+    if headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+    {
+        return Ok(());
+    }
+    let Some(aobj) = val.as_object() else {
+        return Err(throw_err(
+            ctx,
+            "auth must be { bearer } or { username, password } or { basic: [user, pass] }",
+        ));
+    };
+    if let Some(tok) = opt_string(aobj, "bearer")? {
+        headers.push(("Authorization".to_owned(), format!("Bearer {tok}")));
+        return Ok(());
+    }
+    let basic_val: Value = aobj.get("basic")?;
+    if let Some(arr) = basic_val.as_array()
+        && arr.len() >= 2
+    {
+        let u = js_val_to_string(ctx, arr.get(0)?)?;
+        let p = js_val_to_string(ctx, arr.get(1)?)?;
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}").as_bytes());
+        headers.push(("Authorization".to_owned(), format!("Basic {encoded}")));
+        return Ok(());
+    }
+    let user = opt_string(aobj, "username")?.or(opt_string(aobj, "user")?);
+    let pass = opt_string(aobj, "password")?.or(opt_string(aobj, "pass")?);
+    if user.is_some() || pass.is_some() {
+        let u = user.unwrap_or_default();
+        let p = pass.unwrap_or_default();
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}").as_bytes());
+        headers.push(("Authorization".to_owned(), format!("Basic {encoded}")));
+    }
+    Ok(())
 }
 
 fn parse_history_tags<'js>(obj: &Object<'js>, plugin_id: &str) -> Result<Vec<String>> {
@@ -570,12 +852,14 @@ fn parse_history_tags<'js>(obj: &Object<'js>, plugin_id: &str) -> Result<Vec<Str
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_request_spec<'js>(
     ctx: &Ctx<'js>,
     val: Value<'js>,
     default_method: Option<&str>,
     default_timeout_ms: u64,
     default_record_history: bool,
+    default_throw_on_error: bool,
     plugin_id: &str,
     state: &PluginStateStore,
 ) -> Result<HttpRequestSpec> {
@@ -591,18 +875,41 @@ fn parse_request_spec<'js>(
 
     let timeout_ms = opt_u64(&obj, "timeoutMs", default_timeout_ms)?
         .clamp(50, MAX_HTTP_TIMEOUT_MS);
+    let read_idle_raw: Value = obj.get("readIdleTimeoutMs")?;
+    let read_idle_timeout_ms = if read_idle_raw.is_undefined() || read_idle_raw.is_null() {
+        Some(DEFAULT_HTTP_READ_IDLE_TIMEOUT_MS)
+    } else {
+        let ms = opt_u64(&obj, "readIdleTimeoutMs", DEFAULT_HTTP_READ_IDLE_TIMEOUT_MS)?;
+        if ms == 0 {
+            None
+        } else {
+            Some(ms.clamp(25, MAX_HTTP_TIMEOUT_MS))
+        }
+    };
     let follow_redirects = opt_bool(&obj, "followRedirects", false)?;
     let max_redirects = (opt_u64(&obj, "maxRedirects", 5)? as usize).min(20);
     let insecure = opt_bool(&obj, "insecure", true)?;
     let sni = opt_string(&obj, "sni")?;
     let connect_host = opt_string(&obj, "connectHost")?;
-    let record_to_history = opt_bool(&obj, "recordToHistory", default_record_history)?;
+    let record_to_history = {
+        let v1: Value = obj.get("recordToHistory")?;
+        if let Some(b) = v1.as_bool() {
+            b
+        } else {
+            opt_bool(&obj, "recordHistory", default_record_history)?
+        }
+    };
     let history_tags = parse_history_tags(&obj, plugin_id)?;
     let proxy = parse_proxy_spec(ctx, &obj, state)?;
+    let bypass_host_overrides = opt_bool(&obj, "bypassHostOverrides", false)?;
     let decompress = opt_bool(&obj, "decompress", true)?;
     let max_response_bytes = (opt_u64(&obj, "maxResponseBytes", DEFAULT_MAX_RESPONSE_BYTES as u64)?
         as usize)
         .clamp(1024, HARD_MAX_RESPONSE_BYTES);
+    let retries = (opt_u64(&obj, "retries", 0)? as usize).min(MAX_HTTP_RETRIES);
+    let retry_delay_ms = opt_u64(&obj, "retryDelayMs", DEFAULT_HTTP_RETRY_DELAY_MS)?
+        .min(MAX_HTTP_RETRY_DELAY_MS);
+    let throw_on_error = opt_bool(&obj, "throwOnError", default_throw_on_error)?;
 
     let raw_val: Value = obj.get("raw")?;
     if !raw_val.is_undefined() && !raw_val.is_null() {
@@ -616,6 +923,8 @@ fn parse_request_spec<'js>(
         let default_port: u16 = if scheme == "https" { 443 } else { 80 };
         let port = parse_valid_port(ctx, &obj, Some(default_port), "fs.http.raw")?;
         let auto_cl = opt_bool(&obj, "autoContentLength", false)?;
+        let keep_alive = opt_bool(&obj, "keepAlive", false)?;
+        let auto_connection_close = opt_bool(&obj, "autoConnectionClose", !keep_alive)?;
         let (method, path, query) = extract_raw_request_line_meta(&raw_wire);
         return Ok(HttpRequestSpec {
             kind: HttpRequestKind::Raw {
@@ -625,8 +934,10 @@ fn parse_request_spec<'js>(
                 query,
                 raw_wire,
                 auto_content_length: auto_cl,
+                auto_connection_close,
             },
             timeout_ms,
+            read_idle_timeout_ms,
             follow_redirects: false,
             max_redirects: 0,
             insecure,
@@ -635,12 +946,16 @@ fn parse_request_spec<'js>(
             record_to_history,
             history_tags,
             proxy,
+            bypass_host_overrides,
             decompress,
             max_response_bytes,
+            retries,
+            retry_delay_ms,
+            throw_on_error,
         });
     }
 
-    let url = if let Some(url_str) = opt_string(&obj, "url")? {
+    let mut url = if let Some(url_str) = opt_string(&obj, "url")? {
         parse_http_url(&url_str).map_err(|e| throw_err(ctx, e))?
     } else if let Some(host) = opt_string(&obj, "host")? {
         let scheme = opt_string(&obj, "scheme")?
@@ -661,6 +976,20 @@ fn parse_request_spec<'js>(
         return Err(throw_err(ctx, "fs.http.request requires 'url' or 'host'"));
     };
 
+    // Request sugar: `params` object merged into URL query
+    let params_val: Value = obj.get("params")?;
+    if !params_val.is_undefined() && !params_val.is_null() {
+        let extra_q = encode_js_params_map(ctx, params_val)?;
+        if !extra_q.is_empty() {
+            if url.query.is_empty() {
+                url.query = extra_q;
+            } else {
+                url.query.push('&');
+                url.query.push_str(&extra_q);
+            }
+        }
+    }
+
     let method = opt_string(&obj, "method")?
         .or_else(|| default_method.map(str::to_owned))
         .unwrap_or_else(|| "GET".to_owned())
@@ -668,7 +997,20 @@ fn parse_request_spec<'js>(
     let mut headers = parse_headers_from_js(ctx, obj.get("headers")?)?;
     let auto_content_length = opt_bool(&obj, "autoContentLength", true)?;
 
+    // Request sugar: `cookies` object merged into `Cookie` header
+    let cookies_val: Value = obj.get("cookies")?;
+    if !cookies_val.is_undefined() && !cookies_val.is_null() {
+        merge_cookies_into_headers(ctx, cookies_val, &mut headers)?;
+    }
+
+    // Request sugar: `auth` (`{ bearer }` or `{ username, password }` or `{ basic: [u, p] }`)
+    let auth_val: Value = obj.get("auth")?;
+    if !auth_val.is_undefined() && !auth_val.is_null() {
+        apply_auth_into_headers(ctx, auth_val, &mut headers)?;
+    }
+
     let json_val: Value = obj.get("json")?;
+    let form_val: Value = obj.get("form")?;
     let body_val: Value = obj.get("body")?;
     let body = if !json_val.is_undefined() && !json_val.is_null() {
         let text = ctx
@@ -682,6 +1024,18 @@ fn parse_request_spec<'js>(
             headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
         }
         text.into_bytes()
+    } else if !form_val.is_undefined() && !form_val.is_null() {
+        let encoded = encode_js_params_map(ctx, form_val)?;
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push((
+                "Content-Type".to_owned(),
+                "application/x-www-form-urlencoded".to_owned(),
+            ));
+        }
+        encoded.into_bytes()
     } else if !body_val.is_undefined() && !body_val.is_null() {
         value_to_bytes(ctx, body_val)?
     } else {
@@ -697,6 +1051,7 @@ fn parse_request_spec<'js>(
             auto_content_length,
         },
         timeout_ms,
+        read_idle_timeout_ms,
         follow_redirects,
         max_redirects,
         insecure,
@@ -705,8 +1060,12 @@ fn parse_request_spec<'js>(
         record_to_history,
         history_tags,
         proxy,
+        bypass_host_overrides,
         decompress,
         max_response_bytes,
+        retries,
+        retry_delay_ms,
+        throw_on_error,
     })
 }
 
@@ -741,6 +1100,7 @@ fn build_structured_wire(
     let mut has_host = false;
     let mut has_connection = false;
     let mut has_ua = false;
+    let mut has_accept = false;
     let mut has_cl = false;
     let mut has_te = false;
 
@@ -751,6 +1111,8 @@ fn build_structured_wire(
             has_connection = true;
         } else if k.eq_ignore_ascii_case("user-agent") {
             has_ua = true;
+        } else if k.eq_ignore_ascii_case("accept") {
+            has_accept = true;
         } else if k.eq_ignore_ascii_case("content-length") {
             has_cl = true;
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
@@ -767,7 +1129,10 @@ fn build_structured_wire(
         head.push_str("\r\n");
     }
     if !has_ua {
-        head.push_str("User-Agent: FloatSuite-Plugin/1.0\r\n");
+        head.push_str("User-Agent: FloatSuite/1.0\r\n");
+    }
+    if !has_accept {
+        head.push_str("Accept: */*\r\n");
     }
     if !has_connection {
         head.push_str("Connection: close\r\n");
@@ -792,6 +1157,25 @@ fn build_structured_wire(
         wire.extend_from_slice(body);
         wire
     }
+}
+
+fn raw_wire_has_header(raw: &[u8], wanted: &str) -> bool {
+    let head = if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        &raw[..pos]
+    } else if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        &raw[..pos]
+    } else {
+        raw
+    };
+    let head_str = String::from_utf8_lossy(head);
+    for line in head_str.lines().skip(1) {
+        if let Some((k, _)) = line.trim_end_matches('\r').split_once(':')
+            && k.trim().eq_ignore_ascii_case(wanted)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn inject_header_into_raw_wire(raw: &[u8], name: &str, value: &str) -> Vec<u8> {
@@ -841,91 +1225,302 @@ fn rewrite_raw_first_line_to_absolute(raw: &[u8], target: &TargetEndpoint) -> Ve
     out
 }
 
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or_else(|| host.trim())
+}
+
+#[derive(Debug, Clone)]
+enum ResolvedTransport {
+    Direct {
+        dial_host: String,
+        use_host_overrides: bool,
+    },
+    HttpProxyPlain {
+        proxy_host: String,
+        proxy_port: u16,
+        username: String,
+        password: String,
+        is_local_internal: bool,
+    },
+    HttpProxyConnect {
+        proxy_host: String,
+        proxy_port: u16,
+        username: String,
+        password: String,
+        is_local_internal: bool,
+    },
+    Socks5 {
+        proxy_host: String,
+        proxy_port: u16,
+        username: String,
+        password: String,
+    },
+}
+
+fn resolve_transport(
+    target: &TargetEndpoint,
+    proxy: &ProxySpec,
+    rules: &ProxyRuntimeRules,
+    bypass_host_overrides: bool,
+    connect_host: Option<&str>,
+) -> ResolvedTransport {
+    let use_tls = target.scheme.eq_ignore_ascii_case("https");
+    match proxy {
+        ProxySpec::Direct => ResolvedTransport::Direct {
+            dial_host: connect_host.unwrap_or(&target.host).to_owned(),
+            use_host_overrides: !bypass_host_overrides && connect_host.is_none(),
+        },
+        ProxySpec::Upstream => {
+            if let Some(ch) = connect_host {
+                return ResolvedTransport::Direct {
+                    dial_host: ch.to_owned(),
+                    use_host_overrides: false,
+                };
+            }
+            let clean_host = strip_ipv6_brackets(&target.host);
+            if let Some(rule) = rules.resolve_upstream(clean_host) {
+                match rule.kind {
+                    UpstreamProxyKind::Direct => ResolvedTransport::Direct {
+                        dial_host: target.host.clone(),
+                        use_host_overrides: !bypass_host_overrides,
+                    },
+                    UpstreamProxyKind::Socks5 => ResolvedTransport::Socks5 {
+                        proxy_host: rule.proxy_host.clone(),
+                        proxy_port: rule.proxy_port,
+                        username: rule.username.clone(),
+                        password: rule.password.clone(),
+                    },
+                    UpstreamProxyKind::Http => {
+                        if use_tls {
+                            ResolvedTransport::HttpProxyConnect {
+                                proxy_host: rule.proxy_host.clone(),
+                                proxy_port: rule.proxy_port,
+                                username: rule.username.clone(),
+                                password: rule.password.clone(),
+                                is_local_internal: false,
+                            }
+                        } else {
+                            // Plain HTTP over an HTTP proxy uses absolute-URI forwarding without
+                            // forcing `CONNECT host:80` (which many HTTP proxies reject/stall on).
+                            ResolvedTransport::HttpProxyPlain {
+                                proxy_host: rule.proxy_host.clone(),
+                                proxy_port: rule.proxy_port,
+                                username: rule.username.clone(),
+                                password: rule.password.clone(),
+                                is_local_internal: false,
+                            }
+                        }
+                    }
+                }
+            } else {
+                ResolvedTransport::Direct {
+                    dial_host: target.host.clone(),
+                    use_host_overrides: !bypass_host_overrides,
+                }
+            }
+        }
+        ProxySpec::External(p) => match p.kind {
+            ProxyKind::Socks5 => ResolvedTransport::Socks5 {
+                proxy_host: p.host.clone(),
+                proxy_port: p.port,
+                username: p.username.clone(),
+                password: p.password.clone(),
+            },
+            ProxyKind::Http => {
+                if use_tls {
+                    ResolvedTransport::HttpProxyConnect {
+                        proxy_host: p.host.clone(),
+                        proxy_port: p.port,
+                        username: p.username.clone(),
+                        password: p.password.clone(),
+                        is_local_internal: false,
+                    }
+                } else {
+                    ResolvedTransport::HttpProxyPlain {
+                        proxy_host: p.host.clone(),
+                        proxy_port: p.port,
+                        username: p.username.clone(),
+                        password: p.password.clone(),
+                        is_local_internal: false,
+                    }
+                }
+            }
+        },
+        ProxySpec::LocalInternal(p) => {
+            if use_tls {
+                ResolvedTransport::HttpProxyConnect {
+                    proxy_host: p.host.clone(),
+                    proxy_port: p.port,
+                    username: p.username.clone(),
+                    password: p.password.clone(),
+                    is_local_internal: true,
+                }
+            } else {
+                ResolvedTransport::HttpProxyPlain {
+                    proxy_host: p.host.clone(),
+                    proxy_port: p.port,
+                    username: p.username.clone(),
+                    password: p.password.clone(),
+                    is_local_internal: true,
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn send_via_http_proxy(
-    proxy_url: &ParsedUrl,
+async fn send_plugin_http_wire(
     target: &TargetEndpoint,
     raw_wire: &[u8],
     method: &str,
-    opts: SendOptions,
+    proxy: &ProxySpec,
+    rules: &ProxyRuntimeRules,
+    bypass_host_overrides: bool,
+    connect_host: Option<&str>,
     sni_override: Option<&str>,
-    max_response_bytes: usize,
+    strict_tls: bool,
+    timeout: Duration,
+    read_opts: ReadResponseOptions,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> std::result::Result<(RawHttpResponse, u64), String> {
     if *cancel_rx.borrow() {
         return Err("operation cancelled".to_owned());
     }
+    let use_tls = if target.scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if target.scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        return Err(format!("unsupported scheme '{}'", target.scheme));
+    };
+
     let started = Instant::now();
-    let use_tls = target.scheme.eq_ignore_ascii_case("https");
-    let proxy_host = proxy_url.host.clone();
-    let proxy_port = proxy_url.port;
+    let transport = resolve_transport(target, proxy, rules, bypass_host_overrides, connect_host);
+    let mut wire_bytes = raw_wire.to_vec();
+
+    // Rewrite plain HTTP requests sent over an HTTP proxy to absolute-form and attach Basic
+    // `Proxy-Authorization` when configured.
+    match &transport {
+        ResolvedTransport::HttpProxyPlain {
+            username,
+            password,
+            is_local_internal,
+            ..
+        } => {
+            wire_bytes = rewrite_raw_first_line_to_absolute(&wire_bytes, target);
+            if let Some(auth_val) = format_proxy_authorization_basic(username, password)
+                && !raw_wire_has_header(&wire_bytes, "proxy-authorization")
+            {
+                wire_bytes =
+                    inject_header_into_raw_wire(&wire_bytes, "Proxy-Authorization", &auth_val);
+            }
+            if *is_local_internal && !raw_wire_has_header(&wire_bytes, PLUGIN_INTERNAL_HEADER) {
+                wire_bytes =
+                    inject_header_into_raw_wire(&wire_bytes, PLUGIN_INTERNAL_HEADER, "1");
+            }
+        }
+        ResolvedTransport::HttpProxyConnect {
+            is_local_internal: true,
+            ..
+        } if !raw_wire_has_header(&wire_bytes, PLUGIN_INTERNAL_HEADER) => {
+            wire_bytes = inject_header_into_raw_wire(&wire_bytes, PLUGIN_INTERNAL_HEADER, "1");
+        }
+        _ => {}
+    }
+
     let target_host = target.host.clone();
     let target_port = target.port;
-    let sni_host = sni_override.unwrap_or(&target.host).to_owned();
-    let wire_bytes = raw_wire.to_vec();
+    let sni_host = strip_ipv6_brackets(sni_override.unwrap_or(&target.host)).to_owned();
     let method_owned = method.to_owned();
+    let rules_cloned = rules.clone();
 
     let fut = async move {
-        let mut tcp = TcpStream::connect((proxy_host.as_str(), proxy_port))
+        let tcp = match transport {
+            ResolvedTransport::Direct {
+                dial_host,
+                use_host_overrides,
+            } => connect_direct_with_overrides(
+                &dial_host,
+                target_port,
+                use_host_overrides.then_some(&rules_cloned),
+            )
             .await
-            .map_err(|e| format!("proxy connect failed: {e}"))?;
+            .map_err(|e| format!("connect error: {e}"))?,
+            ResolvedTransport::HttpProxyPlain {
+                proxy_host,
+                proxy_port,
+                ..
+            } => {
+                let clean_proxy = strip_ipv6_brackets(&proxy_host);
+                let tcp = TcpStream::connect((clean_proxy, proxy_port))
+                    .await
+                    .map_err(|e| format!("HTTP proxy connect error ({clean_proxy}:{proxy_port}): {e}"))?;
+                let _ = tcp.set_nodelay(true);
+                tcp
+            }
+            ResolvedTransport::HttpProxyConnect {
+                proxy_host,
+                proxy_port,
+                username,
+                password,
+                ..
+            } => connect_via_http_proxy_direct(
+                &target_host,
+                target_port,
+                &proxy_host,
+                proxy_port,
+                &username,
+                &password,
+            )
+            .await
+            .map_err(|e| format!("HTTP proxy CONNECT error: {e}"))?,
+            ResolvedTransport::Socks5 {
+                proxy_host,
+                proxy_port,
+                username,
+                password,
+            } => connect_via_socks5_direct(
+                &target_host,
+                target_port,
+                &proxy_host,
+                proxy_port,
+                &username,
+                &password,
+            )
+            .await
+            .map_err(|e| format!("SOCKS5 proxy error: {e}"))?,
+        };
         let _ = tcp.set_nodelay(true);
 
         if use_tls {
-            let target_auth = format_host_for_authority(&target_host);
-            let connect_req = format!(
-                "CONNECT {target_auth}:{target_port} HTTP/1.1\r\nHost: {target_auth}:{target_port}\r\n\r\n"
-            );
-            tcp.write_all(connect_req.as_bytes())
-                .await
-                .map_err(|e| format!("proxy CONNECT write failed: {e}"))?;
-            tcp.flush()
-                .await
-                .map_err(|e| format!("proxy CONNECT flush failed: {e}"))?;
-            let mut reader = BufReader::new(tcp);
-            let mut status_line = String::new();
-            reader
-                .read_line(&mut status_line)
-                .await
-                .map_err(|e| format!("proxy CONNECT read failed: {e}"))?;
-            if !status_line.contains(" 200") {
-                return Err(format!("proxy CONNECT rejected: {}", status_line.trim()));
-            }
-            loop {
-                let mut hdr = String::new();
-                let n = reader
-                    .read_line(&mut hdr)
-                    .await
-                    .map_err(|e| format!("proxy CONNECT header read failed: {e}"))?;
-                if n == 0 || hdr == "\r\n" || hdr == "\n" {
-                    break;
-                }
-            }
-            let tcp = reader.into_inner();
             let server_name = ServerName::try_from(sni_host.clone())
-                .map_err(|e| format!("invalid TLS SNI '{sni_host}': {e}"))?;
-            let connector = TlsConnector::from(build_tls_client_config(opts.strict_tls));
+                .map_err(|e| format!("TLS error: invalid SNI '{sni_host}': {e}"))?;
+            let connector = TlsConnector::from(build_tls_client_config(strict_tls));
             let mut tls = connector
                 .connect(server_name, tcp)
                 .await
-                .map_err(|e| format!("TLS handshake via proxy failed: {e}"))?;
+                .map_err(|e| format!("TLS handshake error ({sni_host}): {e}"))?;
             tls.write_all(&wire_bytes)
                 .await
-                .map_err(|e| format!("write failed: {e}"))?;
-            tls.flush().await.map_err(|e| format!("flush failed: {e}"))?;
+                .map_err(|e| format!("write error: {e}"))?;
+            tls.flush().await.map_err(|e| format!("flush error: {e}"))?;
             let mut tls_reader = BufReader::new(tls);
-            read_raw_response(&mut tls_reader, &method_owned, max_response_bytes)
+            read_raw_response_with_options(&mut tls_reader, &method_owned, read_opts)
                 .await
-                .map_err(|e| format!("read response failed: {e}"))
+                .map_err(|e| format!("read error: {e}"))
         } else {
+            let mut tcp = tcp;
             tcp.write_all(&wire_bytes)
                 .await
-                .map_err(|e| format!("write failed: {e}"))?;
-            tcp.flush().await.map_err(|e| format!("flush failed: {e}"))?;
+                .map_err(|e| format!("write error: {e}"))?;
+            tcp.flush().await.map_err(|e| format!("flush error: {e}"))?;
             let mut reader = BufReader::new(tcp);
-            read_raw_response(&mut reader, &method_owned, max_response_bytes)
+            read_raw_response_with_options(&mut reader, &method_owned, read_opts)
                 .await
-                .map_err(|e| format!("read response failed: {e}"))
+                .map_err(|e| format!("read error: {e}"))
         }
     };
 
@@ -938,9 +1533,9 @@ async fn send_via_http_proxy(
                 }
             }
         } => return Err("operation cancelled".to_owned()),
-        timed = tokio::time::timeout(opts.timeout, fut) => match timed {
+        timed = tokio::time::timeout(timeout, fut) => match timed {
             Ok(res) => res?,
-            Err(_) => return Err(format!("request timed out after {}ms", opts.timeout.as_millis())),
+            Err(_) => return Err(format!("request timed out after {}ms", timeout.as_millis())),
         },
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -974,9 +1569,53 @@ async fn execute_http_spec(
     let overall_started = Instant::now();
     let deadline = overall_started + effective_timeout;
     let (cancel_rx, stop_poller) = spawn_cancel_bridge(Arc::clone(&cancel));
-    let res = execute_http_spec_inner(spec, deadline, cancel_rx, &state).await;
+    let res = execute_http_spec_with_retries(spec, deadline, cancel_rx, &state).await;
     stop_poller.store(true, Ordering::Release);
     res
+}
+
+async fn execute_http_spec_with_retries(
+    spec: HttpRequestSpec,
+    deadline: Instant,
+    mut cancel_rx: watch::Receiver<bool>,
+    state: &PluginStateStore,
+) -> std::result::Result<CompletedHttpResponse, String> {
+    let max_attempts = spec.retries.saturating_add(1);
+    let retry_delay = Duration::from_millis(spec.retry_delay_ms);
+    let mut last_err = String::new();
+
+    for attempt in 0..max_attempts {
+        match execute_http_spec_inner(spec.clone(), deadline, cancel_rx.clone(), state).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                if err == "operation cancelled" || *cancel_rx.borrow() {
+                    return Err("operation cancelled".to_owned());
+                }
+                last_err = err;
+                if attempt + 1 >= max_attempts {
+                    break;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem <= retry_delay {
+                    break;
+                }
+                if !retry_delay.is_zero() {
+                    tokio::select! {
+                        biased;
+                        () = async {
+                            while !*cancel_rx.borrow_and_update() {
+                                if cancel_rx.changed().await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        } => return Err("operation cancelled".to_owned()),
+                        () = tokio::time::sleep(retry_delay) => {}
+                    }
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 
 async fn execute_http_spec_inner(
@@ -986,6 +1625,12 @@ async fn execute_http_spec_inner(
     state: &PluginStateStore,
 ) -> std::result::Result<CompletedHttpResponse, String> {
     let overall_started = Instant::now();
+    let rules = state.network_rules();
+    let read_opts = ReadResponseOptions {
+        max_body_bytes: spec.max_response_bytes,
+        idle_timeout: spec.read_idle_timeout_ms.map(Duration::from_millis),
+        lenient_framing: true,
+    };
 
     match spec.kind {
         HttpRequestKind::Raw {
@@ -995,7 +1640,11 @@ async fn execute_http_spec_inner(
             query,
             mut raw_wire,
             auto_content_length,
+            auto_connection_close,
         } => {
+            if auto_connection_close && !raw_wire_has_header(&raw_wire, "connection") {
+                raw_wire = inject_header_into_raw_wire(&raw_wire, "Connection", "close");
+            }
             if auto_content_length
                 && let Some(pos) = raw_wire.windows(4).position(|w| w == b"\r\n\r\n")
             {
@@ -1012,50 +1661,21 @@ async fn execute_http_spec_inner(
             if remaining.is_zero() {
                 return Err("request timed out".to_owned());
             }
-            let send_opts = SendOptions {
-                timeout: remaining,
-                strict_tls: !spec.insecure,
-                upstream_rules: matches!(spec.proxy, ProxySpec::None)
-                    .then(|| state.network_rules()),
-            };
-            let (raw_resp, duration_ms) = match &spec.proxy {
-                ProxySpec::None => {
-                    let outcome = send_raw_request_with_overrides(
-                        &target,
-                        &raw_wire,
-                        &method,
-                        send_opts,
-                        spec.connect_host.as_deref(),
-                        spec.sni.as_deref(),
-                        spec.max_response_bytes,
-                        cancel_rx,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                    (outcome.response, outcome.duration_ms)
-                }
-                ProxySpec::External(p) | ProxySpec::LocalInternal(p) => {
-                    let mut wire = if target.scheme.eq_ignore_ascii_case("http") {
-                        rewrite_raw_first_line_to_absolute(&raw_wire, &target)
-                    } else {
-                        raw_wire.clone()
-                    };
-                    if matches!(spec.proxy, ProxySpec::LocalInternal(_)) {
-                        wire = inject_header_into_raw_wire(&wire, PLUGIN_INTERNAL_HEADER, "1");
-                    }
-                    send_via_http_proxy(
-                        p,
-                        &target,
-                        &wire,
-                        &method,
-                        send_opts,
-                        spec.sni.as_deref(),
-                        spec.max_response_bytes,
-                        cancel_rx,
-                    )
-                    .await?
-                }
-            };
+            let (raw_resp, duration_ms) = send_plugin_http_wire(
+                &target,
+                &raw_wire,
+                &method,
+                &spec.proxy,
+                &rules,
+                spec.bypass_host_overrides,
+                spec.connect_host.as_deref(),
+                spec.sni.as_deref(),
+                !spec.insecure,
+                remaining,
+                read_opts,
+                cancel_rx,
+            )
+            .await?;
 
             let url_str = ParsedUrl {
                 scheme: target.scheme.clone(),
@@ -1109,8 +1729,6 @@ async fn execute_http_spec_inner(
                     host: url.host.clone(),
                     port: url.port,
                 };
-                let is_http_proxy = !matches!(spec.proxy, ProxySpec::None)
-                    && url.scheme.eq_ignore_ascii_case("http");
                 let add_internal = matches!(spec.proxy, ProxySpec::LocalInternal(_));
                 let wire = build_structured_wire(
                     &url,
@@ -1118,45 +1736,24 @@ async fn execute_http_spec_inner(
                     &headers,
                     &body,
                     auto_content_length,
-                    is_http_proxy,
+                    false,
                     add_internal,
                 );
-                let send_opts = SendOptions {
-                    timeout: remaining,
-                    strict_tls: !spec.insecure,
-                    upstream_rules: matches!(spec.proxy, ProxySpec::None)
-                        .then(|| state.network_rules()),
-                };
-                let (raw_resp, hop_ms) = match &spec.proxy {
-                    ProxySpec::None => {
-                        let outcome = send_raw_request_with_overrides(
-                            &target,
-                            &wire,
-                            &method,
-                            send_opts,
-                            active_connect_host.as_deref(),
-                            active_sni.as_deref(),
-                            spec.max_response_bytes,
-                            cancel_rx.clone(),
-                        )
-                        .await
-                        .map_err(|e| e.to_string())?;
-                        (outcome.response, outcome.duration_ms)
-                    }
-                    ProxySpec::External(p) | ProxySpec::LocalInternal(p) => {
-                        send_via_http_proxy(
-                            p,
-                            &target,
-                            &wire,
-                            &method,
-                            send_opts,
-                            active_sni.as_deref(),
-                            spec.max_response_bytes,
-                            cancel_rx.clone(),
-                        )
-                        .await?
-                    }
-                };
+                let (raw_resp, hop_ms) = send_plugin_http_wire(
+                    &target,
+                    &wire,
+                    &method,
+                    &spec.proxy,
+                    &rules,
+                    spec.bypass_host_overrides,
+                    active_connect_host.as_deref(),
+                    active_sni.as_deref(),
+                    !spec.insecure,
+                    remaining,
+                    read_opts,
+                    cancel_rx.clone(),
+                )
+                .await?;
 
                 if spec.record_to_history && !matches!(spec.proxy, ProxySpec::LocalInternal(_)) {
                     record_exchange_to_history(
@@ -1172,22 +1769,29 @@ async fn execute_http_spec_inner(
                     );
                 }
 
+                let resp_headers = extract_headers_from_raw_head(&raw_resp.raw_head);
                 let location = if spec.follow_redirects
                     && hop < spec.max_redirects
                     && matches!(raw_resp.status_code, 301 | 302 | 303 | 307 | 308)
                 {
-                    extract_headers_from_raw_head(&raw_resp.raw_head)
-                        .into_iter()
+                    resp_headers
+                        .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-                        .map(|(_, v)| v)
+                        .map(|(_, v)| v.clone())
                 } else {
                     None
                 };
 
                 if let Some(loc) = location {
+                    let set_cookies: Vec<String> = resp_headers
+                        .iter()
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                        .map(|(_, v)| v.clone())
+                        .collect();
                     redirects.push(RedirectHop {
                         status: raw_resp.status_code,
                         location: loc.clone(),
+                        set_cookies,
                     });
                     let next_url = resolve_redirect_url(&url, &loc)?;
                     let scheme_changed = !next_url.scheme.eq_ignore_ascii_case(&url.scheme);
@@ -1326,7 +1930,7 @@ fn record_exchange_to_history(
     let Some(history) = state.history_store() else {
         return;
     };
-    let parsed_head = parse_response_head(&raw_resp.raw_head, method).ok();
+    let parsed_head = parse_response_head_lenient(&raw_resp.raw_head, method).ok();
     let mime_type = parsed_head
         .as_ref()
         .and_then(|h| h.framing.content_type.as_deref())
@@ -1422,6 +2026,11 @@ fn completed_response_to_js<'js>(
         let h = Object::new(ctx.clone())?;
         h.set("status", i32::from(hop.status))?;
         h.set("location", hop.location.as_str())?;
+        let sc = Array::new(ctx.clone())?;
+        for (j, c) in hop.set_cookies.iter().enumerate() {
+            sc.set(j, c.as_str())?;
+        }
+        h.set("setCookies", sc)?;
         redirects.set(i, h)?;
     }
     obj.set("redirects", redirects)?;
@@ -1429,6 +2038,11 @@ fn completed_response_to_js<'js>(
     match &resp.error {
         Some(err) => obj.set("error", err.as_str())?,
         None => obj.set("error", Value::new_null(ctx.clone()))?,
+    }
+    if let Ok(proto_val) = ctx.globals().get::<_, Value>("__floatsuite_http_resp_proto")
+        && let Some(proto_obj) = proto_val.as_object()
+    {
+        let _ = obj.set_prototype(Some(proto_obj));
     }
     Ok(obj.into_value())
 }
@@ -1547,24 +2161,198 @@ fn spec_display_url(spec: &HttpRequestSpec) -> String {
     }
 }
 
+fn format_http_timeout_error(
+    raw_err: String,
+    clamped_by_hook: bool,
+    hook_kind: HookKind,
+    requested_ms: u64,
+    effective_ms: u128,
+) -> String {
+    if clamped_by_hook && raw_err.contains("timed out") {
+        let hook_label = match hook_kind {
+            HookKind::Request | HookKind::Response => "onRequest/onResponse 200ms",
+            HookKind::Action | HookKind::Event => "onAction/onEvent 30s",
+            HookKind::Task => "onTask",
+            HookKind::Render => "render 500ms",
+            HookKind::Load => "load 1000ms",
+        };
+        format!(
+            "hook deadline exceeded after {effective_ms}ms ({hook_label} budget clamped request timeoutMs={requested_ms}ms; use floatsuite.task.spawn() for active/slow network requests)"
+        )
+    } else {
+        raw_err
+    }
+}
+
 fn run_single_http<'js>(
     ctx: &Ctx<'js>,
     spec: HttpRequestSpec,
     inv: &ActiveInvocationContext,
     state: &PluginStateStore,
 ) -> Result<Value<'js>> {
-    let effective_timeout = inv
-        .remaining_timeout(spec.timeout_ms)
-        .map_err(|e| throw_err(ctx, e))?;
+    let throw_on_error = spec.throw_on_error;
+    let display_url = spec_display_url(&spec);
+    let requested_ms = spec.timeout_ms;
+    let started = Instant::now();
+
+    let (effective_timeout, clamped_by_hook, hook_kind) =
+        match inv.remaining_timeout_detailed(requested_ms) {
+            Ok(v) => v,
+            Err(e) => {
+                if !throw_on_error {
+                    let resp = CompletedHttpResponse::from_error(display_url, e, 0);
+                    return completed_response_to_js(ctx, &resp);
+                }
+                return Err(throw_err(ctx, e));
+            }
+        };
     if state.is_dry_run() {
-        let resp = CompletedHttpResponse::dry_run(spec_display_url(&spec));
+        let resp = CompletedHttpResponse::dry_run(display_url);
         return completed_response_to_js(ctx, &resp);
     }
     let cancel = inv.cancel_flag();
-    let resp = shared_tokio_runtime()
+    let res = shared_tokio_runtime()
         .block_on(execute_http_spec(spec, effective_timeout, cancel, state.clone()))
-        .map_err(|e| throw_err(ctx, e))?;
-    completed_response_to_js(ctx, &resp)
+        .map_err(|e| {
+            format_http_timeout_error(
+                e,
+                clamped_by_hook,
+                hook_kind,
+                requested_ms,
+                effective_timeout.as_millis(),
+            )
+        });
+    match res {
+        Ok(resp) => completed_response_to_js(ctx, &resp),
+        Err(err) => {
+            if !throw_on_error {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let resp = CompletedHttpResponse::from_error(display_url, err, elapsed);
+                return completed_response_to_js(ctx, &resp);
+            }
+            Err(throw_err(ctx, err))
+        }
+    }
+}
+
+fn merge_batch_item_with_defaults<'js>(
+    ctx: &Ctx<'js>,
+    item: Value<'js>,
+    defaults: Option<&Object<'js>>,
+) -> Result<Value<'js>> {
+    let Some(def) = defaults else {
+        return Ok(item);
+    };
+    let out = Object::new(ctx.clone())?;
+    for prop in def.props::<String, Value<'js>>() {
+        let (k, v) = prop?;
+        if k != "baseUrl" && !v.is_undefined() {
+            out.set(k, v)?;
+        }
+    }
+    let base_url = opt_string(def, "baseUrl")?.unwrap_or_default();
+
+    let item_obj = if let Some(s) = item.as_string() {
+        let o = Object::new(ctx.clone())?;
+        o.set("url", s.to_string()?)?;
+        o
+    } else if let Some(o) = item.as_object() {
+        o.clone()
+    } else {
+        return Ok(item);
+    };
+
+    for prop in item_obj.props::<String, Value<'js>>() {
+        let (k, v) = prop?;
+        if v.is_undefined() {
+            continue;
+        }
+        if k == "headers" {
+            let merged_h = Object::new(ctx.clone())?;
+            if let Ok(dh) = def.get::<_, Value>("headers")
+                && let Some(dho) = dh.as_object()
+            {
+                for hp in dho.props::<String, Value<'js>>() {
+                    let (hk, hv) = hp?;
+                    if !hv.is_undefined() && !hv.is_null() {
+                        merged_h.set(hk, hv)?;
+                    }
+                }
+            }
+            if let Some(iho) = v.as_object() {
+                for hp in iho.props::<String, Value<'js>>() {
+                    let (hk, hv) = hp?;
+                    if hv.is_undefined() || hv.is_null() {
+                        // Remove case-insensitive matching default header
+                        let low = hk.to_ascii_lowercase();
+                        let existing_keys: Vec<String> = merged_h
+                            .props::<String, Value>()
+                            .filter_map(|p| p.ok().map(|(ek, _)| ek))
+                            .filter(|ek| ek.to_ascii_lowercase() == low)
+                            .collect();
+                        for ek in existing_keys {
+                            let _ = merged_h.remove(ek);
+                        }
+                    } else {
+                        let low = hk.to_ascii_lowercase();
+                        let existing_keys: Vec<String> = merged_h
+                            .props::<String, Value>()
+                            .filter_map(|p| p.ok().map(|(ek, _)| ek))
+                            .filter(|ek| ek.to_ascii_lowercase() == low && ek != &hk)
+                            .collect();
+                        for ek in existing_keys {
+                            let _ = merged_h.remove(ek);
+                        }
+                        merged_h.set(hk, hv)?;
+                    }
+                }
+            }
+            out.set("headers", merged_h)?;
+        } else if k == "cookies" {
+            let merged_c = Object::new(ctx.clone())?;
+            if let Ok(dc) = def.get::<_, Value>("cookies")
+                && let Some(dco) = dc.as_object()
+            {
+                for cp in dco.props::<String, Value<'js>>() {
+                    let (ck, cv) = cp?;
+                    if !cv.is_undefined() && !cv.is_null() {
+                        merged_c.set(ck, cv)?;
+                    }
+                }
+            }
+            if let Some(ico) = v.as_object() {
+                for cp in ico.props::<String, Value<'js>>() {
+                    let (ck, cv) = cp?;
+                    if !cv.is_undefined() && !cv.is_null() {
+                        merged_c.set(ck, cv)?;
+                    }
+                }
+            }
+            out.set("cookies", merged_c)?;
+        } else {
+            out.set(k, v)?;
+        }
+    }
+
+    if !base_url.is_empty()
+        && let Some(u) = opt_string(&out, "url")?
+        && !u.starts_with("http://")
+        && !u.starts_with("https://")
+        && !u.starts_with("HTTP://")
+        && !u.starts_with("HTTPS://")
+    {
+        let b = base_url.trim_end_matches('/');
+        let joined = if u.starts_with('?') {
+            format!("{b}/{u}")
+        } else if u.starts_with('/') {
+            format!("{b}{u}")
+        } else {
+            format!("{b}/{u}")
+        };
+        out.set("url", joined)?;
+    }
+
+    Ok(out.into_value())
 }
 
 fn build_http_obj<'js>(
@@ -1574,14 +2362,14 @@ fn build_http_obj<'js>(
 ) -> Result<Object<'js>> {
     let http = Object::new(ctx.clone())?;
 
-    // fs.http.request(opts)
-    {
+    // fs.http.request(opts) & fs.http.tryRequest(opts)
+    for (fn_name, default_throw) in [("request", true), ("tryRequest", false)] {
         let inv = inv.clone();
         let state = state.clone();
         http.set(
-            "request",
+            fn_name,
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, val: Value<'js>| -> Result<Value<'js>> {
-                inv.ensure_not_render("fs.http.request")
+                inv.ensure_not_render(&format!("fs.http.{fn_name}"))
                     .map_err(|e| throw_err(&ctx, e))?;
                 let pid = inv.get();
                 let spec = parse_request_spec(
@@ -1590,6 +2378,7 @@ fn build_http_obj<'js>(
                     None,
                     DEFAULT_HTTP_TIMEOUT_MS,
                     false,
+                    default_throw,
                     &pid,
                     &state,
                 )?;
@@ -1598,14 +2387,14 @@ fn build_http_obj<'js>(
         )?;
     }
 
-    // fs.http.raw(opts)
-    {
+    // fs.http.raw(opts) & fs.http.tryRaw(opts)
+    for (fn_name, default_throw) in [("raw", true), ("tryRaw", false)] {
         let inv = inv.clone();
         let state = state.clone();
         http.set(
-            "raw",
+            fn_name,
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, val: Value<'js>| -> Result<Value<'js>> {
-                inv.ensure_not_render("fs.http.raw")
+                inv.ensure_not_render(&format!("fs.http.{fn_name}"))
                     .map_err(|e| throw_err(&ctx, e))?;
                 let pid = inv.get();
                 let spec = parse_request_spec(
@@ -1614,6 +2403,7 @@ fn build_http_obj<'js>(
                     None,
                     DEFAULT_HTTP_TIMEOUT_MS,
                     false,
+                    default_throw,
                     &pid,
                     &state,
                 )?;
@@ -1625,12 +2415,16 @@ fn build_http_obj<'js>(
         )?;
     }
 
-    // Method shortcuts: get/head/delete/options (url, opts?)
-    for (name, method) in [
-        ("get", "GET"),
-        ("head", "HEAD"),
-        ("delete", "DELETE"),
-        ("options", "OPTIONS"),
+    // Method shortcuts: get/head/delete/options & tryGet/tryHead/tryDelete/tryOptions (url, opts?)
+    for (name, method, default_throw) in [
+        ("get", "GET", true),
+        ("head", "HEAD", true),
+        ("delete", "DELETE", true),
+        ("options", "OPTIONS", true),
+        ("tryGet", "GET", false),
+        ("tryHead", "HEAD", false),
+        ("tryDelete", "DELETE", false),
+        ("tryOptions", "OPTIONS", false),
     ] {
         let inv = inv.clone();
         let state = state.clone();
@@ -1651,6 +2445,7 @@ fn build_http_obj<'js>(
                         Some(method),
                         DEFAULT_HTTP_TIMEOUT_MS,
                         false,
+                        default_throw,
                         &pid,
                         &state,
                     )?;
@@ -1660,8 +2455,15 @@ fn build_http_obj<'js>(
         )?;
     }
 
-    // Body method shortcuts: post/put/patch (url, body?, opts?)
-    for (name, method) in [("post", "POST"), ("put", "PUT"), ("patch", "PATCH")] {
+    // Body method shortcuts: post/put/patch & tryPost/tryPut/tryPatch (url, body?, opts?)
+    for (name, method, default_throw) in [
+        ("post", "POST", true),
+        ("put", "PUT", true),
+        ("patch", "PATCH", true),
+        ("tryPost", "POST", false),
+        ("tryPut", "PUT", false),
+        ("tryPatch", "PATCH", false),
+    ] {
         let inv = inv.clone();
         let state = state.clone();
         http.set(
@@ -1696,6 +2498,7 @@ fn build_http_obj<'js>(
                         Some(method),
                         DEFAULT_HTTP_TIMEOUT_MS,
                         false,
+                        default_throw,
                         &pid,
                         &state,
                     )?;
@@ -1729,6 +2532,13 @@ fn build_http_obj<'js>(
                         Some(v) if v.is_object() => Some(v.into_object().expect("object")),
                         _ => None,
                     };
+                    let defaults_obj: Option<Object<'_>> = match &opts_obj {
+                        Some(o) => {
+                            let v: Value = o.get("defaults")?;
+                            v.as_object().cloned()
+                        }
+                        None => None,
+                    };
                     let concurrency = opts_obj
                         .as_ref()
                         .map(|o| opt_u64(o, "concurrency", DEFAULT_BATCH_CONCURRENCY as u64))
@@ -1749,13 +2559,38 @@ fn build_http_obj<'js>(
                         .min(30_000);
                     let default_record_history = opts_obj
                         .as_ref()
-                        .map(|o| opt_bool(o, "recordToHistory", false))
+                        .map(|o| {
+                            let v1: Value = o.get("recordToHistory")?;
+                            if let Some(b) = v1.as_bool() {
+                                Ok(b)
+                            } else {
+                                opt_bool(o, "recordHistory", false)
+                            }
+                        })
                         .transpose()?
                         .unwrap_or(false);
                     let on_result: Option<Function<'_>> = match &opts_obj {
                         Some(o) => {
                             let v: Value = o.get("onResult")?;
                             v.as_function().cloned()
+                        }
+                        None => None,
+                    };
+                    let on_progress: Option<Function<'_>> = match &opts_obj {
+                        Some(o) => {
+                            let v: Value = o.get("onProgress")?;
+                            v.as_function().cloned()
+                        }
+                        None => None,
+                    };
+                    let task_progress_fn: Option<Function<'_>> = match &opts_obj {
+                        Some(o) => {
+                            let tv: Value = o.get("task")?;
+                            tv.as_object().and_then(|to| {
+                                to.get::<_, Value>("progress")
+                                    .ok()
+                                    .and_then(|f| f.as_function().cloned())
+                            })
                         }
                         None => None,
                     };
@@ -1767,13 +2602,16 @@ fn build_http_obj<'js>(
                     let pid = inv.get();
                     let mut specs = Vec::with_capacity(reqs_arr.len());
                     for idx in 0..reqs_arr.len() {
-                        let item: Value = reqs_arr.get(idx)?;
+                        let raw_item: Value = reqs_arr.get(idx)?;
+                        let merged_item =
+                            merge_batch_item_with_defaults(&ctx, raw_item, defaults_obj.as_ref())?;
                         specs.push(parse_request_spec(
                             &ctx,
-                            item,
+                            merged_item,
                             None,
                             default_timeout_ms,
                             default_record_history,
+                            false,
                             &pid,
                             &state,
                         )?);
@@ -1798,9 +2636,18 @@ fn build_http_obj<'js>(
                                 CompletedHttpResponse::dry_run(spec_display_url(&spec))
                             };
                             let js_resp = completed_response_to_js(&ctx, &resp)?;
+                            let done_n = idx + 1;
                             if !stopped {
                                 if let Some(cb) = &on_result {
                                     let _: Value = cb.call((js_resp.clone(), idx as i32))?;
+                                }
+                                if let Some(cb) = &on_progress {
+                                    let _: Value =
+                                        cb.call((done_n as i32, total as i32, js_resp.clone()))?;
+                                }
+                                if let Some(tp) = &task_progress_fn {
+                                    let msg = format!("{done_n}/{total}");
+                                    let _: Value = tp.call((done_n as f64, total as f64, msg))?;
                                 }
                                 if stop_rule.matches_rust(&resp) {
                                     stopped = true;
@@ -1830,8 +2677,7 @@ fn build_http_obj<'js>(
                     let urls_for_cancelled: Vec<String> =
                         specs.iter().map(spec_display_url).collect();
 
-                    // Single shared cancel/deadline watcher for the entire batch (instead of 2
-                    // polling tasks per item).
+                    // Single shared cancel/deadline watcher for the entire batch.
                     let watcher_stop = Arc::new(AtomicBool::new(false));
                     let _watcher_stop_guard = StopFlagOnDrop(Arc::clone(&watcher_stop));
                     {
@@ -1944,7 +2790,7 @@ fn build_http_obj<'js>(
                             set.spawn(async move {
                                 let _permit = permit;
                                 let started = Instant::now();
-                                let item_resp = match execute_http_spec_inner(
+                                let item_resp = match execute_http_spec_with_retries(
                                     spec,
                                     item_deadline,
                                     item_cancel_rx,
@@ -1988,7 +2834,10 @@ fn build_http_obj<'js>(
                                 received += 1;
                                 let matched_rust = !batch_cancel.load(Ordering::Acquire)
                                     && stop_rule.matches_rust(&resp);
-                                let js_resp = if on_result.is_some() || stop_fn.is_some() {
+                                let need_js = on_result.is_some()
+                                    || on_progress.is_some()
+                                    || stop_fn.is_some();
+                                let js_resp = if need_js {
                                     Some(completed_response_to_js(&ctx, &resp)?)
                                 } else {
                                     None
@@ -2000,6 +2849,15 @@ fn build_http_obj<'js>(
                                     {
                                         let _: Value = cb.call((js_r.clone(), idx as i32))?;
                                     }
+                                    if let Some(cb) = &on_progress
+                                        && !batch_cancel.load(Ordering::Acquire)
+                                    {
+                                        let _: Value = cb.call((
+                                            received as i32,
+                                            total as i32,
+                                            js_r.clone(),
+                                        ))?;
+                                    }
                                     if let Some(pred) = &stop_fn
                                         && !batch_cancel.load(Ordering::Acquire)
                                     {
@@ -2008,6 +2866,13 @@ fn build_http_obj<'js>(
                                             triggered_stop = true;
                                         }
                                     }
+                                }
+                                if let Some(tp) = &task_progress_fn
+                                    && !batch_cancel.load(Ordering::Acquire)
+                                {
+                                    let msg = format!("{received}/{total}");
+                                    let _: Value =
+                                        tp.call((received as f64, total as f64, msg))?;
                                 }
                                 results[idx] = Some(resp);
                                 if triggered_stop {

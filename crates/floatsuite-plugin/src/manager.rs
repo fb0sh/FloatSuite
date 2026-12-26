@@ -291,6 +291,16 @@ impl PluginManager {
         self.task_manager.list_for_plugin(plugin_id)
     }
 
+    /// Cancels a single in-flight background task belonging to `plugin_id`.
+    pub fn cancel_task(&self, plugin_id: &str, task_id: &str) -> bool {
+        self.task_manager.cancel(plugin_id, task_id)
+    }
+
+    /// Removes finished (`Done`/`Error`/`Cancelled`) task records for `plugin_id`.
+    pub fn clear_finished_tasks(&self, plugin_id: &str) -> usize {
+        self.task_manager.clear_finished(plugin_id)
+    }
+
     /// Cancels all in-flight background tasks across all plugins.
     pub fn cancel_all_tasks(&self) -> usize {
         self.task_manager.cancel_all()

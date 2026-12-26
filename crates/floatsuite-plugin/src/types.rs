@@ -898,10 +898,53 @@ pub struct PluginUiOption {
     pub label: String,
 }
 
+fn json_value_to_lenient_string(v: serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn deserialize_string_lenient<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    Ok(json_value_to_lenient_string(val))
+}
+
+fn deserialize_opt_string_lenient<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(serde_json::Value::Null) => None,
+        Some(other) => Some(json_value_to_lenient_string(other)),
+    })
+}
+
+fn deserialize_string_map_lenient<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = std::collections::HashMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|(k, v)| (k, json_value_to_lenient_string(v)))
+        .collect())
+}
+
 /// Key-value row rendered by a declarative `kv` node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginUiKvItem {
     pub key: String,
+    #[serde(deserialize_with = "deserialize_string_lenient")]
     pub value: String,
     #[serde(default)]
     pub mono: bool,
@@ -929,10 +972,19 @@ pub struct PluginUiRowAction {
     pub payload: serde_json::Value,
     #[serde(default)]
     pub variant: PluginUiButtonVariant,
+    #[serde(default)]
+    pub confirm: Option<String>,
+    /// Additional inline row actions deserialized from `table.rows[].actions` while keeping
+    /// `PluginUiTableRow`'s public struct field set 100% backwards-compatible.
+    #[serde(default, skip_serializing)]
+    pub extra: Vec<PluginUiRowAction>,
 }
 
 /// Single row in a declarative `table` node.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Accepts lenient `id` and `cells` values (numbers/bools/null auto-stringified) and supports both
+/// single `action` and multi-button `actions: RowAction[]`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PluginUiTableRow {
     #[serde(default)]
     pub id: Option<String>,
@@ -948,6 +1000,79 @@ pub struct PluginUiTableRow {
     pub context_menu: Vec<PluginUiMenuItem>,
     #[serde(default)]
     pub context: Option<PluginUiItemContext>,
+}
+
+impl PluginUiTableRow {
+    /// Returns all inline action buttons configured on this row (`action` and/or `actions[]`) in
+    /// display order.
+    pub fn all_actions(&self) -> Vec<&PluginUiRowAction> {
+        let mut out = Vec::new();
+        if let Some(first) = self.action.as_ref() {
+            out.push(first);
+            for extra in &first.extra {
+                out.push(extra);
+            }
+        }
+        out
+    }
+}
+
+impl<'de> Deserialize<'de> for PluginUiTableRow {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawRow {
+            #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+            id: Option<String>,
+            #[serde(default, deserialize_with = "deserialize_string_map_lenient")]
+            cells: std::collections::HashMap<String, String>,
+            #[serde(default)]
+            tone: PluginUiTone,
+            #[serde(default)]
+            action: Option<PluginUiRowAction>,
+            #[serde(default)]
+            actions: Vec<PluginUiRowAction>,
+            #[serde(default)]
+            payload: serde_json::Value,
+            #[serde(default, rename = "contextMenu")]
+            context_menu: Vec<PluginUiMenuItem>,
+            #[serde(default)]
+            context: Option<PluginUiItemContext>,
+        }
+
+        let raw = RawRow::deserialize(deserializer)?;
+        let mut combined = Vec::new();
+        if let Some(mut a) = raw.action {
+            let mut nested = std::mem::take(&mut a.extra);
+            combined.push(a);
+            combined.append(&mut nested);
+        }
+        for mut a in raw.actions {
+            let mut nested = std::mem::take(&mut a.extra);
+            combined.push(a);
+            combined.append(&mut nested);
+        }
+        let action = if combined.is_empty() {
+            None
+        } else {
+            let mut iter = combined.into_iter();
+            let mut head = iter.next().expect("non-empty");
+            head.extra = iter.collect();
+            Some(head)
+        };
+
+        Ok(Self {
+            id: raw.id,
+            cells: raw.cells,
+            tone: raw.tone,
+            action,
+            payload: raw.payload,
+            context_menu: raw.context_menu,
+            context: raw.context,
+        })
+    }
 }
 
 /// Declarative Winc UI component node returned from a plugin's `render(ctx)` hook.
@@ -1078,6 +1203,7 @@ pub enum PluginUiNode {
     },
     Stat {
         label: String,
+        #[serde(deserialize_with = "deserialize_string_lenient")]
         value: String,
         #[serde(default)]
         hint: Option<String>,
@@ -1181,6 +1307,8 @@ pub enum PluginUiNode {
         payload: serde_json::Value,
         #[serde(default)]
         disabled: bool,
+        #[serde(default)]
+        confirm: Option<String>,
     },
     Input {
         id: String,
@@ -1196,6 +1324,19 @@ pub enum PluginUiNode {
         mono: bool,
         #[serde(default, rename = "submitEvent")]
         submit_event: Option<String>,
+        #[serde(default, rename = "changeEvent")]
+        change_event: Option<String>,
+    },
+    #[serde(rename = "taskList")]
+    TaskList {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default, rename = "emptyText")]
+        empty_text: Option<String>,
+        #[serde(default, rename = "showFinished")]
+        show_finished: Option<bool>,
+        #[serde(default, rename = "maxItems")]
+        max_items: Option<usize>,
     },
     Switch {
         id: String,

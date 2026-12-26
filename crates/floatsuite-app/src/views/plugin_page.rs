@@ -7,12 +7,13 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cpui::{Color, IconName, Tone, Ui};
+use cpui::{Color, IconName, Side, Tone, Ui};
 use floatsuite_plugin::{
     ActionTarget, MAX_PLUGIN_TABLE_ROWS, MAX_PLUGIN_UI_MENU_DEPTH, PluginInfo, PluginLogLevel,
-    PluginOrigin, PluginStatus, PluginUiBoxDirection, PluginUiButtonVariant, PluginUiHttpMode,
-    PluginUiItemContext, PluginUiJustify, PluginUiMenuItem, PluginUiNode, PluginUiPage,
-    PluginUiPageLayout, PluginUiSplitDirection, PluginUiTone, ResolvedPluginMenuAction,
+    PluginOrigin, PluginStatus, PluginTaskStatus, PluginTaskSummary, PluginUiBoxDirection,
+    PluginUiButtonVariant, PluginUiHttpMode, PluginUiItemContext, PluginUiJustify,
+    PluginUiMenuItem, PluginUiNode, PluginUiPage, PluginUiPageLayout, PluginUiSplitDirection,
+    PluginUiTone, ResolvedPluginMenuAction,
 };
 
 use crate::state::{
@@ -87,6 +88,11 @@ enum PluginPageAction {
         event_id: String,
         payload: serde_json::Value,
     },
+    CancelTask {
+        plugin_id: String,
+        task_id: String,
+    },
+    ClearFinishedTasks(String),
     CopyText(String),
     SendContextToRepeater(PluginUiItemContext),
     SendContextToAi(PluginUiItemContext),
@@ -508,6 +514,7 @@ pub fn show_plugin_bundle_tab(
                         } else if has_page {
                             // Move `page` out temporarily to avoid deep-cloning the entire
                             // `PluginUiPage` tree on every `App::ui` convergence pass.
+                            let plugin_tasks = app.backend.plugin_manager().tasks_for_plugin(pid);
                             let page_state = app.plugin_pages.entry(pid.to_owned()).or_default();
                             if let Some(page) = page_state.page.take() {
                                 show_declarative_page(
@@ -515,6 +522,7 @@ pub fn show_plugin_bundle_tab(
                                     &page,
                                     page_state,
                                     &other_plugin_actions,
+                                    &plugin_tasks,
                                     ui,
                                     &mut page_action,
                                 );
@@ -582,6 +590,14 @@ pub fn show_plugin_bundle_tab(
                 payload,
             } => {
                 app.dispatch_plugin_page_event(&plugin_id, &event_id, payload);
+            }
+            PluginPageAction::CancelTask { plugin_id, task_id } => {
+                app.backend.plugin_manager().cancel_task(&plugin_id, &task_id);
+                app.request_plugin_page_render(&plugin_id);
+            }
+            PluginPageAction::ClearFinishedTasks(pid) => {
+                app.backend.plugin_manager().clear_finished_tasks(&pid);
+                app.request_plugin_page_render(&pid);
             }
             PluginPageAction::CopyText(text) => {
                 app.clipboard.write_text(ui, &text);
@@ -828,6 +844,7 @@ fn show_declarative_page(
     page: &PluginUiPage,
     page_state: &mut PluginPageState,
     other_plugin_actions: &[ResolvedPluginMenuAction],
+    tasks: &[PluginTaskSummary],
     ui: &mut Ui<'_>,
     out_action: &mut Option<PluginPageAction>,
 ) {
@@ -861,6 +878,7 @@ fn show_declarative_page(
                                             node,
                                             page_state,
                                             other_plugin_actions,
+                                            tasks,
                                             ui,
                                             out_action,
                                         );
@@ -894,6 +912,7 @@ fn show_declarative_page(
                                     node,
                                     page_state,
                                     other_plugin_actions,
+                                    tasks,
                                     ui,
                                     out_action,
                                 );
@@ -1084,12 +1103,14 @@ fn render_plugin_page_context_menu(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_node(
     plugin_id: &str,
     path_hash: u64,
     node: &PluginUiNode,
     page_state: &mut PluginPageState,
     other_plugin_actions: &[ResolvedPluginMenuAction],
+    tasks: &[PluginTaskSummary],
     ui: &mut Ui<'_>,
     out_action: &mut Option<PluginPageAction>,
 ) {
@@ -1112,6 +1133,7 @@ fn render_node(
                                 child,
                                 page_state,
                                 other_plugin_actions,
+                                tasks,
                                 ui,
                                 out_action,
                             );
@@ -1145,6 +1167,7 @@ fn render_node(
                             child,
                             page_state,
                             other_plugin_actions,
+                            tasks,
                             ui,
                             out_action,
                         );
@@ -1173,6 +1196,7 @@ fn render_node(
                                 child,
                                 page_state,
                                 other_plugin_actions,
+                                tasks,
                                 ui,
                                 out_action,
                             );
@@ -1216,6 +1240,7 @@ fn render_node(
                                 child,
                                 page_state,
                                 other_plugin_actions,
+                                tasks,
                                 ui,
                                 out_action,
                             );
@@ -1282,6 +1307,7 @@ fn render_node(
                                         child,
                                         page_state,
                                         other_plugin_actions,
+                                        tasks,
                                         ui,
                                         out_action,
                                     );
@@ -1305,6 +1331,7 @@ fn render_node(
                                         child,
                                         page_state,
                                         other_plugin_actions,
+                                        tasks,
                                         ui,
                                         out_action,
                                     );
@@ -1387,6 +1414,7 @@ fn render_node(
                                     child,
                                     page_state,
                                     other_plugin_actions,
+                                    tasks,
                                     ui,
                                     out_action,
                                 );
@@ -1427,6 +1455,7 @@ fn render_node(
                                 child,
                                 page_state,
                                 other_plugin_actions,
+                                tasks,
                                 ui,
                                 out_action,
                             );
@@ -1480,6 +1509,7 @@ fn render_node(
                                     child,
                                     page_state,
                                     other_plugin_actions,
+                                    tasks,
                                     ui,
                                     out_action,
                                 );
@@ -1522,6 +1552,7 @@ fn render_node(
                                     child,
                                     page_state,
                                     other_plugin_actions,
+                                    tasks,
                                     ui,
                                     out_action,
                                 );
@@ -1594,6 +1625,7 @@ fn render_node(
                                         child,
                                         page_state,
                                         other_plugin_actions,
+                                        tasks,
                                         ui,
                                         out_action,
                                     );
@@ -1879,7 +1911,9 @@ fn render_node(
             } else {
                 Color::hex(0xf4f6fa)
             };
-            let has_actions = rows.iter().any(|r| r.action.is_some());
+            let max_row_actions = rows.iter().map(|r| r.all_actions().len()).max().unwrap_or(0);
+            let has_actions = max_row_actions > 0;
+            let actions_col_w = ((max_row_actions as f32) * 76.0).clamp(96.0, 260.0);
             let fixed_sum: f32 = columns.iter().filter_map(|c| c.width).sum();
             let compress_widths = fixed_sum > 420.0 || columns.len() >= 5;
             let mut newly_selected: Option<(String, serde_json::Value)> = None;
@@ -1920,7 +1954,7 @@ fn render_node(
                                 });
                             }
                             if has_actions {
-                                ui.row().w(96).justify_end().children(|ui| {
+                                ui.row().w(actions_col_w).justify_end().children(|ui| {
                                     ui.text("操作").text_size(11.5).muted();
                                 });
                             }
@@ -2020,25 +2054,34 @@ fn render_node(
                                             });
                                         }
                                         if has_actions {
-                                            ui.row().w(96).justify_end().children(|ui| {
-                                                if let Some(act) = row.action.as_ref() {
-                                                    let btn = styled_plugin_button(
-                                                        ui,
-                                                        &act.label,
-                                                        act.variant,
-                                                        false,
-                                                    );
-                                                    if btn.clicked() {
-                                                        *out_action = Some(
-                                                            PluginPageAction::DispatchEvent {
-                                                                plugin_id: plugin_id.to_owned(),
-                                                                event_id: act.id.clone(),
-                                                                payload: act.payload.clone(),
+                                            let row_actions = row.all_actions();
+                                            ui.row()
+                                                .w(actions_col_w)
+                                                .gap(4)
+                                                .justify_end()
+                                                .items_center()
+                                                .children(|ui| {
+                                                    for (a_idx, act) in
+                                                        row_actions.iter().enumerate()
+                                                    {
+                                                        ui.key(
+                                                            ("ptbl_act", tbl_key, row_id, a_idx),
+                                                            |ui| {
+                                                                render_plugin_button_with_confirm(
+                                                                    ui,
+                                                                    plugin_id,
+                                                                    &act.label,
+                                                                    act.variant,
+                                                                    false,
+                                                                    act.confirm.as_deref(),
+                                                                    &act.id,
+                                                                    &act.payload,
+                                                                    out_action,
+                                                                );
                                                             },
                                                         );
                                                     }
-                                                }
-                                            });
+                                                });
                                         }
                                     });
 
@@ -2117,14 +2160,19 @@ fn render_node(
             variant,
             payload,
             disabled,
+            confirm,
         } => {
-            if styled_plugin_button(ui, label, *variant, *disabled).clicked() {
-                *out_action = Some(PluginPageAction::DispatchEvent {
-                    plugin_id: plugin_id.to_owned(),
-                    event_id: id.clone(),
-                    payload: payload.clone(),
-                });
-            }
+            render_plugin_button_with_confirm(
+                ui,
+                plugin_id,
+                label,
+                *variant,
+                *disabled,
+                confirm.as_deref(),
+                id,
+                payload,
+                out_action,
+            );
         }
         PluginUiNode::Input {
             id,
@@ -2134,6 +2182,7 @@ fn render_node(
             multiline,
             mono,
             submit_event,
+            change_event,
         } => {
             let mut text = page_state
                 .values
@@ -2164,6 +2213,13 @@ fn render_node(
                     page_state
                         .values
                         .insert(id.clone(), serde_json::Value::String(text.clone()));
+                    if let Some(ev) = change_event.as_deref().filter(|s| !s.trim().is_empty()) {
+                        *out_action = Some(PluginPageAction::DispatchEvent {
+                            plugin_id: plugin_id.to_owned(),
+                            event_id: ev.to_owned(),
+                            payload: serde_json::json!({ "id": id, "value": text }),
+                        });
+                    }
                 }
                 if multiline.is_none()
                     && resp.submitted()
@@ -2179,6 +2235,24 @@ fn render_node(
                     });
                 }
             });
+        }
+        PluginUiNode::TaskList {
+            title,
+            empty_text,
+            show_finished,
+            max_items,
+        } => {
+            render_task_list_node(
+                plugin_id,
+                path_hash,
+                title.as_deref(),
+                empty_text.as_deref(),
+                show_finished.unwrap_or(true),
+                max_items.unwrap_or(20).clamp(1, 50),
+                tasks,
+                ui,
+                out_action,
+            );
         }
         PluginUiNode::Switch {
             id,
@@ -2833,6 +2907,185 @@ fn render_plugin_md_inline(
     if muted {
         let _ = rich.muted();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_plugin_button_with_confirm(
+    ui: &mut Ui<'_>,
+    plugin_id: &str,
+    label: &str,
+    variant: PluginUiButtonVariant,
+    disabled: bool,
+    confirm: Option<&str>,
+    event_id: &str,
+    payload: &serde_json::Value,
+    out_action: &mut Option<PluginPageAction>,
+) {
+    let trig = styled_plugin_button(ui, label, variant, disabled);
+    let Some(prompt) = confirm.map(str::trim).filter(|s| !s.is_empty()) else {
+        if trig.clicked() {
+            *out_action = Some(PluginPageAction::DispatchEvent {
+                plugin_id: plugin_id.to_owned(),
+                event_id: event_id.to_owned(),
+                payload: payload.clone(),
+            });
+        }
+        return;
+    };
+    if disabled {
+        return;
+    }
+    let t = ui.theme();
+    ui.popover(&trig)
+        .side(Side::Bottom)
+        .children(|ui| {
+            ui.column()
+                .w(240)
+                .p(12)
+                .gap(10)
+                .bg(t.background)
+                .children(|ui| {
+                    ui.text(prompt).text_size(12.5);
+                    ui.row().w_fill().justify_end().gap(6).children(|ui| {
+                        if ui.button("取消").small().ghost().clicked() {
+                            ui.close_popover();
+                        }
+                        let confirm_btn = ui.button("确认").small();
+                        let confirmed = if variant == PluginUiButtonVariant::Danger {
+                            confirm_btn.danger().clicked()
+                        } else {
+                            confirm_btn.primary().clicked()
+                        };
+                        if confirmed {
+                            *out_action = Some(PluginPageAction::DispatchEvent {
+                                plugin_id: plugin_id.to_owned(),
+                                event_id: event_id.to_owned(),
+                                payload: payload.clone(),
+                            });
+                            ui.close_popover();
+                        }
+                    });
+                });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_task_list_node(
+    plugin_id: &str,
+    path_hash: u64,
+    title: Option<&str>,
+    empty_text: Option<&str>,
+    show_finished: bool,
+    max_items: usize,
+    tasks: &[PluginTaskSummary],
+    ui: &mut Ui<'_>,
+    out_action: &mut Option<PluginPageAction>,
+) {
+    let t = ui.theme();
+    let active_count = tasks
+        .iter()
+        .filter(|tk| matches!(tk.status, PluginTaskStatus::Queued | PluginTaskStatus::Running))
+        .count();
+    let finished_count = tasks.len().saturating_sub(active_count);
+    let visible: Vec<&PluginTaskSummary> = tasks
+        .iter()
+        .filter(|tk| {
+            show_finished
+                || matches!(tk.status, PluginTaskStatus::Queued | PluginTaskStatus::Running)
+        })
+        .take(max_items)
+        .collect();
+
+    ui.column()
+        .w_fill()
+        .min_w(0)
+        .p(12)
+        .gap(8)
+        .rounded(10)
+        .bg(t.surface)
+        .border(1, t.border)
+        .children(|ui| {
+            // Header sits directly on card surface (Winc no-grey-bar rule)
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.text(title.unwrap_or("后台任务")).text_size(13.0);
+                if active_count > 0 {
+                    ui.badge(format_args!("{active_count} 运行中"))
+                        .tone(Tone::Accent);
+                }
+                ui.spacer();
+                if finished_count > 0
+                    && ui
+                        .button("清理已完成")
+                        .small()
+                        .ghost()
+                        .aria_label("清理已完成后台任务")
+                        .clicked()
+                {
+                    *out_action =
+                        Some(PluginPageAction::ClearFinishedTasks(plugin_id.to_owned()));
+                }
+            });
+
+            if visible.is_empty() {
+                ui.text(empty_text.unwrap_or("暂无后台任务"))
+                    .text_size(12.0)
+                    .muted();
+            } else {
+                for task in visible {
+                    ui.key(("ptask", plugin_id, path_hash, task.id.as_str()), |ui| {
+                        ui.separator();
+                        ui.column().w_fill().gap(4).pt(4).children(|ui| {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text(task.title.as_str())
+                                    .text_size(12.5)
+                                    .truncate();
+                                let (st_label, st_tone) = match task.status {
+                                    PluginTaskStatus::Queued => ("排队中", Tone::Neutral),
+                                    PluginTaskStatus::Running => ("运行中", Tone::Accent),
+                                    PluginTaskStatus::Done => ("已完成", Tone::Success),
+                                    PluginTaskStatus::Error => ("失败", Tone::Danger),
+                                    PluginTaskStatus::Cancelled => ("已取消", Tone::Neutral),
+                                };
+                                ui.badge(st_label).tone(st_tone);
+                                ui.spacer();
+                                if task.total > 0 {
+                                    ui.text(format_args!("{}/{}", task.progress, task.total))
+                                        .text_size(11.5)
+                                        .tabular_nums(true)
+                                        .muted();
+                                }
+                                if matches!(
+                                    task.status,
+                                    PluginTaskStatus::Queued | PluginTaskStatus::Running
+                                ) && ui
+                                    .button("取消")
+                                    .small()
+                                    .ghost()
+                                    .danger()
+                                    .aria_label(format_args!("取消任务 {}", task.title))
+                                    .clicked()
+                                {
+                                    *out_action = Some(PluginPageAction::CancelTask {
+                                        plugin_id: plugin_id.to_owned(),
+                                        task_id: task.id.clone(),
+                                    });
+                                }
+                            });
+                            if task.total > 0 {
+                                let frac =
+                                    (task.progress as f64 / task.total as f64).clamp(0.0, 1.0);
+                                ui.progress(frac);
+                            }
+                            if let Some(err) = task.error.as_deref().filter(|s| !s.is_empty()) {
+                                ui.text(err).text_size(11.5).text_color(t.danger);
+                            } else if !task.message.is_empty() {
+                                ui.text(task.message.as_str()).text_size(11.5).muted();
+                            }
+                        });
+                    });
+                }
+            }
+        });
 }
 
 fn styled_plugin_button(

@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 use std::io::{Cursor, Read};
+use std::time::Duration;
 
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use thiserror::Error;
@@ -127,6 +128,20 @@ pub struct ParsedResponseHead {
 impl FramingHeaders {
     /// Parses HTTP/1.1 framing headers from `httparse` output, validating `Content-Length`.
     pub fn from_httparse(headers: &[httparse::Header<'_>]) -> Result<Self, WireError> {
+        Self::from_httparse_inner(headers, false)
+    }
+
+    /// Lenient variant for active plugin HTTP clients that tolerates real-world quirky response
+    /// headers (e.g. comma-separated identical `Content-Length: 42, 42`) while still rejecting
+    /// conflicting `Content-Length` values.
+    pub fn from_httparse_lenient(headers: &[httparse::Header<'_>]) -> Result<Self, WireError> {
+        Self::from_httparse_inner(headers, true)
+    }
+
+    fn from_httparse_inner(
+        headers: &[httparse::Header<'_>],
+        lenient: bool,
+    ) -> Result<Self, WireError> {
         let mut host_header = None;
         let mut content_length: Option<usize> = None;
         let mut content_type = None;
@@ -149,28 +164,66 @@ impl FramingHeaders {
                 let raw_val = val_str.ok_or_else(|| {
                     WireError::InvalidContentLength("non-UTF-8 Content-Length value".to_string())
                 })?;
-                if raw_val.is_empty() || !raw_val.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(WireError::InvalidContentLength(format!(
-                        "{raw_val:?}: must contain only ASCII digits"
-                    )));
-                }
-                let parsed = raw_val
-                    .parse::<usize>()
-                    .map_err(|e| WireError::InvalidContentLength(format!("{raw_val:?}: {e}")))?;
-                if let Some(prev) = content_length {
-                    if prev != parsed {
+                if lenient && raw_val.contains(',') {
+                    let mut saw_part = false;
+                    for part in raw_val.split(',') {
+                        let p = part.trim();
+                        if p.is_empty() {
+                            continue;
+                        }
+                        saw_part = true;
+                        if !p.bytes().all(|b| b.is_ascii_digit()) {
+                            return Err(WireError::InvalidContentLength(format!(
+                                "{raw_val:?}: must contain only ASCII digits"
+                            )));
+                        }
+                        let parsed = p.parse::<usize>().map_err(|e| {
+                            WireError::InvalidContentLength(format!("{raw_val:?}: {e}"))
+                        })?;
+                        if let Some(prev) = content_length {
+                            if prev != parsed {
+                                return Err(WireError::InvalidContentLength(format!(
+                                    "conflicting Content-Length values: {prev} vs {parsed}"
+                                )));
+                            }
+                        } else {
+                            content_length = Some(parsed);
+                        }
+                    }
+                    if !saw_part {
                         return Err(WireError::InvalidContentLength(format!(
-                            "conflicting Content-Length values: {prev} vs {parsed}"
+                            "{raw_val:?}: must contain only ASCII digits"
                         )));
                     }
                 } else {
-                    content_length = Some(parsed);
+                    if raw_val.is_empty() || !raw_val.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(WireError::InvalidContentLength(format!(
+                            "{raw_val:?}: must contain only ASCII digits"
+                        )));
+                    }
+                    let parsed = raw_val.parse::<usize>().map_err(|e| {
+                        WireError::InvalidContentLength(format!("{raw_val:?}: {e}"))
+                    })?;
+                    if let Some(prev) = content_length {
+                        if prev != parsed {
+                            return Err(WireError::InvalidContentLength(format!(
+                                "conflicting Content-Length values: {prev} vs {parsed}"
+                            )));
+                        }
+                    } else {
+                        content_length = Some(parsed);
+                    }
                 }
             } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
                 has_transfer_encoding = true;
-                let v = val_str.ok_or_else(|| {
-                    WireError::InvalidChunkedEncoding("non-UTF-8 Transfer-Encoding header".into())
-                })?;
+                let Some(v) = val_str else {
+                    if lenient {
+                        continue;
+                    }
+                    return Err(WireError::InvalidChunkedEncoding(
+                        "non-UTF-8 Transfer-Encoding header".into(),
+                    ));
+                };
                 for part in v.split(',') {
                     let token = part.trim();
                     if !token.is_empty() {
@@ -422,6 +475,7 @@ pub fn parse_request_head(raw_head: &[u8]) -> Result<ParsedRequestHead, WireErro
 fn parse_response_with_headers<'a>(
     parse_buf: &'a [u8],
     headers: &mut [httparse::Header<'a>],
+    lenient: bool,
 ) -> Result<Option<(u16, String, u8, FramingHeaders)>, WireError> {
     let mut resp = httparse::Response::new(headers);
     match resp.parse(parse_buf) {
@@ -431,7 +485,11 @@ fn parse_response_with_headers<'a>(
                 .ok_or_else(|| WireError::InvalidResponse("missing status code".into()))?;
             let reason = resp.reason.unwrap_or("").to_string();
             let minor = resp.version.unwrap_or(1);
-            let framing = FramingHeaders::from_httparse(resp.headers)?;
+            let framing = if lenient {
+                FramingHeaders::from_httparse_lenient(resp.headers)?
+            } else {
+                FramingHeaders::from_httparse(resp.headers)?
+            };
             Ok(Some((code, reason, minor, framing)))
         }
         Ok(httparse::Status::Partial) => {
@@ -447,16 +505,36 @@ pub fn parse_response_head(
     raw_head: &[u8],
     request_method: &str,
 ) -> Result<ParsedResponseHead, WireError> {
+    parse_response_head_inner(raw_head, request_method, false)
+}
+
+/// Lenient variant of [`parse_response_head`] for active plugin HTTP clients.
+pub fn parse_response_head_lenient(
+    raw_head: &[u8],
+    request_method: &str,
+) -> Result<ParsedResponseHead, WireError> {
+    parse_response_head_inner(raw_head, request_method, true)
+}
+
+fn parse_response_head_inner(
+    raw_head: &[u8],
+    request_method: &str,
+    lenient: bool,
+) -> Result<ParsedResponseHead, WireError> {
     let (status_code, reason, minor_version, framing) =
         with_normalized_head_buf(raw_head, |parse_buf| {
             let mut stack_headers = [httparse::EMPTY_HEADER; INITIAL_HEADERS];
-            if let Some(parsed) = parse_response_with_headers(parse_buf, &mut stack_headers)? {
+            if let Some(parsed) =
+                parse_response_with_headers(parse_buf, &mut stack_headers, lenient)?
+            {
                 return Ok(parsed);
             }
             let mut header_cap = (INITIAL_HEADERS * 2).min(MAX_HEADERS);
             loop {
                 let mut headers = vec![httparse::EMPTY_HEADER; header_cap];
-                if let Some(parsed) = parse_response_with_headers(parse_buf, &mut headers)? {
+                if let Some(parsed) =
+                    parse_response_with_headers(parse_buf, &mut headers, lenient)?
+                {
                     return Ok(parsed);
                 }
                 if header_cap >= MAX_HEADERS {
@@ -713,6 +791,309 @@ pub async fn read_raw_request<R: AsyncBufRead + Unpin>(
         },
         truncated,
     )))
+}
+
+/// Options for [`read_raw_response_with_options`], supporting lenient framing and per-read idle
+/// timeouts for active plugin HTTP clients without changing strict Proxy/Repeater framing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadResponseOptions {
+    pub max_body_bytes: usize,
+    /// Optional idle timeout applied after response headers arrive. When a close-delimited or
+    /// keep-alive server stops sending bytes without closing the socket, returns the already-read
+    /// headers and body with `truncated = true` instead of hanging until overall timeout.
+    pub idle_timeout: Option<Duration>,
+    /// Tolerates real-world quirky response headers (such as comma-separated identical
+    /// `Content-Length`) and premature EOF/reset after headers arrive.
+    pub lenient_framing: bool,
+}
+
+impl Default for ReadResponseOptions {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: MAX_CAPTURE_BODY_BYTES,
+            idle_timeout: None,
+            lenient_framing: false,
+        }
+    }
+}
+
+fn is_soft_lenient_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::BrokenPipe
+    )
+}
+
+async fn read_until_eof_lenient<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_body: usize,
+    idle_timeout: Option<Duration>,
+    lenient: bool,
+) -> Result<(Vec<u8>, bool), WireError> {
+    let mut body = Vec::new();
+    let mut truncated = false;
+
+    loop {
+        let step = match idle_timeout {
+            Some(idle) => match tokio::time::timeout(idle, reader.fill_buf()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    truncated = true;
+                    break;
+                }
+            },
+            None => reader.fill_buf().await,
+        };
+        let chunk = match step {
+            Ok(c) => c,
+            Err(e) if lenient && is_soft_lenient_io_error(&e) => {
+                truncated = true;
+                break;
+            }
+            Err(e) => return Err(WireError::Io(e)),
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        let keep_room = max_body.saturating_sub(body.len());
+        if keep_room == 0 {
+            truncated = true;
+            break;
+        }
+        let take = chunk.len().min(keep_room);
+        body.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
+    }
+
+    Ok((body, truncated))
+}
+
+async fn read_exact_lenient<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+    out: &mut Vec<u8>,
+    max_body: usize,
+    idle_timeout: Option<Duration>,
+    lenient: bool,
+) -> Result<bool, WireError> {
+    let mut remaining = len;
+    let mut truncated = false;
+
+    while remaining > 0 {
+        let step = match idle_timeout {
+            Some(idle) => match tokio::time::timeout(idle, reader.fill_buf()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    return Ok(true);
+                }
+            },
+            None => reader.fill_buf().await,
+        };
+        let chunk = match step {
+            Ok(c) => c,
+            Err(e) if lenient && is_soft_lenient_io_error(&e) => {
+                return Ok(true);
+            }
+            Err(e) => return Err(WireError::Io(e)),
+        };
+        if chunk.is_empty() {
+            if lenient {
+                return Ok(true);
+            }
+            return Err(WireError::UnexpectedEof);
+        }
+        let keep_room = max_body.saturating_sub(out.len());
+        if keep_room > 0 {
+            let take = chunk.len().min(remaining).min(keep_room);
+            out.extend_from_slice(&chunk[..take]);
+            reader.consume(take);
+            remaining -= take;
+        } else {
+            truncated = true;
+            let take = chunk.len().min(remaining);
+            reader.consume(take);
+            remaining -= take;
+        }
+    }
+    Ok(truncated)
+}
+
+async fn read_chunked_body_lenient<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_body: usize,
+    idle_timeout: Option<Duration>,
+    lenient: bool,
+) -> Result<(Vec<u8>, bool), WireError> {
+    let mut body = Vec::new();
+    let mut truncated = false;
+
+    loop {
+        let size_line_res = match idle_timeout {
+            Some(idle) => match tokio::time::timeout(
+                idle,
+                read_line_crlf_capped(reader, MAX_CHUNK_SIZE_LINE_BYTES, chunk_size_line_too_large),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => return Ok((body, true)),
+            },
+            None => {
+                read_line_crlf_capped(reader, MAX_CHUNK_SIZE_LINE_BYTES, chunk_size_line_too_large)
+                    .await
+            }
+        };
+        let size_line = match size_line_res {
+            Ok(line) => line,
+            Err(WireError::UnexpectedEof) if lenient => return Ok((body, true)),
+            Err(WireError::Io(e)) if lenient && is_soft_lenient_io_error(&e) => {
+                return Ok((body, true));
+            }
+            Err(e) => return Err(e),
+        };
+        let chunk_size = parse_chunk_size(&size_line)?;
+        if chunk_size == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let remaining = MAX_HEADER_BYTES.saturating_sub(trailer_bytes);
+                let tr_res = match idle_timeout {
+                    Some(idle) => match tokio::time::timeout(
+                        idle,
+                        read_line_crlf_capped(reader, remaining, WireError::HeaderTooLarge),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => return Ok((body, true)),
+                    },
+                    None => read_line_crlf_capped(reader, remaining, WireError::HeaderTooLarge).await,
+                };
+                let trailer = match tr_res {
+                    Ok(t) => t,
+                    Err(WireError::HeaderTooLarge(_)) => {
+                        return Err(WireError::HeaderTooLarge(MAX_HEADER_BYTES));
+                    }
+                    Err(WireError::UnexpectedEof) if lenient => return Ok((body, truncated)),
+                    Err(WireError::Io(e)) if lenient && is_soft_lenient_io_error(&e) => {
+                        return Ok((body, truncated));
+                    }
+                    Err(other) => return Err(other),
+                };
+                if trailer.is_empty() {
+                    break;
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
+                if trailer_bytes > MAX_HEADER_BYTES {
+                    return Err(WireError::HeaderTooLarge(MAX_HEADER_BYTES));
+                }
+            }
+            return Ok((body, truncated));
+        }
+
+        let chunk_truncated =
+            read_exact_lenient(reader, chunk_size, &mut body, max_body, idle_timeout, lenient)
+                .await?;
+        truncated |= chunk_truncated;
+        let term_res = match idle_timeout {
+            Some(idle) => match tokio::time::timeout(idle, consume_chunk_terminator(reader)).await {
+                Ok(r) => r,
+                Err(_) => return Ok((body, true)),
+            },
+            None => consume_chunk_terminator(reader).await,
+        };
+        match term_res {
+            Ok(()) => {}
+            Err(WireError::UnexpectedEof) if lenient => return Ok((body, true)),
+            Err(WireError::Io(e)) if lenient && is_soft_lenient_io_error(&e) => {
+                return Ok((body, true));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Reads a single raw HTTP/1.1 response from `reader` with customizable framing leniency and
+/// optional post-header idle timeout.
+pub async fn read_raw_response_with_options<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    request_method: &str,
+    opts: ReadResponseOptions,
+) -> Result<RawHttpResponse, WireError> {
+    if opts.idle_timeout.is_none() && !opts.lenient_framing {
+        return read_raw_response(reader, request_method, opts.max_body_bytes).await;
+    }
+
+    for _ in 0..=MAX_INTERIM_RESPONSES {
+        let raw_head = read_head_bytes(reader)
+            .await?
+            .ok_or(WireError::UnexpectedEof)?;
+
+        let parsed = parse_response_head_inner(&raw_head, request_method, opts.lenient_framing)?;
+        if parsed.is_upgrade_101 {
+            return Ok(RawHttpResponse {
+                raw_head,
+                body: Vec::new(),
+                status_code: parsed.status_code,
+                reason: parsed.reason,
+                content_type: parsed.framing.content_type,
+                content_encoding: parsed.framing.content_encoding,
+                is_chunked: false,
+                keep_alive: false,
+                is_upgrade_101: true,
+                truncated: false,
+            });
+        }
+
+        if (100..200).contains(&parsed.status_code) {
+            continue;
+        }
+
+        let max_body = opts.max_body_bytes;
+        let (body, truncated) = if parsed.no_body {
+            (Vec::new(), false)
+        } else if parsed.framing.is_chunked {
+            read_chunked_body_lenient(reader, max_body, opts.idle_timeout, opts.lenient_framing)
+                .await?
+        } else if parsed.framing.has_transfer_encoding {
+            read_until_eof_lenient(reader, max_body, opts.idle_timeout, opts.lenient_framing)
+                .await?
+        } else if let Some(len) = parsed.framing.content_length {
+            let mut body = Vec::with_capacity(len.min(max_body).min(MAX_INITIAL_BODY_CAPACITY));
+            let truncated = read_exact_lenient(
+                reader,
+                len,
+                &mut body,
+                max_body,
+                opts.idle_timeout,
+                opts.lenient_framing,
+            )
+            .await?;
+            (body, truncated)
+        } else {
+            read_until_eof_lenient(reader, max_body, opts.idle_timeout, opts.lenient_framing)
+                .await?
+        };
+
+        return Ok(RawHttpResponse {
+            raw_head,
+            body,
+            status_code: parsed.status_code,
+            reason: parsed.reason,
+            content_type: parsed.framing.content_type,
+            content_encoding: parsed.framing.content_encoding,
+            is_chunked: parsed.framing.is_chunked,
+            keep_alive: parsed.keep_alive,
+            is_upgrade_101: false,
+            truncated,
+        });
+    }
+
+    Err(WireError::InvalidResponse(
+        "too many interim 1xx responses".into(),
+    ))
 }
 
 /// Reads a single raw HTTP/1.1 response from `reader`, skipping interim `1xx` (except `101`).
@@ -2526,5 +2907,71 @@ mod tests {
         let (form_head, _) = toggle_request_method("POST /q HTTP/1.1\r\nHost: a.test", &form);
         let parsed_form = parse_request_head(form_head.as_bytes()).expect("valid form GET");
         assert_eq!(parsed_form.target, "/q?a=1&b=hello+world&c=%20");
+    }
+
+    #[tokio::test]
+    async fn lenient_response_reader_handles_idle_close_delimited_and_duplicate_cl() {
+        // 1) Comma-separated identical Content-Length rejected in strict mode, accepted in lenient mode.
+        let dup_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello";
+        assert!(read_raw_response(&mut Cursor::new(dup_cl.as_slice()), "GET", 1024).await.is_err());
+        let ok = read_raw_response_with_options(
+            &mut Cursor::new(dup_cl.as_slice()),
+            "GET",
+            ReadResponseOptions {
+                max_body_bytes: 1024,
+                idle_timeout: Some(Duration::from_millis(200)),
+                lenient_framing: true,
+            },
+        )
+        .await
+        .expect("lenient should accept identical comma Content-Length");
+        assert_eq!(ok.status_code, 200);
+        assert_eq!(ok.body, b"hello");
+        assert!(!ok.truncated);
+
+        // Conflicting comma Content-Length must still be rejected even in lenient mode.
+        let bad_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello";
+        assert!(
+            read_raw_response_with_options(
+                &mut Cursor::new(bad_cl.as_slice()),
+                "GET",
+                ReadResponseOptions {
+                    max_body_bytes: 1024,
+                    idle_timeout: Some(Duration::from_millis(200)),
+                    lenient_framing: true,
+                },
+            )
+            .await
+            .is_err()
+        );
+
+        // 2) Close-delimited server that sends headers + body and keeps socket open returns
+        //    already-received response on idle_timeout with truncated=true.
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            server
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npartial-ok")
+                .await
+                .expect("write");
+            server.flush().await.expect("flush");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let mut reader = tokio::io::BufReader::new(&mut client);
+        let partial = read_raw_response_with_options(
+            &mut reader,
+            "GET",
+            ReadResponseOptions {
+                max_body_bytes: 1024,
+                idle_timeout: Some(Duration::from_millis(80)),
+                lenient_framing: true,
+            },
+        )
+        .await
+        .expect("idle timeout should return received partial body");
+        assert_eq!(partial.status_code, 200);
+        assert_eq!(partial.body, b"partial-ok");
+        assert!(partial.truncated);
+        writer.abort();
     }
 }

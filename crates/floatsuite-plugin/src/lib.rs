@@ -13,6 +13,7 @@ pub mod pool;
 pub mod quickjs;
 pub mod runtime;
 pub mod scope;
+pub(crate) mod sdk_v2_js;
 pub mod sys_api;
 pub mod tasks;
 pub mod templates;

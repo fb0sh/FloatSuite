@@ -33,15 +33,29 @@ pub async fn connect_raw_tcp(
     connect_direct(clean_host, target_port, rules).await
 }
 
-async fn connect_direct(
+/// Formats a `Basic <base64(user:pass)>` `Proxy-Authorization` header value when credentials
+/// are non-empty.
+pub fn format_proxy_authorization_basic(username: &str, password: &str) -> Option<String> {
+    if username.is_empty() && password.is_empty() {
+        return None;
+    }
+    let creds = format!("{username}:{password}");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
+    Some(format!("Basic {encoded}"))
+}
+
+/// Establishes a raw TCP stream directly to `(target_host, target_port)`, bypassing any
+/// `upstream_proxies` rules while optionally honoring `host_overrides` when `rules` is `Some`.
+pub async fn connect_direct_with_overrides(
     target_host: &str,
     target_port: u16,
-    rules: &ProxyRuntimeRules,
+    rules: Option<&ProxyRuntimeRules>,
 ) -> io::Result<TcpStream> {
+    let clean_host = strip_ipv6_brackets(target_host);
     let dial_host = rules
-        .resolve_host_override(target_host)
+        .and_then(|r| r.resolve_host_override(clean_host))
         .map(strip_ipv6_brackets)
-        .unwrap_or(target_host);
+        .unwrap_or(clean_host);
     let tcp = TcpStream::connect((dial_host, target_port))
         .await
         .map_err(|e| io::Error::new(e.kind(), format!("{dial_host}:{target_port}: {e}")))?;
@@ -49,28 +63,41 @@ async fn connect_direct(
     Ok(tcp)
 }
 
-async fn connect_via_http_proxy(
+async fn connect_direct(
     target_host: &str,
     target_port: u16,
-    rule: &UpstreamProxyRule,
+    rules: &ProxyRuntimeRules,
 ) -> io::Result<TcpStream> {
-    let proxy_host = strip_ipv6_brackets(rule.proxy_host.trim());
-    let mut tcp = TcpStream::connect((proxy_host, rule.proxy_port))
+    connect_direct_with_overrides(target_host, target_port, Some(rules)).await
+}
+
+/// Establishes a tunneled TCP connection through an HTTP proxy using `CONNECT` with optional
+/// Basic authentication, reading the proxy response header byte-by-byte so tunneled protocol
+/// bytes are never over-read or lost.
+pub async fn connect_via_http_proxy_direct(
+    target_host: &str,
+    target_port: u16,
+    proxy_host: &str,
+    proxy_port: u16,
+    username: &str,
+    password: &str,
+) -> io::Result<TcpStream> {
+    let clean_target = strip_ipv6_brackets(target_host);
+    let clean_proxy = strip_ipv6_brackets(proxy_host.trim());
+    let mut tcp = TcpStream::connect((clean_proxy, proxy_port))
         .await
         .map_err(|e| {
             io::Error::new(
                 e.kind(),
-                format!("HTTP upstream proxy {proxy_host}:{}: {e}", rule.proxy_port),
+                format!("HTTP upstream proxy {clean_proxy}:{proxy_port}: {e}"),
             )
         })?;
     let _ = tcp.set_nodelay(true);
 
-    let authority = format_authority(target_host, target_port);
+    let authority = format_authority(clean_target, target_port);
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-    if !rule.username.is_empty() || !rule.password.is_empty() {
-        let creds = format!("{}:{}", rule.username, rule.password);
-        let encoded = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
-        req.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+    if let Some(auth_val) = format_proxy_authorization_basic(username, password) {
+        req.push_str(&format!("Proxy-Authorization: {auth_val}\r\n"));
     }
     req.push_str("\r\n");
 
@@ -121,23 +148,45 @@ async fn connect_via_http_proxy(
     Ok(tcp)
 }
 
-async fn connect_via_socks5(
+async fn connect_via_http_proxy(
     target_host: &str,
     target_port: u16,
     rule: &UpstreamProxyRule,
 ) -> io::Result<TcpStream> {
-    let proxy_host = strip_ipv6_brackets(rule.proxy_host.trim());
-    let mut tcp = TcpStream::connect((proxy_host, rule.proxy_port))
+    connect_via_http_proxy_direct(
+        target_host,
+        target_port,
+        &rule.proxy_host,
+        rule.proxy_port,
+        &rule.username,
+        &rule.password,
+    )
+    .await
+}
+
+/// Establishes a tunneled TCP connection through a SOCKS5 proxy (RFC 1928 + RFC 1929 optional
+/// username/password authentication).
+pub async fn connect_via_socks5_direct(
+    target_host: &str,
+    target_port: u16,
+    proxy_host: &str,
+    proxy_port: u16,
+    username: &str,
+    password: &str,
+) -> io::Result<TcpStream> {
+    let clean_target = strip_ipv6_brackets(target_host);
+    let clean_proxy = strip_ipv6_brackets(proxy_host.trim());
+    let mut tcp = TcpStream::connect((clean_proxy, proxy_port))
         .await
         .map_err(|e| {
             io::Error::new(
                 e.kind(),
-                format!("SOCKS5 upstream proxy {proxy_host}:{}: {e}", rule.proxy_port),
+                format!("SOCKS5 upstream proxy {clean_proxy}:{proxy_port}: {e}"),
             )
         })?;
     let _ = tcp.set_nodelay(true);
 
-    let has_auth = !rule.username.is_empty() || !rule.password.is_empty();
+    let has_auth = !username.is_empty() || !password.is_empty();
     let greeting: &[u8] = if has_auth {
         &[0x05, 0x02, 0x00, 0x02]
     } else {
@@ -163,8 +212,8 @@ async fn connect_via_socks5(
                     "SOCKS5 proxy requires username/password authentication",
                 ));
             }
-            let user = rule.username.as_bytes();
-            let pass = rule.password.as_bytes();
+            let user = username.as_bytes();
+            let pass = password.as_bytes();
             if user.len() > 255 || pass.len() > 255 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -202,9 +251,9 @@ async fn connect_via_socks5(
         }
     }
 
-    let mut req = Vec::with_capacity(7 + target_host.len());
+    let mut req = Vec::with_capacity(7 + clean_target.len());
     req.extend_from_slice(&[0x05, 0x01, 0x00]);
-    if let Ok(ip) = target_host.parse::<IpAddr>() {
+    if let Ok(ip) = clean_target.parse::<IpAddr>() {
         match ip {
             IpAddr::V4(v4) => {
                 req.push(0x01);
@@ -216,11 +265,11 @@ async fn connect_via_socks5(
             }
         }
     } else {
-        let domain = target_host.as_bytes();
+        let domain = clean_target.as_bytes();
         if domain.is_empty() || domain.len() > 255 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("invalid SOCKS5 target host {target_host:?}"),
+                format!("invalid SOCKS5 target host {clean_target:?}"),
             ));
         }
         req.push(0x03);
@@ -244,7 +293,7 @@ async fn connect_via_socks5(
         return Err(io::Error::new(
             io::ErrorKind::ConnectionRefused,
             format!(
-                "SOCKS5 proxy refused CONNECT to {target_host}:{target_port} (code 0x{:02x})",
+                "SOCKS5 proxy refused CONNECT to {clean_target}:{target_port} (code 0x{:02x})",
                 hdr[1]
             ),
         ));
@@ -273,6 +322,22 @@ async fn connect_via_socks5(
     }
 
     Ok(tcp)
+}
+
+async fn connect_via_socks5(
+    target_host: &str,
+    target_port: u16,
+    rule: &UpstreamProxyRule,
+) -> io::Result<TcpStream> {
+    connect_via_socks5_direct(
+        target_host,
+        target_port,
+        &rule.proxy_host,
+        rule.proxy_port,
+        &rule.username,
+        &rule.password,
+    )
+    .await
 }
 
 fn format_authority(host: &str, port: u16) -> String {

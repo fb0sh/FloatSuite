@@ -258,6 +258,7 @@ impl WorkerVm {
                 .call((req_obj,))
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
+            let ret = resolve_value_and_drain_jobs(&ctx, ret)?;
             parse_request_patch(&ctx, ret, &orig_req_obj, &req_body_slot, &input.meta.query)
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))
@@ -336,6 +337,7 @@ impl WorkerVm {
                 .call((req_obj, resp_obj))
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
+            let ret = resolve_value_and_drain_jobs(&ctx, ret)?;
             parse_response_patch(&ctx, ret, &orig_resp_obj, &resp_body_slot)
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))
@@ -391,6 +393,7 @@ impl WorkerVm {
                 .call((action_id.to_string(), js_ctx))
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
+            let ret = resolve_value_and_drain_jobs(&ctx, ret)?;
             parse_action_effects(
                 &ctx,
                 ret,
@@ -480,7 +483,7 @@ impl WorkerVm {
         );
         self.arm_timeout(INTERACTIVE_TIMEOUT_MS);
         let mut active_timeout_ms = INTERACTIVE_TIMEOUT_MS;
-        let res = self.context.with(|ctx| {
+        let event_res = self.context.with(|ctx| {
             let ns = ns_handle
                 .clone()
                 .restore(&ctx)
@@ -508,6 +511,7 @@ impl WorkerVm {
                     .call((event_id.to_string(), js_payload, js_ctx))
                     .catch(&ctx)
                     .map_err(|e| format_caught(&e))?;
+                let ret = resolve_value_and_drain_jobs(&ctx, ret)?;
                 if let Some(obj) = ret.as_object() {
                     if let Ok(sv) = obj.get::<_, Value>("setValues")
                         && !sv.is_undefined()
@@ -533,23 +537,45 @@ impl WorkerVm {
                     effects = parsed;
                 }
             }
-
-            let page = if plugin.has_render_hook {
-                self.active_plugin
-                    .set_hook_phase(HookKind::Render, RENDER_TIMEOUT_MS);
-                self.arm_timeout(RENDER_TIMEOUT_MS);
-                active_timeout_ms = RENDER_TIMEOUT_MS;
-                Some(call_render_on_ns(&ctx, &ns, info, logs, &next_ui_ctx)?)
-            } else {
-                None
-            };
-
-            Ok::<PluginEventOutcome, String>(PluginEventOutcome {
+            Ok::<(ActionEffects, HashMap<String, serde_json::Value>, PluginUiContext), String>((
                 effects,
                 set_values,
-                page,
-            })
+                next_ui_ctx,
+            ))
         });
+
+        let res = match event_res {
+            Ok((effects, set_values, next_ui_ctx)) => {
+                if self.timed_out.load(Ordering::Acquire) {
+                    Err("event timed out while draining pending jobs".to_owned())
+                } else if plugin.has_render_hook {
+                    self.active_plugin
+                        .set_hook_phase(HookKind::Render, RENDER_TIMEOUT_MS);
+                    self.arm_timeout(RENDER_TIMEOUT_MS);
+                    active_timeout_ms = RENDER_TIMEOUT_MS;
+                    self.context
+                        .with(|ctx| {
+                            let ns = ns_handle
+                                .clone()
+                                .restore(&ctx)
+                                .map_err(|e| e.to_string())?;
+                            call_render_on_ns(&ctx, &ns, info, logs, &next_ui_ctx)
+                        })
+                        .map(|page| PluginEventOutcome {
+                            effects,
+                            set_values,
+                            page: Some(page),
+                        })
+                } else {
+                    Ok(PluginEventOutcome {
+                        effects,
+                        set_values,
+                        page: None,
+                    })
+                }
+            }
+            Err(err) => Err(err),
+        };
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
         self.active_plugin.end();
@@ -667,6 +693,7 @@ impl WorkerVm {
                 .call((name.to_owned(), js_payload, task_obj))
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
+            let ret = resolve_value_and_drain_jobs(&ctx, ret)?;
             if ret.is_undefined() || ret.is_null() {
                 return Ok::<Option<serde_json::Value>, String>(None);
             }
@@ -760,7 +787,48 @@ fn build_js_ui_context<'js>(
         None => root.set("workspace", Value::new_null(ctx.clone()))?,
     }
 
+    attach_global_prototype(ctx, &root, "__floatsuite_hook_ctx_proto");
     Ok(root.into_value())
+}
+
+/// Resolves a returned `Promise` (if any) and drains all pending QuickJS microtask jobs within
+/// the active VM interrupt deadline so `async`/`await` + `fetch()` works reliably in plugin hooks.
+fn resolve_value_and_drain_jobs<'js>(
+    ctx: &Ctx<'js>,
+    val: Value<'js>,
+) -> std::result::Result<Value<'js>, String> {
+    let resolved = if let Some(promise) = val.as_promise().cloned() {
+        match promise.finish::<Value<'js>>().catch(ctx) {
+            Ok(v) => v,
+            Err(CaughtError::Error(Error::WouldBlock)) => {
+                return Err(
+                    "async hook returned a Promise that never settled (external async timers are unsupported; use floatsuite.sleep(ms) or fetch()/floatsuite.http.*)".to_owned(),
+                );
+            }
+            Err(e) => return Err(format_caught(&e)),
+        }
+    } else {
+        val
+    };
+    if let Err(job_err) = ctx.drain_jobs() {
+        if let Ok(err_val) = job_err.into_value(ctx)
+            && let Some(ex) = err_val.as_exception()
+        {
+            return Err(ex
+                .message()
+                .unwrap_or_else(|| "unhandled Promise rejection".to_owned()));
+        }
+        return Err("unhandled Promise rejection".to_owned());
+    }
+    Ok(resolved)
+}
+
+fn attach_global_prototype<'js>(ctx: &Ctx<'js>, target: &Object<'js>, global_name: &str) {
+    if let Ok(proto_val) = ctx.globals().get::<_, Value>(global_name)
+        && let Some(proto_obj) = proto_val.as_object()
+    {
+        let _ = target.set_prototype(Some(proto_obj));
+    }
 }
 
 fn call_render_on_ns<'js>(
@@ -781,6 +849,7 @@ fn call_render_on_ns<'js>(
         .call((js_ctx,))
         .catch(ctx)
         .map_err(|e| format_caught(&e))?;
+    let ret = resolve_value_and_drain_jobs(ctx, ret)?;
     if ret.is_undefined() || ret.is_null() {
         return Ok(PluginUiPage::default());
     }
@@ -1112,6 +1181,7 @@ fn build_js_request<'js>(
     obj.set("headers", hdr_obj)?;
     install_get_header(ctx, &obj, cached_get_header)?;
     let body_slot = install_lazy_body_props(ctx, &obj, body, None, body_accessed_flag)?;
+    attach_global_prototype(ctx, &obj, "__floatsuite_hook_req_proto");
     Ok((obj, body_slot))
 }
 
@@ -1136,6 +1206,7 @@ fn build_js_response<'js>(
     install_get_header(ctx, &obj, cached_get_header)?;
     let body_slot =
         install_lazy_body_props(ctx, &obj, body, content_encoding, body_accessed_flag)?;
+    attach_global_prototype(ctx, &obj, "__floatsuite_hook_res_proto");
     Ok((obj, body_slot))
 }
 
@@ -1326,6 +1397,7 @@ fn build_js_action_context<'js>(
         Some(sel) => obj.set("selection", sel.as_str())?,
         None => obj.set("selection", Value::new_null(ctx.clone()))?,
     }
+    attach_global_prototype(ctx, &obj, "__floatsuite_hook_ctx_proto");
     Ok((obj, req_handle))
 }
 
