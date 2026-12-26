@@ -1461,7 +1461,7 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
   2. 每次通过 `write_file` 或 `edit_file` 创建或修改 `.floatsuite/plugins/<name>.plugin/index.js`（或包内资源）后，**必须**调用 `check_plugin` 验证；若插件导出了 `onRequest`/`onResponse`，应同时传入贴近场景的 `test_request` / `test_response` 以触发写入数据后的 `render(ctx)` 复测。
   3. 若 `check_plugin` 返回 `ok: false`，立即根据报错信息（及出错位置 JSON 片段）调用 `edit_file` 修复，再重新调用 `check_plugin`，直到 `ok: true` 后再回复用户。
   4. 大字典、密钥表、Payload 列表等资源直接用 `write_file` 写入 `.floatsuite/plugins/<name>.plugin/<resource>` 并用 `fs.bundle.readText/readJson` 读取；写入后 FloatSuite 会自动刷新文件树并立即热重载生效，无需用户再手动复制保存。
-  5. 若插件或项目需要可视化 `.toml` 配置文件，可在 `.toml` 中添加顶层 `[_meta]` 块声明页面文案与控件：`title`/`subtitle`/`description`/`badge`/`badge_tone`/`icon`/`notice`/`general_title`/`order`/`allow_add`/`allow_delete`/`show_keys`，分组元数据 `[_meta.sections.<sec>]`（`title`/`description`/`order`/`collapsible`/`collapsed`/`hidden`），以及字段元数据 `[_meta.fields.<key>]` 或 `[_meta.fields.<sec>.<key>]`（`label`/`description`/`placeholder`/`widget`=`text|password|textarea|select|segmented|switch`/`options`/`unit`/`min`/`max`/`rows`/`readonly`/`hidden`）；`[_meta]` 不会作为数据项渲染且保存时原样保留。
+  5. 若插件或项目需要可视化 `.toml` 配置文件，可在 `.toml` 中添加顶层 `[_meta]` 块声明页面文案、锁定与默认值：`title`/`subtitle`/`description`/`badge`/`badge_tone`/`icon`/`notice`/`general_title`/`order`/`locked`/`allow_add`/`allow_delete`/`show_keys`，分组元数据 `[_meta.sections.<sec>]`（`title`/`description`/`order`/`locked`/`collapsible`/`collapsed`/`hidden`），以及字段元数据 `[_meta.fields.<key>]` 或 `[_meta.fields.<sec>.<key>]`（`label`/`description`/`placeholder`/`widget`=`text|password|textarea|select|segmented|switch`/`options`/`unit`/`min`/`max`/`rows`/`locked`（或 `required`，禁止删除）/`default`（支持单字段与整页一键恢复默认）/`readonly`/`hidden`）；`[_meta]` 不会作为数据项渲染且保存时原样保留。
 
 ## 输出插件代码的格式要求
 当不需要直接改盘、仅在回复中展示插件代码时，只输出一个 ```js 代码块，第一行写包名注释（`.plugin` 后缀，点击「保存插件」会自动保存为 `.floatsuite/plugins/<name>.plugin/index.js` 目录包），例如：
@@ -2782,6 +2782,85 @@ impl FloatSuiteApp {
                 self.lookup_ai_model_info();
             }
         }
+        Ok(())
+    }
+
+    /// Resets the specified built-in `.floatsuite/config/*.toml` section back to its factory
+    /// defaults on disk, hot-reloads live workbench/proxy/AI/plugin state, and refreshes any open
+    /// source editor tab for that config file.
+    pub fn reset_settings_section_to_defaults(
+        &mut self,
+        section: SettingsSection,
+    ) -> Result<(), String> {
+        let (path, label) = {
+            let Some(ws) = self.workspace.as_ref() else {
+                return Err("请先打开一个工作区".to_owned());
+            };
+            match section {
+                SettingsSection::Ai => (
+                    ws.reset_ai_config_file()
+                        .map_err(|err| format!("重置 ai.toml 失败: {err}"))?,
+                    "AI 配置已恢复默认",
+                ),
+                SettingsSection::Proxy => (
+                    ws.reset_proxy_config_file()
+                        .map_err(|err| format!("重置 proxy.toml 失败: {err}"))?,
+                    "代理配置已恢复默认",
+                ),
+                SettingsSection::Workbench => (
+                    ws.reset_workbench_config_file()
+                        .map_err(|err| format!("重置 workbench.toml 失败: {err}"))?,
+                    "工作台配置已恢复默认",
+                ),
+                SettingsSection::Plugins => (
+                    ws.reset_plugins_config_file()
+                        .map_err(|err| format!("重置 plugins.toml 失败: {err}"))?,
+                    "插件配置已恢复默认",
+                ),
+            }
+        };
+
+        self.reload_workspace_config()?;
+
+        if section == SettingsSection::Ai {
+            self.sync_ai_settings_draft_from_workspace(true);
+            self.ai.settings_draft.test_status = AiConnectionTestStatus::Idle;
+            self.ai.models.clear();
+            self.ai.models_key = None;
+            self.ai.models_error = None;
+            self.ai.model_info = None;
+            self.ai.model_info_key = None;
+            self.ai.model_info_error = None;
+        }
+
+        // Sync any open source tab for this config file so it reflects the restored defaults.
+        if let Ok(fresh) = fs::read_to_string(&path) {
+            let mut synced_tab_ids = Vec::new();
+            for (&fid, file) in &mut self.files {
+                if file.path == path {
+                    file.content = fresh.clone();
+                    file.saved_content = fresh.clone();
+                    file.dirty = false;
+                    file.error = None;
+                    file.load_failed = false;
+                    file.undo_stack.clear();
+                    file.redo_stack.clear();
+                    file.clamp_offsets();
+                    synced_tab_ids.push(fid);
+                }
+            }
+            for fid in synced_tab_ids {
+                if let Some(tab) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.kind == TabKind::File(fid))
+                {
+                    tab.dirty = false;
+                }
+            }
+        }
+
+        self.status_message = Some(label.to_owned());
         Ok(())
     }
 

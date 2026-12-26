@@ -89,6 +89,11 @@ pub fn show_toml_editor(
         .as_ref()
         .map(TomlMeta::from_table)
         .unwrap_or_default();
+    let has_defaults = meta.has_any_defaults();
+    let has_non_default = parsed_doc
+        .as_ref()
+        .is_ok_and(|tbl| meta.has_non_default_values(tbl));
+    let mut want_reset_all = false;
 
     let default_subtitle = match kind {
         KnownConfigKind::Proxy => "代理配置 · 保存后自动热重载",
@@ -166,6 +171,20 @@ pub fn show_toml_editor(
                             });
                     });
 
+                if has_defaults {
+                    let reset_btn = ui
+                        .button("恢复默认")
+                        .icon(IconName::Refresh)
+                        .small()
+                        .ghost()
+                        .disabled(!has_non_default)
+                        .aria_label(format_args!("恢复全部默认 {title}"))
+                        .tooltip("将所有配置项恢复为声明的默认值");
+                    if reset_btn.clicked() {
+                        want_reset_all = true;
+                    }
+                }
+
                 let save_btn = if file.dirty {
                     ui.button("保存")
                         .icon(IconName::Save)
@@ -187,6 +206,23 @@ pub fn show_toml_editor(
 
         ui.separator();
 
+        if want_reset_all
+            && let Ok(mut tbl) = parsed_doc.clone()
+            && meta.reset_table_to_defaults(&mut tbl)
+            && let Ok(serialized) = toml::to_string_pretty(&tbl)
+        {
+            file.content = serialized;
+            file.dirty = file.content != file.saved_content;
+            file.clamp_offsets();
+            dirty_update = Some(file.dirty);
+        }
+
+        let effective_parsed = if want_reset_all {
+            toml::from_str::<toml::Table>(&file.content)
+        } else {
+            parsed_doc
+        };
+
         match file.toml_mode {
             TomlEditMode::Source => {
                 let out = show_code_canvas(file, title, clipboard, editor_plugin_actions, ui);
@@ -201,7 +237,7 @@ pub fn show_toml_editor(
                 }
             }
             TomlEditMode::Visual => {
-                if show_toml_visual_form(file, kind, parsed_doc, &meta, ui) {
+                if show_toml_visual_form(file, kind, effective_parsed, &meta, ui) {
                     dirty_update = Some(file.content != file.saved_content);
                 }
             }
@@ -271,15 +307,21 @@ fn show_toml_visual_form(
                 if meta.present
                     && (meta.title.is_some()
                         || meta.description.is_some()
-                        || meta.notice.is_some())
+                        || meta.notice.is_some()
+                        || meta.locked)
                 {
-                    if meta.title.is_some() || meta.description.is_some() {
+                    if meta.title.is_some() || meta.description.is_some() || meta.locked {
                         ui.column().w_fill().gap(4).children(|ui| {
-                            if let Some(page_title) = meta.title.as_deref() {
+                            if meta.title.is_some() || meta.locked {
                                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                    ui.text(page_title).text_size(16.0);
+                                    if let Some(page_title) = meta.title.as_deref() {
+                                        ui.text(page_title).text_size(16.0);
+                                    }
                                     if let Some(badge) = meta.badge.as_deref() {
                                         ui.badge(badge).tone(meta.badge_tone.to_cpui());
+                                    }
+                                    if meta.locked {
+                                        ui.badge("已锁定").tone(cpui::Tone::Neutral);
                                     }
                                 });
                             }
@@ -1015,6 +1057,9 @@ fn show_toml_section_card(
                                     } else {
                                         ui.text(format_args!("[{prefix}]")).mono().text_size(12.5);
                                     }
+                                    if sec_meta.is_some_and(|s| s.locked) && !meta.locked {
+                                        ui.badge("锁定").tone(cpui::Tone::Neutral);
+                                    }
                                 });
                                 if let Some(desc) = sec_meta.and_then(|s| s.description.as_deref())
                                 {
@@ -1103,6 +1148,7 @@ fn show_toml_section_card(
 }
 
 fn show_field_label_block(
+    full_id: &str,
     key: &str,
     meta: &TomlMeta,
     field_meta: Option<&FieldMeta>,
@@ -1110,6 +1156,8 @@ fn show_field_label_block(
 ) {
     let custom_label = field_meta.and_then(|f| f.label.as_deref());
     let description = field_meta.and_then(|f| f.description.as_deref());
+    let show_lock_badge =
+        !meta.locked && field_meta.is_some_and(|f| f.locked) && meta.is_field_locked(full_id);
     ui.column().gap(2).children(|ui| {
         ui.row().gap(6).items_center().children(|ui| {
             if let Some(lbl) = custom_label {
@@ -1122,6 +1170,9 @@ fn show_field_label_block(
                 }
             } else {
                 ui.text(key).mono().text_sm();
+            }
+            if show_lock_badge {
+                ui.badge("锁定").tone(cpui::Tone::Neutral);
             }
             if field_meta.is_some_and(|f| f.readonly) {
                 ui.badge("只读").tone(cpui::Tone::Neutral);
@@ -1171,8 +1222,15 @@ fn show_generic_field(
                 || f.description.is_some()
                 || f.widget.is_some()
                 || f.readonly
+                || f.locked
+                || f.default.is_some()
         });
     let use_mono = field_meta.and_then(|f| f.mono).unwrap_or(!meta.present);
+    let can_reset = !readonly
+        && field_meta
+            .and_then(|f| f.default.as_ref())
+            .is_some_and(|def| val != def);
+    let mut want_reset_field = false;
 
     ui.key(("toml_field", full_id), |ui| {
         match val {
@@ -1184,8 +1242,20 @@ fn show_generic_field(
                     .justify_between()
                     .gap(12)
                     .children(|ui| {
-                        show_field_label_block(key, meta, field_meta, ui);
+                        show_field_label_block(full_id, key, meta, field_meta, ui);
                         ui.row().gap(6).items_center().children(|ui| {
+                            if can_reset
+                                && ui
+                                    .button("恢复默认")
+                                    .icon(IconName::Refresh)
+                                    .small()
+                                    .ghost()
+                                    .aria_label(format_args!("恢复默认 {full_id}"))
+                                    .tooltip("恢复为默认值")
+                                    .clicked()
+                            {
+                                want_reset_field = true;
+                            }
                             if readonly {
                                 ui.badge(if cur { "开启" } else { "关闭" })
                                     .tone(cpui::Tone::Neutral);
@@ -1221,10 +1291,24 @@ fn show_generic_field(
                             .justify_between()
                             .gap(8)
                             .children(|ui| {
-                                show_field_label_block(key, meta, field_meta, ui);
-                                if show_field_delete_button(full_id, allow_delete, ui) {
-                                    delete = true;
-                                }
+                                show_field_label_block(full_id, key, meta, field_meta, ui);
+                                ui.row().gap(4).items_center().children(|ui| {
+                                    if can_reset
+                                        && ui
+                                            .button("恢复默认")
+                                            .icon(IconName::Refresh)
+                                            .small()
+                                            .ghost()
+                                            .aria_label(format_args!("恢复默认 {full_id}"))
+                                            .tooltip("恢复为默认值")
+                                            .clicked()
+                                    {
+                                        want_reset_field = true;
+                                    }
+                                    if show_field_delete_button(full_id, allow_delete, ui) {
+                                        delete = true;
+                                    }
+                                });
                             });
 
                         match effective_widget {
@@ -1399,7 +1483,7 @@ fn show_generic_field(
                     .gap(12)
                     .children(|ui| {
                         if stacked {
-                            show_field_label_block(key, meta, field_meta, ui);
+                            show_field_label_block(full_id, key, meta, field_meta, ui);
                         } else {
                             ui.row().w(180).overflow_hidden().children(|ui| {
                                 ui.text(key).mono().text_sm().truncate();
@@ -1434,6 +1518,18 @@ fn show_generic_field(
                             if let Some(u) = unit {
                                 ui.text(u).text_size(11.5).muted();
                             }
+                            if can_reset
+                                && ui
+                                    .button("恢复默认")
+                                    .icon(IconName::Refresh)
+                                    .small()
+                                    .ghost()
+                                    .aria_label(format_args!("恢复默认 {full_id}"))
+                                    .tooltip("恢复为默认值")
+                                    .clicked()
+                            {
+                                want_reset_field = true;
+                            }
                             if show_field_delete_button(full_id, allow_delete, ui) {
                                 delete = true;
                             }
@@ -1449,7 +1545,7 @@ fn show_generic_field(
                     .gap(12)
                     .children(|ui| {
                         if stacked {
-                            show_field_label_block(key, meta, field_meta, ui);
+                            show_field_label_block(full_id, key, meta, field_meta, ui);
                         } else {
                             ui.row().w(180).overflow_hidden().children(|ui| {
                                 ui.text(key).mono().text_sm().truncate();
@@ -1485,6 +1581,18 @@ fn show_generic_field(
                             if let Some(u) = unit {
                                 ui.text(u).text_size(11.5).muted();
                             }
+                            if can_reset
+                                && ui
+                                    .button("恢复默认")
+                                    .icon(IconName::Refresh)
+                                    .small()
+                                    .ghost()
+                                    .aria_label(format_args!("恢复默认 {full_id}"))
+                                    .tooltip("恢复为默认值")
+                                    .clicked()
+                            {
+                                want_reset_field = true;
+                            }
                             if show_field_delete_button(full_id, allow_delete, ui) {
                                 delete = true;
                             }
@@ -1498,10 +1606,24 @@ fn show_generic_field(
                         .items_center()
                         .justify_between()
                         .children(|ui| {
-                            show_field_label_block(key, meta, field_meta, ui);
-                            if show_field_delete_button(full_id, allow_delete, ui) {
-                                delete = true;
-                            }
+                            show_field_label_block(full_id, key, meta, field_meta, ui);
+                            ui.row().gap(4).items_center().children(|ui| {
+                                if can_reset
+                                    && ui
+                                        .button("恢复默认")
+                                        .icon(IconName::Refresh)
+                                        .small()
+                                        .ghost()
+                                        .aria_label(format_args!("恢复默认 {full_id}"))
+                                        .tooltip("恢复为默认值")
+                                        .clicked()
+                                {
+                                    want_reset_field = true;
+                                }
+                                if show_field_delete_button(full_id, allow_delete, ui) {
+                                    delete = true;
+                                }
+                            });
                         });
                     if show_string_array_editor_with_readonly(
                         full_id,
@@ -1524,7 +1646,7 @@ fn show_generic_field(
                     .gap(12)
                     .children(|ui| {
                         if stacked {
-                            show_field_label_block(key, meta, field_meta, ui);
+                            show_field_label_block(full_id, key, meta, field_meta, ui);
                         } else {
                             ui.row().w(180).overflow_hidden().children(|ui| {
                                 ui.text(key).mono().text_sm().truncate();
@@ -1550,6 +1672,18 @@ fn show_generic_field(
                                 *dt = parsed;
                                 changed = true;
                             }
+                            if can_reset
+                                && ui
+                                    .button("恢复默认")
+                                    .icon(IconName::Refresh)
+                                    .small()
+                                    .ghost()
+                                    .aria_label(format_args!("恢复默认 {full_id}"))
+                                    .tooltip("恢复为默认值")
+                                    .clicked()
+                            {
+                                want_reset_field = true;
+                            }
                             if show_field_delete_button(full_id, allow_delete, ui) {
                                 delete = true;
                             }
@@ -1559,6 +1693,13 @@ fn show_generic_field(
             Value::Table(_) => {}
         }
     });
+
+    if want_reset_field
+        && let Some(def) = field_meta.and_then(|f| f.default.as_ref())
+    {
+        *val = def.clone();
+        changed = true;
+    }
 
     (changed, delete)
 }

@@ -95,6 +95,7 @@ pub struct SectionMeta {
     pub title: Option<String>,
     pub description: Option<String>,
     pub hidden: bool,
+    pub locked: bool,
     pub collapsible: bool,
     pub collapsed: bool,
     pub order: Vec<String>,
@@ -115,6 +116,11 @@ pub struct FieldMeta {
     pub mono: Option<bool>,
     pub readonly: bool,
     pub hidden: bool,
+    /// When `true` (via `locked = true` or `required = true`), this field cannot be deleted
+    /// even if page-level `allow_delete = true`.
+    pub locked: bool,
+    /// Optional default value used by per-field and page-level "Reset to Default" controls.
+    pub default: Option<Value>,
     pub allow_delete: Option<bool>,
 }
 
@@ -132,6 +138,8 @@ pub struct TomlMeta {
     pub notice: Option<MetaNotice>,
     pub general_title: Option<String>,
     pub general_description: Option<String>,
+    /// When `true`, locks the entire schema against deleting any field/section.
+    pub locked: bool,
     /// Whether the inline "Add Key" card is shown (defaults to `false` when `[_meta]` exists, `true` otherwise).
     pub allow_add: bool,
     /// Whether per-field delete buttons are shown (defaults to `false` when `[_meta]` exists, `true` otherwise).
@@ -157,6 +165,7 @@ impl Default for TomlMeta {
             notice: None,
             general_title: None,
             general_description: None,
+            locked: false,
             allow_add: true,
             allow_delete: true,
             show_keys: false,
@@ -188,6 +197,10 @@ impl TomlMeta {
             notice: meta_tbl.get("notice").and_then(parse_notice),
             general_title: get_non_empty_str(meta_tbl, "general_title"),
             general_description: get_non_empty_str(meta_tbl, "general_description"),
+            locked: meta_tbl
+                .get("locked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             allow_add: meta_tbl
                 .get("allow_add")
                 .and_then(Value::as_bool)
@@ -223,11 +236,132 @@ impl TomlMeta {
         self.fields.get(path)
     }
 
+    /// Returns whether a section (or any of its ancestor sections, or the whole page) is locked.
+    pub fn is_section_locked(&self, section_path: &str) -> bool {
+        if self.locked {
+            return true;
+        }
+        let mut prefix = String::new();
+        for seg in section_path.split('.') {
+            if !prefix.is_empty() {
+                prefix.push('.');
+            }
+            prefix.push_str(seg);
+            if self.section(&prefix).is_some_and(|s| s.locked) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns whether a field is locked against deletion (either directly via `locked`/`required`,
+    /// via a locked ancestor section, or via page-level `locked`).
+    pub fn is_field_locked(&self, full_id: &str) -> bool {
+        if self.locked || self.field(full_id).is_some_and(|f| f.locked) {
+            return true;
+        }
+        if let Some((sec_path, _)) = full_id.rsplit_once('.') {
+            return self.is_section_locked(sec_path);
+        }
+        false
+    }
+
     /// Returns whether a field at `full_id` allows deletion.
     pub fn can_delete_field(&self, full_id: &str) -> bool {
+        if self.is_field_locked(full_id) {
+            return false;
+        }
         self.field(full_id)
             .and_then(|f| f.allow_delete)
             .unwrap_or(self.allow_delete)
+    }
+
+    /// Returns whether any visible, editable field declares a `default` value.
+    pub fn has_any_defaults(&self) -> bool {
+        self.fields
+            .values()
+            .any(|f| !f.hidden && !f.readonly && f.default.is_some())
+    }
+
+    /// Returns whether any visible, editable field with a declared `default` currently differs
+    /// from its default (or is missing while locked).
+    pub fn has_non_default_values(&self, root: &toml::Table) -> bool {
+        for (path, fmeta) in &self.fields {
+            if fmeta.hidden || fmeta.readonly {
+                continue;
+            }
+            let Some(def) = fmeta.default.as_ref() else {
+                continue;
+            };
+            match get_value_by_path(root, path) {
+                Some(cur) if cur != def => return true,
+                None if self.is_field_locked(path) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Resets every visible, editable field with a declared `default` back to its default value
+    /// (and restores missing locked fields that have defaults). Returns `true` if any value changed.
+    pub fn reset_table_to_defaults(&self, root: &mut toml::Table) -> bool {
+        let mut changed = false;
+        for (path, fmeta) in &self.fields {
+            if fmeta.hidden || fmeta.readonly {
+                continue;
+            }
+            let Some(def) = fmeta.default.as_ref() else {
+                continue;
+            };
+            let locked = self.is_field_locked(path);
+            if set_value_by_path(root, path, def.clone(), locked) {
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+fn get_value_by_path<'a>(root: &'a toml::Table, path: &str) -> Option<&'a Value> {
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let mut cur = root.get(first)?;
+    for seg in parts {
+        cur = cur.as_table()?.get(seg)?;
+    }
+    Some(cur)
+}
+
+fn set_value_by_path(root: &mut toml::Table, path: &str, val: Value, create_if_missing: bool) -> bool {
+    let parts: Vec<&str> = path.split('.').collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let mut cur_tbl = root;
+    for &seg in &parts[..parts.len() - 1] {
+        if !cur_tbl.contains_key(seg) {
+            if !create_if_missing {
+                return false;
+            }
+            cur_tbl.insert(seg.to_owned(), Value::Table(toml::Table::new()));
+        }
+        match cur_tbl.get_mut(seg) {
+            Some(Value::Table(next)) => cur_tbl = next,
+            _ => return false,
+        }
+    }
+    let leaf = parts[parts.len() - 1];
+    match cur_tbl.get(leaf) {
+        Some(existing) if existing == &val => false,
+        Some(_) => {
+            cur_tbl.insert(leaf.to_owned(), val);
+            true
+        }
+        None if create_if_missing => {
+            cur_tbl.insert(leaf.to_owned(), val);
+            true
+        }
+        None => false,
     }
 }
 
@@ -344,6 +478,7 @@ fn parse_sections_recursive(
         let has_section_attrs = sub.contains_key("title")
             || sub.contains_key("description")
             || sub.contains_key("hidden")
+            || sub.contains_key("locked")
             || sub.contains_key("collapsible")
             || sub.contains_key("collapsed")
             || sub.contains_key("order");
@@ -354,6 +489,7 @@ fn parse_sections_recursive(
                     title: get_non_empty_str(sub, "title"),
                     description: get_non_empty_str(sub, "description"),
                     hidden: sub.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+                    locked: sub.get("locked").and_then(Value::as_bool).unwrap_or(false),
                     collapsible: sub
                         .get("collapsible")
                         .and_then(Value::as_bool)
@@ -384,6 +520,9 @@ const KNOWN_FIELD_META_KEYS: &[&str] = &[
     "mono",
     "readonly",
     "hidden",
+    "locked",
+    "required",
+    "default",
     "allow_delete",
 ];
 
@@ -423,6 +562,11 @@ fn parse_fields_recursive(
 }
 
 fn parse_field_meta(tbl: &toml::Table) -> FieldMeta {
+    let locked = tbl.get("locked").and_then(Value::as_bool).unwrap_or(false)
+        || tbl
+            .get("required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     FieldMeta {
         label: get_non_empty_str(tbl, "label"),
         description: get_non_empty_str(tbl, "description"),
@@ -443,6 +587,8 @@ fn parse_field_meta(tbl: &toml::Table) -> FieldMeta {
         mono: tbl.get("mono").and_then(Value::as_bool),
         readonly: tbl.get("readonly").and_then(Value::as_bool).unwrap_or(false),
         hidden: tbl.get("hidden").and_then(Value::as_bool).unwrap_or(false),
+        locked,
+        default: tbl.get("default").cloned(),
         allow_delete: tbl.get("allow_delete").and_then(Value::as_bool),
     }
 }
@@ -620,5 +766,63 @@ readonly = true
             sort_keys_by_order(input, &order),
             vec!["gamma", "alpha", "beta", "delta"]
         );
+    }
+
+    #[test]
+    fn locked_fields_and_sections_block_deletion_and_defaults_reset_cleanly() {
+        let doc = r#"
+timeout = 9999
+extra = "removable"
+
+[net]
+host = "0.0.0.0"
+
+[_meta]
+allow_delete = true
+
+[_meta.sections.net]
+locked = true
+
+[_meta.fields.timeout]
+locked = true
+default = 5000
+
+[_meta.fields.extra]
+default = "initial"
+
+[_meta.fields.missing_required]
+required = true
+default = "restored"
+
+[_meta.fields."net.host"]
+default = "127.0.0.1"
+"#;
+        let mut tbl: toml::Table = toml::from_str(doc).expect("parse toml");
+        let meta = TomlMeta::from_table(&tbl);
+
+        assert!(meta.is_field_locked("timeout"));
+        assert!(!meta.can_delete_field("timeout"));
+        assert!(meta.is_field_locked("net.host"));
+        assert!(!meta.can_delete_field("net.host"));
+        assert!(meta.is_field_locked("missing_required"));
+        assert!(meta.can_delete_field("extra"));
+
+        assert!(meta.has_any_defaults());
+        assert!(meta.has_non_default_values(&tbl));
+        assert!(meta.reset_table_to_defaults(&mut tbl));
+        assert_eq!(tbl.get("timeout").and_then(Value::as_integer), Some(5000));
+        assert_eq!(tbl.get("extra").and_then(Value::as_str), Some("initial"));
+        assert_eq!(
+            tbl.get("missing_required").and_then(Value::as_str),
+            Some("restored")
+        );
+        assert_eq!(
+            tbl.get("net")
+                .and_then(Value::as_table)
+                .and_then(|t| t.get("host"))
+                .and_then(Value::as_str),
+            Some("127.0.0.1")
+        );
+        assert!(!meta.has_non_default_values(&tbl));
     }
 }

@@ -115,6 +115,7 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut next_section: Option<SettingsSection> = None;
     let mut open_source_toml: Option<std::path::PathBuf> = None;
     let mut jump_dirty_tab: Option<u64> = None;
+    let mut open_reset_confirm = false;
 
     let dirty_tab_id = active_cfg_path
         .as_deref()
@@ -166,8 +167,19 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 ui.spacer();
                 ui.separator();
 
-                if let Some(cfg_path) = active_cfg_path.clone()
-                    && ui
+                if let Some(cfg_path) = active_cfg_path.clone() {
+                    if ui
+                        .button("恢复默认配置")
+                        .icon(IconName::Refresh)
+                        .small()
+                        .ghost()
+                        .w_fill()
+                        .aria_label("恢复当前配置默认值")
+                        .clicked()
+                    {
+                        open_reset_confirm = true;
+                    }
+                    if ui
                         .button(format_args!("查看 {active_cfg_name} 源码"))
                         .icon(IconName::FileCode)
                         .small()
@@ -175,8 +187,9 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .w_fill()
                         .aria_label("查看当前配置文件源码")
                         .clicked()
-                {
-                    open_source_toml = Some(cfg_path);
+                    {
+                        open_source_toml = Some(cfg_path);
+                    }
                 }
 
                 ui.text(format_args!("{open_settings_key} · 实时热重载"))
@@ -229,6 +242,24 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             });
         });
     });
+
+    if open_reset_confirm {
+        ui.open_dialog("reset_settings_section_confirm");
+    }
+    let reset_desc = format!(
+        "确定要将 {active_cfg_name} 恢复为默认值吗？当前分组中的自定义配置将被覆盖并立即生效。"
+    );
+    if ui
+        .alert_dialog("reset_settings_section_confirm", "恢复默认配置？")
+        .description(reset_desc.as_str())
+        .cancel("取消")
+        .confirm("恢复默认")
+        .danger()
+        .confirmed()
+        && let Err(err) = app.reset_settings_section_to_defaults(active_section)
+    {
+        app.status_message = Some(err);
+    }
 
     if let Some(sec) = next_section {
         app.settings_section = sec;

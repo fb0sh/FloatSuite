@@ -491,6 +491,46 @@ impl Workspace {
         Ok(())
     }
 
+    /// Resets `<root>/.floatsuite/config/proxy.toml` on disk to its default values.
+    pub fn reset_proxy_config_file(&self) -> Result<PathBuf, WorkspaceError> {
+        let cfg_dir = self.config_dir();
+        fs::create_dir_all(&cfg_dir)?;
+        let path = self.proxy_config_path();
+        let serialized = toml::to_string_pretty(&ProxyFileConfig::default())?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Resets `<root>/.floatsuite/config/plugins.toml` on disk to its default values.
+    pub fn reset_plugins_config_file(&self) -> Result<PathBuf, WorkspaceError> {
+        let cfg_dir = self.config_dir();
+        fs::create_dir_all(&cfg_dir)?;
+        let path = self.plugins_config_path();
+        let serialized = toml::to_string_pretty(&PluginsFileConfig::default())?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Resets `<root>/.floatsuite/config/workbench.toml` on disk to its default values.
+    pub fn reset_workbench_config_file(&self) -> Result<PathBuf, WorkspaceError> {
+        let cfg_dir = self.config_dir();
+        fs::create_dir_all(&cfg_dir)?;
+        let path = self.workbench_config_path();
+        let serialized = toml::to_string_pretty(&WorkbenchFileConfig::default())?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(path)
+    }
+
+    /// Resets `<root>/.floatsuite/config/ai.toml` on disk to its default values.
+    pub fn reset_ai_config_file(&self) -> Result<PathBuf, WorkspaceError> {
+        let cfg_dir = self.config_dir();
+        fs::create_dir_all(&cfg_dir)?;
+        let path = self.ai_config_path();
+        let serialized = toml::to_string_pretty(&AiFileConfig::default())?;
+        atomic_write(&path, serialized.as_bytes())?;
+        Ok(path)
+    }
+
     /// Persists all modular config files under `<root>/.floatsuite/config/` atomically.
     pub fn save_config(&self) -> Result<(), WorkspaceError> {
         self.save_proxy_config()?;
@@ -835,11 +875,19 @@ impl Workspace {
         Ok(dest)
     }
 
-    /// Returns whether `path` is a protected workspace metadata item (`.floatsuite`, `.floatsuite/config`, `history.flow`, `data.db`, or `stream.proxy`).
+    /// Returns whether `path` is a protected workspace metadata item (`.floatsuite`, built-in
+    /// metadata directories `config`/`plugins`/`repeater`, built-in `.floatsuite/config/*.toml`
+    /// files, `history.flow`, `data.db`, or `stream.proxy`).
     pub fn is_protected_path(&self, path: &Path) -> bool {
         path == self.root
             || path == self.floatsuite_dir()
             || path == self.config_dir()
+            || path == self.plugins_dir()
+            || path == self.repeater_dir()
+            || path == self.proxy_config_path()
+            || path == self.plugins_config_path()
+            || path == self.workbench_config_path()
+            || path == self.ai_config_path()
             || path == self.history_db_path()
             || path == self.data_db_path()
             || path == self.stream_proxy_path()
@@ -1465,15 +1513,34 @@ mod tests {
             Err(WorkspaceError::InvalidMoveTarget(_))
         ));
 
-        // Protected paths cannot be deleted or renamed
-        assert!(matches!(
-            ws.delete_entry(&ws.floatsuite_dir()),
-            Err(WorkspaceError::ProtectedPath(_))
-        ));
-        assert!(matches!(
-            ws.rename_entry(&ws.history_db_path(), "other.flow"),
-            Err(WorkspaceError::ProtectedPath(_))
-        ));
+        // Protected paths (including built-in config files and core `.floatsuite/` dirs) cannot be deleted or renamed
+        for protected in [
+            ws.floatsuite_dir(),
+            ws.config_dir(),
+            ws.plugins_dir(),
+            ws.repeater_dir(),
+            ws.proxy_config_path(),
+            ws.plugins_config_path(),
+            ws.workbench_config_path(),
+            ws.ai_config_path(),
+            ws.history_db_path(),
+            ws.data_db_path(),
+            ws.stream_proxy_path(),
+        ] {
+            assert!(
+                matches!(ws.delete_entry(&protected), Err(WorkspaceError::ProtectedPath(_))),
+                "expected protected delete guard for {}",
+                protected.display()
+            );
+            assert!(
+                matches!(
+                    ws.rename_entry(&protected, "renamed-target"),
+                    Err(WorkspaceError::ProtectedPath(_))
+                ),
+                "expected protected rename guard for {}",
+                protected.display()
+            );
+        }
 
         // Delete file & directory cleanly
         ws.delete_entry(&copy2).expect("delete file");

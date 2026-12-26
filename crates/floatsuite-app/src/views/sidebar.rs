@@ -78,11 +78,29 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     };
 
     let ws_root = app.workspace.as_ref().map(|ws| ws.root.clone());
-    let ws_floatsuite_dir = app.workspace.as_ref().map(|ws| ws.floatsuite_dir());
     let ws_config_dir = app.workspace.as_ref().map(|ws| ws.config_dir());
     let ws_plugins_dir = app.workspace.as_ref().map(|ws| ws.plugins_dir());
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
-    let ws_data_db = app.workspace.as_ref().map(|ws| ws.data_db_path());
+    let ws_protected_paths: Vec<PathBuf> = app
+        .workspace
+        .as_ref()
+        .map(|ws| {
+            vec![
+                ws.root.clone(),
+                ws.floatsuite_dir(),
+                ws.config_dir(),
+                ws.plugins_dir(),
+                ws.repeater_dir(),
+                ws.proxy_config_path(),
+                ws.plugins_config_path(),
+                ws.workbench_config_path(),
+                ws.ai_config_path(),
+                ws.history_db_path(),
+                ws.data_db_path(),
+                ws.stream_proxy_path(),
+            ]
+        })
+        .unwrap_or_default();
     let has_clipboard = app.file_clipboard.is_some();
     let selected_snapshot = app.tree_selection.clone();
     let file_plugin_actions = app.plugin_actions_for_target(ActionTarget::File);
@@ -423,11 +441,10 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         let expanded_snapshot = app.tree_expanded.clone();
                         let ctx = TreeRenderCtx {
                             ws_root: ws_root.as_deref(),
-                            floatsuite_dir: ws_floatsuite_dir.as_deref(),
                             config_dir: ws_config_dir.as_deref(),
                             plugins_dir: ws_plugins_dir.as_deref(),
                             history_db: ws_history_db.as_deref(),
-                            data_db: ws_data_db.as_deref(),
+                            protected_paths: &ws_protected_paths,
                             has_clipboard,
                             selected_paths: &selected_snapshot,
                             expanded_paths: &expanded_snapshot,
@@ -840,11 +857,10 @@ fn renderable_dir_open_label(kind: RenderableDirKind) -> &'static str {
 
 struct TreeRenderCtx<'a> {
     ws_root: Option<&'a Path>,
-    floatsuite_dir: Option<&'a Path>,
     config_dir: Option<&'a Path>,
     plugins_dir: Option<&'a Path>,
     history_db: Option<&'a Path>,
-    data_db: Option<&'a Path>,
+    protected_paths: &'a [PathBuf],
     has_clipboard: bool,
     selected_paths: &'a BTreeSet<PathBuf>,
     expanded_paths: &'a BTreeSet<PathBuf>,
@@ -858,11 +874,7 @@ impl TreeRenderCtx<'_> {
     }
 
     fn is_protected(&self, path: &Path) -> bool {
-        self.ws_root == Some(path)
-            || self.floatsuite_dir == Some(path)
-            || self.config_dir == Some(path)
-            || self.history_db == Some(path)
-            || self.data_db == Some(path)
+        self.protected_paths.iter().any(|p| p.as_path() == path)
     }
 
     fn mutable_batch_for(&self, path: &Path) -> Vec<PathBuf> {

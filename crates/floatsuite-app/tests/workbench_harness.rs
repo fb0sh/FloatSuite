@@ -6397,6 +6397,141 @@ label = "最大重试次数"
     );
 }
 
+#[test]
+fn config_locks_and_restore_defaults_work_for_builtin_settings_and_toml_meta() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join(".floatsuite/config")).expect("create config dir");
+    fs::write(
+        dir.path().join(".floatsuite/config/proxy.toml"),
+        "listen_addr = \"127.0.0.1:9999\"\nintercept_on_start = true\nstrict_upstream_tls = true\n",
+    )
+    .expect("write custom proxy.toml");
+
+    let custom_toml = dir.path().join("locked-demo.toml");
+    fs::write(
+        &custom_toml,
+        r#"timeout = 9000
+note = "custom-text"
+
+[net]
+host = "0.0.0.0"
+
+[_meta]
+title = "锁定与默认测试"
+allow_delete = true
+
+[_meta.sections.net]
+title = "网络监听"
+locked = true
+
+[_meta.fields.timeout]
+label = "请求超时"
+locked = true
+default = 5000
+
+[_meta.fields.note]
+label = "备注"
+default = "hello"
+
+[_meta.fields."net.host"]
+label = "绑定地址"
+default = "127.0.0.1"
+"#,
+    )
+    .expect("write locked-demo.toml");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 900),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // 1) Built-in config files and core `.floatsuite/` directories are protected (no Delete/Rename).
+    h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
+    h.frame();
+    h.secondary_click(Role::TreeItem, "proxy.toml");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "删除").is_none(),
+        "protected built-in proxy.toml must not offer Delete in sidebar context menu"
+    );
+    assert!(
+        h.find(Role::MenuItem, "重命名").is_none(),
+        "protected built-in proxy.toml must not offer Rename in sidebar context menu"
+    );
+    h.key(Key::Escape);
+    h.frame();
+
+    // 2) Settings page "恢复默认配置" resets proxy.toml back to factory defaults after confirmation.
+    h.click(Role::TreeItem, "config");
+    h.frame();
+    h.click(Role::Button, "代理与 TLS");
+    h.frame();
+    assert_eq!(h.app.proxy.listen_addr_input, "127.0.0.1:9999");
+    assert!(h.app.proxy.intercept_enabled);
+    assert!(h.app.proxy.strict_upstream_tls);
+
+    h.click(Role::Button, "恢复当前配置默认值");
+    h.frame();
+    h.click(Role::Button, "恢复默认");
+    h.frame();
+    assert_eq!(h.app.proxy.listen_addr_input, "127.0.0.1:8080");
+    assert!(!h.app.proxy.intercept_enabled);
+    assert!(!h.app.proxy.strict_upstream_tls);
+    let proxy_disk =
+        fs::read_to_string(dir.path().join(".floatsuite/config/proxy.toml")).expect("read proxy.toml");
+    assert!(proxy_disk.contains("listen_addr = \"127.0.0.1:8080\""));
+    assert!(proxy_disk.contains("intercept_on_start = false"));
+
+    // 3) TOML `[_meta]` locked fields/sections block deletion even when `allow_delete = true`,
+    //    and both per-field and page-level "恢复默认" restore declared defaults.
+    h.click(Role::TreeItem, "locked-demo.toml");
+    h.frame();
+    assert!(
+        h.find(Role::Button, "删除字段 timeout").is_none(),
+        "locked field must not show delete button"
+    );
+    assert!(
+        h.find(Role::Button, "删除字段 net.host").is_none(),
+        "field inside locked section must not show delete button"
+    );
+    assert!(
+        h.find(Role::Button, "删除字段 note").is_some(),
+        "unlocked field should remain deletable when allow_delete = true"
+    );
+
+    // Per-field reset on `timeout` (9000 -> 5000)
+    h.click(Role::Button, "恢复默认 timeout");
+    h.frame();
+    assert!(
+        h.find(Role::Button, "恢复默认 timeout").is_none(),
+        "per-field reset button should disappear once value equals default"
+    );
+
+    // Page-level reset restores remaining non-default fields (`note` and `net.host`)
+    h.click(Role::Button, "恢复全部默认 locked-demo.toml");
+    h.frame();
+    assert!(h.find(Role::Button, "恢复默认 note").is_none());
+    assert!(h.find(Role::Button, "恢复默认 net.host").is_none());
+
+    h.click(Role::Button, "保存 locked-demo.toml");
+    h.frame();
+
+    let saved = fs::read_to_string(&custom_toml).expect("read saved locked-demo.toml");
+    let parsed: toml::Table = toml::from_str(&saved).expect("parse saved toml");
+    assert_eq!(parsed.get("timeout").and_then(toml::Value::as_integer), Some(5000));
+    assert_eq!(parsed.get("note").and_then(toml::Value::as_str), Some("hello"));
+    assert_eq!(
+        parsed
+            .get("net")
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("host"))
+            .and_then(toml::Value::as_str),
+        Some("127.0.0.1")
+    );
+    assert!(parsed.get("_meta").is_some(), "saving must preserve [_meta]");
+}
+
+
 
 
 
