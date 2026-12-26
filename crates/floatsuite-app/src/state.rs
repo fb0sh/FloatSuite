@@ -1955,6 +1955,7 @@ pub struct FloatSuiteApp {
     pub tree_selection: BTreeSet<PathBuf>,
     pub tree_expanded: BTreeSet<PathBuf>,
     pub tree_pinned: Vec<PinnedTreeItem>,
+    pub pinned_tree_expanded: BTreeSet<PathBuf>,
     pub file_clipboard: Option<FileClipboard>,
     pub sidebar_modal: Option<SidebarModal>,
     pub sidebar_modal_input: String,
@@ -2148,6 +2149,7 @@ impl FloatSuiteApp {
             tree_selection: BTreeSet::new(),
             tree_expanded: initial_expanded,
             tree_pinned: Vec::new(),
+            pinned_tree_expanded: BTreeSet::new(),
             file_clipboard: None,
             sidebar_modal: None,
             sidebar_modal_input: String::new(),
@@ -2328,6 +2330,7 @@ impl FloatSuiteApp {
         self.tree_selection.clear();
         self.tree_expanded = expanded;
         self.tree_pinned = loaded_pins;
+        self.pinned_tree_expanded.clear();
         self.file_clipboard = None;
         self.sidebar_modal = None;
         self.sidebar_modal_input.clear();
@@ -2506,7 +2509,9 @@ impl FloatSuiteApp {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         if let Some(pos) = self.tree_pinned.iter().position(|item| item.path == path) {
-            self.tree_pinned.remove(pos);
+            let removed = self.tree_pinned.remove(pos);
+            self.pinned_tree_expanded
+                .retain(|p| p != &removed.path && !p.starts_with(&removed.path));
             self.persist_sidebar_pins();
             self.status_message = Some(format!("已取消置顶: {name}"));
         } else {
@@ -3029,6 +3034,8 @@ impl FloatSuiteApp {
                 .retain(|p| p != target && !p.starts_with(target));
             self.tree_expanded
                 .retain(|p| p != target && !p.starts_with(target));
+            self.pinned_tree_expanded
+                .retain(|p| p != target && !p.starts_with(target));
             any_plugin |= self.is_plugin_related_path(target);
             any_cfg |= self.is_config_toml_path(target);
             deleted_count += 1;
@@ -3178,6 +3185,11 @@ impl FloatSuiteApp {
         }
         if pins_changed {
             self.persist_sidebar_pins();
+        }
+        let old_pinned_exp = std::mem::take(&mut self.pinned_tree_expanded);
+        for p in old_pinned_exp {
+            self.pinned_tree_expanded
+                .insert(remap(&p).unwrap_or(p));
         }
 
         let mut updated_titles: HashMap<TabKind, String> = HashMap::new();

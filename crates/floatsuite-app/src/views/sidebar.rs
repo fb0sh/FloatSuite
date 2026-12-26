@@ -46,7 +46,7 @@ enum SidebarAction {
     ExportCa(CaExportFormat),
     OpenPath(PathBuf),
     TogglePin(PathBuf),
-    RevealPinnedDir(PathBuf),
+    TogglePinnedDir(PathBuf),
     RestoreDirExpanded(PathBuf, bool),
     OpenProxy,
     OpenHistory,
@@ -471,10 +471,36 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 SidebarMode::Files => {
                     // Pinned workspace entries stay anchored right below the workspace header
                     // above the scrollable file tree (default: history.flow, stream.proxy, data.db).
+                    // Pinned folders expand recursively right in place inside this section.
                     if ws_root.is_some() && !app.tree_pinned.is_empty() {
-                        let pinned_items = app.tree_pinned.clone();
+                        let pinned_nodes: Vec<FileTreeNode> = app
+                            .tree_pinned
+                            .iter()
+                            .map(|item| {
+                                find_node_in_tree(&app.floatsuite_tree, &item.path)
+                                    .or_else(|| find_node_in_tree(&app.global_tree, &item.path))
+                                    .or_else(|| find_node_in_tree(&app.file_tree, &item.path))
+                                    .cloned()
+                                    .unwrap_or_else(|| FileTreeNode {
+                                        name: path_name_cow(&item.path).into_owned(),
+                                        path: item.path.clone(),
+                                        is_dir: item.is_dir,
+                                        is_http_file: !item.is_dir
+                                            && item
+                                                .path
+                                                .extension()
+                                                .and_then(|e| e.to_str())
+                                                .is_some_and(|e| e.eq_ignore_ascii_case("http")),
+                                        is_symlink: false,
+                                        children: Vec::new(),
+                                    })
+                            })
+                            .collect();
                         let active_selected = app.tree_selected.clone();
+                        let pinned_expanded = app.pinned_tree_expanded.clone();
                         let active_pill_bg = crate::views::active_tab_bg(is_dark);
+                        let needs_scroll =
+                            !pinned_expanded.is_empty() || pinned_nodes.len() > 6;
                         ui.column()
                             .w_fill()
                             .px(6)
@@ -490,177 +516,32 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     .children(|ui| {
                                         ui.text("置顶").text_size(10.5).muted();
                                     });
-                                for item in &pinned_items {
-                                    let p = item.path.clone();
-                                    let name = path_name_cow(&p).into_owned();
-                                    let renderable_kind = item
-                                        .is_dir
-                                        .then(|| ctx.renderable_kind(&p))
-                                        .flatten();
-                                    let icon = if item.is_dir {
-                                        if p == global_root {
-                                            IconName::Globe
-                                        } else if let Some(kind) = renderable_kind {
-                                            renderable_dir_icon(kind)
-                                        } else {
-                                            IconName::Folder
-                                        }
-                                    } else {
-                                        icon_for_file(&p, ctx.history_db)
-                                    };
-                                    let is_active = active_selected.as_deref() == Some(p.as_path());
-                                    let abs_text = p.display().to_string();
-                                    let rel_text = ctx.relative_display(&p);
-                                    ui.key(("pinned_row", &p), |ui| {
-                                        let hovered =
-                                            ui.local(("pinned_row_hover", &p), || false);
-                                        let row_bg = if is_active {
-                                            active_pill_bg
-                                        } else if hovered {
-                                            t.muted
-                                        } else {
-                                            sb_bg
-                                        };
-                                        let mut unpin_clicked = false;
-                                        let (_, row_resp) = ui
-                                            .row()
-                                            .w_fill()
-                                            .h(26)
-                                            .px(4)
-                                            .gap(2)
-                                            .rounded(6)
-                                            .items_center()
-                                            .bg(row_bg)
-                                            .children_with_response(|ui| {
-                                                let hit = ui
-                                                    .stack()
-                                                    .w_fill()
-                                                    .min_w(0)
-                                                    .h_fill()
-                                                    .children(|ui| {
-                                                        ui.row()
-                                                            .w_fill()
-                                                            .h_fill()
-                                                            .px(4)
-                                                            .gap(7)
-                                                            .items_center()
-                                                            .children(|ui| {
-                                                                ui.icon(icon).size(14).text_color(
-                                                                    if is_active {
-                                                                        t.accent
-                                                                    } else {
-                                                                        crate::views::chrome_icon(
-                                                                            is_dark,
-                                                                        )
-                                                                    },
-                                                                );
-                                                                ui.row()
-                                                                    .w_fill()
-                                                                    .min_w(0)
-                                                                    .overflow_hidden()
-                                                                    .children(|ui| {
-                                                                        ui.text(name.as_str())
-                                                                            .text_size(12.5)
-                                                                            .truncate();
-                                                                    });
-                                                            });
-                                                        ui.canvas(Sizing::FILL, Sizing::FILL)
-                                                            .track_pointer()
-                                                            .aria_role(cpui::accesskit::Role::Button)
-                                                            .aria_label(format_args!("置顶项 {name}"))
-                                                            .paint(|_| {})
-                                                    });
-                                                if hit.clicked() {
-                                                    if item.is_dir && renderable_kind.is_none() {
-                                                        action = Some(
-                                                            SidebarAction::RevealPinnedDir(
-                                                                p.clone(),
-                                                            ),
-                                                        );
-                                                    } else {
-                                                        action = Some(SidebarAction::OpenPath(
-                                                            p.clone(),
-                                                        ));
-                                                    }
-                                                }
-                                                ui.context_menu(&hit).children(|ui| {
-                                                    if ui
-                                                        .menu_item("打开")
-                                                        .icon(IconName::FileOpen)
-                                                        .clicked()
-                                                    {
-                                                        if item.is_dir && renderable_kind.is_none()
-                                                        {
-                                                            action = Some(
-                                                                SidebarAction::RevealPinnedDir(
-                                                                    p.clone(),
-                                                                ),
-                                                            );
-                                                        } else {
-                                                            action = Some(SidebarAction::OpenPath(
-                                                                p.clone(),
-                                                            ));
-                                                        }
-                                                    }
-                                                    if ui
-                                                        .menu_item("取消置顶")
-                                                        .icon(IconName::PinOff)
-                                                        .clicked()
-                                                    {
-                                                        action = Some(SidebarAction::TogglePin(
-                                                            p.clone(),
-                                                        ));
-                                                    }
-                                                    ui.menu_separator();
-                                                    if ui
-                                                        .menu_item("复制路径")
-                                                        .icon(IconName::Link)
-                                                        .clicked()
-                                                    {
-                                                        action = Some(SidebarAction::CopyPathText {
-                                                            text: abs_text.clone(),
-                                                            relative: false,
-                                                        });
-                                                    }
-                                                    if ui
-                                                        .menu_item("复制相对路径")
-                                                        .icon(IconName::Copy)
-                                                        .clicked()
-                                                    {
-                                                        action = Some(SidebarAction::CopyPathText {
-                                                            text: rel_text.clone(),
-                                                            relative: true,
-                                                        });
-                                                    }
-                                                });
-                                                if hovered {
-                                                    with_chrome_icons(ui, |ui| {
-                                                        if ui
-                                                            .button("取消置顶")
-                                                            .icon(IconName::PinOff)
-                                                            .icon_only()
-                                                            .small()
-                                                            .ghost()
-                                                            .aria_label(format_args!(
-                                                                "取消置顶 {name}"
-                                                            ))
-                                                            .tooltip("取消置顶")
-                                                            .clicked()
-                                                        {
-                                                            unpin_clicked = true;
-                                                        }
-                                                    });
-                                                }
-                                            });
-                                        ui.local_mut(
-                                            ("pinned_row_hover", &p),
-                                            || false,
-                                            |h| *h = row_resp.hovered(),
-                                        );
-                                        if unpin_clicked {
-                                            action = Some(SidebarAction::TogglePin(p.clone()));
+                                let draw_list = |ui: &mut Ui<'_>,
+                                                 action: &mut Option<SidebarAction>| {
+                                    ui.column().w_fill().gap(1).children(|ui| {
+                                        for node in &pinned_nodes {
+                                            render_pinned_node(
+                                                ui,
+                                                node,
+                                                0,
+                                                true,
+                                                active_selected.as_deref(),
+                                                &pinned_expanded,
+                                                is_dark,
+                                                sb_bg,
+                                                active_pill_bg,
+                                                &ctx,
+                                                action,
+                                            );
                                         }
                                     });
+                                };
+                                if needs_scroll {
+                                    ui.scroll().w_fill().max_h(260).children(|ui| {
+                                        draw_list(ui, &mut action);
+                                    });
+                                } else {
+                                    draw_list(ui, &mut action);
                                 }
                             });
                         ui.separator();
@@ -1168,7 +1049,11 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             }
             SidebarAction::OpenPath(path) => app.open_path(path),
             SidebarAction::TogglePin(path) => app.toggle_sidebar_pin(path),
-            SidebarAction::RevealPinnedDir(dir) => app.reveal_pinned_dir(dir),
+            SidebarAction::TogglePinnedDir(dir) => {
+                if !app.pinned_tree_expanded.remove(&dir) {
+                    app.pinned_tree_expanded.insert(dir);
+                }
+            }
             SidebarAction::RestoreDirExpanded(dir_path, was_open) => {
                 if was_open {
                     app.tree_expanded.insert(dir_path);
@@ -1501,6 +1386,202 @@ impl TreeRenderCtx<'_> {
             .and_then(|root| path.strip_prefix(root).ok())
             .map(|rel| rel.display().to_string())
             .unwrap_or_else(|| path.display().to_string())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_pinned_node(
+    ui: &mut Ui<'_>,
+    node: &FileTreeNode,
+    depth: usize,
+    is_root_pin: bool,
+    active_selected: Option<&Path>,
+    pinned_expanded: &BTreeSet<PathBuf>,
+    is_dark: bool,
+    sb_bg: Color,
+    active_pill_bg: Color,
+    ctx: &TreeRenderCtx<'_>,
+    action: &mut Option<SidebarAction>,
+) {
+    let t = ui.theme();
+    let p = node.path.clone();
+    let name = node.name.as_str();
+    let is_dir = node.is_dir;
+    let protected = ctx.is_protected(&p);
+    let renderable_kind = is_dir.then(|| ctx.renderable_kind(&p)).flatten();
+    let is_expanded = is_dir && pinned_expanded.contains(&p);
+    let icon = if is_dir {
+        if p == ctx.global_root {
+            IconName::Globe
+        } else if let Some(kind) = renderable_kind {
+            renderable_dir_icon(kind)
+        } else if is_expanded {
+            IconName::FolderOpen
+        } else {
+            IconName::Folder
+        }
+    } else {
+        icon_for_file(&p, ctx.history_db)
+    };
+    let is_active = active_selected == Some(p.as_path());
+    let indent = (depth as f32) * 14.0;
+    let aria_prefix = if is_root_pin { "置顶项" } else { "置顶子项" };
+
+    ui.key(("pinned_node", depth, &p), |ui| {
+        let hovered = ui.local(("pinned_node_hover", depth, &p), || false);
+        let row_bg = if is_active {
+            active_pill_bg
+        } else if hovered {
+            t.muted
+        } else {
+            sb_bg
+        };
+        let mut unpin_clicked = false;
+        let mut chevron_clicked = false;
+
+        let (_, row_resp) = ui
+            .row()
+            .w_fill()
+            .h(26)
+            .pl(4.0 + indent)
+            .pr(4.0)
+            .gap(2)
+            .rounded(6)
+            .items_center()
+            .bg(row_bg)
+            .children_with_response(|ui| {
+                if is_dir {
+                    with_chrome_icons(ui, |ui| {
+                        let chev_icon = if is_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        };
+                        if ui
+                            .button(if is_expanded { "折叠" } else { "展开" })
+                            .icon(chev_icon)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .aria_label(format_args!("展开置顶目录 {name}"))
+                            .tooltip(if is_expanded { "折叠目录" } else { "展开目录" })
+                            .clicked()
+                        {
+                            chevron_clicked = true;
+                        }
+                    });
+                } else if depth > 0 {
+                    // Align nested child files neatly with sibling folders.
+                    ui.row().w(20).h(1);
+                }
+
+                let hit = ui
+                    .stack()
+                    .w_fill()
+                    .min_w(0)
+                    .h_fill()
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .h_fill()
+                            .px(4)
+                            .gap(7)
+                            .items_center()
+                            .children(|ui| {
+                                ui.icon(icon).size(14).text_color(if is_active {
+                                    t.accent
+                                } else {
+                                    crate::views::chrome_icon(is_dark)
+                                });
+                                ui.row()
+                                    .w_fill()
+                                    .min_w(0)
+                                    .overflow_hidden()
+                                    .children(|ui| {
+                                        ui.text(name).text_size(12.5).truncate();
+                                    });
+                            });
+                        ui.canvas(Sizing::FILL, Sizing::FILL)
+                            .track_pointer()
+                            .aria_role(cpui::accesskit::Role::Button)
+                            .aria_label(format_args!("{aria_prefix} {name}"))
+                            .paint(|_| {})
+                    });
+
+                let mods = ui.input().shift || ui.input().command;
+                if hit.double_clicked() && !mods && !protected && !is_root_pin {
+                    *action = Some(SidebarAction::PromptRename { target: p.clone() });
+                } else if hit.clicked() {
+                    if is_dir && renderable_kind.is_none() {
+                        *action = Some(SidebarAction::TogglePinnedDir(p.clone()));
+                    } else {
+                        *action = Some(SidebarAction::OpenPath(p.clone()));
+                    }
+                }
+
+                if is_dir {
+                    let mut drop = ui.drop_target::<DraggedTreePaths>(&hit);
+                    if let Some(DraggedTreePaths(srcs)) = drop.drop() {
+                        let filtered: Vec<PathBuf> =
+                            srcs.into_iter().filter(|s| s != &p).collect();
+                        if !filtered.is_empty() {
+                            *action = Some(SidebarAction::MoveEntries {
+                                srcs: filtered,
+                                dest_dir: p.clone(),
+                            });
+                        }
+                    }
+                    render_dir_context_menu(ui, &hit, node, protected, renderable_kind, ctx, action);
+                } else {
+                    render_file_context_menu(ui, &hit, &p, protected, ctx, action);
+                }
+
+                if is_root_pin && hovered {
+                    with_chrome_icons(ui, |ui| {
+                        if ui
+                            .button("取消置顶")
+                            .icon(IconName::PinOff)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .aria_label(format_args!("取消置顶 {name}"))
+                            .tooltip("取消置顶")
+                            .clicked()
+                        {
+                            unpin_clicked = true;
+                        }
+                    });
+                }
+            });
+
+        ui.local_mut(
+            ("pinned_node_hover", depth, &p),
+            || false,
+            |h| *h = row_resp.hovered(),
+        );
+        if chevron_clicked {
+            *action = Some(SidebarAction::TogglePinnedDir(p.clone()));
+        } else if unpin_clicked {
+            *action = Some(SidebarAction::TogglePin(p.clone()));
+        }
+    });
+
+    if is_expanded {
+        for child in &node.children {
+            render_pinned_node(
+                ui,
+                child,
+                depth + 1,
+                false,
+                active_selected,
+                pinned_expanded,
+                is_dark,
+                sb_bg,
+                active_pill_bg,
+                ctx,
+                action,
+            );
+        }
     }
 }
 

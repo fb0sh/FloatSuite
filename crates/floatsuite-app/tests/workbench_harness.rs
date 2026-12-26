@@ -7544,6 +7544,9 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
     let dir = tempfile::tempdir().expect("tempdir");
     let custom_file = dir.path().join("notes.md");
     fs::write(&custom_file, "# Target Notes\n").expect("write notes.md");
+    let custom_dir = dir.path().join("api-specs");
+    fs::create_dir_all(&custom_dir).expect("create api-specs");
+    fs::write(custom_dir.join("auth.json"), "{\"ok\":true}").expect("write auth.json");
 
     let mut h = Harness::with(
         Setup::new().size(1280, 800),
@@ -7578,6 +7581,27 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
     h.click(Role::MenuItem, "取消置顶");
     h.frame();
     assert!(h.find(Role::Button, "置顶项 notes.md").is_none());
+
+    // 2b) Right-click folder `api-specs` -> "置顶", expand it right inside the pinned section,
+    //     and open its child `auth.json`!
+    h.secondary_click(Role::TreeItem, "api-specs");
+    h.frame();
+    h.click(Role::MenuItem, "置顶");
+    h.frame();
+    assert!(h.find(Role::Button, "置顶项 api-specs").is_some());
+    assert!(h.find(Role::Button, "置顶子项 auth.json").is_none());
+    h.click(Role::Button, "置顶项 api-specs");
+    h.frame();
+    assert!(h.find(Role::Button, "置顶子项 auth.json").is_some());
+    h.click(Role::Button, "置顶子项 auth.json");
+    h.frame();
+    assert!(
+        h.app
+            .files
+            .values()
+            .any(|f| f.path.file_name().and_then(|n| n.to_str()) == Some("auth.json")),
+        "clicking child file inside expanded pinned folder should open it"
+    );
 
     // 3) With the right AI sidebar open on a 1280px window, Repeater's Request|Response split
     //    rebalances proportionally so Response's `Render` button stays fully visible inside the pane.
