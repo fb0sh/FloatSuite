@@ -2203,25 +2203,44 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     }
                 });
 
-                let intercept_text = if app.proxy.intercept_enabled {
-                    "Intercept: ON"
+                let intercept_on = app.proxy.intercept_enabled;
+                let intercept_text = if intercept_on {
+                    "Intercept ON"
                 } else {
-                    "Intercept: OFF"
+                    "Intercept OFF"
                 };
+                let intercept_dot = if intercept_on {
+                    t.accent
+                } else {
+                    t.muted_foreground.alpha(0.45)
+                };
+                let mut intercept_theme = ui.theme();
+                if intercept_on {
+                    intercept_theme.foreground = t.accent;
+                }
                 ui.row()
+                    .pl(6)
+                    .pr(2)
+                    .gap(4)
+                    .items_center()
                     .rounded(5)
-                    .when(app.proxy.intercept_enabled, |r| {
-                        r.bg(t.warning.alpha(0.14)).text_color(t.warning)
+                    .when(intercept_on, |r| {
+                        r.bg(t.accent.alpha(if t.is_dark() { 0.22 } else { 0.12 }))
                     })
                     .children(|ui| {
-                        let intercept_btn = ui
-                            .button(intercept_text)
-                            .ghost()
-                            .small()
-                            .aria_label("切换拦截状态");
-                        if intercept_btn.clicked() {
-                            toggle_intercept = true;
-                        }
+                        ui.canvas(6, 6).pointer_events_none().paint(|p| {
+                            p.rounded(cpui::Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, intercept_dot);
+                        });
+                        ui.with_theme(intercept_theme, |ui| {
+                            let intercept_btn = ui
+                                .button(intercept_text)
+                                .ghost()
+                                .small()
+                                .aria_label("切换拦截状态");
+                            if intercept_btn.clicked() {
+                                toggle_intercept = true;
+                            }
+                        });
                     });
             });
 

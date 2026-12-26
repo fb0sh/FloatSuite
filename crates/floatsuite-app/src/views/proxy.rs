@@ -147,46 +147,114 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         Color::hex(0xf7f8fa)
     };
 
+    let upstream_active = app
+        .proxy
+        .rules
+        .upstream_proxies
+        .iter()
+        .filter(|r| r.enabled && r.kind != UpstreamProxyKind::Direct)
+        .count();
+    let mr_active = app
+        .proxy
+        .rules
+        .match_replace
+        .iter()
+        .filter(|r| r.enabled)
+        .count();
+    let mut resp_intercept_val = app.proxy.rules.intercept.intercept_responses;
+    let mut ignore_static_val = app.proxy.rules.intercept.ignore_static_assets;
+    let divider_color = if is_dark {
+        Color::hex(0x323947)
+    } else {
+        Color::hex(0xdce1ea)
+    };
+
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-        // 1) Slim Burp-style top bar: Intercept toggle + queue actions (shown only when queue has items)
-        //    + listener + proxy.toml settings.
+        // 1) Single unified Winc top bar: clean Intercept ON/OFF switch + inline quick filters
+        //    (when idle) or active queue actions (when intercepting) + listener + proxy.toml settings.
         ui.row()
             .w_fill()
             .min_w(0)
             .h(38)
             .px(12)
-            .gap(6)
+            .gap(8)
             .items_center()
             .overflow_hidden()
             .bg(t.background)
             .children(|ui| {
-                crate::views::with_toolbar_controls(ui, |ui| {
-                    ui.row()
-                        .px(6)
-                        .py(2)
-                        .gap(5)
-                        .items_center()
-                        .rounded(6)
-                        .when(app.proxy.intercept_enabled, |r| {
-                            r.bg(t.accent.alpha(if is_dark { 0.24 } else { 0.14 }))
-                        })
-                        .children(|ui| {
+                let mut switch_theme = ui.theme();
+                switch_theme.font_size = 12.0;
+                switch_theme.foreground = if app.proxy.intercept_enabled {
+                    t.accent
+                } else if is_dark {
+                    Color::hex(0xb8c2d1)
+                } else {
+                    Color::hex(0x4b5563)
+                };
+                ui.with_theme(switch_theme, |ui| {
+                    if ui
+                        .switch(
+                            &mut intercept_on,
+                            if app.proxy.intercept_enabled {
+                                "Intercept ON"
+                            } else {
+                                "Intercept OFF"
+                            },
+                        )
+                        .aria_label("Proxy Intercept 开关")
+                        .changed()
+                    {
+                        toggle_intercept = true;
+                    }
+                });
+
+                if queue_empty {
+                    ui.canvas(1, 14).pointer_events_none().paint(|p| {
+                        p.rounded(cpui::Rect::new(0.0, 0.0, 1.0, 14.0), 0.5, divider_color);
+                    });
+                    crate::views::with_toolbar_controls(ui, |ui| {
+                        ui.row().gap(10).items_center().children(|ui| {
                             if ui
-                                .switch(
-                                    &mut intercept_on,
-                                    if app.proxy.intercept_enabled {
-                                        "Intercept on"
-                                    } else {
-                                        "Intercept off"
-                                    },
-                                )
-                                .aria_label("Proxy Intercept 开关")
+                                .checkbox(&mut resp_intercept_val, "拦截响应")
+                                .aria_label("快捷全局拦截响应")
                                 .changed()
                             {
-                                toggle_intercept = true;
+                                app.proxy.rules.intercept.intercept_responses = resp_intercept_val;
+                                settings_action = Some(ProxySettingsAction::RulesMutated);
+                            }
+                            if ui
+                                .checkbox(&mut ignore_static_val, "忽略静态资源")
+                                .aria_label("快捷忽略静态资源")
+                                .changed()
+                            {
+                                app.proxy.rules.intercept.ignore_static_assets = ignore_static_val;
+                                settings_action = Some(ProxySettingsAction::RulesMutated);
                             }
                         });
-                });
+                    });
+                    if !app.proxy.rules.intercept.include_hosts.is_empty() {
+                        ui.badge(format_args!(
+                            "Scope: {}",
+                            app.proxy.rules.intercept.include_hosts.len()
+                        ))
+                        .tone(Tone::Accent);
+                    }
+                    if upstream_active > 0 {
+                        ui.badge(format_args!("上游: {upstream_active}"))
+                            .tone(Tone::Success);
+                    }
+                    if mr_active > 0 {
+                        ui.badge(format_args!("M&R: {mr_active}"))
+                            .tone(Tone::Warning);
+                    }
+                    if !app.proxy.rules.tls_passthrough.is_empty() {
+                        ui.badge(format_args!(
+                            "TLS透传: {}",
+                            app.proxy.rules.tls_passthrough.len()
+                        ))
+                        .tone(Tone::Neutral);
+                    }
+                }
 
                 if !queue_empty {
                     if ui
@@ -361,73 +429,61 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             });
         }
 
-        // Quick live filter & active rules summary strip
-        let mut resp_intercept_val = app.proxy.rules.intercept.intercept_responses;
-        let mut ignore_static_val = app.proxy.rules.intercept.ignore_static_assets;
-        let upstream_active = app
-            .proxy
-            .rules
-            .upstream_proxies
-            .iter()
-            .filter(|r| r.enabled && r.kind != UpstreamProxyKind::Direct)
-            .count();
-        let mr_active = app
-            .proxy
-            .rules
-            .match_replace
-            .iter()
-            .filter(|r| r.enabled)
-            .count();
-        ui.row()
-            .w_fill()
-            .h(28)
-            .px(12)
-            .gap(10)
-            .items_center()
-            .bg(table_header_bg)
-            .children(|ui| {
-                crate::views::with_toolbar_controls(ui, |ui| {
-                    if ui
-                        .checkbox(&mut resp_intercept_val, "拦截响应")
-                        .aria_label("快捷全局拦截响应")
-                        .changed()
-                    {
-                        app.proxy.rules.intercept.intercept_responses = resp_intercept_val;
-                        settings_action = Some(ProxySettingsAction::RulesMutated);
+        // Secondary filter & active-rules strip only appears while queue actions occupy the top bar.
+        if !queue_empty {
+            ui.row()
+                .w_fill()
+                .h(32)
+                .px(12)
+                .gap(12)
+                .items_center()
+                .bg(table_header_bg)
+                .children(|ui| {
+                    crate::views::with_toolbar_controls(ui, |ui| {
+                        ui.row().gap(12).items_center().children(|ui| {
+                            if ui
+                                .checkbox(&mut resp_intercept_val, "拦截响应")
+                                .aria_label("快捷全局拦截响应")
+                                .changed()
+                            {
+                                app.proxy.rules.intercept.intercept_responses = resp_intercept_val;
+                                settings_action = Some(ProxySettingsAction::RulesMutated);
+                            }
+                            if ui
+                                .checkbox(&mut ignore_static_val, "忽略静态资源")
+                                .aria_label("快捷忽略静态资源")
+                                .changed()
+                            {
+                                app.proxy.rules.intercept.ignore_static_assets = ignore_static_val;
+                                settings_action = Some(ProxySettingsAction::RulesMutated);
+                            }
+                        });
+                    });
+                    if !app.proxy.rules.intercept.include_hosts.is_empty() {
+                        ui.badge(format_args!(
+                            "Scope: {}",
+                            app.proxy.rules.intercept.include_hosts.len()
+                        ))
+                        .tone(Tone::Accent);
                     }
-                    if ui
-                        .checkbox(&mut ignore_static_val, "忽略静态资源")
-                        .aria_label("快捷忽略静态资源")
-                        .changed()
-                    {
-                        app.proxy.rules.intercept.ignore_static_assets = ignore_static_val;
-                        settings_action = Some(ProxySettingsAction::RulesMutated);
+                    if upstream_active > 0 {
+                        ui.badge(format_args!("上游: {upstream_active}"))
+                            .tone(Tone::Success);
+                    }
+                    if mr_active > 0 {
+                        ui.badge(format_args!("M&R: {mr_active}"))
+                            .tone(Tone::Warning);
+                    }
+                    if !app.proxy.rules.tls_passthrough.is_empty() {
+                        ui.badge(format_args!(
+                            "TLS透传: {}",
+                            app.proxy.rules.tls_passthrough.len()
+                        ))
+                        .tone(Tone::Neutral);
                     }
                 });
-                if !app.proxy.rules.intercept.include_hosts.is_empty() {
-                    ui.badge(format_args!(
-                        "Scope: {}",
-                        app.proxy.rules.intercept.include_hosts.len()
-                    ))
-                    .tone(Tone::Accent);
-                }
-                if upstream_active > 0 {
-                    ui.badge(format_args!("上游: {upstream_active}"))
-                        .tone(Tone::Success);
-                }
-                if mr_active > 0 {
-                    ui.badge(format_args!("M&R: {mr_active}"))
-                        .tone(Tone::Warning);
-                }
-                if !app.proxy.rules.tls_passthrough.is_empty() {
-                    ui.badge(format_args!(
-                        "TLS透传: {}",
-                        app.proxy.rules.tls_passthrough.len()
-                    ))
-                    .tone(Tone::Neutral);
-                }
-            });
-        ui.separator();
+            ui.separator();
+        }
 
         // 2) Adaptive body: calm single centered idle view when queue is empty; full Burp
         //    vertical split (Intercept Queue Table + Message Editor) once items arrive.
