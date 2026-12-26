@@ -400,11 +400,10 @@ impl FileTabState {
 
     /// Returns whether this file should render the Visual / Source dual-mode TOML editor.
     ///
-    /// Built-in `.floatsuite/config/*.toml` files open directly in the plain syntax-highlighted
-    /// source editor because their visual configuration UI lives on the `.floatsuite/config`
-    /// renderable directory (`TabKind::Settings`).
+    /// Every `.toml` file (including built-in `.floatsuite/config/*.toml` files carrying `[_meta]`)
+    /// renders WYSIWYG via `toml_editor` with `可视化 | 源码` switching.
     pub fn uses_visual_toml_editor(&self) -> bool {
-        self.is_toml() && !self.is_config_toml
+        self.is_toml()
     }
 
     /// Clamps `cursor` and `anchor` to valid UTF-8 char boundaries within `content`.
@@ -2489,10 +2488,7 @@ impl FloatSuiteApp {
         let is_config_toml = self.is_config_toml_path(&path);
         let id = self.alloc_tab_id();
         let mut file_state = FileTabState::new(path, content, error, load_failed);
-        if is_config_toml {
-            file_state.is_config_toml = true;
-            file_state.toml_mode = TomlEditMode::Source;
-        }
+        file_state.is_config_toml = is_config_toml;
         self.files.insert(id, file_state);
         self.tabs
             .push(TabEntry::new(id, TabKind::File(id), title, false));

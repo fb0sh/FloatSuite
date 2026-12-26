@@ -1,57 +1,21 @@
-//! Visual TOML form editor with live `可视化 | 源码` dual-mode toggle.
+//! Visual TOML form editor with live `可视化 | 源码` dual-mode toggle driven by `[_meta]`.
 //!
-//! Renders specialized Winc-style forms for `.floatsuite/config/{proxy,plugins,workbench,ai}.toml`
-//! and a clean recursive table/section editor for any `.toml` file in the workspace, keeping
-//! `file.content` bidirectionally synchronized with the Winc syntax-highlighted source editor.
+//! Any `.toml` file—including FloatSuite's built-in `.floatsuite/config/{proxy,plugins,workbench,ai}.toml`
+//! files and custom plugin/project `.toml` files—can declare a `[_meta]` block to control page
+//! titles, subtitles, descriptions, notices, section cards, widgets, locks, and default values
+//! WYSIWYG, keeping `file.content` bidirectionally synchronized with the syntax-highlighted editor.
 
 use cpui::{Color, IconName, Ui};
 use floatsuite_plugin::ResolvedPluginMenuAction;
 use toml::Value;
 
-use crate::actions::KeymapPreset;
 use crate::clipboard::Clipboard;
 use crate::state::{FileTabState, TomlEditMode};
 
 use super::file_editor::{EditorCanvasOutcome, show_code_canvas};
-use super::settings::AiProviderPreset;
 use super::toml_meta::{
     FieldMeta, FieldWidget, MetaTone, TOML_META_KEY, TomlMeta, sort_keys_by_order,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KnownConfigKind {
-    Proxy,
-    Plugins,
-    Workbench,
-    Ai,
-    Generic,
-}
-
-fn detect_config_kind(file: &FileTabState) -> KnownConfigKind {
-    let mut comps = file.path.components().rev();
-    let name = comps
-        .next()
-        .and_then(|c| c.as_os_str().to_str())
-        .unwrap_or("");
-    let parent = comps
-        .next()
-        .and_then(|c| c.as_os_str().to_str())
-        .unwrap_or("");
-    let grandparent = comps
-        .next()
-        .and_then(|c| c.as_os_str().to_str())
-        .unwrap_or("");
-    if grandparent == ".floatsuite" && parent == "config" {
-        match name {
-            "proxy.toml" => return KnownConfigKind::Proxy,
-            "plugins.toml" => return KnownConfigKind::Plugins,
-            "workbench.toml" => return KnownConfigKind::Workbench,
-            "ai.toml" => return KnownConfigKind::Ai,
-            _ => {}
-        }
-    }
-    KnownConfigKind::Generic
-}
 
 /// Renders a `.toml` file with a slim `可视化 | 源码` header strip and the selected editor mode.
 pub fn show_toml_editor(
@@ -63,7 +27,6 @@ pub fn show_toml_editor(
 ) -> EditorCanvasOutcome {
     let t = ui.theme();
     let is_dark = t.is_dark();
-    let kind = detect_config_kind(file);
     let mut want_save = false;
     let mut dirty_update: Option<bool> = None;
     let mut plugin_action = None;
@@ -95,15 +58,8 @@ pub fn show_toml_editor(
         .is_ok_and(|tbl| meta.has_non_default_values(tbl));
     let mut want_reset_all = false;
 
-    let default_subtitle = match kind {
-        KnownConfigKind::Proxy => "代理配置 · 保存后自动热重载",
-        KnownConfigKind::Plugins => "插件配置 · 保存后自动热重载",
-        KnownConfigKind::Workbench => "工作台配置 · 保存后自动热重载",
-        KnownConfigKind::Ai => "AI 助手配置 · OpenAI 兼容接口，保存后自动热重载",
-        KnownConfigKind::Generic => "TOML 配置文档",
-    };
     let header_icon = meta.icon.unwrap_or(IconName::FileConfig);
-    let header_subtitle = meta.subtitle.as_deref().unwrap_or(default_subtitle);
+    let header_subtitle = meta.subtitle.as_deref().unwrap_or("TOML 配置文档");
 
     ui.column().fill().bg(t.background).children(|ui| {
         // Slim Winc dual-mode switcher bar
@@ -237,7 +193,7 @@ pub fn show_toml_editor(
                 }
             }
             TomlEditMode::Visual => {
-                if show_toml_visual_form(file, kind, effective_parsed, &meta, ui) {
+                if show_toml_visual_form(file, effective_parsed, &meta, ui) {
                     dirty_update = Some(file.content != file.saved_content);
                 }
             }
@@ -253,7 +209,6 @@ pub fn show_toml_editor(
 
 fn show_toml_visual_form(
     file: &mut FileTabState,
-    kind: KnownConfigKind,
     parsed: Result<toml::Table, toml::de::Error>,
     meta: &TomlMeta,
     ui: &mut Ui<'_>,
@@ -350,484 +305,13 @@ fn show_toml_visual_form(
                     }
                 }
 
-                // 1) Specialized friendly controls for FloatSuite's built-in config files
-                let mut handled_keys: Vec<&'static str> = Vec::new();
-                match kind {
-                    KnownConfigKind::Proxy => {
-                        handled_keys.extend([
-                            "listen_addr",
-                            "intercept_on_start",
-                            "strict_upstream_tls",
-                        ]);
-                        ui.column()
-                            .w_fill()
-                            .p(16)
-                            .gap(14)
-                            .rounded(10)
-                            .bg(card_bg)
-                            .border(1, card_border)
-                            .children(|ui| {
-                                ui.text("代理监听与拦截").text_size(13.5);
-
-                                // listen_addr
-                                let mut addr = table
-                                    .get("listen_addr")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("127.0.0.1:8080")
-                                    .to_owned();
-                                ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.text("监听地址 (listen_addr)").text_sm();
-                                    ui.text("代理服务器绑定的本地 IP 与端口，例如 127.0.0.1:8080")
-                                        .text_size(11.5)
-                                        .muted();
-                                    if ui
-                                        .text_input(&mut addr)
-                                        .mono()
-                                        .small()
-                                        .w(280)
-                                        .aria_label("TOML listen_addr")
-                                        .changed()
-                                    {
-                                        table.insert(
-                                            "listen_addr".to_owned(),
-                                            Value::String(addr),
-                                        );
-                                        changed = true;
-                                    }
-                                });
-
-                                ui.separator();
-
-                                // intercept_on_start
-                                let mut intercept = table
-                                    .get("intercept_on_start")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false);
-                                ui.row()
-                                    .w_fill()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(12)
-                                    .children(|ui| {
-                                        ui.column().gap(2).children(|ui| {
-                                            ui.text("启动时自动开启拦截 (intercept_on_start)")
-                                                .text_sm();
-                                            ui.text("打开工作区并启动代理后，立即拦截流经的 HTTP/HTTPS 请求")
-                                                .text_size(11.5)
-                                                .muted();
-                                        });
-                                        if ui
-                                            .switch(&mut intercept, "")
-                                            .aria_label("TOML intercept_on_start")
-                                            .changed()
-                                        {
-                                            table.insert(
-                                                "intercept_on_start".to_owned(),
-                                                Value::Boolean(intercept),
-                                            );
-                                            changed = true;
-                                        }
-                                    });
-
-                                ui.separator();
-
-                                // strict_upstream_tls
-                                let mut strict_tls = table
-                                    .get("strict_upstream_tls")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false);
-                                ui.row()
-                                    .w_fill()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(12)
-                                    .children(|ui| {
-                                        ui.column().gap(2).children(|ui| {
-                                            ui.text("严格校验上游 TLS 证书 (strict_upstream_tls)")
-                                                .text_sm();
-                                            ui.text("开启后拒绝自签名或证书无效的上游 HTTPS 目标站点")
-                                                .text_size(11.5)
-                                                .muted();
-                                        });
-                                        if ui
-                                            .switch(&mut strict_tls, "")
-                                            .aria_label("TOML strict_upstream_tls")
-                                            .changed()
-                                        {
-                                            table.insert(
-                                                "strict_upstream_tls".to_owned(),
-                                                Value::Boolean(strict_tls),
-                                            );
-                                            changed = true;
-                                        }
-                                    });
-                            });
-                    }
-                    KnownConfigKind::Workbench => {
-                        handled_keys.extend(["keymap_preset", "open_tabs"]);
-                        ui.column()
-                            .w_fill()
-                            .p(16)
-                            .gap(14)
-                            .rounded(10)
-                            .bg(card_bg)
-                            .border(1, card_border)
-                            .children(|ui| {
-                                ui.text("工作台与快捷键").text_size(13.5);
-
-                                let mut preset = KeymapPreset::from_key(
-                                    table
-                                        .get("keymap_preset")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("vscode"),
-                                );
-                                ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.text("键位方案 (keymap_preset)").text_sm();
-                                    ui.text("切换 VS Code 或 IntelliJ IDEA (Winc) 风格快捷键")
-                                        .text_size(11.5)
-                                        .muted();
-                                    if ui
-                                        .select(&mut preset, &KeymapPreset::OPTIONS)
-                                        .small()
-                                        .aria_label("TOML keymap_preset")
-                                        .changed()
-                                    {
-                                        table.insert(
-                                            "keymap_preset".to_owned(),
-                                            Value::String(preset.as_key().to_owned()),
-                                        );
-                                        changed = true;
-                                    }
-                                });
-
-                                ui.separator();
-
-                                ui.column().w_fill().gap(6).children(|ui| {
-                                    ui.text("恢复标签页列表 (open_tabs)").text_sm();
-                                    let entry = table
-                                        .entry("open_tabs".to_owned())
-                                        .or_insert_with(|| Value::Array(Vec::new()));
-                                    if let Value::Array(arr) = entry
-                                        && show_string_array_editor(
-                                            "open_tabs",
-                                            arr,
-                                            &mut file.toml_array_drafts,
-                                            "输入标签路径或名称...",
-                                            ui,
-                                        )
-                                    {
-                                        changed = true;
-                                    }
-                                });
-                            });
-                    }
-                    KnownConfigKind::Plugins => {
-                        handled_keys.push("disabled");
-                        ui.column()
-                            .w_fill()
-                            .p(16)
-                            .gap(12)
-                            .rounded(10)
-                            .bg(card_bg)
-                            .border(1, card_border)
-                            .children(|ui| {
-                                ui.text("插件启用控制").text_size(13.5);
-                                ui.text("下方列出的插件 ID 将被禁用，不会在 Proxy 或右键菜单中执行")
-                                    .text_size(11.5)
-                                    .muted();
-                                let entry = table
-                                    .entry("disabled".to_owned())
-                                    .or_insert_with(|| Value::Array(Vec::new()));
-                                if let Value::Array(arr) = entry
-                                    && show_string_array_editor(
-                                        "disabled",
-                                        arr,
-                                        &mut file.toml_array_drafts,
-                                        "输入要禁用的插件 ID...",
-                                        ui,
-                                    )
-                                {
-                                    changed = true;
-                                }
-                            });
-                    }
-                    KnownConfigKind::Ai => {
-                        handled_keys.extend([
-                            "base_url",
-                            "api_key",
-                            "model",
-                            "max_tokens",
-                            "reasoning_effort",
-                            "models_dev_url",
-                        ]);
-                        ui.column()
-                            .w_fill()
-                            .p(18)
-                            .gap(14)
-                            .rounded(10)
-                            .bg(card_bg)
-                            .border(1, card_border)
-                            .children(|ui| {
-                                ui.text("AI 对话接口（OpenAI 兼容 Chat Completions）")
-                                    .text_size(13.5);
-
-                                let mut base_url = table
-                                    .get("base_url")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("https://api.openai.com/v1")
-                                    .to_owned();
-
-                                // Quick provider preset segmented selector
-                                ui.column().w_fill().gap(5).children(|ui| {
-                                    ui.text("服务商预设").text_size(11.5).muted();
-                                    let mut preset = AiProviderPreset::from_base_url(&base_url);
-                                    let picked = ui
-                                        .segmented(&mut preset)
-                                        .small()
-                                        .aria_label("TOML AI 服务商预设")
-                                        .children(|s| {
-                                            for (val, label) in AiProviderPreset::ALL {
-                                                s.item(val, label);
-                                            }
-                                        });
-                                    if picked && let Some(url) = preset.default_base_url() {
-                                        base_url = url.to_owned();
-                                        table.insert(
-                                            "base_url".to_owned(),
-                                            Value::String(base_url.clone()),
-                                        );
-                                        changed = true;
-                                    }
-                                });
-
-                                ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.text("接口地址 (base_url)").text_sm();
-                                    ui.text("请求会发往 {base_url}/chat/completions，可指向任意 OpenAI 兼容服务或本地网关")
-                                        .text_size(11.5)
-                                        .muted();
-                                    if ui
-                                        .text_input(&mut base_url)
-                                        .mono()
-                                        .small()
-                                        .w_fill()
-                                        .placeholder("https://api.openai.com/v1")
-                                        .aria_label("TOML base_url")
-                                        .changed()
-                                    {
-                                        table.insert(
-                                            "base_url".to_owned(),
-                                            Value::String(base_url),
-                                        );
-                                        changed = true;
-                                    }
-                                });
-
-                                ui.separator();
-
-                                let mut api_key = table
-                                    .get("api_key")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned();
-                                let show_key = ui.local("toml_ai_show_api_key", || false);
-                                ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.text("API Key (api_key)").text_sm();
-                                    ui.text("仅保存在当前工作区的 ai.toml；本地无鉴权网关可留空")
-                                        .text_size(11.5)
-                                        .muted();
-                                    ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                        let mut inp = ui
-                                            .text_input(&mut api_key)
-                                            .mono()
-                                            .small()
-                                            .w_fill()
-                                            .placeholder("sk-...")
-                                            .aria_label("TOML api_key");
-                                        if !show_key {
-                                            inp = inp.password();
-                                        }
-                                        if inp.changed() {
-                                            table.insert(
-                                                "api_key".to_owned(),
-                                                Value::String(api_key),
-                                            );
-                                            changed = true;
-                                        }
-                                        if ui
-                                            .button(if show_key { "隐藏" } else { "显示" })
-                                            .small()
-                                            .outline()
-                                            .aria_label("TOML 切换 API Key 显隐")
-                                            .clicked()
-                                        {
-                                            ui.local_mut(
-                                                "toml_ai_show_api_key",
-                                                || false,
-                                                |v| *v = !*v,
-                                            );
-                                        }
-                                    });
-                                });
-
-                                ui.separator();
-
-                                let mut model = table
-                                    .get("model")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("gpt-4.1-mini")
-                                    .to_owned();
-                                ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.text("模型名称 (model)").text_sm();
-                                    ui.text("例如 gpt-4.1-mini、deepseek-chat 或本地模型 ID")
-                                        .text_size(11.5)
-                                        .muted();
-                                    if ui
-                                        .text_input(&mut model)
-                                        .mono()
-                                        .small()
-                                        .w_fill()
-                                        .placeholder("gpt-4.1-mini")
-                                        .aria_label("TOML model")
-                                        .changed()
-                                    {
-                                        table.insert("model".to_owned(), Value::String(model));
-                                        changed = true;
-                                    }
-                                });
-
-                                ui.separator();
-
-                                let mut reasoning_effort = table
-                                    .get("reasoning_effort")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned();
-                                ui.column().w_fill().gap(6).children(|ui| {
-                                    ui.text("推理档位 (reasoning_effort)").text_sm();
-                                    ui.text("留空不传；可点选常用档位或手动输入自定义档位名")
-                                        .text_size(11.5)
-                                        .muted();
-                                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                        let mut seg_val = reasoning_effort.clone();
-                                        if ui
-                                            .segmented(&mut seg_val)
-                                            .small()
-                                            .aria_label("TOML 推理档位快捷选择")
-                                            .children(|s| {
-                                                s.item(String::new(), "不传");
-                                                s.item("low".to_owned(), "低");
-                                                s.item("medium".to_owned(), "中");
-                                                s.item("high".to_owned(), "高");
-                                            })
-                                        {
-                                            reasoning_effort = seg_val;
-                                            table.insert(
-                                                "reasoning_effort".to_owned(),
-                                                Value::String(reasoning_effort.clone()),
-                                            );
-                                            changed = true;
-                                        }
-                                        if ui
-                                            .text_input(&mut reasoning_effort)
-                                            .mono()
-                                            .small()
-                                            .w(140)
-                                            .placeholder("自定义 / 留空")
-                                            .aria_label("TOML reasoning_effort")
-                                            .changed()
-                                        {
-                                            table.insert(
-                                                "reasoning_effort".to_owned(),
-                                                Value::String(reasoning_effort),
-                                            );
-                                            changed = true;
-                                        }
-                                    });
-                                });
-
-                                ui.separator();
-
-                                let mut max_tokens_text = table
-                                    .get("max_tokens")
-                                    .and_then(Value::as_integer)
-                                    .map(|v| v.max(0).to_string())
-                                    .unwrap_or_else(|| "0".to_owned());
-                                ui.row()
-                                    .w_fill()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(12)
-                                    .children(|ui| {
-                                        ui.column().gap(2).children(|ui| {
-                                            ui.text("最大输出 Tokens (max_tokens)").text_sm();
-                                            ui.text("0 表示不传；选择模型后会按 models.dev 输出上限自动填写")
-                                                .text_size(11.5)
-                                                .muted();
-                                        });
-                                        if ui
-                                            .text_input(&mut max_tokens_text)
-                                            .mono()
-                                            .small()
-                                            .w(140)
-                                            .placeholder("0")
-                                            .aria_label("TOML max_tokens")
-                                            .changed()
-                                        {
-                                            let parsed = max_tokens_text
-                                                .trim()
-                                                .parse::<i64>()
-                                                .ok()
-                                                .filter(|v| *v >= 0)
-                                                .unwrap_or(0);
-                                            table.insert(
-                                                "max_tokens".to_owned(),
-                                                Value::Integer(parsed),
-                                            );
-                                            changed = true;
-                                        }
-                                    });
-
-                                ui.separator();
-
-                                let mut models_dev_url = table
-                                    .get("models_dev_url")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("https://models.dev/api.json")
-                                    .to_owned();
-                                ui.column().w_fill().gap(4).children(|ui| {
-                                    ui.text("模型元数据目录 (models_dev_url)").text_sm();
-                                    ui.text("用于自动匹配上下文/输出上限与推理档位；留空可关闭 models.dev 查询")
-                                        .text_size(11.5)
-                                        .muted();
-                                    if ui
-                                        .text_input(&mut models_dev_url)
-                                        .mono()
-                                        .small()
-                                        .w_fill()
-                                        .placeholder("https://models.dev/api.json")
-                                        .aria_label("TOML models_dev_url")
-                                        .changed()
-                                    {
-                                        table.insert(
-                                            "models_dev_url".to_owned(),
-                                            Value::String(models_dev_url),
-                                        );
-                                        changed = true;
-                                    }
-                                });
-                            });
-                    }
-                    KnownConfigKind::Generic => {}
-                }
-
-                // 2) Generic visual editor for top-level scalar/array keys (respecting `[_meta]`
-                //    ordering, labels, descriptions, widgets, and hidden flags)
+                // 1) Top-level scalar/array keys (respecting `[_meta]` ordering, labels,
+                //    descriptions, widgets, locks, defaults, and hidden flags)
                 let scalar_keys: Vec<String> = sort_keys_by_order(
                     table
                         .iter()
                         .filter(|(k, v)| {
                             k.as_str() != TOML_META_KEY
-                                && !handled_keys.contains(&k.as_str())
                                 && !matches!(v, Value::Table(_))
                                 && !meta.field(k).is_some_and(|f| f.hidden)
                         })
@@ -854,8 +338,6 @@ fn show_toml_visual_form(
                                 });
                             } else if let Some(gd) = meta.general_description.as_deref() {
                                 ui.text(gd).text_size(11.5).muted();
-                            } else if kind != KnownConfigKind::Generic {
-                                ui.text("其他配置项").text_size(13.0);
                             }
                             for (idx, key) in scalar_keys.iter().enumerate() {
                                 if idx > 0 && meta.present {
@@ -882,7 +364,7 @@ fn show_toml_visual_form(
                         });
                 }
 
-                // 3) Nested `[section]` tables rendered as clean Winc section cards (skip `[_meta]`)
+                // 2) Nested `[section]` tables rendered as clean Winc section cards (skip `[_meta]`)
                 let table_keys: Vec<String> = sort_keys_by_order(
                     table
                         .iter()
@@ -912,9 +394,9 @@ fn show_toml_visual_form(
                     }
                 }
 
-                // 4) Inline "Add Key" bar for generic TOML files when `meta.allow_add` is enabled
+                // 3) Inline "Add Key" bar when `meta.allow_add` is enabled
                 //    (defaults to `true` without `[_meta]`, `false` when `[_meta]` authors a fixed form).
-                if kind == KnownConfigKind::Generic && meta.allow_add {
+                if meta.allow_add {
                     ui.column()
                         .w_fill()
                         .p(14)
@@ -1702,16 +1184,6 @@ fn show_generic_field(
     }
 
     (changed, delete)
-}
-
-fn show_string_array_editor(
-    field_id: &str,
-    arr: &mut Vec<Value>,
-    drafts: &mut std::collections::HashMap<String, String>,
-    placeholder: &str,
-    ui: &mut Ui<'_>,
-) -> bool {
-    show_string_array_editor_with_readonly(field_id, arr, drafts, placeholder, false, ui)
 }
 
 fn show_string_array_editor_with_readonly(

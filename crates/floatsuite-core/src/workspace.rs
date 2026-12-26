@@ -21,6 +21,144 @@ const PROXY_CONFIG_FILENAME: &str = "proxy.toml";
 const PLUGINS_CONFIG_FILENAME: &str = "plugins.toml";
 const WORKBENCH_CONFIG_FILENAME: &str = "workbench.toml";
 const AI_CONFIG_FILENAME: &str = "ai.toml";
+
+const DEFAULT_PROXY_META_TOML: &str = r#"
+[_meta]
+title = "代理与 TLS 配置"
+subtitle = "保存后自动热重载"
+description = "配置本地代理监听地址、启动拦截策略与上游 TLS 证书校验。"
+icon = "shield"
+locked = true
+order = ["listen_addr", "intercept_on_start", "strict_upstream_tls"]
+
+[_meta.fields.listen_addr]
+label = "监听地址"
+description = "代理服务器绑定的本地 IP 与端口，例如 127.0.0.1:8080"
+placeholder = "127.0.0.1:8080"
+mono = true
+locked = true
+default = "127.0.0.1:8080"
+
+[_meta.fields.intercept_on_start]
+label = "启动时自动开启拦截"
+description = "打开工作区并启动代理后，立即拦截流经的 HTTP/HTTPS 请求"
+locked = true
+default = false
+
+[_meta.fields.strict_upstream_tls]
+label = "严格校验上游 TLS 证书"
+description = "开启后拒绝自签名或证书无效的上游 HTTPS 目标站点"
+locked = true
+default = false
+"#;
+
+const DEFAULT_PLUGINS_META_TOML: &str = r#"
+[_meta]
+title = "插件启用控制"
+subtitle = "保存后自动热重载"
+description = "下方列出的插件 ID 将被禁用，不会在 Proxy、History 或右键菜单中执行。"
+icon = "plug"
+locked = true
+order = ["disabled"]
+
+[_meta.fields.disabled]
+label = "已禁用插件 ID"
+description = "添加要禁用的插件 manifest.id，移除后自动重新启用"
+placeholder = "输入要禁用的插件 ID..."
+locked = true
+default = []
+"#;
+
+const DEFAULT_WORKBENCH_META_TOML: &str = r#"
+[_meta]
+title = "工作台与快捷键"
+subtitle = "保存后自动热重载"
+description = "配置全局键位方案与工作区恢复标签页列表。"
+icon = "settings"
+locked = true
+order = ["keymap_preset", "open_tabs"]
+
+[_meta.fields.keymap_preset]
+label = "键位方案"
+description = "切换 VS Code 或 IntelliJ IDEA (Winc) 风格快捷键"
+widget = "segmented"
+options = [
+  { value = "vscode", label = "VS Code" },
+  { value = "idea", label = "IntelliJ IDEA" },
+]
+locked = true
+default = "vscode"
+
+[_meta.fields.open_tabs]
+label = "恢复标签页列表"
+description = "打开工作区时自动恢复的标签路径或名称"
+placeholder = "输入标签路径或名称..."
+locked = true
+default = []
+"#;
+
+const DEFAULT_AI_META_TOML: &str = r#"
+[_meta]
+title = "AI 助手配置"
+subtitle = "OpenAI 兼容接口 · 保存后自动热重载"
+description = "配置对话接口地址、API Key、默认模型、推理档位与模型元数据目录。"
+icon = "settings"
+locked = true
+order = ["base_url", "api_key", "model", "reasoning_effort", "max_tokens", "models_dev_url"]
+
+[_meta.fields.base_url]
+label = "接口地址"
+description = "请求会发往 {base_url}/chat/completions，可指向任意 OpenAI 兼容服务或本地网关"
+placeholder = "https://api.openai.com/v1"
+mono = true
+locked = true
+default = "https://api.openai.com/v1"
+
+[_meta.fields.api_key]
+label = "API Key"
+description = "仅保存在当前工作区的 ai.toml；本地无鉴权网关可留空"
+widget = "password"
+placeholder = "sk-..."
+locked = true
+default = ""
+
+[_meta.fields.model]
+label = "默认模型"
+description = "例如 gpt-4.1-mini、deepseek-chat 或本地模型 ID"
+placeholder = "gpt-4.1-mini"
+mono = true
+locked = true
+default = "gpt-4.1-mini"
+
+[_meta.fields.reasoning_effort]
+label = "推理档位"
+description = "留空表示不传，由服务端默认决定"
+widget = "segmented"
+options = [
+  { value = "", label = "不传" },
+  { value = "low", label = "低" },
+  { value = "medium", label = "中" },
+  { value = "high", label = "高" },
+]
+locked = true
+default = ""
+
+[_meta.fields.max_tokens]
+label = "最大输出 Tokens"
+description = "0 表示不传；选择模型后可按 models.dev 输出上限自动填写"
+placeholder = "0"
+min = 0
+locked = true
+default = 0
+
+[_meta.fields.models_dev_url]
+label = "模型元数据目录"
+description = "用于自动匹配上下文/输出上限与推理档位；留空可关闭 models.dev 查询"
+placeholder = "https://models.dev/api.json"
+mono = true
+locked = true
+default = "https://models.dev/api.json"
+"#;
 const HISTORY_DB_FILENAME: &str = "history.flow";
 const LEGACY_HISTORY_DB_FILENAME: &str = "history.db";
 const DATA_DB_FILENAME: &str = "data.db";
@@ -331,10 +469,13 @@ impl Workspace {
         let workbench_path = cfg_dir.join(WORKBENCH_CONFIG_FILENAME);
         let ai_path = cfg_dir.join(AI_CONFIG_FILENAME);
 
-        let proxy: ProxyFileConfig = read_or_create_toml(&proxy_path)?;
-        let plugins: PluginsFileConfig = read_or_create_toml(&plugins_path)?;
-        let workbench: WorkbenchFileConfig = read_or_create_toml(&workbench_path)?;
-        let ai: AiFileConfig = read_or_create_toml(&ai_path)?;
+        let proxy: ProxyFileConfig =
+            read_or_create_toml_with_meta(&proxy_path, DEFAULT_PROXY_META_TOML)?;
+        let plugins: PluginsFileConfig =
+            read_or_create_toml_with_meta(&plugins_path, DEFAULT_PLUGINS_META_TOML)?;
+        let workbench: WorkbenchFileConfig =
+            read_or_create_toml_with_meta(&workbench_path, DEFAULT_WORKBENCH_META_TOML)?;
+        let ai: AiFileConfig = read_or_create_toml_with_meta(&ai_path, DEFAULT_AI_META_TOML)?;
         let config = WorkspaceConfig::from_parts(proxy, plugins, workbench, ai);
 
         let stream_proxy_path = meta_dir.join(STREAM_PROXY_FILENAME);
@@ -455,78 +596,108 @@ impl Workspace {
         hasher.finish()
     }
 
-    /// Persists only `<root>/.floatsuite/config/proxy.toml` atomically.
+    /// Persists only `<root>/.floatsuite/config/proxy.toml` atomically (preserving custom `[_meta]`).
     pub fn save_proxy_config(&self) -> Result<(), WorkspaceError> {
         let cfg_dir = self.config_dir();
         fs::create_dir_all(&cfg_dir)?;
-        let serialized = toml::to_string_pretty(&self.config.proxy_file())?;
-        atomic_write(&self.proxy_config_path(), serialized.as_bytes())?;
+        let path = self.proxy_config_path();
+        let serialized = serialize_toml_with_meta(
+            &self.config.proxy_file(),
+            DEFAULT_PROXY_META_TOML,
+            Some(&path),
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
         Ok(())
     }
 
-    /// Persists only `<root>/.floatsuite/config/plugins.toml` atomically.
+    /// Persists only `<root>/.floatsuite/config/plugins.toml` atomically (preserving custom `[_meta]`).
     pub fn save_plugins_config(&self) -> Result<(), WorkspaceError> {
         let cfg_dir = self.config_dir();
         fs::create_dir_all(&cfg_dir)?;
-        let serialized = toml::to_string_pretty(&self.config.plugins_file())?;
-        atomic_write(&self.plugins_config_path(), serialized.as_bytes())?;
+        let path = self.plugins_config_path();
+        let serialized = serialize_toml_with_meta(
+            &self.config.plugins_file(),
+            DEFAULT_PLUGINS_META_TOML,
+            Some(&path),
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
         Ok(())
     }
 
-    /// Persists only `<root>/.floatsuite/config/workbench.toml` atomically.
+    /// Persists only `<root>/.floatsuite/config/workbench.toml` atomically (preserving custom `[_meta]`).
     pub fn save_workbench_config(&self) -> Result<(), WorkspaceError> {
         let cfg_dir = self.config_dir();
         fs::create_dir_all(&cfg_dir)?;
-        let serialized = toml::to_string_pretty(&self.config.workbench_file())?;
-        atomic_write(&self.workbench_config_path(), serialized.as_bytes())?;
+        let path = self.workbench_config_path();
+        let serialized = serialize_toml_with_meta(
+            &self.config.workbench_file(),
+            DEFAULT_WORKBENCH_META_TOML,
+            Some(&path),
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
         Ok(())
     }
 
-    /// Persists only `<root>/.floatsuite/config/ai.toml` atomically.
+    /// Persists only `<root>/.floatsuite/config/ai.toml` atomically (preserving custom `[_meta]`).
     pub fn save_ai_config(&self) -> Result<(), WorkspaceError> {
         let cfg_dir = self.config_dir();
         fs::create_dir_all(&cfg_dir)?;
-        let serialized = toml::to_string_pretty(&self.config.ai_file())?;
-        atomic_write(&self.ai_config_path(), serialized.as_bytes())?;
+        let path = self.ai_config_path();
+        let serialized = serialize_toml_with_meta(
+            &self.config.ai_file(),
+            DEFAULT_AI_META_TOML,
+            Some(&path),
+        )?;
+        atomic_write(&path, serialized.as_bytes())?;
         Ok(())
     }
 
-    /// Resets `<root>/.floatsuite/config/proxy.toml` on disk to its default values.
+    /// Resets `<root>/.floatsuite/config/proxy.toml` on disk to its default values and `[_meta]`.
     pub fn reset_proxy_config_file(&self) -> Result<PathBuf, WorkspaceError> {
         let cfg_dir = self.config_dir();
         fs::create_dir_all(&cfg_dir)?;
         let path = self.proxy_config_path();
-        let serialized = toml::to_string_pretty(&ProxyFileConfig::default())?;
+        let serialized =
+            serialize_toml_with_meta(&ProxyFileConfig::default(), DEFAULT_PROXY_META_TOML, None)?;
         atomic_write(&path, serialized.as_bytes())?;
         Ok(path)
     }
 
-    /// Resets `<root>/.floatsuite/config/plugins.toml` on disk to its default values.
+    /// Resets `<root>/.floatsuite/config/plugins.toml` on disk to its default values and `[_meta]`.
     pub fn reset_plugins_config_file(&self) -> Result<PathBuf, WorkspaceError> {
         let cfg_dir = self.config_dir();
         fs::create_dir_all(&cfg_dir)?;
         let path = self.plugins_config_path();
-        let serialized = toml::to_string_pretty(&PluginsFileConfig::default())?;
+        let serialized = serialize_toml_with_meta(
+            &PluginsFileConfig::default(),
+            DEFAULT_PLUGINS_META_TOML,
+            None,
+        )?;
         atomic_write(&path, serialized.as_bytes())?;
         Ok(path)
     }
 
-    /// Resets `<root>/.floatsuite/config/workbench.toml` on disk to its default values.
+    /// Resets `<root>/.floatsuite/config/workbench.toml` on disk to its default values and `[_meta]`.
     pub fn reset_workbench_config_file(&self) -> Result<PathBuf, WorkspaceError> {
         let cfg_dir = self.config_dir();
         fs::create_dir_all(&cfg_dir)?;
         let path = self.workbench_config_path();
-        let serialized = toml::to_string_pretty(&WorkbenchFileConfig::default())?;
+        let serialized = serialize_toml_with_meta(
+            &WorkbenchFileConfig::default(),
+            DEFAULT_WORKBENCH_META_TOML,
+            None,
+        )?;
         atomic_write(&path, serialized.as_bytes())?;
         Ok(path)
     }
 
-    /// Resets `<root>/.floatsuite/config/ai.toml` on disk to its default values.
+    /// Resets `<root>/.floatsuite/config/ai.toml` on disk to its default values and `[_meta]`.
     pub fn reset_ai_config_file(&self) -> Result<PathBuf, WorkspaceError> {
         let cfg_dir = self.config_dir();
         fs::create_dir_all(&cfg_dir)?;
         let path = self.ai_config_path();
-        let serialized = toml::to_string_pretty(&AiFileConfig::default())?;
+        let serialized =
+            serialize_toml_with_meta(&AiFileConfig::default(), DEFAULT_AI_META_TOML, None)?;
         atomic_write(&path, serialized.as_bytes())?;
         Ok(path)
     }
@@ -909,16 +1080,53 @@ impl Workspace {
     }
 }
 
-fn read_or_create_toml<T>(path: &Path) -> Result<T, WorkspaceError>
+fn serialize_toml_with_meta<T: Serialize>(
+    value: &T,
+    default_meta_toml: &str,
+    existing_path: Option<&Path>,
+) -> Result<String, WorkspaceError> {
+    let mut table = toml::Table::try_from(value)?;
+    let existing_meta = existing_path
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok())
+        .and_then(|mut old| old.remove("_meta"))
+        .filter(|v| matches!(v, toml::Value::Table(_)));
+    if let Some(meta_val) = existing_meta {
+        table.insert("_meta".to_owned(), meta_val);
+    } else if let Ok(mut meta_doc) = toml::from_str::<toml::Table>(default_meta_toml)
+        && let Some(meta_val) = meta_doc.remove("_meta")
+    {
+        table.insert("_meta".to_owned(), meta_val);
+    }
+    Ok(toml::to_string_pretty(&table)?)
+}
+
+fn read_or_create_toml_with_meta<T>(
+    path: &Path,
+    default_meta_toml: &str,
+) -> Result<T, WorkspaceError>
 where
     T: Default + Serialize + for<'de> Deserialize<'de>,
 {
     if path.is_file() {
         let content = fs::read_to_string(path)?;
-        Ok(toml::from_str(&content)?)
+        let parsed: T = toml::from_str(&content)?;
+        // Backfill built-in `[_meta]` for existing workspaces created before `[_meta]` existed,
+        // without altering any existing user keys or values.
+        if let Ok(mut raw_tbl) = toml::from_str::<toml::Table>(&content)
+            && !matches!(raw_tbl.get("_meta"), Some(toml::Value::Table(_)))
+            && let Ok(mut meta_doc) = toml::from_str::<toml::Table>(default_meta_toml)
+            && let Some(meta_val) = meta_doc.remove("_meta")
+        {
+            raw_tbl.insert("_meta".to_owned(), meta_val);
+            if let Ok(updated) = toml::to_string_pretty(&raw_tbl) {
+                let _ = atomic_write(path, updated.as_bytes());
+            }
+        }
+        Ok(parsed)
     } else {
         let default_val = T::default();
-        let serialized = toml::to_string_pretty(&default_val)?;
+        let serialized = serialize_toml_with_meta(&default_val, default_meta_toml, None)?;
         atomic_write(path, serialized.as_bytes())?;
         Ok(default_val)
     }
@@ -1786,5 +1994,55 @@ mod tests {
             .expect("write custom stream.proxy");
         let custom = Workspace::open(dir.path().to_path_buf()).expect("reopen custom");
         assert_eq!(custom.read_stream_proxy_content(), "custom {{HTTPS_PROXY_CMD}}\n");
+    }
+
+    #[test]
+    fn builtin_config_tomls_include_default_meta_backfill_legacy_and_preserve_custom_meta() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::open(dir.path().to_path_buf()).expect("open");
+
+        // All 4 built-in config TOMLs ship with `[_meta]` by default.
+        for path in [
+            ws.proxy_config_path(),
+            ws.plugins_config_path(),
+            ws.workbench_config_path(),
+            ws.ai_config_path(),
+        ] {
+            let raw = fs::read_to_string(&path).expect("read config toml");
+            let parsed: toml::Table = toml::from_str(&raw).expect("parse config toml");
+            assert!(
+                matches!(parsed.get("_meta"), Some(toml::Value::Table(_))),
+                "expected [_meta] in {}",
+                path.display()
+            );
+        }
+
+        // Legacy bare proxy.toml without `[_meta]` gets backfilled on reopen without losing values.
+        fs::write(
+            ws.proxy_config_path(),
+            "listen_addr = \"127.0.0.1:9191\"\nintercept_on_start = true\nstrict_upstream_tls = false\n",
+        )
+        .expect("write bare proxy.toml");
+        let mut reopened = Workspace::open(dir.path().to_path_buf()).expect("reopen");
+        assert_eq!(reopened.config.listen_addr, "127.0.0.1:9191");
+        assert!(reopened.config.intercept_on_start);
+        let backfilled = fs::read_to_string(reopened.proxy_config_path()).expect("read backfilled");
+        assert!(backfilled.contains("[_meta]"));
+        assert!(backfilled.contains("listen_addr = \"127.0.0.1:9191\""));
+
+        // Customizing `[_meta]` title is preserved when saving data fields, and reset restores defaults.
+        let customized = backfilled.replace("代理与 TLS 配置", "我的定制代理页");
+        fs::write(reopened.proxy_config_path(), customized).expect("write custom meta");
+        reopened.config.listen_addr = "127.0.0.1:9292".to_owned();
+        reopened.save_proxy_config().expect("save proxy");
+        let after_save = fs::read_to_string(reopened.proxy_config_path()).expect("read after save");
+        assert!(after_save.contains("我的定制代理页"));
+        assert!(after_save.contains("listen_addr = \"127.0.0.1:9292\""));
+
+        reopened.reset_proxy_config_file().expect("reset proxy");
+        let after_reset =
+            fs::read_to_string(reopened.proxy_config_path()).expect("read after reset");
+        assert!(after_reset.contains("代理与 TLS 配置"));
+        assert!(after_reset.contains("listen_addr = \"127.0.0.1:8080\""));
     }
 }
