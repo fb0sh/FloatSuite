@@ -200,7 +200,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "check_plugin",
-                "description": "在独立隔离的 QuickJS + 内存 SQLite 沙箱中全面校验指定的 .plugin/ 目录包（传 .floatsuite/plugins/<name>.plugin 目录或 .floatsuite/plugins/<name>.plugin/index.js，拒绝旧单文件格式）：编译语法、manifest 与 actions 契约、fs.bundle 资源读取、render(ctx) 页面结构 Schema（含出错位置 JSON 片段），并支持传入模拟 test_request / test_response / test_event 进行无副作用 dry-run 及写入数据后的 render(ctx) 复测。每次新建或修改插件后必须调用此工具确认通过。",
+                "description": "在独立隔离的 QuickJS + 内存 SQLite 沙箱中全面校验指定的 .plugin/ 目录包（传 .floatsuite/plugins/<name>.plugin 目录或 .floatsuite/plugins/<name>.plugin/index.js，拒绝旧单文件格式）：编译语法、manifest 与 actions 契约、floatsuite.bundle 资源读取、render(ctx) 页面结构 Schema（含出错位置 JSON 片段），并支持传入模拟 test_request / test_response / test_event 进行无副作用 dry-run 及写入数据后的 render(ctx) 复测。每次新建或修改插件后必须调用此工具确认通过。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -252,7 +252,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "get_plugin_diagnostics",
-                "description": "读取当前工作台已加载插件的真实运行状态、命中次数、编译/渲染报错及最近 fs.log 日志，用于排查线上插件问题。",
+                "description": "读取当前工作台已加载插件的真实运行状态、命中次数、编译/渲染报错及最近 floatsuite.log 日志，用于排查线上插件问题。",
                 "parameters": {
                     "type": "object",
                     "properties": {

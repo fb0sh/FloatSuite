@@ -211,9 +211,6 @@ pub fn check_plugin_source(
     if let Ok(mem_ws) = PluginDataStore::open_in_memory() {
         state_store.attach_workspace_store(Some(Arc::new(mem_ws)));
     }
-    if let Ok(mem_global) = PluginDataStore::open_in_memory() {
-        state_store.attach_global_store(Some(Arc::new(mem_global)));
-    }
 
     let mut report = PluginCheckReport {
         ok: true,

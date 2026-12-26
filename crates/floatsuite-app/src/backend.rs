@@ -1797,10 +1797,6 @@ impl BackendBridge {
         let global_plugins_dir = global_root.join("plugins");
         let plugin_manager = Arc::new(PluginManager::new(global_plugins_dir));
         let _ = std::fs::create_dir_all(&global_root);
-        let global_data_path = config_dir.join("global-data.db");
-        if let Ok(global_store) = PluginDataStore::open_global(&global_data_path) {
-            plugin_manager.set_global_data_store(Some(Arc::new(global_store)));
-        }
         let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         {
             let state_tx = event_tx.clone();
@@ -2449,11 +2445,6 @@ impl BackendBridge {
             }));
             wake();
         });
-    }
-
-    /// Returns the path to `<config_dir>/global-data.db`.
-    pub fn global_data_db_path(&self) -> PathBuf {
-        self.config_dir.join("global-data.db")
     }
 
     pub fn open_workspace_store(

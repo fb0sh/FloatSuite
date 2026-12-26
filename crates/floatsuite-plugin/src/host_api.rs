@@ -167,13 +167,11 @@ pub enum HookKind {
     Task,
 }
 
-/// Which persistence scope a `PluginStateStore` operation targets.
+/// Persistence scope for `PluginStateStore` (strictly workspace-isolated `<workspace>/.floatsuite/data.db`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageScope {
     /// Current workspace (`<workspace>/.floatsuite/data.db`), cleared on workspace switch/close.
     Workspace,
-    /// Cross-project user global store (`<config_dir>/global-data.db`).
-    Global,
 }
 
 #[derive(Default)]
@@ -192,9 +190,7 @@ type DryRunFileOverlay = HashMap<PathBuf, Option<Vec<u8>>>;
 #[derive(Clone)]
 pub struct PluginStateStore {
     workspace_buckets: Arc<RwLock<HashMap<String, PluginStateBucket>>>,
-    global_buckets: Arc<RwLock<HashMap<String, PluginStateBucket>>>,
     workspace_db: Arc<RwLock<Option<Arc<PluginDataStore>>>>,
-    global_db: Arc<RwLock<Option<Arc<PluginDataStore>>>>,
     on_change: Arc<RwLock<Option<StateChangeSink>>>,
     bundle_roots: Arc<RwLock<HashMap<String, PathBuf>>>,
     /// When `Some`, `fs.bundle.write*` writes into this in-memory overlay instead of disk
@@ -215,9 +211,7 @@ impl Default for PluginStateStore {
     fn default() -> Self {
         Self {
             workspace_buckets: Arc::new(RwLock::new(HashMap::new())),
-            global_buckets: Arc::new(RwLock::new(HashMap::new())),
             workspace_db: Arc::new(RwLock::new(None)),
-            global_db: Arc::new(RwLock::new(None)),
             on_change: Arc::new(RwLock::new(None)),
             bundle_roots: Arc::new(RwLock::new(HashMap::new())),
             sandbox_bundle_overlay: Arc::new(RwLock::new(None)),
@@ -400,49 +394,15 @@ impl PluginStateStore {
         }
     }
 
-    /// Attaches (or detaches) the cross-project global SQLite store (`<config_dir>/global-data.db`),
-    /// hydrating persisted global KV entries into memory.
-    pub fn attach_global_store(&self, store: Option<Arc<PluginDataStore>>) {
-        let loaded = store
-            .as_ref()
-            .and_then(|db| db.load_all_kv().ok())
-            .unwrap_or_default();
-        {
-            let mut db_guard = self.global_db.write().unwrap_or_else(|e| e.into_inner());
-            *db_guard = store;
-        }
-        let mut guard = self
-            .global_buckets
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.clear();
-        for (pid, entries) in loaded {
-            let mut bucket = PluginStateBucket {
-                revision: 1,
-                ..Default::default()
-            };
-            for (k, (v, sz)) in entries {
-                bucket.total_bytes = bucket.total_bytes.saturating_add(sz);
-                bucket.entry_sizes.insert(k.clone(), sz);
-                bucket.entries.insert(k, v);
-            }
-            guard.insert(pid, bucket);
-        }
+    fn buckets_for(&self, _scope: StorageScope) -> &Arc<RwLock<HashMap<String, PluginStateBucket>>> {
+        &self.workspace_buckets
     }
 
-    fn buckets_for(&self, scope: StorageScope) -> &Arc<RwLock<HashMap<String, PluginStateBucket>>> {
-        match scope {
-            StorageScope::Workspace => &self.workspace_buckets,
-            StorageScope::Global => &self.global_buckets,
-        }
-    }
-
-    fn db_for(&self, scope: StorageScope) -> Option<Arc<PluginDataStore>> {
-        let lock = match scope {
-            StorageScope::Workspace => &self.workspace_db,
-            StorageScope::Global => &self.global_db,
-        };
-        lock.read().unwrap_or_else(|e| e.into_inner()).clone()
+    fn db_for(&self, _scope: StorageScope) -> Option<Arc<PluginDataStore>> {
+        self.workspace_db
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn bump_revision_and_notify(&self, plugin_id: &str) {
@@ -505,10 +465,7 @@ impl PluginStateStore {
         key: String,
         value: serde_json::Value,
     ) -> std::result::Result<u64, String> {
-        let scope_label = match scope {
-            StorageScope::Workspace => "fs.state",
-            StorageScope::Global => "fs.global",
-        };
+        let scope_label = "floatsuite.state";
         let serialized = serde_json::to_string(&value)
             .map_err(|e| format!("{scope_label}.set serialize error: {e}"))?;
         let serialized_len = serialized.len();
@@ -541,11 +498,7 @@ impl PluginStateStore {
             bucket.revision = bucket.revision.saturating_add(1);
             bucket.revision
         };
-        if scope == StorageScope::Workspace {
-            self.notify_change(plugin_id, rev);
-        } else {
-            self.bump_revision_and_notify(plugin_id);
-        }
+        self.notify_change(plugin_id, rev);
         Ok(rev)
     }
 
@@ -560,10 +513,7 @@ impl PluginStateStore {
         plugin_id: &str,
         key: &str,
     ) -> std::result::Result<bool, String> {
-        let scope_label = match scope {
-            StorageScope::Workspace => "fs.state",
-            StorageScope::Global => "fs.global",
-        };
+        let scope_label = "floatsuite.state";
         let db = self.db_for(scope);
         let changed_rev = {
             let mut guard = self
@@ -589,11 +539,7 @@ impl PluginStateStore {
             bucket.revision = bucket.revision.saturating_add(1);
             bucket.revision
         };
-        if scope == StorageScope::Workspace {
-            self.notify_change(plugin_id, changed_rev);
-        } else {
-            self.bump_revision_and_notify(plugin_id);
-        }
+        self.notify_change(plugin_id, changed_rev);
         Ok(true)
     }
 
@@ -606,10 +552,7 @@ impl PluginStateStore {
         scope: StorageScope,
         plugin_id: &str,
     ) -> std::result::Result<(), String> {
-        let scope_label = match scope {
-            StorageScope::Workspace => "fs.state",
-            StorageScope::Global => "fs.global",
-        };
+        let scope_label = "floatsuite.state";
         let db = self.db_for(scope);
         let rev = {
             let mut guard = self
@@ -627,11 +570,7 @@ impl PluginStateStore {
             bucket.revision = bucket.revision.saturating_add(1);
             bucket.revision
         };
-        if scope == StorageScope::Workspace {
-            self.notify_change(plugin_id, rev);
-        } else {
-            self.bump_revision_and_notify(plugin_id);
-        }
+        self.notify_change(plugin_id, rev);
         Ok(())
     }
 
@@ -678,10 +617,7 @@ impl PluginStateStore {
         item: serde_json::Value,
         max_items: Option<usize>,
     ) -> std::result::Result<usize, String> {
-        let scope_label = match scope {
-            StorageScope::Workspace => "fs.state",
-            StorageScope::Global => "fs.global",
-        };
+        let scope_label = "floatsuite.state";
         let cap = max_items
             .unwrap_or(DEFAULT_STATE_PUSH_MAX_ITEMS)
             .clamp(1, HARD_STATE_PUSH_MAX_ITEMS);
@@ -727,11 +663,7 @@ impl PluginStateStore {
             bucket.revision = bucket.revision.saturating_add(1);
             (len, bucket.revision)
         };
-        if scope == StorageScope::Workspace {
-            self.notify_change(plugin_id, rev);
-        } else {
-            self.bump_revision_and_notify(plugin_id);
-        }
+        self.notify_change(plugin_id, rev);
         Ok(len)
     }
 
@@ -744,10 +676,8 @@ impl PluginStateStore {
     }
 
     fn require_records_db(&self, scope: StorageScope) -> std::result::Result<Arc<PluginDataStore>, String> {
-        self.db_for(scope).ok_or_else(|| match scope {
-            StorageScope::Workspace => "fs.records requires an open workspace".to_owned(),
-            StorageScope::Global => "fs.globalRecords store is unavailable".to_owned(),
-        })
+        self.db_for(scope)
+            .ok_or_else(|| "floatsuite.records requires an open workspace".to_owned())
     }
 
     pub fn append_record(
@@ -825,10 +755,8 @@ impl PluginStateStore {
         &self,
         scope: StorageScope,
     ) -> std::result::Result<Arc<PluginDataStore>, String> {
-        self.db_for(scope).ok_or_else(|| match scope {
-            StorageScope::Workspace => "fs.db requires an open workspace".to_owned(),
-            StorageScope::Global => "fs.globalDb store is unavailable".to_owned(),
-        })
+        self.db_for(scope)
+            .ok_or_else(|| "floatsuite.db requires an open workspace".to_owned())
     }
 
     pub fn register_plugin_table(
@@ -1319,20 +1247,22 @@ pub(crate) fn throw_err<'js>(ctx: &Ctx<'js>, msg: impl AsRef<str>) -> Error {
     Exception::throw_message(ctx, msg.as_ref())
 }
 
-/// Installs `globalThis.fs` (`crypto`, `encoding`, `compress`, `log`, `state`, `global`,
-/// `records`, `globalRecords`) on `ctx`.
+/// Installs `globalThis.floatsuite` (and backwards-compatible alias `globalThis.fs`)
+/// with all project-level plugin APIs (`state`, `records`, `db`, `bundle`, `http`, `net`,
+/// `dns`, `task`, `exec`, `shell`, `file`, `env`, `history`, `notice`, `notify`, `clipboard`,
+/// `repeater`, `terminal`, `crypto`, `encoding`, `compress`, `httpUtil`, `log`).
 pub(crate) fn install_host_api<'js>(
     ctx: &Ctx<'js>,
     active_plugin: ActivePluginTag,
     log_sink: LogSink,
     state_store: PluginStateStore,
 ) -> Result<()> {
-    let fs_obj = Object::new(ctx.clone())?;
-    fs_obj.set("crypto", build_crypto_obj(ctx)?)?;
-    fs_obj.set("encoding", build_encoding_obj(ctx)?)?;
-    fs_obj.set("compress", build_compress_obj(ctx)?)?;
-    fs_obj.set("log", build_log_obj(ctx, active_plugin.clone(), log_sink)?)?;
-    fs_obj.set(
+    let api_obj = Object::new(ctx.clone())?;
+    api_obj.set("crypto", build_crypto_obj(ctx)?)?;
+    api_obj.set("encoding", build_encoding_obj(ctx)?)?;
+    api_obj.set("compress", build_compress_obj(ctx)?)?;
+    api_obj.set("log", build_log_obj(ctx, active_plugin.clone(), log_sink)?)?;
+    api_obj.set(
         "state",
         build_kv_obj(
             ctx,
@@ -1341,16 +1271,7 @@ pub(crate) fn install_host_api<'js>(
             StorageScope::Workspace,
         )?,
     )?;
-    fs_obj.set(
-        "global",
-        build_kv_obj(
-            ctx,
-            active_plugin.clone(),
-            state_store.clone(),
-            StorageScope::Global,
-        )?,
-    )?;
-    fs_obj.set(
+    api_obj.set(
         "records",
         build_records_obj(
             ctx,
@@ -1359,16 +1280,7 @@ pub(crate) fn install_host_api<'js>(
             StorageScope::Workspace,
         )?,
     )?;
-    fs_obj.set(
-        "globalRecords",
-        build_records_obj(
-            ctx,
-            active_plugin.clone(),
-            state_store.clone(),
-            StorageScope::Global,
-        )?,
-    )?;
-    fs_obj.set(
+    api_obj.set(
         "db",
         build_db_obj(
             ctx,
@@ -1377,48 +1289,39 @@ pub(crate) fn install_host_api<'js>(
             StorageScope::Workspace,
         )?,
     )?;
-    fs_obj.set(
-        "globalDb",
-        build_db_obj(
-            ctx,
-            active_plugin.clone(),
-            state_store.clone(),
-            StorageScope::Global,
-        )?,
-    )?;
-    fs_obj.set(
+    api_obj.set(
         "bundle",
         build_bundle_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
-    fs_obj.set(
+    api_obj.set(
         "history",
         build_history_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
-    fs_obj.set(
+    api_obj.set(
         "clipboard",
         build_clipboard_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
-    fs_obj.set(
+    api_obj.set(
         "repeater",
         build_repeater_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
-    fs_obj.set(
+    api_obj.set(
         "terminal",
         build_terminal_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
-    fs_obj.set(
+    api_obj.set(
         "task",
         build_task_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
     {
         let inv = active_plugin.clone();
         let st = state_store.clone();
-        fs_obj.set(
+        api_obj.set(
             "notify",
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, message: String, tone: Opt<String>| -> Result<bool> {
-                    inv.ensure_not_render("fs.notify")
+                    inv.ensure_not_render("floatsuite.notify")
                         .map_err(|e| throw_err(&ctx, e))?;
                     let parsed_tone = match tone
                         .0
@@ -1444,14 +1347,16 @@ pub(crate) fn install_host_api<'js>(
             )?,
         )?;
     }
-    fs_obj.set(
+    api_obj.set(
         "notice",
         build_notice_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
-    crate::net_api::install_net_api(ctx, &fs_obj, active_plugin.clone(), state_store.clone())?;
-    crate::sys_api::install_sys_api(ctx, &fs_obj, active_plugin, state_store)?;
-    crate::util_api::install_util_api(ctx, &fs_obj)?;
-    ctx.globals().set("fs", fs_obj)?;
+    crate::net_api::install_net_api(ctx, &api_obj, active_plugin.clone(), state_store.clone())?;
+    crate::sys_api::install_sys_api(ctx, &api_obj, active_plugin, state_store)?;
+    crate::util_api::install_util_api(ctx, &api_obj)?;
+    ctx.globals().set("floatsuite", api_obj.clone())?;
+    // Temporary compatibility alias for existing `.plugin` bundles written against `fs.*`.
+    ctx.globals().set("fs", api_obj)?;
     Ok(())
 }
 

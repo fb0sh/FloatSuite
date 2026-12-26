@@ -4325,13 +4325,13 @@ export const manifest = {
 };
 
 export function render(ctx) {
-  const token = fs.state.get("token") || "";
-  const count = fs.records.count({ kind: "finding" });
-  const rows = fs.records.query({ kind: "finding", limit: 20 });
-  const hostsTable = fs.db.tableName("hosts");
-  const hasCustom = fs.db.tables().some((t) => t.name === hostsTable);
+  const token = floatsuite.state.get("token") || "";
+  const count = floatsuite.records.count({ kind: "finding" });
+  const rows = floatsuite.records.query({ kind: "finding", limit: 20 });
+  const hostsTable = floatsuite.db.tableName("hosts");
+  const hasCustom = floatsuite.db.tables().some((t) => t.name === hostsTable);
   const customCount = hasCustom
-    ? (fs.db.queryOne(`SELECT COUNT(*) AS c FROM ${hostsTable}`)?.c || 0)
+    ? (floatsuite.db.queryOne(`SELECT COUNT(*) AS c FROM ${hostsTable}`)?.c || 0)
     : 0;
   return {
     title: "SQLite 持久化测试",
@@ -4355,9 +4355,8 @@ export function render(ctx) {
 
 export function onEvent(eventId, payload, ctx) {
   if (eventId === "write_sample") {
-    fs.state.set("token", "ws-a-secret");
-    fs.global.set("sharedPreset", "global-preset-1");
-    fs.records.append({
+    floatsuite.state.set("token", "ws-a-secret");
+    floatsuite.records.append({
       kind: "finding",
       host: "shiro.example.test",
       path: "/login",
@@ -4366,7 +4365,7 @@ export function onEvent(eventId, payload, ctx) {
       tags: ["shiro", "high"],
       data: { severity: "high", cookie: "rememberMe=deleteMe" },
     });
-    const { table: hostsTable } = fs.db.registerPluginTable("hosts", {
+    const { table: hostsTable } = floatsuite.db.registerPluginTable("hosts", {
       columns: {
         host: "TEXT PRIMARY KEY",
         vuln: "INTEGER NOT NULL DEFAULT 0",
@@ -4374,7 +4373,7 @@ export function onEvent(eventId, payload, ctx) {
       },
       indexes: ["hits"],
     });
-    fs.db.exec(
+    floatsuite.db.exec(
       `INSERT OR REPLACE INTO ${hostsTable} (host, vuln, hits) VALUES (?, ?, ?)`,
       ["custom-shiro.example.test", 1, 9]
     );
@@ -4406,7 +4405,7 @@ export function onEvent(eventId, payload, ctx) {
     assert!(h.find(Role::TreeItem, "data.db-wal").is_none());
     assert!(h.find(Role::TreeItem, "data.db-shm").is_none());
 
-    // 2) Open the plugin page and click "写入测试数据" to write fs.state + fs.global + fs.records.
+    // 2) Open the plugin page and click "写入测试数据" to write floatsuite.state + floatsuite.records + floatsuite.db.
     pump_until(&mut h, Duration::from_secs(3), |h| {
         h.app
             .plugins

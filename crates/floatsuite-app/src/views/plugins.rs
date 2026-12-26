@@ -659,7 +659,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             .p(8)
                             .children(|ui| {
                                 if app.plugins.logs.is_empty() {
-                                    ui.text("暂无日志输出（在插件内调用 fs.log.info(...) 将显示在这里）")
+                                    ui.text("暂无日志输出（在插件内调用 floatsuite.log.info(...) 将显示在这里）")
                                         .text_size(11.5)
                                         .muted();
                                 } else {

@@ -1,8 +1,8 @@
-//! SQLite WAL persistence store for FloatSuite plugin KV state (`plugin_kv`) and structured
-//! per-plugin history records (`plugin_records`).
+//! SQLite WAL persistence store for FloatSuite plugin KV state (`plugin_kv`), structured
+//! per-plugin history records (`plugin_records`), custom plugin tables (`plugin_*`), and
+//! workspace AI chat sessions (`ai_sessions` / `ai_messages`).
 //!
-//! Backed by `<workspace>/.floatsuite/data.db` (workspace-isolated project data) and
-//! `<config_dir>/global-data.db` (cross-project user configuration/data).
+//! Backed by `<workspace>/.floatsuite/data.db` (strictly workspace-isolated project data).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -27,11 +27,11 @@ pub const MAX_PLUGIN_RECORD_LIMIT: usize = 500;
 pub const MAX_CUSTOM_TABLES_PER_PLUGIN: usize = 32;
 /// Maximum number of rows returned by a single `query_plugin_sql` call.
 pub const MAX_PLUGIN_SQL_QUERY_ROWS: usize = 20_000;
-/// Maximum size in bytes of a single SQLite TEXT or BLOB parameter/cell in `fs.db`.
+/// Maximum size in bytes of a single SQLite TEXT or BLOB parameter/cell in `floatsuite.db`.
 pub const MAX_PLUGIN_SQL_VALUE_BYTES: usize = 1024 * 1024;
 /// Hard execution timeout for a single plugin SQL statement (guards against recursive CTE DoS).
 pub const PLUGIN_SQL_TIMEOUT: Duration = Duration::from_millis(5_000);
-/// Reserved system table names in `data.db` / `global-data.db` inaccessible to plugin SQL.
+/// Reserved system table names in `data.db` inaccessible to plugin SQL.
 const RESERVED_SYSTEM_TABLES: &[&str] = &[
     "plugin_kv",
     "plugin_records",
@@ -414,23 +414,6 @@ impl PluginDataStore {
         conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
         conn.execute_batch(INIT_PLUGIN_SQL)?;
         conn.execute_batch(INIT_AI_SQL)?;
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
-    }
-
-    /// Opens or creates the global plugin SQLite WAL database at `path` (for `fs.global.*` only,
-    /// without workspace-scoped `ai_sessions` / `ai_messages` tables).
-    pub fn open_global(path: &Path) -> Result<Self, PluginDataError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let conn = Connection::open(path)?;
-        conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
-        conn.execute_batch(INIT_PLUGIN_SQL)?;
-        let _ = conn.execute_batch(
-            "DROP TABLE IF EXISTS ai_messages; DROP TABLE IF EXISTS ai_sessions;",
-        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -2411,34 +2394,5 @@ mod tests {
         assert!(store.delete_ai_session(s1.id).expect("delete s1"));
         assert!(store.load_ai_session_messages(s1.id).expect("load after del").is_empty());
         assert_eq!(store.list_ai_sessions(20).expect("list after del").len(), 1);
-    }
-
-    #[test]
-    fn open_global_omits_and_drops_ai_session_tables() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("global-data.db");
-
-        // Pre-seed legacy workspace-style schema containing ai_sessions/ai_messages.
-        let _legacy = PluginDataStore::open(&db_path).expect("open legacy");
-        drop(_legacy);
-
-        // Re-opening via open_global keeps plugin_kv working while dropping AI tables.
-        let global = PluginDataStore::open_global(&db_path).expect("open global");
-        global
-            .set_kv("demo", "k", "\"v\"", 3)
-            .expect("global kv write");
-
-        let conn = Connection::open(&db_path).expect("inspect sqlite");
-        let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-            .expect("prepare");
-        let tables: Vec<String> = stmt
-            .query_map([], |row| row.get(0))
-            .expect("query")
-            .filter_map(Result::ok)
-            .collect();
-        assert!(tables.iter().any(|t| t == "plugin_kv"));
-        assert!(!tables.iter().any(|t| t == "ai_sessions"));
-        assert!(!tables.iter().any(|t| t == "ai_messages"));
     }
 }

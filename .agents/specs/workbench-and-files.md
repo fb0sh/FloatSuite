@@ -8,12 +8,12 @@
 | --- | --- | --- | --- |
 | `.floatsuite/stream.proxy` | 代理拦截流入口（文件内容保存空闲态使用说明模板，`{{HTTPS_PROXY_CMD}}` / `{{ROOT_CA_PATH}}` 由 Proxy 视图替换为实时值；旧占位注释自动升级） | `TabKind::Proxy`（Burp 风格拦截队列） | 是 |
 | `.floatsuite/history.flow` | SQLite WAL 流量历史库（自动迁移旧版 `history.db`） | `TabKind::History` | 是 |
-| `.floatsuite/data.db` | SQLite WAL 插件数据与历史记录库（`plugin_kv`、`plugin_records`、`plugin_tables` 及插件注册的自定义 `plugin_*` 业务表，对应 `fs.state` / `fs.records` / `fs.db`；全局数据位于 `<config_dir>/global-data.db`） | `TabKind::Database`（只读 Winc SQLite 预览器） | 是 |
+| `.floatsuite/data.db` | SQLite WAL 项目级插件数据与历史记录库（`plugin_kv`、`plugin_records`、`plugin_tables` 及插件注册的自定义 `plugin_*` 业务表，对应 `floatsuite.state` / `floatsuite.records` / `floatsuite.db`） | `TabKind::Database`（只读 Winc SQLite 预览器） | 是 |
 | `.floatsuite/config` | 工作区配置目录（内含 `proxy.toml` / `plugins.toml` / `workbench.toml` / `ai.toml`） | 可渲染目录：单击直接打开 `TabKind::Settings` 统一可视化设置页（支持分组一键「恢复默认配置」），仅点击左侧小箭头展开查看源码 | 是 |
 | `.floatsuite/config/*.toml` | 代理、插件禁用、工作台键位与 AI 助手配置文件（默认自带 `[meta]` + `[layout]`，含中文文案、`locked = true` 与字段 `default`） | `[meta]` + `[layout]` 驱动的所见即所得 `可视化 \| 源码` 编辑器（带「恢复默认」与保存热加载） | 是（受保护，禁止删除/重命名） |
 | `.floatsuite/plugins` | 工作区插件目录（内含 `*.plugin/` 目录包） | 可渲染目录：单击直接打开 `TabKind::Plugins` 插件管理页，仅点击左侧小箭头展开 | 是（目录受保护） |
 | `.floatsuite/repeater/*.http`（及工作区任意 `.http`） | HTTP 重放请求文件（二进制 Body 自动 `# @body-encoding base64`） | `TabKind::Repeater` | `repeater` 目录受保护，内部 `.http` 可编辑删除 |
-| `.floatsuite/plugins/*.plugin/` | 工作区 QuickJS-NG 目录包插件（入口 `index.js`，可内置资源 via `fs.bundle`） | 可渲染目录：单击直接打开 `TabKind::Plugin` 纯渲染页，仅点击左侧小箭头展开编辑源码 | 否 |
+| `.floatsuite/plugins/*.plugin/` | 工作区 QuickJS-NG 目录包插件（入口 `index.js`，可内置资源 via `floatsuite.bundle`） | 可渲染目录：单击直接打开 `TabKind::Plugin` 纯渲染页，仅点击左侧小箭头展开编辑源码 | 否 |
 
 ## Winc 风格界面与交互约定
 

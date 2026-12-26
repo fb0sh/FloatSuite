@@ -52,23 +52,21 @@ export const manifest = {
 };
 
 function currentSecret() {
-  const saved = fs.state.get("secret");
+  const saved = floatsuite.state.get("secret");
   if (typeof saved === "string" && saved.length > 0) return saved;
-  const globalSaved = fs.global.get("defaultSecret");
-  if (typeof globalSaved === "string" && globalSaved.length > 0) return globalSaved;
   return DEFAULT_SECRET;
 }
 
 function computeSign(method, target, body, ts) {
   const payload = `${method}\n${target}\n${ts}\n${body}`;
-  return fs.crypto.hmacSha256(currentSecret(), payload);
+  return floatsuite.crypto.hmacSha256(currentSecret(), payload);
 }
 
 function recordSigned(method, target, sign, source) {
-  const count = (fs.state.get("signedCount") || 0) + 1;
-  fs.state.set("signedCount", count);
-  fs.state.set("lastSign", sign);
-  fs.state.push(
+  const count = (floatsuite.state.get("signedCount") || 0) + 1;
+  floatsuite.state.set("signedCount", count);
+  floatsuite.state.set("lastSign", sign);
+  floatsuite.state.push(
     "recent",
     {
       id: `${Date.now()}-${count}`,
@@ -85,7 +83,7 @@ export function onRequest(req) {
   const ts = String(Date.now());
   const sign = computeSign(req.method, req.target, req.body, ts);
   recordSigned(req.method, req.target, sign, "Proxy");
-  fs.log.info(`signed ${req.method} ${req.target}`);
+  floatsuite.log.info(`signed ${req.method} ${req.target}`);
   return {
     headers: {
       "X-Timestamp": ts,
@@ -131,9 +129,9 @@ export function onAction(actionId, ctx) {
 
 export function render(ctx) {
   const secret = currentSecret();
-  const signedCount = fs.state.get("signedCount") || 0;
-  const lastSign = fs.state.get("lastSign") || "";
-  const recent = fs.state.get("recent") || [];
+  const signedCount = floatsuite.state.get("signedCount") || 0;
+  const lastSign = floatsuite.state.get("lastSign") || "";
+  const recent = floatsuite.state.get("recent") || [];
   const testMethod = ctx.values.method || "POST";
   const testTarget = ctx.values.target || "/api/v1/orders";
   const testBody = ctx.values.body || '{"amount":100}';
@@ -161,7 +159,7 @@ export function render(ctx) {
       {
         type: "card",
         title: "签名密钥与在线调试",
-        subtitle: "密钥持久化至当前工作区 data.db（fs.state），也可保存为跨工作区全局默认密钥（fs.global）",
+        subtitle: "密钥持久化至当前工作区 .floatsuite/data.db（floatsuite.state）",
         children: [
           {
             type: "input",
@@ -213,7 +211,6 @@ export function render(ctx) {
             children: [
               { type: "button", id: "test_sign", label: "计算测试签名", variant: "primary" },
               { type: "button", id: "save_secret", label: "保存到当前工作区", variant: "outline" },
-              { type: "button", id: "save_global_secret", label: "设为全局默认密钥", variant: "outline" },
               { type: "button", id: "copy_last", label: "复制最新签名", variant: "ghost", disabled: !testResult },
               { type: "button", id: "clear_recent", label: "清空记录", variant: "ghost", disabled: recent.length === 0 },
             ],
@@ -262,24 +259,14 @@ export function onEvent(eventId, payload, ctx) {
     if (!next) {
       return { notify: "密钥不能为空" };
     }
-    fs.state.set("secret", next);
-    fs.log.info("updated workspace HMAC signing secret");
+    floatsuite.state.set("secret", next);
+    floatsuite.log.info("updated workspace HMAC signing secret");
     return { notify: "已保存工作区 HMAC 密钥（持久化至 data.db）" };
-  }
-
-  if (eventId === "save_global_secret") {
-    const next = (ctx.values.secret || "").trim();
-    if (!next) {
-      return { notify: "密钥不能为空" };
-    }
-    fs.global.set("defaultSecret", next);
-    fs.log.info("updated global default HMAC signing secret");
-    return { notify: "已设为跨工作区全局默认密钥（global-data.db）" };
   }
 
   if (eventId === "test_sign") {
     if (ctx.values.secret && ctx.values.secret.trim()) {
-      fs.state.set("secret", ctx.values.secret.trim());
+      floatsuite.state.set("secret", ctx.values.secret.trim());
     }
     const method = ctx.values.method || "POST";
     const target = ctx.values.target || "/api/v1/orders";
@@ -294,7 +281,7 @@ export function onEvent(eventId, payload, ctx) {
   }
 
   if (eventId === "copy_last") {
-    const last = fs.state.get("lastSign") || "";
+    const last = floatsuite.state.get("lastSign") || "";
     if (!last) return { notify: "尚无签名可复制" };
     return { copy: last, notify: "已复制最新签名" };
   }
@@ -304,9 +291,9 @@ export function onEvent(eventId, payload, ctx) {
   }
 
   if (eventId === "clear_recent") {
-    fs.state.delete("recent");
-    fs.state.set("signedCount", 0);
-    fs.state.delete("lastSign");
+    floatsuite.state.delete("recent");
+    floatsuite.state.set("signedCount", 0);
+    floatsuite.state.delete("lastSign");
     return { setValues: { result: "" }, notify: "已清空签名记录" };
   }
 }
@@ -380,7 +367,7 @@ export function onResponse(req, resp) {
   if (tags.length > 0) {
     const note = notes.join("; ");
     try {
-      fs.records.append({
+      floatsuite.records.append({
         kind: "secret_finding",
         host: req.host,
         path: req.path,
@@ -390,9 +377,9 @@ export function onResponse(req, resp) {
         data: { method: req.method, status: resp.status, tags, note },
       });
     } catch (_) {
-      const total = (fs.state.get("findingCount") || 0) + 1;
-      fs.state.set("findingCount", total);
-      fs.state.push(
+      const total = (floatsuite.state.get("findingCount") || 0) + 1;
+      floatsuite.state.set("findingCount", total);
+      floatsuite.state.push(
         "findings",
         {
           id: `f-${Date.now()}-${total}`,
@@ -404,7 +391,7 @@ export function onResponse(req, resp) {
         100
       );
     }
-    fs.log.warn(`${req.host}${req.path} -> ${tags.join(", ")}`);
+    floatsuite.log.warn(`${req.host}${req.path} -> ${tags.join(", ")}`);
     return { tags, note };
   }
 }
@@ -429,7 +416,7 @@ export function onAction(actionId, ctx) {
   if (actionId === "decode_selection_b64") {
     const sel = (ctx.selection || "").trim();
     if (!sel) return { notify: "请先选中待解码的 Base64 文本" };
-    const decoded = fs.encoding.utf8Decode(fs.encoding.base64Decode(sel));
+    const decoded = floatsuite.encoding.utf8Decode(floatsuite.encoding.base64Decode(sel));
     return { copy: decoded, notify: "已解码选中 Base64 并复制到剪贴板" };
   }
 
@@ -440,7 +427,7 @@ export function onAction(actionId, ctx) {
 
   if (actionId === "decode_b64_to_repeater") {
     const trimmed = req.body.trim();
-    const decoded = fs.encoding.utf8Decode(fs.encoding.base64Decode(trimmed));
+    const decoded = floatsuite.encoding.utf8Decode(floatsuite.encoding.base64Decode(trimmed));
     return {
       openRepeater: {
         scheme: req.scheme,
@@ -478,8 +465,8 @@ export function onAction(actionId, ctx) {
 
 function loadFindings() {
   try {
-    const rows = fs.records.query({ kind: "secret_finding", limit: 100 });
-    const total = fs.records.count({ kind: "secret_finding" });
+    const rows = floatsuite.records.query({ kind: "secret_finding", limit: 100 });
+    const total = floatsuite.records.count({ kind: "secret_finding" });
     return {
       total,
       persisted: true,
@@ -492,9 +479,9 @@ function loadFindings() {
       })),
     };
   } catch (_) {
-    const legacy = (fs.state.get("findings") || []).slice().reverse();
+    const legacy = (floatsuite.state.get("findings") || []).slice().reverse();
     return {
-      total: fs.state.get("findingCount") || legacy.length,
+      total: floatsuite.state.get("findingCount") || legacy.length,
       persisted: false,
       items: legacy,
     };
@@ -513,7 +500,7 @@ export function render(ctx) {
           {
             type: "card",
             title: "快捷编解码器",
-            subtitle: "直接调用原生 fs.encoding 完成 Base64 / URL 编解码",
+            subtitle: "直接调用原生 floatsuite.encoding 完成 Base64 / URL 编解码",
             children: [
               {
                 type: "input",
@@ -545,7 +532,7 @@ export function render(ctx) {
             type: "card",
             title: "被动扫描命中记录",
             subtitle: persisted
-              ? "命中结果持久化在 .floatsuite/data.db（fs.records），点击侧栏 data.db 可直接浏览"
+              ? "命中结果持久化在 .floatsuite/data.db（floatsuite.records），点击侧栏 data.db 可直接浏览"
               : "当响应命中 AWS AK 或 JWT 特征时自动写入此处",
             children: [
               {
@@ -630,10 +617,10 @@ export function render(ctx) {
 export function onEvent(eventId, payload, ctx) {
   if (eventId === "clear_findings") {
     try {
-      fs.records.clear();
+      floatsuite.records.clear();
     } catch (_) {}
-    fs.state.delete("findings");
-    fs.state.set("findingCount", 0);
+    floatsuite.state.delete("findings");
+    floatsuite.state.set("findingCount", 0);
     return { notify: "已清空敏感信息命中记录" };
   }
 
@@ -643,15 +630,15 @@ export function onEvent(eventId, payload, ctx) {
 
   const input = ctx.values.codec_in || "";
   if (eventId === "b64_decode") {
-    const out = fs.encoding.utf8Decode(fs.encoding.base64Decode(input.trim()));
+    const out = floatsuite.encoding.utf8Decode(floatsuite.encoding.base64Decode(input.trim()));
     return { setValues: { codec_out: out }, notify: "Base64 解码完成" };
   }
   if (eventId === "b64_encode") {
-    const out = fs.encoding.base64Encode(fs.encoding.utf8Encode(input));
+    const out = floatsuite.encoding.base64Encode(floatsuite.encoding.utf8Encode(input));
     return { setValues: { codec_out: out }, notify: "Base64 编码完成" };
   }
   if (eventId === "url_decode") {
-    const out = fs.encoding.urlDecode(input);
+    const out = floatsuite.encoding.urlDecode(input);
     return { setValues: { codec_out: out }, notify: "URL 解码完成" };
   }
   if (eventId === "copy_codec") {

@@ -4,7 +4,7 @@
 
 ## 发现、优先级与生命周期
 
-- **目录包格式**：仅支持 `<name>.plugin/` 目录包（入口为 `index.js`，标准 JavaScript ESM；同目录可放置字典、规则 JSON、模板等内置资源，通过 `fs.bundle` 读取）。扫描全局用户插件目录与 `<workspace>/.floatsuite/plugins/`；同 `manifest.id` 时工作区插件覆盖全局插件。
+- **目录包格式**：仅支持 `<name>.plugin/` 目录包（入口为 `index.js`，标准 JavaScript ESM；同目录可放置字典、规则 JSON、模板等内置资源，通过 `floatsuite.bundle` 读取）。扫描全局用户插件目录与 `<workspace>/.floatsuite/plugins/`；同 `manifest.id` 时工作区插件覆盖全局插件。
 - **独立渲染 Tab 与源码编辑**：点击侧栏 `.plugin/` 目录包打开纯渲染 Tab（`TabKind::Plugin`）；点击左侧展开箭头打开 `index.js` 或资源文件进入普通代码编辑器 Tab，保存 `.floatsuite/plugins/` 下任意文件自动热重载。
 - **三池隔离与生命周期**：
   - **Fast 池（2..6 线程）**：运行 `onRequest` / `onResponse`（200ms）与 `render(ctx)`（500ms，纯视图计算，禁止网络/命令/副作用调用）。
@@ -18,19 +18,19 @@
 每个 `.plugin/index.js` 导出 `manifest` 与按需钩子：
 
 - `export const manifest`：`id`、`name`、`priority`（默认 `100`）、`scopes`、`methods`、`contentTypes`、`maxBodyBytes`、`actions`（10 处右键目标与多级子菜单）。
-- `export function onRequest(req)` / `export function onResponse(req, res)`：流经 Proxy 的流量钩子，经 Rust 侧 `ScopeMatcher` 预过滤，懒加载 `body`/`bodyBytes`；需要主动探测时推荐直接 `fs.task.spawn(...)` 派发后台任务。
+- `export function onRequest(req)` / `export function onResponse(req, res)`：流经 Proxy 的流量钩子，经 Rust 侧 `ScopeMatcher` 预过滤，懒加载 `body`/`bodyBytes`；需要主动探测时推荐直接 `floatsuite.task.spawn(...)` 派发后台任务。
 - `export function onAction(actionId, ctx)`：右键菜单或模块动作，支持全套跨模块 `ActionEffects`（`openRepeater`/`replaceRepeater`/`replaceProxy`/`saveFile`/`sendToAi`/`sendToTerminal`/`openHistory`/`openFile`/`openDatabase`/`openPlugin`/`notify`/`copy`）。
 - `export function render(ctx)` / `export function onEvent(eventId, payload, ctx)`：自由布局声明式页面（`centered`/`full`、`split`/`tabs`/`scroll`/`box`/`collapse`/`httpView`/`progress`/`tags`/可选中 `table`、页内多级 `contextMenu` 与自动跨模块 `context`），`ctx.tasks` 实时携带该插件后台任务列表。
 - `export function onTask(name, payload, task)`：后台任务处理器，提供 `task.progress(done, total, msg?)`、`task.isCancelled()`、`task.log(msg)`。
 
-## 原生能力 `globalThis.fs` 与 `DryRun` 验证
+## 原生能力 `globalThis.floatsuite` 与 `DryRun` 验证
 
-- **主动网络（`fs.http` + `fetch()` / `fs.net` / `fs.dns`）**：
-  - `fs.http.{request, get, post, put, patch, delete, head, options, raw, batch}`：基于共享 Tokio 多线程运行时；支持自定义 `sni`/`connectHost`、重定向、自动解压、`recordToHistory: true`（直写 `history.flow` 不经过拦截）、`proxy: true`（附带内部标头由 `floatsuite-proxy` 剥离并跳过 Intercept 与插件钩子防递归死锁）；`batch` 支持 1..64 并发、流式 `onResult` 与布尔/对象/函数三合一 `stopOnMatch`。
-  - `fs.net.{tcpSend, tlsSend, udpSend, probePort}`（TLS 附带对端证书 SHA-256 摘要）与 `fs.dns.lookup`。
-- **后台任务与休眠**：`fs.task.{spawn, list, get, cancel, cancelAll, clearFinished}` 与可取消的 `fs.sleep(ms)`。
-- **本机命令与自由文件**：`fs.exec` / `fs.shell`（超时与取消自动 kill 子进程）、`fs.file.*`（自由读写绝对路径/`~/`/相对工作区路径，单文件上限 `64 MiB`）、`fs.env.*`。
-- **工作台联动**：`fs.history.{query, get, count, addTag, setTags, setNote}`、`fs.notify(msg, tone?)`（原生 `cpui` Toast + 状态栏）、`fs.clipboard.{read, write}`、`fs.repeater.open`、`fs.terminal.run`。
-- **持久化存储与目录资源**：`fs.state` / `fs.global`（上限 `16 MiB`）、`fs.records` / `fs.globalRecords`、`fs.db` / `fs.globalDb`（`registerPluginTable` 自动加 `plugin_<id>` 前缀，上限 `20,000` 行 / `5s`）、`fs.bundle`（`.plugin/` 包内资源读写，上限 `16 MiB`）。
-- **渗透工具库**：`fs.crypto`（哈希/HMAC/`pbkdf2Sha256`/`murmur3`/AES/`uuid`/`randomString`）、`fs.encoding`（Base64/Hex/UTF-8/URL/HTML/Unicode/`jwtDecode`）、`fs.compress`（gzip/deflate/brotli）、`fs.httpUtil`（URL/Query/Cookie/原始 HTTP 解析与构造）、`fs.log`。
+- **主动网络（`floatsuite.http` + `fetch()` / `floatsuite.net` / `floatsuite.dns`）**：
+  - `floatsuite.http.{request, get, post, put, patch, delete, head, options, raw, batch}`：基于共享 Tokio 多线程运行时；支持自定义 `sni`/`connectHost`、重定向、自动解压、`recordToHistory: true`（直写 `history.flow` 不经过拦截）、`proxy: true`（附带内部标头由 `floatsuite-proxy` 剥离并跳过 Intercept 与插件钩子防递归死锁）；`batch` 支持 1..64 并发、流式 `onResult` 与布尔/对象/函数三合一 `stopOnMatch`。
+  - `floatsuite.net.{tcpSend, tlsSend, udpSend, probePort}`（TLS 附带对端证书 SHA-256 摘要）与 `floatsuite.dns.lookup`。
+- **后台任务与休眠**：`floatsuite.task.{spawn, list, get, cancel, cancelAll, clearFinished}` 与可取消的 `floatsuite.sleep(ms)`。
+- **本机命令与自由文件**：`floatsuite.exec` / `floatsuite.shell`（超时与取消自动 kill 子进程）、`floatsuite.file.*`（自由读写绝对路径/`~/`/相对工作区路径，单文件上限 `64 MiB`）、`floatsuite.env.*`。
+- **工作台联动**：`floatsuite.history.{query, get, count, addTag, setTags, setNote}`、`floatsuite.notice.{push, list, clear, markRead}`、`floatsuite.notify(msg, tone?)`（原生 `cpui` Toast + 状态栏）、`floatsuite.clipboard.{read, write}`、`floatsuite.repeater.open`、`floatsuite.terminal.run`。
+- **项目级持久化存储与目录资源**：全部落在当前工作区 `.floatsuite/data.db`（不再维护全局数据库），提供 `floatsuite.state`（上限 `16 MiB`）、`floatsuite.records`、`floatsuite.db`（`registerPluginTable` 自动加 `plugin_<id>` 前缀，上限 `20,000` 行 / `5s`）、`floatsuite.bundle`（`.plugin/` 包内资源读写，上限 `16 MiB`）。
+- **渗透工具库**：`floatsuite.crypto`（哈希/HMAC/`pbkdf2Sha256`/`murmur3`/AES/`uuid`/`randomString`）、`floatsuite.encoding`（Base64/Hex/UTF-8/URL/HTML/Unicode/`jwtDecode`）、`floatsuite.compress`（gzip/deflate/brotli）、`floatsuite.httpUtil`（URL/Query/Cookie/原始 HTTP 解析与构造）、`floatsuite.log`。（兼容期保留 `globalThis.fs` 指向同一对象。）
 - **`check_plugin` `DryRun` 保护**：AI 调用 `check_plugin` 时自动切入 `PluginHostMode::DryRun`（网络/命令返回合成模拟结果、文件写入走内存覆盖层、剪贴板走内存实现，并同步试跑派发的 `onTask`），不污染磁盘或发真实流量。

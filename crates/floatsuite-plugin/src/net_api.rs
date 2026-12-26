@@ -2527,7 +2527,7 @@ const FETCH_SHIM_JS: &str = r#"
       } else if (input && typeof input === "object") {
         Object.assign(opts, input);
       }
-      const res = globalThis.fs.http.request(opts);
+      const res = globalThis.floatsuite.http.request(opts);
       const wrapped = {
         ok: res.ok,
         status: res.status,

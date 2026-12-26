@@ -243,7 +243,7 @@ pub fn show_plugin_bundle_tab(
                                 .small()
                                 .ghost()
                                 .aria_label("清空插件状态")
-                                .tooltip("清空该插件的 fs.state 会话状态")
+                                .tooltip("清空该插件的 floatsuite.state 会话状态")
                                 .clicked()
                             {
                                 page_action =
@@ -665,7 +665,7 @@ fn show_default_plugin_overview(
                         }
                     });
                     if logs.is_empty() {
-                        ui.text("暂无日志输出，可在插件中调用 fs.log.info(...) 记录运行信息")
+                        ui.text("暂无日志输出，可在插件中调用 floatsuite.log.info(...) 记录运行信息")
                             .text_size(12.0)
                             .muted();
                     } else {
