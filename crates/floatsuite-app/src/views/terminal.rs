@@ -114,9 +114,13 @@ pub fn show_terminal_pane(
 
     ui.column().fill().bg(default_bg).children(|ui| {
         ui.stack().fill().children(|ui| {
-            let res = ui
-                .canvas(Sizing::FILL, Sizing::FILL)
-                .focusable()
+            // Suppress cpui's outer blue focus ring on the terminal canvas: focus is already
+            // communicated cleanly by the terminal block cursor itself.
+            let mut canvas_theme = ui.theme();
+            canvas_theme.ring = canvas_theme.ring.alpha(0.0);
+            let res = ui.with_theme(canvas_theme, |ui| {
+                ui.canvas(Sizing::FILL, Sizing::FILL)
+                    .focusable()
                 .keys(&[
                     Key::Tab,
                     Key::Escape,
@@ -334,7 +338,8 @@ pub fn show_terminal_pane(
                             thumb_color,
                         );
                     }
-                });
+                })
+            });
             ui.grab(&res);
             canvas_res = Some(res);
 
