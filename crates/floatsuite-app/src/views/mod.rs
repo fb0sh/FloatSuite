@@ -502,6 +502,8 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             notice::show_notice_overlay(app, ui);
         });
 
+    show_workspace_trust_modal(app, ui);
+
     if let Some(act) = ai_action {
         match act {
             ai_sidebar::AiSidebarAction::Send => app.send_ai_message(),
@@ -687,6 +689,7 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
                 if has_tabs {
                     ui.separator();
                 }
+                show_restricted_workspace_banner(app, ui);
                 show_active_tab(app, ui);
             });
 
@@ -767,6 +770,127 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
 
     for path in dropped_to_open {
         app.open_path(path);
+    }
+}
+
+fn show_workspace_trust_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    let Some(ws) = app.workspace.as_ref() else {
+        app.trust_prompt_pending = false;
+        return;
+    };
+    if app.trust_prompt_pending {
+        app.trust_prompt_pending = false;
+        ui.open_dialog("workspace_trust_modal");
+    }
+
+    let ws_name = ws.name.clone();
+    let ws_path = ws.root.display().to_string();
+    let t = ui.theme();
+    let mut trust_now = false;
+    let mut stay_restricted = false;
+
+    ui.dialog("workspace_trust_modal")
+        .title("是否信任此工作区中的插件？")
+        .children(|ui| {
+            ui.column().w(440).gap(12).children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .p(10)
+                    .gap(8)
+                    .rounded(7)
+                    .bg(t.surface)
+                    .border(1.0, t.border)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Shield)
+                            .size(18)
+                            .text_color(t.warning);
+                        ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+                            ui.text(format_args!("{ws_name}")).text_sm();
+                            ui.text(format_args!("{ws_path}"))
+                                .text_size(11.0)
+                                .mono()
+                                .muted()
+                                .truncate();
+                        });
+                    });
+
+                ui.text(
+                    "FloatSuite 插件可读写本地文件、执行本机命令并发起网络请求。仅在确认此目录来源可信时启用插件；受限模式下仍可正常抓包、使用 Repeater 与查看源码。",
+                )
+                .text_size(12.5)
+                .muted();
+
+                ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                    if ui
+                        .button("以受限模式浏览")
+                        .small()
+                        .outline()
+                        .aria_label("以受限模式浏览工作区")
+                        .clicked()
+                    {
+                        stay_restricted = true;
+                    }
+                    if ui
+                        .button("信任此工作区")
+                        .icon(IconName::Shield)
+                        .small()
+                        .primary()
+                        .aria_label("信任此工作区并启用插件")
+                        .clicked()
+                    {
+                        trust_now = true;
+                    }
+                });
+            });
+        });
+
+    if trust_now {
+        ui.close_dialog("workspace_trust_modal");
+        app.trust_current_workspace();
+    } else if stay_restricted {
+        ui.close_dialog("workspace_trust_modal");
+    }
+}
+
+fn show_restricted_workspace_banner(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    if app.workspace.is_none() || app.workspace_trusted {
+        return;
+    }
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let banner_bg = if is_dark {
+        Color::hex(0x2a2315)
+    } else {
+        Color::hex(0xfffbeb)
+    };
+    let mut trust_clicked = false;
+    ui.row()
+        .w_fill()
+        .h(34)
+        .px(12)
+        .gap(8)
+        .items_center()
+        .bg(banner_bg)
+        .children(|ui| {
+            ui.icon(IconName::Shield).size(14).text_color(t.warning);
+            ui.text("受限模式 · 当前工作区尚未信任，插件已停用")
+                .text_size(12.0);
+            ui.spacer();
+            if ui
+                .button("信任此工作区")
+                .icon(IconName::Shield)
+                .small()
+                .primary()
+                .aria_label("横幅信任当前工作区")
+                .clicked()
+            {
+                trust_clicked = true;
+            }
+        });
+    ui.separator();
+    if trust_clicked {
+        app.trust_current_workspace();
     }
 }
 

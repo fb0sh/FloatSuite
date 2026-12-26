@@ -39,7 +39,8 @@ pub use verify::{
 pub use types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionPlacement,
     ActionRequestData, ActionResponseData, ActionTarget, ActionTargetBinding,
-    DEFAULT_ACTION_ORDER, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY, HARD_MAX_BODY_BYTES,
+    DEFAULT_ACTION_ORDER, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY, GlobalPluginCatalogItem,
+    HARD_MAX_BODY_BYTES,
     HeaderEdit, MAX_ACTION_GROUP_DEPTH, MAX_PLUGIN_TABLE_ROWS, MAX_PLUGIN_UI_DEPTH,
     MAX_PLUGIN_UI_MENU_DEPTH, MAX_PLUGIN_UI_NODES, NewRepeaterSpec, OpenDatabaseSpec,
     OpenFileSpec, OpenHistorySpec, OpenPluginSpec, PLUGIN_BUNDLE_ENTRY_FILES, PluginActionSpec,

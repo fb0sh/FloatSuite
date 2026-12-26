@@ -92,6 +92,7 @@ pub enum BackendEvent {
     PluginsReloaded {
         reload_id: u64,
         plugins: Vec<PluginInfo>,
+        global_catalog: Vec<floatsuite_plugin::GlobalPluginCatalogItem>,
         report: ReloadReport,
     },
     /// One or more workspace files were added, modified, or removed on disk (background watcher).
@@ -1674,6 +1675,18 @@ fn collect_workspace_file_stamps(dir: &Path, out: &mut WorkspaceFileStamps) {
             continue;
         };
         if file_type.is_symlink() {
+            // Track `.plugin` directory symlinks inside `.floatsuite/plugins` so external
+            // symlink creation/removal triggers tree refresh and plugin hot-reload.
+            if name_str.to_ascii_lowercase().ends_with(".plugin") {
+                let target_stamp = std::fs::canonicalize(entry.path())
+                    .ok()
+                    .and_then(|canon| std::fs::metadata(canon).ok())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(1);
+                out.insert(entry.path(), (target_stamp, 1));
+            }
             continue;
         }
         if file_type.is_dir() {
@@ -1829,12 +1842,16 @@ impl BackendBridge {
         &self.plugin_manager
     }
 
-    /// Reloads global and workspace plugins asynchronously on the background blocking pool.
-    /// When `disabled_ids` is `Some`, updates the authoritative disabled set (e.g. on workspace
-    /// open); when `None`, preserves the manager's latest disabled state across hot-reloads.
+    /// Reloads active workspace plugins asynchronously on the background blocking pool and
+    /// refreshes the read-only global plugin catalog (`~/.floatsuite/plugins`).
+    ///
+    /// `active_workspace_dir` MUST be `None` when no workspace is open or the workspace is
+    /// untrusted so zero plugins execute. `catalog_workspace_dir` is the workspace's
+    /// `.floatsuite/plugins` path (if open) used only to check which global plugins are symlinked.
     pub fn reload_plugins(
         &self,
-        workspace_dir: Option<PathBuf>,
+        active_workspace_dir: Option<PathBuf>,
+        catalog_workspace_dir: Option<PathBuf>,
         disabled_ids: Option<Vec<String>>,
     ) -> u64 {
         let reload_id = self
@@ -1846,13 +1863,15 @@ impl BackendBridge {
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
             let report = match disabled_ids {
-                Some(ids) => mgr.reload(workspace_dir.as_deref(), &ids),
-                None => mgr.reload_preserving_disabled(workspace_dir.as_deref()),
+                Some(ids) => mgr.reload(active_workspace_dir.as_deref(), &ids),
+                None => mgr.reload_preserving_disabled(active_workspace_dir.as_deref()),
             };
             let plugins = mgr.list_plugins();
+            let global_catalog = mgr.list_global_catalog(catalog_workspace_dir.as_deref());
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::PluginsReloaded {
                 reload_id,
                 plugins,
+                global_catalog,
                 report,
             }));
             wake();
@@ -1867,7 +1886,11 @@ impl BackendBridge {
     }
 
     /// Performs a lightweight `mtime` scan on the background pool and reloads plugins only if changed.
-    pub fn check_plugin_mtime_and_reload(&self, workspace_dir: Option<PathBuf>) {
+    pub fn check_plugin_mtime_and_reload(
+        &self,
+        active_workspace_dir: Option<PathBuf>,
+        catalog_workspace_dir: Option<PathBuf>,
+    ) {
         let mgr = Arc::clone(&self.plugin_manager);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
@@ -1876,12 +1899,14 @@ impl BackendBridge {
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
         self.runtime.spawn_blocking(move || {
-            if mgr.check_mtime_changed(workspace_dir.as_deref()) {
-                let report = mgr.reload_preserving_disabled(workspace_dir.as_deref());
+            if mgr.check_mtime_changed(active_workspace_dir.as_deref()) {
+                let report = mgr.reload_preserving_disabled(active_workspace_dir.as_deref());
                 let plugins = mgr.list_plugins();
+                let global_catalog = mgr.list_global_catalog(catalog_workspace_dir.as_deref());
                 let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::PluginsReloaded {
                     reload_id: seq_next,
                     plugins,
+                    global_catalog,
                     report,
                 }));
                 wake();

@@ -24,6 +24,9 @@ use crate::views::{show_quiet_empty, with_chrome_icons};
 
 enum PluginPageAction {
     ToggleEnabled(String),
+    EnableGlobalBundle(std::path::PathBuf),
+    DisableGlobalBundle(String),
+    TrustWorkspace,
     Refresh(String),
     ClearState(String),
     ClearLogs(String),
@@ -108,7 +111,28 @@ pub fn show_plugin_bundle_tab(
 
     app.ensure_active_plugin_page_fresh();
 
-    let plugin_info = app.plugin_info_for_path(&bundle_dir).cloned();
+    let is_global_bundle = bundle_dir.parent() == Some(app.global_dir.plugins_dir().as_path());
+    let has_workspace = app.workspace.is_some();
+    let workspace_trusted = app.workspace_trusted;
+    let global_linked_ws_bundle = if is_global_bundle
+        && app.is_global_plugin_enabled_in_workspace(&bundle_dir)
+    {
+        app.workspace.as_ref().and_then(|ws| {
+            bundle_dir
+                .file_name()
+                .map(|name| ws.plugins_dir().join(name))
+        })
+    } else {
+        None
+    };
+    let plugin_info = app
+        .plugin_info_for_path(&bundle_dir)
+        .or_else(|| {
+            global_linked_ws_bundle
+                .as_deref()
+                .and_then(|p| app.plugin_info_for_path(p))
+        })
+        .cloned();
     let plugin_id = plugin_info.as_ref().map(|p| p.manifest.id.clone());
 
     let bar_bg = if is_dark {
@@ -151,24 +175,51 @@ pub fn show_plugin_bundle_tab(
                     } else {
                         ui.badge("代理已暂停").tone(Tone::Neutral);
                     }
+                    if p.origin == PluginOrigin::Global && p.is_symlink {
+                        ui.badge("全局软链").tone(Tone::Neutral);
+                    }
                     if p.hits > 0 {
                         ui.text(format_args!("{} 次命中", p.hits))
                             .text_size(11.0)
                             .tabular_nums(true)
                             .muted();
                     }
+                } else if has_workspace && !workspace_trusted {
+                    ui.badge("受限模式").tone(Tone::Warning);
+                } else if is_global_bundle {
+                    ui.badge("全局插件库 · 未启用").tone(Tone::Neutral);
                 }
 
                 ui.spacer();
 
                 if let Some(p) = plugin_info.as_ref() {
-                    let mut enabled_val = p.enabled;
-                    if ui
-                        .switch(&mut enabled_val, "")
-                        .aria_label(format_args!("插件页启停开关 {}", p.manifest.id))
-                        .changed()
+                    let is_linked_global = p.origin == PluginOrigin::Global && p.is_symlink;
+                    if is_linked_global
+                        && let Some(bname) = p
+                            .bundle_dir
+                            .as_deref()
+                            .and_then(|d| d.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
                     {
-                        page_action = Some(PluginPageAction::ToggleEnabled(p.manifest.id.clone()));
+                        if ui
+                            .button("取消启用")
+                            .small()
+                            .ghost()
+                            .tooltip("仅移除工作区软链接，保留全局源插件")
+                            .clicked()
+                        {
+                            page_action = Some(PluginPageAction::DisableGlobalBundle(bname));
+                        }
+                    } else {
+                        let mut enabled_val = p.enabled;
+                        if ui
+                            .switch(&mut enabled_val, "")
+                            .aria_label(format_args!("插件页启停开关 {}", p.manifest.id))
+                            .changed()
+                        {
+                            page_action =
+                                Some(PluginPageAction::ToggleEnabled(p.manifest.id.clone()));
+                        }
                     }
                     if p.has_render_hook {
                         with_chrome_icons(ui, |ui| {
@@ -208,19 +259,75 @@ pub fn show_plugin_bundle_tab(
         match plugin_info.as_ref() {
             None => {
                 ui.column().fill().center().p(24).gap(12).children(|ui| {
-                    show_quiet_empty(
-                        ui,
-                        IconName::Plug,
-                        "仅 .floatsuite/plugins/ 或全局插件目录中的 .plugin/ 目录包会被自动加载运行",
-                    );
-                    if ui
-                        .button("打开源码查看")
-                        .icon(IconName::FileCode)
-                        .small()
-                        .outline()
-                        .clicked()
-                    {
-                        page_action = Some(PluginPageAction::OpenSource);
+                    if has_workspace && !workspace_trusted {
+                        show_quiet_empty(
+                            ui,
+                            IconName::Shield,
+                            "当前工作区尚未信任，为保障安全暂未执行此插件。可先查看源码，确认安全后再信任工作区。",
+                        );
+                        ui.row().gap(8).children(|ui| {
+                            if ui
+                                .button("打开源码查看")
+                                .icon(IconName::FileCode)
+                                .small()
+                                .outline()
+                                .clicked()
+                            {
+                                page_action = Some(PluginPageAction::OpenSource);
+                            }
+                            if ui
+                                .button("信任此工作区并运行")
+                                .icon(IconName::Shield)
+                                .small()
+                                .primary()
+                                .clicked()
+                            {
+                                page_action = Some(PluginPageAction::TrustWorkspace);
+                            }
+                        });
+                    } else if is_global_bundle {
+                        show_quiet_empty(
+                            ui,
+                            IconName::Globe,
+                            "全局插件默认不自动继承。在当前工作区启用后，会在 .floatsuite/plugins/ 中创建软链接并激活。",
+                        );
+                        ui.row().gap(8).children(|ui| {
+                            if has_workspace
+                                && ui
+                                    .button("在当前工作区启用")
+                                    .icon(IconName::Link)
+                                    .small()
+                                    .primary()
+                                    .clicked()
+                            {
+                                page_action =
+                                    Some(PluginPageAction::EnableGlobalBundle(bundle_dir.clone()));
+                            }
+                            if ui
+                                .button("打开源码查看")
+                                .icon(IconName::FileCode)
+                                .small()
+                                .outline()
+                                .clicked()
+                            {
+                                page_action = Some(PluginPageAction::OpenSource);
+                            }
+                        });
+                    } else {
+                        show_quiet_empty(
+                            ui,
+                            IconName::Plug,
+                            "仅已信任工作区的 .floatsuite/plugins/ 中的 .plugin/ 目录包会被自动加载运行",
+                        );
+                        if ui
+                            .button("打开源码查看")
+                            .icon(IconName::FileCode)
+                            .small()
+                            .outline()
+                            .clicked()
+                        {
+                            page_action = Some(PluginPageAction::OpenSource);
+                        }
                     }
                 });
             }
@@ -355,6 +462,18 @@ pub fn show_plugin_bundle_tab(
                     app.request_plugin_page_render(&pid);
                 }
             }
+            PluginPageAction::EnableGlobalBundle(dir) => {
+                match app.enable_global_plugin_in_workspace(&dir) {
+                    Ok(linked) => app.open_plugin_bundle_tab(linked),
+                    Err(err) => app.status_message = Some(err),
+                }
+            }
+            PluginPageAction::DisableGlobalBundle(bname) => {
+                if let Err(err) = app.disable_global_plugin_in_workspace(&bname) {
+                    app.status_message = Some(err);
+                }
+            }
+            PluginPageAction::TrustWorkspace => app.trust_current_workspace(),
             PluginPageAction::Refresh(pid) => app.request_plugin_page_render(&pid),
             PluginPageAction::ClearState(pid) => app.clear_plugin_page_state(&pid),
             PluginPageAction::ClearLogs(pid) => {

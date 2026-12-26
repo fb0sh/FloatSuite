@@ -4516,11 +4516,12 @@ export function onEvent(eventId, payload, ctx) {
     });
     assert!(h_reopen.find(Role::Label, "shiro.example.test").is_some());
 
-    // 6) Switch to workspace B -> workspace data is cleanly isolated (`state=;count=0;custom=0`).
+    // 6) Switch to workspace B -> trust it and verify workspace data is cleanly isolated (`state=;count=0;custom=0`).
     h_reopen
         .app
         .open_workspace(ws_b.path().to_path_buf())
         .expect("open ws_b");
+    h_reopen.app.trust_current_workspace();
     pump_until(&mut h_reopen, Duration::from_secs(3), |h| {
         h.app
             .plugins
@@ -6642,6 +6643,7 @@ fn workspace_omits_config_dir_and_uses_global_config_across_projects() {
     // Open a brand-new workspace: it must NOT auto-create `.floatsuite/config/`.
     app.open_workspace(dir.path().to_path_buf())
         .expect("open workspace");
+    app.trust_current_workspace();
     assert!(
         !dir.path().join(".floatsuite/config").exists(),
         "project .floatsuite/ must not auto-create a duplicate config/ folder"
@@ -6739,9 +6741,23 @@ fn sidebar_drag_and_drop_moves_directories_and_plugins_between_workspace_and_glo
         h.app.status_message
     );
     assert!(!ws_plugin.exists());
+    // Moving a plugin into `~/.floatsuite/plugins/` puts it in the read-only global catalog
+    // (global plugins do NOT auto-inherit until explicitly linked back into the workspace).
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.plugins.list.is_empty()
+            && h.app.plugins.global_catalog.iter().any(|g| {
+                g.bundle_dir == promoted_bundle && !g.linked_in_workspace
+            })
+    });
+    // Explicitly enabling it via symlink links it into `.floatsuite/plugins/` and loads it as Global.
+    h.app
+        .enable_global_plugin_in_workspace(&promoted_bundle)
+        .expect("enable promoted global plugin via symlink");
     pump_until(&mut h, Duration::from_secs(3), |h| {
         h.app.plugins.list.iter().any(|p| {
-            p.manifest.id == "promote-me" && p.bundle_dir.as_deref() == Some(promoted_bundle.as_path())
+            p.manifest.id == "promote-me"
+                && p.origin == floatsuite_plugin::PluginOrigin::Global
+                && p.is_symlink
         })
     });
 
@@ -6938,6 +6954,172 @@ export function onEvent(eventId, payload) {
     assert_eq!(h.app.notices.unread_count(), 1);
     assert!(!h.app.notices.items[0].popup_visible);
     assert!(h.find(Role::Label, "静默消息").is_none());
+}
+
+#[test]
+fn untrusted_workspace_prompts_trust_modal_blocks_plugins_and_global_plugins_require_symlink_opt_in() {
+    use floatsuite_core::workspace::is_path_symlink;
+    use floatsuite_plugin::PluginOrigin;
+
+    let ws_dir = tempfile::tempdir().expect("temp ws");
+    // Pre-seed a local workspace plugin BEFORE opening the untrusted workspace.
+    let ws_bundle = ws_dir.path().join(".floatsuite/plugins/local-demo.plugin");
+    fs::create_dir_all(&ws_bundle).expect("create ws plugin dir");
+    fs::write(
+        ws_bundle.join("index.js"),
+        r#"
+        export const manifest = { id: "local-demo", name: "Local Demo", scopes: ["*"] };
+        export function render() { return { title: "Local Demo", body: [{ type: "text", text: "ok" }] }; }
+        "#,
+    )
+    .expect("write local-demo index.js");
+
+    let app = FloatSuiteApp::new_headless_untrusted_for_test(ws_dir.path().to_path_buf());
+    // Also place a global plugin into the test app's `~/.floatsuite/plugins/`.
+    let global_bundle = app.global_dir.plugins_dir().join("global-scanner.plugin");
+    fs::create_dir_all(&global_bundle).expect("create global plugin dir");
+    fs::write(
+        global_bundle.join("index.js"),
+        r#"
+        export const manifest = {
+            id: "global-scanner",
+            name: "Global Scanner",
+            description: "全局扫描插件",
+            scopes: ["*"]
+        };
+        export function render() {
+            return { title: "Global Scanner", body: [{ type: "text", text: "from-global" }] };
+        }
+        "#,
+    )
+    .expect("write global-scanner index.js");
+
+    let mut h = Harness::with(Setup::new().size(1280, 800), app);
+    h.app.reload_plugins_with_workspace_config();
+    for _ in 0..20 {
+        h.app.poll_backend();
+        h.frame();
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    // 1) Untrusted workspace: trust modal appeared, workspace is untrusted, ZERO plugins loaded!
+    assert!(!h.app.workspace_trusted);
+    assert!(
+        h.app.plugins.list.is_empty(),
+        "untrusted workspace must not load local or global plugins"
+    );
+    assert_eq!(
+        h.app.plugins.global_catalog.len(),
+        1,
+        "global catalog should still be visible read-only"
+    );
+    assert!(
+        h.find(Role::Button, "以受限模式浏览工作区").is_some(),
+        "trust modal should appear immediately when opening an untrusted workspace"
+    );
+
+    // Dismissing via "以受限模式浏览" keeps restricted banner visible and plugins unloaded.
+    h.click(Role::Button, "以受限模式浏览工作区");
+    h.frame();
+    assert!(!h.app.workspace_trusted);
+    assert!(
+        h.find(Role::Button, "横幅信任当前工作区").is_some(),
+        "top restricted-mode banner should remain visible until trusted"
+    );
+
+    // Clicking the workspace `.plugin` folder while untrusted shows Restricted Mode gate, not execution.
+    h.app.open_plugin_bundle_tab(ws_bundle.clone());
+    h.frame();
+    assert!(h.find(Role::Button, "信任此工作区并运行").is_some());
+
+    // 2) Trust the workspace via the banner -> loads ONLY `local-demo` (NOT `global-scanner`!).
+    h.click(Role::Button, "横幅信任当前工作区");
+    for _ in 0..30 {
+        h.app.poll_backend();
+        h.frame();
+        if !h.app.plugins.list.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(h.app.workspace_trusted);
+    assert!(h.find(Role::Button, "横幅信任当前工作区").is_none());
+    assert_eq!(h.app.plugins.list.len(), 1);
+    assert_eq!(h.app.plugins.list[0].manifest.id, "local-demo");
+    assert_eq!(h.app.plugins.list[0].origin, PluginOrigin::Workspace);
+    assert!(!h.app.plugins.list[0].is_symlink);
+
+    // 3) Open Plugins tab -> global plugin appears in the catalog -> click Enable to create symlink!
+    h.app.open_plugins_tab();
+    h.frame();
+    assert!(
+        h.find(Role::Button, "在当前工作区启用 global-scanner.plugin")
+            .is_some(),
+        "unlinked global plugin should appear with 1-click Enable button"
+    );
+    h.click(Role::Button, "在当前工作区启用 global-scanner.plugin");
+    for _ in 0..30 {
+        h.app.poll_backend();
+        h.frame();
+        if h.app.plugins.list.len() == 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let linked_ws_path = ws_dir
+        .path()
+        .join(".floatsuite/plugins/global-scanner.plugin");
+    assert!(is_path_symlink(&linked_ws_path));
+    let linked_info = h
+        .app
+        .plugins
+        .list
+        .iter()
+        .find(|p| p.manifest.id == "global-scanner")
+        .expect("linked global plugin must be loaded");
+    assert_eq!(linked_info.origin, PluginOrigin::Global);
+    assert!(linked_info.is_symlink);
+
+    // Sidebar tree under `.floatsuite/plugins` now exposes the symlinked plugin node.
+    let plugins_node = h.app.floatsuite_tree[0]
+        .children
+        .iter()
+        .find(|n| n.name == "plugins")
+        .expect("plugins dir in floatsuite_tree");
+    let linked_node = plugins_node
+        .children
+        .iter()
+        .find(|n| n.name == "global-scanner.plugin")
+        .expect("linked plugin node in sidebar");
+    assert!(linked_node.is_dir && linked_node.is_symlink);
+
+    // 4) Unlink via "取消启用" -> removes ONLY the symlink and preserves `~/.floatsuite/plugins/global-scanner.plugin`!
+    h.click(Role::Button, "取消启用全局插件 global-scanner");
+    for _ in 0..30 {
+        h.app.poll_backend();
+        h.frame();
+        if h.app.plugins.list.len() == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(fs::symlink_metadata(&linked_ws_path).is_err());
+    assert!(
+        global_bundle.join("index.js").is_file(),
+        "unlinking must NEVER delete the global source plugin!"
+    );
+
+    // 5) Revoke workspace trust -> immediately clears active plugins and restores restricted banner.
+    h.click(Role::Button, "撤销工作区信任");
+    for _ in 0..20 {
+        h.app.poll_backend();
+        h.frame();
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!h.app.workspace_trusted);
+    assert!(h.app.plugins.list.is_empty());
+    assert!(h.find(Role::Button, "横幅信任当前工作区").is_some());
 }
 
 

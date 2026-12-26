@@ -37,7 +37,10 @@ struct HostSlotSnapshot {
     ai_save_notice: Option<String>,
     doc_dirty: bool,
     doc_is_ai: bool,
+    has_workspace: bool,
+    workspace_trusted: bool,
     plugins: Vec<(String, String, String, bool)>,
+    global_catalog_count: usize,
 }
 
 /// Interactive host slot events emitted during `render_slot` and applied after rendering.
@@ -46,6 +49,7 @@ struct HostSlotEvents {
     export_ca: bool,
     new_theme: Option<ThemeMode>,
     toggle_plugin: Option<String>,
+    trust_workspace: bool,
     refresh_ai_info: bool,
     save_doc: bool,
     revert_doc: bool,
@@ -69,6 +73,8 @@ fn capture_host_snapshot(
         ai_save_notice: app.ai.settings_draft.save_notice.clone(),
         doc_dirty,
         doc_is_ai: app.settings_section_for_path(doc_path) == Some(SettingsSection::Ai),
+        has_workspace: app.workspace.is_some(),
+        workspace_trusted: app.workspace_trusted,
         plugins: app
             .plugins
             .list
@@ -82,6 +88,7 @@ fn capture_host_snapshot(
                 )
             })
             .collect(),
+        global_catalog_count: app.plugins.global_catalog.len(),
     }
 }
 
@@ -307,10 +314,31 @@ fn render_host_slot(
                 });
         }
         "plugins.list" => {
-            if snap.plugins.is_empty() {
-                ui.text("当前工作区与全局目录下暂无已加载的 .plugin/ 插件包")
-                    .text_size(12.0)
-                    .muted();
+            if snap.has_workspace && !snap.workspace_trusted {
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.text("当前工作区处于受限模式，插件均未加载。信任此工作区后可运行 .floatsuite/plugins/ 中的插件。")
+                        .text_size(12.0)
+                        .muted();
+                    if ui
+                        .button("信任此工作区")
+                        .icon(IconName::Shield)
+                        .small()
+                        .primary()
+                        .clicked()
+                    {
+                        events.trust_workspace = true;
+                    }
+                });
+            } else if snap.plugins.is_empty() {
+                let hint = if snap.global_catalog_count > 0 {
+                    format!(
+                        "当前工作区暂无已启用插件（全局插件库中有 {} 个可用插件，可在 Plugins 页或侧栏右键一键软链启用）",
+                        snap.global_catalog_count
+                    )
+                } else {
+                    "当前工作区暂无已启用的 .plugin/ 插件包（全局插件默认不自动继承）".to_owned()
+                };
+                ui.text(format_args!("{hint}")).text_size(12.0).muted();
             } else {
                 ui.column().w_fill().gap(10).children(|ui| {
                     for (idx, (id, name, desc, enabled)) in snap.plugins.iter().enumerate() {
@@ -427,6 +455,9 @@ fn apply_host_outcomes(
         app.toggle_plugin_enabled(&plugin_id);
         let global_plugins_cfg = app.global_dir.plugins_config_path();
         app.sync_open_config_file_tab(&global_plugins_cfg);
+    }
+    if slot_events.trust_workspace {
+        app.trust_current_workspace();
     }
 }
 

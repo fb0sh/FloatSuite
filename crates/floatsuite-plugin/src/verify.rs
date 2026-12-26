@@ -301,6 +301,7 @@ pub fn check_plugin_source(
         origin: PluginOrigin::Workspace,
         path,
         bundle_dir: compiled.bundle_dir.clone(),
+        is_symlink: false,
         enabled: true,
         status: PluginStatus::Loaded,
         has_request_hook: compiled.has_request_hook,

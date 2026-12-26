@@ -23,17 +23,18 @@ use floatsuite_core::sqlite_viewer::{
 };
 use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistorySummary};
 use floatsuite_core::workspace::{
-    FileTreeNode, GlobalConfigDir, RecentWorkspaces, Workspace, WorkspaceConfig,
+    FileTreeNode, GlobalConfigDir, RecentWorkspaces, TrustedWorkspaces, Workspace, WorkspaceConfig,
+    is_path_symlink, remove_symlink_only,
 };
 use floatsuite_plugin::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionRequestData,
-    ActionResponseData, ActionTarget, BUILTIN_TEMPLATES, MemoryClipboardProvider, NewRepeaterSpec,
-    OpenDatabaseSpec, OpenHistorySpec, OpenPluginSpec, PluginHostEvent, PluginInfo, PluginLogEntry,
-    PluginNoticePatch, PluginNoticeSpec, PluginStatus, PluginUiButtonVariant, PluginUiContext,
-    PluginUiHttpMode, PluginUiItemContext, PluginUiPage, PluginUiRequestRef, PluginUiTone,
-    ResolvedPluginMenuAction, SendToAiSpec, SendToTerminalSpec, SystemClipboardProvider,
-    apply_header_edit, bundle_dir_for_entry, combine_path_and_query, format_request_url,
-    is_plugin_bundle_dir, resolve_plugin_bundle_entry, resolve_updated_target,
+    ActionResponseData, ActionTarget, BUILTIN_TEMPLATES, GlobalPluginCatalogItem,
+    MemoryClipboardProvider, NewRepeaterSpec, OpenDatabaseSpec, OpenHistorySpec, OpenPluginSpec,
+    PluginHostEvent, PluginInfo, PluginLogEntry, PluginNoticePatch, PluginNoticeSpec, PluginStatus,
+    PluginUiButtonVariant, PluginUiContext, PluginUiHttpMode, PluginUiItemContext, PluginUiPage,
+    PluginUiRequestRef, PluginUiTone, ResolvedPluginMenuAction, SendToAiSpec, SendToTerminalSpec,
+    SystemClipboardProvider, apply_header_edit, bundle_dir_for_entry, combine_path_and_query,
+    format_request_url, is_plugin_bundle_dir, resolve_plugin_bundle_entry, resolve_updated_target,
 };
 use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent};
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
@@ -1351,7 +1352,10 @@ pub fn estimate_tokens(text: &str) -> u64 {
 /// Built-in system prompt teaching the model FloatSuite's single-file QuickJS plugin contract.
 pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc 风格 HTTP/HTTPS 抓包调试 IDE）内置的 AI 助手。用中文简洁回答用户问题。
 你可以帮助用户编写 FloatSuite 插件。**FloatSuite 仅支持 `.plugin/` 目录包格式（`<name>.plugin/index.js` + 可选内置资源文件）**，**不支持**旧的单文件 `.plugin` 或独立 `.js` 插件！
-每个插件位于 `.floatsuite/plugins/<name>.plugin/` 目录内：入口文件为 `index.js`（标准 JavaScript ESM），同目录下可自由存放字典 `keys.txt`、规则 JSON、模板、子目录等内置资源并通过 `fs.bundle` 访问；保存后立即热重载，单击 `.plugin/` 目录直接打开插件渲染页，点左侧小箭头展开后点击 `index.js` 或资源文件即可在代码编辑器中直接修改。工作区插件覆盖同名全局插件。
+每个插件位于 `.floatsuite/plugins/<name>.plugin/` 目录内：入口文件为 `index.js`（标准 JavaScript ESM），同目录下可自由存放字典 `keys.txt`、规则 JSON、模板、子目录等内置资源并通过 `fs.bundle` 访问；保存后立即热重载，单击 `.plugin/` 目录直接打开插件渲染页，点左侧小箭头展开后点击 `index.js` 或资源文件即可在代码编辑器中直接修改。
+**工作区信任与全局插件库规则**：
+- 工作区必须先经过用户手动**信任（Workspace Trust）**才会加载和执行任何插件（受限模式下不运行任何钩子/页面）。
+- `~/.floatsuite/plugins/` 仅作为**全局插件库**，默认**不会**在工作区自动继承；用户需在已信任的工作区中通过 Plugins 页或侧栏右键点击「在当前工作区启用」，在 `<workspace>/.floatsuite/plugins/` 下创建指向全局插件包的软链接后才会在当前工作区生效并出现在左侧插件目录中。取消启用或删除软链接时仅移除软链接，不删除全局源插件。
 
 ## FloatSuite 插件契约：运行环境与 `export const manifest`
 - 内嵌 QuickJS-NG 引擎（本机安全调试工具定位，面向本机完全放开，无需繁琐沙箱束缚），**禁止 `import`/`require`**，原生能力全部通过 `globalThis.fs`（以及全局 `fetch()` 兼容层）调用。
@@ -1480,6 +1484,8 @@ export const manifest = { ... };
 #[derive(Debug, Clone, Default)]
 pub struct PluginsState {
     pub list: Vec<PluginInfo>,
+    /// Read-only catalog of `.plugin/` bundles inside `~/.floatsuite/plugins/` (never auto-executed).
+    pub global_catalog: Vec<GlobalPluginCatalogItem>,
     pub selected_id: Option<String>,
     pub logs: Vec<PluginLogEntry>,
     pub pending_history_action: Option<PendingHistoryPluginAction>,
@@ -1609,6 +1615,12 @@ fn format_local_hms_now() -> String {
 /// Root `cpui::App` hosting the Winc-style FloatSuite workbench.
 pub struct FloatSuiteApp {
     pub workspace: Option<Workspace>,
+    /// Whether the currently open workspace has been explicitly trusted by the user.
+    /// Plugins are never loaded or executed while this is `false`.
+    pub workspace_trusted: bool,
+    /// When `true`, the workbench UI opens the centered Workspace Trust confirmation dialog on the
+    /// next frame and clears this flag.
+    pub trust_prompt_pending: bool,
     pub global_dir: GlobalConfigDir,
     pub global_tree: Vec<FileTreeNode>,
     pub floatsuite_tree: Vec<FileTreeNode>,
@@ -1712,7 +1724,20 @@ impl FloatSuiteApp {
 
     /// Creates an isolated app instance for `cpui-test::Harness` without touching `~/.config/floatsuite`
     /// or `~/.floatsuite`.
+    ///
+    /// Pre-trusts `workspace_dir` so existing UI/plugin harness tests run directly; use
+    /// [`Self::new_headless_untrusted_for_test`] to test untrusted workspace flows.
     pub fn new_headless_for_test(workspace_dir: Option<PathBuf>) -> Self {
+        Self::new_headless_for_test_inner(workspace_dir, true)
+    }
+
+    /// Creates an isolated app instance opening `workspace_dir` in the default **untrusted** state
+    /// (triggering the Workspace Trust modal and blocking all plugin execution until trusted).
+    pub fn new_headless_untrusted_for_test(workspace_dir: PathBuf) -> Self {
+        Self::new_headless_for_test_inner(Some(workspace_dir), false)
+    }
+
+    fn new_headless_for_test_inner(workspace_dir: Option<PathBuf>, pre_trust: bool) -> Self {
         static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
@@ -1724,6 +1749,10 @@ impl FloatSuiteApp {
         ));
         let _ = fs::create_dir_all(&temp_config);
         let temp_global_root = temp_config.join("global_floatsuite");
+
+        if pre_trust && let Some(dir) = workspace_dir.as_ref() {
+            let _ = TrustedWorkspaces::trust_and_save(&temp_config, dir);
+        }
 
         let mut app = Self::with_config_dir(
             temp_config.clone(),
@@ -1772,8 +1801,11 @@ impl FloatSuiteApp {
         let mut initial_expanded = BTreeSet::new();
         initial_expanded.insert(global_dir.root.clone());
         let ca_cert_display = backend.ca_cert_path().display().to_string();
+        let initial_global_catalog = backend.plugin_manager().list_global_catalog(None);
         let mut app = Self {
             workspace: None,
+            workspace_trusted: false,
+            trust_prompt_pending: false,
             global_dir,
             global_tree,
             floatsuite_tree: Vec::new(),
@@ -1821,7 +1853,10 @@ impl FloatSuiteApp {
             next_bottom_terminal_id: 1,
             proxy: initial_proxy,
             history: HistoryState::default(),
-            plugins: PluginsState::default(),
+            plugins: PluginsState {
+                global_catalog: initial_global_catalog,
+                ..Default::default()
+            },
             plugin_pages: HashMap::new(),
             plugin_page_render_seq: 0,
             ai: AiState::default(),
@@ -1921,6 +1956,17 @@ impl FloatSuiteApp {
         self.bottom_terminal_maximized = false;
         self.bottom_terminal_drag = None;
 
+        let is_trusted =
+            TrustedWorkspaces::load(self.backend.config_dir()).is_trusted(&ws.root);
+        self.workspace_trusted = is_trusted;
+        self.trust_prompt_pending = !is_trusted;
+        if !is_trusted {
+            self.backend.plugin_manager().clear_all_plugin_states();
+            self.plugins.list.clear();
+            self.plugins.selected_id = None;
+            self.plugins.logs.clear();
+        }
+
         self.workspace = Some(ws);
         if let Ok(g_tree) = self.global_dir.scan_tree() {
             self.global_tree = g_tree;
@@ -1949,8 +1995,121 @@ impl FloatSuiteApp {
             self.refresh_ai_models();
             self.lookup_ai_model_info();
         }
-        self.status_message = Some("工作区已打开".to_owned());
+        self.status_message = Some(if is_trusted {
+            "工作区已打开".to_owned()
+        } else {
+            "工作区已打开（受限模式 · 插件未启用）".to_owned()
+        });
         Ok(())
+    }
+
+    /// Marks the active workspace as trusted (persisted in `trusted-workspaces.json`) and
+    /// immediately reloads its plugins.
+    pub fn trust_current_workspace(&mut self) {
+        let Some(ws_root) = self.workspace.as_ref().map(|ws| ws.root.clone()) else {
+            return;
+        };
+        let ws_name = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.name.clone())
+            .unwrap_or_default();
+        if let Err(err) = TrustedWorkspaces::trust_and_save(self.backend.config_dir(), &ws_root) {
+            self.status_message = Some(format!("保存工作区信任状态失败: {err}"));
+            return;
+        }
+        self.workspace_trusted = true;
+        self.trust_prompt_pending = false;
+        self.reload_plugins_with_workspace_config();
+        self.status_message = Some(format!("已信任工作区: {ws_name}"));
+    }
+
+    /// Revokes trust for the active workspace, immediately halting and unloading all plugins and
+    /// cancelling background plugin tasks.
+    pub fn untrust_current_workspace(&mut self) {
+        let Some(ws_root) = self.workspace.as_ref().map(|ws| ws.root.clone()) else {
+            return;
+        };
+        let ws_name = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.name.clone())
+            .unwrap_or_default();
+        if let Err(err) = TrustedWorkspaces::untrust_and_save(self.backend.config_dir(), &ws_root) {
+            self.status_message = Some(format!("撤销工作区信任失败: {err}"));
+            return;
+        }
+        self.workspace_trusted = false;
+        self.trust_prompt_pending = false;
+        self.backend.plugin_manager().clear_all_plugin_states();
+        self.plugins.list.clear();
+        self.plugins.selected_id = None;
+        self.plugins.logs.clear();
+        self.plugin_pages.clear();
+        self.reload_plugins_with_workspace_config();
+        self.status_message = Some(format!("已撤销工作区信任并停用插件: {ws_name}"));
+    }
+
+    /// Enables a global `.plugin/` bundle inside the active workspace by creating a directory
+    /// symlink (or Windows junction) in `<workspace>/.floatsuite/plugins/`.
+    ///
+    /// Requires the workspace to be trusted; if untrusted, opens the Workspace Trust dialog.
+    pub fn enable_global_plugin_in_workspace(
+        &mut self,
+        global_bundle: &Path,
+    ) -> Result<PathBuf, String> {
+        let Some(ws) = self.workspace.as_ref() else {
+            return Err("请先打开一个工作区".to_owned());
+        };
+        if !self.workspace_trusted {
+            self.trust_prompt_pending = true;
+            return Err("当前工作区未信任，请先信任工作区后再启用插件".to_owned());
+        }
+        let linked = ws
+            .link_global_plugin(global_bundle)
+            .map_err(|err| format!("启用全局插件失败: {err}"))?;
+        let fs_dir = ws.floatsuite_dir();
+        let plugins_dir = ws.plugins_dir();
+        self.refresh_file_tree();
+        self.tree_expanded.insert(fs_dir);
+        self.tree_expanded.insert(plugins_dir);
+        self.reload_plugins();
+        let name = linked
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.status_message = Some(format!("已在当前工作区启用全局插件: {name}"));
+        Ok(linked)
+    }
+
+    /// Disables a symlinked global plugin in the active workspace by unlinking ONLY the symlink
+    /// inside `<workspace>/.floatsuite/plugins/<bundle_name>` (never deletes the global source).
+    pub fn disable_global_plugin_in_workspace(&mut self, bundle_name: &str) -> Result<(), String> {
+        let Some(ws) = self.workspace.as_ref() else {
+            return Err("请先打开一个工作区".to_owned());
+        };
+        let link_path = ws.plugins_dir().join(bundle_name);
+        let removed = ws
+            .unlink_global_plugin(bundle_name)
+            .map_err(|err| format!("取消启用全局插件失败: {err}"))?;
+        if removed {
+            self.close_tabs_under(&link_path);
+            self.refresh_file_tree();
+            self.reload_plugins();
+            self.status_message = Some(format!(
+                "已取消启用全局插件（已移除工作区软链）: {bundle_name}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Pure in-memory check (safe for `App::ui`) of whether a global `.plugin/` bundle is currently
+    /// symlinked into the active workspace.
+    pub fn is_global_plugin_enabled_in_workspace(&self, global_bundle: &Path) -> bool {
+        self.plugins
+            .global_catalog
+            .iter()
+            .any(|item| item.bundle_dir == global_bundle && item.linked_in_workspace)
     }
 
     fn rebuild_http_files_cache(&mut self) {
@@ -2211,7 +2370,15 @@ impl FloatSuiteApp {
         }
         if fs::rename(src, &dest).is_err() {
             // Cross-device fallback (e.g. moving between different disks/mount points).
-            if src.is_dir() {
+            if is_path_symlink(src) {
+                if src.is_dir() {
+                    copy_dir_recursive(src, &dest)
+                        .map_err(|err| format!("移动失败: {err}"))?;
+                } else {
+                    fs::copy(src, &dest).map_err(|err| format!("移动失败: {err}"))?;
+                }
+                remove_symlink_only(src).map_err(|err| format!("移动后清理软链失败: {err}"))?;
+            } else if src.is_dir() {
                 copy_dir_recursive(src, &dest)
                     .map_err(|err| format!("移动失败: {err}"))?;
                 fs::remove_dir_all(src).map_err(|err| format!("移动后清理源目录失败: {err}"))?;
@@ -2395,6 +2562,7 @@ impl FloatSuiteApp {
         let mut any_plugin = false;
         let mut any_cfg = false;
         let mut deleted_count = 0usize;
+        let all_symlinks = pruned.iter().all(|p| is_path_symlink(p));
         for target in &pruned {
             if self.is_global_path(target) {
                 self.global_dir
@@ -2445,7 +2613,11 @@ impl FloatSuiteApp {
         } else {
             format!("{deleted_count} 个项目")
         };
-        self.status_message = Some(format!("已删除: {summary}"));
+        self.status_message = Some(if all_symlinks {
+            format!("已移除软链接（保留全局源文件）: {summary}")
+        } else {
+            format!("已删除: {summary}")
+        });
         Ok(())
     }
 
@@ -2955,6 +3127,10 @@ impl FloatSuiteApp {
             self.active_tab_id = Some(id);
         }
         self.plugins.list = self.backend.plugin_manager().list_plugins();
+        self.plugins.global_catalog = self
+            .backend
+            .plugin_manager()
+            .list_global_catalog(self.catalog_plugins_dir().as_deref());
         if self.plugins.selected_id.is_none()
             && let Some(first) = self.plugins.list.first()
         {
@@ -3087,23 +3263,40 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Reloads all global and workspace plugins asynchronously, preserving live disabled toggles.
-    pub fn reload_plugins(&mut self) {
-        let ws_dir = self.workspace.as_ref().map(|ws| ws.plugins_dir());
-        self.backend.reload_plugins(ws_dir, None);
+    fn active_plugins_dir(&self) -> Option<PathBuf> {
+        if self.workspace_trusted {
+            self.workspace.as_ref().map(|ws| ws.plugins_dir())
+        } else {
+            None
+        }
     }
 
-    /// Reloads plugins applying the effective (global + workspace) `disabled_plugins` list.
+    fn catalog_plugins_dir(&self) -> Option<PathBuf> {
+        self.workspace.as_ref().map(|ws| ws.plugins_dir())
+    }
+
+    /// Reloads active workspace plugins asynchronously (only when workspace is trusted), preserving
+    /// live disabled toggles, and refreshes the read-only global plugin catalog.
+    pub fn reload_plugins(&mut self) {
+        self.backend
+            .reload_plugins(self.active_plugins_dir(), self.catalog_plugins_dir(), None);
+    }
+
+    /// Reloads plugins applying the effective `disabled_plugins` list (loading zero plugins when
+    /// no workspace is open or the workspace is untrusted).
     pub fn reload_plugins_with_workspace_config(&mut self) {
-        let ws_dir = self.workspace.as_ref().map(|ws| ws.plugins_dir());
         let disabled = self.effective_config().disabled_plugins;
-        self.backend.reload_plugins(ws_dir, Some(disabled));
+        self.backend.reload_plugins(
+            self.active_plugins_dir(),
+            self.catalog_plugins_dir(),
+            Some(disabled),
+        );
     }
 
     /// Lightweight `mtime` check invoked on window focus gain to pick up external edits.
     pub fn check_plugin_mtime_on_focus(&mut self) {
-        let ws_dir = self.workspace.as_ref().map(|ws| ws.plugins_dir());
-        self.backend.check_plugin_mtime_and_reload(ws_dir);
+        self.backend
+            .check_plugin_mtime_and_reload(self.active_plugins_dir(), self.catalog_plugins_dir());
     }
 
     /// Returns the built-in global config file path corresponding to `section`.
@@ -7714,6 +7907,7 @@ impl FloatSuiteApp {
                 BackendEvent::PluginsReloaded {
                     reload_id,
                     plugins,
+                    global_catalog,
                     report,
                 } => {
                     if reload_id < self.plugins.last_reload_id {
@@ -7721,6 +7915,7 @@ impl FloatSuiteApp {
                     }
                     self.plugins.last_reload_id = reload_id;
                     self.plugins.list = plugins;
+                    self.plugins.global_catalog = global_catalog;
                     if let Some(sel) = &self.plugins.selected_id
                         && !self.plugins.list.iter().any(|p| &p.manifest.id == sel)
                     {

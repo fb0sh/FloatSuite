@@ -16,11 +16,11 @@ use crate::scope::ScopeMatcher;
 use crate::tasks::{PluginLookup, PluginTaskManager};
 use crate::types::{
     ActionContext, ActionEffects, ActionTarget, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY,
-    HeaderEdit, PluginEventOutcome, PluginInfo, PluginLogEntry, PluginLogLevel, PluginManifest,
-    PluginOrigin, PluginStatus, PluginUiContext, PluginUiPage, ReloadReport, RequestHookInput,
-    RequestHookMeta, RequestMutation, RequestPatch, ResolvedPluginMenuAction, ResponseHookInput,
-    ResponseHookMeta, ResponsePatch, is_plugin_bundle_dir, resolve_plugin_bundle_entry,
-    resolve_updated_target,
+    GlobalPluginCatalogItem, HeaderEdit, PluginEventOutcome, PluginInfo, PluginLogEntry,
+    PluginLogLevel, PluginManifest, PluginOrigin, PluginStatus, PluginUiContext, PluginUiPage,
+    ReloadReport, RequestHookInput, RequestHookMeta, RequestMutation, RequestPatch,
+    ResolvedPluginMenuAction, ResponseHookInput, ResponseHookMeta, ResponsePatch,
+    is_plugin_bundle_dir, resolve_plugin_bundle_entry, resolve_updated_target,
 };
 
 const MAX_LOGS_PER_PLUGIN: usize = 200;
@@ -47,6 +47,7 @@ struct RegisteredPlugin {
     origin: PluginOrigin,
     path: PathBuf,
     bundle_dir: Option<PathBuf>,
+    is_symlink: bool,
     enabled: bool,
     status: PluginStatus,
     matcher: ScopeMatcher,
@@ -57,6 +58,7 @@ struct DiscoveredPlugin {
     entry_path: PathBuf,
     bundle_dir: Option<PathBuf>,
     origin: PluginOrigin,
+    is_symlink: bool,
     missing_entry: bool,
 }
 
@@ -232,9 +234,79 @@ impl PluginManager {
         &self.global_dir
     }
 
-    /// Scans global (`~/.floatsuite/plugins`) and optional workspace (`<ws>/.floatsuite/plugins`)
-    /// directories, compiles every `.js` plugin, resolves ID overrides (workspace wins over global),
-    /// and atomically publishes a new immutable registry snapshot.
+    /// Scans the global plugin catalog (`~/.floatsuite/plugins/*.plugin`) WITHOUT executing any JS,
+    /// marking each entry with whether it is currently symlinked inside `workspace_dir`.
+    pub fn list_global_catalog(&self, workspace_dir: Option<&Path>) -> Vec<GlobalPluginCatalogItem> {
+        let Ok(entries) = fs::read_dir(&self.global_dir) else {
+            return Vec::new();
+        };
+        let mut linked_targets: Vec<PathBuf> = Vec::new();
+        if let Some(ws_dir) = workspace_dir
+            && let Ok(ws_entries) = fs::read_dir(ws_dir)
+        {
+            for e in ws_entries.filter_map(Result::ok) {
+                let p = e.path();
+                if floatsuite_core::workspace::is_path_symlink(&p)
+                    && let Ok(canon) = fs::canonicalize(&p)
+                {
+                    linked_targets.push(canon);
+                }
+            }
+        }
+
+        let mut items = Vec::new();
+        for entry in entries.filter_map(Result::ok) {
+            let bundle_dir = entry.path();
+            if !is_plugin_bundle_dir(&bundle_dir) {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            let stem = dir_name
+                .strip_suffix(".plugin")
+                .or_else(|| {
+                    dir_name
+                        .rsplit_once('.')
+                        .map(|(s, _)| s)
+                })
+                .unwrap_or(&dir_name)
+                .to_owned();
+            let resolved_entry = resolve_plugin_bundle_entry(&bundle_dir);
+            let has_entry = resolved_entry.is_some();
+            let entry_path = resolved_entry.unwrap_or_else(|| bundle_dir.join("index.js"));
+            let (static_name, description) = if has_entry {
+                extract_static_manifest_preview(&entry_path)
+            } else {
+                (None, String::new())
+            };
+            let display_name = static_name.unwrap_or(stem);
+            let canon_bundle =
+                fs::canonicalize(&bundle_dir).unwrap_or_else(|_| bundle_dir.clone());
+            let linked_in_workspace = linked_targets.iter().any(|t| t == &canon_bundle);
+
+            items.push(GlobalPluginCatalogItem {
+                dir_name,
+                bundle_dir,
+                entry_path,
+                has_entry,
+                display_name,
+                description,
+                linked_in_workspace,
+            });
+        }
+        items.sort_by(|a, b| {
+            a.dir_name
+                .to_ascii_lowercase()
+                .cmp(&b.dir_name.to_ascii_lowercase())
+        });
+        items
+    }
+
+    /// Scans the trusted workspace plugin directory (`<ws>/.floatsuite/plugins`), compiles every
+    /// `.plugin/` bundle (including symlinks pointing into `~/.floatsuite/plugins`), and atomically
+    /// publishes a new immutable registry snapshot.
+    ///
+    /// When `workspace_dir` is `None` (no workspace open or workspace is untrusted), loads ZERO
+    /// plugins so untrusted directories and unlinked global plugins never execute.
     ///
     /// Serialized with [`Self::set_disabled`] via `reload_lock` so concurrent reloads or toggles
     /// can never overwrite each other out of order.
@@ -271,9 +343,8 @@ impl PluginManager {
 
         let mut candidates: Vec<DiscoveredPlugin> = Vec::new();
 
-        collect_plugin_entries(&self.global_dir, PluginOrigin::Global, &mut candidates);
         if let Some(ws_dir) = workspace_dir {
-            collect_plugin_entries(ws_dir, PluginOrigin::Workspace, &mut candidates);
+            collect_workspace_plugin_entries(ws_dir, &self.global_dir, &mut candidates);
         }
 
         let fingerprint = compute_fingerprint(&candidates);
@@ -290,6 +361,7 @@ impl PluginManager {
             let path = cand.entry_path;
             let bundle_dir = cand.bundle_dir;
             let origin = cand.origin;
+            let is_symlink = cand.is_symlink;
             let loaded = if cand.missing_entry {
                 Err(PluginError::Compile(format!(
                     "插件目录 '{}' 缺少入口文件 index.js",
@@ -322,6 +394,7 @@ impl PluginManager {
                         origin,
                         path,
                         bundle_dir: resolved_bundle,
+                        is_symlink,
                         enabled,
                         status: PluginStatus::Loaded,
                         matcher,
@@ -364,6 +437,7 @@ impl PluginManager {
                         origin,
                         path,
                         bundle_dir,
+                        is_symlink,
                         enabled,
                         status: PluginStatus::Error(err_msg),
                         matcher: ScopeMatcher::from_manifest(&PluginManifest {
@@ -449,6 +523,7 @@ impl PluginManager {
                 origin: p.origin,
                 path: p.path.clone(),
                 bundle_dir: p.bundle_dir.clone(),
+                is_symlink: p.is_symlink,
                 enabled: !disabled.contains(p.manifest.id.as_str()),
                 status: p.status.clone(),
                 matcher: p.matcher.clone(),
@@ -462,12 +537,13 @@ impl PluginManager {
         self.publish_snapshot(snapshot);
     }
 
-    /// Lightweight `mtime` + size check over plugin files and `.plugin/` bundle resources.
+    /// Lightweight `mtime` + size check over active workspace plugin files and `.plugin/` bundle
+    /// resources (following symlinks into `~/.floatsuite/plugins` so edits to linked global plugins
+    /// still trigger hot-reload).
     pub fn check_mtime_changed(&self, workspace_dir: Option<&Path>) -> bool {
         let mut candidates = Vec::new();
-        collect_plugin_entries(&self.global_dir, PluginOrigin::Global, &mut candidates);
         if let Some(ws_dir) = workspace_dir {
-            collect_plugin_entries(ws_dir, PluginOrigin::Workspace, &mut candidates);
+            collect_workspace_plugin_entries(ws_dir, &self.global_dir, &mut candidates);
         }
         let current = compute_fingerprint(&candidates);
         self.last_fingerprint
@@ -934,6 +1010,7 @@ fn plugin_info_from_registered(p: &RegisteredPlugin) -> PluginInfo {
         origin: p.origin,
         path: p.path.clone(),
         bundle_dir: p.bundle_dir.clone(),
+        is_symlink: p.is_symlink,
         enabled: p.enabled,
         status: p.status.clone(),
         has_request_hook: p.compiled.as_ref().is_some_and(|c| c.has_request_hook),
@@ -947,14 +1024,24 @@ fn plugin_info_from_registered(p: &RegisteredPlugin) -> PluginInfo {
     }
 }
 
-fn collect_plugin_entries(dir: &Path, origin: PluginOrigin, out: &mut Vec<DiscoveredPlugin>) {
-    let Ok(entries) = fs::read_dir(dir) else {
+fn collect_workspace_plugin_entries(
+    ws_dir: &Path,
+    global_dir: &Path,
+    out: &mut Vec<DiscoveredPlugin>,
+) {
+    let Ok(entries) = fs::read_dir(ws_dir) else {
         return;
     };
     let mut found: Vec<DiscoveredPlugin> = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         let p = entry.path();
         if is_plugin_bundle_dir(&p) {
+            let is_symlink = floatsuite_core::workspace::is_path_symlink(&p);
+            let origin = if floatsuite_core::workspace::is_symlink_pointing_into(&p, global_dir) {
+                PluginOrigin::Global
+            } else {
+                PluginOrigin::Workspace
+            };
             let (entry_path, missing_entry) = match resolve_plugin_bundle_entry(&p) {
                 Some(ep) => (ep, false),
                 None => (p.join("index.js"), true),
@@ -963,12 +1050,86 @@ fn collect_plugin_entries(dir: &Path, origin: PluginOrigin, out: &mut Vec<Discov
                 entry_path,
                 bundle_dir: Some(p),
                 origin,
+                is_symlink,
                 missing_entry,
             });
         }
     }
     found.sort_by(|a, b| a.entry_path.cmp(&b.entry_path));
     out.extend(found);
+}
+
+/// Best-effort zero-execution static scan of `manifest.name` and `manifest.description` from the
+/// head of a plugin's `index.js` so the global catalog can show readable metadata without running
+/// any JS code.
+fn extract_static_manifest_preview(entry_path: &Path) -> (Option<String>, String) {
+    let Ok(raw) = fs::read_to_string(entry_path) else {
+        return (None, String::new());
+    };
+    let head: String = raw.chars().take(4096).collect();
+    let Some(manifest_pos) = head.find("manifest") else {
+        return (None, String::new());
+    };
+    let after = &head[manifest_pos..];
+    let Some(brace_pos) = after.find('{') else {
+        return (None, String::new());
+    };
+    let block = &after[brace_pos..];
+    let name = extract_js_string_field(block, "name");
+    let desc = extract_js_string_field(block, "description").unwrap_or_default();
+    (name, desc)
+}
+
+fn extract_js_string_field(block: &str, key: &str) -> Option<String> {
+    let bytes = block.as_bytes();
+    let key_bytes = key.as_bytes();
+    let mut i = 0;
+    while i + key_bytes.len() < bytes.len() {
+        if &bytes[i..i + key_bytes.len()] == key_bytes {
+            let prev_ok = i == 0 || {
+                let c = bytes[i - 1];
+                !(c.is_ascii_alphanumeric() || c == b'_' || c == b'$')
+            };
+            if prev_ok {
+                let mut j = i + key_bytes.len();
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    j += 1;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                        let quote = bytes[j];
+                        j += 1;
+                        let mut out = String::new();
+                        let chars = block[j..].chars();
+                        let mut escaped = false;
+                        for ch in chars {
+                            if escaped {
+                                out.push(ch);
+                                escaped = false;
+                            } else if ch == '\\' {
+                                escaped = true;
+                            } else if ch as u32 == u32::from(quote) {
+                                let trimmed = out.trim();
+                                return if trimmed.is_empty() {
+                                    None
+                                } else {
+                                    Some(trimmed.to_owned())
+                                };
+                            } else {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn collect_bundle_fingerprint_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -1057,7 +1218,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_plugin_overrides_global_and_syntax_error_does_not_block_valid_plugins() {
+    fn global_plugins_do_not_auto_inherit_and_symlink_opt_in_loads_as_global_origin() {
         let global = tempfile::tempdir().expect("global");
         let ws = tempfile::tempdir().expect("ws");
 
@@ -1065,20 +1226,45 @@ mod tests {
             global.path(),
             "shared.plugin",
             r#"
-            export const manifest = { id: "shared", name: "Global Shared", scopes: ["*"] };
+            export const manifest = { id: "shared", name: "Global Shared", description: "来自全局库", scopes: ["*"] };
             export function onRequest(req) { return { headers: { "X-From": "global" } }; }
             "#,
         );
-
         write_bundle(
-            ws.path(),
-            "shared.plugin",
+            global.path(),
+            "unlinked.plugin",
             r#"
-            export const manifest = { id: "shared", name: "Workspace Shared", scopes: ["*"] };
-            export function onRequest(req) { return { headers: { "X-From": "workspace" } }; }
+            export const manifest = { id: "unlinked", name: "Global Unlinked", scopes: ["*"] };
             "#,
         );
 
+        let mgr = PluginManager::new(global.path().to_path_buf());
+
+        // 1) Reload without a trusted workspace loads ZERO plugins (global does not auto-inherit).
+        let untrusted = mgr.reload(None, &[]);
+        assert_eq!(untrusted.loaded, 0);
+        assert_eq!(untrusted.errors, 0);
+        assert!(mgr.list_plugins().is_empty());
+
+        // 2) Reload with empty workspace also loads ZERO plugins, while catalog lists both global bundles.
+        let empty_ws = mgr.reload(Some(ws.path()), &[]);
+        assert_eq!(empty_ws.loaded, 0);
+        let cat_before = mgr.list_global_catalog(Some(ws.path()));
+        assert_eq!(cat_before.len(), 2);
+        assert!(cat_before.iter().all(|c| !c.linked_in_workspace));
+        let shared_cat = cat_before
+            .iter()
+            .find(|c| c.dir_name == "shared.plugin")
+            .expect("shared in catalog");
+        assert_eq!(shared_cat.display_name, "Global Shared");
+        assert_eq!(shared_cat.description, "来自全局库");
+
+        // 3) Symlink `shared.plugin` into workspace -> loads with origin=Global, is_symlink=true.
+        floatsuite_core::workspace::create_dir_link(
+            &global.path().join("shared.plugin"),
+            &ws.path().join("shared.plugin"),
+        )
+        .expect("symlink shared.plugin");
         write_bundle(ws.path(), "broken.plugin", "export const manifest = {{{ SYNTAX ERROR");
 
         // Legacy single-file `.js` and `.plugin` files are strictly ignored.
@@ -1093,22 +1279,41 @@ mod tests {
         )
         .expect("write legacy single plugin");
 
-        let mgr = PluginManager::new(global.path().to_path_buf());
         let report = mgr.reload(Some(ws.path()), &[]);
-        assert_eq!(report.loaded, 2);
+        assert_eq!(report.loaded, 1);
         assert_eq!(report.errors, 1);
 
         let list = mgr.list_plugins();
         assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|p| p.manifest.id != "unlinked"));
         assert!(list.iter().all(|p| p.manifest.id != "legacy-js" && p.manifest.id != "legacy-single"));
         let shared = list.iter().find(|p| p.manifest.id == "shared").expect("shared");
-        assert_eq!(shared.origin, PluginOrigin::Workspace);
-        assert_eq!(shared.manifest.name, "Workspace Shared");
+        assert_eq!(shared.origin, PluginOrigin::Global);
+        assert!(shared.is_symlink);
+        assert_eq!(shared.manifest.name, "Global Shared");
+
+        let cat_after = mgr.list_global_catalog(Some(ws.path()));
+        assert!(
+            cat_after
+                .iter()
+                .find(|c| c.dir_name == "shared.plugin")
+                .expect("shared cat")
+                .linked_in_workspace
+        );
+        assert!(
+            !cat_after
+                .iter()
+                .find(|c| c.dir_name == "unlinked.plugin")
+                .expect("unlinked cat")
+                .linked_in_workspace
+        );
 
         let broken = list.iter().find(|p| p.manifest.id == "broken").expect("broken");
+        assert_eq!(broken.origin, PluginOrigin::Workspace);
+        assert!(!broken.is_symlink);
         assert!(matches!(broken.status, PluginStatus::Error(_)));
 
-        // Valid workspace override executes cleanly despite broken sibling plugin
+        // Valid symlinked global plugin executes cleanly despite broken sibling plugin
         let req = RequestHookInput {
             meta: RequestHookMeta {
                 scheme: "https".to_string(),
@@ -1128,7 +1333,7 @@ mod tests {
                 let Some(HeaderEdit::FullReplace(hdrs)) = m.headers else {
                     panic!("expected headers");
                 };
-                assert!(hdrs.iter().any(|(k, v)| k == "X-From" && v == "workspace"));
+                assert!(hdrs.iter().any(|(k, v)| k == "X-From" && v == "global"));
             }
             other => panic!("expected Modify, got {other:?}"),
         }
@@ -1137,8 +1342,9 @@ mod tests {
     #[test]
     fn concurrent_worker_pool_executes_hooks_in_parallel_without_errors() {
         let global = tempfile::tempdir().expect("global");
+        let ws = tempfile::tempdir().expect("ws");
         write_bundle(
-            global.path(),
+            ws.path(),
             "signer.plugin",
             r#"
             export const manifest = { id: "signer", name: "Signer", scopes: ["*"] };
@@ -1150,7 +1356,7 @@ mod tests {
         );
 
         let mgr = Arc::new(PluginManager::new(global.path().to_path_buf()));
-        let report = mgr.reload(None, &[]);
+        let report = mgr.reload(Some(ws.path()), &[]);
         assert_eq!(report.loaded, 1);
         assert_eq!(report.errors, 0);
 
@@ -1196,11 +1402,12 @@ mod tests {
     #[test]
     fn builtin_templates_compile_and_execute_cleanly() {
         let global = tempfile::tempdir().expect("global");
+        let ws = tempfile::tempdir().expect("ws");
         for tpl in BUILTIN_TEMPLATES {
-            write_bundle(global.path(), tpl.file_name, tpl.source);
+            write_bundle(ws.path(), tpl.file_name, tpl.source);
         }
         let mgr = PluginManager::new(global.path().to_path_buf());
-        let report = mgr.reload(None, &[]);
+        let report = mgr.reload(Some(ws.path()), &[]);
         assert_eq!(report.loaded, BUILTIN_TEMPLATES.len());
         assert_eq!(report.errors, 0);
 
@@ -1557,7 +1764,7 @@ export function onEvent(eventId, payload) {
   }
 }
 "#;
-        write_bundle(global_dir.path(), "persist-demo.plugin", plugin_src);
+        write_bundle(ws_a.path(), "persist-demo.plugin", plugin_src);
 
         let global_db = Arc::new(
             PluginDataStore::open(&global_dir.path().join("global-data.db")).expect("global db"),
@@ -1569,10 +1776,10 @@ export function onEvent(eventId, payload) {
             PluginDataStore::open(&ws_b.path().join("data.db")).expect("ws_b db"),
         );
 
-        // 1) Without workspace attached, fs.records throws a clear error.
+        // 1) Without workspace data store attached, fs.records throws a clear error.
         let mgr1 = PluginManager::new(global_dir.path().to_path_buf());
         mgr1.set_global_data_store(Some(Arc::clone(&global_db)));
-        mgr1.reload(None, &[]);
+        mgr1.reload(Some(ws_a.path()), &[]);
         let err = mgr1
             .dispatch_plugin_event(
                 "persist-demo",
@@ -1622,7 +1829,7 @@ export function onEvent(eventId, payload) {
         mgr2.set_workspace_data_store(Some(Arc::new(
             PluginDataStore::open(&ws_a.path().join("data.db")).expect("reopen ws_a"),
         )));
-        mgr2.reload(None, &[]);
+        mgr2.reload(Some(ws_a.path()), &[]);
         let a_read = mgr2
             .dispatch_plugin_event(
                 "persist-demo",
@@ -1649,7 +1856,7 @@ export function onEvent(eventId, payload) {
         let ws_dir = tempfile::tempdir().expect("ws");
 
         write_bundle(
-            global_dir.path(),
+            ws_dir.path(),
             "owner.plugin",
             r#"
 export const manifest = { id: "shiro-detect", name: "Shiro Detect", version: "1.0.0" };
@@ -1698,7 +1905,7 @@ export function onEvent(eventId, payload, ctx) {
         );
 
         write_bundle(
-            global_dir.path(),
+            ws_dir.path(),
             "reader.plugin",
             r#"
 export const manifest = { id: "reader-plugin", name: "Reader", version: "1.0.0" };
@@ -1730,7 +1937,7 @@ export function onEvent(eventId, payload, ctx) {
             Arc::new(PluginDataStore::open(&ws_dir.path().join("data.db")).expect("ws db"));
         mgr.set_global_data_store(Some(global_db));
         mgr.set_workspace_data_store(Some(ws_db));
-        let report = mgr.reload(None, &[]);
+        let report = mgr.reload(Some(ws_dir.path()), &[]);
         assert_eq!(report.errors, 0);
 
         // 1) Owner registers `plugin_shiro_detect_hosts`, `plugin_shiro_detect`, and `plugin_shiro_detect_notes`

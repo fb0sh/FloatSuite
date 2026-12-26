@@ -304,6 +304,8 @@ pub struct PluginInfo {
     pub path: PathBuf,
     /// Root `.plugin/` directory when loaded as a directory bundle (`None` for legacy single files).
     pub bundle_dir: Option<PathBuf>,
+    /// `true` when this workspace plugin entry is a symlink (e.g. linked from `~/.floatsuite/plugins/`).
+    pub is_symlink: bool,
     pub enabled: bool,
     pub status: PluginStatus,
     pub has_request_hook: bool,
@@ -314,6 +316,29 @@ pub struct PluginInfo {
     pub hits: u64,
     pub total_us: u64,
     pub last_error: Option<String>,
+}
+
+/// Read-only catalog entry representing a `.plugin/` bundle inside `~/.floatsuite/plugins/`.
+///
+/// Global plugins do not auto-execute in workspaces; users explicitly opt-in per workspace via a
+/// symlink in `<workspace>/.floatsuite/plugins/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalPluginCatalogItem {
+    /// Directory name (e.g. `"shiro-detect.plugin"`).
+    pub dir_name: String,
+    /// Full path to `~/.floatsuite/plugins/<dir_name>`.
+    pub bundle_dir: PathBuf,
+    /// Path to `<bundle_dir>/index.js`.
+    pub entry_path: PathBuf,
+    /// Whether `index.js` exists inside the bundle.
+    pub has_entry: bool,
+    /// Best-effort statically extracted display name (no JS execution).
+    pub display_name: String,
+    /// Best-effort statically extracted description (no JS execution).
+    pub description: String,
+    /// Whether this global bundle is currently symlinked into the active workspace's
+    /// `.floatsuite/plugins/` directory.
+    pub linked_in_workspace: bool,
 }
 
 /// Summary of a reload pass.

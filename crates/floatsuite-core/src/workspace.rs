@@ -250,6 +250,7 @@ pub const DEFAULT_STREAM_PROXY_CONTENT: &str = "\
 const REPEATER_DIR: &str = "repeater";
 const PLUGINS_DIR: &str = "plugins";
 const RECENT_FILENAME: &str = "recent.json";
+const TRUSTED_WORKSPACES_FILENAME: &str = "trusted-workspaces.json";
 const MAX_RECENT_WORKSPACES: usize = 20;
 const MAX_SLUG_LEN: usize = 64;
 const SKIPPED_DIRS: &[&str] = &[".git", ".floatsuite", "target", "node_modules"];
@@ -758,12 +759,13 @@ impl GlobalConfigDir {
         if !self.root.is_dir() {
             return Ok(Vec::new());
         }
-        let children = scan_floatsuite_dir_recursive(&self.root)?;
+        let children = scan_floatsuite_dir_recursive(&self.root, 0)?;
         Ok(vec![FileTreeNode {
             name: "~/.floatsuite".to_owned(),
             path: self.root.clone(),
             is_dir: true,
             is_http_file: false,
+            is_symlink: false,
             children,
         }])
     }
@@ -900,9 +902,13 @@ impl GlobalConfigDir {
     }
 
     /// Deletes a mutable file or directory inside `<global_root>`.
+    ///
+    /// Symlinks are unlinked directly without ever descending into their target.
     pub fn delete_entry(&self, target: &Path) -> Result<(), WorkspaceError> {
         self.ensure_mutable_entry(target)?;
-        if target.is_dir() {
+        if is_path_symlink(target) {
+            remove_symlink_only(target)?;
+        } else if target.is_dir() {
             fs::remove_dir_all(target)?;
         } else if target.exists() {
             fs::remove_file(target)?;
@@ -918,6 +924,7 @@ pub struct FileTreeNode {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_http_file: bool,
+    pub is_symlink: bool,
     pub children: Vec<FileTreeNode>,
 }
 
@@ -932,6 +939,14 @@ pub struct Workspace {
 /// Recent workspace history stored in `<config_dir>/recent.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentWorkspaces {
+    pub paths: Vec<PathBuf>,
+}
+
+/// Persisted list of user-trusted workspaces stored in `<config_dir>/trusted-workspaces.json`.
+///
+/// Plugins are never loaded or executed until the active workspace root is present here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedWorkspaces {
     pub paths: Vec<PathBuf>,
 }
 
@@ -1267,12 +1282,13 @@ impl Workspace {
         if !meta_dir.is_dir() {
             return Ok(Vec::new());
         }
-        let children = scan_floatsuite_dir_recursive(&meta_dir)?;
+        let children = scan_floatsuite_dir_recursive(&meta_dir, 0)?;
         Ok(vec![FileTreeNode {
             name: WORKSPACE_META_DIR.to_string(),
             path: meta_dir,
             is_dir: true,
             is_http_file: false,
+            is_symlink: false,
             children,
         }])
     }
@@ -1446,14 +1462,69 @@ impl Workspace {
     }
 
     /// Deletes a file or directory inside the workspace (protecting root, `.floatsuite`, and `history.flow`).
+    ///
+    /// Symlinks (such as linked global `.plugin/` bundles) are unlinked directly without ever
+    /// modifying or removing their target directory.
     pub fn delete_entry(&self, target: &Path) -> Result<(), WorkspaceError> {
         self.ensure_mutable_entry(target)?;
-        if target.is_dir() {
+        if is_path_symlink(target) {
+            remove_symlink_only(target)?;
+        } else if target.is_dir() {
             fs::remove_dir_all(target)?;
         } else if target.exists() {
             fs::remove_file(target)?;
         }
         Ok(())
+    }
+
+    /// Enables a global `.plugin/` bundle in this workspace by creating a directory symlink
+    /// (or NTFS directory junction on Windows without Developer Mode) inside
+    /// `<workspace>/.floatsuite/plugins/<name>.plugin`.
+    pub fn link_global_plugin(&self, global_bundle: &Path) -> Result<PathBuf, WorkspaceError> {
+        if !global_bundle.is_dir() {
+            return Err(WorkspaceError::NotADirectory(global_bundle.to_path_buf()));
+        }
+        let file_name = global_bundle
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| n.to_ascii_lowercase().ends_with(".plugin"))
+            .ok_or_else(|| WorkspaceError::InvalidName(global_bundle.display().to_string()))?;
+
+        let plugins_dir = self.plugins_dir();
+        fs::create_dir_all(&plugins_dir)?;
+        let link_path = plugins_dir.join(file_name);
+        let canon_target = fs::canonicalize(global_bundle).unwrap_or_else(|_| global_bundle.to_path_buf());
+
+        if fs::symlink_metadata(&link_path).is_ok() {
+            if is_path_symlink(&link_path) {
+                let existing_target = fs::canonicalize(&link_path).ok();
+                if existing_target.as_deref() == Some(canon_target.as_path()) {
+                    return Ok(link_path);
+                }
+            }
+            return Err(WorkspaceError::AlreadyExists(link_path));
+        }
+
+        create_dir_link(&canon_target, &link_path)?;
+        Ok(link_path)
+    }
+
+    /// Disables a symlinked global plugin in this workspace by removing ONLY the symlink inside
+    /// `<workspace>/.floatsuite/plugins/<bundle_name>`.
+    ///
+    /// Returns `Ok(true)` if a symlink was removed, `Ok(false)` if no symlink existed at that path,
+    /// and never deletes a real local plugin directory.
+    pub fn unlink_global_plugin(&self, bundle_name: &str) -> Result<bool, WorkspaceError> {
+        let name = validate_entry_name(bundle_name)?;
+        let link_path = self.plugins_dir().join(name);
+        if fs::symlink_metadata(&link_path).is_err() {
+            return Ok(false);
+        }
+        if !is_path_symlink(&link_path) {
+            return Err(WorkspaceError::ProtectedPath(link_path));
+        }
+        remove_symlink_only(&link_path)?;
+        Ok(true)
     }
 
     /// Safely writes plugin output bytes to a workspace-relative path.
@@ -1829,7 +1900,13 @@ fn is_transient_meta_file(name: &str) -> bool {
         || name.contains(".tmp.")
 }
 
-fn scan_floatsuite_dir_recursive(dir: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
+fn scan_floatsuite_dir_recursive(
+    dir: &Path,
+    depth: usize,
+) -> Result<Vec<FileTreeNode>, WorkspaceError> {
+    if depth > 8 {
+        return Ok(Vec::new());
+    }
     let mut nodes = Vec::new();
 
     for entry in fs::read_dir(dir)? {
@@ -1845,14 +1922,21 @@ fn scan_floatsuite_dir_recursive(dir: &Path) -> Result<Vec<FileTreeNode>, Worksp
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        let is_dir = file_type.is_dir();
+        let is_symlink = file_type.is_symlink() || is_path_symlink(&path);
+        let is_dir = if is_symlink {
+            // Follow `.plugin/` directory symlinks inside `.floatsuite/` (e.g. linked global
+            // plugins) while avoiding arbitrary symlink cycles elsewhere.
+            name.to_ascii_lowercase().ends_with(".plugin") && path.is_dir()
+        } else {
+            file_type.is_dir()
+        };
         let is_http_file = !is_dir
             && path
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("http"));
         let children = if is_dir {
-            scan_floatsuite_dir_recursive(&path).unwrap_or_default()
+            scan_floatsuite_dir_recursive(&path, depth + 1).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -1862,6 +1946,7 @@ fn scan_floatsuite_dir_recursive(dir: &Path) -> Result<Vec<FileTreeNode>, Worksp
             path,
             is_dir,
             is_http_file,
+            is_symlink,
             children,
         });
     }
@@ -1892,6 +1977,7 @@ fn scan_dir_recursive(dir: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
+        let is_symlink = file_type.is_symlink();
         let is_dir = file_type.is_dir();
         let is_http_file = !is_dir
             && path
@@ -1909,6 +1995,7 @@ fn scan_dir_recursive(dir: &Path) -> Result<Vec<FileTreeNode>, WorkspaceError> {
             path,
             is_dir,
             is_http_file,
+            is_symlink,
             children,
         });
     }
@@ -1969,6 +2056,150 @@ impl RecentWorkspaces {
         let serialized = serde_json::to_string_pretty(&recent)?;
         atomic_write(&config_dir.join(RECENT_FILENAME), serialized.as_bytes())?;
         Ok(recent)
+    }
+}
+
+impl TrustedWorkspaces {
+    /// Normalizes a workspace path via `canonicalize` so symlinks or relative segments match
+    /// consistently across restarts.
+    pub fn normalize_path(path: &Path) -> PathBuf {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    /// Loads trusted workspaces from `<config_dir>/trusted-workspaces.json`, returning empty on
+    /// missing or unreadable file.
+    pub fn load(config_dir: &Path) -> Self {
+        let path = config_dir.join(TRUSTED_WORKSPACES_FILENAME);
+        let Ok(content) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&content).unwrap_or_default()
+    }
+
+    /// Returns `true` when `workspace_root` (after normalization) is in the trusted list.
+    pub fn is_trusted(&self, workspace_root: &Path) -> bool {
+        let norm = Self::normalize_path(workspace_root);
+        self.paths
+            .iter()
+            .any(|p| p == &norm || Self::normalize_path(p) == norm)
+    }
+
+    /// Adds `workspace_root` to the trusted list and persists `trusted-workspaces.json`.
+    pub fn trust_and_save(
+        config_dir: &Path,
+        workspace_root: &Path,
+    ) -> Result<Self, WorkspaceError> {
+        fs::create_dir_all(config_dir)?;
+        let mut trusted = Self::load(config_dir);
+        let norm = Self::normalize_path(workspace_root);
+        if !trusted.is_trusted(&norm) {
+            trusted.paths.push(norm);
+        }
+        let serialized = serde_json::to_string_pretty(&trusted)?;
+        atomic_write(
+            &config_dir.join(TRUSTED_WORKSPACES_FILENAME),
+            serialized.as_bytes(),
+        )?;
+        Ok(trusted)
+    }
+
+    /// Removes `workspace_root` from the trusted list and persists `trusted-workspaces.json`.
+    pub fn untrust_and_save(
+        config_dir: &Path,
+        workspace_root: &Path,
+    ) -> Result<Self, WorkspaceError> {
+        fs::create_dir_all(config_dir)?;
+        let mut trusted = Self::load(config_dir);
+        let norm = Self::normalize_path(workspace_root);
+        trusted
+            .paths
+            .retain(|p| p != &norm && Self::normalize_path(p) != norm);
+        let serialized = serde_json::to_string_pretty(&trusted)?;
+        atomic_write(
+            &config_dir.join(TRUSTED_WORKSPACES_FILENAME),
+            serialized.as_bytes(),
+        )?;
+        Ok(trusted)
+    }
+}
+
+/// Returns `true` if `path` is a symlink (or NTFS directory junction / reparse point on Windows).
+pub fn is_path_symlink(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when `path` is a symlink whose canonical target resides inside `dir`.
+pub fn is_symlink_pointing_into(path: &Path, dir: &Path) -> bool {
+    if !is_path_symlink(path) {
+        return false;
+    }
+    let Ok(canon_target) = fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(canon_dir) = fs::canonicalize(dir) else {
+        return false;
+    };
+    canon_target.starts_with(&canon_dir)
+}
+
+/// Removes ONLY a symlink / Windows directory junction without descending into its target.
+pub fn remove_symlink_only(path: &Path) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    {
+        fs::remove_file(path)
+    }
+    #[cfg(windows)]
+    {
+        // On Windows, directory symlinks and NTFS junctions are unlinked via RemoveDirectoryW
+        // (`fs::remove_dir`), which removes only the reparse point and never deletes target files.
+        match fs::remove_dir(path) {
+            Ok(()) => Ok(()),
+            Err(_) => fs::remove_file(path),
+        }
+    }
+}
+
+/// Creates a directory symlink from `link` -> `target` (falling back to an unprivileged NTFS
+/// directory junction on Windows when Developer Mode / SeCreateSymbolicLinkPrivilege is absent).
+pub fn create_dir_link(target: &Path, link: &Path) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => Ok(()),
+            Err(symlink_err) => {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+                match status {
+                    Ok(st) if st.success() => Ok(()),
+                    _ => Err(symlink_err),
+                }
+            }
+        }
     }
 }
 
@@ -2629,5 +2860,85 @@ mod tests {
         assert_eq!(merged_custom.ai_model, "deepseek-chat");
         assert_eq!(merged_custom.ai_models_dev_url, "");
         assert_eq!(merged_custom.disabled_plugins, vec!["global-off", "ws-off"]);
+    }
+
+    #[test]
+    fn trusted_workspaces_persists_trust_and_untrust() {
+        let cfg = tempfile::tempdir().expect("cfg");
+        let ws_a = tempfile::tempdir().expect("ws_a");
+        let ws_b = tempfile::tempdir().expect("ws_b");
+
+        let empty = TrustedWorkspaces::load(cfg.path());
+        assert!(!empty.is_trusted(ws_a.path()));
+        assert!(!empty.is_trusted(ws_b.path()));
+
+        let after_trust =
+            TrustedWorkspaces::trust_and_save(cfg.path(), ws_a.path()).expect("trust ws_a");
+        assert!(after_trust.is_trusted(ws_a.path()));
+        assert!(!after_trust.is_trusted(ws_b.path()));
+
+        // Reload from disk verifies persistence.
+        let reloaded = TrustedWorkspaces::load(cfg.path());
+        assert!(reloaded.is_trusted(ws_a.path()));
+        assert!(!reloaded.is_trusted(ws_b.path()));
+
+        let after_untrust =
+            TrustedWorkspaces::untrust_and_save(cfg.path(), ws_a.path()).expect("untrust ws_a");
+        assert!(!after_untrust.is_trusted(ws_a.path()));
+        assert!(!TrustedWorkspaces::load(cfg.path()).is_trusted(ws_a.path()));
+    }
+
+    #[test]
+    fn link_global_plugin_scans_as_symlink_dir_and_delete_preserves_global_source() {
+        let global_tmp = tempfile::tempdir().expect("global");
+        let ws_tmp = tempfile::tempdir().expect("ws");
+
+        let global = GlobalConfigDir::open(global_tmp.path().join(".floatsuite")).expect("global");
+        let global_bundle = global.plugins_dir().join("shiro-detect.plugin");
+        fs::create_dir_all(&global_bundle).expect("create global bundle");
+        let global_entry = global_bundle.join("index.js");
+        fs::write(&global_entry, "export const manifest = { id: 'shiro' };")
+            .expect("write global index.js");
+
+        let ws = Workspace::open(ws_tmp.path().to_path_buf()).expect("open ws");
+        let linked = ws
+            .link_global_plugin(&global_bundle)
+            .expect("link global plugin");
+        assert!(is_path_symlink(&linked));
+        assert!(is_symlink_pointing_into(&linked, &global.plugins_dir()));
+        // Idempotent second call returns same link.
+        let linked_again = ws
+            .link_global_plugin(&global_bundle)
+            .expect("idempotent link");
+        assert_eq!(linked_again, linked);
+
+        // scan_floatsuite_tree exposes symlinked `.plugin` as a directory node with is_symlink=true
+        let tree = ws.scan_floatsuite_tree().expect("scan floatsuite tree");
+        let plugins_node = tree[0]
+            .children
+            .iter()
+            .find(|n| n.name == "plugins")
+            .expect("plugins dir node");
+        let linked_node = plugins_node
+            .children
+            .iter()
+            .find(|n| n.name == "shiro-detect.plugin")
+            .expect("linked plugin node");
+        assert!(linked_node.is_dir);
+        assert!(linked_node.is_symlink);
+        assert!(linked_node.children.iter().any(|c| c.name == "index.js"));
+
+        // CRITICAL SAFETY: Workspace::delete_entry on symlink unlinks ONLY the symlink,
+        // leaving the global source bundle and index.js completely untouched!
+        ws.delete_entry(&linked).expect("delete symlink entry");
+        assert!(fs::symlink_metadata(&linked).is_err());
+        assert!(global_bundle.is_dir());
+        assert!(global_entry.is_file());
+
+        // Re-link and test unlink_global_plugin.
+        let relinked = ws.link_global_plugin(&global_bundle).expect("relink");
+        assert!(ws.unlink_global_plugin("shiro-detect.plugin").expect("unlink"));
+        assert!(fs::symlink_metadata(&relinked).is_err());
+        assert!(global_entry.is_file());
     }
 }

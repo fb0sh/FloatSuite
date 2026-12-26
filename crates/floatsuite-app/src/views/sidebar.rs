@@ -49,6 +49,8 @@ enum SidebarAction {
     OpenProxy,
     OpenHistory,
     OpenPlugins,
+    EnableGlobalPlugin(PathBuf),
+    DisableGlobalPlugin(String),
     RunFilePluginAction {
         path: PathBuf,
         inv: PluginMenuInvocation,
@@ -97,6 +99,13 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     }
     let has_clipboard = app.file_clipboard.is_some();
     let selected_snapshot = app.tree_selection.clone();
+    let linked_global_bundles: BTreeSet<PathBuf> = app
+        .plugins
+        .global_catalog
+        .iter()
+        .filter(|g| g.linked_in_workspace)
+        .map(|g| g.bundle_dir.clone())
+        .collect();
     let file_plugin_actions = app.plugin_actions_for_target(ActionTarget::File);
     let folder_plugin_actions = app.plugin_actions_for_target(ActionTarget::Folder);
 
@@ -434,6 +443,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             has_clipboard,
                             selected_paths: &selected_snapshot,
                             expanded_paths: &expanded_snapshot,
+                            linked_global_bundles: &linked_global_bundles,
                             file_plugin_actions: &file_plugin_actions,
                             folder_plugin_actions: &folder_plugin_actions,
                         };
@@ -713,6 +723,16 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             SidebarAction::OpenProxy => app.open_proxy_tab(),
             SidebarAction::OpenHistory => app.open_history_tab(),
             SidebarAction::OpenPlugins => app.open_plugins_tab(),
+            SidebarAction::EnableGlobalPlugin(bundle_dir) => {
+                if let Err(err) = app.enable_global_plugin_in_workspace(&bundle_dir) {
+                    app.status_message = Some(err);
+                }
+            }
+            SidebarAction::DisableGlobalPlugin(bundle_name) => {
+                if let Err(err) = app.disable_global_plugin_in_workspace(&bundle_name) {
+                    app.status_message = Some(err);
+                }
+            }
             SidebarAction::RunFilePluginAction { path, inv } => app.trigger_file_plugin_action(
                 path,
                 inv.plugin_id,
@@ -822,35 +842,104 @@ fn show_sidebar_dialogs(
     }
 
     // 2) Delete confirmation modal (single or multi-select)
-    let delete_desc = match app.pending_delete_paths.as_slice() {
-        [] => None,
+    let all_pending_symlinks = !app.pending_delete_paths.is_empty()
+        && app
+            .pending_delete_paths
+            .iter()
+            .all(|p| is_symlink_in_cached_trees(app, p));
+    let (delete_title, delete_confirm_label, delete_desc) = match app.pending_delete_paths.as_slice()
+    {
+        [] => ("确认删除？", "删除", None),
         [p] => {
             let name = path_name_cow(p);
-            Some(if p.is_dir() {
-                format!("确定要永久删除文件夹「{name}」及其中的所有文件吗？此操作无法撤销。")
+            if all_pending_symlinks {
+                (
+                    "确认移除软链接？",
+                    "移除软链",
+                    Some(format!(
+                        "确定要移除软链接「{name}」吗？仅会从当前工作区取消启用，不会删除 ~/.floatsuite 中的全局源插件。"
+                    )),
+                )
+            } else if is_dir_in_cached_trees(app, p) {
+                (
+                    "确认删除？",
+                    "删除",
+                    Some(format!(
+                        "确定要永久删除文件夹「{name}」及其中的所有文件吗？此操作无法撤销。"
+                    )),
+                )
             } else {
-                format!("确定要永久删除「{name}」吗？此操作无法撤销。")
-            })
+                (
+                    "确认删除？",
+                    "删除",
+                    Some(format!("确定要永久删除「{name}」吗？此操作无法撤销。")),
+                )
+            }
         }
-        many => Some(format!(
-            "确定要永久删除所选的 {} 个项目吗？此操作无法撤销。",
-            many.len()
-        )),
+        many => {
+            if all_pending_symlinks {
+                (
+                    "确认移除软链接？",
+                    "移除软链",
+                    Some(format!(
+                        "确定要移除所选的 {} 个软链接吗？不会删除全局源插件文件。",
+                        many.len()
+                    )),
+                )
+            } else {
+                (
+                    "确认删除？",
+                    "删除",
+                    Some(format!(
+                        "确定要永久删除所选的 {} 个项目吗？此操作无法撤销。",
+                        many.len()
+                    )),
+                )
+            }
+        }
     };
     let confirmed_delete = ui
-        .alert_dialog("delete_tree_entry", "确认删除？")
+        .alert_dialog("delete_tree_entry", delete_title)
         .description(
             delete_desc
                 .as_deref()
                 .unwrap_or("此操作将永久删除所选文件或文件夹。"),
         )
         .cancel("取消")
-        .confirm("删除")
+        .confirm(delete_confirm_label)
         .danger()
         .confirmed();
     if confirmed_delete {
         *action = Some(SidebarAction::ConfirmDelete);
     }
+}
+
+fn find_node_in_tree<'a>(nodes: &'a [FileTreeNode], target: &Path) -> Option<&'a FileTreeNode> {
+    for n in nodes {
+        if n.path == target {
+            return Some(n);
+        }
+        if !n.children.is_empty()
+            && let Some(found) = find_node_in_tree(&n.children, target)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn is_symlink_in_cached_trees(app: &FloatSuiteApp, target: &Path) -> bool {
+    find_node_in_tree(&app.floatsuite_tree, target)
+        .or_else(|| find_node_in_tree(&app.global_tree, target))
+        .or_else(|| find_node_in_tree(&app.file_tree, target))
+        .is_some_and(|n| n.is_symlink)
+}
+
+fn is_dir_in_cached_trees(app: &FloatSuiteApp, target: &Path) -> bool {
+    find_node_in_tree(&app.floatsuite_tree, target)
+        .or_else(|| find_node_in_tree(&app.global_tree, target))
+        .or_else(|| find_node_in_tree(&app.file_tree, target))
+        .is_some_and(|n| n.is_dir)
 }
 
 fn renderable_dir_icon(kind: RenderableDirKind) -> IconName {
@@ -879,6 +968,7 @@ struct TreeRenderCtx<'a> {
     has_clipboard: bool,
     selected_paths: &'a BTreeSet<PathBuf>,
     expanded_paths: &'a BTreeSet<PathBuf>,
+    linked_global_bundles: &'a BTreeSet<PathBuf>,
     file_plugin_actions: &'a [ResolvedPluginMenuAction],
     folder_plugin_actions: &'a [ResolvedPluginMenuAction],
 }
@@ -940,6 +1030,8 @@ fn render_tree_nodes(
             let was_expanded = ctx.expanded_paths.contains(&dir_path);
             let icon = if dir_path == ctx.global_root {
                 IconName::Globe
+            } else if node.is_symlink && renderable_kind == Some(RenderableDirKind::PluginBundle) {
+                IconName::Link
             } else {
                 renderable_kind
                     .map(renderable_dir_icon)
@@ -1002,7 +1094,15 @@ fn render_tree_nodes(
                     });
                 }
             }
-            render_dir_context_menu(ui, &resp, &dir_path, protected, renderable_kind, ctx, action);
+            render_dir_context_menu(
+                ui,
+                &resp,
+                node,
+                protected,
+                renderable_kind,
+                ctx,
+                action,
+            );
         } else {
             let icon = icon_for_file(&path, ctx.history_db);
             let resp = tree
@@ -1029,17 +1129,28 @@ fn render_tree_nodes(
 fn render_dir_context_menu(
     ui: &mut Ui<'_>,
     resp: &cpui::Response,
-    dir_path: &Path,
+    node: &FileTreeNode,
     protected: bool,
     renderable_kind: Option<RenderableDirKind>,
     ctx: &TreeRenderCtx<'_>,
     action: &mut Option<SidebarAction>,
 ) {
-    let dir_buf = dir_path.to_path_buf();
+    let dir_path = node.path.as_path();
+    let is_symlink = node.is_symlink;
+    let dir_buf = node.path.clone();
     let batch = ctx.mutable_batch_for(dir_path);
     let multi_count = batch.len();
     let abs_text = dir_path.display().to_string();
     let rel_text = ctx.relative_display(dir_path);
+    let is_global_bundle = renderable_kind == Some(RenderableDirKind::PluginBundle)
+        && dir_path.parent() == Some(ctx.global_plugins_dir);
+    let is_ws_linked_bundle = renderable_kind == Some(RenderableDirKind::PluginBundle)
+        && is_symlink
+        && dir_path.parent() == ctx.plugins_dir;
+    let bundle_name = dir_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
 
     ui.context_menu(resp).children(|ui| {
         if let Some(kind) = renderable_kind {
@@ -1049,6 +1160,32 @@ fn render_dir_context_menu(
                 .clicked()
             {
                 *action = Some(SidebarAction::OpenPath(dir_buf.clone()));
+            }
+            if is_global_bundle && ctx.ws_root.is_some() {
+                if ctx.linked_global_bundles.contains(dir_path) {
+                    if ui
+                        .menu_item("在当前工作区取消启用")
+                        .icon(IconName::Trash)
+                        .danger()
+                        .clicked()
+                    {
+                        *action = Some(SidebarAction::DisableGlobalPlugin(bundle_name.clone()));
+                    }
+                } else if ui
+                    .menu_item("在当前工作区启用")
+                    .icon(IconName::Link)
+                    .clicked()
+                {
+                    *action = Some(SidebarAction::EnableGlobalPlugin(dir_buf.clone()));
+                }
+            } else if is_ws_linked_bundle
+                && ui
+                    .menu_item("取消启用（仅移除软链）")
+                    .icon(IconName::Trash)
+                    .danger()
+                    .clicked()
+            {
+                *action = Some(SidebarAction::DisableGlobalPlugin(bundle_name.clone()));
             }
             ui.menu_separator();
         }
