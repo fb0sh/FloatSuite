@@ -660,15 +660,10 @@ impl GlobalConfigDir {
     /// Returns whether `path` is a protected built-in global item (`~/.floatsuite`, `config`,
     /// `plugins`, `docs`, `docs/PLUGIN_SDK.md`, and the 4 built-in `config/*.toml` files).
     pub fn is_protected_path(&self, path: &Path) -> bool {
-        path == self.root
-            || path == self.config_dir()
-            || path == self.plugins_dir()
-            || path == self.docs_dir()
-            || path == self.plugin_sdk_doc_path()
-            || path == self.proxy_config_path()
-            || path == self.plugins_config_path()
-            || path == self.workbench_config_path()
-            || path == self.ai_config_path()
+        let resolved = canonicalize_for_containment(path, false);
+        self.protected_paths()
+            .into_iter()
+            .any(|p| paths_equal_protected(&resolved, &canonicalize_for_containment(&p, false)))
     }
 
     /// Returns all protected paths inside this global directory.
@@ -837,10 +832,11 @@ impl GlobalConfigDir {
     }
 
     fn ensure_within_global(&self, path: &Path) -> Result<(), WorkspaceError> {
-        if !path.starts_with(&self.root) {
-            return Err(WorkspaceError::OutsideWorkspace(path.to_path_buf()));
-        }
-        Ok(())
+        ensure_entry_within_root(&self.root, path)
+    }
+
+    fn ensure_dir_within_global(&self, dir: &Path) -> Result<(), WorkspaceError> {
+        ensure_dir_within_root(&self.root, dir)
     }
 
     fn ensure_mutable_entry(&self, path: &Path) -> Result<(), WorkspaceError> {
@@ -859,7 +855,7 @@ impl GlobalConfigDir {
         name: &str,
     ) -> Result<PathBuf, WorkspaceError> {
         let segments = validate_relative_entry_path(name)?;
-        self.ensure_within_global(parent_dir)?;
+        self.ensure_dir_within_global(parent_dir)?;
         if !parent_dir.is_dir() {
             return Err(WorkspaceError::NotADirectory(parent_dir.to_path_buf()));
         }
@@ -867,10 +863,12 @@ impl GlobalConfigDir {
         for seg in &segments {
             dest.push(seg);
         }
+        self.ensure_within_global(&dest)?;
         if let Some(parent) = dest.parent()
             && parent != parent_dir
         {
             fs::create_dir_all(parent)?;
+            self.ensure_dir_within_global(parent)?;
         }
         let initial: &[u8] = if dest
             .extension()
@@ -903,7 +901,7 @@ impl GlobalConfigDir {
         name: &str,
     ) -> Result<PathBuf, WorkspaceError> {
         let segments = validate_relative_entry_path(name)?;
-        self.ensure_within_global(parent_dir)?;
+        self.ensure_dir_within_global(parent_dir)?;
         if !parent_dir.is_dir() {
             return Err(WorkspaceError::NotADirectory(parent_dir.to_path_buf()));
         }
@@ -911,10 +909,12 @@ impl GlobalConfigDir {
         for seg in &segments {
             dest.push(seg);
         }
+        self.ensure_within_global(&dest)?;
         if let Some(parent) = dest.parent()
             && parent != parent_dir
         {
             fs::create_dir_all(parent)?;
+            self.ensure_dir_within_global(parent)?;
         }
         match fs::create_dir(&dest) {
             Ok(()) => Ok(dest),
@@ -933,10 +933,13 @@ impl GlobalConfigDir {
             .parent()
             .ok_or_else(|| WorkspaceError::OutsideWorkspace(src.to_path_buf()))?;
         let dest = parent.join(new_name);
+        if self.is_protected_path(&dest) {
+            return Err(WorkspaceError::ProtectedPath(dest));
+        }
         if dest == src {
             return Ok(dest);
         }
-        if dest.exists() {
+        if fs::symlink_metadata(&dest).is_ok() && !is_case_only_same_entry(src, &dest) {
             return Err(WorkspaceError::AlreadyExists(dest));
         }
         fs::rename(src, &dest)?;
@@ -946,21 +949,29 @@ impl GlobalConfigDir {
     /// Moves a mutable file or directory within `<global_root>`.
     pub fn move_entry(&self, src: &Path, dest_dir: &Path) -> Result<PathBuf, WorkspaceError> {
         self.ensure_mutable_entry(src)?;
-        self.ensure_within_global(dest_dir)?;
+        self.ensure_dir_within_global(dest_dir)?;
         if !dest_dir.is_dir() {
             return Err(WorkspaceError::NotADirectory(dest_dir.to_path_buf()));
         }
-        if src.is_dir() && (dest_dir == src || dest_dir.starts_with(src)) {
+        let canon_src = canonicalize_for_containment(src, false);
+        let canon_dest_dir = canonicalize_for_containment(dest_dir, true);
+        let src_is_real_dir = fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir());
+        if src_is_real_dir
+            && (canon_dest_dir == canon_src || canon_dest_dir.starts_with(&canon_src))
+        {
             return Err(WorkspaceError::InvalidMoveTarget(dest_dir.to_path_buf()));
         }
         let file_name = src
             .file_name()
             .ok_or_else(|| WorkspaceError::InvalidName(src.display().to_string()))?;
         let dest = dest_dir.join(file_name);
-        if dest == src {
+        if self.is_protected_path(&dest) {
+            return Err(WorkspaceError::ProtectedPath(dest));
+        }
+        if canonicalize_for_containment(&dest, false) == canon_src {
             return Ok(dest);
         }
-        if dest.exists() {
+        if fs::symlink_metadata(&dest).is_ok() {
             return Err(WorkspaceError::AlreadyExists(dest));
         }
         fs::rename(src, &dest)?;
@@ -970,14 +981,22 @@ impl GlobalConfigDir {
     /// Copies a file or directory within `<global_root>`.
     pub fn copy_entry(&self, src: &Path, dest_dir: &Path) -> Result<PathBuf, WorkspaceError> {
         self.ensure_within_global(src)?;
-        self.ensure_within_global(dest_dir)?;
-        if src == self.root {
+        self.ensure_dir_within_global(dest_dir)?;
+        if paths_equal_protected(
+            &canonicalize_for_containment(src, false),
+            &canonicalize_for_containment(&self.root, false),
+        ) {
             return Err(WorkspaceError::ProtectedPath(src.to_path_buf()));
         }
         if !dest_dir.is_dir() {
             return Err(WorkspaceError::NotADirectory(dest_dir.to_path_buf()));
         }
-        if src.is_dir() && (dest_dir == src || dest_dir.starts_with(src)) {
+        let canon_src = canonicalize_for_containment(src, false);
+        let canon_dest_dir = canonicalize_for_containment(dest_dir, true);
+        let src_is_real_dir = fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir());
+        if src_is_real_dir
+            && (canon_dest_dir == canon_src || canon_dest_dir.starts_with(&canon_src))
+        {
             return Err(WorkspaceError::InvalidMoveTarget(dest_dir.to_path_buf()));
         }
         let dest = unique_copy_destination(src, dest_dir)?;
@@ -1441,7 +1460,7 @@ impl Workspace {
         name: &str,
     ) -> Result<PathBuf, WorkspaceError> {
         let segments = validate_relative_entry_path(name)?;
-        self.ensure_within_workspace(parent_dir)?;
+        self.ensure_dir_within_workspace(parent_dir)?;
         if !parent_dir.is_dir() {
             return Err(WorkspaceError::NotADirectory(parent_dir.to_path_buf()));
         }
@@ -1449,10 +1468,12 @@ impl Workspace {
         for seg in &segments {
             dest.push(seg);
         }
+        self.ensure_within_workspace(&dest)?;
         if let Some(parent) = dest.parent()
             && parent != parent_dir
         {
             fs::create_dir_all(parent)?;
+            self.ensure_dir_within_workspace(parent)?;
         }
         let initial: &[u8] = if dest
             .extension()
@@ -1485,7 +1506,7 @@ impl Workspace {
         name: &str,
     ) -> Result<PathBuf, WorkspaceError> {
         let segments = validate_relative_entry_path(name)?;
-        self.ensure_within_workspace(parent_dir)?;
+        self.ensure_dir_within_workspace(parent_dir)?;
         if !parent_dir.is_dir() {
             return Err(WorkspaceError::NotADirectory(parent_dir.to_path_buf()));
         }
@@ -1493,10 +1514,12 @@ impl Workspace {
         for seg in &segments {
             dest.push(seg);
         }
+        self.ensure_within_workspace(&dest)?;
         if let Some(parent) = dest.parent()
             && parent != parent_dir
         {
             fs::create_dir_all(parent)?;
+            self.ensure_dir_within_workspace(parent)?;
         }
         match fs::create_dir(&dest) {
             Ok(()) => Ok(dest),
@@ -1515,10 +1538,13 @@ impl Workspace {
             .parent()
             .ok_or_else(|| WorkspaceError::OutsideWorkspace(src.to_path_buf()))?;
         let dest = parent.join(new_name);
+        if self.is_protected_path(&dest) {
+            return Err(WorkspaceError::ProtectedPath(dest));
+        }
         if dest == src {
             return Ok(dest);
         }
-        if dest.exists() {
+        if fs::symlink_metadata(&dest).is_ok() && !is_case_only_same_entry(src, &dest) {
             return Err(WorkspaceError::AlreadyExists(dest));
         }
         fs::rename(src, &dest)?;
@@ -1528,21 +1554,29 @@ impl Workspace {
     /// Moves a file or directory into `dest_dir`.
     pub fn move_entry(&self, src: &Path, dest_dir: &Path) -> Result<PathBuf, WorkspaceError> {
         self.ensure_mutable_entry(src)?;
-        self.ensure_within_workspace(dest_dir)?;
+        self.ensure_dir_within_workspace(dest_dir)?;
         if !dest_dir.is_dir() {
             return Err(WorkspaceError::NotADirectory(dest_dir.to_path_buf()));
         }
-        if src.is_dir() && (dest_dir == src || dest_dir.starts_with(src)) {
+        let canon_src = canonicalize_for_containment(src, false);
+        let canon_dest_dir = canonicalize_for_containment(dest_dir, true);
+        let src_is_real_dir = fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir());
+        if src_is_real_dir
+            && (canon_dest_dir == canon_src || canon_dest_dir.starts_with(&canon_src))
+        {
             return Err(WorkspaceError::InvalidMoveTarget(dest_dir.to_path_buf()));
         }
         let file_name = src
             .file_name()
             .ok_or_else(|| WorkspaceError::InvalidName(src.display().to_string()))?;
         let dest = dest_dir.join(file_name);
-        if dest == src {
+        if self.is_protected_path(&dest) {
+            return Err(WorkspaceError::ProtectedPath(dest));
+        }
+        if canonicalize_for_containment(&dest, false) == canon_src {
             return Ok(dest);
         }
-        if dest.exists() {
+        if fs::symlink_metadata(&dest).is_ok() {
             return Err(WorkspaceError::AlreadyExists(dest));
         }
         fs::rename(src, &dest)?;
@@ -1552,19 +1586,29 @@ impl Workspace {
     /// Copies a file or directory recursively into `dest_dir`, deduplicating names on collision.
     pub fn copy_entry(&self, src: &Path, dest_dir: &Path) -> Result<PathBuf, WorkspaceError> {
         self.ensure_within_workspace(src)?;
-        self.ensure_within_workspace(dest_dir)?;
-        if src == self.root
-            || src == self.floatsuite_dir()
-            || src == self.history_db_path()
-            || src == self.data_db_path()
-            || src == self.stream_proxy_path()
+        self.ensure_dir_within_workspace(dest_dir)?;
+        let canon_src = canonicalize_for_containment(src, false);
+        if [
+            self.root.clone(),
+            self.floatsuite_dir(),
+            self.config_dir(),
+            self.history_db_path(),
+            self.data_db_path(),
+            self.stream_proxy_path(),
+        ]
+        .into_iter()
+        .any(|p| paths_equal_protected(&canon_src, &canonicalize_for_containment(&p, false)))
         {
             return Err(WorkspaceError::ProtectedPath(src.to_path_buf()));
         }
         if !dest_dir.is_dir() {
             return Err(WorkspaceError::NotADirectory(dest_dir.to_path_buf()));
         }
-        if src.is_dir() && (dest_dir == src || dest_dir.starts_with(src)) {
+        let canon_dest_dir = canonicalize_for_containment(dest_dir, true);
+        let src_is_real_dir = fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_dir());
+        if src_is_real_dir
+            && (canon_dest_dir == canon_src || canon_dest_dir.starts_with(&canon_src))
+        {
             return Err(WorkspaceError::InvalidMoveTarget(dest_dir.to_path_buf()));
         }
         let dest = unique_copy_destination(src, dest_dir)?;
@@ -1729,22 +1773,29 @@ impl Workspace {
     }
 
     /// Returns whether `path` is a protected workspace metadata item (`.floatsuite`, built-in
-    /// metadata directories `plugins`/`repeater`, `history.flow`, `data.db`, or `stream.proxy`).
+    /// metadata directories `config`/`plugins`/`repeater`, `history.flow`, `data.db`, or `stream.proxy`).
     pub fn is_protected_path(&self, path: &Path) -> bool {
-        path == self.root
-            || path == self.floatsuite_dir()
-            || path == self.plugins_dir()
-            || path == self.repeater_dir()
-            || path == self.history_db_path()
-            || path == self.data_db_path()
-            || path == self.stream_proxy_path()
+        let resolved = canonicalize_for_containment(path, false);
+        [
+            self.root.clone(),
+            self.floatsuite_dir(),
+            self.config_dir(),
+            self.plugins_dir(),
+            self.repeater_dir(),
+            self.history_db_path(),
+            self.data_db_path(),
+            self.stream_proxy_path(),
+        ]
+        .into_iter()
+        .any(|p| paths_equal_protected(&resolved, &canonicalize_for_containment(&p, false)))
     }
 
     fn ensure_within_workspace(&self, path: &Path) -> Result<(), WorkspaceError> {
-        if !path.starts_with(&self.root) {
-            return Err(WorkspaceError::OutsideWorkspace(path.to_path_buf()));
-        }
-        Ok(())
+        ensure_entry_within_root(&self.root, path)
+    }
+
+    fn ensure_dir_within_workspace(&self, dir: &Path) -> Result<(), WorkspaceError> {
+        ensure_dir_within_root(&self.root, dir)
     }
 
     fn ensure_mutable_entry(&self, path: &Path) -> Result<(), WorkspaceError> {
@@ -1985,16 +2036,155 @@ fn unique_copy_destination(src: &Path, dest_dir: &Path) -> Result<PathBuf, Works
     Err(WorkspaceError::AlreadyExists(initial))
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            std::path::Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+fn canonicalize_deepest_existing(path: &Path) -> PathBuf {
+    let norm = normalize_lexical(path);
+    if let Ok(canon) = fs::canonicalize(&norm) {
+        return canon;
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = norm.as_path();
+    while let Some(name) = cur.file_name() {
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for seg in missing.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    norm
+}
+
+/// Resolves `path` for containment/protected-path comparisons.
+///
+/// When `follow_final_symlink` is `false`, parent directories are canonicalized while preserving
+/// the final path component so symlinks living *inside* the workspace (e.g. linked global plugins)
+/// are still recognized as residing in their parent directory rather than in their target.
+fn canonicalize_for_containment(path: &Path, follow_final_symlink: bool) -> PathBuf {
+    let norm = normalize_lexical(path);
+    if follow_final_symlink {
+        return canonicalize_deepest_existing(&norm);
+    }
+    if let (Some(parent), Some(name)) = (norm.parent(), norm.file_name())
+        && !parent.as_os_str().is_empty()
+    {
+        let canon_parent = canonicalize_deepest_existing(parent);
+        return canon_parent.join(name);
+    }
+    canonicalize_deepest_existing(&norm)
+}
+
+fn paths_equal_protected(a: &Path, b: &Path) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        a == b
+    }
+}
+
+fn ensure_entry_within_root(root: &Path, path: &Path) -> Result<(), WorkspaceError> {
+    let canon_root = canonicalize_deepest_existing(root);
+    let resolved = canonicalize_for_containment(path, false);
+    if !(resolved == canon_root || resolved.starts_with(&canon_root)) {
+        return Err(WorkspaceError::OutsideWorkspace(path.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn ensure_dir_within_root(root: &Path, dir: &Path) -> Result<(), WorkspaceError> {
+    let canon_root = canonicalize_deepest_existing(root);
+    let resolved = canonicalize_for_containment(dir, true);
+    if !(resolved == canon_root || resolved.starts_with(&canon_root)) {
+        return Err(WorkspaceError::OutsideWorkspace(dir.to_path_buf()));
+    }
+    Ok(())
+}
+
+/// Detects whether `src` and `dest` are the exact same directory entry differing only by filename
+/// casing (so case-only renames like `foo.http` -> `Foo.http` succeed on case-insensitive APFS/NTFS
+/// without overwriting distinct hard links or dangling symlinks).
+fn is_case_only_same_entry(src: &Path, dest: &Path) -> bool {
+    if src.parent() != dest.parent() {
+        return false;
+    }
+    let (Some(src_name), Some(dest_name)) = (src.file_name(), dest.file_name()) else {
+        return false;
+    };
+    if src_name == dest_name {
+        return false;
+    }
+    if src_name.to_string_lossy().to_lowercase() != dest_name.to_string_lossy().to_lowercase() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::symlink_metadata(src), fs::symlink_metadata(dest)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        fs::symlink_metadata(src).is_ok() && fs::symlink_metadata(dest).is_ok()
+    }
+}
+
 fn copy_recursive(src: &Path, dest: &Path) -> Result<(), std::io::Error> {
-    if src.is_dir() {
+    copy_recursive_inner(src, dest, true)
+}
+
+fn copy_recursive_inner(src: &Path, dest: &Path, is_root: bool) -> Result<(), std::io::Error> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() || is_path_symlink(src) {
+        if is_root {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to copy symlink: {}", src.display()),
+            ));
+        }
+        // Never descend into or dereference symlinks inside copied directories (prevents
+        // symlink loops and external filesystem exfiltration).
+        return Ok(());
+    }
+    if meta.file_type().is_dir() {
         fs::create_dir_all(dest)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             let child_src = entry.path();
             let child_dest = dest.join(entry.file_name());
-            copy_recursive(&child_src, &child_dest)?;
+            copy_recursive_inner(&child_src, &child_dest, false)?;
         }
-    } else {
+    } else if meta.file_type().is_file() {
         fs::copy(src, dest)?;
     }
     Ok(())
@@ -2403,8 +2593,194 @@ pub fn remove_symlink_only(path: &Path) -> Result<(), std::io::Error> {
     }
 }
 
+/// Builds a Windows `REPARSE_DATA_BUFFER` payload for an NTFS mount point (directory junction,
+/// `IO_REPARSE_TAG_MOUNT_POINT = 0xA000_0003`) targeting `target_path`.
+///
+/// Kept platform-independent so unit tests verify the binary wire layout on every OS.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn build_ntfs_mount_point_reparse_buffer(target_path: &str) -> Result<Vec<u8>, std::io::Error> {
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
+
+    let normalized = target_path.replace('/', "\\");
+    let (nt_prefix, print_raw) = if let Some(rest) = normalized.strip_prefix(r"\\?\UNC\") {
+        (format!(r"\??\UNC\{rest}"), format!(r"\\{rest}"))
+    } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+        (format!(r"\??\{rest}"), rest.to_owned())
+    } else if let Some(rest) = normalized.strip_prefix(r"\\.\") {
+        (format!(r"\??\{rest}"), rest.to_owned())
+    } else if let Some(rest) = normalized.strip_prefix(r"\??\") {
+        (normalized.clone(), rest.to_owned())
+    } else if let Some(rest) = normalized.strip_prefix(r"\\") {
+        (format!(r"\??\UNC\{rest}"), normalized.clone())
+    } else {
+        (format!(r"\??\{normalized}"), normalized.clone())
+    };
+
+    let trim_trailing = |s: &str, keep_root_len: usize| -> String {
+        if s.len() > keep_root_len && s.ends_with('\\') {
+            s.trim_end_matches('\\').to_owned()
+        } else {
+            s.to_owned()
+        }
+    };
+    let substitute_name = trim_trailing(&nt_prefix, 7);
+    let print_name = trim_trailing(&print_raw, 3);
+
+    let subst_u16: Vec<u16> = substitute_name.encode_utf16().collect();
+    let print_u16: Vec<u16> = print_name.encode_utf16().collect();
+    let subst_bytes = subst_u16.len().checked_mul(2).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "junction target too long")
+    })?;
+    let print_bytes = print_u16.len().checked_mul(2).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "junction target too long")
+    })?;
+    let reparse_data_len = 8usize
+        .checked_add(subst_bytes)
+        .and_then(|v| v.checked_add(2))
+        .and_then(|v| v.checked_add(print_bytes))
+        .and_then(|v| v.checked_add(2))
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "junction target too long")
+        })?;
+    let total_len = 8 + reparse_data_len;
+    if total_len > MAXIMUM_REPARSE_DATA_BUFFER_SIZE || reparse_data_len > u16::MAX as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target exceeds NTFS reparse buffer limit",
+        ));
+    }
+
+    let mut buf = Vec::with_capacity(total_len);
+    buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buf.extend_from_slice(&(reparse_data_len as u16).to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+    buf.extend_from_slice(&0u16.to_le_bytes()); // SubstituteNameOffset
+    buf.extend_from_slice(&(subst_bytes as u16).to_le_bytes()); // SubstituteNameLength
+    buf.extend_from_slice(&((subst_bytes + 2) as u16).to_le_bytes()); // PrintNameOffset
+    buf.extend_from_slice(&(print_bytes as u16).to_le_bytes()); // PrintNameLength
+    for unit in subst_u16 {
+        buf.extend_from_slice(&unit.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    for unit in print_u16 {
+        buf.extend_from_slice(&unit.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    Ok(buf)
+}
+
+/// Creates an NTFS directory junction directly via Win32 `DeviceIoControl(FSCTL_SET_REPARSE_POINT)`
+/// without invoking `cmd.exe` (immune to shell metacharacter command injection).
+#[cfg(windows)]
+fn create_ntfs_junction(target: &Path, link: &Path) -> Result<(), std::io::Error> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+
+        fn DeviceIoControl(
+            h_device: *mut c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    let abs_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let target_str = abs_target.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path is not valid UTF-8",
+        )
+    })?;
+    let reparse_buf = build_ntfs_mount_point_reparse_buffer(target_str)?;
+
+    fs::create_dir(link)?;
+
+    let link_wide: Vec<u16> = link
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: `link_wide` is NUL-terminated UTF-16 and `reparse_buf` stays live for the
+    // duration of the synchronous `DeviceIoControl` call.
+    let handle = unsafe {
+        CreateFileW(
+            link_wide.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_dir(link);
+        return Err(err);
+    }
+
+    let mut bytes_returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            reparse_buf.as_ptr().cast::<c_void>(),
+            reparse_buf.len() as u32,
+            ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            ptr::null_mut(),
+        )
+    };
+    let io_err = if ok == 0 {
+        Some(std::io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe {
+        CloseHandle(handle);
+    }
+
+    if let Some(err) = io_err {
+        let _ = fs::remove_dir(link);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Creates a directory symlink from `link` -> `target` (falling back to an unprivileged NTFS
-/// directory junction on Windows when Developer Mode / SeCreateSymbolicLinkPrivilege is absent).
+/// directory junction via direct Win32 `DeviceIoControl(FSCTL_SET_REPARSE_POINT)` on Windows when
+/// Developer Mode / SeCreateSymbolicLinkPrivilege is absent).
 pub fn create_dir_link(target: &Path, link: &Path) -> Result<(), std::io::Error> {
     #[cfg(unix)]
     {
@@ -2414,20 +2790,7 @@ pub fn create_dir_link(target: &Path, link: &Path) -> Result<(), std::io::Error>
     {
         match std::os::windows::fs::symlink_dir(target, link) {
             Ok(()) => Ok(()),
-            Err(symlink_err) => {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let status = std::process::Command::new("cmd")
-                    .args(["/C", "mklink", "/J"])
-                    .arg(link)
-                    .arg(target)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status();
-                match status {
-                    Ok(st) if st.success() => Ok(()),
-                    _ => Err(symlink_err),
-                }
-            }
+            Err(symlink_err) => create_ntfs_junction(target, link).or(Err(symlink_err)),
         }
     }
 }
@@ -3219,5 +3582,125 @@ mod tests {
         SidebarPins::save_for_workspace(cfg.path(), &ws, &updated).expect("save pins");
         let reloaded = SidebarPins::load_for_workspace(cfg.path(), &ws);
         assert_eq!(reloaded, updated);
+    }
+
+    #[test]
+    fn ntfs_junction_reparse_buffer_handles_shell_metacharacters_safely() {
+        let target = r"C:\Users\alice&calc^|echo %PATH%!\my.plugin";
+        let buf = build_ntfs_mount_point_reparse_buffer(target).expect("build reparse buffer");
+        assert!(buf.len() >= 16);
+        let tag = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        assert_eq!(tag, 0xA000_0003);
+        let data_len = u16::from_le_bytes(buf[4..6].try_into().unwrap()) as usize;
+        assert_eq!(buf.len(), 8 + data_len);
+
+        let subst_off = u16::from_le_bytes(buf[8..10].try_into().unwrap()) as usize;
+        let subst_len = u16::from_le_bytes(buf[10..12].try_into().unwrap()) as usize;
+        let print_off = u16::from_le_bytes(buf[12..14].try_into().unwrap()) as usize;
+        let print_len = u16::from_le_bytes(buf[14..16].try_into().unwrap()) as usize;
+        assert_eq!(subst_off, 0);
+        assert_eq!(print_off, subst_len + 2);
+
+        let path_buf = &buf[16..];
+        let decode = |off: usize, len: usize| -> String {
+            let units: Vec<u16> = path_buf[off..off + len]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).expect("valid utf16")
+        };
+        assert_eq!(
+            decode(subst_off, subst_len),
+            r"\??\C:\Users\alice&calc^|echo %PATH%!\my.plugin"
+        );
+        assert_eq!(decode(print_off, print_len), target);
+
+        // Extended-length `\\?\` prefix converts cleanly to `\??\`.
+        let ext = build_ntfs_mount_point_reparse_buffer(r"\\?\D:\ws&1\p.plugin")
+            .expect("extended path");
+        let ext_subst_len = u16::from_le_bytes(ext[10..12].try_into().unwrap()) as usize;
+        let ext_units: Vec<u16> = ext[16..16 + ext_subst_len]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(
+            String::from_utf16(&ext_units).unwrap(),
+            r"\??\D:\ws&1\p.plugin"
+        );
+    }
+
+    #[test]
+    fn containment_protected_paths_traversal_and_copy_recursive_symlink_guards() {
+        let dir = tempfile::tempdir().expect("ws");
+        let outside = tempfile::tempdir().expect("outside");
+        let ws = Workspace::open(dir.path().to_path_buf()).expect("open ws");
+
+        // `.floatsuite/config` is protected, along with `.` / `..` normalized paths.
+        assert!(ws.is_protected_path(&ws.config_dir()));
+        assert!(ws.is_protected_path(&ws.floatsuite_dir().join("./history.flow")));
+        assert!(ws.is_protected_path(&ws.root.join("sub/../.floatsuite/plugins")));
+        assert!(ws.is_protected_path(&ws.repeater_dir().join("../data.db")));
+        assert!(matches!(
+            ws.delete_entry(&ws.root.join("sub/../.floatsuite/plugins")),
+            Err(WorkspaceError::ProtectedPath(_))
+        ));
+        assert!(matches!(
+            ws.delete_entry(&ws.root.join("../outside.txt")),
+            Err(WorkspaceError::OutsideWorkspace(_))
+        ));
+
+        let gdir = tempfile::tempdir().expect("global");
+        let global = GlobalConfigDir::open(gdir.path().to_path_buf()).expect("open global");
+        assert!(global.is_protected_path(&global.config_dir().join("./ai.toml")));
+        assert!(global.is_protected_path(&global.plugins_dir().join("../config/proxy.toml")));
+        assert!(matches!(
+            global.delete_entry(&global.root().join("../escape.txt")),
+            Err(WorkspaceError::OutsideWorkspace(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            // Symlink directory pointing outside must be rejected as create/move/copy target dir.
+            let escape_dir = ws.root.join("escape_dir");
+            std::os::unix::fs::symlink(outside.path(), &escape_dir).expect("symlink outside");
+            assert!(matches!(
+                ws.create_file_in(&escape_dir, "pwn.txt"),
+                Err(WorkspaceError::OutsideWorkspace(_))
+            ));
+            let local_file = ws.create_file_in(&ws.root, "ok.txt").expect("create ok.txt");
+            assert!(matches!(
+                ws.move_entry(&local_file, &escape_dir),
+                Err(WorkspaceError::OutsideWorkspace(_))
+            ));
+
+            // copy_recursive must refuse direct symlink copies and never loop on nested symlinks.
+            assert!(ws.copy_entry(&escape_dir, &ws.root).is_err());
+
+            let folder = ws.create_dir_in(&ws.root, "loopdir").expect("create loopdir");
+            fs::write(folder.join("real.txt"), b"hello").expect("write real.txt");
+            std::os::unix::fs::symlink(&folder, folder.join("self_loop")).expect("symlink loop");
+            let copied = ws.copy_entry(&folder, &ws.root).expect("copy folder with loop");
+            assert_eq!(fs::read(copied.join("real.txt")).unwrap(), b"hello");
+            assert!(fs::symlink_metadata(copied.join("self_loop")).is_err());
+
+            // rename_entry & move_entry must NOT overwrite a dangling symlink.
+            let dangling = ws.root.join("dangling.txt");
+            std::os::unix::fs::symlink(outside.path().join("does_not_exist"), &dangling)
+                .expect("dangling symlink");
+            assert!(matches!(
+                ws.rename_entry(&local_file, "dangling.txt"),
+                Err(WorkspaceError::AlreadyExists(_))
+            ));
+            assert!(fs::symlink_metadata(&dangling).is_ok());
+
+            let subdir = ws.create_dir_in(&ws.root, "sub2").expect("create sub2");
+            let sub_dangling = subdir.join("ok.txt");
+            std::os::unix::fs::symlink(outside.path().join("nope"), &sub_dangling)
+                .expect("sub dangling");
+            assert!(matches!(
+                ws.move_entry(&local_file, &subdir),
+                Err(WorkspaceError::AlreadyExists(_))
+            ));
+        }
     }
 }

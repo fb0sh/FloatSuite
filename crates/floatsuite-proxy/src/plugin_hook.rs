@@ -137,6 +137,14 @@ pub(crate) fn rebuild_request_head(
     } else {
         format!("{path}?{query}")
     };
+    let had_framing_header = headers.iter().any(|(k, _)| {
+        k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding")
+    });
+    let method_expects_body = method.eq_ignore_ascii_case("POST")
+        || method.eq_ignore_ascii_case("PUT")
+        || method.eq_ignore_ascii_case("PATCH");
+    let should_emit_cl = body_len > 0 || had_framing_header || method_expects_body;
+
     let mut out = format!("{method} {target} HTTP/1.{minor_version}");
     let mut wrote_cl = false;
     for (k, v) in headers {
@@ -144,7 +152,7 @@ pub(crate) fn rebuild_request_head(
             && (k.eq_ignore_ascii_case("transfer-encoding")
                 || k.eq_ignore_ascii_case("content-length"))
         {
-            if k.eq_ignore_ascii_case("content-length") && !wrote_cl && body_len > 0 {
+            if k.eq_ignore_ascii_case("content-length") && !wrote_cl && should_emit_cl {
                 out.push_str("\r\nContent-Length: ");
                 out.push_str(&body_len.to_string());
                 wrote_cl = true;
@@ -156,7 +164,7 @@ pub(crate) fn rebuild_request_head(
         out.push_str(": ");
         out.push_str(v);
     }
-    if auto_content_length && !wrote_cl && body_len > 0 {
+    if auto_content_length && !wrote_cl && should_emit_cl {
         out.push_str("\r\nContent-Length: ");
         out.push_str(&body_len.to_string());
     }
@@ -167,6 +175,9 @@ pub(crate) fn rebuild_request_head(
 ///
 /// When `body_modified` is true, strips conflicting `Content-Encoding` and `Transfer-Encoding`
 /// headers and sets an exact `Content-Length` if `auto_content_length` is enabled.
+/// Honors RFC 9110 §8.6: omits `Content-Length` for `1xx`/`204`/`304` and preserves original
+/// `Content-Length` metadata on `HEAD` responses when the body was not replaced.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rebuild_response_head(
     minor_version: u8,
     status: u16,
@@ -175,22 +186,32 @@ pub(crate) fn rebuild_response_head(
     body_len: usize,
     body_modified: bool,
     auto_content_length: bool,
+    request_method: &str,
 ) -> Vec<u8> {
     let reason_str = if reason.is_empty() {
         default_reason_phrase(status)
     } else {
         reason
     };
+    let status_forbids_cl = (100..200).contains(&status) || matches!(status, 204 | 304);
+    let is_head = request_method.eq_ignore_ascii_case("HEAD");
+    let rewrite_cl = auto_content_length && !status_forbids_cl && !is_head;
+
     let mut out = format!("HTTP/1.{minor_version} {status} {reason_str}");
     let mut wrote_cl = false;
     for (k, v) in headers {
         if body_modified && k.eq_ignore_ascii_case("content-encoding") {
             continue;
         }
-        if (auto_content_length || body_modified) && k.eq_ignore_ascii_case("transfer-encoding") {
+        if (auto_content_length || body_modified || status_forbids_cl)
+            && k.eq_ignore_ascii_case("transfer-encoding")
+        {
             continue;
         }
-        if auto_content_length && k.eq_ignore_ascii_case("content-length") {
+        if status_forbids_cl && auto_content_length && k.eq_ignore_ascii_case("content-length") {
+            continue;
+        }
+        if rewrite_cl && k.eq_ignore_ascii_case("content-length") {
             if !wrote_cl {
                 out.push_str("\r\nContent-Length: ");
                 out.push_str(&body_len.to_string());
@@ -203,7 +224,7 @@ pub(crate) fn rebuild_response_head(
         out.push_str(": ");
         out.push_str(v);
     }
-    if auto_content_length && !wrote_cl {
+    if rewrite_cl && !wrote_cl {
         out.push_str("\r\nContent-Length: ");
         out.push_str(&body_len.to_string());
     }
@@ -226,5 +247,72 @@ fn default_reason_phrase(status: u16) -> &'static str {
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "OK",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebuild_request_head_emits_content_length_zero_for_empty_post_put_patch() {
+        let headers = vec![
+            ("Host".to_owned(), "api.test".to_owned()),
+            ("Content-Length".to_owned(), "12".to_owned()),
+        ];
+        for method in ["POST", "PUT", "PATCH"] {
+            let head = rebuild_request_head(method, "/items", "", 1, &headers, 0, true);
+            let s = String::from_utf8(head).unwrap();
+            assert!(
+                s.contains("\r\nContent-Length: 0"),
+                "expected Content-Length: 0 for empty {method}, got: {s:?}"
+            );
+        }
+
+        // Empty POST even without prior CL/TE still emits Content-Length: 0.
+        let bare_headers = vec![("Host".to_owned(), "api.test".to_owned())];
+        let post_head = rebuild_request_head("POST", "/items", "", 1, &bare_headers, 0, true);
+        assert!(String::from_utf8(post_head)
+            .unwrap()
+            .contains("\r\nContent-Length: 0"));
+
+        // Empty GET without prior CL/TE omits Content-Length.
+        let get_head = rebuild_request_head("GET", "/items", "", 1, &bare_headers, 0, true);
+        assert!(
+            !String::from_utf8(get_head)
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("content-length")
+        );
+    }
+
+    #[test]
+    fn rebuild_response_head_omits_cl_for_204_304_1xx_and_preserves_head_cl() {
+        let headers = vec![
+            ("Content-Type".to_owned(), "text/plain".to_owned()),
+            ("Content-Length".to_owned(), "1234".to_owned()),
+            ("Transfer-Encoding".to_owned(), "chunked".to_owned()),
+        ];
+
+        for status in [100u16, 204, 304] {
+            let head = rebuild_response_head(1, status, "", &headers, 5, false, true, "GET");
+            let s = String::from_utf8(head).unwrap();
+            assert!(
+                !s.to_ascii_lowercase().contains("content-length"),
+                "status {status} must omit Content-Length, got: {s:?}"
+            );
+            assert!(
+                !s.to_ascii_lowercase().contains("transfer-encoding"),
+                "status {status} must omit Transfer-Encoding, got: {s:?}"
+            );
+        }
+
+        // HEAD response must preserve its original Content-Length: 1234 instead of clobbering to 0.
+        let head_resp = rebuild_response_head(1, 200, "OK", &headers, 0, false, true, "HEAD");
+        let s_head = String::from_utf8(head_resp).unwrap();
+        assert!(
+            s_head.contains("\r\nContent-Length: 1234"),
+            "HEAD response must preserve Content-Length: 1234, got: {s_head:?}"
+        );
     }
 }

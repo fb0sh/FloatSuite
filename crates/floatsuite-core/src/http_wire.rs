@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 use std::io::{Cursor, Read};
 
-use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
@@ -300,8 +300,26 @@ pub async fn read_head_bytes<R: AsyncBufRead + Unpin>(
     }
 }
 
+fn has_bare_lf(bytes: &[u8]) -> bool {
+    let mut pos = 0;
+    while let Some(rel) = bytes[pos..].iter().position(|&b| b == b'\n') {
+        let nl = pos + rel;
+        if nl == 0 || bytes[nl - 1] != b'\r' {
+            return true;
+        }
+        pos = nl + 1;
+    }
+    false
+}
+
 /// Builds a CRLF-terminated copy of `raw_head` strictly for `httparse`, leaving `raw_head` untouched.
 pub fn normalize_head_for_parse(raw_head: &[u8]) -> Vec<u8> {
+    if !has_bare_lf(raw_head) {
+        let mut out = Vec::with_capacity(raw_head.len() + 4);
+        out.extend_from_slice(raw_head);
+        out.extend_from_slice(b"\r\n\r\n");
+        return out;
+    }
     let mut out = Vec::with_capacity(raw_head.len() + 8);
     let mut pos = 0usize;
     while let Some(rel) = raw_head[pos..].iter().position(|&b| b == b'\n') {
@@ -317,6 +335,21 @@ pub fn normalize_head_for_parse(raw_head: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&raw_head[pos..]);
     out.extend_from_slice(b"\r\n\r\n");
     out
+}
+
+/// Executes `f` with a CRLF-terminated parse slice, avoiding any heap allocation on the common
+/// fast path (already CRLF-normalized header <= 4092 bytes).
+fn with_normalized_head_buf<R>(raw_head: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    const STACK_HEAD_CAP: usize = 4096;
+    if raw_head.len() + 4 <= STACK_HEAD_CAP && !has_bare_lf(raw_head) {
+        let mut stack_buf = [0u8; STACK_HEAD_CAP];
+        let n = raw_head.len();
+        stack_buf[..n].copy_from_slice(raw_head);
+        stack_buf[n..n + 4].copy_from_slice(b"\r\n\r\n");
+        return f(&stack_buf[..n + 4]);
+    }
+    let owned = normalize_head_for_parse(raw_head);
+    f(&owned)
 }
 
 fn parse_request_with_headers<'a>(
@@ -348,17 +381,17 @@ fn parse_request_with_headers<'a>(
 
 /// Parses HTTP/1.1 request line and framing headers from `raw_head` without modifying it.
 pub fn parse_request_head(raw_head: &[u8]) -> Result<ParsedRequestHead, WireError> {
-    let parse_buf = normalize_head_for_parse(raw_head);
-    let mut stack_headers = [httparse::EMPTY_HEADER; INITIAL_HEADERS];
     let (method, target, minor_version, framing) =
-        if let Some(parsed) = parse_request_with_headers(&parse_buf, &mut stack_headers)? {
-            parsed
-        } else {
+        with_normalized_head_buf(raw_head, |parse_buf| {
+            let mut stack_headers = [httparse::EMPTY_HEADER; INITIAL_HEADERS];
+            if let Some(parsed) = parse_request_with_headers(parse_buf, &mut stack_headers)? {
+                return Ok(parsed);
+            }
             let mut header_cap = (INITIAL_HEADERS * 2).min(MAX_HEADERS);
             loop {
                 let mut headers = vec![httparse::EMPTY_HEADER; header_cap];
-                if let Some(parsed) = parse_request_with_headers(&parse_buf, &mut headers)? {
-                    break parsed;
+                if let Some(parsed) = parse_request_with_headers(parse_buf, &mut headers)? {
+                    return Ok(parsed);
                 }
                 if header_cap >= MAX_HEADERS {
                     return Err(WireError::InvalidRequest(
@@ -367,7 +400,7 @@ pub fn parse_request_head(raw_head: &[u8]) -> Result<ParsedRequestHead, WireErro
                 }
                 header_cap = (header_cap * 2).min(MAX_HEADERS);
             }
-        };
+        })?;
 
     if framing.has_transfer_encoding && !framing.is_chunked {
         return Err(WireError::InvalidChunkedEncoding(
@@ -414,17 +447,17 @@ pub fn parse_response_head(
     raw_head: &[u8],
     request_method: &str,
 ) -> Result<ParsedResponseHead, WireError> {
-    let parse_buf = normalize_head_for_parse(raw_head);
-    let mut stack_headers = [httparse::EMPTY_HEADER; INITIAL_HEADERS];
     let (status_code, reason, minor_version, framing) =
-        if let Some(parsed) = parse_response_with_headers(&parse_buf, &mut stack_headers)? {
-            parsed
-        } else {
+        with_normalized_head_buf(raw_head, |parse_buf| {
+            let mut stack_headers = [httparse::EMPTY_HEADER; INITIAL_HEADERS];
+            if let Some(parsed) = parse_response_with_headers(parse_buf, &mut stack_headers)? {
+                return Ok(parsed);
+            }
             let mut header_cap = (INITIAL_HEADERS * 2).min(MAX_HEADERS);
             loop {
                 let mut headers = vec![httparse::EMPTY_HEADER; header_cap];
-                if let Some(parsed) = parse_response_with_headers(&parse_buf, &mut headers)? {
-                    break parsed;
+                if let Some(parsed) = parse_response_with_headers(parse_buf, &mut headers)? {
+                    return Ok(parsed);
                 }
                 if header_cap >= MAX_HEADERS {
                     return Err(WireError::InvalidResponse(
@@ -433,7 +466,7 @@ pub fn parse_response_head(
                 }
                 header_cap = (header_cap * 2).min(MAX_HEADERS);
             }
-        };
+        })?;
 
     let is_upgrade_101 = status_code == 101;
     let is_head = request_method.eq_ignore_ascii_case("HEAD");
@@ -851,7 +884,7 @@ pub fn toggle_request_method(head_text: &str, body: &RequestBody) -> (String, Re
         (new_head, RequestBody::Utf8(new_body))
     } else {
         let form_body = match body {
-            RequestBody::Utf8(s) => s.trim().to_owned(),
+            RequestBody::Utf8(s) => encode_query_for_get_toggle(s.trim()),
             RequestBody::RawBytes(_) => String::new(),
         };
         let new_target = if form_body.is_empty() {
@@ -876,6 +909,48 @@ pub fn toggle_request_method(head_text: &str, body: &RequestBody) -> (String, Re
         }
         (filtered.join("\r\n"), RequestBody::Utf8(String::new()))
     }
+}
+
+fn encode_query_for_get_toggle(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        let is_valid_pct = b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit();
+        // RFC 3986 query characters (pchar / '/' / '?'), preserving existing valid %XX escapes
+        // while percent-encoding spaces, CR/LF, control chars, non-ASCII, and unsafe delimiters.
+        let keep_verbatim = is_valid_pct
+            || b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+                    | b'?'
+            );
+        if keep_verbatim {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 /// Normalizes header line endings to CRLF and updates `Content-Length` without reordering or
@@ -1090,7 +1165,7 @@ fn build_decoder_chain<'a>(
     let mut reader: Box<dyn Read + 'a> = Box::new(Cursor::new(body));
     for &enc in encodings.iter().rev() {
         reader = match enc {
-            ContentEncoding::Gzip => Box::new(GzDecoder::new(reader)),
+            ContentEncoding::Gzip => Box::new(MultiGzDecoder::new(reader)),
             ContentEncoding::Deflate if use_raw_deflate => Box::new(DeflateDecoder::new(reader)),
             ContentEncoding::Deflate => Box::new(ZlibDecoder::new(reader)),
             ContentEncoding::Brotli => Box::new(brotli::Decompressor::new(reader, 4096)),
@@ -1159,7 +1234,7 @@ pub fn decompress_body(body: &[u8], content_encoding: Option<&str>) -> Option<Ve
     for enc in encodings.into_iter().rev() {
         let src: &[u8] = owned.as_deref().unwrap_or(body);
         let decoded = match enc {
-            ContentEncoding::Gzip => read_capped(GzDecoder::new(Cursor::new(src)))?,
+            ContentEncoding::Gzip => read_capped(MultiGzDecoder::new(Cursor::new(src)))?,
             ContentEncoding::Deflate => read_capped(ZlibDecoder::new(Cursor::new(src)))
                 .or_else(|| read_capped(DeflateDecoder::new(Cursor::new(src))))?,
             ContentEncoding::Brotli => {
@@ -2402,5 +2477,54 @@ mod tests {
                 .expect("not EOF");
         assert!(!truncated);
         assert_eq!(req.host_header.as_deref(), Some("a.test"));
+    }
+
+    #[test]
+    fn decompress_body_and_prefix_handle_multi_member_gzip_streams() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let mut combined = Vec::new();
+        for part in [b"hello ".as_slice(), b"multi-member gzip!".as_slice()] {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(part).expect("gzip write");
+            combined.extend_from_slice(&enc.finish().expect("gzip finish"));
+        }
+
+        let full = decompress_body(&combined, Some("gzip")).expect("decompress multi-member");
+        assert_eq!(full, b"hello multi-member gzip!");
+
+        let prefix =
+            decompress_body_prefix(&combined, Some("gzip"), 1024).expect("prefix multi-member");
+        assert_eq!(prefix, b"hello multi-member gzip!");
+    }
+
+    #[test]
+    fn toggle_request_method_post_to_get_percent_encodes_spaces_and_newlines() {
+        let head = "POST /api/items HTTP/1.1\r\nHost: api.test\r\nContent-Type: application/json\r\nContent-Length: 36";
+        let body = RequestBody::Utf8("{\n  \"name\": \"a b\",\n  \"pct\": \"100%\"\n}".to_owned());
+        let (get_head, get_body) = toggle_request_method(head, &body);
+        assert_eq!(get_body, RequestBody::Utf8(String::new()));
+
+        let first_line = get_head.lines().next().expect("request line");
+        assert!(first_line.starts_with("GET /api/items?"));
+        assert!(first_line.ends_with(" HTTP/1.1"));
+        assert_eq!(
+            first_line.split_whitespace().count(),
+            3,
+            "request line must not contain raw spaces or newlines: {first_line:?}"
+        );
+        let parsed = parse_request_head(get_head.as_bytes()).expect("valid HTTP/1.1 request head");
+        assert_eq!(parsed.method, "GET");
+        assert!(parsed.target.contains("%20"));
+        assert!(parsed.target.contains("%0A"));
+        assert!(parsed.target.contains("%25"));
+
+        // Standard urlencoded body preserves `&`, `=`, `+`, and existing `%20`.
+        let form = RequestBody::Utf8("a=1&b=hello+world&c=%20".to_owned());
+        let (form_head, _) = toggle_request_method("POST /q HTTP/1.1\r\nHost: a.test", &form);
+        let parsed_form = parse_request_head(form_head.as_bytes()).expect("valid form GET");
+        assert_eq!(parsed_form.target, "/q?a=1&b=hello+world&c=%20");
     }
 }

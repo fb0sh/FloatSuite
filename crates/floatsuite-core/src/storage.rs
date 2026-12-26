@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, params_from_iter};
 use thiserror::Error;
 
 use crate::http_wire::{MAX_CAPTURE_BODY_BYTES, decompress_body_prefix, split_head_and_body};
@@ -22,36 +22,55 @@ const STATEMENT_CACHE_CAPACITY: usize = 64;
 const SUMMARY_COLUMNS: &str = "id, timestamp_ms, scheme, host, port, method, path, query, status_code, \
      response_len, mime_type, duration_ms, tls, edited, truncated, tags, note";
 
-const INSERT_SQL: &str = "INSERT INTO history (
+const INSERT_META_SQL: &str = "INSERT INTO history (
     timestamp_ms, scheme, host, port, method, path, query, status_code,
     response_len, mime_type, duration_ms, tls, edited, truncated,
-    tags, note,
-    request_raw, response_raw, response_content_encoding,
-    request_search_text, response_search_text
+    tags, note, is_static
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
     ?9, ?10, ?11, ?12, ?13, ?14,
-    ?15, ?16,
-    ?17, ?18, ?19,
-    ?20, ?21
+    ?15, ?16, ?17
 )";
 
-const DETAIL_SQL: &str = "SELECT id, timestamp_ms, scheme, host, port, method, path, query, status_code, \
-     response_len, mime_type, duration_ms, tls, edited, truncated, tags, note, \
-     request_raw, response_raw, response_content_encoding \
-     FROM history WHERE id = ?1";
+const INSERT_PAYLOAD_SQL: &str = "INSERT INTO history_payloads (
+    history_id, request_raw, response_raw, response_content_encoding,
+    request_search_text, response_search_text
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+
+const INSERT_FTS_SQL: &str = "INSERT INTO history_fts (
+    rowid, host, path, query, method, tags, note, status_text,
+    request_search_text, response_search_text
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+
+const DETAIL_SQL: &str = "SELECT h.id, h.timestamp_ms, h.scheme, h.host, h.port, h.method, h.path, \
+     h.query, h.status_code, h.response_len, h.mime_type, h.duration_ms, h.tls, h.edited, \
+     h.truncated, h.tags, h.note, p.request_raw, p.response_raw, p.response_content_encoding \
+     FROM history h \
+     JOIN history_payloads p ON p.history_id = h.id \
+     WHERE h.id = ?1";
 
 const STATIC_ASSET_EXTENSIONS: &[&str] = &[
     ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".woff",
     ".woff2", ".ttf", ".eot", ".map",
 ];
 
-const INIT_SQL: &str = r#"
+const WRITE_PRAGMAS_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA temp_store = MEMORY;
 PRAGMA cache_size = -16384;
+PRAGMA mmap_size = 268435456;
+PRAGMA journal_size_limit = 67108864;
+"#;
 
+const READ_PRAGMAS_SQL: &str = r#"
+PRAGMA query_only = ON;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16384;
+PRAGMA mmap_size = 268435456;
+"#;
+
+const INIT_TABLES_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp_ms INTEGER NOT NULL,
@@ -70,6 +89,11 @@ CREATE TABLE IF NOT EXISTS history (
     truncated INTEGER NOT NULL,
     tags TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '',
+    is_static INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS history_payloads (
+    history_id INTEGER PRIMARY KEY,
     request_raw BLOB NOT NULL,
     response_raw BLOB NOT NULL,
     response_content_encoding TEXT,
@@ -77,6 +101,23 @@ CREATE TABLE IF NOT EXISTS history (
     response_search_text TEXT NOT NULL
 );
 
+CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
+    host,
+    path,
+    query,
+    method,
+    tags,
+    note,
+    status_text,
+    request_search_text,
+    response_search_text,
+    content='',
+    contentless_delete=1,
+    tokenize='trigram'
+);
+"#;
+
+const INIT_INDEXES_SQL: &str = r#"
 DROP INDEX IF EXISTS idx_history_method;
 DROP INDEX IF EXISTS idx_history_status_code;
 DROP INDEX IF EXISTS idx_history_host;
@@ -86,6 +127,9 @@ CREATE INDEX IF NOT EXISTS idx_history_method_nocase ON history (method COLLATE 
 CREATE INDEX IF NOT EXISTS idx_history_status_code_id ON history (status_code, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_method_status_id ON history (method COLLATE NOCASE, status_code, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_host_nocase ON history (host COLLATE NOCASE, id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_static_id ON history (is_static, id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_static_method_id ON history (is_static, method COLLATE NOCASE, id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_static_status_id ON history (is_static, status_code, id DESC);
 "#;
 
 /// Errors returned by [`HistoryStore`] operations.
@@ -165,9 +209,36 @@ pub struct HistoryFilter {
     pub hide_static: bool,
 }
 
-/// Thread-safe SQLite-backed history store operating in WAL mode.
+/// Thread-safe SQLite-backed history store operating in WAL mode with separate writer and
+/// read-only query connections so concurrent UI searches never stall proxy inserts.
 pub struct HistoryStore {
-    conn: Mutex<Connection>,
+    write_conn: Mutex<Connection>,
+    read_conn: Mutex<Connection>,
+}
+
+struct QueryProgressGuard<'a> {
+    conn: &'a Connection,
+}
+
+impl<'a> QueryProgressGuard<'a> {
+    fn install(conn: &'a Connection, cancel: Option<&AtomicBool>) -> Self {
+        if let Some(flag) = cancel {
+            let ptr = flag as *const AtomicBool as usize;
+            // SAFETY: `flag` outlives `QueryProgressGuard` (which drops before `query_summaries`
+            // returns) and `Drop` unconditionally clears the SQLite progress handler.
+            conn.progress_handler(
+                256,
+                Some(move || unsafe { &*(ptr as *const AtomicBool) }.load(Ordering::Acquire)),
+            );
+        }
+        Self { conn }
+    }
+}
+
+impl Drop for QueryProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.conn.progress_handler(0, None::<fn() -> bool>);
+    }
 }
 
 impl HistoryStore {
@@ -179,14 +250,25 @@ impl HistoryStore {
             fs::create_dir_all(parent)?;
         }
 
-        let conn = Connection::open(db_path)?;
-        conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
-        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
-        conn.execute_batch(INIT_SQL)?;
-        migrate_history_columns(&conn)?;
+        let mut write_conn = Connection::open(db_path)?;
+        write_conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
+        write_conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+        write_conn.execute_batch(WRITE_PRAGMAS_SQL)?;
+        write_conn.execute_batch(INIT_TABLES_SQL)?;
+        migrate_history_schema(&mut write_conn)?;
+        write_conn.execute_batch(INIT_INDEXES_SQL)?;
+
+        let read_conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        read_conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
+        read_conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+        read_conn.execute_batch(READ_PRAGMAS_SQL)?;
 
         Ok(Self {
-            conn: Mutex::new(conn),
+            write_conn: Mutex::new(write_conn),
+            read_conn: Mutex::new(read_conn),
         })
     }
 
@@ -196,14 +278,29 @@ impl HistoryStore {
     pub fn insert(&self, entry: NewHistoryEntry) -> Result<HistorySummary, StorageError> {
         let prepared = prepare_entry(entry);
 
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut stmt = conn.prepare_cached(INSERT_SQL)?;
-        let id = execute_prepared_insert(&conn, &mut stmt, &prepared)?;
+        let mut conn = self
+            .write_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let id = {
+            let mut meta_stmt = tx.prepare_cached(INSERT_META_SQL)?;
+            let mut payload_stmt = tx.prepare_cached(INSERT_PAYLOAD_SQL)?;
+            let mut fts_stmt = tx.prepare_cached(INSERT_FTS_SQL)?;
+            execute_prepared_insert(
+                &tx,
+                &mut meta_stmt,
+                &mut payload_stmt,
+                &mut fts_stmt,
+                &prepared,
+            )?
+        };
+        tx.commit()?;
         Ok(prepared.into_summary(id))
     }
 
-    /// Inserts multiple captured exchanges inside a single SQLite transaction using a cached
-    /// prepared statement, preprocessing truncation and search text before acquiring the lock.
+    /// Inserts multiple captured exchanges inside a single SQLite transaction using cached
+    /// prepared statements, preprocessing truncation and search text before acquiring the lock.
     pub fn insert_batch(
         &self,
         entries: Vec<NewHistoryEntry>,
@@ -215,12 +312,23 @@ impl HistoryStore {
         let prepared: Vec<PreparedEntry> = entries.into_iter().map(prepare_entry).collect();
         let mut summaries = Vec::with_capacity(prepared.len());
 
-        let mut conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let mut conn = self
+            .write_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
         let tx = conn.transaction()?;
         {
-            let mut stmt = tx.prepare_cached(INSERT_SQL)?;
+            let mut meta_stmt = tx.prepare_cached(INSERT_META_SQL)?;
+            let mut payload_stmt = tx.prepare_cached(INSERT_PAYLOAD_SQL)?;
+            let mut fts_stmt = tx.prepare_cached(INSERT_FTS_SQL)?;
             for item in prepared {
-                let id = execute_prepared_insert(&tx, &mut stmt, &item)?;
+                let id = execute_prepared_insert(
+                    &tx,
+                    &mut meta_stmt,
+                    &mut payload_stmt,
+                    &mut fts_stmt,
+                    &item,
+                )?;
                 summaries.push(item.into_summary(id));
             }
         }
@@ -229,7 +337,8 @@ impl HistoryStore {
     }
 
     /// Queries lightweight summary rows matching `filter`, aborting early with
-    /// [`StorageError::Cancelled`] when `cancel` is set to `true`.
+    /// [`StorageError::Cancelled`] when `cancel` is set to `true` (including mid-scan inside
+    /// SQLite via `progress_handler`).
     pub fn query_summaries(
         &self,
         filter: &HistoryFilter,
@@ -246,37 +355,54 @@ impl HistoryStore {
 
         let search = filter.search.trim();
         if !search.is_empty() {
-            let pattern = escape_like_pattern(&search.to_lowercase());
-            let idx = push_param(Value::Text(pattern));
             let can_match_status = search.bytes().all(|b| b.is_ascii_digit());
-            let status_clause = if can_match_status {
-                format!(" OR CAST(status_code AS TEXT) LIKE ?{idx} ESCAPE '\\'")
-            } else {
-                String::new()
-            };
-            if filter.search_payload {
+            if search.chars().count() >= 3 && !search.contains('\0') {
+                // Fast FTS5 trigram index lookup (O(matches) instead of full-table payload scan).
+                let fts_query =
+                    build_fts5_trigram_query(search, filter.search_payload, can_match_status);
+                let idx = push_param(Value::Text(fts_query));
                 clauses.push(format!(
-                    "(host LIKE ?{idx} ESCAPE '\\' \
-                      OR path LIKE ?{idx} ESCAPE '\\' \
-                      OR query LIKE ?{idx} ESCAPE '\\' \
-                      OR method LIKE ?{idx} ESCAPE '\\' \
-                      OR tags LIKE ?{idx} ESCAPE '\\' \
-                      OR note LIKE ?{idx} ESCAPE '\\'\
-                      {status_clause} \
-                      OR request_search_text LIKE ?{idx} ESCAPE '\\' \
-                      OR response_search_text LIKE ?{idx} ESCAPE '\\')"
+                    "id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?{idx})"
                 ));
             } else {
-                clauses.push(format!(
-                    "(host LIKE ?{idx} ESCAPE '\\' \
-                      OR path LIKE ?{idx} ESCAPE '\\' \
-                      OR query LIKE ?{idx} ESCAPE '\\' \
-                      OR method LIKE ?{idx} ESCAPE '\\' \
-                      OR tags LIKE ?{idx} ESCAPE '\\' \
-                      OR note LIKE ?{idx} ESCAPE '\\'\
-                      {status_clause})"
-                ));
+                // Sub-3-character search: fall back to LIKE (trigram requires >= 3 characters).
+                let pattern = escape_like_pattern(&search.to_lowercase());
+                let idx = push_param(Value::Text(pattern));
+                let status_clause = if can_match_status {
+                    format!(" OR CAST(status_code AS TEXT) LIKE ?{idx} ESCAPE '\\'")
+                } else {
+                    String::new()
+                };
+                if filter.search_payload {
+                    clauses.push(format!(
+                        "(host LIKE ?{idx} ESCAPE '\\' \
+                          OR path LIKE ?{idx} ESCAPE '\\' \
+                          OR query LIKE ?{idx} ESCAPE '\\' \
+                          OR method LIKE ?{idx} ESCAPE '\\' \
+                          OR tags LIKE ?{idx} ESCAPE '\\' \
+                          OR note LIKE ?{idx} ESCAPE '\\'\
+                          {status_clause} \
+                          OR EXISTS (SELECT 1 FROM history_payloads p \
+                                     WHERE p.history_id = history.id \
+                                       AND (p.request_search_text LIKE ?{idx} ESCAPE '\\' \
+                                            OR p.response_search_text LIKE ?{idx} ESCAPE '\\')))"
+                    ));
+                } else {
+                    clauses.push(format!(
+                        "(host LIKE ?{idx} ESCAPE '\\' \
+                          OR path LIKE ?{idx} ESCAPE '\\' \
+                          OR query LIKE ?{idx} ESCAPE '\\' \
+                          OR method LIKE ?{idx} ESCAPE '\\' \
+                          OR tags LIKE ?{idx} ESCAPE '\\' \
+                          OR note LIKE ?{idx} ESCAPE '\\'\
+                          {status_clause})"
+                    ));
+                }
             }
+        }
+
+        if filter.hide_static {
+            clauses.push("is_static = 0".to_owned());
         }
 
         if let Some(method) = filter
@@ -304,21 +430,21 @@ impl HistoryStore {
         }
         sql.push_str(" ORDER BY id DESC");
 
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
         check_cancelled(cancel)?;
+        let _progress_guard = QueryProgressGuard::install(&conn, cancel);
 
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let mut rows = stmt.query(params_from_iter(values))?;
+        let mut stmt = conn.prepare_cached(&sql).map_err(map_query_sqlite_err)?;
+        let mut rows = stmt
+            .query(params_from_iter(values))
+            .map_err(map_query_sqlite_err)?;
         let mut summaries = Vec::new();
 
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows.next().map_err(map_query_sqlite_err)? {
             check_cancelled(cancel)?;
-            if filter.hide_static
-                && let Ok(path) = row.get_ref(6)?.as_str()
-                && is_static_asset_path(path)
-            {
-                continue;
-            }
             summaries.push(row_to_summary(row)?);
         }
 
@@ -328,7 +454,10 @@ impl HistoryStore {
 
     /// Lazily fetches the full raw request and response payloads for `id`.
     pub fn get_detail(&self, id: i64) -> Result<Option<HistoryDetail>, StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
         let mut stmt = conn.prepare_cached(DETAIL_SQL)?;
         stmt.query_row(params![id], |row| {
             let summary = row_to_summary(row)?;
@@ -348,23 +477,43 @@ impl HistoryStore {
 
     /// Deletes a single history row by `id`.
     pub fn delete(&self, id: i64) -> Result<(), StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut stmt = conn.prepare_cached("DELETE FROM history WHERE id = ?1")?;
-        stmt.execute(params![id])?;
+        let mut conn = self
+            .write_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        {
+            let mut del_h = tx.prepare_cached("DELETE FROM history WHERE id = ?1")?;
+            del_h.execute(params![id])?;
+            let mut del_p = tx.prepare_cached("DELETE FROM history_payloads WHERE history_id = ?1")?;
+            del_p.execute(params![id])?;
+            let mut del_f = tx.prepare_cached("DELETE FROM history_fts WHERE rowid = ?1")?;
+            del_f.execute(params![id])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
     /// Removes all rows from the history table.
     pub fn clear(&self) -> Result<(), StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut stmt = conn.prepare_cached("DELETE FROM history")?;
-        stmt.execute([])?;
+        let mut conn = self
+            .write_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM history", [])?;
+        tx.execute("DELETE FROM history_payloads", [])?;
+        tx.execute("INSERT INTO history_fts(history_fts) VALUES('delete-all')", [])?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Returns the total number of stored history rows.
     pub fn count(&self) -> Result<usize, StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
         let mut stmt = conn.prepare_cached("SELECT COUNT(*) FROM history")?;
         let n: i64 = stmt.query_row([], |row| row.get(0))?;
         Ok(usize::try_from(n).unwrap_or(0))
@@ -374,18 +523,34 @@ impl HistoryStore {
     pub fn update_tags(&self, id: i64, tags: &[String]) -> Result<bool, StorageError> {
         let normalized = normalize_tags(tags.to_vec());
         let encoded = encode_tags(&normalized);
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut stmt = conn.prepare_cached("UPDATE history SET tags = ?1 WHERE id = ?2")?;
-        let changed = stmt.execute(params![encoded, id])?;
+        let mut conn = self
+            .write_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let changed = {
+            let mut stmt = tx.prepare_cached("UPDATE history SET tags = ?1 WHERE id = ?2")?;
+            stmt.execute(params![encoded, id])?
+        };
+        if changed > 0 {
+            refresh_fts_row(&tx, id)?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 
     /// Appends a single tag to history row `id` (deduplicated). Returns `Ok(true)` if the row existed.
     pub fn add_tag(&self, id: i64, tag: &str) -> Result<bool, StorageError> {
         let trimmed = tag.trim();
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut sel = conn.prepare_cached("SELECT tags FROM history WHERE id = ?1")?;
-        let existing: Option<String> = sel.query_row(params![id], |row| row.get(0)).optional()?;
+        let mut conn = self
+            .write_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let existing: Option<String> = {
+            let mut sel = tx.prepare_cached("SELECT tags FROM history WHERE id = ?1")?;
+            sel.query_row(params![id], |row| row.get(0)).optional()?
+        };
         let Some(raw) = existing else {
             return Ok(false);
         };
@@ -396,18 +561,117 @@ impl HistoryStore {
         tags.push(trimmed.to_owned());
         let normalized = normalize_tags(tags);
         let encoded = encode_tags(&normalized);
-        let mut upd = conn.prepare_cached("UPDATE history SET tags = ?1 WHERE id = ?2")?;
-        upd.execute(params![encoded, id])?;
+        {
+            let mut upd = tx.prepare_cached("UPDATE history SET tags = ?1 WHERE id = ?2")?;
+            upd.execute(params![encoded, id])?;
+        }
+        refresh_fts_row(&tx, id)?;
+        tx.commit()?;
         Ok(true)
     }
 
     /// Updates the free-form note attached to history row `id`. Returns `Ok(true)` if the row existed.
     pub fn update_note(&self, id: i64, note: &str) -> Result<bool, StorageError> {
-        let conn = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut stmt = conn.prepare_cached("UPDATE history SET note = ?1 WHERE id = ?2")?;
-        let changed = stmt.execute(params![note, id])?;
+        let mut conn = self
+            .write_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let changed = {
+            let mut stmt = tx.prepare_cached("UPDATE history SET note = ?1 WHERE id = ?2")?;
+            stmt.execute(params![note, id])?
+        };
+        if changed > 0 {
+            refresh_fts_row(&tx, id)?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
+}
+
+fn map_query_sqlite_err(err: rusqlite::Error) -> StorageError {
+    if matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if ffi_err.code == rusqlite::ErrorCode::OperationInterrupted
+    ) {
+        StorageError::Cancelled
+    } else {
+        StorageError::Sqlite(err)
+    }
+}
+
+fn build_fts5_trigram_query(search: &str, search_payload: bool, include_status: bool) -> String {
+    let escaped = search.to_lowercase().replace('"', "\"\"");
+    match (search_payload, include_status) {
+        (true, true) => format!("\"{escaped}\""),
+        (true, false) => format!(
+            "{{host path query method tags note request_search_text response_search_text}} : \"{escaped}\""
+        ),
+        (false, true) => {
+            format!("{{host path query method tags note status_text}} : \"{escaped}\"")
+        }
+        (false, false) => format!("{{host path query method tags note}} : \"{escaped}\""),
+    }
+}
+
+struct FtsRowData {
+    host: String,
+    path: String,
+    query: String,
+    method: String,
+    tags: String,
+    note: String,
+    status_code: i64,
+    req_text: String,
+    resp_text: String,
+}
+
+fn refresh_fts_row(tx: &Connection, id: i64) -> Result<(), StorageError> {
+    let row_data: Option<FtsRowData> = {
+        let mut sel = tx.prepare_cached(
+            "SELECT h.host, h.path, h.query, h.method, h.tags, h.note, h.status_code, \
+                    COALESCE(p.request_search_text, ''), COALESCE(p.response_search_text, '') \
+             FROM history h \
+             LEFT JOIN history_payloads p ON p.history_id = h.id \
+             WHERE h.id = ?1",
+        )?;
+        sel.query_row(params![id], |r| {
+            Ok(FtsRowData {
+                host: r.get(0)?,
+                path: r.get(1)?,
+                query: r.get(2)?,
+                method: r.get(3)?,
+                tags: r.get(4)?,
+                note: r.get(5)?,
+                status_code: r.get(6)?,
+                req_text: r.get(7)?,
+                resp_text: r.get(8)?,
+            })
+        })
+        .optional()?
+    };
+    {
+        let mut del = tx.prepare_cached("DELETE FROM history_fts WHERE rowid = ?1")?;
+        del.execute(params![id])?;
+    }
+    if let Some(d) = row_data {
+        let status_text = d.status_code.to_string();
+        let mut ins = tx.prepare_cached(INSERT_FTS_SQL)?;
+        ins.execute(params![
+            id,
+            d.host,
+            d.path,
+            d.query,
+            d.method,
+            d.tags,
+            d.note,
+            status_text,
+            d.req_text,
+            d.resp_text,
+        ])?;
+    }
+    Ok(())
 }
 
 struct PreparedEntry {
@@ -428,6 +692,7 @@ struct PreparedEntry {
     tags: Vec<String>,
     tags_serialized: String,
     note: String,
+    is_static: bool,
     request_raw: Vec<u8>,
     response_raw: Vec<u8>,
     response_content_encoding: Option<String>,
@@ -474,6 +739,7 @@ fn prepare_entry(entry: NewHistoryEntry) -> PreparedEntry {
     let tags = normalize_tags(entry.tags);
     let tags_serialized = encode_tags(&tags);
     let note = entry.note.trim().to_string();
+    let is_static = is_static_asset_path(&entry.path);
 
     PreparedEntry {
         timestamp_ms: entry.timestamp_ms,
@@ -493,6 +759,7 @@ fn prepare_entry(entry: NewHistoryEntry) -> PreparedEntry {
         tags,
         tags_serialized,
         note,
+        is_static,
         request_raw,
         response_raw,
         response_content_encoding: entry.response_content_encoding,
@@ -503,13 +770,16 @@ fn prepare_entry(entry: NewHistoryEntry) -> PreparedEntry {
 
 fn execute_prepared_insert(
     conn: &Connection,
-    stmt: &mut rusqlite::CachedStatement<'_>,
+    meta_stmt: &mut rusqlite::CachedStatement<'_>,
+    payload_stmt: &mut rusqlite::CachedStatement<'_>,
+    fts_stmt: &mut rusqlite::CachedStatement<'_>,
     entry: &PreparedEntry,
 ) -> Result<i64, StorageError> {
     let response_len_i64 = i64::try_from(entry.response_len).unwrap_or(i64::MAX);
     let duration_ms_i64 = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
+    let status_text = entry.status_code.to_string();
 
-    stmt.execute(params![
+    meta_stmt.execute(params![
         entry.timestamp_ms,
         &entry.scheme,
         &entry.host,
@@ -526,13 +796,33 @@ fn execute_prepared_insert(
         entry.truncated,
         &entry.tags_serialized,
         &entry.note,
+        i64::from(entry.is_static),
+    ])?;
+    let id = conn.last_insert_rowid();
+
+    payload_stmt.execute(params![
+        id,
         &entry.request_raw,
         &entry.response_raw,
         &entry.response_content_encoding,
         &entry.request_search_text,
         &entry.response_search_text,
     ])?;
-    Ok(conn.last_insert_rowid())
+
+    fts_stmt.execute(params![
+        id,
+        &entry.host,
+        &entry.path,
+        &entry.query,
+        &entry.method,
+        &entry.tags_serialized,
+        &entry.note,
+        &status_text,
+        &entry.request_search_text,
+        &entry.response_search_text,
+    ])?;
+
+    Ok(id)
 }
 
 fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), StorageError> {
@@ -551,16 +841,176 @@ fn truncate_raw(mut raw: Vec<u8>) -> (Vec<u8>, bool) {
     }
 }
 
-fn migrate_history_columns(conn: &Connection) -> Result<(), StorageError> {
-    let mut stmt = conn.prepare("PRAGMA table_info(history)")?;
-    let cols: Vec<String> = stmt
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<Result<_, _>>()?;
+fn migrate_history_schema(conn: &mut Connection) -> Result<(), StorageError> {
+    let cols: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(history)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let has_legacy_inline_payloads = cols.iter().any(|c| c == "request_raw");
+    if has_legacy_inline_payloads {
+        let has_tags = cols.iter().any(|c| c == "tags");
+        let has_note = cols.iter().any(|c| c == "note");
+        let tx = conn.transaction()?;
+        if !has_tags {
+            tx.execute("ALTER TABLE history ADD COLUMN tags TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        if !has_note {
+            tx.execute("ALTER TABLE history ADD COLUMN note TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        tx.execute_batch(
+            "CREATE TABLE history_v2 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_ms INTEGER NOT NULL,
+                scheme TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                method TEXT NOT NULL,
+                path TEXT NOT NULL,
+                query TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                response_len INTEGER NOT NULL,
+                mime_type TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                tls INTEGER NOT NULL,
+                edited INTEGER NOT NULL,
+                truncated INTEGER NOT NULL,
+                tags TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                is_static INTEGER NOT NULL DEFAULT 0
+            );",
+        )?;
+
+        {
+            let mut sel = tx.prepare(
+                "SELECT id, timestamp_ms, scheme, host, port, method, path, query, status_code,
+                        response_len, mime_type, duration_ms, tls, edited, truncated,
+                        tags, note,
+                        request_raw, response_raw, response_content_encoding,
+                        request_search_text, response_search_text
+                 FROM history ORDER BY id ASC",
+            )?;
+            let mut ins_meta = tx.prepare(
+                "INSERT INTO history_v2 (
+                    id, timestamp_ms, scheme, host, port, method, path, query, status_code,
+                    response_len, mime_type, duration_ms, tls, edited, truncated,
+                    tags, note, is_static
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                    ?10, ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18
+                )",
+            )?;
+            let mut ins_payload = tx.prepare(
+                "INSERT OR REPLACE INTO history_payloads (
+                    history_id, request_raw, response_raw, response_content_encoding,
+                    request_search_text, response_search_text
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            let mut ins_fts = tx.prepare(INSERT_FTS_SQL)?;
+
+            let mut rows = sel.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: i64 = r.get(0)?;
+                let timestamp_ms: i64 = r.get(1)?;
+                let scheme: String = r.get(2)?;
+                let host: String = r.get(3)?;
+                let port: i64 = r.get(4)?;
+                let method: String = r.get(5)?;
+                let path: String = r.get(6)?;
+                let query: String = r.get(7)?;
+                let status_code: i64 = r.get(8)?;
+                let response_len: i64 = r.get(9)?;
+                let mime_type: String = r.get(10)?;
+                let duration_ms: i64 = r.get(11)?;
+                let tls: i64 = r.get(12)?;
+                let edited: i64 = r.get(13)?;
+                let truncated: i64 = r.get(14)?;
+                let tags: String = r.get(15)?;
+                let note: String = r.get(16)?;
+                let request_raw: Vec<u8> = r.get(17)?;
+                let response_raw: Vec<u8> = r.get(18)?;
+                let response_ce: Option<String> = r.get(19)?;
+                let req_search: String = r.get(20)?;
+                let resp_search: String = r.get(21)?;
+                let is_static = i64::from(is_static_asset_path(&path));
+                let status_text = status_code.to_string();
+
+                ins_meta.execute(params![
+                    id,
+                    timestamp_ms,
+                    scheme,
+                    host,
+                    port,
+                    method,
+                    path,
+                    query,
+                    status_code,
+                    response_len,
+                    mime_type,
+                    duration_ms,
+                    tls,
+                    edited,
+                    truncated,
+                    tags,
+                    note,
+                    is_static,
+                ])?;
+                ins_payload.execute(params![
+                    id,
+                    request_raw,
+                    response_raw,
+                    response_ce,
+                    req_search,
+                    resp_search,
+                ])?;
+                ins_fts.execute(params![
+                    id,
+                    host,
+                    path,
+                    query,
+                    method,
+                    tags,
+                    note,
+                    status_text,
+                    req_search,
+                    resp_search,
+                ])?;
+            }
+        }
+
+        tx.execute_batch("DROP TABLE history; ALTER TABLE history_v2 RENAME TO history;")?;
+        tx.commit()?;
+        return Ok(());
+    }
+
     if !cols.iter().any(|c| c == "tags") {
         conn.execute("ALTER TABLE history ADD COLUMN tags TEXT NOT NULL DEFAULT ''", [])?;
     }
     if !cols.iter().any(|c| c == "note") {
         conn.execute("ALTER TABLE history ADD COLUMN note TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !cols.iter().any(|c| c == "is_static") {
+        conn.execute(
+            "ALTER TABLE history ADD COLUMN is_static INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        let tx = conn.transaction()?;
+        let paths: Vec<(i64, String)> = {
+            let mut sel = tx.prepare("SELECT id, path FROM history")?;
+            let rows = sel.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        {
+            let mut upd = tx.prepare("UPDATE history SET is_static = ?1 WHERE id = ?2")?;
+            for (id, path) in paths {
+                if is_static_asset_path(&path) {
+                    upd.execute(params![1i64, id])?;
+                }
+            }
+        }
+        tx.commit()?;
     }
     Ok(())
 }
@@ -1379,7 +1829,7 @@ mod tests {
 
         // Verify query planner uses our COLLATE NOCASE index for method filtering.
         {
-            let conn = store.conn.lock().expect("lock conn");
+            let conn = store.read_conn.lock().expect("lock read_conn");
             let mut stmt = conn
                 .prepare("EXPLAIN QUERY PLAN SELECT id FROM history WHERE method = 'POST' COLLATE NOCASE ORDER BY id DESC")
                 .expect("explain");
@@ -1609,6 +2059,191 @@ mod tests {
             !store
                 .update_note(999_999, "note")
                 .expect("missing update_note")
+        );
+    }
+
+    #[test]
+    fn read_connection_does_not_block_concurrent_writes_and_cancel_interrupts_query() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = HistoryStore::open(&dir.path().join("wal_rw.db")).expect("open store");
+        let _ = store
+            .insert(sample_entry("GET", "/initial", 200))
+            .expect("initial insert");
+
+        // Holding `read_conn` lock must NOT stall a concurrent `insert` on `write_conn`.
+        let _read_guard = store.read_conn.lock().expect("lock read_conn");
+        let inserted = store
+            .insert(sample_entry("POST", "/while-reading", 201))
+            .expect("insert while read_conn held");
+        assert_eq!(inserted.method, "POST");
+        drop(_read_guard);
+
+        assert_eq!(store.count().expect("count"), 2);
+
+        // Pre-set cancel flag aborts immediately via progress_handler / check_cancelled.
+        let cancel = AtomicBool::new(true);
+        let res = store.query_summaries(
+            &HistoryFilter {
+                search: "zz".to_string(),
+                search_payload: true,
+                ..Default::default()
+            },
+            Some(&cancel),
+        );
+        assert!(matches!(res, Err(StorageError::Cancelled)));
+    }
+
+    /// Release-testable microbenchmark measuring `HistoryStore` (50k rows) and `PluginDataStore`
+    /// (10k `append_record` calls) throughput and query latency.
+    ///
+    /// Run in release mode with:
+    /// `cargo test --release -p floatsuite-core bench_core_history_and_plugin_data_perf -- --nocapture`
+    #[test]
+    fn bench_core_history_and_plugin_data_perf() {
+        use std::time::Instant;
+        use crate::plugin_data::{NewPluginRecord, PluginDataStore};
+
+        let dir = TempDir::new().expect("tempdir");
+        let history_path = dir.path().join("bench_history.flow");
+        let store = HistoryStore::open(&history_path).expect("open bench history");
+
+        const TOTAL_HISTORY_ROWS: usize = 50_000;
+        const BATCH_SIZE: usize = 500;
+        let methods = ["GET", "POST", "PUT", "DELETE", "PATCH"];
+        let statuses = [200u16, 200, 201, 204, 302, 400, 401, 404, 500, 502];
+        let paths = [
+            "/api/v1/users",
+            "/api/v1/orders",
+            "/api/v1/auth/login",
+            "/api/v2/graphql",
+            "/static/app.bundle.js",
+            "/assets/logo.png",
+        ];
+
+        let t_ins = Instant::now();
+        let mut needle_id = 0i64;
+        for chunk_start in (0..TOTAL_HISTORY_ROWS).step_by(BATCH_SIZE) {
+            let chunk_end = (chunk_start + BATCH_SIZE).min(TOTAL_HISTORY_ROWS);
+            let mut batch = Vec::with_capacity(chunk_end - chunk_start);
+            for i in chunk_start..chunk_end {
+                let method = methods[i % methods.len()];
+                let status = statuses[i % statuses.len()];
+                let path = paths[i % paths.len()];
+                let mut e = sample_entry(method, path, status);
+                e.timestamp_ms = 1_700_000_000_000 + i as i64;
+                e.host = format!("svc-{}.example.com", i % 40);
+                if i == 12_345 || i == 37_890 {
+                    e.response_raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{{\"secret\":\"AKIA_BENCH_NEEDLE_{i}\",\"ok\":true}}"
+                    )
+                    .into_bytes();
+                }
+                batch.push(e);
+            }
+            let summaries = store.insert_batch(batch).expect("insert_batch");
+            if chunk_start <= 12_345 && 12_345 < chunk_end {
+                needle_id = summaries[12_345 - chunk_start].id;
+            }
+        }
+        let hist_insert_ms = t_ins.elapsed().as_secs_f64() * 1000.0;
+        let hist_rows_per_sec = TOTAL_HISTORY_ROWS as f64 / (hist_insert_ms / 1000.0);
+        assert_eq!(store.count().expect("count 50k"), TOTAL_HISTORY_ROWS);
+
+        let t_payload = Instant::now();
+        let payload_hits = store
+            .query_summaries(
+                &HistoryFilter {
+                    search: "AKIA_BENCH_NEEDLE".to_string(),
+                    search_payload: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("fts5 payload search");
+        let payload_search_ms = t_payload.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(payload_hits.len(), 2);
+
+        let t_meta = Instant::now();
+        let meta_hits = store
+            .query_summaries(
+                &HistoryFilter {
+                    search: "svc-17.example".to_string(),
+                    search_payload: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("fts5 metadata search");
+        let meta_search_ms = t_meta.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(meta_hits.len(), TOTAL_HISTORY_ROWS / 40);
+
+        let t_filter = Instant::now();
+        let filtered_hits = store
+            .query_summaries(
+                &HistoryFilter {
+                    method: Some("POST".to_string()),
+                    status_class: Some(2),
+                    hide_static: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("filtered hide_static query");
+        let filter_ms = t_filter.elapsed().as_secs_f64() * 1000.0;
+        assert!(!filtered_hits.is_empty());
+
+        let t_detail = Instant::now();
+        let detail = store
+            .get_detail(needle_id)
+            .expect("get_detail")
+            .expect("needle detail exists");
+        let detail_ms = t_detail.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            String::from_utf8_lossy(&detail.response_raw).contains("AKIA_BENCH_NEEDLE_12345")
+        );
+
+        // PluginDataStore 10,000 append_record calls
+        let plugin_db_path = dir.path().join("bench_data.db");
+        let pstore = PluginDataStore::open(&plugin_db_path).expect("open plugin data");
+        const TOTAL_RECORDS: usize = 10_000;
+        let t_prec = Instant::now();
+        for i in 0..TOTAL_RECORDS {
+            pstore
+                .append_record(
+                    "bench-plugin",
+                    NewPluginRecord {
+                        kind: "finding".to_owned(),
+                        host: format!("host-{}.test", i % 50),
+                        path: format!("/v1/item/{i}"),
+                        title: format!("Finding #{i}"),
+                        summary: "bench summary".to_owned(),
+                        tags: vec!["bench".to_owned()],
+                        data: serde_json::json!({ "idx": i }),
+                    },
+                )
+                .expect("append_record");
+        }
+        let prec_ms = t_prec.elapsed().as_secs_f64() * 1000.0;
+        let prec_per_sec = TOTAL_RECORDS as f64 / (prec_ms / 1000.0);
+        assert_eq!(
+            pstore
+                .count_records("bench-plugin", &Default::default())
+                .expect("count_records"),
+            TOTAL_RECORDS as u64
+        );
+
+        println!(
+            "[BENCH core] HistoryStore 50k batch insert: {hist_insert_ms:.2} ms ({hist_rows_per_sec:.0} rows/s) | \
+             payload FTS5 search: {payload_search_ms:.2} ms (hits={}) | \
+             meta FTS5 search: {meta_search_ms:.2} ms (hits={}) | \
+             filtered hide_static: {filter_ms:.2} ms (hits={}) | \
+             get_detail: {detail_ms:.3} ms",
+            payload_hits.len(),
+            meta_hits.len(),
+            filtered_hits.len(),
+        );
+        println!(
+            "[BENCH core] PluginDataStore 10k append_record: {prec_ms:.2} ms ({prec_per_sec:.0} rec/s)"
         );
     }
 }

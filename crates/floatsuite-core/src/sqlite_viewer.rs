@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
@@ -17,6 +17,7 @@ pub const DEFAULT_SQLITE_PAGE_LIMIT: usize = 100;
 pub const MAX_SQLITE_PAGE_LIMIT: usize = 200;
 
 const VIEWER_BUSY_TIMEOUT_SECS: u64 = 3;
+const VIEWER_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Whether a listed SQLite object is a table or a view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,7 +177,17 @@ fn open_readonly(path: &Path) -> Result<Connection, String> {
         .map_err(|e| format!("设置 SQLite 超时失败: {e}"))?;
     conn.execute_batch("PRAGMA query_only = ON;")
         .map_err(|e| format!("启用只读模式失败（文件可能已损坏或非 SQLite 数据库）: {e}"))?;
+    let deadline = Instant::now() + VIEWER_QUERY_TIMEOUT;
+    conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
     Ok(conn)
+}
+
+fn is_sqlite_interrupted(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if ffi_err.code == rusqlite::ErrorCode::OperationInterrupted
+    )
 }
 
 fn load_table_columns(conn: &Connection, table: &str) -> Vec<SqliteColumnInfo> {
@@ -231,11 +242,16 @@ pub fn load_sqlite_schema(path: &Path) -> Result<SqliteSchemaSummary, String> {
 
     let mut tables = Vec::with_capacity(entries.len());
     for (name, kind, sql) in entries {
-        let count_sql = format!("SELECT COUNT(*) FROM {}", quote_ident(&name));
-        let row_count = conn
-            .query_row(&count_sql, [], |r| r.get::<_, i64>(0))
-            .ok()
-            .map(|c| c.max(0) as u64);
+        // Never eagerly run `SELECT COUNT(*)` on views: a malicious or recursive CTE view
+        // would hang schema loading or exhaust CPU.
+        let row_count = if kind == SqliteObjectKind::Table {
+            let count_sql = format!("SELECT COUNT(*) FROM {}", quote_ident(&name));
+            conn.query_row(&count_sql, [], |r| r.get::<_, i64>(0))
+                .ok()
+                .map(|c| c.max(0) as u64)
+        } else {
+            None
+        };
         let columns = load_table_columns(&conn, &name);
         tables.push(SqliteTableInfo {
             name,
@@ -297,7 +313,16 @@ pub fn query_sqlite_page(path: &Path, query: &SqlitePageQuery) -> Result<SqliteP
         .query_row(&count_sql, params_from_iter(bind_search.clone()), |r| {
             r.get::<_, i64>(0)
         })
-        .map_err(|e| format!("统计行数失败: {e}"))?
+        .map_err(|e| {
+            if is_sqlite_interrupted(&e) {
+                format!(
+                    "统计行数超时（超过 {} 秒），视图或表可能存在递归查询或数据量过大",
+                    VIEWER_QUERY_TIMEOUT.as_secs()
+                )
+            } else {
+                format!("统计行数失败: {e}")
+            }
+        })?
         .max(0) as u64;
 
     let limit = query.limit.clamp(1, MAX_SQLITE_PAGE_LIMIT);
@@ -322,10 +347,16 @@ pub fn query_sqlite_page(path: &Path, query: &SqlitePageQuery) -> Result<SqliteP
         .query(params_from_iter(page_binds))
         .map_err(|e| format!("执行查询失败: {e}"))?;
     let mut rows = Vec::new();
-    while let Some(row) = rows_iter
-        .next()
-        .map_err(|e| format!("读取行数据失败: {e}"))?
-    {
+    while let Some(row) = rows_iter.next().map_err(|e| {
+        if is_sqlite_interrupted(&e) {
+            format!(
+                "查询超时（超过 {} 秒），视图或表可能存在递归查询或数据量过大",
+                VIEWER_QUERY_TIMEOUT.as_secs()
+            )
+        } else {
+            format!("读取行数据失败: {e}")
+        }
+    })? {
         let mut cells = Vec::with_capacity(col_count);
         for i in 0..col_count {
             let cell = match row.get_ref(i) {
@@ -426,6 +457,64 @@ mod tests {
                 }
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn skips_eager_count_for_views_and_aborts_recursive_view_via_progress_handler() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("recursive_view.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("open db");
+            conn.execute_batch(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);
+                 INSERT INTO items (name) VALUES ('ok');
+                 CREATE VIEW inf_view AS
+                   WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt)
+                   SELECT x FROM cnt;",
+            )
+            .expect("seed db");
+        }
+
+        // Schema load must finish immediately without evaluating `SELECT COUNT(*) FROM inf_view`.
+        let t0 = Instant::now();
+        let schema = load_sqlite_schema(&db_path).expect("load schema");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "load_sqlite_schema hung on recursive view: {:?}",
+            t0.elapsed()
+        );
+        let items = schema
+            .tables
+            .iter()
+            .find(|t| t.name == "items")
+            .expect("items table");
+        assert_eq!(items.kind, SqliteObjectKind::Table);
+        assert_eq!(items.row_count, Some(1));
+
+        let view = schema
+            .tables
+            .iter()
+            .find(|t| t.name == "inf_view")
+            .expect("inf_view");
+        assert_eq!(view.kind, SqliteObjectKind::View);
+        assert_eq!(view.row_count, None);
+
+        // Querying the infinite recursive view must terminate cleanly on deadline instead of hanging.
+        let err = query_sqlite_page(
+            &db_path,
+            &SqlitePageQuery {
+                table: "inf_view".to_owned(),
+                search: String::new(),
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .expect_err("infinite view must time out");
+        assert!(
+            err.contains("超时"),
+            "expected timeout error message, got: {err}"
         );
     }
 }

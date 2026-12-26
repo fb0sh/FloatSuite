@@ -1,13 +1,12 @@
 //! Local Root CA manager and LRU-cached dynamic leaf certificate signer for MITM TLS.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::IpAddr;
-use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, RwLock};
 
-use lru::LruCache;
 use rcgen::string::Ia5String;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -24,7 +23,7 @@ pub const CA_CERT_FILENAME: &str = "floatsuite-ca.crt";
 /// File name of the persisted Root CA private key in PEM format.
 pub const CA_KEY_FILENAME: &str = "floatsuite-ca.key";
 
-const LEAF_CACHE_CAPACITY: usize = 256;
+const LEAF_CACHE_CAPACITY: usize = 2048;
 const CA_COMMON_NAME: &str = "FloatSuite Local Root CA";
 const CA_ORG_NAME: &str = "FloatSuite";
 
@@ -64,12 +63,90 @@ pub enum CaError {
     Pem(String),
 }
 
+struct LeafCertCache {
+    map: HashMap<String, Arc<rustls::ServerConfig>>,
+    order: VecDeque<String>,
+}
+
+impl LeafCertCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::with_capacity(256),
+            order: VecDeque::with_capacity(256),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<rustls::ServerConfig>> {
+        self.map.get(key).map(Arc::clone)
+    }
+
+    fn insert(&mut self, key: String, val: Arc<rustls::ServerConfig>) -> Arc<rustls::ServerConfig> {
+        if let Some(existing) = self.map.get(&key) {
+            return Arc::clone(existing);
+        }
+        while self.map.len() >= LEAF_CACHE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, Arc::clone(&val));
+        val
+    }
+}
+
+type SingleFlightResult = Result<Arc<rustls::ServerConfig>, String>;
+
+struct SingleFlightSlot {
+    outcome: Mutex<Option<SingleFlightResult>>,
+    ready: Condvar,
+}
+
+struct InFlightGuard<'a> {
+    map: &'a Mutex<HashMap<String, Arc<SingleFlightSlot>>>,
+    key: String,
+    slot: Arc<SingleFlightSlot>,
+    completed: bool,
+}
+
+impl InFlightGuard<'_> {
+    fn finish(mut self, res: SingleFlightResult) {
+        self.completed = true;
+        {
+            let mut in_flight = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            in_flight.remove(&self.key);
+        }
+        let mut outcome = self.slot.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        *outcome = Some(res);
+        self.slot.ready.notify_all();
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut in_flight = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                in_flight.remove(&self.key);
+            }
+            let mut outcome = self.slot.outcome.lock().unwrap_or_else(|e| e.into_inner());
+            if outcome.is_none() {
+                *outcome = Some(Err("certificate generation aborted".to_owned()));
+            }
+            self.slot.ready.notify_all();
+        }
+    }
+}
+
 /// Root CA authority capable of exporting its public cert and signing cached leaf `ServerConfig`s.
 pub struct CaAuthority {
     ca_cert_pem: String,
     ca_cert_der: Vec<u8>,
     issuer: Issuer<'static, KeyPair>,
-    leaf_cache: Mutex<LruCache<String, Arc<rustls::ServerConfig>>>,
+    leaf_cache: RwLock<LeafCertCache>,
+    in_flight: Mutex<HashMap<String, Arc<SingleFlightSlot>>>,
 }
 
 impl CaAuthority {
@@ -126,12 +203,12 @@ impl CaAuthority {
             _ => return Err(CaError::IncompleteCaFiles),
         };
 
-        let cap = NonZeroUsize::new(LEAF_CACHE_CAPACITY).expect("cache capacity is non-zero");
         Ok(Self {
             ca_cert_pem,
             ca_cert_der,
             issuer,
-            leaf_cache: Mutex::new(LruCache::new(cap)),
+            leaf_cache: RwLock::new(LeafCertCache::new()),
+            in_flight: Mutex::new(HashMap::new()),
         })
     }
 
@@ -155,22 +232,94 @@ impl CaAuthority {
         write_with_parent(dest, &self.ca_cert_der)
     }
 
-    /// Signs (or retrieves from LRU cache) a `rustls::ServerConfig` for `host` advertising `http/1.1`.
+    /// Fast lock-free-for-readers cache probe returning an already-signed `ServerConfig` for
+    /// `host` without blocking or performing ECDSA key generation.
+    pub fn cached_server_config_for_host(&self, host: &str) -> Option<Arc<rustls::ServerConfig>> {
+        let (cache_key, _) = normalize_host_and_san(host).ok()?;
+        let cache = self.leaf_cache.read().unwrap_or_else(|e| e.into_inner());
+        cache.get(&cache_key)
+    }
+
+    /// Signs (or retrieves from cache, with per-host single-flight deduplication) a
+    /// `rustls::ServerConfig` for `host` advertising `http/1.1`.
     pub fn server_config_for_host(&self, host: &str) -> Result<Arc<rustls::ServerConfig>, CaError> {
         ensure_crypto_provider();
         let (cache_key, san) = normalize_host_and_san(host)?;
 
+        // Fast path: shared read lock (zero contention across concurrent TLS handshakes).
         {
-            let mut cache = self.leaf_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = self.leaf_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(cfg) = cache.get(&cache_key) {
-                return Ok(Arc::clone(cfg));
+                return Ok(cfg);
             }
         }
 
+        // Single-flight deduplication: concurrent misses for the same host share one keygen+sign.
+        let leader_guard = {
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            // Re-check cache while holding `in_flight` to avoid a race with a just-finished leader.
+            {
+                let cache = self.leaf_cache.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(cfg) = cache.get(&cache_key) {
+                    return Ok(cfg);
+                }
+            }
+            if let Some(existing_slot) = in_flight.get(&cache_key).cloned() {
+                drop(in_flight);
+                let mut outcome = existing_slot
+                    .outcome
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while outcome.is_none() {
+                    outcome = existing_slot
+                        .ready
+                        .wait(outcome)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                return match outcome.as_ref().expect("single-flight result ready") {
+                    Ok(cfg) => Ok(Arc::clone(cfg)),
+                    Err(msg) => Err(CaError::Pem(msg.clone())),
+                };
+            }
+            let slot = Arc::new(SingleFlightSlot {
+                outcome: Mutex::new(None),
+                ready: Condvar::new(),
+            });
+            in_flight.insert(cache_key.clone(), Arc::clone(&slot));
+            InFlightGuard {
+                map: &self.in_flight,
+                key: cache_key.clone(),
+                slot,
+                completed: false,
+            }
+        };
+
+        let signed = self.sign_leaf_config(&cache_key, san);
+        match signed {
+            Ok(arc) => {
+                let final_arc = {
+                    let mut cache = self.leaf_cache.write().unwrap_or_else(|e| e.into_inner());
+                    cache.insert(cache_key, arc)
+                };
+                leader_guard.finish(Ok(Arc::clone(&final_arc)));
+                Ok(final_arc)
+            }
+            Err(err) => {
+                leader_guard.finish(Err(err.to_string()));
+                Err(err)
+            }
+        }
+    }
+
+    fn sign_leaf_config(
+        &self,
+        cache_key: &str,
+        san: SanType,
+    ) -> Result<Arc<rustls::ServerConfig>, CaError> {
         let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let mut params = CertificateParams::default();
         let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, cache_key.clone());
+        dn.push(DnType::CommonName, cache_key.to_owned());
         params.distinguished_name = dn;
         params.is_ca = IsCa::NoCa;
         params.subject_alt_names = vec![san];
@@ -192,14 +341,7 @@ impl CaAuthority {
                 .with_no_client_auth()
                 .with_single_cert(vec![leaf_cert_der], leaf_key_der)?;
         server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let arc = Arc::new(server_config);
-
-        let mut cache = self.leaf_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = cache.get(&cache_key) {
-            return Ok(Arc::clone(existing));
-        }
-        cache.put(cache_key, Arc::clone(&arc));
-        Ok(arc)
+        Ok(Arc::new(server_config))
     }
 }
 
@@ -389,5 +531,36 @@ mod tests {
             !cert_path.exists(),
             "orphaned {CA_CERT_FILENAME} must be removed when key write fails"
         );
+    }
+
+    #[test]
+    fn concurrent_single_flight_deduplicates_leaf_signing_and_cached_lookup_hits() {
+        let ca_dir = tempfile::tempdir().expect("ca tempdir");
+        let ca = Arc::new(CaAuthority::load_or_generate(ca_dir.path()).expect("generate ca"));
+        assert!(ca.cached_server_config_for_host("race.example.test").is_none());
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let ca_c = Arc::clone(&ca);
+            let b_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b_c.wait();
+                ca_c.server_config_for_host("RACE.Example.Test")
+                    .expect("sign leaf")
+            }));
+        }
+        let configs: Vec<Arc<rustls::ServerConfig>> =
+            handles.into_iter().map(|h| h.join().expect("join")).collect();
+        for cfg in &configs[1..] {
+            assert!(
+                Arc::ptr_eq(&configs[0], cfg),
+                "all concurrent single-flight callers must receive the exact same Arc<ServerConfig>"
+            );
+        }
+        let cached = ca
+            .cached_server_config_for_host("race.example.test")
+            .expect("cached hit");
+        assert!(Arc::ptr_eq(&configs[0], &cached));
     }
 }

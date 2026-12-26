@@ -40,6 +40,7 @@ async fn connect_direct(
 ) -> io::Result<TcpStream> {
     let dial_host = rules
         .resolve_host_override(target_host)
+        .map(strip_ipv6_brackets)
         .unwrap_or(target_host);
     let tcp = TcpStream::connect((dial_host, target_port))
         .await
@@ -286,4 +287,37 @@ fn strip_ipv6_brackets(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy_rules::HostOverrideRule;
+
+    #[tokio::test]
+    async fn host_override_strips_ipv6_brackets_before_dialing() {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            // Skip gracefully on environments without IPv6 loopback enabled.
+            return;
+        };
+        let port = listener.local_addr().expect("local addr").port();
+        let accept_task = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept ipv6");
+        });
+
+        let rules = ProxyRuntimeRules {
+            host_overrides: vec![HostOverrideRule {
+                enabled: true,
+                host: "ipv6-override.test".to_owned(),
+                ip: "[::1]".to_owned(),
+            }],
+            ..ProxyRuntimeRules::default()
+        };
+
+        let stream = connect_raw_tcp("ipv6-override.test", port, &rules)
+            .await
+            .expect("connect via bracketed IPv6 host override");
+        drop(stream);
+        accept_task.await.expect("accept task");
+    }
 }

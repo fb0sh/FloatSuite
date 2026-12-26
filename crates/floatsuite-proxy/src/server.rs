@@ -3,7 +3,7 @@
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,7 +26,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
 };
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -40,6 +40,8 @@ use crate::plugin_hook::{
 
 const IO_BUF_BYTES: usize = 32 * 1024;
 const INITIAL_BODY_CAP_BYTES: usize = 64 * 1024;
+const HISTORY_WRITER_QUEUE_CAP: usize = 4096;
+const HISTORY_WRITER_MAX_BATCH: usize = 128;
 
 static STRICT_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 static RELAXED_TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -107,7 +109,7 @@ pub enum ProxyError {
 pub struct ProxyHandle {
     pub listen_addr: SocketAddr,
     pub intercept: InterceptController,
-    rules: Arc<RwLock<ProxyRuntimeRules>>,
+    rules: Arc<RwLock<Arc<ProxyRuntimeRules>>>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
 }
@@ -117,7 +119,7 @@ impl ProxyHandle {
     /// Hostname Resolution, Match & Replace) without restarting the proxy listener.
     pub fn update_rules(&self, rules: ProxyRuntimeRules) {
         if let Ok(mut guard) = self.rules.write() {
-            *guard = rules;
+            *guard = Arc::new(rules);
         }
     }
 
@@ -130,22 +132,20 @@ impl ProxyHandle {
 
 struct ProxyContext {
     ca: Arc<CaAuthority>,
-    store: Arc<HistoryStore>,
     upstream_tls: Arc<ClientConfig>,
     intercept: InterceptController,
-    rules: Arc<RwLock<ProxyRuntimeRules>>,
+    rules: Arc<RwLock<Arc<ProxyRuntimeRules>>>,
     plugin_hook: Option<Arc<dyn ProxyPluginHook>>,
+    history_tx: Mutex<Option<mpsc::Sender<NewHistoryEntry>>>,
     events: Sender<ProxyEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl ProxyContext {
-    fn rules_snapshot(&self) -> ProxyRuntimeRules {
-        self.rules
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    fn rules_snapshot(&self) -> Arc<ProxyRuntimeRules> {
+        Arc::clone(&self.rules.read().unwrap_or_else(|e| e.into_inner()))
     }
+
     fn emit(&self, event: ProxyEvent) {
         let _ = self.events.send(event);
         (self.wake)();
@@ -155,12 +155,22 @@ impl ProxyContext {
         self.emit(ProxyEvent::Error(message));
     }
 
+    fn close_history_writer(&self) {
+        if let Ok(mut slot) = self.history_tx.lock() {
+            slot.take();
+        }
+    }
+
     async fn record_history(&self, entry: NewHistoryEntry) {
-        let store = Arc::clone(&self.store);
-        match tokio::task::spawn_blocking(move || store.insert(entry)).await {
-            Ok(Ok(summary)) => self.emit(ProxyEvent::HistoryAdded(summary)),
-            Ok(Err(err)) => self.emit_error(format!("history insert failed: {err}")),
-            Err(err) => self.emit_error(format!("history insert task failed: {err}")),
+        let tx = self
+            .history_tx
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned());
+        if let Some(tx) = tx
+            && tx.send(entry).await.is_err()
+        {
+            self.emit_error("history writer channel closed".to_owned());
         }
     }
 }
@@ -327,15 +337,48 @@ pub async fn start_proxy(
     let listen_addr = listener.local_addr().map_err(ProxyError::LocalAddr)?;
     let upstream_tls = cached_upstream_tls_config(cfg.strict_upstream_tls);
     let intercept = InterceptController::new(events.clone(), Arc::clone(&wake));
-    let rules = Arc::new(RwLock::new(cfg.rules));
+    let rules = Arc::new(RwLock::new(Arc::new(cfg.rules)));
+
+    let (history_tx, mut history_rx) = mpsc::channel::<NewHistoryEntry>(HISTORY_WRITER_QUEUE_CAP);
+    let writer_store = Arc::clone(&store);
+    let writer_events = events.clone();
+    let writer_wake = Arc::clone(&wake);
+    let writer_task = tokio::task::spawn_blocking(move || {
+        let mut batch = Vec::with_capacity(HISTORY_WRITER_MAX_BATCH);
+        while let Some(first) = history_rx.blocking_recv() {
+            batch.clear();
+            batch.push(first);
+            while batch.len() < HISTORY_WRITER_MAX_BATCH {
+                match history_rx.try_recv() {
+                    Ok(item) => batch.push(item),
+                    Err(_) => break,
+                }
+            }
+            let entries = std::mem::take(&mut batch);
+            match writer_store.insert_batch(entries) {
+                Ok(summaries) => {
+                    for summary in summaries {
+                        let _ = writer_events.send(ProxyEvent::HistoryAdded(summary));
+                    }
+                    (writer_wake)();
+                }
+                Err(err) => {
+                    let _ = writer_events.send(ProxyEvent::Error(format!(
+                        "history batch insert failed: {err}"
+                    )));
+                    (writer_wake)();
+                }
+            }
+        }
+    });
 
     let ctx = Arc::new(ProxyContext {
         ca,
-        store,
         upstream_tls,
         intercept: intercept.clone(),
         rules: Arc::clone(&rules),
         plugin_hook: cfg.plugin_hook,
+        history_tx: Mutex::new(Some(history_tx)),
         events,
         wake,
     });
@@ -376,6 +419,8 @@ pub async fn start_proxy(
         }
 
         tasks.shutdown().await;
+        task_ctx.close_history_writer();
+        let _ = writer_task.await;
         task_ctx.emit(ProxyEvent::Stopped);
     });
 
@@ -438,10 +483,16 @@ async fn handle_connection(stream: TcpStream, ctx: Arc<ProxyContext>) -> Result<
             return Ok(());
         }
 
-        let server_cfg = ctx
-            .ca
-            .server_config_for_host(&host)
-            .map_err(|e| ConnError::Ca(e.to_string()))?;
+        let server_cfg = if let Some(cached) = ctx.ca.cached_server_config_for_host(&host) {
+            cached
+        } else {
+            let ca = Arc::clone(&ctx.ca);
+            let host_for_sign = host.clone();
+            tokio::task::spawn_blocking(move || ca.server_config_for_host(&host_for_sign))
+                .await
+                .map_err(|e| ConnError::Ca(format!("CA signing task failed: {e}")))?
+                .map_err(|e| ConnError::Ca(e.to_string()))?
+        };
         let tls_stream = TlsAcceptor::from(server_cfg)
             .accept(client)
             .await
@@ -1400,23 +1451,27 @@ where
             .match_replace
             .iter()
             .any(|r| r.enabled && r.scope == MatchReplaceScope::ResponseBody);
-        let mut mr_head_in = raw_head.clone();
-        let mut mr_body_in = body.clone();
-        let mut decompressed_for_mr = false;
-        if has_body_mr
+        let decompressed_mr: Option<(Vec<u8>, Vec<u8>)> = if has_body_mr
             && let Some(enc) = parsed.framing.content_encoding.as_deref()
             && let Some(dec_bytes) =
                 decompress_body_prefix(&body, Some(enc), MAX_CAPTURE_BODY_BYTES)
             && dec_bytes.len() < MAX_CAPTURE_BODY_BYTES
         {
-            mr_head_in =
-                strip_content_encoding_header(&String::from_utf8_lossy(&raw_head)).into_bytes();
-            mr_body_in = dec_bytes;
-            decompressed_for_mr = true;
-        }
+            Some((
+                strip_content_encoding_header(&String::from_utf8_lossy(&raw_head)).into_bytes(),
+                dec_bytes,
+            ))
+        } else {
+            None
+        };
+        let decompressed_for_mr = decompressed_mr.is_some();
+        let (mr_head_in, mr_body_in): (&[u8], &[u8]) = match decompressed_mr.as_ref() {
+            Some((h, b)) => (h.as_slice(), b.as_slice()),
+            None => (raw_head.as_slice(), body.as_slice()),
+        };
         if let Some((new_h, new_b)) = hc
             .rules
-            .apply_response_match_replace(&mr_head_in, &mr_body_in)
+            .apply_response_match_replace(mr_head_in, mr_body_in)
         {
             raw_head = if decompressed_for_mr {
                 apply_auto_content_length(&String::from_utf8_lossy(&new_h), &new_b, true)
@@ -1429,9 +1484,14 @@ where
             wire_modified = true;
             wire_is_chunked = false;
             if let Ok(mut reparsed) = parse_response_head(&raw_head, hc.method) {
+                wire_is_chunked = reparsed.framing.is_chunked;
                 reparsed.keep_alive = orig_keep_alive && reparsed.keep_alive;
                 reparsed.is_upgrade_101 = orig_is_upgrade_101;
                 parsed = reparsed;
+            }
+            if parsed.no_body {
+                body.clear();
+                wire_is_chunked = false;
             }
         }
     }
@@ -1489,9 +1549,11 @@ where
                 final_body.len(),
                 body_modified,
                 decision.auto_content_length,
+                hc.method,
             );
             wire_is_chunked = if let Ok(mut reparsed) = parse_response_head(&new_head, hc.method) {
-                let chunked = !decision.auto_content_length
+                let chunked = !reparsed.no_body
+                    && !decision.auto_content_length
                     && !body_modified
                     && reparsed.framing.is_chunked;
                 reparsed.keep_alive = orig_keep_alive && reparsed.keep_alive;
@@ -1502,7 +1564,11 @@ where
                 false
             };
             raw_head = new_head;
-            body = final_body;
+            body = if parsed.no_body {
+                Vec::new()
+            } else {
+                final_body
+            };
             raw_trailers.clear();
             wire_modified = true;
         }
@@ -1511,7 +1577,12 @@ where
     // 3) Interactive Response Interception (`Do intercept -> Response` or global Intercept Responses).
     if need_intercept {
         let head_text = String::from_utf8_lossy(&raw_head).into_owned();
-        let original_wire = if wire_is_chunked {
+        let original_wire = if parsed.no_body {
+            let mut w = Vec::with_capacity(raw_head.len() + 4);
+            w.extend_from_slice(&raw_head);
+            w.extend_from_slice(b"\r\n\r\n");
+            w
+        } else if wire_is_chunked {
             build_request_wire(&raw_head, &body, true, &raw_trailers)
         } else {
             let mut w = Vec::with_capacity(raw_head.len() + 4 + body.len());
@@ -1576,21 +1647,33 @@ where
                     } else {
                         edited_head
                     };
-                    let final_head_str = if auto_content_length {
+                    let edited_is_no_body =
+                        parse_response_head(cleaned_head.as_bytes(), hc.method)
+                            .is_ok_and(|p| p.no_body);
+                    let final_head_str = if auto_content_length && !edited_is_no_body {
                         apply_auto_content_length(&cleaned_head, &body_bytes, true)
                     } else {
                         normalize_head_crlf(&cleaned_head)
                     };
                     raw_head = final_head_str.into_bytes();
-                    body = body_bytes;
+                    body = if edited_is_no_body {
+                        Vec::new()
+                    } else {
+                        body_bytes
+                    };
                     raw_trailers.clear();
                     wire_modified = true;
                     wire_is_chunked = false;
                     if let Ok(mut reparsed) = parse_response_head(&raw_head, hc.method) {
-                        wire_is_chunked = !auto_content_length && reparsed.framing.is_chunked;
+                        wire_is_chunked =
+                            !reparsed.no_body && !auto_content_length && reparsed.framing.is_chunked;
                         reparsed.keep_alive = orig_keep_alive && reparsed.keep_alive;
                         reparsed.is_upgrade_101 = orig_is_upgrade_101;
                         parsed = reparsed;
+                        if parsed.no_body {
+                            body.clear();
+                            wire_is_chunked = false;
+                        }
                     }
                 }
                 InterceptDecision::ForwardOriginal
@@ -1599,7 +1682,12 @@ where
         }
     }
 
-    let wire_to_client = if wire_is_chunked {
+    let wire_to_client = if parsed.no_body {
+        let mut w = Vec::with_capacity(raw_head.len() + 4);
+        w.extend_from_slice(&raw_head);
+        w.extend_from_slice(b"\r\n\r\n");
+        w
+    } else if wire_is_chunked {
         build_request_wire(&raw_head, &body, true, &raw_trailers)
     } else {
         let mut w = Vec::with_capacity(raw_head.len() + 4 + body.len());
@@ -1608,7 +1696,11 @@ where
         w.extend_from_slice(&body);
         w
     };
-    let raw_history = build_capped_raw_message(&raw_head, &body);
+    let raw_history = if parsed.no_body {
+        build_capped_raw_message(&raw_head, &[])
+    } else {
+        build_capped_raw_message(&raw_head, &body)
+    };
 
     client.write_all(&wire_to_client).await.map_err(|e| {
         ResponseFailure::AfterUpstreamBytes {

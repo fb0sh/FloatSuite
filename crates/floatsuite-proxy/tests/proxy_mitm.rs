@@ -10,7 +10,8 @@ use floatsuite_core::http_wire::{
 };
 use floatsuite_core::storage::{HistoryFilter, HistoryStore};
 use floatsuite_proxy::{
-    InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent, ProxyHandle, start_proxy,
+    InterceptDecision, InterceptDirection, InterceptedRequest, ProxyConfig, ProxyEvent,
+    ProxyHandle, ProxyPluginHook, start_proxy,
 };
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -29,6 +30,10 @@ struct TestEnv {
 }
 
 async fn setup_proxy() -> TestEnv {
+    setup_proxy_with_hook(None).await
+}
+
+async fn setup_proxy_with_hook(plugin_hook: Option<Arc<dyn ProxyPluginHook>>) -> TestEnv {
     let dir = tempfile::tempdir().expect("tempdir");
     let ca = Arc::new(CaAuthority::load_or_generate(&dir.path().join("ca")).expect("load ca"));
     let store = Arc::new(HistoryStore::open(&dir.path().join("history.sqlite")).expect("open db"));
@@ -43,7 +48,7 @@ async fn setup_proxy() -> TestEnv {
         ProxyConfig {
             listen_addr: "127.0.0.1:0".to_string(),
             strict_upstream_tls: false,
-            plugin_hook: None,
+            plugin_hook,
             rules: Default::default(),
         },
         ca,
@@ -2549,6 +2554,329 @@ async fn burp_upstream_http_and_socks5_host_override_match_replace_and_static_fi
         http_up_task.await.expect("http up");
         socks_up_task.await.expect("socks up");
         target_task.await.expect("target");
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("timeout");
+}
+
+#[tokio::test]
+async fn response_header_match_replace_preserves_chunked_framing() {
+    use floatsuite_core::proxy_rules::{MatchReplaceRule, MatchReplaceScope, ProxyRuntimeRules};
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            let mut reader = BufReader::new(sock);
+            let _ = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("read req");
+            reader
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Orig: 1\r\nConnection: close\r\n\r\n\
+                      5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+                )
+                .await
+                .expect("write chunked");
+            reader.get_mut().flush().await.expect("flush");
+        });
+
+        let env = setup_proxy().await;
+        env.proxy.update_rules(ProxyRuntimeRules {
+            match_replace: vec![MatchReplaceRule {
+                enabled: true,
+                scope: MatchReplaceScope::ResponseHeader,
+                match_pattern: "X-Orig: 1".to_owned(),
+                replace: "X-Replaced: yes".to_owned(),
+                case_sensitive: false,
+                comment: "replace header on chunked resp".to_owned(),
+            }],
+            ..Default::default()
+        });
+
+        let sock = TcpStream::connect(env.proxy.listen_addr)
+            .await
+            .expect("connect");
+        let mut client = BufReader::new(sock);
+        let req = format!(
+            "GET http://127.0.0.1:{port}/chunked HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        client.get_mut().write_all(req.as_bytes()).await.expect("w");
+        client.get_mut().flush().await.expect("f");
+
+        let resp = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("chunked response after ResponseHeader MR must be valid HTTP/1.1");
+        assert_eq!(resp.status_code, 200);
+        assert!(resp.is_chunked);
+        let head = String::from_utf8_lossy(&resp.raw_head);
+        assert!(head.contains("X-Replaced: yes"));
+        assert!(!head.contains("X-Orig: 1"));
+        assert_eq!(resp.body, b"hello world");
+
+        server.await.expect("server");
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("timeout");
+}
+
+#[tokio::test]
+async fn head_and_204_response_edits_preserve_framing_and_keep_alive() {
+    use floatsuite_proxy::{
+        ProxyPluginHook, ProxyRequestDecision, ProxyRequestHookInput, ProxyRequestMeta,
+        ProxyResponseDecision, ProxyResponseHookInput, ProxyResponseMeta,
+    };
+
+    struct Status204Hook;
+    impl ProxyPluginHook for Status204Hook {
+        fn has_request_hooks(&self) -> bool {
+            false
+        }
+        fn has_response_hooks(&self) -> bool {
+            true
+        }
+        fn matches_request(&self, _meta: &ProxyRequestMeta) -> bool {
+            false
+        }
+        fn matches_response(&self, meta: &ProxyResponseMeta) -> bool {
+            meta.path == "/to204"
+        }
+        fn on_request(&self, _input: ProxyRequestHookInput) -> ProxyRequestDecision {
+            ProxyRequestDecision::Pass
+        }
+        fn on_response(&self, _input: ProxyResponseHookInput) -> ProxyResponseDecision {
+            // Change 200 -> 204 WITHOUT explicitly clearing body; proxy must omit CL and body.
+            ProxyResponseDecision {
+                status: Some(204),
+                reason: Some("No Content".to_owned()),
+                headers: None,
+                body: None,
+                auto_content_length: true,
+                tags: Vec::new(),
+                note: None,
+            }
+        }
+    }
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            let mut reader = BufReader::new(sock);
+
+            // Req 1: /to204 (keep-alive) -> 200 with body
+            let _ = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("req1");
+            reader
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nold-body-data",
+                )
+                .await
+                .expect("resp1");
+            reader.get_mut().flush().await.expect("flush1");
+
+            // Req 2 on SAME keep-alive connection: /after204 -> verifies zero stream desync!
+            let _ = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("req2");
+            reader
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\naligned",
+                )
+                .await
+                .expect("resp2");
+            reader.get_mut().flush().await.expect("flush2");
+
+            // Req 3: HEAD /meta -> 200 with Content-Length: 12345 and no body
+            let _ = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("req3");
+            reader
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 12345\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("resp3");
+            reader.get_mut().flush().await.expect("flush3");
+        });
+
+        let env = setup_proxy_with_hook(Some(Arc::new(Status204Hook))).await;
+        let mut log = EventLog::new(env.events);
+        let sock = TcpStream::connect(env.proxy.listen_addr)
+            .await
+            .expect("connect");
+        let mut client = BufReader::new(sock);
+
+        // 1) /to204 on keep-alive
+        let req1 = format!(
+            "GET http://127.0.0.1:{port}/to204 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        client.get_mut().write_all(req1.as_bytes()).await.unwrap();
+        client.get_mut().flush().await.unwrap();
+        let r1 = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("r1");
+        assert_eq!(r1.status_code, 204);
+        assert!(r1.body.is_empty());
+        assert!(
+            !String::from_utf8_lossy(&r1.raw_head)
+                .to_ascii_lowercase()
+                .contains("content-length")
+        );
+
+        // 2) Immediately send second request on the SAME keep-alive socket!
+        let req2 = format!(
+            "GET http://127.0.0.1:{port}/after204 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        client.get_mut().write_all(req2.as_bytes()).await.unwrap();
+        client.get_mut().flush().await.unwrap();
+        let r2 = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("r2 must not desync");
+        assert_eq!(r2.status_code, 200);
+        assert_eq!(r2.body, b"aligned");
+
+        // 3) HEAD request with Response Intercept enabled -> Content-Length: 12345 preserved!
+        env.proxy.intercept.set_enabled(true);
+        let head_task = tokio::spawn(async move {
+            let req3 = format!(
+                "HEAD http://127.0.0.1:{port}/meta HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            client.get_mut().write_all(req3.as_bytes()).await.unwrap();
+            client.get_mut().flush().await.unwrap();
+            read_raw_response(&mut client, "HEAD", MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("r3")
+        });
+
+        let ev_req = log
+            .wait_for(|ev| matches!(ev, ProxyEvent::InterceptQueued(r) if r.direction == InterceptDirection::Request))
+            .await;
+        let req_id = match ev_req {
+            ProxyEvent::InterceptQueued(r) => r.id,
+            _ => unreachable!(),
+        };
+        assert!(env.proxy.intercept.decide(
+            req_id,
+            InterceptDecision::ForwardOriginalAndInterceptResponse,
+        ));
+
+        let ev_resp = log
+            .wait_for(|ev| matches!(ev, ProxyEvent::InterceptQueued(r) if r.direction == InterceptDirection::Response))
+            .await;
+        let resp_item = match ev_resp {
+            ProxyEvent::InterceptQueued(r) => r,
+            _ => unreachable!(),
+        };
+        assert!(env.proxy.intercept.decide(
+            resp_item.id,
+            InterceptDecision::ForwardModified {
+                head_text: format!("{}\r\nX-Head-Edited: 1", resp_item.head_text),
+                body: RequestBody::Utf8("ignored-body-on-head".to_owned()),
+                auto_content_length: true,
+                target_override: None,
+                intercept_response: false,
+            },
+        ));
+
+        let r3 = head_task.await.expect("head join");
+        assert_eq!(r3.status_code, 200);
+        assert!(r3.body.is_empty());
+        let r3_head = String::from_utf8_lossy(&r3.raw_head);
+        assert!(
+            r3_head.contains("Content-Length: 12345"),
+            "HEAD Content-Length must not be clobbered to 0: {r3_head:?}"
+        );
+        assert!(r3_head.contains("X-Head-Edited: 1"));
+
+        server.await.expect("server");
+        env.proxy.stop().await;
+    })
+    .await
+    .expect("timeout");
+}
+
+#[tokio::test]
+async fn plugin_on_request_empty_post_emits_content_length_zero() {
+    use floatsuite_proxy::{
+        ProxyPluginHook, ProxyRequestDecision, ProxyRequestHookInput, ProxyRequestMeta,
+        ProxyRequestMutation, ProxyResponseDecision, ProxyResponseHookInput, ProxyResponseMeta,
+    };
+
+    struct ClearPostBodyHook;
+    impl ProxyPluginHook for ClearPostBodyHook {
+        fn has_request_hooks(&self) -> bool {
+            true
+        }
+        fn has_response_hooks(&self) -> bool {
+            false
+        }
+        fn matches_request(&self, meta: &ProxyRequestMeta) -> bool {
+            meta.method == "POST"
+        }
+        fn matches_response(&self, _meta: &ProxyResponseMeta) -> bool {
+            false
+        }
+        fn on_request(&self, input: ProxyRequestHookInput) -> ProxyRequestDecision {
+            ProxyRequestDecision::Modify(ProxyRequestMutation {
+                method: input.meta.method,
+                path: input.meta.path,
+                query: input.meta.query,
+                headers: input.headers,
+                body: Vec::new(),
+                auto_content_length: true,
+            })
+        }
+        fn on_response(&self, _input: ProxyResponseHookInput) -> ProxyResponseDecision {
+            ProxyResponseDecision::default()
+        }
+    }
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept");
+            let mut reader = BufReader::new(sock);
+            let (req, _) = read_raw_request(&mut reader, MAX_CAPTURE_BODY_BYTES)
+                .await
+                .expect("read req")
+                .expect("req present");
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.content_length, Some(0));
+            assert!(req.body.is_empty());
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            reader.get_mut().flush().await.unwrap();
+        });
+
+        let env = setup_proxy_with_hook(Some(Arc::new(ClearPostBodyHook))).await;
+        let sock = TcpStream::connect(env.proxy.listen_addr).await.unwrap();
+        let mut client = BufReader::new(sock);
+        let req = format!(
+            "POST http://127.0.0.1:{port}/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+        );
+        client.get_mut().write_all(req.as_bytes()).await.unwrap();
+        client.get_mut().flush().await.unwrap();
+        let resp = read_raw_response(&mut client, "POST", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("resp");
+        assert_eq!(resp.status_code, 200);
+        assert_eq!(resp.body, b"ok");
+
+        server.await.expect("server");
         env.proxy.stop().await;
     })
     .await

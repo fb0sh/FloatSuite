@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,11 +44,15 @@ const RESERVED_SYSTEM_TABLES: &[&str] = &[
 const MAX_SQL_IDENT_LEN: usize = 64;
 
 const BUSY_TIMEOUT_SECS: u64 = 5;
+const STATEMENT_CACHE_CAPACITY: usize = 64;
 
 const INIT_PLUGIN_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16384;
+PRAGMA mmap_size = 268435456;
+PRAGMA journal_size_limit = 67108864;
 
 CREATE TABLE IF NOT EXISTS plugin_kv (
     plugin_id  TEXT NOT NULL,
@@ -319,9 +324,16 @@ pub struct PluginRecordFilter {
     pub order: PluginRecordOrder,
 }
 
+struct PluginDataInner {
+    conn: Connection,
+    /// Per-plugin cached `plugin_records` row counts so `append_record` stays O(1) without
+    /// scanning `SELECT COUNT(*)` on every insert.
+    record_counts: HashMap<String, usize>,
+}
+
 /// Thread-safe SQLite WAL store holding `plugin_kv` and `plugin_records`.
 pub struct PluginDataStore {
-    conn: Mutex<Connection>,
+    inner: Mutex<PluginDataInner>,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -412,10 +424,14 @@ impl PluginDataStore {
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
+        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         conn.execute_batch(INIT_PLUGIN_SQL)?;
         conn.execute_batch(INIT_AI_SQL)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            inner: Mutex::new(PluginDataInner {
+                conn,
+                record_counts: HashMap::new(),
+            }),
         })
     }
 
@@ -424,10 +440,14 @@ impl PluginDataStore {
     pub fn open_in_memory() -> Result<Self, PluginDataError> {
         let conn = Connection::open_in_memory()?;
         conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
+        conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         conn.execute_batch(INIT_PLUGIN_SQL)?;
         conn.execute_batch(INIT_AI_SQL)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            inner: Mutex::new(PluginDataInner {
+                conn,
+                record_counts: HashMap::new(),
+            }),
         })
     }
 
@@ -436,9 +456,10 @@ impl PluginDataStore {
     pub fn load_all_kv(
         &self,
     ) -> Result<HashMap<String, HashMap<String, (serde_json::Value, usize)>>, PluginDataError> {
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let mut stmt =
-            conn.prepare("SELECT plugin_id, key, value_json, size_bytes FROM plugin_kv")?;
+        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let mut stmt = inner
+            .conn
+            .prepare_cached("SELECT plugin_id, key, value_json, size_bytes FROM plugin_kv")?;
         let mut rows = stmt.query([])?;
         let mut out: HashMap<String, HashMap<String, (serde_json::Value, usize)>> = HashMap::new();
         while let Some(row) = rows.next()? {
@@ -462,36 +483,42 @@ impl PluginDataStore {
         value_json: &str,
         size_bytes: usize,
     ) -> Result<(), PluginDataError> {
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        conn.execute(
+        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let mut stmt = inner.conn.prepare_cached(
             "INSERT INTO plugin_kv (plugin_id, key, value_json, size_bytes, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(plugin_id, key) DO UPDATE SET
                value_json = excluded.value_json,
                size_bytes = excluded.size_bytes,
                updated_at = excluded.updated_at",
-            params![plugin_id, key, value_json, size_bytes as i64, now_epoch_ms()],
         )?;
+        stmt.execute(params![
+            plugin_id,
+            key,
+            value_json,
+            size_bytes as i64,
+            now_epoch_ms()
+        ])?;
         Ok(())
     }
 
     /// Deletes one KV key for `plugin_id`, returning whether a row was removed.
     pub fn delete_kv(&self, plugin_id: &str, key: &str) -> Result<bool, PluginDataError> {
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let changed = conn.execute(
-            "DELETE FROM plugin_kv WHERE plugin_id = ?1 AND key = ?2",
-            params![plugin_id, key],
-        )?;
+        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let mut stmt = inner
+            .conn
+            .prepare_cached("DELETE FROM plugin_kv WHERE plugin_id = ?1 AND key = ?2")?;
+        let changed = stmt.execute(params![plugin_id, key])?;
         Ok(changed > 0)
     }
 
     /// Deletes all KV keys belonging to `plugin_id`, returning the removed count.
     pub fn clear_kv(&self, plugin_id: &str) -> Result<usize, PluginDataError> {
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let changed = conn.execute(
-            "DELETE FROM plugin_kv WHERE plugin_id = ?1",
-            params![plugin_id],
-        )?;
+        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let mut stmt = inner
+            .conn
+            .prepare_cached("DELETE FROM plugin_kv WHERE plugin_id = ?1")?;
+        let changed = stmt.execute(params![plugin_id])?;
         Ok(changed)
     }
 
@@ -531,41 +558,82 @@ impl PluginDataStore {
             )));
         }
 
-        let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO plugin_records
-             (plugin_id, created_at, kind, host, path, title, summary, tags, data_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                plugin_id,
-                now_epoch_ms(),
-                record.kind,
-                record.host,
-                record.path,
-                record.title,
-                record.summary,
-                tags_json,
-                data_json,
-            ],
-        )?;
-        let row_id = tx.last_insert_rowid();
+        let mut inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let current_count = if let Some(&cached) = inner.record_counts.get(plugin_id) {
+            cached
+        } else {
+            let count: i64 = {
+                let mut cnt_stmt = inner
+                    .conn
+                    .prepare_cached("SELECT COUNT(*) FROM plugin_records WHERE plugin_id = ?1")?;
+                cnt_stmt.query_row(params![plugin_id], |r| r.get(0))?
+            };
+            let count_usize = count.max(0) as usize;
+            inner.record_counts.insert(plugin_id.to_owned(), count_usize);
+            count_usize
+        };
 
-        let count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM plugin_records WHERE plugin_id = ?1",
-            params![plugin_id],
-            |r| r.get(0),
-        )?;
-        if count as usize > MAX_PLUGIN_RECORDS_PER_PLUGIN {
-            let excess = (count as usize - MAX_PLUGIN_RECORDS_PER_PLUGIN) as i64;
-            tx.execute(
-                "DELETE FROM plugin_records WHERE id IN (
-                    SELECT id FROM plugin_records WHERE plugin_id = ?1 ORDER BY id ASC LIMIT ?2
-                )",
-                params![plugin_id, excess],
-            )?;
-        }
-        tx.commit()?;
+        let next_count = current_count.saturating_add(1);
+        let row_id = if next_count > MAX_PLUGIN_RECORDS_PER_PLUGIN {
+            let excess = (next_count - MAX_PLUGIN_RECORDS_PER_PLUGIN) as i64;
+            let tx = inner.conn.transaction()?;
+            let id = {
+                let mut ins_stmt = tx.prepare_cached(
+                    "INSERT INTO plugin_records
+                     (plugin_id, created_at, kind, host, path, title, summary, tags, data_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )?;
+                ins_stmt.execute(params![
+                    plugin_id,
+                    now_epoch_ms(),
+                    record.kind,
+                    record.host,
+                    record.path,
+                    record.title,
+                    record.summary,
+                    tags_json,
+                    data_json,
+                ])?;
+                tx.last_insert_rowid()
+            };
+            {
+                let mut del_stmt = tx.prepare_cached(
+                    "DELETE FROM plugin_records WHERE id IN (
+                        SELECT id FROM plugin_records WHERE plugin_id = ?1 ORDER BY id ASC LIMIT ?2
+                    )",
+                )?;
+                del_stmt.execute(params![plugin_id, excess])?;
+            }
+            tx.commit()?;
+            inner
+                .record_counts
+                .insert(plugin_id.to_owned(), MAX_PLUGIN_RECORDS_PER_PLUGIN);
+            id
+        } else {
+            let id = {
+                let mut ins_stmt = inner.conn.prepare_cached(
+                    "INSERT INTO plugin_records
+                     (plugin_id, created_at, kind, host, path, title, summary, tags, data_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )?;
+                ins_stmt.execute(params![
+                    plugin_id,
+                    now_epoch_ms(),
+                    record.kind,
+                    record.host,
+                    record.path,
+                    record.title,
+                    record.summary,
+                    tags_json,
+                    data_json,
+                ])?;
+                inner.conn.last_insert_rowid()
+            };
+            inner
+                .record_counts
+                .insert(plugin_id.to_owned(), next_count);
+            id
+        };
         Ok(row_id)
     }
 
@@ -595,8 +663,8 @@ impl PluginDataStore {
              ORDER BY id {order_sql}
              LIMIT ? OFFSET ?"
         );
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let mut stmt = conn.prepare(&sql)?;
+        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let mut stmt = inner.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(bind), parse_record_row)?;
         let mut out = Vec::new();
         for row in rows {
@@ -613,8 +681,9 @@ impl PluginDataStore {
     ) -> Result<u64, PluginDataError> {
         let (where_sql, bind) = build_record_where(plugin_id, filter);
         let sql = format!("SELECT COUNT(*) FROM plugin_records WHERE {where_sql}");
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let count: i64 = conn.query_row(&sql, params_from_iter(bind), |r| r.get(0))?;
+        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let mut stmt = inner.conn.prepare_cached(&sql)?;
+        let count: i64 = stmt.query_row(params_from_iter(bind), |r| r.get(0))?;
         Ok(count.max(0) as u64)
     }
 
@@ -624,35 +693,44 @@ impl PluginDataStore {
         plugin_id: &str,
         id: i64,
     ) -> Result<Option<PluginRecord>, PluginDataError> {
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let row = conn
-            .query_row(
-                "SELECT id, created_at, kind, host, path, title, summary, tags, data_json
-                 FROM plugin_records WHERE plugin_id = ?1 AND id = ?2",
-                params![plugin_id, id],
-                parse_record_row,
-            )
+        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let mut stmt = inner.conn.prepare_cached(
+            "SELECT id, created_at, kind, host, path, title, summary, tags, data_json
+             FROM plugin_records WHERE plugin_id = ?1 AND id = ?2",
+        )?;
+        let row = stmt
+            .query_row(params![plugin_id, id], parse_record_row)
             .optional()?;
         Ok(row)
     }
 
     /// Deletes one record by `id` if it belongs to `plugin_id`.
     pub fn delete_record(&self, plugin_id: &str, id: i64) -> Result<bool, PluginDataError> {
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let changed = conn.execute(
-            "DELETE FROM plugin_records WHERE plugin_id = ?1 AND id = ?2",
-            params![plugin_id, id],
-        )?;
+        let mut inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let changed = {
+            let mut stmt = inner
+                .conn
+                .prepare_cached("DELETE FROM plugin_records WHERE plugin_id = ?1 AND id = ?2")?;
+            stmt.execute(params![plugin_id, id])?
+        };
+        if changed > 0
+            && let Some(cnt) = inner.record_counts.get_mut(plugin_id)
+        {
+            *cnt = cnt.saturating_sub(changed);
+        }
         Ok(changed > 0)
     }
 
     /// Deletes all records owned by `plugin_id`, returning the number of deleted rows.
     pub fn clear_records(&self, plugin_id: &str) -> Result<u64, PluginDataError> {
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let changed = conn.execute(
-            "DELETE FROM plugin_records WHERE plugin_id = ?1",
-            params![plugin_id],
-        )?;
+        let mut inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let changed = {
+            let mut stmt = inner
+                .conn
+                .prepare_cached("DELETE FROM plugin_records WHERE plugin_id = ?1")?;
+            stmt.execute(params![plugin_id])?
+        };
+        inner.record_counts.insert(plugin_id.to_owned(), 0);
         Ok(changed as u64)
     }
 
@@ -683,8 +761,8 @@ impl PluginDataStore {
             ));
         }
 
-        let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let mut inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let tx = inner.conn.transaction()?;
 
         let mut owners = load_table_owners(&tx)?;
         if !raw_name.is_empty() {
@@ -774,6 +852,7 @@ impl PluginDataStore {
                 plugin_id.to_owned(),
                 owners.clone(),
                 Some(table_lower.clone()),
+                DdlCatalogMode::CreateTable,
                 PLUGIN_SQL_TIMEOUT,
             );
             let res = tx.prepare(&create_sql).and_then(|mut s| s.execute([]));
@@ -812,6 +891,7 @@ impl PluginDataStore {
                 plugin_id.to_owned(),
                 owners.clone(),
                 None,
+                DdlCatalogMode::NonSelectDdl,
                 PLUGIN_SQL_TIMEOUT,
             );
             let res = tx.prepare(idx_sql).and_then(|mut s| s.execute([]));
@@ -839,8 +919,8 @@ impl PluginDataStore {
     ) -> Result<bool, PluginDataError> {
         let raw_name = table_name.trim();
 
-        let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let mut inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let tx = inner.conn.transaction()?;
         let owners = load_table_owners(&tx)?;
 
         let resolved = if !raw_name.is_empty() && owners.contains_key(&raw_name.to_ascii_lowercase())
@@ -869,6 +949,7 @@ impl PluginDataStore {
                 plugin_id.to_owned(),
                 owners,
                 None,
+                DdlCatalogMode::NonSelectDdl,
                 PLUGIN_SQL_TIMEOUT,
             );
             let res = tx.prepare(&drop_sql).and_then(|mut s| s.execute([]));
@@ -890,8 +971,8 @@ impl PluginDataStore {
         &self,
         plugin_id: &str,
     ) -> Result<Vec<PluginTableInfo>, PluginDataError> {
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let mut stmt = conn.prepare(
+        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let mut stmt = inner.conn.prepare_cached(
             "SELECT table_name, plugin_id, created_at
              FROM plugin_tables
              ORDER BY table_name COLLATE NOCASE ASC",
@@ -928,17 +1009,19 @@ impl PluginDataStore {
         }
         validate_sql_params(params)?;
 
-        let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let mut inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let tx = inner.conn.transaction()?;
         let owners = load_table_owners(&tx)?;
         let tables_before = load_user_table_names_with_case(&tx)?;
 
+        let ddl_mode = classify_ddl_catalog_mode(sql);
         let changes = {
             let guard = SqlHookGuard::install_read_write(
                 &tx,
                 plugin_id.to_owned(),
                 owners.clone(),
                 None,
+                ddl_mode,
                 PLUGIN_SQL_TIMEOUT,
             );
             let res = tx
@@ -951,16 +1034,13 @@ impl PluginDataStore {
         let last_insert_rowid = tx.last_insert_rowid();
 
         // Sync `plugin_tables` for any `CREATE TABLE` / `DROP TABLE` / `ALTER TABLE RENAME`
-        // executed via `exec`, and reject any table that escaped the `plugin_` prefix.
+        // executed via `exec`, enforcing that every new/renamed table stays strictly inside the
+        // caller's `plugin_<sanitized_id>[_*]` namespace.
         let tables_after = load_user_table_names_with_case(&tx)?;
         let mut newly_created: Vec<String> = Vec::new();
         for (lower, actual) in &tables_after {
             if !tables_before.contains_key(lower) {
-                validate_custom_table_name(actual).map_err(|_| {
-                    PluginDataError::Denied(format!(
-                        "custom table name '{actual}' must start with 'plugin_' and not collide with system tables"
-                    ))
-                })?;
+                validate_plugin_owned_table_name(plugin_id, actual)?;
                 if let Some(existing_owner) = owners.get(lower)
                     && existing_owner != plugin_id
                 {
@@ -1011,9 +1091,9 @@ impl PluginDataStore {
 
     /// Lists persisted AI chat sessions ordered by most recently updated first.
     pub fn list_ai_sessions(&self, limit: usize) -> Result<Vec<AiSessionSummary>, PluginDataError> {
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
         let cap = limit.clamp(1, 200) as i64;
-        let mut stmt = conn.prepare(
+        let mut stmt = inner.conn.prepare_cached(
             "SELECT s.id, s.title, s.created_at, s.updated_at,
                     (SELECT COUNT(*) FROM ai_messages m WHERE m.session_id = s.id) AS msg_cnt
              FROM ai_sessions s
@@ -1042,12 +1122,12 @@ impl PluginDataStore {
         let now = now_epoch_ms();
         let trimmed = title.trim();
         let title = if trimmed.is_empty() { "新会话" } else { trimmed };
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        conn.execute(
-            "INSERT INTO ai_sessions (title, created_at, updated_at) VALUES (?1, ?2, ?3)",
-            params![title, now, now],
-        )?;
-        let id = conn.last_insert_rowid();
+        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let mut stmt = inner
+            .conn
+            .prepare_cached("INSERT INTO ai_sessions (title, created_at, updated_at) VALUES (?1, ?2, ?3)")?;
+        stmt.execute(params![title, now, now])?;
+        let id = inner.conn.last_insert_rowid();
         Ok(AiSessionSummary {
             id,
             title: title.to_owned(),
@@ -1066,8 +1146,8 @@ impl PluginDataStore {
         messages: &[PersistedAiMessage],
     ) -> Result<(), PluginDataError> {
         let now = now_epoch_ms();
-        let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let mut inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let tx = inner.conn.transaction()?;
         let max_existing: i64 = tx
             .query_row(
                 "SELECT COALESCE(MAX(updated_at), 0) FROM ai_sessions",
@@ -1125,8 +1205,8 @@ impl PluginDataStore {
         &self,
         session_id: i64,
     ) -> Result<Vec<PersistedAiMessage>, PluginDataError> {
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let mut stmt = conn.prepare(
+        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let mut stmt = inner.conn.prepare_cached(
             "SELECT role, content, reasoning, thinking_secs, context_label,
                     wire_content, images_json, tools_json, interrupted
              FROM ai_messages
@@ -1159,8 +1239,8 @@ impl PluginDataStore {
 
     /// Deletes an AI chat session and all of its messages.
     pub fn delete_ai_session(&self, session_id: i64) -> Result<bool, PluginDataError> {
-        let mut conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let mut inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let tx = inner.conn.transaction()?;
         tx.execute(
             "DELETE FROM ai_messages WHERE session_id = ?1",
             params![session_id],
@@ -1187,8 +1267,9 @@ impl PluginDataStore {
         }
         validate_sql_params(params)?;
 
-        let conn = self.conn.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let guard = SqlHookGuard::install_read_only(&conn, PLUGIN_SQL_TIMEOUT);
+        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let conn = &inner.conn;
+        let guard = SqlHookGuard::install_read_only(conn, PLUGIN_SQL_TIMEOUT);
         let res = (|| -> Result<Vec<PluginSqlRow>, PluginDataError> {
             let mut stmt = conn.prepare(sql)?;
             if !stmt.readonly() {
@@ -1415,6 +1496,20 @@ pub fn validate_sql_column_name(name: &str) -> Result<(), PluginDataError> {
     Ok(())
 }
 
+fn validate_plugin_owned_table_name(plugin_id: &str, name: &str) -> Result<(), PluginDataError> {
+    validate_custom_table_name(name)?;
+    let prefix = format!("plugin_{}", sanitize_plugin_id_prefix(plugin_id));
+    let prefix_with_sep = format!("{prefix}_");
+    let lower = name.to_ascii_lowercase();
+    if lower == prefix || lower.starts_with(&prefix_with_sep) {
+        Ok(())
+    } else {
+        Err(PluginDataError::Denied(format!(
+            "table name '{name}' must belong to plugin '{plugin_id}' namespace ('{prefix}' or '{prefix}_*')"
+        )))
+    }
+}
+
 fn is_custom_plugin_table_ci(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with("plugin_")
@@ -1422,15 +1517,15 @@ fn is_custom_plugin_table_ci(name: &str) -> bool {
         && !RESERVED_SYSTEM_TABLES.iter().any(|r| *r == lower)
 }
 
-fn is_sqlite_catalog(name: &str) -> bool {
+fn is_sqlite_schema_catalog(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "sqlite_master"
-            | "sqlite_schema"
-            | "sqlite_temp_master"
-            | "sqlite_temp_schema"
-            | "sqlite_sequence"
+        "sqlite_master" | "sqlite_schema" | "sqlite_temp_master" | "sqlite_temp_schema"
     )
+}
+
+fn is_sqlite_catalog(name: &str) -> bool {
+    is_sqlite_schema_catalog(name) || name.eq_ignore_ascii_case("sqlite_sequence")
 }
 
 fn is_safe_sql_function(name: &str) -> bool {
@@ -1438,6 +1533,61 @@ fn is_safe_sql_function(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "load_extension" | "fts3_tokenizer"
     )
+}
+
+fn skip_sql_leading_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            s = match rest.find('\n') {
+                Some(idx) => &rest[idx + 1..],
+                None => "",
+            };
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = match rest.find("*/") {
+                Some(idx) => &rest[idx + 2..],
+                None => "",
+            };
+        } else {
+            return s;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DdlCatalogMode {
+    /// DML/query statements (`INSERT`, `UPDATE`, `DELETE`, `WITH`, ...): no access to SQLite catalogs.
+    None,
+    /// `CREATE TABLE`: SQLite may read/write `sqlite_master` internally, unless `AuthAction::Select`
+    /// is encountered (which blocks `CREATE TABLE ... AS SELECT ... FROM sqlite_master`).
+    CreateTable,
+    /// Non-SELECT DDL (`DROP TABLE`, `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`, `REINDEX`):
+    /// SQLite may read/write `sqlite_master`, `DROP TABLE` may delete from `sqlite_sequence`, and
+    /// `ALTER TABLE` may update `sqlite_sequence.name` (never `seq`).
+    NonSelectDdl,
+}
+
+fn classify_ddl_catalog_mode(sql: &str) -> DdlCatalogMode {
+    let clean = skip_sql_leading_ws_and_comments(sql);
+    let mut parts = clean
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty());
+    let first = parts.next().unwrap_or("");
+    let second = parts.next().unwrap_or("");
+    if first.eq_ignore_ascii_case("create") {
+        if second.eq_ignore_ascii_case("index") || second.eq_ignore_ascii_case("unique") {
+            DdlCatalogMode::NonSelectDdl
+        } else {
+            DdlCatalogMode::CreateTable
+        }
+    } else if first.eq_ignore_ascii_case("drop")
+        || first.eq_ignore_ascii_case("alter")
+        || first.eq_ignore_ascii_case("reindex")
+    {
+        DdlCatalogMode::NonSelectDdl
+    } else {
+        DdlCatalogMode::None
+    }
 }
 
 fn starts_with_create_table(sql: &str) -> bool {
@@ -1663,29 +1813,71 @@ impl<'a> SqlHookGuard<'a> {
         plugin_id: String,
         owners: HashMap<String, String>,
         expected_create_table: Option<String>,
+        ddl_mode: DdlCatalogMode,
         timeout: Duration,
     ) -> Self {
         let deny_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let deny_ref = Arc::clone(&deny_reason);
+        let saw_select = AtomicBool::new(false);
+        let saw_drop_table = AtomicBool::new(false);
+        let saw_alter_table = AtomicBool::new(false);
+        let saw_user_dml = AtomicBool::new(false);
 
         conn.authorizer(Some(move |ctx: AuthContext<'_>| -> Authorization {
             if let Some(db) = ctx.database_name
                 && !db.eq_ignore_ascii_case("main")
             {
-                record_deny(&deny_ref, format!("access to database '{db}' is denied"));
-                return Authorization::Deny;
+                let internal_temp_catalog = db.eq_ignore_ascii_case("temp")
+                    && ddl_mode == DdlCatalogMode::NonSelectDdl
+                    && (saw_alter_table.load(Ordering::Relaxed)
+                        || saw_drop_table.load(Ordering::Relaxed))
+                    && matches!(
+                        ctx.action,
+                        AuthAction::Read { table_name, .. }
+                            | AuthAction::Update { table_name, .. }
+                            | AuthAction::Delete { table_name }
+                            if is_sqlite_schema_catalog(table_name)
+                    );
+                if !internal_temp_catalog {
+                    record_deny(&deny_ref, format!("access to database '{db}' is denied"));
+                    return Authorization::Deny;
+                }
             }
             match ctx.action {
-                AuthAction::Select | AuthAction::Recursive => Authorization::Allow,
+                AuthAction::Select => {
+                    saw_select.store(true, Ordering::Relaxed);
+                    Authorization::Allow
+                }
+                AuthAction::Recursive => Authorization::Allow,
                 AuthAction::Read { table_name, .. } => {
+                    if is_sqlite_catalog(table_name) {
+                        let allowed_schema_read = is_sqlite_schema_catalog(table_name)
+                            && !saw_user_dml.load(Ordering::Relaxed)
+                            && match ddl_mode {
+                                DdlCatalogMode::None => false,
+                                DdlCatalogMode::CreateTable => !saw_select.load(Ordering::Relaxed),
+                                DdlCatalogMode::NonSelectDdl => true,
+                            };
+                        let allowed_seq_read = table_name.eq_ignore_ascii_case("sqlite_sequence")
+                            && ddl_mode == DdlCatalogMode::NonSelectDdl
+                            && (saw_drop_table.load(Ordering::Relaxed)
+                                || saw_alter_table.load(Ordering::Relaxed))
+                            && !saw_user_dml.load(Ordering::Relaxed);
+                        if allowed_schema_read || allowed_seq_read {
+                            return Authorization::Allow;
+                        }
+                        record_deny(
+                            &deny_ref,
+                            format!("reading system catalog '{table_name}' is denied"),
+                        );
+                        return Authorization::Deny;
+                    }
                     let is_cte_or_tvf = ctx.database_name.is_none()
-                        && !is_sqlite_catalog(table_name)
                         && !RESERVED_SYSTEM_TABLES
                             .iter()
                             .any(|r| r.eq_ignore_ascii_case(table_name));
                     if table_name.is_empty()
                         || is_custom_plugin_table_ci(table_name)
-                        || is_sqlite_catalog(table_name)
                         || is_cte_or_tvf
                     {
                         Authorization::Allow
@@ -1709,7 +1901,7 @@ impl<'a> SqlHookGuard<'a> {
                     }
                 }
                 AuthAction::CreateTable { table_name } => {
-                    if let Err(err) = validate_custom_table_name(table_name) {
+                    if let Err(err) = validate_plugin_owned_table_name(&plugin_id, table_name) {
                         record_deny(&deny_ref, err.to_string());
                         return Authorization::Deny;
                     }
@@ -1739,8 +1931,29 @@ impl<'a> SqlHookGuard<'a> {
                 AuthAction::Insert { table_name }
                 | AuthAction::Update { table_name, .. }
                 | AuthAction::Delete { table_name } => {
-                    if is_sqlite_catalog(table_name) {
+                    if is_sqlite_schema_catalog(table_name) {
                         return Authorization::Allow;
+                    }
+                    if table_name.eq_ignore_ascii_case("sqlite_sequence") {
+                        let allowed_drop_cleanup = matches!(ctx.action, AuthAction::Delete { .. })
+                            && ddl_mode == DdlCatalogMode::NonSelectDdl
+                            && saw_drop_table.load(Ordering::Relaxed)
+                            && !saw_user_dml.load(Ordering::Relaxed);
+                        let allowed_alter_rename = matches!(
+                            ctx.action,
+                            AuthAction::Update { column_name, .. }
+                                if column_name.eq_ignore_ascii_case("name")
+                        ) && ddl_mode == DdlCatalogMode::NonSelectDdl
+                            && saw_alter_table.load(Ordering::Relaxed)
+                            && !saw_user_dml.load(Ordering::Relaxed);
+                        if allowed_drop_cleanup || allowed_alter_rename {
+                            return Authorization::Allow;
+                        }
+                        record_deny(
+                            &deny_ref,
+                            "modifying system table 'sqlite_sequence' is denied".to_owned(),
+                        );
+                        return Authorization::Deny;
                     }
                     if !is_custom_plugin_table_ci(table_name) {
                         record_deny(
@@ -1753,7 +1966,12 @@ impl<'a> SqlHookGuard<'a> {
                     }
                     let lower = table_name.to_ascii_lowercase();
                     match owners.get(&lower) {
-                        Some(owner) if owner == &plugin_id => Authorization::Allow,
+                        Some(owner) if owner == &plugin_id => {
+                            if ddl_mode != DdlCatalogMode::NonSelectDdl {
+                                saw_user_dml.store(true, Ordering::Relaxed);
+                            }
+                            Authorization::Allow
+                        }
                         Some(owner) => {
                             record_deny(
                                 &deny_ref,
@@ -1782,7 +2000,10 @@ impl<'a> SqlHookGuard<'a> {
                     }
                     let lower = table_name.to_ascii_lowercase();
                     match owners.get(&lower) {
-                        Some(owner) if owner == &plugin_id => Authorization::Allow,
+                        Some(owner) if owner == &plugin_id => {
+                            saw_drop_table.store(true, Ordering::Relaxed);
+                            Authorization::Allow
+                        }
                         Some(owner) => {
                             record_deny(
                                 &deny_ref,
@@ -1814,7 +2035,10 @@ impl<'a> SqlHookGuard<'a> {
                     }
                     let lower = table_name.to_ascii_lowercase();
                     match owners.get(&lower) {
-                        Some(owner) if owner == &plugin_id => Authorization::Allow,
+                        Some(owner) if owner == &plugin_id => {
+                            saw_alter_table.store(true, Ordering::Relaxed);
+                            Authorization::Allow
+                        }
                         Some(owner) => {
                             record_deny(
                                 &deny_ref,
@@ -2394,5 +2618,124 @@ mod tests {
         assert!(store.delete_ai_session(s1.id).expect("delete s1"));
         assert!(store.load_ai_session_messages(s1.id).expect("load after del").is_empty());
         assert_eq!(store.list_ai_sessions(20).expect("list after del").len(), 1);
+    }
+
+    #[test]
+    fn plugin_sql_sandbox_blocks_sqlite_sequence_sqlite_master_and_cross_plugin_squatting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join(".floatsuite/data.db");
+        let store = PluginDataStore::open(&db_path).expect("open");
+
+        // Seed AUTOINCREMENT tables (`ai_sessions`, `plugin_records`) so `sqlite_sequence` exists.
+        let _ = store.create_ai_session("seed").expect("create ai session");
+        let _ = store
+            .append_record(
+                "victim",
+                NewPluginRecord {
+                    title: "seed".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .expect("append victim record");
+
+        store
+            .register_plugin_table("evil", "own", "id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT", &[])
+            .expect("register evil table");
+
+        // 1) Writable `sqlite_sequence` bypasses MUST be blocked.
+        for sql in [
+            "UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name = 'ai_sessions'",
+            "DELETE FROM sqlite_sequence WHERE name = 'plugin_records'",
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('ai_messages', 9223372036854775807)",
+        ] {
+            let err = store
+                .exec_plugin_sql("evil", sql, &PluginSqlParams::None)
+                .expect_err(&format!("must deny sqlite_sequence DML: {sql}"));
+            assert!(
+                matches!(err, PluginDataError::Denied(_)),
+                "expected Denied for {sql}, got {err:?}"
+            );
+        }
+
+        // AUTOINCREMENT on ai_sessions and plugin_records still succeeds.
+        assert!(store.create_ai_session("after-attack").is_ok());
+        assert!(
+            store
+                .append_record(
+                    "victim",
+                    NewPluginRecord {
+                        title: "after".to_owned(),
+                        ..Default::default()
+                    }
+                )
+                .is_ok()
+        );
+
+        // 2) `sqlite_master` / `sqlite_schema` / `sqlite_sequence` catalog exfiltration via DML/DDL MUST be blocked.
+        for sql in [
+            "INSERT INTO plugin_evil_own (v) SELECT sql FROM sqlite_master",
+            "INSERT INTO plugin_evil_own (v) SELECT sql FROM sqlite_schema",
+            "INSERT INTO plugin_evil_own (v) SELECT name FROM sqlite_sequence",
+            "CREATE TABLE plugin_evil_leak AS SELECT sql FROM sqlite_master",
+            "UPDATE plugin_evil_own SET v = (SELECT sql FROM sqlite_master LIMIT 1)",
+            "DELETE FROM plugin_evil_own WHERE v IN (SELECT sql FROM sqlite_master)",
+            "UPDATE plugin_evil_own SET v = (SELECT name FROM sqlite_sequence LIMIT 1)",
+        ] {
+            let err = store
+                .exec_plugin_sql("evil", sql, &PluginSqlParams::None)
+                .expect_err(&format!("must deny catalog read: {sql}"));
+            assert!(
+                matches!(err, PluginDataError::Denied(_)),
+                "expected Denied for {sql}, got {err:?}"
+            );
+        }
+
+        // 3) Cross-plugin namespace squatting via CREATE TABLE and ALTER TABLE RENAME TO MUST be blocked.
+        assert!(matches!(
+            store.exec_plugin_sql(
+                "evil",
+                "CREATE TABLE plugin_victim_hosts (host TEXT)",
+                &PluginSqlParams::None,
+            ),
+            Err(PluginDataError::Denied(_))
+        ));
+        assert!(matches!(
+            store.exec_plugin_sql(
+                "evil",
+                "ALTER TABLE plugin_evil_own RENAME TO plugin_victim_hosts",
+                &PluginSqlParams::None,
+            ),
+            Err(PluginDataError::Denied(_))
+        ));
+        // Prefix boundary check: `plugin_evil2` must NOT match `plugin_evil`!
+        assert!(matches!(
+            store.exec_plugin_sql(
+                "evil",
+                "CREATE TABLE plugin_evil2_hosts (host TEXT)",
+                &PluginSqlParams::None,
+            ),
+            Err(PluginDataError::Denied(_))
+        ));
+
+        // 4) Legitimate own-namespace DDL/DML (including AUTOINCREMENT table drop & rename) still works.
+        store
+            .exec_plugin_sql(
+                "evil",
+                "INSERT INTO plugin_evil_own (v) VALUES ('ok')",
+                &PluginSqlParams::None,
+            )
+            .expect("insert own");
+        store
+            .exec_plugin_sql(
+                "evil",
+                "ALTER TABLE plugin_evil_own RENAME TO plugin_evil_own2",
+                &PluginSqlParams::None,
+            )
+            .expect("rename within own namespace");
+        assert!(
+            store
+                .drop_plugin_table("evil", "plugin_evil_own2")
+                .expect("drop own autoincrement table")
+        );
     }
 }

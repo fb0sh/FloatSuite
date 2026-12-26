@@ -78,16 +78,16 @@ impl InterceptPolicy {
 
     fn host_allowed(&self, host: &str) -> bool {
         let host = strip_brackets(host);
-        if !self.include_hosts.is_empty() {
-            let matched = self
-                .include_hosts
-                .iter()
-                .map(|p| p.trim())
-                .filter(|p| !p.is_empty())
-                .any(|pat| host_matches_pattern(host, pat));
-            if !matched {
-                return false;
-            }
+        let mut include_iter = self
+            .include_hosts
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .peekable();
+        if include_iter.peek().is_some()
+            && !include_iter.any(|pat| host_matches_pattern(host, pat))
+        {
+            return false;
         }
         if self
             .exclude_hosts
@@ -298,17 +298,15 @@ impl ProxyRuntimeRules {
     /// Returns `true` if `CONNECT host:port` should bypass TLS MITM and tunnel raw TCP bytes.
     pub fn matches_tls_passthrough(&self, host: &str, port: u16) -> bool {
         let host = strip_brackets(host);
-        let host_port = format!("{host}:{port}");
+        let port_str = port.to_string();
         self.tls_passthrough
             .iter()
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
             .any(|pat| {
-                if pat.contains(':') {
-                    wildcard_match(pat, &host_port, false)
-                } else {
-                    host_matches_pattern(host, pat)
-                }
+                let (pat_host, pat_port) = split_host_port_pattern(pat);
+                host_matches_pattern(host, pat_host)
+                    && pat_port.is_none_or(|pp| wildcard_match(pp, &port_str, false))
             })
     }
 
@@ -661,6 +659,39 @@ fn strip_brackets(host: &str) -> &str {
         .unwrap_or(host)
 }
 
+/// Splits a TLS Pass-Through pattern into `(host_pattern, optional_port_pattern)`.
+///
+/// Correctly distinguishes:
+/// - `[::1]:443` / `[2001:db8::*]:*` -> (`::1`, `Some("443")`)
+/// - `[::1]` -> (`::1`, `None`)
+/// - `::1` / `2001:db8::1` (bare IPv6 with 2+ colons) -> (`::1`, `None`)
+/// - `example.com:443` / `*.apple.com:8443` / `*:443` (single colon) -> (`host`, `Some(port)`)
+/// - `example.com` / `*.apple.com` (no colon) -> (`host`, `None`)
+fn split_host_port_pattern(pat: &str) -> (&str, Option<&str>) {
+    if let Some(after_open) = pat.strip_prefix('[')
+        && let Some(close) = after_open.find(']')
+    {
+        let host_pat = &after_open[..close];
+        let rest = &after_open[close + 1..];
+        if let Some(port_pat) = rest.strip_prefix(':')
+            && !port_pat.is_empty()
+        {
+            return (host_pat, Some(port_pat));
+        }
+        return (host_pat, None);
+    }
+
+    let colon_count = pat.bytes().filter(|&b| b == b':').count();
+    if colon_count == 1
+        && let Some((host_pat, port_pat)) = pat.split_once(':')
+        && !port_pat.is_empty()
+    {
+        return (host_pat, Some(port_pat));
+    }
+
+    (pat, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,5 +837,47 @@ mod tests {
         assert!(!new_rh_str.contains("Content-Security-Policy"));
         assert!(new_rh_str.contains("Content-Length: 16"));
         assert_eq!(new_rb, b"{\"isAdmin\":true}");
+    }
+
+    #[test]
+    fn tls_passthrough_matches_ipv6_literals_and_ports() {
+        let rules = ProxyRuntimeRules {
+            tls_passthrough: vec![
+                "[::1]:443".to_owned(),
+                "[2001:db8::1]".to_owned(),
+                "fe80::1".to_owned(),
+                "*.corp.test:8443".to_owned(),
+            ],
+            ..Default::default()
+        };
+
+        assert!(rules.matches_tls_passthrough("::1", 443));
+        assert!(rules.matches_tls_passthrough("[::1]", 443));
+        assert!(!rules.matches_tls_passthrough("::1", 8443));
+
+        assert!(rules.matches_tls_passthrough("2001:db8::1", 443));
+        assert!(rules.matches_tls_passthrough("[2001:db8::1]", 8443));
+
+        assert!(rules.matches_tls_passthrough("fe80::1", 443));
+        assert!(rules.matches_tls_passthrough("[fe80::1]", 9443));
+
+        assert!(rules.matches_tls_passthrough("api.corp.test", 8443));
+        assert!(!rules.matches_tls_passthrough("api.corp.test", 443));
+    }
+
+    #[test]
+    fn blank_include_hosts_entries_do_not_disable_interception() {
+        let policy = InterceptPolicy {
+            include_hosts: vec!["".to_owned(), "   ".to_owned()],
+            ..Default::default()
+        };
+        assert!(policy.should_intercept_request("api.example.com", "/v1/login"));
+
+        let strict = InterceptPolicy {
+            include_hosts: vec!["".to_owned(), "*.target.test".to_owned()],
+            ..Default::default()
+        };
+        assert!(strict.should_intercept_request("api.target.test", "/v1/login"));
+        assert!(!strict.should_intercept_request("other.example.com", "/v1/login"));
     }
 }
