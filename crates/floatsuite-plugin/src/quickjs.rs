@@ -13,7 +13,9 @@ use rquickjs::{
     Runtime, Value,
 };
 
-use crate::host_api::{ActivePluginTag, PluginStateStore, install_host_api, value_to_bytes};
+use crate::host_api::{
+    ActivePluginTag, HookKind, PluginStateStore, install_host_api, value_to_bytes,
+};
 use crate::runtime::{CompiledPlugin, LogSink, PluginError};
 use crate::types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionPlacement,
@@ -27,18 +29,18 @@ use crate::types::{
     combine_path_and_query, format_request_url,
 };
 
-/// Single-VM memory ceiling (32 MiB) per spec §5.2.
-pub(crate) const VM_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
-/// Single-VM stack ceiling (512 KiB) per spec §5.2.
-pub(crate) const VM_STACK_LIMIT_BYTES: usize = 512 * 1024;
+/// Single-VM memory ceiling (128 MiB) allowing large dictionaries, batch responses, and binary payloads.
+pub(crate) const VM_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+/// Single-VM stack ceiling (1 MiB).
+pub(crate) const VM_STACK_LIMIT_BYTES: usize = 1024 * 1024;
 /// Maximum execution time for `onRequest` / `onResponse` hooks.
 pub(crate) const PROXY_HOOK_TIMEOUT_MS: u64 = 200;
-/// Maximum execution time for right-click `onAction` invocations.
-pub(crate) const ACTION_TIMEOUT_MS: u64 = 5_000;
+/// Maximum execution time for right-click `onAction` and interactive `onEvent` invocations.
+pub(crate) const INTERACTIVE_TIMEOUT_MS: u64 = 30_000;
 /// Maximum execution time for initial module load / manifest inspection.
-const LOAD_TIMEOUT_MS: u64 = 500;
-/// Maximum execution time for `render(ctx)` and `onEvent(...)` UI calls.
-pub(crate) const UI_HOOK_TIMEOUT_MS: u64 = 200;
+const LOAD_TIMEOUT_MS: u64 = 1_000;
+/// Maximum execution time for pure `render(ctx)` UI description calls.
+pub(crate) const RENDER_TIMEOUT_MS: u64 = 500;
 
 type BodyOverrideSlot = Arc<std::sync::Mutex<Option<Vec<u8>>>>;
 
@@ -155,7 +157,8 @@ impl WorkerVm {
         if self.modules.contains_key(&plugin.manifest.id) {
             return Ok(());
         }
-        self.active_plugin.set(&plugin.manifest.id);
+        self.active_plugin
+            .begin(&plugin.manifest.id, HookKind::Load, LOAD_TIMEOUT_MS, None);
         self.arm_timeout(LOAD_TIMEOUT_MS);
         let module_name = format!("floatsuite:{}:{}", self.generation, plugin.manifest.id);
         let eval_res = self.context.with(|ctx| {
@@ -175,6 +178,7 @@ impl WorkerVm {
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
+        self.active_plugin.end();
 
         match eval_res {
             Ok(ns) => {
@@ -200,7 +204,12 @@ impl WorkerVm {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
-        self.active_plugin.set(&plugin.manifest.id);
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Request,
+            PROXY_HOOK_TIMEOUT_MS,
+            None,
+        );
         self.arm_timeout(PROXY_HOOK_TIMEOUT_MS);
         let res = self.context.with(|ctx| {
             let ns = ns_handle
@@ -236,6 +245,7 @@ impl WorkerVm {
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
+        self.active_plugin.end();
 
         match res {
             Ok(patch) => Ok(patch),
@@ -258,7 +268,12 @@ impl WorkerVm {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
-        self.active_plugin.set(&plugin.manifest.id);
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Response,
+            PROXY_HOOK_TIMEOUT_MS,
+            None,
+        );
         self.arm_timeout(PROXY_HOOK_TIMEOUT_MS);
         let res = self.context.with(|ctx| {
             let ns = ns_handle
@@ -305,6 +320,7 @@ impl WorkerVm {
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
+        self.active_plugin.end();
 
         match res {
             Ok(patch) => Ok(patch),
@@ -328,8 +344,13 @@ impl WorkerVm {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
-        self.active_plugin.set(&plugin.manifest.id);
-        self.arm_timeout(ACTION_TIMEOUT_MS);
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Action,
+            INTERACTIVE_TIMEOUT_MS,
+            None,
+        );
+        self.arm_timeout(INTERACTIVE_TIMEOUT_MS);
         let res = self.context.with(|ctx| {
             let ns = ns_handle
                 .clone()
@@ -357,10 +378,11 @@ impl WorkerVm {
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
+        self.active_plugin.end();
 
         match res {
             Ok(effects) => Ok(effects),
-            Err(_) if hit_timeout => Err(PluginError::Timeout(ACTION_TIMEOUT_MS)),
+            Err(_) if hit_timeout => Err(PluginError::Timeout(INTERACTIVE_TIMEOUT_MS)),
             Err(err) => Err(PluginError::Runtime(err)),
         }
     }
@@ -382,8 +404,13 @@ impl WorkerVm {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
-        self.active_plugin.set(&plugin.manifest.id);
-        self.arm_timeout(UI_HOOK_TIMEOUT_MS);
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Render,
+            RENDER_TIMEOUT_MS,
+            None,
+        );
+        self.arm_timeout(RENDER_TIMEOUT_MS);
         let res = self.context.with(|ctx| {
             let ns = ns_handle
                 .clone()
@@ -393,10 +420,11 @@ impl WorkerVm {
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
+        self.active_plugin.end();
 
         match res {
             Ok(page) => Ok(page),
-            Err(_) if hit_timeout => Err(PluginError::Timeout(UI_HOOK_TIMEOUT_MS)),
+            Err(_) if hit_timeout => Err(PluginError::Timeout(RENDER_TIMEOUT_MS)),
             Err(err) => Err(PluginError::Runtime(err)),
         }
     }
@@ -420,8 +448,14 @@ impl WorkerVm {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
-        self.active_plugin.set(&plugin.manifest.id);
-        self.arm_timeout(UI_HOOK_TIMEOUT_MS);
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Event,
+            INTERACTIVE_TIMEOUT_MS,
+            None,
+        );
+        self.arm_timeout(INTERACTIVE_TIMEOUT_MS);
+        let mut active_timeout_ms = INTERACTIVE_TIMEOUT_MS;
         let res = self.context.with(|ctx| {
             let ns = ns_handle
                 .clone()
@@ -477,6 +511,10 @@ impl WorkerVm {
             }
 
             let page = if plugin.has_render_hook {
+                self.active_plugin
+                    .set_hook_phase(HookKind::Render, RENDER_TIMEOUT_MS);
+                self.arm_timeout(RENDER_TIMEOUT_MS);
+                active_timeout_ms = RENDER_TIMEOUT_MS;
                 Some(call_render_on_ns(&ctx, &ns, info, logs, &next_ui_ctx)?)
             } else {
                 None
@@ -490,10 +528,11 @@ impl WorkerVm {
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
+        self.active_plugin.end();
 
         match res {
             Ok(outcome) => Ok(outcome),
-            Err(_) if hit_timeout => Err(PluginError::Timeout(UI_HOOK_TIMEOUT_MS)),
+            Err(_) if hit_timeout => Err(PluginError::Timeout(active_timeout_ms)),
             Err(err) => Err(PluginError::Runtime(err)),
         }
     }

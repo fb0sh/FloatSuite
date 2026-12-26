@@ -16,7 +16,11 @@ pub mod templates;
 pub mod types;
 pub mod verify;
 
-pub use host_api::{MAX_PLUGIN_STATE_BYTES, PluginStateStore, StateChangeSink};
+pub use host_api::{
+    ClipboardProvider, HostEventSink, MAX_PLUGIN_BUNDLE_FILE_BYTES, MAX_PLUGIN_STATE_BYTES,
+    MemoryClipboardProvider, PluginHostEvent, PluginHostMode, PluginStateStore, StateChangeSink,
+    SystemClipboardProvider,
+};
 pub use manager::{PluginManager, apply_header_edit};
 pub use pool::QuickJsWorkerPool;
 pub use runtime::{CompiledPlugin, LogSink, PluginError, PluginRuntime};

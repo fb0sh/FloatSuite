@@ -26,11 +26,11 @@ pub const MAX_PLUGIN_RECORD_LIMIT: usize = 500;
 /// Maximum number of custom `plugin_*` tables a single plugin may own per database.
 pub const MAX_CUSTOM_TABLES_PER_PLUGIN: usize = 32;
 /// Maximum number of rows returned by a single `query_plugin_sql` call.
-pub const MAX_PLUGIN_SQL_QUERY_ROWS: usize = 2000;
+pub const MAX_PLUGIN_SQL_QUERY_ROWS: usize = 20_000;
 /// Maximum size in bytes of a single SQLite TEXT or BLOB parameter/cell in `fs.db`.
-pub const MAX_PLUGIN_SQL_VALUE_BYTES: usize = 256 * 1024;
+pub const MAX_PLUGIN_SQL_VALUE_BYTES: usize = 1024 * 1024;
 /// Hard execution timeout for a single plugin SQL statement (guards against recursive CTE DoS).
-pub const PLUGIN_SQL_TIMEOUT: Duration = Duration::from_millis(500);
+pub const PLUGIN_SQL_TIMEOUT: Duration = Duration::from_millis(5_000);
 /// Reserved system table names in `data.db` / `global-data.db` inaccessible to plugin SQL.
 const RESERVED_SYSTEM_TABLES: &[&str] = &[
     "plugin_kv",

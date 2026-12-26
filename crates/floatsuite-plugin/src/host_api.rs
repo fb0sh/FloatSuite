@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyInit, KeyIvInit, block_padding::Pkcs7};
 use aes::{Aes128, Aes192, Aes256};
@@ -21,6 +23,7 @@ use floatsuite_core::plugin_data::{
     PluginSqlParams, PluginSqlRow, PluginSqlValue, PluginTableIndexSpec, PluginTableInfo,
     RegisterTableResult, resolve_plugin_table_name, validate_sql_column_name,
 };
+use floatsuite_core::storage::HistoryStore;
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use rand::RngCore;
@@ -30,22 +33,121 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::runtime::LogSink;
-use crate::types::{PLUGIN_BUNDLE_ENTRY_FILES, PluginLogLevel};
+use crate::types::{
+    NewRepeaterSpec, PLUGIN_BUNDLE_ENTRY_FILES, PluginLogLevel, PluginUiTone, SendToTerminalSpec,
+};
 
-/// Maximum decompressed size allowed for `fs.compress.gzipDecompress` (32 MiB) to prevent zip bombs.
-const MAX_GZIP_DECOMPRESS_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum decompressed size allowed for `fs.compress.*` (32 MiB) to prevent zip bombs.
+pub(crate) const MAX_GZIP_DECOMPRESS_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum size allowed for `fs.crypto.randomBytes` (1 MiB).
 const MAX_RANDOM_BYTES: usize = 1024 * 1024;
-/// Maximum size allowed for a single `fs.bundle` read/write file (2 MiB).
-pub const MAX_PLUGIN_BUNDLE_FILE_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum serialized JSON state size per plugin (2 MiB) to prevent unbounded memory growth.
-pub const MAX_PLUGIN_STATE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum size allowed for a single `fs.bundle` read/write file (16 MiB).
+pub const MAX_PLUGIN_BUNDLE_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum serialized JSON state size per plugin (16 MiB).
+pub const MAX_PLUGIN_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Default and hard ceiling for `fs.state.push(key, item, maxItems?)`.
 const DEFAULT_STATE_PUSH_MAX_ITEMS: usize = 200;
-const HARD_STATE_PUSH_MAX_ITEMS: usize = 1000;
+const HARD_STATE_PUSH_MAX_ITEMS: usize = 2000;
 
 /// Callback invoked whenever any plugin mutates `fs.state`.
 pub type StateChangeSink = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
+/// Execution mode for plugin host services (`Live` is unrestricted; `DryRun` is used only by
+/// `check_plugin_source` to mock network/exec and isolate disk writes in memory).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PluginHostMode {
+    #[default]
+    Live,
+    DryRun,
+}
+
+/// Immediate host UI/workbench action emitted by a plugin from any non-render hook or task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginHostEvent {
+    Notify {
+        plugin_id: String,
+        message: String,
+        tone: PluginUiTone,
+    },
+    CopyClipboard {
+        text: String,
+    },
+    OpenRepeater(NewRepeaterSpec),
+    RunTerminal(SendToTerminalSpec),
+    HistoryChanged,
+}
+
+/// Callback sink invoked when a plugin triggers an immediate host action (`fs.notify`, etc.).
+pub type HostEventSink = Arc<dyn Fn(PluginHostEvent) + Send + Sync>;
+
+/// Cross-platform clipboard abstraction for synchronous `fs.clipboard.{read,write}`.
+pub trait ClipboardProvider: Send + Sync {
+    fn read_text(&self) -> std::result::Result<Option<String>, String>;
+    fn write_text(&self, text: &str) -> std::result::Result<(), String>;
+}
+
+/// Desktop clipboard provider backed by `arboard` (safe from worker threads on macOS/Win/Linux).
+#[derive(Default)]
+pub struct SystemClipboardProvider;
+
+impl ClipboardProvider for SystemClipboardProvider {
+    fn read_text(&self) -> std::result::Result<Option<String>, String> {
+        let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?;
+        match cb.get_text() {
+            Ok(text) => Ok(Some(text)),
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            Err(e) => Err(format!("clipboard read failed: {e}")),
+        }
+    }
+
+    fn write_text(&self, text: &str) -> std::result::Result<(), String> {
+        let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?;
+        cb.set_text(text.to_owned())
+            .map_err(|e| format!("clipboard write failed: {e}"))
+    }
+}
+
+/// Pure in-memory clipboard provider for headless CI tests and `DryRun` verification.
+#[derive(Default)]
+pub struct MemoryClipboardProvider {
+    text: Mutex<Option<String>>,
+}
+
+impl MemoryClipboardProvider {
+    pub fn new(initial: Option<String>) -> Self {
+        Self {
+            text: Mutex::new(initial),
+        }
+    }
+}
+
+impl ClipboardProvider for MemoryClipboardProvider {
+    fn read_text(&self) -> std::result::Result<Option<String>, String> {
+        Ok(self
+            .text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone())
+    }
+
+    fn write_text(&self, text: &str) -> std::result::Result<(), String> {
+        *self.text.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_owned());
+        Ok(())
+    }
+}
+
+/// Which plugin hook is currently executing on a QuickJS worker thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HookKind {
+    #[default]
+    Load,
+    Request,
+    Response,
+    Render,
+    Event,
+    Action,
+    Task,
+}
 
 /// Which persistence scope a `PluginStateStore` operation targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,11 +167,11 @@ struct PluginStateBucket {
 }
 
 type SandboxBundleOverlay = HashMap<(String, PathBuf), Vec<u8>>;
+type DryRunFileOverlay = HashMap<PathBuf, Option<Vec<u8>>>;
 
-/// Thread-safe per-plugin KV + structured records store shared across all QuickJS workers and
-/// proxy hooks, backed by write-through SQLite WAL databases for both workspace (`data.db`) and
-/// global (`global-data.db`) scopes.
-#[derive(Clone, Default)]
+/// Thread-safe per-plugin KV, structured records, and live host services handle shared across
+/// all QuickJS workers, proxy hooks, and background task workers.
+#[derive(Clone)]
 pub struct PluginStateStore {
     workspace_buckets: Arc<RwLock<HashMap<String, PluginStateBucket>>>,
     global_buckets: Arc<RwLock<HashMap<String, PluginStateBucket>>>,
@@ -80,11 +182,135 @@ pub struct PluginStateStore {
     /// When `Some`, `fs.bundle.write*` writes into this in-memory overlay instead of disk
     /// (used by isolated `check_plugin` sandbox dry-runs).
     sandbox_bundle_overlay: Arc<RwLock<Option<SandboxBundleOverlay>>>,
+    mode: Arc<RwLock<PluginHostMode>>,
+    history_store: Arc<RwLock<Option<Arc<HistoryStore>>>>,
+    workspace_root: Arc<RwLock<Option<PathBuf>>>,
+    proxy_addr: Arc<RwLock<Option<String>>>,
+    host_event_sink: Arc<RwLock<Option<HostEventSink>>>,
+    clipboard: Arc<RwLock<Arc<dyn ClipboardProvider>>>,
+    dry_run_file_overlay: Arc<RwLock<DryRunFileOverlay>>,
+}
+
+impl Default for PluginStateStore {
+    fn default() -> Self {
+        Self {
+            workspace_buckets: Arc::new(RwLock::new(HashMap::new())),
+            global_buckets: Arc::new(RwLock::new(HashMap::new())),
+            workspace_db: Arc::new(RwLock::new(None)),
+            global_db: Arc::new(RwLock::new(None)),
+            on_change: Arc::new(RwLock::new(None)),
+            bundle_roots: Arc::new(RwLock::new(HashMap::new())),
+            sandbox_bundle_overlay: Arc::new(RwLock::new(None)),
+            mode: Arc::new(RwLock::new(PluginHostMode::Live)),
+            history_store: Arc::new(RwLock::new(None)),
+            workspace_root: Arc::new(RwLock::new(None)),
+            proxy_addr: Arc::new(RwLock::new(None)),
+            host_event_sink: Arc::new(RwLock::new(None)),
+            clipboard: Arc::new(RwLock::new(Arc::new(MemoryClipboardProvider::default()))),
+            dry_run_file_overlay: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
 }
 
 impl PluginStateStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_mode(&self, mode: PluginHostMode) {
+        *self.mode.write().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    pub fn mode(&self) -> PluginHostMode {
+        *self.mode.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn is_dry_run(&self) -> bool {
+        self.mode() == PluginHostMode::DryRun
+    }
+
+    pub fn attach_history_store(&self, store: Option<Arc<HistoryStore>>) {
+        *self
+            .history_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = store;
+    }
+
+    pub fn history_store(&self) -> Option<Arc<HistoryStore>> {
+        self.history_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_workspace_root(&self, root: Option<PathBuf>) {
+        *self
+            .workspace_root
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = root;
+    }
+
+    pub fn workspace_root(&self) -> Option<PathBuf> {
+        self.workspace_root
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_proxy_addr(&self, addr: Option<String>) {
+        *self.proxy_addr.write().unwrap_or_else(|e| e.into_inner()) = addr;
+    }
+
+    pub fn proxy_addr(&self) -> Option<String> {
+        self.proxy_addr
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_host_event_sink(&self, sink: Option<HostEventSink>) {
+        *self
+            .host_event_sink
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    pub fn emit_host_event(&self, event: PluginHostEvent) {
+        let sink = self
+            .host_event_sink
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = sink {
+            cb(event);
+        }
+    }
+
+    pub fn set_clipboard_provider(&self, provider: Arc<dyn ClipboardProvider>) {
+        *self.clipboard.write().unwrap_or_else(|e| e.into_inner()) = provider;
+    }
+
+    pub fn clipboard_provider(&self) -> Arc<dyn ClipboardProvider> {
+        self.clipboard
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn dry_run_file_overlay(&self) -> &Arc<RwLock<DryRunFileOverlay>> {
+        &self.dry_run_file_overlay
+    }
+
+    pub(crate) fn bundle_root_opt(&self, plugin_id: &str) -> Option<PathBuf> {
+        self.bundle_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(plugin_id)
+            .cloned()
+    }
+
+    pub(crate) fn notify_plugin_changed(&self, plugin_id: &str) {
+        self.bump_revision_and_notify(plugin_id);
     }
 
     pub fn set_change_sink(&self, sink: Option<StateChangeSink>) {
@@ -249,7 +475,8 @@ impl PluginStateStore {
                 .saturating_add(serialized_len);
             if next_total > MAX_PLUGIN_STATE_BYTES {
                 return Err(format!(
-                    "{scope_label} exceeded 2 MiB limit for plugin {plugin_id:?}"
+                    "{scope_label} exceeded {} MiB limit for plugin {plugin_id:?}",
+                    MAX_PLUGIN_STATE_BYTES / (1024 * 1024)
                 ));
             }
             if let Some(db) = db.as_ref() {
@@ -433,7 +660,8 @@ impl PluginStateStore {
                 .saturating_add(serialized_len);
             if next_total > MAX_PLUGIN_STATE_BYTES {
                 return Err(format!(
-                    "{scope_label} exceeded 2 MiB limit for plugin {plugin_id:?}"
+                    "{scope_label} exceeded {} MiB limit for plugin {plugin_id:?}",
+                    MAX_PLUGIN_STATE_BYTES / (1024 * 1024)
                 ));
             }
             if let Some(db) = db.as_ref() {
@@ -878,26 +1106,133 @@ fn resolve_bundle_path(
     Ok((full, clean_rel))
 }
 
-/// Shared active-plugin ID slot updated before each invocation so `fs.log.*` attributes logs
-/// to the currently executing plugin.
-#[derive(Clone, Default)]
-pub(crate) struct ActivePluginTag {
-    inner: Arc<Mutex<String>>,
+struct ActiveInvocationInner {
+    plugin_id: String,
+    hook_kind: HookKind,
+    deadline: Option<Instant>,
+    cancel: Arc<AtomicBool>,
 }
 
-impl ActivePluginTag {
-    pub(crate) fn set(&self, plugin_id: &str) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.clear();
-            guard.push_str(plugin_id);
+/// Shared per-worker active invocation context updated before each hook or task run so native
+/// APIs know the active plugin ID, hook kind (`render()` purity guard), remaining deadline, and
+/// cooperative cancellation token.
+#[derive(Clone)]
+pub(crate) struct ActiveInvocationContext {
+    inner: Arc<Mutex<ActiveInvocationInner>>,
+}
+
+/// Backward-compatible alias for `ActiveInvocationContext`.
+pub(crate) type ActivePluginTag = ActiveInvocationContext;
+
+impl Default for ActiveInvocationContext {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ActiveInvocationInner {
+                plugin_id: String::new(),
+                hook_kind: HookKind::Load,
+                deadline: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+            })),
         }
+    }
+}
+
+impl ActiveInvocationContext {
+    pub(crate) fn set(&self, plugin_id: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.plugin_id.clear();
+        guard.plugin_id.push_str(plugin_id);
+    }
+
+    pub(crate) fn begin(
+        &self,
+        plugin_id: &str,
+        hook_kind: HookKind,
+        timeout_ms: u64,
+        cancel: Option<Arc<AtomicBool>>,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.plugin_id.clear();
+        guard.plugin_id.push_str(plugin_id);
+        guard.hook_kind = hook_kind;
+        guard.deadline = Some(Instant::now() + Duration::from_millis(timeout_ms));
+        guard.cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    }
+
+    pub(crate) fn set_hook_phase(&self, hook_kind: HookKind, timeout_ms: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.hook_kind = hook_kind;
+        guard.deadline = Some(Instant::now() + Duration::from_millis(timeout_ms));
+    }
+
+    pub(crate) fn end(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.deadline = None;
+        guard.hook_kind = HookKind::Load;
+        guard.cancel = Arc::new(AtomicBool::new(false));
     }
 
     pub(crate) fn get(&self) -> String {
         self.inner
             .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|e| e.into_inner().clone())
+            .unwrap_or_else(|e| e.into_inner())
+            .plugin_id
+            .clone()
+    }
+
+    pub(crate) fn hook_kind(&self) -> HookKind {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hook_kind
+    }
+
+    pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(
+            &self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel,
+        )
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel
+            .load(Ordering::Acquire)
+    }
+
+    pub(crate) fn ensure_not_render(&self, api: &str) -> std::result::Result<(), String> {
+        if self.hook_kind() == HookKind::Render {
+            return Err(format!(
+                "{api} cannot be called inside render(); use onEvent() or fs.task.spawn()"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Clamps `requested_ms` against the active hook's remaining deadline and checks cancellation.
+    pub(crate) fn remaining_timeout(&self, requested_ms: u64) -> std::result::Result<Duration, String> {
+        let (deadline, cancel) = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.deadline, Arc::clone(&guard.cancel))
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err("operation cancelled".to_owned());
+        }
+        let requested = Duration::from_millis(requested_ms.max(1));
+        if let Some(dl) = deadline {
+            let now = Instant::now();
+            if now >= dl {
+                return Err("hook deadline exceeded".to_owned());
+            }
+            Ok(requested.min(dl.saturating_duration_since(now)))
+        } else {
+            Ok(requested)
+        }
     }
 }
 
@@ -924,11 +1259,11 @@ pub(crate) fn value_to_bytes<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<Vec
     ))
 }
 
-fn bytes_to_js<'js>(ctx: &Ctx<'js>, bytes: &[u8]) -> Result<Value<'js>> {
+pub(crate) fn bytes_to_js<'js>(ctx: &Ctx<'js>, bytes: &[u8]) -> Result<Value<'js>> {
     Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes)?.into_value())
 }
 
-fn throw_err<'js>(ctx: &Ctx<'js>, msg: impl AsRef<str>) -> Error {
+pub(crate) fn throw_err<'js>(ctx: &Ctx<'js>, msg: impl AsRef<str>) -> Error {
     Exception::throw_message(ctx, msg.as_ref())
 }
 
@@ -2392,5 +2727,29 @@ mod tests {
         });
 
         assert_eq!(logs.lock().expect("lock").as_slice(), &["crypto-test:all-ok"]);
+    }
+
+    #[test]
+    fn active_invocation_context_clamps_timeout_and_blocks_render_side_effects() {
+        let inv = ActiveInvocationContext::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        inv.begin("p1", HookKind::Render, 120, Some(Arc::clone(&cancel)));
+        assert_eq!(inv.get(), "p1");
+        assert_eq!(inv.hook_kind(), HookKind::Render);
+        assert!(
+            inv.ensure_not_render("fs.http.get")
+                .expect_err("render must block fs.http.get")
+                .contains("cannot be called inside render()")
+        );
+        let rem = inv.remaining_timeout(10_000).expect("clamped timeout");
+        assert!(rem <= Duration::from_millis(120));
+
+        inv.set_hook_phase(HookKind::Event, 5_000);
+        assert!(inv.ensure_not_render("fs.http.get").is_ok());
+
+        cancel.store(true, Ordering::Release);
+        assert!(inv.is_cancelled());
+        assert!(inv.remaining_timeout(1000).is_err());
+        inv.end();
     }
 }

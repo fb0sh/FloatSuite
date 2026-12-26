@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::host_api::{PluginStateStore, StateChangeSink};
+use crate::host_api::{
+    ClipboardProvider, HostEventSink, PluginStateStore, StateChangeSink,
+};
 use crate::pool::QuickJsWorkerPool;
 use crate::runtime::{CompiledPlugin, LogSink, PluginError, PluginRuntime};
 use crate::scope::ScopeMatcher;
@@ -139,6 +141,31 @@ impl PluginManager {
     /// Installs a callback notified whenever any plugin mutates `fs.state`, `fs.global`, or `fs.records`.
     pub fn set_state_change_sink(&self, sink: Option<StateChangeSink>) {
         self.state_store.set_change_sink(sink);
+    }
+
+    /// Attaches (or detaches) the current workspace `HistoryStore` so plugins can query/tag history.
+    pub fn set_history_store(&self, store: Option<Arc<floatsuite_core::storage::HistoryStore>>) {
+        self.state_store.attach_history_store(store);
+    }
+
+    /// Sets (or clears) the current workspace root directory for `fs.file` / `fs.env` / `fs.exec`.
+    pub fn set_workspace_root(&self, root: Option<PathBuf>) {
+        self.state_store.set_workspace_root(root);
+    }
+
+    /// Sets (or clears) the active local proxy listen address (e.g. `"http://127.0.0.1:8080"`).
+    pub fn set_proxy_addr(&self, addr: Option<String>) {
+        self.state_store.set_proxy_addr(addr);
+    }
+
+    /// Installs a callback invoked when any plugin triggers live host actions (`fs.notify`, etc.).
+    pub fn set_host_event_sink(&self, sink: Option<HostEventSink>) {
+        self.state_store.set_host_event_sink(sink);
+    }
+
+    /// Installs the clipboard backend powering synchronous `fs.clipboard.{read,write}`.
+    pub fn set_clipboard_provider(&self, provider: Arc<dyn ClipboardProvider>) {
+        self.state_store.set_clipboard_provider(provider);
     }
 
     /// Clears `fs.state` for one plugin.

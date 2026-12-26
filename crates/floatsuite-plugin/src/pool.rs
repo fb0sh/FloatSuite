@@ -57,43 +57,62 @@ enum WorkItem {
 }
 
 /// Multi-threaded QuickJS-NG pool implementing [`PluginRuntime`].
+///
+/// Isolates workloads across two lanes so 30s interactive `onEvent`/`onAction` calls can never
+/// starve 200ms proxy hot-path (`onRequest`/`onResponse`) or 500ms `render(ctx)` calls:
+/// - **Fast lane**: `2..=6` worker threads serving `Request`, `Response`, and `Render`.
+/// - **Interactive lane**: `2` dedicated worker threads serving `Action` and `Event`.
 pub struct QuickJsWorkerPool {
-    tx: Option<Sender<WorkItem>>,
+    fast_tx: Option<Sender<WorkItem>>,
+    interactive_tx: Option<Sender<WorkItem>>,
     workers: Vec<JoinHandle<()>>,
     log_sink: LogSink,
     state_store: PluginStateStore,
 }
 
 impl QuickJsWorkerPool {
-    /// Spawns `worker_count` background threads (defaulting to `available_parallelism().clamp(2, 8)`),
-    /// each owning an isolated thread-local QuickJS `Runtime` + `Context`.
+    /// Spawns isolated Fast-lane and Interactive-lane QuickJS worker threads, each owning its
+    /// own thread-local QuickJS `Runtime` + `Context`.
     pub fn new(
         worker_count: Option<usize>,
         log_sink: LogSink,
         state_store: PluginStateStore,
     ) -> Self {
-        let count = worker_count
+        let fast_count = worker_count
             .unwrap_or_else(|| {
                 thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(2)
-                    .clamp(2, 8)
+                    .clamp(2, 6)
             })
             .max(1);
-        let (tx, rx) = unbounded::<WorkItem>();
-        let mut workers = Vec::with_capacity(count);
-        for idx in 0..count {
-            let rx_clone = rx.clone();
+        let interactive_count = 2usize;
+        let (fast_tx, fast_rx) = unbounded::<WorkItem>();
+        let (interactive_tx, interactive_rx) = unbounded::<WorkItem>();
+        let mut workers = Vec::with_capacity(fast_count + interactive_count);
+        for idx in 0..fast_count {
+            let rx_clone = fast_rx.clone();
             let sink_clone = Arc::clone(&log_sink);
             let state_clone = state_store.clone();
             let handle = thread::Builder::new()
-                .name(format!("floatsuite-qjs-{idx}"))
+                .name(format!("floatsuite-qjs-fast-{idx}"))
                 .spawn(move || worker_loop(rx_clone, sink_clone, state_clone))
-                .expect("failed to spawn QuickJS worker thread");
+                .expect("failed to spawn QuickJS fast worker thread");
+            workers.push(handle);
+        }
+        for idx in 0..interactive_count {
+            let rx_clone = interactive_rx.clone();
+            let sink_clone = Arc::clone(&log_sink);
+            let state_clone = state_store.clone();
+            let handle = thread::Builder::new()
+                .name(format!("floatsuite-qjs-ui-{idx}"))
+                .spawn(move || worker_loop(rx_clone, sink_clone, state_clone))
+                .expect("failed to spawn QuickJS interactive worker thread");
             workers.push(handle);
         }
         Self {
-            tx: Some(tx),
+            fast_tx: Some(fast_tx),
+            interactive_tx: Some(interactive_tx),
             workers,
             log_sink,
             state_store,
@@ -103,7 +122,8 @@ impl QuickJsWorkerPool {
 
 impl Drop for QuickJsWorkerPool {
     fn drop(&mut self) {
-        self.tx.take();
+        self.fast_tx.take();
+        self.interactive_tx.take();
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
@@ -132,7 +152,7 @@ impl PluginRuntime for QuickJsWorkerPool {
         plugin: &CompiledPlugin,
         input: &RequestHookInput,
     ) -> Result<RequestPatch, PluginError> {
-        let Some(tx) = &self.tx else {
+        let Some(tx) = &self.fast_tx else {
             return Err(PluginError::Runtime("plugin pool shut down".to_string()));
         };
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
@@ -154,7 +174,7 @@ impl PluginRuntime for QuickJsWorkerPool {
         plugin: &CompiledPlugin,
         input: &ResponseHookInput,
     ) -> Result<ResponsePatch, PluginError> {
-        let Some(tx) = &self.tx else {
+        let Some(tx) = &self.fast_tx else {
             return Err(PluginError::Runtime("plugin pool shut down".to_string()));
         };
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
@@ -177,7 +197,7 @@ impl PluginRuntime for QuickJsWorkerPool {
         action_id: &str,
         ctx: &ActionContext,
     ) -> Result<ActionEffects, PluginError> {
-        let Some(tx) = &self.tx else {
+        let Some(tx) = &self.interactive_tx else {
             return Err(PluginError::Runtime("plugin pool shut down".to_string()));
         };
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
@@ -202,7 +222,7 @@ impl PluginRuntime for QuickJsWorkerPool {
         logs: &[PluginLogEntry],
         ctx: &PluginUiContext,
     ) -> Result<PluginUiPage, PluginError> {
-        let Some(tx) = &self.tx else {
+        let Some(tx) = &self.fast_tx else {
             return Err(PluginError::Runtime("plugin pool shut down".to_string()));
         };
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
@@ -230,7 +250,7 @@ impl PluginRuntime for QuickJsWorkerPool {
         payload: &serde_json::Value,
         ctx: &PluginUiContext,
     ) -> Result<PluginEventOutcome, PluginError> {
-        let Some(tx) = &self.tx else {
+        let Some(tx) = &self.interactive_tx else {
             return Err(PluginError::Runtime("plugin pool shut down".to_string()));
         };
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
@@ -397,6 +417,90 @@ fn reply_error(item: WorkItem, err: PluginError) {
         }
         WorkItem::Event { reply, .. } => {
             let _ = reply.send(Err(err));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use crate::types::{ActionTarget, PluginOrigin, RequestHookMeta};
+
+    #[test]
+    fn interactive_lane_does_not_starve_fast_proxy_and_render_lane() {
+        let sink: LogSink = Arc::new(|_, _, _| {});
+        let store = PluginStateStore::new();
+        let pool = Arc::new(QuickJsWorkerPool::new(Some(1), sink, store));
+        let src = r#"
+            export const manifest = { id: "lane-test", name: "Lane", scopes: ["*"] };
+            export function onRequest(req) { return { headers: { "X-Fast": "1" } }; }
+            export function onAction(id, ctx) {
+                const start = Date.now();
+                while (Date.now() - start < 220) {}
+                return { notify: "done" };
+            }
+        "#;
+        let compiled = pool
+            .inspect_plugin(PathBuf::from("lane.plugin/index.js"), PluginOrigin::Workspace, src.to_string())
+            .expect("compile");
+
+        // Occupy both interactive lane threads with 220ms busy onAction calls.
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let p = Arc::clone(&pool);
+            let c = compiled.clone();
+            handles.push(thread::spawn(move || {
+                p.invoke_action(
+                    1,
+                    &c,
+                    "slow",
+                    &ActionContext {
+                        target: ActionTarget::History,
+                        request: None,
+                        response: None,
+                        file: None,
+                        folder: None,
+                        selection: None,
+                    },
+                )
+            }));
+        }
+        thread::sleep(Duration::from_millis(25));
+
+        // Fast proxy lane must still respond immediately (< 120ms), unblocked by interactive lane.
+        let started = Instant::now();
+        let patch = pool
+            .invoke_request(
+                1,
+                &compiled,
+                &RequestHookInput {
+                    meta: RequestHookMeta {
+                        scheme: "http".to_string(),
+                        host: "example.com".to_string(),
+                        port: 80,
+                        method: "GET".to_string(),
+                        path: "/".to_string(),
+                        query: String::new(),
+                        content_type: None,
+                        body_len: 0,
+                    },
+                    headers: vec![("Host".to_string(), "example.com".to_string())],
+                    body: Arc::from(&[][..]),
+                },
+            )
+            .expect("fast lane request");
+        assert!(
+            started.elapsed() < Duration::from_millis(120),
+            "fast lane was starved by interactive lane: {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(patch, RequestPatch::Modify(_)));
+
+        for h in handles {
+            assert!(h.join().expect("join").is_ok());
         }
     }
 }
