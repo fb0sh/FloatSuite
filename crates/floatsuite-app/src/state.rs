@@ -2557,6 +2557,47 @@ impl FloatSuiteApp {
         }
     }
 
+    /// Reorders a pinned sidebar item (`src`) before or after `target` and persists the new order.
+    pub fn reorder_sidebar_pin(&mut self, src: &Path, target: &Path, after: bool) {
+        if src == target {
+            return;
+        }
+        let Some(from_idx) = self.tree_pinned.iter().position(|i| i.path == src) else {
+            return;
+        };
+        let Some(target_idx) = self.tree_pinned.iter().position(|i| i.path == target) else {
+            return;
+        };
+        let item = self.tree_pinned.remove(from_idx);
+        let adj_target = if from_idx < target_idx {
+            target_idx - 1
+        } else {
+            target_idx
+        };
+        let insert_at = if after { adj_target + 1 } else { adj_target }.min(self.tree_pinned.len());
+        self.tree_pinned.insert(insert_at, item);
+        self.persist_sidebar_pins();
+    }
+
+    /// Moves a pinned sidebar item up (`delta < 0`) or down (`delta > 0`) by `delta` slots and
+    /// persists the updated order.
+    pub fn move_sidebar_pin_by(&mut self, path: &Path, delta: isize) {
+        let len = self.tree_pinned.len();
+        if len < 2 || delta == 0 {
+            return;
+        }
+        let Some(idx) = self.tree_pinned.iter().position(|i| i.path == path) else {
+            return;
+        };
+        let next = (idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+        if next == idx {
+            return;
+        }
+        let item = self.tree_pinned.remove(idx);
+        self.tree_pinned.insert(next, item);
+        self.persist_sidebar_pins();
+    }
+
     /// Reveals and expands a pinned directory inside the sidebar file tree.
     pub fn reveal_pinned_dir(&mut self, dir: PathBuf) {
         let mut cur = Some(dir.as_path());

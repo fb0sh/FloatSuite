@@ -7790,6 +7790,90 @@ Rust 桌面 GUI 项目，采用 `cpui`（`0.4.3`）构建 Winc 风格轻量级 H
     );
 }
 
+#[test]
+fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+
+    let pinned_names = |app: &FloatSuiteApp| -> Vec<String> {
+        app.tree_pinned
+            .iter()
+            .filter_map(|i| i.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect()
+    };
+    let top_pinned_rect = |h: &Harness<FloatSuiteApp>, name: &str| {
+        h.all(Role::TreeItem)
+            .into_iter()
+            .filter(|el| el.name() == Some(name))
+            .min_by(|a, b| a.rect().y.total_cmp(&b.rect().y))
+            .expect("pinned tree item")
+            .rect()
+    };
+
+    // Default order: [history.flow, stream.proxy, data.db]
+    assert_eq!(
+        pinned_names(&h.app),
+        vec!["history.flow", "stream.proxy", "data.db"]
+    );
+
+    // 1) Drag `data.db` onto the upper half of `history.flow` -> moves `data.db` to index 0.
+    let db_rect = top_pinned_rect(&h, "data.db");
+    let hist_rect = top_pinned_rect(&h, "history.flow");
+    h.drag_at(
+        (db_rect.x + db_rect.w * 0.5, db_rect.y + db_rect.h * 0.5),
+        (hist_rect.x + hist_rect.w * 0.5, hist_rect.y + hist_rect.h * 0.2),
+    );
+    h.frame();
+    assert_eq!(
+        pinned_names(&h.app),
+        vec!["data.db", "history.flow", "stream.proxy"]
+    );
+
+    // 2) Drag `data.db` onto the lower half of `stream.proxy` -> moves `data.db` to the end.
+    let db_rect2 = top_pinned_rect(&h, "data.db");
+    let proxy_rect = top_pinned_rect(&h, "stream.proxy");
+    h.drag_at(
+        (db_rect2.x + db_rect2.w * 0.5, db_rect2.y + db_rect2.h * 0.5),
+        (
+            proxy_rect.x + proxy_rect.w * 0.5,
+            proxy_rect.y + proxy_rect.h * 0.85,
+        ),
+    );
+    h.frame();
+    assert_eq!(
+        pinned_names(&h.app),
+        vec!["history.flow", "stream.proxy", "data.db"]
+    );
+
+    // 3) Right-click `history.flow` -> "下移", then right-click `history.flow` -> "上移".
+    let hist_rect2 = top_pinned_rect(&h, "history.flow");
+    h.secondary_click_at((
+        hist_rect2.x + hist_rect2.w * 0.5,
+        hist_rect2.y + hist_rect2.h * 0.5,
+    ));
+    h.frame();
+    h.click(Role::MenuItem, "下移");
+    h.frame();
+    assert_eq!(
+        pinned_names(&h.app),
+        vec!["stream.proxy", "history.flow", "data.db"]
+    );
+
+    // Order is persisted to disk (`sidebar-pins.json`) and survives workspace reload.
+    let ws_root = dir.path().to_path_buf();
+    h.app.open_workspace(ws_root).expect("reopen workspace");
+    h.frame();
+    assert_eq!(
+        pinned_names(&h.app),
+        vec!["stream.proxy", "history.flow", "data.db"]
+    );
+}
+
+
 
 
 

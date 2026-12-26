@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use cpui::{Color, FileDialog, IconName, Key, Sizing, Ui};
+use cpui::{Color, FileDialog, IconName, Key, Place, Sizing, Ui};
 use floatsuite_core::workspace::FileTreeNode;
 use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
@@ -24,6 +24,12 @@ use crate::views::{
 /// Drag-and-drop payload representing one or more workspace files/directories dragged from the sidebar.
 #[derive(Debug, Clone)]
 pub struct DraggedTreePaths(pub Vec<PathBuf>);
+
+/// Drag-and-drop payload representing a top-level pinned item being manually reordered inside
+/// the pinned section (distinct from [`DraggedTreePaths`] so built-in files like `history.flow`
+/// can be reordered freely without triggering filesystem moves).
+#[derive(Debug, Clone)]
+pub struct DraggedPinnedItem(pub PathBuf);
 
 enum SidebarAction {
     Collapse,
@@ -46,6 +52,15 @@ enum SidebarAction {
     ExportCa(CaExportFormat),
     OpenPath(PathBuf),
     TogglePin(PathBuf),
+    ReorderPin {
+        src: PathBuf,
+        target: PathBuf,
+        after: bool,
+    },
+    MovePinBy {
+        path: PathBuf,
+        delta: isize,
+    },
     TogglePinnedDir(PathBuf),
     RestoreDirExpanded(PathBuf, bool),
     RestorePinnedDirExpanded(PathBuf, bool),
@@ -111,8 +126,8 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let mut inline_cancel = false;
     let has_clipboard = app.file_clipboard.is_some();
     let selected_snapshot = app.tree_selection.clone();
-    let pinned_snapshot: BTreeSet<PathBuf> =
-        app.tree_pinned.iter().map(|i| i.path.clone()).collect();
+    let pinned_order: Vec<PathBuf> = app.tree_pinned.iter().map(|i| i.path.clone()).collect();
+    let pinned_snapshot: BTreeSet<PathBuf> = pinned_order.iter().cloned().collect();
     let linked_global_bundles: BTreeSet<PathBuf> = app
         .plugins
         .global_catalog
@@ -122,6 +137,42 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         .collect();
     let file_plugin_actions = app.plugin_actions_for_target(ActionTarget::File);
     let folder_plugin_actions = app.plugin_actions_for_target(ActionTarget::Folder);
+
+    // Floating drag preview pill following cursor while reordering a pinned item.
+    if let Some(DraggedPinnedItem(pinned_path)) = ui.drag_payload::<DraggedPinnedItem>().cloned() {
+        let label = path_name_cow(&pinned_path).into_owned();
+        let icon = if pinned_path.is_dir() {
+            if pinned_path == global_root {
+                IconName::Globe
+            } else if let Some(kind) = resolve_renderable_dir(
+                &pinned_path,
+                ws_plugins_dir.as_deref(),
+                Some(global_config_dir.as_path()),
+                Some(global_plugins_dir.as_path()),
+            ) {
+                renderable_dir_icon(kind)
+            } else {
+                IconName::Folder
+            }
+        } else {
+            icon_for_file(&pinned_path, ws_history_db.as_deref())
+        };
+        ui.drag_preview(|ui| {
+            ui.row()
+                .px(8)
+                .py(4)
+                .gap(5)
+                .items_center()
+                .rounded(6)
+                .bg(t.background)
+                .border(1.0, t.accent)
+                .shadow_sm()
+                .children(|ui| {
+                    ui.icon(icon).size(13).text_color(t.accent);
+                    ui.text(format_args!("{label}")).text_sm();
+                });
+        });
+    }
 
     // Floating drag preview pill following cursor while dragging one or more sidebar entries.
     if let Some(DraggedTreePaths(dragged)) = ui.drag_payload::<DraggedTreePaths>().cloned()
@@ -463,6 +514,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 selected_paths: &selected_snapshot,
                 expanded_paths: &expanded_snapshot,
                 pinned_paths: &pinned_snapshot,
+                pinned_order: &pinned_order,
                 linked_global_bundles: &linked_global_bundles,
                 file_plugin_actions: &file_plugin_actions,
                 folder_plugin_actions: &folder_plugin_actions,
@@ -532,6 +584,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                         tree,
                                                         &pinned_nodes,
                                                         &pinned_ctx,
+                                                        0,
                                                         &mut action,
                                                     );
                                                 });
@@ -547,6 +600,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                     tree,
                                                     &pinned_nodes,
                                                     &pinned_ctx,
+                                                    0,
                                                     &mut action,
                                                 );
                                             });
@@ -598,6 +652,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                     tree,
                                                     global_nodes,
                                                     &ctx,
+                                                    0,
                                                     &mut action,
                                                 );
                                             });
@@ -626,7 +681,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         .selection(&mut app.tree_selection)
                                         .expanded(&mut app.tree_expanded)
                                         .children(|tree| {
-                                            render_tree_nodes(tree, fs_nodes, &ctx, &mut action);
+                                            render_tree_nodes(tree, fs_nodes, &ctx, 0, &mut action);
                                         });
                                 });
                             }
@@ -641,7 +696,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         .selection(&mut app.tree_selection)
                                         .expanded(&mut app.tree_expanded)
                                         .children(|tree| {
-                                            render_tree_nodes(tree, nodes, &ctx, &mut action);
+                                            render_tree_nodes(tree, nodes, &ctx, 0, &mut action);
                                         });
                                 });
                             }
@@ -765,6 +820,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                             tree,
                                                             global_nodes,
                                                             &ctx,
+                                                            0,
                                                             &mut action,
                                                         );
                                                     });
@@ -781,6 +837,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                         tree,
                                                         global_nodes,
                                                         &ctx,
+                                                        0,
                                                         &mut action,
                                                     );
                                                 });
@@ -1058,6 +1115,12 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             }
             SidebarAction::OpenPath(path) => app.open_path(path),
             SidebarAction::TogglePin(path) => app.toggle_sidebar_pin(path),
+            SidebarAction::ReorderPin { src, target, after } => {
+                app.reorder_sidebar_pin(&src, &target, after);
+            }
+            SidebarAction::MovePinBy { path, delta } => {
+                app.move_sidebar_pin_by(&path, delta);
+            }
             SidebarAction::TogglePinnedDir(dir) => {
                 if !app.pinned_tree_expanded.remove(&dir) {
                     app.pinned_tree_expanded.insert(dir);
@@ -1354,6 +1417,7 @@ struct TreeRenderCtx<'a> {
     selected_paths: &'a BTreeSet<PathBuf>,
     expanded_paths: &'a BTreeSet<PathBuf>,
     pinned_paths: &'a BTreeSet<PathBuf>,
+    pinned_order: &'a [PathBuf],
     linked_global_bundles: &'a BTreeSet<PathBuf>,
     file_plugin_actions: &'a [ResolvedPluginMenuAction],
     folder_plugin_actions: &'a [ResolvedPluginMenuAction],
@@ -1407,12 +1471,58 @@ impl TreeRenderCtx<'_> {
     }
 }
 
+fn handle_pinned_reorder_dnd(
+    ui: &mut Ui<'_>,
+    resp: &cpui::Response,
+    path: &Path,
+    action: &mut Option<SidebarAction>,
+) {
+    let drag_path = path.to_path_buf();
+    ui.drag_source(resp, move || DraggedPinnedItem(drag_path));
+    let (after, hovering_other, dropped) = {
+        let mut pin_drop = ui.drop_target::<DraggedPinnedItem>(resp);
+        let after = pin_drop
+            .pointer_relative()
+            .is_some_and(|(_, ry)| ry >= 0.5);
+        let hovering_other = pin_drop
+            .payload()
+            .is_some_and(|DraggedPinnedItem(src)| src.as_path() != path);
+        let dropped = pin_drop.drop();
+        (after, hovering_other, dropped)
+    };
+    if let Some(DraggedPinnedItem(src)) = dropped
+        && src.as_path() != path
+    {
+        *action = Some(SidebarAction::ReorderPin {
+            src,
+            target: path.to_path_buf(),
+            after,
+        });
+    } else if hovering_other {
+        let rect = resp.rect();
+        let line_y = if after {
+            rect.y + rect.h - 2.0
+        } else {
+            rect.y
+        };
+        let accent = ui.theme().accent;
+        ui.overlay(Place::At(rect.x + 6.0, line_y))
+            .w((rect.w - 12.0).max(20.0))
+            .h(2)
+            .rounded(1)
+            .bg(accent)
+            .children(|_| {});
+    }
+}
+
 fn render_tree_nodes(
     tree: &mut cpui::TreeUi<'_, '_, PathBuf>,
     nodes: &[FileTreeNode],
     ctx: &TreeRenderCtx<'_>,
+    depth: usize,
     action: &mut Option<SidebarAction>,
 ) {
+    let is_top_pinned = ctx.in_pinned_section && depth == 0;
     for node in nodes {
         let path = node.path.clone();
         let protected = ctx.is_protected(&path);
@@ -1433,7 +1543,7 @@ fn render_tree_nodes(
                 .item(path.clone(), format_args!("{}", node.name))
                 .icon(icon)
                 .children(|child_tree| {
-                    render_tree_nodes(child_tree, &node.children, ctx, action);
+                    render_tree_nodes(child_tree, &node.children, ctx, depth + 1, action);
                 });
             let ui = tree.ui();
             let mods = ui.input().shift || ui.input().command;
@@ -1487,9 +1597,13 @@ fn render_tree_nodes(
                     });
                 }
             }
-            let drag_batch = ctx.mutable_batch_for(&dir_path);
-            if !drag_batch.is_empty() {
-                ui.drag_source(&resp, || DraggedTreePaths(drag_batch));
+            if is_top_pinned {
+                handle_pinned_reorder_dnd(ui, &resp, &dir_path, action);
+            } else {
+                let drag_batch = ctx.mutable_batch_for(&dir_path);
+                if !drag_batch.is_empty() {
+                    ui.drag_source(&resp, || DraggedTreePaths(drag_batch));
+                }
             }
             let mut drop = ui.drop_target::<DraggedTreePaths>(&resp);
             if let Some(DraggedTreePaths(srcs)) = drop.drop() {
@@ -1510,6 +1624,7 @@ fn render_tree_nodes(
                 node,
                 protected,
                 renderable_kind,
+                is_top_pinned,
                 ctx,
                 action,
             );
@@ -1530,21 +1645,27 @@ fn render_tree_nodes(
             } else if (resp.clicked() && !mods) || resp.submitted() {
                 *action = Some(SidebarAction::OpenPath(path.clone()));
             }
-            let drag_batch = ctx.mutable_batch_for(&path);
-            if !drag_batch.is_empty() {
-                ui.drag_source(&resp, || DraggedTreePaths(drag_batch));
+            if is_top_pinned {
+                handle_pinned_reorder_dnd(ui, &resp, &path, action);
+            } else {
+                let drag_batch = ctx.mutable_batch_for(&path);
+                if !drag_batch.is_empty() {
+                    ui.drag_source(&resp, || DraggedTreePaths(drag_batch));
+                }
             }
-            render_file_context_menu(ui, &resp, &path, protected, ctx, action);
+            render_file_context_menu(ui, &resp, &path, protected, is_top_pinned, ctx, action);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_dir_context_menu(
     ui: &mut Ui<'_>,
     resp: &cpui::Response,
     node: &FileTreeNode,
     protected: bool,
     renderable_kind: Option<RenderableDirKind>,
+    is_top_pinned: bool,
     ctx: &TreeRenderCtx<'_>,
     action: &mut Option<SidebarAction>,
 ) {
@@ -1640,6 +1761,33 @@ fn render_dir_context_menu(
                 .clicked()
             {
                 *action = Some(SidebarAction::TogglePin(dir_buf.clone()));
+            }
+            if is_top_pinned
+                && ctx.pinned_order.len() > 1
+                && let Some(pin_idx) = ctx.pinned_order.iter().position(|p| p == dir_path)
+            {
+                if ui
+                    .menu_item("上移")
+                    .icon(IconName::ArrowUp)
+                    .disabled(pin_idx == 0)
+                    .clicked()
+                {
+                    *action = Some(SidebarAction::MovePinBy {
+                        path: dir_buf.clone(),
+                        delta: -1,
+                    });
+                }
+                if ui
+                    .menu_item("下移")
+                    .icon(IconName::ArrowDown)
+                    .disabled(pin_idx + 1 >= ctx.pinned_order.len())
+                    .clicked()
+                {
+                    *action = Some(SidebarAction::MovePinBy {
+                        path: dir_buf.clone(),
+                        delta: 1,
+                    });
+                }
             }
         }
 
@@ -1740,6 +1888,7 @@ fn render_file_context_menu(
     resp: &cpui::Response,
     file_path: &Path,
     protected: bool,
+    is_top_pinned: bool,
     ctx: &TreeRenderCtx<'_>,
     action: &mut Option<SidebarAction>,
 ) {
@@ -1769,6 +1918,33 @@ fn render_file_context_menu(
                 .clicked()
             {
                 *action = Some(SidebarAction::TogglePin(file_buf.clone()));
+            }
+            if is_top_pinned
+                && ctx.pinned_order.len() > 1
+                && let Some(pin_idx) = ctx.pinned_order.iter().position(|p| p == file_path)
+            {
+                if ui
+                    .menu_item("上移")
+                    .icon(IconName::ArrowUp)
+                    .disabled(pin_idx == 0)
+                    .clicked()
+                {
+                    *action = Some(SidebarAction::MovePinBy {
+                        path: file_buf.clone(),
+                        delta: -1,
+                    });
+                }
+                if ui
+                    .menu_item("下移")
+                    .icon(IconName::ArrowDown)
+                    .disabled(pin_idx + 1 >= ctx.pinned_order.len())
+                    .clicked()
+                {
+                    *action = Some(SidebarAction::MovePinBy {
+                        path: file_buf.clone(),
+                        delta: 1,
+                    });
+                }
             }
         }
         if let Some(parent) = parent_dir.as_ref() {
