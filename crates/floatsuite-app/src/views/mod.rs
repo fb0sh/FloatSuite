@@ -253,6 +253,9 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     if let Some(plugin_clip) = app.plugins.pending_clipboard_text.take() {
         app.clipboard.write_text(ui, &plugin_clip);
     }
+    while let Some((msg, tone)) = app.pending_toasts.pop_front() {
+        ui.toast(msg).tone(tone);
+    }
     let window_focused = ui.window_focused();
     if window_focused && !app.plugins.was_window_focused {
         app.check_plugin_mtime_on_focus();

@@ -1,6 +1,6 @@
 //! Application state, tab management, workspace operations, and `cpui::App` impl.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,12 +25,12 @@ use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistorySummary};
 use floatsuite_core::workspace::{FileTreeNode, RecentWorkspaces, Workspace};
 use floatsuite_plugin::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionRequestData,
-    ActionResponseData, ActionTarget, BUILTIN_TEMPLATES, NewRepeaterSpec, OpenDatabaseSpec,
-    OpenHistorySpec, OpenPluginSpec, PluginInfo, PluginLogEntry, PluginStatus, PluginUiContext,
-    PluginUiHttpMode, PluginUiItemContext, PluginUiPage, PluginUiRequestRef,
-    ResolvedPluginMenuAction, SendToAiSpec, SendToTerminalSpec, apply_header_edit,
-    bundle_dir_for_entry, combine_path_and_query, format_request_url, is_plugin_bundle_dir,
-    resolve_plugin_bundle_entry, resolve_updated_target,
+    ActionResponseData, ActionTarget, BUILTIN_TEMPLATES, MemoryClipboardProvider, NewRepeaterSpec,
+    OpenDatabaseSpec, OpenHistorySpec, OpenPluginSpec, PluginHostEvent, PluginInfo, PluginLogEntry,
+    PluginStatus, PluginUiContext, PluginUiHttpMode, PluginUiItemContext, PluginUiPage,
+    PluginUiRequestRef, PluginUiTone, ResolvedPluginMenuAction, SendToAiSpec, SendToTerminalSpec,
+    SystemClipboardProvider, apply_header_edit, bundle_dir_for_entry, combine_path_and_query,
+    format_request_url, is_plugin_bundle_dir, resolve_plugin_bundle_entry, resolve_updated_target,
 };
 use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent};
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
@@ -1306,8 +1306,12 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 每个插件位于 `.floatsuite/plugins/<name>.plugin/` 目录内：入口文件为 `index.js`（标准 JavaScript ESM），同目录下可自由存放字典 `keys.txt`、规则 JSON、模板、子目录等内置资源并通过 `fs.bundle` 访问；保存后立即热重载，单击 `.plugin/` 目录直接打开插件渲染页，点左侧小箭头展开后点击 `index.js` 或资源文件即可在代码编辑器中直接修改。工作区插件覆盖同名全局插件。
 
 ## FloatSuite 插件契约：运行环境与 `export const manifest`
-- 内嵌 QuickJS-NG 引擎，**禁止 `import`/`require`**，无 Node/浏览器 DOM/fetch API，原生能力全部通过 `globalThis.fs` 调用。
-- 资源与超时上限：模块加载 500ms、`onRequest`/`onResponse`/`render`/`onEvent` 200ms、`onAction` 5000ms、单 VM 内存 32 MiB；超时自动熔断重建 worker，不影响代理与界面。
+- 内嵌 QuickJS-NG 引擎（本机安全调试工具定位，面向本机完全放开，无需繁琐沙箱束缚），**禁止 `import`/`require`**，原生能力全部通过 `globalThis.fs`（以及全局 `fetch()` 兼容层）调用。
+- 三池隔离与资源上限：
+  - **代理热路径 & 渲染池**：`onRequest` / `onResponse` 200ms、`render(ctx)` 500ms（`render(ctx)` 为纯视图计算，禁止在其中调用网络发包、`fs.exec`/`fs.shell`/`fs.sleep`、写文件或 `fs.notify`/`fs.repeater.open`/`fs.terminal.run` 等副作用，否则抛错）；
+  - **交互池**：`onEvent` / `onAction` 30s（按钮或右键可直接同步 `fs.http.get(...)` / `fs.exec(...)`）；
+  - **独立后台任务池**：4 线程执行 `export function onTask(name, payload, task)`，默认超时 10 分钟（上限 30 分钟），单插件最多 8 个在途任务；被 `onRequest`/`onResponse` 命中后直接一行 `fs.task.spawn(...)` 丢后台主动探测/爆破，绝不卡代理与 UI！
+  - 单 VM 内存上限 128 MiB（栈 1 MiB）；`fs.state` / `fs.global` / `fs.bundle` 上限 16 MiB；`fs.db` 查询上限 20,000 行 / 5s。
 每个插件必须 `export const manifest = { id, name, version, description, priority, scopes, methods, contentTypes, maxBodyBytes, actions }`：
 - `id`（必填，字母/数字/`-`/`_`）：插件唯一标识，同时用作 `fs.state`/`fs.records`/`fs.db.registerPluginTable` 的命名空间与表归属 ID。
 - `priority`：执行优先级，默认 `100`（越小越先执行）。
@@ -1330,7 +1334,7 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
    - `ctx = { target, request?, response?, file?: { path, relativePath, name, content, bytes }, folder?: { path, relativePath, name }, selection: string | null }`。
    - 返回 `{ notify?, copy?, replaceRepeater?: { scheme?, host?, port?, method?, path?, query?, headers?, body?, bodyBytes?, autoContentLength? }, replaceProxy?: { ... }, openRepeater?: { scheme?, host?, port?, method?, path?, query?, headers?, body?, bodyBytes?, name? }（缺省字段自动继承 ctx.request）, saveFile?: { relativePath, content?, bytes?, overwrite?, open? }（严格限工作区根目录内，禁止 .. 与 .floatsuite/） }`。
 4. `export function render(ctx)`（可选，声明式 Winc 插件页，上限 1000 节点 / 12 层深度 / 单表 200 行）：
-   - `ctx = { workspace: { name } | null, plugin: { id, name, version, description, enabled, hits, avgUs, lastError }, values, logs: [{ timestampMs, level, message }] }`，返回 `{ title?, subtitle?, layout?: "centered"|"full"（默认 centered 980px 居中；`full` 铺满整个工作台标签页，适合分栏/主从表+报文详情）, padding?, body: [Node...] }`。
+   - `ctx = { workspace: { name } | null, plugin: { id, name, version, description, enabled, hits, avgUs, lastError }, values, logs: [{ timestampMs, level, message }], tasks: [{ id, name, title, status, progress, total, message, createdAtMs, startedAtMs, finishedAtMs, error, result }] }`（可直接用 `ctx.tasks` 渲染实时进度条与取消按钮），返回 `{ title?, subtitle?, layout?: "centered"|"full"（默认 centered 980px 居中；`full` 铺满整个工作台标签页，适合分栏/主从表+报文详情）, padding?, body: [Node...] }`。
    - **布局节点**：`column`（`gap?, children`）、`row`（`gap?, justify?: "start"|"between"|"end", children`）、`grid`（`cols: 1..4, gap?, children`）、`split`（`id?, direction?: "horizontal"|"vertical", size?, min?, max?, first: [Node], second: [Node]`，可拖拽分栏！）、`tabs`（`id, active?, event?, items: [{ id, label, badge?, children }]`）、`scroll`（`height?, children`，局部滚动区）、`box`（`id?, direction?: "column"|"row", gap?, padding?, bordered?, surface?, fill?, minHeight?, maxHeight?, children, contextMenu?, context?`）、`collapse`（`id, title, subtitle?, defaultOpen?, children`）、`card`（`title?, subtitle?, children, contextMenu?, context?`）、`divider`。
    - **内容与专业组件**：`heading`（`text, level?: 1..3`）、`text`（`text, muted?, mono?, tone?`）、`badge`（`text, tone?`）、`tags`（`items: [{ text, tone? }]`）、`stat`（`label, value, hint?, tone?`）、`progress`（`value: 0..100, label?, hint?, tone?`）、`alert`（`title?, text, tone?`）、`code`（`code, lang?, title?, copyable?, contextMenu?, context?`）、`httpView`（`id?, title?, raw?, method?, path?, status?, headers?, body?, mode?: "raw"|"pretty"|"headers", maxHeight?, contextMenu?, context?`，内置 Raw/Pretty/Headers 切换的原生 HTTP 报文检视器！）、`markdown`（`content`）、`kv`（`items: [{ key, value, mono?, copyable? }]`）、`table`（`id?, columns: [{ key, title, width?, mono? }], rows: [{ id?, cells, tone?, payload?, action?: { id, label, payload?, variant? }, contextMenu?, context? }], emptyText?, selectedId?, selectEvent?, maxHeight?`；支持点击选中行触发 `onEvent(selectEvent, { id, row, payload })`；注意 `rows[].id` 须为字符串如 `String(r.id)`，`rows[].cells` 须为 `{ [colKey]: "字符串" }` 对象而非数组）、`empty`（`title, subtitle?`）。
    - **交互控件**：`button`（`id, label, variant?, payload?, disabled?`）、`input`（`id, label?, value?, placeholder?, multiline?: 行数, mono?, submitEvent?`）、`switch`（`id, label, checked?, event?`）、`select`（`id, label?, value?, options: [{ value, label }], event?`）、`segmented`（`id, value?, options: [{ value, label }], event?`）。
@@ -1341,8 +1345,34 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
 5. `export function onEvent(eventId, payload, ctx)`（可选，响应页面交互与右键菜单并自动重调 `render(ctx)`）：
    - 事件约定：`button` / `contextMenu` 触发 `eventId = id, payload = payload`；表格行点击触发 `eventId = selectEvent, payload = { id, row, payload }`；表格行 `action` 触发 `eventId = action.id, payload = action.payload`；`tabs` 切换触发 `eventId = event, payload = { id, value }`；单行 `input` 回车触发 `eventId = submitEvent, payload = { id, value }`；`switch` 触发 `eventId = event || id, payload = { id, value: boolean }`；`select`/`segmented` 触发 `eventId = event || id, payload = { id, value: string }`；所有控件值同步在 `ctx.values[id]`。
    - 返回跨模块动作对象：`{ notify?, copy?, openRepeater?, saveFile?, sendToAi?: { prompt?, context?, contextLabel?, autoSend? }, sendToTerminal?: { command, run?, newTab? }, openHistory?: { search?, method?, statusClass? }, openFile?: { relativePath }, openDatabase?: { table? }, openPlugin?: { pluginId, eventId?, payload? }, setValues?: { [id]: any } }`（`onAction` 同样支持上述全部跨模块动作，另额外支持 `replaceRepeater`/`replaceProxy`）。
+6. `export function onTask(name, payload, task)`（可选，后台异步长任务处理器，由 `fs.task.spawn(name, payload, opts?)` 派发）：
+   - `task = { id, name, title, progress(done, total, message?), isCancelled(), log(msg) }`；调用 `task.progress(...)` 自动节流刷新插件页面；返回值存入 `task.result`。推荐在 `onRequest`/`onResponse` 命中目标后用 `fs.task.spawn("probe", { host, ... }, { dedupeKey: host })` 派发主动探测/字典爆破/外部工具扫描。
 
 ## 原生 API `globalThis.fs`
+### 0. 主动网络、后台任务、本机命令/文件与工作台联动（非 `render()` 钩子均可调用）
+- **主动 HTTP/HTTPS 发包 (`fs.http` + 全局 `fetch(url, init?)`)**：
+  - `fs.http.request(opts)` 及快捷方法 `get(url, opts?)` / `post(url, body?, opts?)` / `put` / `patch` / `delete` / `head` / `options`：
+    - `opts = { url | { scheme, host, port, path, query }, method?, headers?, body?, json?, timeoutMs?: 10000, followRedirects?: false, maxRedirects?: 5, insecure?: true, sni?, connectHost?, autoContentLength?: true, recordToHistory?: false, historyTags?, proxy?: string | true, decompress?: true, maxResponseBytes? }`；
+    - 返回 `{ ok, status, statusText, httpVersion, url, headers, headersList, body, bodyBytes, rawHead, rawBytes, durationMs, redirects, error }`；
+    - `recordToHistory: true` 直接写入工作区 `history.flow`（即使代理未启动也可记录，绝不触发拦截死锁）；`proxy: true` 走本机代理时自动跳过 Intercept 与插件钩子防递归。
+  - `fs.http.raw({ scheme?, host, port?, raw, timeoutMs?, insecure?, sni?, connectHost?, autoContentLength?: false, recordToHistory?, proxy? })`：发送任意原始 HTTP/1.1 线缆报文。
+  - `fs.http.batch(requests, opts?)`：**Rust Tokio 原生高并发发包池**（单批上限 2000，并发 `concurrency: 1..=64`，`delayMs?`，`recordToHistory?`，`onResult?: (res, idx) => void`，`stopOnMatch?: true | { status?, bodyIncludes?, headerIncludes? } | ((res, idx) => boolean)`），命中即刻取消剩余在途请求，单条失败填 `res.error` 不中断整批。
+- **原生 Socket & DNS (`fs.net` / `fs.dns`)**：
+  - `fs.net.tcpSend({ host, port, data?, timeoutMs?, readTimeoutMs?, maxBytes?, readUntil? })` / `fs.net.tlsSend({ ..., sni?, insecure?: true })`（额外返回 `tlsCert: { sha256, derLen }`）→ `{ connected, data, text, bytesRead, durationMs, tlsCert? }`；
+  - `fs.net.udpSend({ host, port, data, timeoutMs?, maxBytes?, waitResponse?: true })`；
+  - `fs.net.probePort(host, port, timeoutMs?)` → `{ open, durationMs, error? }`；
+  - `fs.dns.lookup(host)` → `{ host, addresses, ipv4, ipv6, durationMs }`。
+- **后台任务 (`fs.task`) & 休眠 (`fs.sleep`)**：
+  - `fs.task.spawn(name, payload?, { title?, timeoutMs?, dedupeKey? })` → `{ id, name, title, status, ... }`（同 `dedupeKey` 在途任务自动去重）；
+  - `fs.task.list()`（`render()` 中亦可读）/ `fs.task.get(id)` / `fs.task.cancel(id)` / `fs.task.cancelAll()` / `fs.task.clearFinished()`；
+  - `fs.sleep(ms)`（可被任务取消即时唤醒）。
+- **本机命令执行、自由文件 I/O 与环境 (`fs.exec` / `fs.shell` / `fs.file` / `fs.env`)**：
+  - `fs.exec(program, args?, { cwd?, env?, stdin?, timeoutMs?, maxOutputBytes? })` / `fs.shell(command, opts?)` → `{ ok, code, stdout, stderr, stdoutBytes, durationMs, timedOut, cancelled }`（可直接调用 `nuclei`/`sqlmap`/`python3`/`java`/`nmap`/`curl` 等本机工具，超时或取消自动 kill 子进程）。
+  - `fs.file`（自由读写绝对路径、`~/` 或相对工作区路径，单文件上限 64 MiB）：`readText` / `readBytes` / `readLines` / `readJson` / `writeText` / `writeBytes` / `appendText` / `exists` / `stat` / `list` / `mkdir` / `remove(path, { recursive? })`。
+  - `fs.env`：`get(name)` / `all()` / `workspaceDir()` / `pluginDir()` / `proxyAddr()` / `os()` / `arch()`。
+- **工作区抓包历史与即时宿主动作 (`fs.history` / `fs.notify` / `fs.clipboard` / `fs.repeater` / `fs.terminal`)**：
+  - `fs.history`：`query({ search?, searchPayload?, method?, statusClass?, hideStatic?, host?, limit?, offset? })`、`get(id)`（含完整 `request`/`response` 头体与原始字节）、`count(filter?)`、`addTag(id, tag)`、`setTags(id, tags[])`、`setNote(id, note)`。
+  - `fs.notify(message, tone?)`（弹出彩色 Toast 并更新状态栏）、`fs.clipboard.read()` / `write(text)`、`fs.repeater.open(spec)`、`fs.terminal.run(command, { execute?, newTab? })`。
 ### 1. 持久化存储（工作区 `.floatsuite/data.db` 与全局 `global-data.db`）
 点击侧栏 `.floatsuite/data.db` 可在内置只读 SQLite 预览器中直接查看全部表结构、数据与格式化 JSON。所有写操作均自动刷新打开中的插件页：
 - `fs.state` / `fs.global`：持久化 KV（`fs.state` 工作区隔离、无工作区降级内存；`fs.global` 跨工作区全局共享；单插件上限 2 MiB）：
@@ -1362,15 +1392,16 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
   - `readText(rel)` → `string`；`readBytes(rel)` → `Uint8Array`；`readJson(rel)` → JS 对象；`exists(rel)` → `boolean`；`list(subDir?)` → `string[]`（目录以 `/` 结尾）。
   - `writeText(rel, text)` / `writeBytes(rel, bytes)` → 写入字节数（`check_plugin` 沙箱中自动写入内存覆盖层，不污染磁盘）。
 
-### 2. 加解密、编解码、压缩与日志
+### 2. 加解密、编解码、压缩、HTTP 工具与日志
 以下加解密/编码/压缩的输入参数均同时接受 `string | Uint8Array | ArrayBuffer`：
 - `fs.crypto`：
-  - 哈希：`md5`、`sha1`、`sha256`、`sha512(data)` → hex 字符串；`md5Bytes`、`sha1Bytes`、`sha256Bytes`、`sha512Bytes(data)` → `Uint8Array`。
-  - HMAC：`hmacSha1`、`hmacSha256`、`hmacSha512(key, data)` → hex 字符串。
+  - 哈希 & 指纹：`md5`、`sha1`、`sha256`、`sha512(data)` → hex；`md5Bytes`、`sha1Bytes`、`sha256Bytes`、`sha512Bytes(data)` → `Uint8Array`；`murmur3(data, seed?)` → 有符号 32 位整数（与 Shodan/FOFA `mmh3` favicon hash 完全一致）。
+  - HMAC & KDF：`hmacSha1`、`hmacSha256`、`hmacSha512(key, data)` → hex；`pbkdf2Sha256(password, salt, iterations, keyLen)` → `Uint8Array`。
   - AES：`aesCbcEncrypt` / `aesCbcDecrypt(key, iv, data)`（key 16/24/32B, iv 16B, PKCS7）、`aesEcbEncrypt` / `aesEcbDecrypt(key, data)`（key 16/24/32B, PKCS7）、`aesGcmEncrypt` / `aesGcmDecrypt(key, nonce, data, aad?)`（key 16/32B, nonce 12B）→ 均返回 `Uint8Array`。
-  - 随机：`randomBytes(n)`（上限 1 MiB）→ `Uint8Array`。
-- `fs.encoding`：`base64Encode` / `base64UrlEncode` / `hexEncode(data)` → `string`；`base64Decode` / `base64UrlDecode` / `hexDecode(str)` → `Uint8Array`；`utf8Encode(str)` → `Uint8Array`；`utf8Decode(bytes)` → `string`；`urlEncode` / `urlDecode(str)` → `string`。
-- `fs.compress`：`gzipCompress(data)` / `gzipDecompress(data)`（解压上限 32 MiB）→ `Uint8Array`。
+  - 随机：`randomBytes(n)` → `Uint8Array`、`uuid()` → UUIDv4、`randomString(len, charset?)`。
+- `fs.encoding`：`base64Encode` / `base64UrlEncode` / `hexEncode(data)`、`base64Decode` / `base64UrlDecode` / `hexDecode(str)`、`utf8Encode`/`utf8Decode`、`urlEncode`/`urlDecode`、`htmlEncode`/`htmlDecode`、`unicodeEncode`/`unicodeDecode`、`jwtDecode(token)` → `{ header, payload, signature } | null`。
+- `fs.compress`：`gzipCompress` / `gzipDecompress`、`deflate` / `inflate`、`brotliCompress` / `brotliDecompress`（解压上限 32 MiB）→ `Uint8Array`。
+- `fs.httpUtil`：`parseUrl(url)`、`parseQuery(q)`、`buildQuery(obj)`、`parseCookies(hdr)`、`parseSetCookie(hdr)`、`parseRawHttp(raw)`、`buildRawHttp(spec)`。
 - `fs.log`：`info(msg)` / `warn(msg)` / `error(msg)`（实时输出到 Plugins 面板与插件页 `ctx.logs`）。
 
 ## 工作区文件与插件自检 Agent 工具（直接读写 + 沙箱验证）
@@ -1463,6 +1494,7 @@ pub struct FloatSuiteApp {
     keymap_needs_sync: bool,
     pub terminal_focused: bool,
     pub status_message: Option<String>,
+    pub pending_toasts: VecDeque<(String, cpui::Tone)>,
     pub pending_ca_export_format: Option<CaExportFormat>,
     pub ca_cert_display: String,
     pub backend: BackendBridge,
@@ -1534,6 +1566,15 @@ impl FloatSuiteApp {
         temp_config_dir: Option<PathBuf>,
     ) -> Self {
         let backend = BackendBridge::new_with_plugins_dir(config_dir, global_plugins_dir);
+        if temp_config_dir.is_some() {
+            backend
+                .plugin_manager()
+                .set_clipboard_provider(Arc::new(MemoryClipboardProvider::default()));
+        } else {
+            backend
+                .plugin_manager()
+                .set_clipboard_provider(Arc::new(SystemClipboardProvider));
+        }
         let ca_cert_display = backend.ca_cert_path().display().to_string();
         Self {
             workspace: None,
@@ -1588,6 +1629,7 @@ impl FloatSuiteApp {
             keymap_needs_sync: true,
             terminal_focused: false,
             status_message: None,
+            pending_toasts: VecDeque::new(),
             pending_ca_export_format: None,
             ca_cert_display,
             backend,
@@ -2475,6 +2517,7 @@ impl FloatSuiteApp {
         PluginUiContext {
             workspace_name: self.workspace.as_ref().map(|ws| ws.name.clone()),
             values,
+            tasks: Vec::new(),
         }
     }
 
@@ -4535,6 +4578,57 @@ impl FloatSuiteApp {
             None,
             ctx,
         );
+    }
+
+    /// Applies a live [`PluginHostEvent`] emitted by a plugin (`fs.notify`, `fs.clipboard`,
+    /// `fs.repeater.open`, `fs.terminal.run`, `fs.history` mutations) on the UI thread.
+    pub fn apply_plugin_host_event(&mut self, event: PluginHostEvent) {
+        match event {
+            PluginHostEvent::Notify { message, tone, .. } => {
+                let ui_tone = match tone {
+                    PluginUiTone::Success => cpui::Tone::Success,
+                    PluginUiTone::Warning => cpui::Tone::Warning,
+                    PluginUiTone::Danger => cpui::Tone::Danger,
+                    PluginUiTone::Accent | PluginUiTone::Info => cpui::Tone::Accent,
+                    PluginUiTone::Default | PluginUiTone::Neutral => cpui::Tone::Neutral,
+                };
+                if self.pending_toasts.len() >= 16 {
+                    self.pending_toasts.pop_front();
+                }
+                self.pending_toasts.push_back((message.clone(), ui_tone));
+                self.status_message = Some(message);
+            }
+            PluginHostEvent::CopyClipboard { text } => {
+                self.plugins.pending_clipboard_text = Some(text);
+            }
+            PluginHostEvent::OpenRepeater(spec) => {
+                self.apply_plugin_action_effects(
+                    "插件",
+                    "打开 Repeater",
+                    None,
+                    None,
+                    ActionEffects {
+                        open_repeater: Some(spec),
+                        ..Default::default()
+                    },
+                );
+            }
+            PluginHostEvent::RunTerminal(spec) => {
+                self.apply_plugin_action_effects(
+                    "插件",
+                    "发送到终端",
+                    None,
+                    None,
+                    ActionEffects {
+                        send_to_terminal: Some(spec),
+                        ..Default::default()
+                    },
+                );
+            }
+            PluginHostEvent::HistoryChanged => {
+                self.refresh_history_query();
+            }
+        }
     }
 
     /// Applies structured [`ActionEffects`] returned by a plugin action on the UI thread.
@@ -6777,6 +6871,9 @@ impl FloatSuiteApp {
                     entry.latest_state_rev = entry.latest_state_rev.max(revision);
                     self.ensure_active_plugin_page_fresh();
                 }
+                BackendEvent::PluginHost(ev) => {
+                    self.apply_plugin_host_event(ev);
+                }
                 BackendEvent::SqliteSchemaLoaded {
                     tab_id,
                     request_id,
@@ -8380,11 +8477,73 @@ mod tests {
             "fs.bundle",
             "readText",
             "readJson",
+            // Unrestricted active network, background tasks, exec/file, history & utils
+            "fs.http.batch",
+            "fetch(",
+            "fs.net.tcpSend",
+            "fs.dns.lookup",
+            "fs.task.spawn",
+            "onTask",
+            "fs.exec",
+            "fs.shell",
+            "fs.file",
+            "fs.env",
+            "fs.history",
+            "fs.notify",
+            "fs.clipboard",
+            "fs.repeater.open",
+            "fs.terminal.run",
+            "fs.httpUtil",
+            "murmur3",
         ] {
             assert!(
                 AI_SYSTEM_PROMPT.contains(needle),
                 "AI_SYSTEM_PROMPT is missing plugin capability: {needle}"
             );
         }
+    }
+
+    #[test]
+    fn apply_plugin_host_event_queues_toast_opens_repeater_and_runs_terminal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+
+        app.apply_plugin_host_event(PluginHostEvent::Notify {
+            plugin_id: "shiro".to_owned(),
+            message: "发现默认密钥".to_owned(),
+            tone: PluginUiTone::Success,
+        });
+        assert_eq!(app.status_message.as_deref(), Some("发现默认密钥"));
+        assert_eq!(app.pending_toasts.len(), 1);
+        assert_eq!(app.pending_toasts[0].1, cpui::Tone::Success);
+
+        app.apply_plugin_host_event(PluginHostEvent::CopyClipboard {
+            text: "copied-key".to_owned(),
+        });
+        assert_eq!(
+            app.plugins.pending_clipboard_text.as_deref(),
+            Some("copied-key")
+        );
+
+        let before_repeaters = app.repeaters.len();
+        app.apply_plugin_host_event(PluginHostEvent::OpenRepeater(NewRepeaterSpec {
+            name: Some("probe".to_owned()),
+            scheme: "http".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 8080,
+            method: "GET".to_owned(),
+            path: "/test".to_owned(),
+            query: String::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }));
+        assert_eq!(app.repeaters.len(), before_repeaters + 1);
+
+        app.apply_plugin_host_event(PluginHostEvent::RunTerminal(SendToTerminalSpec {
+            command: "echo hi".to_owned(),
+            run: false,
+            new_tab: false,
+        }));
+        assert!(app.bottom_terminal_open);
     }
 }

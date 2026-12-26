@@ -1,31 +1,36 @@
 # QuickJS-NG 插件系统规范
 
-实现位于 [floatsuite-plugin](../../crates/floatsuite-plugin/src/lib.rs)、[plugins.rs](../../crates/floatsuite-app/src/views/plugins.rs) 与 [plugin_page.rs](../../crates/floatsuite-app/src/views/plugin_page.rs)。设计目标：**零外部运行时依赖、单文件 `.plugin` / `.js`（ESM）分发、声明式可视化页面、原生 Rust 性能与沙箱安全**。
+实现位于 [floatsuite-plugin](../../crates/floatsuite-plugin/src/lib.rs)、[plugins.rs](../../crates/floatsuite-app/src/views/plugins.rs) 与 [plugin_page.rs](../../crates/floatsuite-app/src/views/plugin_page.rs)。设计目标：**零外部运行时依赖、`.plugin/` 目录包分发、自由布局可视化页面、原生 Rust 高并发主动能力与后台任务引擎**。
 
 ## 发现、优先级与生命周期
 
-- 插件目录与后缀：全局用户插件目录与 `<workspace>/.floatsuite/plugins/` 下扫描 `*.plugin` 与 `*.js`（推荐新插件使用 `.plugin`，内容为标准 JavaScript ESM，代码编辑器中按 JS 高亮显示）；同 `manifest.id` 时工作区插件覆盖全局插件，同目录内 `.plugin` 覆盖 `.js`。
-- 禁用状态持久化在 `<workspace>/.floatsuite/config/plugins.toml` 的 `disabled` 数组；停用仅暂停代理流量钩子（`onRequest` / `onResponse`）与右键 `onAction`，不影响在插件 `.plugin` 标签页中渲染与调试 `render` / `onEvent`。
-- 单个插件语法或运行报错只将该插件标记为 `PluginStatus::Error`，不影响其余有效插件加载与执行；在编辑器内保存插件或点击“重新加载”立即热重载；AI 助手内置插件契约与组件树 System Prompt，可将 AI 生成的代码块（首行 `// plugin: name.plugin`，兼容 `.js`）一键保存到 `.floatsuite/plugins/` 并热重载。
+- **目录包格式**：仅支持 `<name>.plugin/` 目录包（入口为 `index.js`，标准 JavaScript ESM；同目录可放置字典、规则 JSON、模板等内置资源，通过 `fs.bundle` 读取）。扫描全局用户插件目录与 `<workspace>/.floatsuite/plugins/`；同 `manifest.id` 时工作区插件覆盖全局插件。
+- **独立渲染 Tab 与源码编辑**：点击侧栏 `.plugin/` 目录包打开纯渲染 Tab（`TabKind::Plugin`）；点击左侧展开箭头打开 `index.js` 或资源文件进入普通代码编辑器 Tab，保存 `.floatsuite/plugins/` 下任意文件自动热重载。
+- **三池隔离与生命周期**：
+  - **Fast 池（2..6 线程）**：运行 `onRequest` / `onResponse`（200ms）与 `render(ctx)`（500ms，纯视图计算，禁止网络/命令/副作用调用）。
+  - **Interactive 池（2 线程）**：运行 `onEvent` / `onAction`（30s，支持直接同步发包或调轻量外部命令）。
+  - **Background Task 池（4 线程）**：运行 `export function onTask(name, payload, task)`（默认 10min，上限 30min；单插件上限 8 个在途任务，全局上限 64；支持 `dedupeKey` 去重、节流进度刷新与取消）。
+  - 停用、热重载或切换工作区时自动取消对应在途后台任务；停用插件暂停代理钩子与 `onAction`，但仍允许在插件页手动触发 `onEvent`/`onTask` 调试。
+  - 单 VM 内存上限 `128 MiB`（栈 `1 MiB`）。
 
 ## 插件契约
 
-每个 `.plugin` / `.js` 插件需导出 `manifest` 与一个或多个钩子函数：
+每个 `.plugin/index.js` 导出 `manifest` 与按需钩子：
 
-- `export const manifest`：`id`、`name`、`priority`（默认 `DEFAULT_PRIORITY`）、`scopes`（通配 Host / 端口 / 路径 / 方法 / Content-Type / `maxBodyBytes`）、`actions`（声明多级右键菜单动作，支持 `history`/`history.request`/`history.response`/`proxy`/`proxy.request`/`repeater`/`repeater.response`/`file`/`folder`/`editor` 共 10 处目标，以及 `group` 多级子菜单、`placement` (`auto`/`plugin_root`/`top`，单插件顶层槽位上限 2)、按目标覆写对象、`order`/`danger`/`separatorBefore`/`requiresSelection`）。
-- `export function onRequest(req)`：流经 Proxy 的请求钩子，先经 Rust 侧 `ScopeMatcher` 预过滤，未命中不进入 JS；请求体采用懒加载 getter，未读取时零拷贝/零解码；可返回 Header 增量 patch、完整改写或 `drop`。
-- `export function onResponse(req, res)`：流经 Proxy 的响应钩子，可改写响应并附加 History `tags` / `note`；超过 `maxBodyBytes` 且未命中 scope 的大响应自动跳过。
-- `export function onAction(actionId, ctx)`：在右键菜单或 Repeater 工具栏触发（由 [plugin_menu.rs](../../crates/floatsuite-app/src/views/plugin_menu.rs) 按位置自适应收纳：列表/文件树/编辑器默认收进 `插件 ▸`，报文调试区直接按插件分组），接收 `ctx = { target, request?, response?, file?, folder?, selection }`，返回 `ActionEffects`（`openRepeater`、`replaceRepeater`、`replaceProxy`、`saveFile`、`notify`、`copy` 等）。
-- `export function render(ctx)`（可选）：返回声明式 Winc 页面对象 `{ title?, subtitle?, body: PluginUiNode[] }`（支持 `column`/`row`/`grid`/`card`/`divider`/`heading`/`text`/`badge`/`stat`/`alert`/`code`/`markdown`/`kv`/`table`/`empty`/`button`/`input`/`switch`/`select`/`segmented`），在工作线程池异步求值（200ms 超时、上限 1000 节点 / 12 层深度 / 单表 200 行）并由 [plugin_page.rs](../../crates/floatsuite-app/src/views/plugin_page.rs) 原生渲染；未导出 `render` 的插件在渲染模式展示内置概览页（指标、Scope、动作、实时日志）。
-- `export function onEvent(eventId, payload, ctx)`（可选）：响应页面按钮、输入框提交、开关、下拉/分段切换或表格行动作，返回 `{ notify?, copy?, openRepeater?, saveFile?, setValues? }`（不支持 `replaceRepeater`），执行完毕在同一 worker 回合内立即重渲染 `render(ctx)`。
+- `export const manifest`：`id`、`name`、`priority`（默认 `100`）、`scopes`、`methods`、`contentTypes`、`maxBodyBytes`、`actions`（10 处右键目标与多级子菜单）。
+- `export function onRequest(req)` / `export function onResponse(req, res)`：流经 Proxy 的流量钩子，经 Rust 侧 `ScopeMatcher` 预过滤，懒加载 `body`/`bodyBytes`；需要主动探测时推荐直接 `fs.task.spawn(...)` 派发后台任务。
+- `export function onAction(actionId, ctx)`：右键菜单或模块动作，支持全套跨模块 `ActionEffects`（`openRepeater`/`replaceRepeater`/`replaceProxy`/`saveFile`/`sendToAi`/`sendToTerminal`/`openHistory`/`openFile`/`openDatabase`/`openPlugin`/`notify`/`copy`）。
+- `export function render(ctx)` / `export function onEvent(eventId, payload, ctx)`：自由布局声明式页面（`centered`/`full`、`split`/`tabs`/`scroll`/`box`/`collapse`/`httpView`/`progress`/`tags`/可选中 `table`、页内多级 `contextMenu` 与自动跨模块 `context`），`ctx.tasks` 实时携带该插件后台任务列表。
+- `export function onTask(name, payload, task)`：后台任务处理器，提供 `task.progress(done, total, msg?)`、`task.isCancelled()`、`task.log(msg)`。
 
-## 原生加速 API 与沙箱约束
+## 原生能力 `globalThis.fs` 与 `DryRun` 验证
 
-- QuickJS 全局注入 `globalThis.fs`（[host_api.rs](../../crates/floatsuite-plugin/src/host_api.rs)，持久化实现见 [plugin_data.rs](../../crates/floatsuite-core/src/plugin_data.rs)）：
-  - `fs.state`：当前工作区隔离的持久化键值存储（`get`/`set`/`delete`/`clear`/`keys`/`push`），自动写穿落盘至 `<workspace>/.floatsuite/data.db` 的 `plugin_kv` 表（按 `plugin_id` 严格命名空间隔离，单插件上限 `2 MiB`）；未打开工作区时自动降级为内存态，切换工作区自动切换数据库；变更即时通知打开中的 `.plugin` 页面刷新。
-  - `fs.global`：跨工作区全局持久化键值存储（API 与 `fs.state` 一致，单插件上限 `2 MiB`），落盘至用户配置目录 `<config_dir>/global-data.db` 的 `plugin_kv` 表，启动时自动初始化。
-  - `fs.records` / `fs.globalRecords`：结构化历史记录存储（`append`/`query`/`count`/`get`/`delete`/`clear`），落盘至对应 SQLite 数据库的 `plugin_records` 表（单条上限 `256 KiB`，单插件上限 `50,000` 条并按最旧记录自动裁剪，返回字段统一为 camelCase `{ id, createdAt, kind, host, path, title, summary, tags, data }`）；`fs.records` 强制要求打开工作区，未打开时抛出 `"fs.records requires an open workspace"`，写入/删除/清空均触发插件页面刷新。
-  - `fs.db` / `fs.globalDb`：插件自定义 SQLite 业务表 API（`registerPluginTable`/`tableName`/`exec`/`query`/`queryOne`/`tables`/`dropTable`），通过 `rusqlite` 原生 `authorizer` 与 `progress_handler` 守卫：`registerPluginTable(name?, schemaOrColumns)` 自动按当前 `manifest.id` 拼接前缀 `plugin_<sanitized_plugin_id>[_<name>]`（例如 `manifest.id = "shiro-detect"` + `"hosts"` → `plugin_shiro_detect_hosts`，单参数省略名 → `plugin_shiro_detect`），在系统表 `plugin_tables` 中登记归属 `plugin_id`（每插件上限 32 张表），采用**读共享、写归属**模型（跨插件可 `SELECT` 自定义 `plugin_*` 表，仅归属插件可写/改/删/建索引），严格拒绝访问 `plugin_kv` / `plugin_records` / `plugin_tables` / `sqlite_*` 以及 `PRAGMA` / `ATTACH` / `TRIGGER` / `VIEW` / 多语句，单次查询上限 `2000` 行与 `500ms` 超时熔断；注册后的自定义表自动在侧栏 `.floatsuite/data.db` 只读 SQLite 预览器中可见。
-  - `fs.crypto`（MD5/SHA1/SHA256/SHA512/HMAC/AES-CBC/AES-GCM/ECB/randomBytes）、`fs.encoding`（Base64/URL-safe Base64/Hex/UTF-8）、`fs.compress`（gzip，解压上限 `32 MiB` 防炸弹）、`fs.log`。
-- 执行超时（如死循环）由 worker 池熔断并自动重建 worker，不拖挂代理或 UI。
-- `saveFile` 由 [workspace.rs](../../crates/floatsuite-core/src/workspace.rs) `save_plugin_file` 严格限制在工作区根目录内，拒绝绝对路径、`..`、`.floatsuite` 及指向外部的符号链接。
+- **主动网络（`fs.http` + `fetch()` / `fs.net` / `fs.dns`）**：
+  - `fs.http.{request, get, post, put, patch, delete, head, options, raw, batch}`：基于共享 Tokio 多线程运行时；支持自定义 `sni`/`connectHost`、重定向、自动解压、`recordToHistory: true`（直写 `history.flow` 不经过拦截）、`proxy: true`（附带内部标头由 `floatsuite-proxy` 剥离并跳过 Intercept 与插件钩子防递归死锁）；`batch` 支持 1..64 并发、流式 `onResult` 与布尔/对象/函数三合一 `stopOnMatch`。
+  - `fs.net.{tcpSend, tlsSend, udpSend, probePort}`（TLS 附带对端证书 SHA-256 摘要）与 `fs.dns.lookup`。
+- **后台任务与休眠**：`fs.task.{spawn, list, get, cancel, cancelAll, clearFinished}` 与可取消的 `fs.sleep(ms)`。
+- **本机命令与自由文件**：`fs.exec` / `fs.shell`（超时与取消自动 kill 子进程）、`fs.file.*`（自由读写绝对路径/`~/`/相对工作区路径，单文件上限 `64 MiB`）、`fs.env.*`。
+- **工作台联动**：`fs.history.{query, get, count, addTag, setTags, setNote}`、`fs.notify(msg, tone?)`（原生 `cpui` Toast + 状态栏）、`fs.clipboard.{read, write}`、`fs.repeater.open`、`fs.terminal.run`。
+- **持久化存储与目录资源**：`fs.state` / `fs.global`（上限 `16 MiB`）、`fs.records` / `fs.globalRecords`、`fs.db` / `fs.globalDb`（`registerPluginTable` 自动加 `plugin_<id>` 前缀，上限 `20,000` 行 / `5s`）、`fs.bundle`（`.plugin/` 包内资源读写，上限 `16 MiB`）。
+- **渗透工具库**：`fs.crypto`（哈希/HMAC/`pbkdf2Sha256`/`murmur3`/AES/`uuid`/`randomString`）、`fs.encoding`（Base64/Hex/UTF-8/URL/HTML/Unicode/`jwtDecode`）、`fs.compress`（gzip/deflate/brotli）、`fs.httpUtil`（URL/Query/Cookie/原始 HTTP 解析与构造）、`fs.log`。
+- **`check_plugin` `DryRun` 保护**：AI 调用 `check_plugin` 时自动切入 `PluginHostMode::DryRun`（网络/命令返回合成模拟结果、文件写入走内存覆盖层、剪贴板走内存实现，并同步试跑派发的 `onTask`），不污染磁盘或发真实流量。

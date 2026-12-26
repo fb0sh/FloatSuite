@@ -22,9 +22,9 @@ use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistoryStore, Histo
 use floatsuite_core::workspace::Workspace;
 use floatsuite_plugin::{
     ActionContext, ActionEffects, ActionFileData, ActionTarget, HARD_MAX_BODY_BYTES, HeaderEdit,
-    PluginEventOutcome, PluginInfo, PluginLogEntry, PluginManager, PluginUiContext, PluginUiPage,
-    ReloadReport, RequestHookInput, RequestHookMeta, RequestPatch, ResponseHookInput,
-    ResponseHookMeta,
+    PluginEventOutcome, PluginHostEvent, PluginInfo, PluginLogEntry, PluginManager,
+    PluginUiContext, PluginUiPage, ReloadReport, RequestHookInput, RequestHookMeta, RequestPatch,
+    ResponseHookInput, ResponseHookMeta,
 };
 use floatsuite_proxy::{
     InterceptController, InterceptDecision, ProxyConfig, ProxyEvent, ProxyHandle, ProxyPluginHook,
@@ -186,6 +186,8 @@ pub enum BackendEvent {
         plugin_id: String,
         revision: u64,
     },
+    /// Live host action emitted by a plugin (`fs.notify`, `fs.clipboard`, `fs.repeater`, `fs.terminal`, `fs.history`).
+    PluginHost(PluginHostEvent),
     /// Read-only SQLite viewer finished loading table list & DDL schema.
     SqliteSchemaLoaded {
         tab_id: u64,
@@ -1771,6 +1773,19 @@ impl BackendBridge {
                 }
             })));
         }
+        {
+            let host_tx = event_tx.clone();
+            let host_waker = Arc::clone(&waker);
+            plugin_manager.set_host_event_sink(Some(Arc::new(move |ev| {
+                let _ = host_tx.send(RawBackendEvent::Other(BackendEvent::PluginHost(ev)));
+                let guard = host_waker
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(w) = guard.as_ref() {
+                    w.wake();
+                }
+            })));
+        }
         Self {
             runtime,
             config_dir,
@@ -2377,6 +2392,9 @@ impl BackendBridge {
             .map_err(|err| format!("打开历史数据库失败: {err}"))?;
         self.close_workspace();
         self.history_store = Some(Arc::clone(&store));
+        self.plugin_manager.set_history_store(Some(Arc::clone(&store)));
+        self.plugin_manager
+            .set_workspace_root(Some(workspace.root.clone()));
         let plugin_db_warning = match PluginDataStore::open(&workspace.data_db_path()) {
             Ok(data_store) => {
                 let arc = Arc::new(data_store);
@@ -2457,6 +2475,9 @@ impl BackendBridge {
             let _ = cancel_tx.send(true);
         }
         self.plugin_manager.set_workspace_data_store(None);
+        self.plugin_manager.set_history_store(None);
+        self.plugin_manager.set_workspace_root(None);
+        self.plugin_manager.set_proxy_addr(None);
         self.workspace_data_store = None;
         self.history_store = None;
     }
@@ -2523,6 +2544,7 @@ impl BackendBridge {
         self.proxy_gen = self.proxy_gen.saturating_add(1);
         self.proxy_starting = false;
         self.proxy_intercept = None;
+        self.plugin_manager.set_proxy_addr(None);
         if let Some(handle) = self.proxy_handle.take() {
             // `floatsuite-proxy` emits `ProxyEvent::Stopped` with the old generation, which
             // `drain_events` filters out so stale events cannot race with a subsequent restart.
@@ -2755,6 +2777,8 @@ impl BackendBridge {
                         self.proxy_starting = false;
                         handle.intercept.set_enabled(self.desired_intercept);
                         self.proxy_intercept = Some(handle.intercept.clone());
+                        self.plugin_manager
+                            .set_proxy_addr(Some(format!("http://{}", handle.listen_addr)));
                         self.proxy_handle = Some(handle);
                         // `floatsuite-proxy` is the single source of truth for `ProxyEvent::Started`.
                     } else {
