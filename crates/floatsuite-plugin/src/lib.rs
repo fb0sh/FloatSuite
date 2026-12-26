@@ -13,8 +13,10 @@ pub mod pool;
 pub mod quickjs;
 pub mod runtime;
 pub mod scope;
+pub mod sys_api;
 pub mod templates;
 pub mod types;
+pub mod util_api;
 pub mod verify;
 
 pub use host_api::{

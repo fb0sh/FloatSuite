@@ -18,12 +18,13 @@ use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B6
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use floatsuite_core::http_wire::{decompress_body_prefix, split_head_and_body};
 use floatsuite_core::plugin_data::{
     NewPluginRecord, PluginDataStore, PluginRecordFilter, PluginRecordOrder, PluginSqlExecResult,
     PluginSqlParams, PluginSqlRow, PluginSqlValue, PluginTableIndexSpec, PluginTableInfo,
     RegisterTableResult, resolve_plugin_table_name, validate_sql_column_name,
 };
-use floatsuite_core::storage::HistoryStore;
+use floatsuite_core::storage::{HistoryFilter, HistoryStore};
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use rand::RngCore;
@@ -1338,9 +1339,551 @@ pub(crate) fn install_host_api<'js>(
         "bundle",
         build_bundle_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
-    crate::net_api::install_net_api(ctx, &fs_obj, active_plugin, state_store)?;
+    fs_obj.set(
+        "history",
+        build_history_obj(ctx, active_plugin.clone(), state_store.clone())?,
+    )?;
+    fs_obj.set(
+        "clipboard",
+        build_clipboard_obj(ctx, active_plugin.clone(), state_store.clone())?,
+    )?;
+    fs_obj.set(
+        "repeater",
+        build_repeater_obj(ctx, active_plugin.clone(), state_store.clone())?,
+    )?;
+    fs_obj.set(
+        "terminal",
+        build_terminal_obj(ctx, active_plugin.clone(), state_store.clone())?,
+    )?;
+    {
+        let inv = active_plugin.clone();
+        let st = state_store.clone();
+        fs_obj.set(
+            "notify",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, message: String, tone: Opt<String>| -> Result<bool> {
+                    inv.ensure_not_render("fs.notify")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let parsed_tone = match tone
+                        .0
+                        .as_deref()
+                        .unwrap_or("info")
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "success" | "ok" => PluginUiTone::Success,
+                        "warning" | "warn" => PluginUiTone::Warning,
+                        "danger" | "error" => PluginUiTone::Danger,
+                        "accent" | "info" => PluginUiTone::Accent,
+                        _ => PluginUiTone::Default,
+                    };
+                    st.emit_host_event(PluginHostEvent::Notify {
+                        plugin_id: inv.get(),
+                        message,
+                        tone: parsed_tone,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+    crate::net_api::install_net_api(ctx, &fs_obj, active_plugin.clone(), state_store.clone())?;
+    crate::sys_api::install_sys_api(ctx, &fs_obj, active_plugin, state_store)?;
+    crate::util_api::install_util_api(ctx, &fs_obj)?;
     ctx.globals().set("fs", fs_obj)?;
     Ok(())
+}
+
+fn build_history_obj<'js>(
+    ctx: &Ctx<'js>,
+    inv: ActiveInvocationContext,
+    state: PluginStateStore,
+) -> Result<Object<'js>> {
+    let history = Object::new(ctx.clone())?;
+
+    let parse_filter = |val: Opt<Value<'js>>| -> Result<(HistoryFilter, Option<String>, usize, usize)> {
+        let mut filter = HistoryFilter::default();
+        let mut host_filter: Option<String> = None;
+        let mut limit = 100usize;
+        let mut offset = 0usize;
+        if let Some(v) = val.0
+            && let Some(obj) = v.as_object()
+        {
+            if let Ok(s) = obj.get::<_, Value>("search")
+                && let Some(st) = s.as_string()
+            {
+                filter.search = st.to_string()?;
+            }
+            if let Ok(v) = obj.get::<_, Value>("searchPayload")
+                && let Some(b) = v.as_bool()
+            {
+                filter.search_payload = b;
+            }
+            if let Ok(v) = obj.get::<_, Value>("method")
+                && let Some(st) = v.as_string()
+            {
+                let m = st.to_string()?;
+                if !m.trim().is_empty() {
+                    filter.method = Some(m);
+                }
+            }
+            if let Ok(v) = obj.get::<_, Value>("statusClass")
+                && let Some(n) = v.as_int()
+                && n > 0
+            {
+                filter.status_class = Some(n as u16);
+            }
+            if let Ok(v) = obj.get::<_, Value>("hideStatic")
+                && let Some(b) = v.as_bool()
+            {
+                filter.hide_static = b;
+            }
+            if let Ok(v) = obj.get::<_, Value>("host")
+                && let Some(st) = v.as_string()
+            {
+                let h = st.to_string()?;
+                if !h.trim().is_empty() {
+                    host_filter = Some(h.trim().to_ascii_lowercase());
+                }
+            }
+            if let Ok(v) = obj.get::<_, Value>("limit")
+                && let Some(n) = v.as_int()
+                && n > 0
+            {
+                limit = (n as usize).min(2_000);
+            }
+            if let Ok(v) = obj.get::<_, Value>("offset")
+                && let Some(n) = v.as_int()
+                && n >= 0
+            {
+                offset = n as usize;
+            }
+        }
+        Ok((filter, host_filter, limit, offset))
+    };
+
+    // fs.history.query(filter?)
+    {
+        let state = state.clone();
+        history.set(
+            "query",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, filter_val: Opt<Value<'js>>| -> Result<Value<'js>> {
+                    let Some(store) = state.history_store() else {
+                        return Ok(Array::new(ctx)?.into_value());
+                    };
+                    let (filter, host_filter, limit, offset) = parse_filter(filter_val)?;
+                    let rows = store
+                        .query_summaries(&filter, None)
+                        .map_err(|e| throw_err(&ctx, format!("fs.history.query failed: {e}")))?;
+                    let filtered = rows
+                        .into_iter()
+                        .filter(|r| match &host_filter {
+                            Some(h) => r.host.to_ascii_lowercase().contains(h),
+                            None => true,
+                        })
+                        .skip(offset)
+                        .take(limit);
+                    let arr = Array::new(ctx.clone())?;
+                    for (idx, row) in filtered.enumerate() {
+                        arr.set(idx, history_summary_to_js(&ctx, &row)?)?;
+                    }
+                    Ok(arr.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    // fs.history.count(filter?)
+    {
+        let state = state.clone();
+        history.set(
+            "count",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, filter_val: Opt<Value<'js>>| -> Result<f64> {
+                    let Some(store) = state.history_store() else {
+                        return Ok(0.0);
+                    };
+                    let (filter, host_filter, _, _) = parse_filter(filter_val)?;
+                    if filter == HistoryFilter::default() && host_filter.is_none() {
+                        let n = store
+                            .count()
+                            .map_err(|e| throw_err(&ctx, format!("fs.history.count failed: {e}")))?;
+                        return Ok(n as f64);
+                    }
+                    let rows = store
+                        .query_summaries(&filter, None)
+                        .map_err(|e| throw_err(&ctx, format!("fs.history.count failed: {e}")))?;
+                    let count = rows
+                        .into_iter()
+                        .filter(|r| match &host_filter {
+                            Some(h) => r.host.to_ascii_lowercase().contains(h),
+                            None => true,
+                        })
+                        .count();
+                    Ok(count as f64)
+                },
+            )?,
+        )?;
+    }
+
+    // fs.history.get(id)
+    {
+        let state = state.clone();
+        history.set(
+            "get",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: f64| -> Result<Value<'js>> {
+                let Some(store) = state.history_store() else {
+                    return Ok(Value::new_null(ctx));
+                };
+                let Some(detail) = store
+                    .get_detail(id as i64)
+                    .map_err(|e| throw_err(&ctx, format!("fs.history.get failed: {e}")))?
+                else {
+                    return Ok(Value::new_null(ctx));
+                };
+                let obj = history_summary_to_js(&ctx, &detail.summary)?
+                    .into_object()
+                    .expect("summary object");
+
+                let req_obj = Object::new(ctx.clone())?;
+                let (req_head, req_body) = split_head_and_body(&detail.request_raw)
+                    .unwrap_or((&detail.request_raw, &[]));
+                req_obj.set("method", detail.summary.method.as_str())?;
+                req_obj.set("path", detail.summary.path.as_str())?;
+                req_obj.set("query", detail.summary.query.as_str())?;
+                req_obj.set("headers", raw_head_headers_to_js(&ctx, req_head)?)?;
+                req_obj.set("body", String::from_utf8_lossy(req_body).as_ref())?;
+                req_obj.set("bodyBytes", bytes_to_js(&ctx, req_body)?)?;
+                req_obj.set("rawBytes", bytes_to_js(&ctx, &detail.request_raw)?)?;
+                obj.set("request", req_obj)?;
+
+                let resp_obj = Object::new(ctx.clone())?;
+                let (resp_head, resp_body) = split_head_and_body(&detail.response_raw)
+                    .unwrap_or((&detail.response_raw, &[]));
+                let decoded_resp_body = decompress_body_prefix(
+                    resp_body,
+                    detail.response_content_encoding.as_deref(),
+                    MAX_GZIP_DECOMPRESS_BYTES,
+                )
+                .unwrap_or_else(|| resp_body.to_vec());
+                resp_obj.set("status", i32::from(detail.summary.status_code))?;
+                resp_obj.set("headers", raw_head_headers_to_js(&ctx, resp_head)?)?;
+                resp_obj.set("body", String::from_utf8_lossy(&decoded_resp_body).as_ref())?;
+                resp_obj.set("bodyBytes", bytes_to_js(&ctx, &decoded_resp_body)?)?;
+                resp_obj.set("rawBytes", bytes_to_js(&ctx, &detail.response_raw)?)?;
+                obj.set("response", resp_obj)?;
+                Ok(obj.into_value())
+            })?,
+        )?;
+    }
+
+    // fs.history.addTag(id, tag)
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        history.set(
+            "addTag",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: f64, tag: String| -> Result<bool> {
+                    inv.ensure_not_render("fs.history.addTag")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    if state.is_dry_run() {
+                        return Ok(true);
+                    }
+                    let Some(store) = state.history_store() else {
+                        return Err(throw_err(&ctx, "fs.history requires an open workspace"));
+                    };
+                    let ok = store
+                        .add_tag(id as i64, &tag)
+                        .map_err(|e| throw_err(&ctx, format!("fs.history.addTag failed: {e}")))?;
+                    if ok {
+                        state.emit_host_event(PluginHostEvent::HistoryChanged);
+                    }
+                    Ok(ok)
+                },
+            )?,
+        )?;
+    }
+
+    // fs.history.setTags(id, tags[])
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        history.set(
+            "setTags",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: f64, tags_val: Value<'js>| -> Result<bool> {
+                    inv.ensure_not_render("fs.history.setTags")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let mut tags = Vec::new();
+                    if let Some(arr) = tags_val.as_array() {
+                        for i in 0..arr.len() {
+                            let el: Value = arr.get(i)?;
+                            if let Some(s) = el.as_string() {
+                                tags.push(s.to_string()?);
+                            }
+                        }
+                    }
+                    if state.is_dry_run() {
+                        return Ok(true);
+                    }
+                    let Some(store) = state.history_store() else {
+                        return Err(throw_err(&ctx, "fs.history requires an open workspace"));
+                    };
+                    let ok = store
+                        .update_tags(id as i64, &tags)
+                        .map_err(|e| throw_err(&ctx, format!("fs.history.setTags failed: {e}")))?;
+                    if ok {
+                        state.emit_host_event(PluginHostEvent::HistoryChanged);
+                    }
+                    Ok(ok)
+                },
+            )?,
+        )?;
+    }
+
+    // fs.history.setNote(id, note)
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        history.set(
+            "setNote",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: f64, note: String| -> Result<bool> {
+                    inv.ensure_not_render("fs.history.setNote")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    if state.is_dry_run() {
+                        return Ok(true);
+                    }
+                    let Some(store) = state.history_store() else {
+                        return Err(throw_err(&ctx, "fs.history requires an open workspace"));
+                    };
+                    let ok = store
+                        .update_note(id as i64, &note)
+                        .map_err(|e| throw_err(&ctx, format!("fs.history.setNote failed: {e}")))?;
+                    if ok {
+                        state.emit_host_event(PluginHostEvent::HistoryChanged);
+                    }
+                    Ok(ok)
+                },
+            )?,
+        )?;
+    }
+
+    Ok(history)
+}
+
+fn history_summary_to_js<'js>(
+    ctx: &Ctx<'js>,
+    row: &floatsuite_core::storage::HistorySummary,
+) -> Result<Value<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    obj.set("id", row.id as f64)?;
+    obj.set("timestampMs", row.timestamp_ms as f64)?;
+    obj.set("scheme", row.scheme.as_str())?;
+    obj.set("host", row.host.as_str())?;
+    obj.set("port", i32::from(row.port))?;
+    obj.set("method", row.method.as_str())?;
+    obj.set("path", row.path.as_str())?;
+    obj.set("query", row.query.as_str())?;
+    obj.set("statusCode", i32::from(row.status_code))?;
+    obj.set("responseLen", row.response_len as f64)?;
+    obj.set("mimeType", row.mime_type.as_str())?;
+    obj.set("durationMs", row.duration_ms as f64)?;
+    obj.set("tls", row.tls)?;
+    obj.set("note", row.note.as_str())?;
+    let tags = Array::new(ctx.clone())?;
+    for (i, t) in row.tags.iter().enumerate() {
+        tags.set(i, t.as_str())?;
+    }
+    obj.set("tags", tags)?;
+    Ok(obj.into_value())
+}
+
+fn raw_head_headers_to_js<'js>(ctx: &Ctx<'js>, raw_head: &[u8]) -> Result<Value<'js>> {
+    let obj = Object::new(ctx.clone())?;
+    let text = String::from_utf8_lossy(raw_head);
+    for line in text.lines().skip(1) {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some((k, v)) = trimmed.split_once(':') {
+            obj.set(k.trim(), v.trim())?;
+        }
+    }
+    Ok(obj.into_value())
+}
+
+fn build_clipboard_obj<'js>(
+    ctx: &Ctx<'js>,
+    inv: ActiveInvocationContext,
+    state: PluginStateStore,
+) -> Result<Object<'js>> {
+    let clip = Object::new(ctx.clone())?;
+    {
+        let state = state.clone();
+        clip.set(
+            "read",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
+                match state.clipboard_provider().read_text() {
+                    Ok(Some(text)) => Ok(rquickjs::String::from_str(ctx, &text)?.into_value()),
+                    Ok(None) => Ok(Value::new_null(ctx)),
+                    Err(e) => Err(throw_err(&ctx, e)),
+                }
+            })?,
+        )?;
+    }
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        clip.set(
+            "write",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> Result<bool> {
+                inv.ensure_not_render("fs.clipboard.write")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let _ = state.clipboard_provider().write_text(&text);
+                state.emit_host_event(PluginHostEvent::CopyClipboard { text });
+                Ok(true)
+            })?,
+        )?;
+    }
+    Ok(clip)
+}
+
+fn build_repeater_obj<'js>(
+    ctx: &Ctx<'js>,
+    inv: ActiveInvocationContext,
+    state: PluginStateStore,
+) -> Result<Object<'js>> {
+    let rep = Object::new(ctx.clone())?;
+    rep.set(
+        "open",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, val: Value<'js>| -> Result<bool> {
+            inv.ensure_not_render("fs.repeater.open")
+                .map_err(|e| throw_err(&ctx, e))?;
+            let Some(obj) = val.as_object() else {
+                return Err(throw_err(&ctx, "fs.repeater.open expects an object"));
+            };
+            let scheme = obj
+                .get::<_, Value>("scheme")?
+                .as_string()
+                .and_then(|s| s.to_string().ok())
+                .unwrap_or_else(|| "http".to_owned());
+            let host = obj
+                .get::<_, Value>("host")?
+                .as_string()
+                .and_then(|s| s.to_string().ok())
+                .unwrap_or_default();
+            if host.trim().is_empty() {
+                return Err(throw_err(&ctx, "fs.repeater.open requires 'host'"));
+            }
+            let default_port = if scheme.eq_ignore_ascii_case("https") {
+                443
+            } else {
+                80
+            };
+            let port = obj
+                .get::<_, Value>("port")?
+                .as_int()
+                .filter(|&p| (1..=65535).contains(&p))
+                .map(|p| p as u16)
+                .unwrap_or(default_port);
+            let method = obj
+                .get::<_, Value>("method")?
+                .as_string()
+                .and_then(|s| s.to_string().ok())
+                .unwrap_or_else(|| "GET".to_owned());
+            let path = obj
+                .get::<_, Value>("path")?
+                .as_string()
+                .and_then(|s| s.to_string().ok())
+                .unwrap_or_else(|| "/".to_owned());
+            let query = obj
+                .get::<_, Value>("query")?
+                .as_string()
+                .and_then(|s| s.to_string().ok())
+                .unwrap_or_default();
+            let name = obj
+                .get::<_, Value>("name")?
+                .as_string()
+                .and_then(|s| s.to_string().ok());
+            let mut headers = Vec::new();
+            let hval: Value = obj.get("headers")?;
+            if let Some(hobj) = hval.as_object() {
+                for prop in hobj.props::<String, Value>() {
+                    let (k, v) = prop?;
+                    if let Some(s) = v.as_string() {
+                        headers.push((k, s.to_string()?));
+                    }
+                }
+            }
+            let bval: Value = obj.get("body")?;
+            let body = if bval.is_undefined() || bval.is_null() {
+                Vec::new()
+            } else {
+                value_to_bytes(&ctx, bval)?
+            };
+            state.emit_host_event(PluginHostEvent::OpenRepeater(NewRepeaterSpec {
+                name,
+                scheme,
+                host,
+                port,
+                method,
+                path,
+                query,
+                headers,
+                body,
+            }));
+            Ok(true)
+        })?,
+    )?;
+    Ok(rep)
+}
+
+fn build_terminal_obj<'js>(
+    ctx: &Ctx<'js>,
+    inv: ActiveInvocationContext,
+    state: PluginStateStore,
+) -> Result<Object<'js>> {
+    let term = Object::new(ctx.clone())?;
+    term.set(
+        "run",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, command: String, opts: Opt<Value<'js>>| -> Result<bool> {
+                inv.ensure_not_render("fs.terminal.run")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let (execute, new_tab) = match opts.0 {
+                    Some(v) if v.is_object() => {
+                        let o = v.into_object().expect("object");
+                        let ex = o
+                            .get::<_, Value>("execute")?
+                            .as_bool()
+                            .unwrap_or(true);
+                        let nt = o
+                            .get::<_, Value>("newTab")?
+                            .as_bool()
+                            .unwrap_or(false);
+                        (ex, nt)
+                    }
+                    _ => (true, false),
+                };
+                state.emit_host_event(PluginHostEvent::RunTerminal(SendToTerminalSpec {
+                    command,
+                    run: execute,
+                    new_tab,
+                }));
+                Ok(true)
+            },
+        )?,
+    )?;
+    Ok(term)
 }
 
 fn build_bundle_obj<'js>(
@@ -2752,5 +3295,104 @@ mod tests {
         assert!(inv.is_cancelled());
         assert!(inv.remaining_timeout(1000).is_err());
         inv.end();
+    }
+
+    #[test]
+    fn history_clipboard_notify_repeater_and_terminal_host_apis_work_and_guard_render() {
+        use floatsuite_core::storage::{HistoryStore, NewHistoryEntry};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history = Arc::new(HistoryStore::open(&dir.path().join("h.db")).expect("history"));
+        let inserted = history
+            .insert(NewHistoryEntry {
+                timestamp_ms: 1_700_000_000_000,
+                scheme: "https".to_owned(),
+                host: "shiro.local".to_owned(),
+                port: 443,
+                method: "GET".to_owned(),
+                path: "/login".to_owned(),
+                query: "a=1".to_owned(),
+                status_code: 200,
+                mime_type: "text/html".to_owned(),
+                duration_ms: 15,
+                tls: true,
+                edited: false,
+                truncated: false,
+                tags: vec!["seed".to_owned()],
+                note: String::new(),
+                request_raw: b"GET /login?a=1 HTTP/1.1\r\nHost: shiro.local\r\n\r\n".to_vec(),
+                response_raw: b"HTTP/1.1 200 OK\r\nSet-Cookie: rememberMe=deleteMe\r\n\r\nhello"
+                    .to_vec(),
+                response_content_encoding: None,
+            })
+            .expect("insert");
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev_ref = Arc::clone(&events);
+        let state = PluginStateStore::new();
+        state.attach_history_store(Some(Arc::clone(&history)));
+        state.set_clipboard_provider(Arc::new(MemoryClipboardProvider::new(Some(
+            "initial".to_owned(),
+        ))));
+        state.set_host_event_sink(Some(Arc::new(move |ev| {
+            ev_ref.lock().expect("lock").push(ev);
+        })));
+
+        let rt = rquickjs::Runtime::new().expect("rt");
+        let ctx = rquickjs::Context::full(&rt).expect("ctx");
+        let inv = ActiveInvocationContext::default();
+        inv.begin("host-test", HookKind::Event, 5_000, None);
+        let sink: LogSink = Arc::new(|_, _, _| {});
+        ctx.with(|c| {
+            install_host_api(&c, inv.clone(), sink.clone(), state.clone()).expect("install");
+            let ok: bool = c
+                .eval(format!(
+                    r#"(function() {{
+                        if (fs.history.count() !== 1) throw new Error("count");
+                        const rows = fs.history.query({{ host: "shiro" }});
+                        if (rows.length !== 1 || rows[0].id !== {id}) throw new Error("query");
+                        const detail = fs.history.get({id});
+                        if (!detail || detail.response.body !== "hello") throw new Error("get");
+                        if (!fs.history.addTag({id}, "shiro")) throw new Error("addTag");
+                        if (!fs.history.setNote({id}, "verified")) throw new Error("setNote");
+                        const d2 = fs.history.get({id});
+                        if (!d2.tags.includes("shiro") || d2.note !== "verified") throw new Error("after tag/note");
+
+                        if (fs.clipboard.read() !== "initial") throw new Error("clip read");
+                        fs.clipboard.write("updated-clip");
+                        if (fs.clipboard.read() !== "updated-clip") throw new Error("clip write");
+
+                        fs.notify("found shiro", "success");
+                        fs.repeater.open({{ scheme: "https", host: "shiro.local", port: 443, path: "/login" }});
+                        fs.terminal.run("echo test", {{ execute: true }});
+                        return true;
+                    }})()"#,
+                    id = inserted.id
+                ))
+                .expect("eval host apis");
+            assert!(ok);
+
+            // Switch to Render phase -> side-effecting calls must throw
+            inv.set_hook_phase(HookKind::Render, 500);
+            for call in [
+                r#"fs.notify("x")"#,
+                r#"fs.clipboard.write("x")"#,
+                r#"fs.repeater.open({host:"a"})"#,
+                r#"fs.terminal.run("ls")"#,
+            ] {
+                assert!(
+                    c.eval::<bool, _>(call).is_err(),
+                    "render() must reject {call}"
+                );
+                let _ = c.catch();
+            }
+        });
+
+        let emitted = events.lock().expect("lock");
+        assert!(emitted.iter().any(|e| matches!(e, PluginHostEvent::Notify { message, .. } if message == "found shiro")));
+        assert!(emitted.iter().any(|e| matches!(e, PluginHostEvent::CopyClipboard { text } if text == "updated-clip")));
+        assert!(emitted.iter().any(|e| matches!(e, PluginHostEvent::OpenRepeater(_))));
+        assert!(emitted.iter().any(|e| matches!(e, PluginHostEvent::RunTerminal(_))));
+        assert!(emitted.iter().any(|e| matches!(e, PluginHostEvent::HistoryChanged)));
     }
 }

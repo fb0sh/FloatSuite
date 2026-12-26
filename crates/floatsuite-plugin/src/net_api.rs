@@ -660,7 +660,7 @@ fn parse_request_spec<'js>(
 fn extract_raw_request_line_meta(raw: &[u8]) -> (String, String, String) {
     let first_line_end = raw.iter().position(|&b| b == b'\n').unwrap_or(raw.len());
     let first_line = String::from_utf8_lossy(&raw[..first_line_end]);
-    let mut parts = first_line.trim().split_whitespace();
+    let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_ascii_uppercase();
     let target = parts.next().unwrap_or("/");
     let (path, query) = match target.split_once('?') {
@@ -787,6 +787,7 @@ fn rewrite_raw_first_line_to_absolute(raw: &[u8], target: &TargetEndpoint) -> Ve
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_via_http_proxy(
     proxy_url: &ParsedUrl,
     target: &TargetEndpoint,
@@ -1130,7 +1131,7 @@ async fn execute_http_spec_inner(
                     if next_url.host != url.host || next_url.port != url.port {
                         headers.retain(|(k, _)| !k.eq_ignore_ascii_case("host"));
                     }
-                    if matches!(raw_resp.status_code, 301 | 302 | 303)
+                    if matches!(raw_resp.status_code, 301..=303)
                         && !matches!(method.as_str(), "GET" | "HEAD")
                     {
                         method = "GET".to_owned();
