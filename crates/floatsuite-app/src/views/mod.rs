@@ -1574,41 +1574,49 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             repeater::show_repeater_view(app, tab_id, rep_id, &title, ui);
         }
         TabKind::File(file_id) => {
-            let editor_plugin_actions =
-                app.plugin_actions_for_target(floatsuite_plugin::ActionTarget::Editor);
-            let mut dirty_update: Option<bool> = None;
-            let mut want_save = false;
-            let mut editor_plugin_act: Option<(
-                plugin_menu::PluginMenuInvocation,
-                Option<String>,
-            )> = None;
-            if let Some(file) = app.files.get_mut(&file_id) {
-                let out = file_editor::show_file_editor(
-                    file,
-                    &title,
-                    &app.clipboard,
-                    &editor_plugin_actions,
-                    ui,
-                );
-                dirty_update = out.dirty_changed;
-                want_save = out.save_clicked;
-                editor_plugin_act = out.plugin_action;
-            }
-            if let Some(dirty) = dirty_update {
-                app.set_tab_dirty(tab_id, dirty);
-            }
-            if want_save {
-                app.save_active_tab();
-            }
-            if let Some((inv, selection)) = editor_plugin_act {
-                app.trigger_editor_plugin_action(
-                    file_id,
-                    selection,
-                    inv.plugin_id,
-                    inv.plugin_name,
-                    inv.action_id,
-                    inv.action_title,
-                );
+            let builtin_section = app
+                .files
+                .get(&file_id)
+                .and_then(|f| app.settings_section_for_path(&f.path));
+            if let Some(section) = builtin_section {
+                settings::show_standalone_config_toml_tab(app, tab_id, file_id, section, &title, ui);
+            } else {
+                let editor_plugin_actions =
+                    app.plugin_actions_for_target(floatsuite_plugin::ActionTarget::Editor);
+                let mut dirty_update: Option<bool> = None;
+                let mut want_save = false;
+                let mut editor_plugin_act: Option<(
+                    plugin_menu::PluginMenuInvocation,
+                    Option<String>,
+                )> = None;
+                if let Some(file) = app.files.get_mut(&file_id) {
+                    let out = file_editor::show_file_editor(
+                        file,
+                        &title,
+                        &app.clipboard,
+                        &editor_plugin_actions,
+                        ui,
+                    );
+                    dirty_update = out.dirty_changed;
+                    want_save = out.save_clicked;
+                    editor_plugin_act = out.plugin_action;
+                }
+                if let Some(dirty) = dirty_update {
+                    app.set_tab_dirty(tab_id, dirty);
+                }
+                if want_save {
+                    app.save_active_tab();
+                }
+                if let Some((inv, selection)) = editor_plugin_act {
+                    app.trigger_editor_plugin_action(
+                        file_id,
+                        selection,
+                        inv.plugin_id,
+                        inv.plugin_name,
+                        inv.action_id,
+                        inv.action_title,
+                    );
+                }
             }
         }
         TabKind::Plugin(plugin_tab_id) => {

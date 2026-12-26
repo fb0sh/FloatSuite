@@ -10,6 +10,8 @@ use crate::state::{
     TomlEditMode, build_theme,
 };
 use crate::views::ai_sidebar::{format_token_count, reasoning_label};
+use crate::views::file_editor::show_code_canvas;
+use crate::views::toml_meta::TomlMeta;
 use crate::views::{active_tab_bg, show_quiet_empty, with_chrome_icons};
 
 /// Built-in AI API provider presets for quick base URL setup.
@@ -234,11 +236,18 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         });
                 }
 
+                let section_meta = app.config_meta.get(&active_section).cloned();
                 match active_section {
-                    SettingsSection::Ai => show_ai_settings_section(app, ui),
-                    SettingsSection::Proxy => show_proxy_settings_section(app, ui),
-                    SettingsSection::Workbench => show_workbench_settings_section(app, ui),
-                    SettingsSection::Plugins => show_plugins_settings_section(app, ui),
+                    SettingsSection::Ai => show_ai_settings_section(app, section_meta.as_ref(), ui),
+                    SettingsSection::Proxy => {
+                        show_proxy_settings_section(app, section_meta.as_ref(), ui)
+                    }
+                    SettingsSection::Workbench => {
+                        show_workbench_settings_section(app, section_meta.as_ref(), ui)
+                    }
+                    SettingsSection::Plugins => {
+                        show_plugins_settings_section(app, section_meta.as_ref(), ui)
+                    }
                 }
             });
         });
@@ -285,6 +294,297 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
+/// Renders a standalone built-in `.floatsuite/config/{ai,proxy,workbench,plugins}.toml` tab using
+/// the exact same visual section view embedded inside the unified Settings tab (`TabKind::Settings`),
+/// plus a slim `可视化 | 源码` toggle, `恢复默认`, and live syntax-highlighted source editor.
+pub fn show_standalone_config_toml_tab(
+    app: &mut FloatSuiteApp,
+    tab_id: u64,
+    file_id: u64,
+    section: SettingsSection,
+    title: &str,
+    ui: &mut Ui<'_>,
+) {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+
+    let (mode, dirty, load_failed, load_err, parsed_meta) = {
+        let Some(file) = app.files.get(&file_id) else {
+            return;
+        };
+        let meta = toml::from_str::<toml::Table>(&file.content)
+            .ok()
+            .map(|tbl| TomlMeta::from_table(&tbl))
+            .filter(|m| m.present);
+        (
+            file.toml_mode,
+            file.dirty,
+            file.load_failed,
+            file.error.clone(),
+            meta,
+        )
+    };
+
+    if load_failed {
+        let msg = load_err
+            .as_deref()
+            .unwrap_or("文件读取失败，已阻止编辑与保存以避免覆盖原文件");
+        ui.column().fill().bg(t.background).p(16).children(|ui| {
+            ui.alert(format_args!("{msg}"))
+                .title("无法读取文件")
+                .danger();
+        });
+        return;
+    }
+
+    let bar_bg = if is_dark {
+        Color::hex(0x1c2029)
+    } else {
+        Color::hex(0xfafbfc)
+    };
+    let seg_bg = if is_dark {
+        Color::hex(0x252a36)
+    } else {
+        Color::hex(0xedeff3)
+    };
+    let seg_active_bg = if is_dark {
+        Color::hex(0x323949)
+    } else {
+        Color::hex(0xffffff)
+    };
+
+    let default_icon = match section {
+        SettingsSection::Ai => IconName::MessageSquare,
+        SettingsSection::Proxy => IconName::Shield,
+        SettingsSection::Workbench => IconName::Settings,
+        SettingsSection::Plugins => IconName::Plug,
+    };
+    let header_icon = parsed_meta
+        .as_ref()
+        .and_then(|m| m.icon)
+        .unwrap_or(default_icon);
+    let header_subtitle = parsed_meta
+        .as_ref()
+        .and_then(|m| m.subtitle.as_deref())
+        .unwrap_or("保存后自动热重载");
+
+    let mut next_mode: Option<TomlEditMode> = None;
+    let mut want_save = false;
+    let mut dirty_update: Option<bool> = None;
+    let mut open_reset_confirm = false;
+    let mut editor_plugin_act: Option<(
+        crate::views::plugin_menu::PluginMenuInvocation,
+        Option<String>,
+    )> = None;
+
+    ui.column().fill().bg(t.background).children(|ui| {
+        // Slim Winc top strip matching generic `.toml` tabs
+        ui.row()
+            .w_fill()
+            .h(34)
+            .px(12)
+            .gap(8)
+            .items_center()
+            .bg(bar_bg)
+            .children(|ui| {
+                ui.icon(header_icon).text_color(t.muted_foreground);
+                ui.text(title).text_size(12.5);
+                ui.text(header_subtitle).text_size(11.5).muted();
+                if dirty {
+                    ui.badge("未保存").warning();
+                }
+
+                ui.spacer();
+
+                ui.row()
+                    .p(2)
+                    .gap(2)
+                    .rounded(7)
+                    .bg(seg_bg)
+                    .items_center()
+                    .children(|ui| {
+                        let vis_active = mode == TomlEditMode::Visual;
+                        let src_active = mode == TomlEditMode::Source;
+
+                        ui.row()
+                            .rounded(5)
+                            .when(vis_active, |r| r.bg(seg_active_bg))
+                            .children(|ui| {
+                                if ui
+                                    .button("可视化")
+                                    .small()
+                                    .ghost()
+                                    .aria_label("TOML 可视化模式")
+                                    .clicked()
+                                {
+                                    next_mode = Some(TomlEditMode::Visual);
+                                }
+                            });
+
+                        ui.row()
+                            .rounded(5)
+                            .when(src_active, |r| r.bg(seg_active_bg))
+                            .children(|ui| {
+                                if ui
+                                    .button("源码")
+                                    .small()
+                                    .ghost()
+                                    .aria_label("TOML 源码模式")
+                                    .clicked()
+                                {
+                                    next_mode = Some(TomlEditMode::Source);
+                                }
+                            });
+                    });
+
+                if ui
+                    .button("恢复默认")
+                    .icon(IconName::Refresh)
+                    .small()
+                    .ghost()
+                    .aria_label(format_args!("恢复全部默认 {title}"))
+                    .tooltip("将该配置文件恢复为默认值")
+                    .clicked()
+                {
+                    open_reset_confirm = true;
+                }
+
+                if mode == TomlEditMode::Source || dirty {
+                    let save_btn = if dirty {
+                        ui.button("保存")
+                            .icon(IconName::Save)
+                            .small()
+                            .primary()
+                            .aria_label(format_args!("保存 {title}"))
+                    } else {
+                        ui.button("保存")
+                            .icon(IconName::Save)
+                            .small()
+                            .ghost()
+                            .disabled(true)
+                            .aria_label(format_args!("保存 {title}"))
+                    };
+                    if save_btn.clicked() {
+                        want_save = true;
+                    }
+                }
+            });
+
+        ui.separator();
+
+        match mode {
+            TomlEditMode::Source => {
+                let editor_plugin_actions =
+                    app.plugin_actions_for_target(floatsuite_plugin::ActionTarget::Editor);
+                if let Some(file) = app.files.get_mut(&file_id) {
+                    let out = show_code_canvas(
+                        file,
+                        title,
+                        &app.clipboard,
+                        &editor_plugin_actions,
+                        ui,
+                    );
+                    dirty_update = out.dirty_changed;
+                    if out.save_clicked {
+                        want_save = true;
+                    }
+                    editor_plugin_act = out.plugin_action;
+                }
+            }
+            TomlEditMode::Visual => {
+                let section_meta = parsed_meta
+                    .as_ref()
+                    .or_else(|| app.config_meta.get(&section))
+                    .cloned();
+                ui.scroll().fill().px(28).py(22).children(|ui| {
+                    ui.column().w_fill().max_w(680).gap(16).children(|ui| {
+                        if dirty {
+                            ui.row()
+                                .w_fill()
+                                .px(12)
+                                .py(8)
+                                .gap(10)
+                                .rounded(8)
+                                .bg(t.warning.alpha(if is_dark { 0.16 } else { 0.10 }))
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text(format_args!(
+                                        "{title} 在源码视图存在未保存修改，保存后将同步到下方表单"
+                                    ))
+                                    .text_size(11.5)
+                                    .w_fill();
+                                    if ui
+                                        .button("保存并同步")
+                                        .small()
+                                        .primary()
+                                        .clicked()
+                                    {
+                                        want_save = true;
+                                    }
+                                });
+                        }
+                        match section {
+                            SettingsSection::Ai => {
+                                show_ai_settings_section(app, section_meta.as_ref(), ui)
+                            }
+                            SettingsSection::Proxy => {
+                                show_proxy_settings_section(app, section_meta.as_ref(), ui)
+                            }
+                            SettingsSection::Workbench => {
+                                show_workbench_settings_section(app, section_meta.as_ref(), ui)
+                            }
+                            SettingsSection::Plugins => {
+                                show_plugins_settings_section(app, section_meta.as_ref(), ui)
+                            }
+                        }
+                    });
+                });
+            }
+        }
+    });
+
+    let dialog_id = format!("reset_standalone_config_{file_id}");
+    if open_reset_confirm {
+        ui.open_dialog(dialog_id.as_str());
+    }
+    let reset_desc = format!(
+        "确定要将 {title} 恢复为默认值吗？当前自定义配置将被覆盖并立即生效。"
+    );
+    if ui
+        .alert_dialog(dialog_id.as_str(), "恢复默认配置？")
+        .description(reset_desc.as_str())
+        .cancel("取消")
+        .confirm("恢复默认")
+        .danger()
+        .confirmed()
+        && let Err(err) = app.reset_settings_section_to_defaults(section)
+    {
+        app.status_message = Some(err);
+    }
+
+    if let Some(m) = next_mode
+        && let Some(file) = app.files.get_mut(&file_id)
+    {
+        file.toml_mode = m;
+    }
+    if let Some(d) = dirty_update {
+        app.set_tab_dirty(tab_id, d);
+    }
+    if want_save {
+        app.save_active_tab();
+    }
+    if let Some((inv, selection)) = editor_plugin_act {
+        app.trigger_editor_plugin_action(
+            file_id,
+            selection,
+            inv.plugin_id,
+            inv.plugin_name,
+            inv.action_id,
+            inv.action_title,
+        );
+    }
+}
+
 fn show_no_workspace_placeholder(
     app: &mut FloatSuiteApp,
     icon: IconName,
@@ -314,7 +614,11 @@ fn show_no_workspace_placeholder(
     }
 }
 
-fn show_ai_settings_section(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+fn show_ai_settings_section(
+    app: &mut FloatSuiteApp,
+    meta: Option<&TomlMeta>,
+    ui: &mut Ui<'_>,
+) {
     let t = ui.theme();
     let is_dark = t.is_dark();
 
@@ -358,13 +662,15 @@ fn show_ai_settings_section(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut new_max_tokens: Option<u64> = None;
     let mut do_apply_models_dev = false;
 
-    // Header
+    // Header (reads `[meta].title` / `[meta].description` from ai.toml for WYSIWYG parity)
+    let page_title = meta.and_then(|m| m.title.as_deref()).unwrap_or("AI 助手");
+    let page_desc = meta
+        .and_then(|m| m.description.as_deref())
+        .unwrap_or("配置 OpenAI 兼容对话接口、模型能力与推理强度，保存后立即生效");
     ui.row().w_fill().items_center().gap(10).children(|ui| {
         ui.column().gap(2).w_fill().children(|ui| {
-            ui.text("AI 助手").text_size(16.0);
-            ui.text("配置 OpenAI 兼容对话接口、模型能力与推理强度，保存后立即生效")
-                .text_size(12.0)
-                .muted();
+            ui.text(page_title).text_size(16.0);
+            ui.text(page_desc).text_size(12.0).muted();
         });
         if dirty_conn {
             ui.badge("有未保存变更").warning();
@@ -857,20 +1163,27 @@ fn show_ai_settings_section(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn show_proxy_settings_section(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+fn show_proxy_settings_section(
+    app: &mut FloatSuiteApp,
+    meta: Option<&TomlMeta>,
+    ui: &mut Ui<'_>,
+) {
     let has_workspace = app.workspace.is_some();
     let mut config_changed = false;
     let mut export_ca = false;
 
+    let page_title = meta
+        .and_then(|m| m.title.as_deref())
+        .unwrap_or("代理与 TLS");
+    let page_desc = if has_workspace {
+        meta.and_then(|m| m.description.as_deref())
+            .unwrap_or("代理监听地址、启动拦截与上游证书校验（同步至 .floatsuite/config/proxy.toml）")
+    } else {
+        "当前未打开工作区，修改仅在本次运行生效；打开工作区后持久化至 proxy.toml"
+    };
     ui.column().w_fill().gap(2).children(|ui| {
-        ui.text("代理与 TLS").text_size(16.0);
-        ui.text(if has_workspace {
-            "代理监听地址、启动拦截与上游证书校验（同步至 .floatsuite/config/proxy.toml）"
-        } else {
-            "当前未打开工作区，修改仅在本次运行生效；打开工作区后持久化至 proxy.toml"
-        })
-        .text_size(12.0)
-        .muted();
+        ui.text(page_title).text_size(16.0);
+        ui.text(page_desc).text_size(12.0).muted();
     });
 
     ui.separator();
@@ -1011,17 +1324,25 @@ fn show_proxy_settings_section(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn show_workbench_settings_section(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+fn show_workbench_settings_section(
+    app: &mut FloatSuiteApp,
+    meta: Option<&TomlMeta>,
+    ui: &mut Ui<'_>,
+) {
     let t = ui.theme();
     let is_dark = t.is_dark();
     let mut new_theme: Option<ThemeMode> = None;
     let mut new_preset: Option<KeymapPreset> = None;
 
+    let page_title = meta
+        .and_then(|m| m.title.as_deref())
+        .unwrap_or("工作台与快捷键");
+    let page_desc = meta
+        .and_then(|m| m.description.as_deref())
+        .unwrap_or("外观主题为即时切换，键位方案同步至 .floatsuite/config/workbench.toml");
     ui.column().w_fill().gap(2).children(|ui| {
-        ui.text("工作台与快捷键").text_size(16.0);
-        ui.text("外观主题为即时切换，键位方案同步至 .floatsuite/config/workbench.toml")
-            .text_size(12.0)
-            .muted();
+        ui.text(page_title).text_size(16.0);
+        ui.text(page_desc).text_size(12.0).muted();
     });
 
     ui.separator();
@@ -1137,7 +1458,11 @@ fn show_workbench_settings_section(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn show_plugins_settings_section(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+fn show_plugins_settings_section(
+    app: &mut FloatSuiteApp,
+    meta: Option<&TomlMeta>,
+    ui: &mut Ui<'_>,
+) {
     if app.workspace.is_none() {
         show_no_workspace_placeholder(
             app,
@@ -1170,12 +1495,14 @@ fn show_plugins_settings_section(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut toggle_plugin: Option<(String, bool)> = None;
     let mut reload_plugins = false;
 
+    let page_title = meta.and_then(|m| m.title.as_deref()).unwrap_or("插件控制");
+    let page_desc = meta
+        .and_then(|m| m.description.as_deref())
+        .unwrap_or("启用或禁用已加载的 QuickJS 插件，状态同步至 .floatsuite/config/plugins.toml");
     ui.row().w_fill().items_center().gap(10).children(|ui| {
         ui.column().gap(2).w_fill().children(|ui| {
-            ui.text("插件控制").text_size(16.0);
-            ui.text("启用或禁用已加载的 QuickJS 插件，状态同步至 .floatsuite/config/plugins.toml")
-                .text_size(12.0)
-                .muted();
+            ui.text(page_title).text_size(16.0);
+            ui.text(page_desc).text_size(12.0).muted();
         });
         if ui
             .button("重新加载")

@@ -2539,19 +2539,18 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) Clicking `.floatsuite/config/ai.toml` renders WYSIWYG from its built-in `[_meta]`
-    //    (masked password input, custom labels, locked schema without Add Key bar).
+    // 1) Clicking `.floatsuite/config/ai.toml` standalone renders the exact same AI Settings view
+    //    embedded inside `.floatsuite/config` (presets, Base URL, masked API Key, Test button, model).
     h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
     h.frame();
     h.click(Role::TreeItem, "ai.toml");
     h.frame();
     assert!(h.find(Role::Label, "AI 助手配置").is_some());
-    assert!(h.find(Role::TextInput, "TOML base_url").is_some());
-    assert!(h.find(Role::TextInput, "TOML model").is_some());
-    assert!(h.find(Role::PasswordInput, "TOML api_key").is_some());
-    assert!(h.find(Role::TextInput, "TOML max_tokens").is_some());
-    assert!(h.find(Role::TextInput, "TOML models_dev_url").is_some());
-    assert!(h.find(Role::TextInput, "新增 TOML 键名").is_none());
+    assert!(h.find(Role::TextInput, "AI 接口地址").is_some());
+    assert!(h.find(Role::PasswordInput, "AI API Key").is_some());
+    assert!(h.find(Role::Button, "测试 AI 连接").is_some());
+    assert!(h.find(Role::TextInput, "AI 最大输出 Tokens").is_some());
+    assert!(h.find(Role::Button, "TOML 源码模式").is_some());
 
     // 2) Right-side AI panel opens via the status-bar toggle as a floating card on the right.
     h.click(Role::Button, "切换 AI 面板");
@@ -3032,22 +3031,29 @@ fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) `.floatsuite/config/proxy.toml` ships with built-in `[_meta]` and opens WYSIWYG in Visual
-    //    mode by default (locked fields, custom labels, restore defaults, and hot-reload on save).
+    // 1) `.floatsuite/config/proxy.toml` standalone renders the exact same Proxy Settings view
+    //    as embedded `.floatsuite/config` (instant save & live hot-reload + `可视化 | 源码` toggle).
     h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
     h.frame();
     h.click(Role::TreeItem, "proxy.toml");
     assert!(h.find(Role::Label, "代理与 TLS 配置").is_some());
-    assert!(h.find(Role::TextInput, "TOML listen_addr").is_some());
-    assert!(h.find(Role::Switch, "TOML intercept_on_start").is_some());
-    assert!(h.find(Role::Switch, "TOML strict_upstream_tls").is_some());
-    assert!(h.find(Role::Button, "删除字段 listen_addr").is_none());
+    assert!(h.find(Role::TextInput, "默认监听地址").is_some());
+    assert!(h.find(Role::Switch, "启动时自动开启拦截").is_some());
+    assert!(h.find(Role::Switch, "严格校验上游 TLS 证书").is_some());
+    assert!(h.find(Role::Button, "设置页导出 CA 证书").is_some());
 
-    // Toggle switches visually -> marks dirty, updates TOML content, and Save hot-reloads proxy state.
-    h.click(Role::Switch, "TOML intercept_on_start");
-    h.click(Role::Switch, "TOML strict_upstream_tls");
-    h.click(Role::Button, "保存 proxy.toml");
-    assert!(h.app.proxy.intercept_enabled);
+    // Toggle switches visually -> persists immediately to proxy.toml while preserving `[meta]` + `[layout]`.
+    h.click(Role::Switch, "启动时自动开启拦截");
+    h.click(Role::Switch, "严格校验上游 TLS 证书");
+    h.frame();
+    assert!(
+        h.app
+            .workspace
+            .as_ref()
+            .expect("workspace")
+            .config
+            .intercept_on_start
+    );
     assert!(h.app.proxy.strict_upstream_tls);
     let saved_proxy =
         fs::read_to_string(dir.path().join(".floatsuite/config/proxy.toml")).expect("read proxy.toml");
@@ -3056,7 +3062,7 @@ fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_
     assert!(saved_proxy.contains("[meta]"));
     assert!(saved_proxy.contains("[layout]"));
 
-    // Switching to Source mode shows the live synchronized TOML + `[_meta]` text.
+    // Switching to Source mode shows the live synchronized TOML + `[meta]` + `[layout]` text.
     h.click(Role::Button, "TOML 源码模式");
     assert!(h.find(Role::MultilineTextInput, "文件内容 proxy.toml").is_some());
 
@@ -3372,13 +3378,15 @@ fn unified_settings_tab_handles_provider_presets_connection_test_dirty_warning_a
         )
     });
 
-    // Making an unsaved edit in ai.toml tab surfaces a dirty conflict warning in Settings.
+    // Making an unsaved edit in ai.toml Source tab surfaces a dirty conflict warning in Settings.
     h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
     h.frame();
     h.click(Role::TreeItem, "ai.toml");
     h.frame();
-    h.click(Role::TextInput, "TOML model");
-    h.type_text("-dirty");
+    h.click(Role::Button, "TOML 源码模式");
+    h.frame();
+    h.click(Role::MultilineTextInput, "文件内容 ai.toml");
+    h.type_text("# dirty\n");
     h.frame();
     h.shortcut(Shortcut::command(','));
     h.frame();
@@ -6172,9 +6180,10 @@ export function render() {
     h.frame();
     assert!(
         h.find(Role::Label, "代理与 TLS 配置").is_some(),
-        "built-in proxy.toml should render WYSIWYG from its own [_meta] block"
+        "built-in proxy.toml should render the same Proxy Settings visual page with its [meta] title"
     );
-    assert!(h.find(Role::TextInput, "TOML listen_addr").is_some());
+    assert!(h.find(Role::TextInput, "默认监听地址").is_some());
+    assert!(h.find(Role::Button, "设置页导出 CA 证书").is_some());
     assert!(h.find(Role::Button, "TOML 源码模式").is_some());
 
     // 3) Clicking the row body of `.floatsuite/plugins` opens Plugins management WITHOUT expanding `plugins`.

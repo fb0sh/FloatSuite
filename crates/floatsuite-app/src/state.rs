@@ -1508,6 +1508,9 @@ pub struct FloatSuiteApp {
     pub ai_panel_width: f32,
     pub ai_panel_drag: Option<SidebarDrag>,
     pub settings_section: SettingsSection,
+    /// Cached `[meta]` + `[layout]` parsed from `.floatsuite/config/{ai,proxy,workbench,plugins}.toml`
+    /// so `App::ui` renders WYSIWYG headings/descriptions with zero disk IO.
+    pub config_meta: HashMap<SettingsSection, crate::views::toml_meta::TomlMeta>,
     pub tabs: Vec<TabEntry>,
     pub active_tab_id: Option<u64>,
     pub rename_tab_id: Option<u64>,
@@ -1643,6 +1646,7 @@ impl FloatSuiteApp {
             ai_panel_width: DEFAULT_AI_PANEL_WIDTH,
             ai_panel_drag: None,
             settings_section: SettingsSection::Ai,
+            config_meta: HashMap::new(),
             tabs: Vec::new(),
             active_tab_id: None,
             rename_tab_id: None,
@@ -1764,6 +1768,7 @@ impl FloatSuiteApp {
         self.sidebar_modal_error = None;
         self.pending_delete_paths.clear();
         self.config_fingerprint = config_fp;
+        self.refresh_config_meta();
 
         self.open_history_tab();
         self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
@@ -2486,6 +2491,7 @@ impl FloatSuiteApp {
             Err(err) => (String::new(), Some(format!("读取文件失败: {err}")), true),
         };
         let is_config_toml = self.is_config_toml_path(&path);
+        let builtin_section = self.settings_section_for_path(&path);
         let id = self.alloc_tab_id();
         let mut file_state = FileTabState::new(path, content, error, load_failed);
         file_state.is_config_toml = is_config_toml;
@@ -2493,6 +2499,13 @@ impl FloatSuiteApp {
         self.tabs
             .push(TabEntry::new(id, TabKind::File(id), title, false));
         self.active_tab_id = Some(id);
+        match builtin_section {
+            Some(SettingsSection::Ai) => self.on_ai_panel_opened(),
+            Some(SettingsSection::Plugins) => {
+                self.plugins.list = self.backend.plugin_manager().list_plugins();
+            }
+            _ => {}
+        }
     }
 
     /// Focuses or opens the unified Winc Settings tab at `section`.
@@ -2693,6 +2706,47 @@ impl FloatSuiteApp {
         self.backend.check_plugin_mtime_and_reload(ws_dir);
     }
 
+    /// Returns which built-in Settings section owns `path` if it is one of
+    /// `.floatsuite/config/{ai,proxy,workbench,plugins}.toml`.
+    pub fn settings_section_for_path(&self, path: &Path) -> Option<SettingsSection> {
+        let ws = self.workspace.as_ref()?;
+        if path == ws.ai_config_path() {
+            Some(SettingsSection::Ai)
+        } else if path == ws.proxy_config_path() {
+            Some(SettingsSection::Proxy)
+        } else if path == ws.workbench_config_path() {
+            Some(SettingsSection::Workbench)
+        } else if path == ws.plugins_config_path() {
+            Some(SettingsSection::Plugins)
+        } else {
+            None
+        }
+    }
+
+    /// Refreshes cached `[meta]` + `[layout]` metadata for the 4 built-in config files off `App::ui`.
+    pub fn refresh_config_meta(&mut self) {
+        self.config_meta.clear();
+        let Some(ws) = self.workspace.as_ref() else {
+            return;
+        };
+        let entries = [
+            (SettingsSection::Ai, ws.ai_config_path()),
+            (SettingsSection::Proxy, ws.proxy_config_path()),
+            (SettingsSection::Workbench, ws.workbench_config_path()),
+            (SettingsSection::Plugins, ws.plugins_config_path()),
+        ];
+        for (sec, path) in entries {
+            if let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(tbl) = toml::from_str::<toml::Table>(&raw)
+            {
+                let meta = crate::views::toml_meta::TomlMeta::from_table(&tbl);
+                if meta.present {
+                    self.config_meta.insert(sec, meta);
+                }
+            }
+        }
+    }
+
     /// Returns whether `path` is a `.toml` config file inside `<workspace>/.floatsuite/config/`.
     pub fn is_config_toml_path(&self, path: &Path) -> bool {
         let is_toml = path
@@ -2722,6 +2776,7 @@ impl FloatSuiteApp {
             (prev, next, fp)
         };
         self.config_fingerprint = next_fp;
+        self.refresh_config_meta();
 
         let addr_changed = prev.listen_addr != next.listen_addr;
         let tls_changed = prev.strict_upstream_tls != next.strict_upstream_tls;

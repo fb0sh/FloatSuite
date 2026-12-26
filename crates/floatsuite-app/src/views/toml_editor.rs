@@ -213,9 +213,6 @@ fn show_toml_visual_form(
     meta: &TomlMeta,
     ui: &mut Ui<'_>,
 ) -> bool {
-    let t = ui.theme();
-    let is_dark = t.is_dark();
-
     let mut table = match parsed {
         Ok(tbl) => tbl,
         Err(err) => {
@@ -241,28 +238,17 @@ fn show_toml_visual_form(
         }
     };
 
-    let card_bg = if is_dark {
-        Color::hex(0x1d222c)
-    } else {
-        Color::hex(0xffffff)
-    };
-    let card_border = if is_dark {
-        Color::hex(0x2a303d)
-    } else {
-        Color::hex(0xe5e8ee)
-    };
-
     let mut changed = false;
     let mut remove_keys: Vec<String> = Vec::new();
 
-    ui.scroll().fill().p(20).children(|ui| {
-        ui.column().w_fill().center().children(|ui| {
-            ui.column()
-                .w_fill()
-                .max_w(meta.effective_max_width())
-                .gap(14)
-                .children(|ui| {
-                // 0) Optional `[_meta]` page heading & notice banner
+    // Left-aligned frameless Winc Settings aesthetic matching `views/settings.rs` (`px(28) py(22)`)
+    ui.scroll().fill().px(28).py(22).children(|ui| {
+        ui.column()
+            .w_fill()
+            .max_w(meta.effective_max_width())
+            .gap(16)
+            .children(|ui| {
+                // 0) Optional `[meta]` page heading & notice banner
                 if meta.present
                     && (meta.title.is_some()
                         || meta.description.is_some()
@@ -270,7 +256,7 @@ fn show_toml_visual_form(
                         || meta.locked)
                 {
                     if meta.title.is_some() || meta.description.is_some() || meta.locked {
-                        ui.column().w_fill().gap(4).children(|ui| {
+                        ui.column().w_fill().gap(2).children(|ui| {
                             if meta.title.is_some() || meta.locked {
                                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                                     if let Some(page_title) = meta.title.as_deref() {
@@ -285,7 +271,7 @@ fn show_toml_visual_form(
                                 });
                             }
                             if let Some(desc) = meta.description.as_deref() {
-                                ui.text(desc).text_sm().muted();
+                                ui.text(desc).text_size(12.0).muted();
                             }
                         });
                     }
@@ -307,10 +293,10 @@ fn show_toml_visual_form(
                             MetaTone::Neutral | MetaTone::Accent => {}
                         }
                     }
+                    ui.separator();
                 }
 
-                // 1) Top-level scalar/array keys (respecting `[layout]` columns, ordering, labels,
-                //    descriptions, widgets, locks, defaults, and hidden flags)
+                // 1) Top-level scalar/array keys (flat frameless Winc section matching Settings)
                 let scalar_keys: Vec<String> = sort_keys_by_order(
                     table
                         .iter()
@@ -325,40 +311,33 @@ fn show_toml_visual_form(
                 );
 
                 if !scalar_keys.is_empty() {
-                    ui.column()
-                        .w_fill()
-                        .p(16)
-                        .gap(12)
-                        .rounded(10)
-                        .bg(card_bg)
-                        .border(1, card_border)
-                        .children(|ui| {
-                            if let Some(gt) = meta.general_title.as_deref() {
-                                ui.column().w_fill().gap(2).children(|ui| {
-                                    ui.text(gt).text_size(13.5);
-                                    if let Some(gd) = meta.general_description.as_deref() {
-                                        ui.text(gd).text_size(11.5).muted();
-                                    }
-                                });
-                            } else if let Some(gd) = meta.general_description.as_deref() {
-                                ui.text(gd).text_size(11.5).muted();
-                            }
-                            if render_field_list_in_columns(
-                                None,
-                                &scalar_keys,
-                                &mut table,
-                                meta,
-                                meta.columns,
-                                &mut file.toml_array_drafts,
-                                &mut remove_keys,
-                                ui,
-                            ) {
-                                changed = true;
-                            }
-                        });
+                    ui.column().w_fill().gap(12).children(|ui| {
+                        if let Some(gt) = meta.general_title.as_deref() {
+                            ui.column().w_fill().gap(2).children(|ui| {
+                                ui.text(gt).text_size(13.0);
+                                if let Some(gd) = meta.general_description.as_deref() {
+                                    ui.text(gd).text_size(11.5).muted();
+                                }
+                            });
+                        } else if let Some(gd) = meta.general_description.as_deref() {
+                            ui.text(gd).text_size(11.5).muted();
+                        }
+                        if render_field_list_in_columns(
+                            None,
+                            &scalar_keys,
+                            &mut table,
+                            meta,
+                            meta.columns,
+                            &mut file.toml_array_drafts,
+                            &mut remove_keys,
+                            ui,
+                        ) {
+                            changed = true;
+                        }
+                    });
                 }
 
-                // 2) Nested `[section]` tables rendered as clean Winc section cards (skip UI `[meta]` / `[layout]`)
+                // 2) Nested `[section]` tables rendered as clean frameless Winc sections
                 let table_keys: Vec<String> = sort_keys_by_order(
                     table
                         .iter()
@@ -372,15 +351,16 @@ fn show_toml_visual_form(
                     &meta.order,
                 );
 
-                for sec_key in &table_keys {
+                for (sec_idx, sec_key) in table_keys.iter().enumerate() {
+                    if !scalar_keys.is_empty() || sec_idx > 0 {
+                        ui.separator();
+                    }
                     if let Some(Value::Table(sub)) = table.get_mut(sec_key)
                         && show_toml_section_card(
                             sec_key,
                             sub,
                             meta,
                             &mut file.toml_array_drafts,
-                            card_bg,
-                            card_border,
                             ui,
                         )
                     {
@@ -389,52 +369,46 @@ fn show_toml_visual_form(
                 }
 
                 // 3) Inline "Add Key" bar when `meta.allow_add` is enabled
-                //    (defaults to `true` without `[_meta]`, `false` when `[_meta]` authors a fixed form).
                 if meta.allow_add {
-                    ui.column()
-                        .w_fill()
-                        .p(14)
-                        .gap(8)
-                        .rounded(10)
-                        .bg(card_bg)
-                        .border(1, card_border)
-                        .children(|ui| {
-                            ui.text("添加配置项").text_size(12.0).muted();
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                ui.text_input(&mut file.toml_add_key)
-                                    .placeholder("键名 (例如 timeout)")
-                                    .mono()
-                                    .small()
-                                    .w(180)
-                                    .aria_label("新增 TOML 键名");
-                                ui.text_input(&mut file.toml_add_val)
-                                    .placeholder("值 (自动识别 true/false/数字/字符串)")
-                                    .mono()
-                                    .small()
-                                    .w_fill()
-                                    .aria_label("新增 TOML 值");
-                                let can_add = !file.toml_add_key.trim().is_empty();
-                                if ui
-                                    .button("添加")
-                                    .icon(IconName::Plus)
-                                    .small()
-                                    .outline()
-                                    .disabled(!can_add)
-                                    .aria_label("添加 TOML 配置项")
-                                    .clicked()
-                                {
-                                    let k = file.toml_add_key.trim().to_owned();
-                                    let v = parse_scalar_guess(file.toml_add_val.trim());
-                                    table.insert(k, v);
-                                    file.toml_add_key.clear();
-                                    file.toml_add_val.clear();
-                                    changed = true;
-                                }
-                            });
+                    if !scalar_keys.is_empty() || !table_keys.is_empty() {
+                        ui.separator();
+                    }
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.text("添加配置项").text_size(12.0).muted();
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text_input(&mut file.toml_add_key)
+                                .placeholder("键名 (例如 timeout)")
+                                .mono()
+                                .small()
+                                .w(180)
+                                .aria_label("新增 TOML 键名");
+                            ui.text_input(&mut file.toml_add_val)
+                                .placeholder("值 (自动识别 true/false/数字/字符串)")
+                                .mono()
+                                .small()
+                                .w_fill()
+                                .aria_label("新增 TOML 值");
+                            let can_add = !file.toml_add_key.trim().is_empty();
+                            if ui
+                                .button("添加")
+                                .icon(IconName::Plus)
+                                .small()
+                                .outline()
+                                .disabled(!can_add)
+                                .aria_label("添加 TOML 配置项")
+                                .clicked()
+                            {
+                                let k = file.toml_add_key.trim().to_owned();
+                                let v = parse_scalar_guess(file.toml_add_val.trim());
+                                table.insert(k, v);
+                                file.toml_add_key.clear();
+                                file.toml_add_val.clear();
+                                changed = true;
+                            }
                         });
+                    });
                 }
             });
-        });
     });
 
     for k in remove_keys {
@@ -457,8 +431,6 @@ fn show_toml_section_card(
     sub: &mut toml::Table,
     meta: &TomlMeta,
     array_drafts: &mut std::collections::HashMap<String, String>,
-    card_bg: Color,
-    card_border: Color,
     ui: &mut Ui<'_>,
 ) -> bool {
     let sec_meta = meta.section(prefix);
@@ -503,99 +475,84 @@ fn show_toml_section_card(
 
     ui.key(("toml_section", prefix), |ui| {
         if !scalar_keys.is_empty() || nested_keys.is_empty() {
-            ui.column()
-                .w_fill()
-                .p(16)
-                .gap(12)
-                .rounded(10)
-                .bg(card_bg)
-                .border(1, card_border)
-                .children(|ui| {
-                    // Section header (supports custom `[_meta.sections.<path>]` title/description/collapsible)
-                    ui.row()
-                        .w_fill()
-                        .items_center()
-                        .justify_between()
-                        .gap(8)
-                        .children(|ui| {
-                            ui.column().w_fill().gap(2).children(|ui| {
-                                ui.row().gap(6).items_center().children(|ui| {
-                                    if let Some(custom_title) =
-                                        sec_meta.and_then(|s| s.title.as_deref())
-                                    {
-                                        ui.text(custom_title).text_size(13.5);
-                                        if meta.show_keys {
-                                            ui.text(format_args!("[{prefix}]"))
-                                                .mono()
-                                                .text_size(11.5)
-                                                .muted();
-                                        }
-                                    } else {
-                                        ui.text(format_args!("[{prefix}]")).mono().text_size(12.5);
-                                    }
-                                    if sec_meta.is_some_and(|s| s.locked) && !meta.locked {
-                                        ui.badge("锁定").tone(cpui::Tone::Neutral);
-                                    }
-                                });
-                                if let Some(desc) = sec_meta.and_then(|s| s.description.as_deref())
+            ui.column().w_fill().gap(12).children(|ui| {
+                // Section header (frameless Winc Settings style)
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            ui.row().gap(6).items_center().children(|ui| {
+                                if let Some(custom_title) =
+                                    sec_meta.and_then(|s| s.title.as_deref())
                                 {
-                                    ui.text(desc).text_size(11.5).muted();
+                                    ui.text(custom_title).text_size(13.0);
+                                    if meta.show_keys {
+                                        ui.text(format_args!("[{prefix}]"))
+                                            .mono()
+                                            .text_size(11.5)
+                                            .muted();
+                                    }
+                                } else {
+                                    ui.text(format_args!("[{prefix}]")).mono().text_size(12.5);
+                                }
+                                if sec_meta.is_some_and(|s| s.locked) && !meta.locked {
+                                    ui.badge("锁定").tone(cpui::Tone::Neutral);
                                 }
                             });
-                            if collapsible {
-                                let toggle_label = if is_open { "收起" } else { "展开" };
-                                if ui
-                                    .button(toggle_label)
-                                    .icon(if is_open {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .small()
-                                    .ghost()
-                                    .aria_label(format_args!("折叠分组 {prefix}"))
-                                    .clicked()
-                                {
-                                    toggle_sec_open = true;
-                                }
+                            if let Some(desc) = sec_meta.and_then(|s| s.description.as_deref()) {
+                                ui.text(desc).text_size(11.5).muted();
                             }
                         });
-
-                    if is_open {
-                        if scalar_keys.is_empty() {
-                            ui.text("（空表）").text_size(11.5).muted();
-                        } else {
-                            let sec_cols = sec_meta.and_then(|s| s.columns).unwrap_or(meta.columns);
-                            if render_field_list_in_columns(
-                                Some(prefix),
-                                &scalar_keys,
-                                sub,
-                                meta,
-                                sec_cols,
-                                array_drafts,
-                                &mut remove_keys,
-                                ui,
-                            ) {
-                                changed = true;
+                        if collapsible {
+                            let toggle_label = if is_open { "收起" } else { "展开" };
+                            if ui
+                                .button(toggle_label)
+                                .icon(if is_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .small()
+                                .ghost()
+                                .aria_label(format_args!("折叠分组 {prefix}"))
+                                .clicked()
+                            {
+                                toggle_sec_open = true;
                             }
                         }
+                    });
+
+                if is_open {
+                    if scalar_keys.is_empty() {
+                        ui.text("（空表）").text_size(11.5).muted();
+                    } else {
+                        let sec_cols = sec_meta.and_then(|s| s.columns).unwrap_or(meta.columns);
+                        if render_field_list_in_columns(
+                            Some(prefix),
+                            &scalar_keys,
+                            sub,
+                            meta,
+                            sec_cols,
+                            array_drafts,
+                            &mut remove_keys,
+                            ui,
+                        ) {
+                            changed = true;
+                        }
                     }
-                });
+                }
+            });
         }
 
         if is_open {
             for nested in &nested_keys {
                 if let Some(Value::Table(child)) = sub.get_mut(nested) {
                     let child_prefix = format!("{prefix}.{nested}");
-                    if show_toml_section_card(
-                        &child_prefix,
-                        child,
-                        meta,
-                        array_drafts,
-                        card_bg,
-                        card_border,
-                        ui,
-                    ) {
+                    ui.separator();
+                    if show_toml_section_card(&child_prefix, child, meta, array_drafts, ui) {
                         changed = true;
                     }
                 }
