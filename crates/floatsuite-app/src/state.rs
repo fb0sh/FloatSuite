@@ -1947,7 +1947,7 @@ impl FloatSuiteApp {
         if self.is_config_toml_path(src) || self.is_config_toml_path(&dest) {
             self.refresh_config_meta();
         }
-        if self.is_plugin_js_path(src) || self.is_plugin_js_path(&dest) {
+        if self.is_plugin_related_path(src) || self.is_plugin_related_path(&dest) {
             self.reload_plugins();
         }
         self.tree_selected = Some(dest.clone());
@@ -1994,20 +1994,10 @@ impl FloatSuiteApp {
         } else {
             let mut copied_paths = Vec::new();
             for src in &clip.paths {
-                let copied = if self.is_global_path(src) && self.is_global_path(dest_dir) {
-                    self.global_dir
-                        .copy_entry(src, dest_dir)
-                        .map_err(|err| format!("粘贴失败: {err}"))?
-                } else {
-                    let Some(ws) = &self.workspace else {
-                        return Err("未打开工作区".to_owned());
-                    };
-                    ws.copy_entry(src, dest_dir)
-                        .map_err(|err| format!("粘贴失败: {err}"))?
-                };
+                let copied = self.copy_managed_entry(src, dest_dir)?;
                 copied_paths.push(copied);
             }
-            let any_plugin = copied_paths.iter().any(|p| self.is_plugin_js_path(p));
+            let any_plugin = copied_paths.iter().any(|p| self.is_plugin_related_path(p));
             let any_cfg = copied_paths.iter().any(|p| self.is_config_toml_path(p));
             self.refresh_file_tree();
             if any_cfg {
@@ -2032,6 +2022,161 @@ impl FloatSuiteApp {
         }
     }
 
+    fn is_within_managed_root(&self, path: &Path) -> bool {
+        self.is_global_path(path)
+            || self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| path.starts_with(&ws.root))
+    }
+
+    fn is_protected_managed_path(&self, path: &Path) -> bool {
+        self.global_dir.is_protected_path(path)
+            || self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.is_protected_path(path))
+    }
+
+    fn is_plugin_related_path(&self, path: &Path) -> bool {
+        self.is_plugin_js_path(path)
+            || is_plugin_bundle_dir(path)
+            || path.starts_with(self.global_dir.plugins_dir())
+            || self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| path.starts_with(ws.plugins_dir()))
+    }
+
+    fn move_managed_entry(&self, src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+        if self.is_global_path(src) && self.is_global_path(dest_dir) {
+            return self
+                .global_dir
+                .move_entry(src, dest_dir)
+                .map_err(|err| format!("移动失败: {err}"));
+        }
+        if !self.is_global_path(src) && !self.is_global_path(dest_dir) {
+            let Some(ws) = &self.workspace else {
+                return Err("未打开工作区".to_owned());
+            };
+            return ws
+                .move_entry(src, dest_dir)
+                .map_err(|err| format!("移动失败: {err}"));
+        }
+        // Cross-root move between workspace and global `~/.floatsuite`.
+        if !self.is_within_managed_root(src) || !self.is_within_managed_root(dest_dir) {
+            return Err("移动失败: 路径超出管理范围".to_owned());
+        }
+        if self.is_protected_managed_path(src) {
+            return Err("移动失败: 不能移动受保护的内置项目".to_owned());
+        }
+        if !dest_dir.is_dir() {
+            return Err("移动失败: 目标不是文件夹".to_owned());
+        }
+        if src.is_dir() && (dest_dir == src || dest_dir.starts_with(src)) {
+            return Err("移动失败: 不能将文件夹移动到自身内部".to_owned());
+        }
+        let file_name = src
+            .file_name()
+            .ok_or_else(|| "移动失败: 无效的文件名".to_owned())?;
+        let dest = dest_dir.join(file_name);
+        if dest == src {
+            return Ok(dest);
+        }
+        if dest.exists() {
+            return Err(format!(
+                "移动失败: 目标位置已存在同名项 {}",
+                file_name.to_string_lossy()
+            ));
+        }
+        if fs::rename(src, &dest).is_err() {
+            // Cross-device fallback (e.g. moving between different disks/mount points).
+            if src.is_dir() {
+                copy_dir_recursive(src, &dest)
+                    .map_err(|err| format!("移动失败: {err}"))?;
+                fs::remove_dir_all(src).map_err(|err| format!("移动后清理源目录失败: {err}"))?;
+            } else {
+                fs::copy(src, &dest).map_err(|err| format!("移动失败: {err}"))?;
+                fs::remove_file(src).map_err(|err| format!("移动后清理源文件失败: {err}"))?;
+            }
+        }
+        Ok(dest)
+    }
+
+    fn copy_managed_entry(&self, src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+        if self.is_global_path(src) && self.is_global_path(dest_dir) {
+            return self
+                .global_dir
+                .copy_entry(src, dest_dir)
+                .map_err(|err| format!("粘贴失败: {err}"));
+        }
+        if !self.is_global_path(src) && !self.is_global_path(dest_dir) {
+            let Some(ws) = &self.workspace else {
+                return Err("未打开工作区".to_owned());
+            };
+            return ws
+                .copy_entry(src, dest_dir)
+                .map_err(|err| format!("粘贴失败: {err}"));
+        }
+        // Cross-root copy between workspace and global `~/.floatsuite`.
+        if !self.is_within_managed_root(src) || !self.is_within_managed_root(dest_dir) {
+            return Err("粘贴失败: 路径超出管理范围".to_owned());
+        }
+        if src == self.global_dir.root()
+            || self.workspace.as_ref().is_some_and(|ws| {
+                src == ws.root
+                    || src == ws.floatsuite_dir()
+                    || src == ws.history_db_path()
+                    || src == ws.data_db_path()
+                    || src == ws.stream_proxy_path()
+            })
+        {
+            return Err("粘贴失败: 不能复制受保护的核心项目".to_owned());
+        }
+        if !dest_dir.is_dir() {
+            return Err("粘贴失败: 目标不是文件夹".to_owned());
+        }
+        if src.is_dir() && (dest_dir == src || dest_dir.starts_with(src)) {
+            return Err("粘贴失败: 不能将文件夹复制到自身内部".to_owned());
+        }
+        let name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "粘贴失败: 无效的文件名".to_owned())?;
+        let mut dest = dest_dir.join(name);
+        if dest.exists() {
+            let (stem, ext) = if src.is_dir() {
+                (name.to_owned(), None)
+            } else {
+                match name.rsplit_once('.') {
+                    Some((s, e)) if !s.is_empty() => (s.to_owned(), Some(e.to_owned())),
+                    _ => (name.to_owned(), None),
+                }
+            };
+            for idx in 1u32..=10_000 {
+                let suffix = if idx == 1 {
+                    " copy".to_owned()
+                } else {
+                    format!(" copy {idx}")
+                };
+                let candidate = match &ext {
+                    Some(e) => dest_dir.join(format!("{stem}{suffix}.{e}")),
+                    None => dest_dir.join(format!("{stem}{suffix}")),
+                };
+                if !candidate.exists() {
+                    dest = candidate;
+                    break;
+                }
+            }
+        }
+        if src.is_dir() {
+            copy_dir_recursive(src, &dest).map_err(|err| format!("粘贴失败: {err}"))?;
+        } else {
+            fs::copy(src, &dest).map_err(|err| format!("粘贴失败: {err}"))?;
+        }
+        Ok(dest)
+    }
+
     /// Duplicates `src` directly inside its parent folder (macOS / Winc style).
     pub fn sidebar_duplicate(&mut self, src: &Path) -> Result<PathBuf, String> {
         let parent = src
@@ -2053,7 +2198,7 @@ impl FloatSuiteApp {
         if self.is_config_toml_path(&copied) {
             self.refresh_config_meta();
         }
-        if self.is_plugin_js_path(&copied) {
+        if self.is_plugin_related_path(&copied) {
             self.reload_plugins();
         }
         self.tree_expanded.insert(parent);
@@ -2088,19 +2233,9 @@ impl FloatSuiteApp {
         let mut any_plugin = false;
         let mut any_cfg = false;
         for src in &pruned {
-            let dest = if self.is_global_path(src) && self.is_global_path(dest_dir) {
-                self.global_dir
-                    .move_entry(src, dest_dir)
-                    .map_err(|err| format!("移动失败: {err}"))?
-            } else {
-                let Some(ws) = &self.workspace else {
-                    return Err("未打开工作区".to_owned());
-                };
-                ws.move_entry(src, dest_dir)
-                    .map_err(|err| format!("移动失败: {err}"))?
-            };
+            let dest = self.move_managed_entry(src, dest_dir)?;
             if dest != *src {
-                any_plugin |= self.is_plugin_js_path(src) || self.is_plugin_js_path(&dest);
+                any_plugin |= self.is_plugin_related_path(src) || self.is_plugin_related_path(&dest);
                 any_cfg |= self.is_config_toml_path(src) || self.is_config_toml_path(&dest);
                 self.remap_open_paths(src, &dest);
                 moved_pairs.push(dest);
@@ -2171,7 +2306,7 @@ impl FloatSuiteApp {
                 .retain(|p| p != target && !p.starts_with(target));
             self.tree_expanded
                 .retain(|p| p != target && !p.starts_with(target));
-            any_plugin |= self.is_plugin_js_path(target);
+            any_plugin |= self.is_plugin_related_path(target);
             any_cfg |= self.is_config_toml_path(target);
             deleted_count += 1;
         }
@@ -2323,6 +2458,28 @@ impl FloatSuiteApp {
                 rep.path = Some(next.clone());
                 if let Some(name) = next.file_name().map(|n| n.to_string_lossy().into_owned()) {
                     updated_titles.insert(TabKind::Repeater(id), name);
+                }
+            }
+        }
+        for (&id, plugin_tab) in &mut self.plugin_tabs {
+            if let Some(next_bundle) = remap(&plugin_tab.bundle_dir) {
+                plugin_tab.bundle_dir = next_bundle.clone();
+                if let Some(next_entry) = remap(&plugin_tab.entry_path) {
+                    plugin_tab.entry_path = next_entry;
+                }
+                if let Some(name) = next_bundle
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                {
+                    updated_titles.insert(TabKind::Plugin(id), name);
+                }
+            }
+        }
+        for (&id, db) in &mut self.databases {
+            if let Some(next) = remap(&db.path) {
+                db.path = next.clone();
+                if let Some(name) = next.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                    updated_titles.insert(TabKind::Database(id), name);
                 }
             }
         }

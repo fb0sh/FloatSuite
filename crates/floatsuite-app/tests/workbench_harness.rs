@@ -6671,6 +6671,89 @@ fn workspace_omits_config_dir_and_uses_global_config_across_projects() {
     assert!(h.find(Role::TreeItem, ".floatsuite").is_some());
 }
 
+#[test]
+fn sidebar_drag_and_drop_moves_directories_and_plugins_between_workspace_and_global() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let custom_folder = dir.path().join("my-templates");
+    fs::create_dir_all(&custom_folder).expect("create custom folder");
+    fs::write(custom_folder.join("hello.txt"), "world").expect("write hello.txt");
+
+    let ws_plugin = dir.path().join(".floatsuite/plugins/promote-me.plugin");
+    fs::create_dir_all(&ws_plugin).expect("create ws plugin");
+    fs::write(
+        ws_plugin.join("index.js"),
+        "export const manifest = { id: \"promote-me\", name: \"Promote Me\", version: \"1.0.0\" };\n",
+    )
+    .expect("write plugin index.js");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "promote-me")
+    });
+
+    // 1) Drag a project directory directly onto `~/.floatsuite` in the sidebar.
+    let from = h.get(Role::TreeItem, "my-templates").center();
+    let to = h.get(Role::TreeItem, "~/.floatsuite").center();
+    h.drag_at(from, to);
+    h.frame();
+
+    let moved_folder = h.app.global_dir.root.join("my-templates");
+    assert!(
+        moved_folder.join("hello.txt").is_file(),
+        "dragging a directory onto ~/.floatsuite must move it into global_dir; status={:?}",
+        h.app.status_message
+    );
+    assert!(!custom_folder.exists());
+
+    // 2) Drag a `.plugin/` bundle from `.floatsuite/plugins/` onto `~/.floatsuite/plugins/` and
+    //    verify plugins hot-reload with the new global path.
+    h.app
+        .tree_expanded
+        .insert(dir.path().join(".floatsuite/plugins"));
+    h.app.tree_expanded.insert(h.app.global_dir.root.clone());
+    h.frame();
+
+    let plugin_from = h.get(Role::TreeItem, "promote-me.plugin").center();
+    // First `plugins` item in the sidebar belongs to `~/.floatsuite/plugins` (mounted on top).
+    let global_plugins_to = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .filter(|e| e.name() == Some("plugins"))
+        .min_by(|a, b| a.rect().y.total_cmp(&b.rect().y))
+        .expect("global plugins tree item")
+        .center();
+    h.drag_at(plugin_from, global_plugins_to);
+    h.frame();
+
+    let promoted_bundle = h.app.global_dir.plugins_dir().join("promote-me.plugin");
+    assert!(
+        promoted_bundle.join("index.js").is_file(),
+        "dragging .plugin/ bundle into ~/.floatsuite/plugins must succeed; status={:?}",
+        h.app.status_message
+    );
+    assert!(!ws_plugin.exists());
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.plugins.list.iter().any(|p| {
+            p.manifest.id == "promote-me" && p.bundle_dir.as_deref() == Some(promoted_bundle.as_path())
+        })
+    });
+
+    // 3) Drag the directory back from `~/.floatsuite` into the project `.floatsuite` or root via Copy+Paste.
+    let back_dest = dir.path().to_path_buf();
+    h.app
+        .sidebar_move(&moved_folder, &back_dest)
+        .expect("move directory back from global to workspace");
+    assert!(dir.path().join("my-templates/hello.txt").is_file());
+    assert!(!moved_folder.exists());
+}
+
 
 
 
