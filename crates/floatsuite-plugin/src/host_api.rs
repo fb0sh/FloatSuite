@@ -1336,8 +1336,9 @@ pub(crate) fn install_host_api<'js>(
     )?;
     fs_obj.set(
         "bundle",
-        build_bundle_obj(ctx, active_plugin, state_store)?,
+        build_bundle_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
+    crate::net_api::install_net_api(ctx, &fs_obj, active_plugin, state_store)?;
     ctx.globals().set("fs", fs_obj)?;
     Ok(())
 }

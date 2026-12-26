@@ -8,6 +8,7 @@
 
 pub mod host_api;
 pub mod manager;
+pub mod net_api;
 pub mod pool;
 pub mod quickjs;
 pub mod runtime;
