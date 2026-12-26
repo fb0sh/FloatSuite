@@ -1,5 +1,7 @@
 //! Repeater view: target controls, send/cancel/save, session history stepper, and split editor.
 
+use std::path::PathBuf;
+
 use cpui::{IconName, Ui};
 use floatsuite_plugin::ActionTarget;
 
@@ -29,6 +31,7 @@ enum RepeaterAction {
     Send,
     Cancel,
     Save,
+    OpenAsSource(PathBuf),
     StepPrev,
     StepNext,
     OpenInBrowser,
@@ -115,6 +118,7 @@ pub fn show_repeater_view(
                         .select(&mut scheme_val, &SCHEME_OPTIONS)
                         .small()
                         .w(72)
+                        .disabled(parse_failed)
                         .aria_label("目标 Scheme")
                         .changed()
                     {
@@ -124,15 +128,17 @@ pub fn show_repeater_view(
                     }
 
                     let host_w = if ui.available_width() < 620.0 { 128 } else { 176 };
-                    if ui
+                    let mut host_inp = ui
                         .text_input(&mut rep.host)
                         .placeholder("api.example.com")
                         .mono()
                         .small()
                         .w(host_w)
-                        .aria_label("目标 Host")
-                        .changed()
-                    {
+                        .aria_label("目标 Host");
+                    if parse_failed {
+                        host_inp = host_inp.read_only();
+                    }
+                    if host_inp.changed() {
                         edited = true;
                         target_edited = true;
                     }
@@ -140,15 +146,17 @@ pub fn show_repeater_view(
                     ui.text(":").text_sm().muted();
 
                     let port_placeholder = if scheme_val == "http" { "80" } else { "443" };
-                    if ui
+                    let mut port_inp = ui
                         .text_input(&mut rep.port)
                         .placeholder(port_placeholder)
                         .mono()
                         .small()
                         .w(54)
-                        .aria_label("目标 Port")
-                        .changed()
-                    {
+                        .aria_label("目标 Port");
+                    if parse_failed {
+                        port_inp = port_inp.read_only();
+                    }
+                    if port_inp.changed() {
                         edited = true;
                         target_edited = true;
                     }
@@ -223,38 +231,42 @@ pub fn show_repeater_view(
                 // Session history stepper — shown only once responses exist to keep idle view quiet
                 if hist_len > 0 {
                     ui.row().gap(2).items_center().children(|ui| {
-                        if ui
-                            .button("上一条响应")
-                            .icon(IconName::ChevronLeft)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .disabled(!can_prev)
-                            .aria_label("上一条响应")
-                            .tooltip("上一条响应")
-                            .clicked()
-                        {
-                            action = Some(RepeaterAction::StepPrev);
-                        }
+                        with_chrome_icons(ui, |ui| {
+                            if ui
+                                .button("上一条响应")
+                                .icon(IconName::ChevronLeft)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .disabled(!can_prev)
+                                .aria_label("上一条响应")
+                                .tooltip("上一条响应")
+                                .clicked()
+                            {
+                                action = Some(RepeaterAction::StepPrev);
+                            }
+                        });
                         if let Some(idx) = hist_idx {
                             ui.text(format_args!("{} / {hist_len}", idx + 1))
                                 .text_size(11.5)
                                 .muted()
                                 .tabular_nums(true);
                         }
-                        if ui
-                            .button("下一条响应")
-                            .icon(IconName::ChevronRight)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .disabled(!can_next)
-                            .aria_label("下一条响应")
-                            .tooltip("下一条响应")
-                            .clicked()
-                        {
-                            action = Some(RepeaterAction::StepNext);
-                        }
+                        with_chrome_icons(ui, |ui| {
+                            if ui
+                                .button("下一条响应")
+                                .icon(IconName::ChevronRight)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .disabled(!can_next)
+                                .aria_label("下一条响应")
+                                .tooltip("下一条响应")
+                                .clicked()
+                            {
+                                action = Some(RepeaterAction::StepNext);
+                            }
+                        });
                     });
                 }
             });
@@ -264,9 +276,29 @@ pub fn show_repeater_view(
         if (parse_failed || !rep.error_is_send)
             && let Some(err) = &rep.error
         {
-            ui.row().w_fill().px(12).py(6).children(|ui| {
-                ui.alert(format_args!("{err}")).danger();
-            });
+            ui.row()
+                .w_fill()
+                .px(12)
+                .py(6)
+                .gap(8)
+                .items_center()
+                .children(|ui| {
+                    ui.row().w_fill().min_w(0).children(|ui| {
+                        ui.alert(format_args!("{err}")).danger();
+                    });
+                    if parse_failed
+                        && let Some(path) = rep.path.as_ref()
+                        && ui
+                            .button("以源码打开")
+                            .icon(IconName::FileCode)
+                            .small()
+                            .outline()
+                            .aria_label("以源码打开损坏的 .http 文件")
+                            .clicked()
+                    {
+                        action = Some(RepeaterAction::OpenAsSource(path.clone()));
+                    }
+                });
         }
 
         // Proportional 50/50 split: symmetrical flush Request editor (left) | Response viewer (right)
@@ -297,6 +329,7 @@ pub fn show_repeater_view(
                             with_toolbar_controls(ui, |ui| {
                                 if ui
                                     .checkbox(&mut rep.auto_content_length, "Auto CL")
+                                    .disabled(parse_failed)
                                     .aria_label("Repeater Auto Content-Length")
                                     .changed()
                                 {
@@ -311,7 +344,7 @@ pub fn show_repeater_view(
                             &mut rep.req_canvas,
                             &mut rep.raw_editor,
                             "Repeater 请求报文",
-                            false,
+                            parse_failed,
                             "复制请求报文",
                             ActionTarget::Repeater,
                             &repeater_plugin_actions,
@@ -348,7 +381,7 @@ pub fn show_repeater_view(
                                 &mut rep.req_canvas,
                                 &mut rep.head_text,
                                 "Repeater 请求头",
-                                false,
+                                parse_failed,
                                 "复制请求头",
                                 ActionTarget::Repeater,
                                 &repeater_plugin_actions,
@@ -532,6 +565,7 @@ pub fn show_repeater_view(
             RepeaterAction::Send
             | RepeaterAction::Cancel
             | RepeaterAction::Save
+            | RepeaterAction::OpenAsSource(_)
             | RepeaterAction::OpenInBrowser
             | RepeaterAction::ToggleExternalResources(_)
             | RepeaterAction::CopyText(..)
@@ -556,6 +590,9 @@ pub fn show_repeater_view(
             RepeaterAction::Save => {
                 app.active_tab_id = Some(tab_id);
                 app.save_active_tab();
+            }
+            RepeaterAction::OpenAsSource(path) => {
+                app.open_file_tab(path);
             }
             RepeaterAction::OpenInBrowser => {
                 app.open_repeater_response_in_browser(rep_id);

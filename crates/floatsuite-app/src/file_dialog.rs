@@ -201,8 +201,15 @@ mod win32 {
         0
     }
 
+    struct MainRestoreGuard(MainWindow);
+
+    impl Drop for MainRestoreGuard {
+        fn drop(&mut self) {
+            restore_main(self.0);
+        }
+    }
+
     struct DialogOwner {
-        main: MainWindow,
         owner: NonZeroIsize,
     }
 
@@ -246,13 +253,12 @@ mod win32 {
                     EnableWindow(main.hwnd(), 0);
                 }
             }
-            Some(DialogOwner { main, owner })
+            Some(DialogOwner { owner })
         }
     }
 
     impl Drop for DialogOwner {
         fn drop(&mut self) {
-            restore_main(self.main);
             // SAFETY: `owner` was created on this STA thread and is destroyed once.
             unsafe {
                 DestroyWindow(self.owner.get() as HWND);
@@ -344,6 +350,9 @@ mod win32 {
             .collect();
 
         let dispatched = run_on_sta_worker(move || {
+            // Unconditional guard ensures `restore_main(main)` always runs even if
+            // `DialogOwner::new` fails (`CreateWindowExW` returns null) or the dialog panics.
+            let restore_guard = MainRestoreGuard(main);
             let owner = DialogOwner::new(main);
             let mut rfd = rfd::FileDialog::new();
             if let Some(title) = &title {
@@ -373,6 +382,7 @@ mod win32 {
             };
 
             drop(owner);
+            drop(restore_guard);
             let _ = tx_worker.send(DialogResult {
                 purpose,
                 path,

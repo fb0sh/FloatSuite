@@ -66,6 +66,14 @@ impl Clipboard {
     }
 
     #[cfg(target_os = "linux")]
+    fn should_drop_arboard_handle(err: &arboard::Error) -> bool {
+        !matches!(
+            err,
+            arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure
+        )
+    }
+
+    #[cfg(target_os = "linux")]
     fn with_arboard<R>(
         &self,
         f: impl FnOnce(&mut arboard::Clipboard) -> Result<R, arboard::Error>,
@@ -82,9 +90,13 @@ impl Clipboard {
         }
         match slot.as_mut().map(f) {
             Some(Ok(val)) => Some(val),
-            Some(Err(_)) => {
-                // Drop broken display handle so X11/Wayland connection resets recover cleanly.
-                *slot = None;
+            Some(Err(err)) => {
+                // Only drop broken display handles; `ContentNotAvailable` (e.g. checking for a
+                // clipboard image while plain text is held) must keep the persistent handle alive
+                // so X11/Wayland selection ownership is not revoked.
+                if Self::should_drop_arboard_handle(&err) {
+                    *slot = None;
+                }
                 None
             }
             None => None,
@@ -180,5 +192,19 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_none()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arboard_content_not_available_keeps_cached_handle() {
+        assert!(!Clipboard::should_drop_arboard_handle(
+            &arboard::Error::ContentNotAvailable
+        ));
+        assert!(!Clipboard::should_drop_arboard_handle(
+            &arboard::Error::ConversionFailure
+        ));
+        assert!(Clipboard::should_drop_arboard_handle(
+            &arboard::Error::ClipboardNotSupported
+        ));
     }
 }

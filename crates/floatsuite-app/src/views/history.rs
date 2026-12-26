@@ -66,18 +66,20 @@ enum HistoryAction {
 pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let mut action: Option<HistoryAction> = None;
+    let mut search_due_fired = false;
     let mut req_view_changed = false;
     let mut resp_view_changed = false;
     let history_plugin_actions = app.plugin_actions_for_target(ActionTarget::History);
     let history_req_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryRequest);
     let history_resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryResponse);
 
-    // Fire debounced search query once its virtual deadline elapses.
+    // Fire debounced search query once its virtual deadline elapses (tracked in its own flag so
+    // a row/button click on the same frame never drops the pending search).
     if let Some(due) = app.history.search_due_at {
         let now = ui.elapsed();
         if now >= due {
             app.history.search_due_at = None;
-            action = Some(HistoryAction::RefreshNow);
+            search_due_fired = true;
         } else {
             ui.request_repaint_after(due - now);
         }
@@ -96,6 +98,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
     ui.column().fill().bg(t.background).children(|ui| {
         // Slim Winc-style filter toolbar on pure card background
+        let filter_bar_w = ui.available_width();
         ui.flow()
             .w_fill()
             .px(10)
@@ -162,7 +165,9 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     }
                 });
 
-                ui.spacer();
+                if filter_bar_w >= 820.0 {
+                    ui.spacer();
+                }
 
                 if app.history.rows.len() != app.history.total_count {
                     ui.text(format_args!(
@@ -232,16 +237,14 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     let mut selected_row = app
                         .history
                         .selected_id
-                        .and_then(|id| app.history.rows.iter().position(|r| r.id == id));
+                        .and_then(|id| app.history.row_index_for_id(id));
                     let mut selected_rows: BTreeSet<usize> = app
                         .history
-                        .rows
+                        .selected_ids
                         .iter()
-                        .enumerate()
-                        .filter(|(_, r)| app.history.selected_ids.contains(&r.id))
-                        .map(|(idx, _)| idx)
+                        .filter_map(|&id| app.history.row_index_for_id(id))
                         .collect();
-                    let selected_ids_snapshot = app.history.selected_ids.clone();
+                    let selected_ids_ref = &app.history.selected_ids;
 
                     let rows_ref = &app.history.rows;
                     let mut row_menu_open = false;
@@ -269,7 +272,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     ui,
                                     &resp,
                                     row_id,
-                                    &selected_ids_snapshot,
+                                    selected_ids_ref,
                                     &history_plugin_actions,
                                     &mut action,
                                     &mut row_menu_open,
@@ -336,6 +339,15 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.sync_history_inspector();
     }
 
+    if search_due_fired
+        && !matches!(
+            action,
+            Some(HistoryAction::RefreshNow | HistoryAction::ResetFilters)
+        )
+    {
+        app.refresh_history_query();
+    }
+
     if let Some(act) = action {
         match act {
             HistoryAction::RefreshNow => app.refresh_history_query(),
@@ -359,8 +371,8 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 app.status_message = Some("已复制 Request 报文".to_owned());
             }
             HistoryAction::CopyInspectorResp => {
-                app.clipboard
-                    .write_text(ui, &app.history.resp_inspector_text);
+                let text = app.history_response_copy_text();
+                app.clipboard.write_text(ui, &text);
                 app.status_message = Some("已复制 Response 报文".to_owned());
             }
             HistoryAction::CopyText(text) => {

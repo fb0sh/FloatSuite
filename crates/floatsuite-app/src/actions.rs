@@ -109,23 +109,15 @@ impl Cmd {
 
     /// Whether this command is always active inside a focused terminal (matching Winc's
     /// `When::Everywhere` vs `When::Global` terminal focus arbitration).
+    ///
+    /// Keeps tab-switching (`Alt+1..9`, `Alt/Ctrl+Left/Right`) and `Ctrl+Shift+T` out of this set
+    /// so readline digit-arguments, shell word-navigation, and the terminal's own new-tab shortcut
+    /// are never hijacked.
     pub const fn active_in_terminal(self) -> bool {
         match self {
             Cmd::ToggleSidebar
             | Cmd::ToggleBottomTerminal
             | Cmd::OpenSettings
-            | Cmd::NextTab
-            | Cmd::PrevTab
-            | Cmd::FocusTab1
-            | Cmd::FocusTab2
-            | Cmd::FocusTab3
-            | Cmd::FocusTab4
-            | Cmd::FocusTab5
-            | Cmd::FocusTab6
-            | Cmd::FocusTab7
-            | Cmd::FocusTab8
-            | Cmd::FocusTab9
-            | Cmd::NewTerminal
             | Cmd::ToggleIntercept => true,
             // macOS `⌘R` does not conflict with shell `Ctrl+R` reverse-i-search; on Linux/Windows
             // `mod-r` is `Ctrl+R`, so let the focused terminal handle it.

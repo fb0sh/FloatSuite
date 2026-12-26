@@ -1,10 +1,11 @@
 //! Application state, tab management, workspace operations, and `cpui::App` impl.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpui::{App, AppControl, BaseColor, Color, Theme, Ui};
@@ -344,6 +345,46 @@ pub enum MarkdownViewMode {
     Preview,
 }
 
+/// O(1) cache for `FileTabState::cursor_line_col()` and `line_ending_label()` so status-bar
+/// rendering never rescans large buffers on every `cpui` convergence pass.
+#[derive(Debug, Clone, Copy, Default)]
+struct FileTextMetaCache {
+    /// Content fingerprint `(ptr, len, undo_len, redo_len, sample_hash)`.
+    content_key: (usize, usize, usize, usize, u64),
+    has_crlf_valid: bool,
+    has_crlf: bool,
+    first_crlf_pos: usize,
+    cursor_valid: bool,
+    cursor_pos: usize,
+    cursor_line: usize,
+    cursor_col: usize,
+}
+
+#[inline]
+fn fast_content_sample_hash(bytes: &[u8]) -> u64 {
+    let n = bytes.len();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (n as u64);
+    let mix = |h: &mut u64, slice: &[u8]| {
+        for &b in slice {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if n <= 64 {
+        mix(&mut h, bytes);
+    } else {
+        mix(&mut h, &bytes[..16]);
+        let q1 = n / 4;
+        mix(&mut h, &bytes[q1..q1 + 8]);
+        let mid = n / 2;
+        mix(&mut h, &bytes[mid..mid + 8]);
+        let q3 = (n / 4) * 3;
+        mix(&mut h, &bytes[q3..q3 + 8]);
+        mix(&mut h, &bytes[n - 16..]);
+    }
+    h
+}
+
 /// State for an open workspace code/text file tab.
 #[derive(Debug, Clone)]
 pub struct FileTabState {
@@ -376,6 +417,7 @@ pub struct FileTabState {
     pub md_toc_open: bool,
     pub md_jump_line: Option<usize>,
     pub md_active_heading: Option<usize>,
+    text_meta_cache: Cell<FileTextMetaCache>,
 }
 
 impl FileTabState {
@@ -424,6 +466,7 @@ impl FileTabState {
             md_toc_open: false,
             md_jump_line: None,
             md_active_heading: None,
+            text_meta_cache: Cell::new(FileTextMetaCache::default()),
         }
     }
 
@@ -465,23 +508,102 @@ impl FileTabState {
         self.anchor = snap_char_boundary(&self.content, self.anchor);
     }
 
+    #[inline]
+    fn current_content_key(&self) -> (usize, usize, usize, usize, u64) {
+        let bytes = self.content.as_bytes();
+        (
+            bytes.as_ptr() as usize,
+            bytes.len(),
+            self.undo_stack.len(),
+            self.redo_stack.len(),
+            fast_content_sample_hash(bytes),
+        )
+    }
+
     /// Returns 1-based `(line, col)` of the active caret (matching Winc's `3:1` footer).
+    ///
+    /// Memoized in O(1) for unchanged content/cursor so status-bar passes avoid O(N) scans.
     pub fn cursor_line_col(&self) -> (usize, usize) {
         let pos = snap_char_boundary(&self.content, self.cursor);
+        let key = self.current_content_key();
+        let mut cache = self.text_meta_cache.get();
+        if cache.content_key != key {
+            cache.content_key = key;
+            cache.has_crlf_valid = false;
+            cache.cursor_valid = false;
+        }
+        if cache.cursor_valid {
+            if cache.cursor_pos == pos {
+                return (cache.cursor_line, cache.cursor_col);
+            }
+            // Fast incremental update when cursor moves locally within the same document.
+            let dist = pos.abs_diff(cache.cursor_pos);
+            if dist < pos / 2 {
+                let line = if pos > cache.cursor_pos {
+                    cache.cursor_line
+                        + self.content.as_bytes()[cache.cursor_pos..pos]
+                            .iter()
+                            .filter(|&&b| b == b'\n')
+                            .count()
+                } else {
+                    cache.cursor_line.saturating_sub(
+                        self.content.as_bytes()[pos..cache.cursor_pos]
+                            .iter()
+                            .filter(|&&b| b == b'\n')
+                            .count(),
+                    )
+                };
+                let line_start = self.content[..pos].rfind('\n').map_or(0, |i| i + 1);
+                let col = self.content[line_start..pos].chars().count() + 1;
+                cache.cursor_pos = pos;
+                cache.cursor_line = line;
+                cache.cursor_col = col;
+                self.text_meta_cache.set(cache);
+                return (line, col);
+            }
+        }
         let prefix = &self.content[..pos];
         let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
         let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
         let col = self.content[line_start..pos].chars().count() + 1;
+        cache.cursor_valid = true;
+        cache.cursor_pos = pos;
+        cache.cursor_line = line;
+        cache.cursor_col = col;
+        self.text_meta_cache.set(cache);
         (line, col)
     }
 
     /// Returns `"CRLF"` if the buffer contains `\r\n`, otherwise `"LF"`.
+    ///
+    /// Memoized in O(1) so status-bar passes avoid O(N) full-file scans.
     pub fn line_ending_label(&self) -> &'static str {
-        if self.content.contains("\r\n") {
-            "CRLF"
-        } else {
-            "LF"
+        let key = self.current_content_key();
+        let mut cache = self.text_meta_cache.get();
+        if cache.content_key != key {
+            cache.content_key = key;
+            cache.has_crlf_valid = false;
+            cache.cursor_valid = false;
         }
+        if cache.has_crlf_valid {
+            if !cache.has_crlf {
+                return "LF";
+            }
+            if self
+                .content
+                .as_bytes()
+                .get(cache.first_crlf_pos..cache.first_crlf_pos + 2)
+                == Some(b"\r\n")
+            {
+                return "CRLF";
+            }
+        }
+        let found = self.content.find("\r\n");
+        cache.has_crlf_valid = true;
+        cache.has_crlf = found.is_some();
+        cache.first_crlf_pos = found.unwrap_or(0);
+        self.text_meta_cache.set(cache);
+        if cache.has_crlf { "CRLF" } else { "LF" }
     }
 }
 
@@ -1033,7 +1155,11 @@ pub struct ProxyState {
     /// Syntax-highlighted read-only canvas for `Pretty` view of the intercepted message.
     pub pretty_canvas: FileTabState,
     pub pretty_text: String,
+    pub pretty_notice: Option<String>,
     pub pretty_dirty: bool,
+    /// Cached hex dump for `Hex` view of the intercepted request (reflecting live edits).
+    pub hex_text: String,
+    pub hex_dirty: bool,
     /// Original Request sent upstream (shown read-only on the left pane when intercepting a Response).
     pub assoc_req_raw: String,
     pub assoc_req_display: String,
@@ -1064,6 +1190,8 @@ pub struct ProxyState {
     /// Raw template of `.floatsuite/stream.proxy`, rendered in the idle Proxy view with
     /// placeholders substituted for the live export command and Root CA path.
     pub stream_proxy_template: String,
+    rendered_stream_proxy_cache: String,
+    rendered_stream_proxy_key: (String, String, String),
     pub last_error: Option<String>,
 }
 
@@ -1089,6 +1217,33 @@ impl ProxyState {
         }
     }
 
+    /// Returns the rendered `.floatsuite/stream.proxy` idle guide, rebuilding only when the
+    /// template, live proxy command, or CA cert path changes.
+    pub fn rendered_stream_proxy(&mut self, ca_cert_display: &str) -> &str {
+        if self.rendered_stream_proxy_key.0 != self.stream_proxy_template
+            || self.rendered_stream_proxy_key.1 != self.proxy_cmd_display
+            || self.rendered_stream_proxy_key.2 != ca_cert_display
+        {
+            self.rendered_stream_proxy_cache =
+                floatsuite_core::workspace::render_stream_proxy_content(
+                    &self.stream_proxy_template,
+                    &self.proxy_cmd_display,
+                    ca_cert_display,
+                );
+            self.rendered_stream_proxy_key.0.clear();
+            self.rendered_stream_proxy_key
+                .0
+                .push_str(&self.stream_proxy_template);
+            self.rendered_stream_proxy_key.1.clear();
+            self.rendered_stream_proxy_key
+                .1
+                .push_str(&self.proxy_cmd_display);
+            self.rendered_stream_proxy_key.2.clear();
+            self.rendered_stream_proxy_key.2.push_str(ca_cert_display);
+        }
+        &self.rendered_stream_proxy_cache
+    }
+
     fn clear_editor(&mut self) {
         self.selected_id = None;
         self.editor_req_id = None;
@@ -1106,7 +1261,10 @@ impl ProxyState {
         self.editor_canvas = FileTabState::new(PathBuf::from("proxy-msg.http"), String::new(), None, false);
         self.pretty_canvas = FileTabState::new(PathBuf::from("proxy-pretty.http"), String::new(), None, false);
         self.pretty_text.clear();
+        self.pretty_notice = None;
         self.pretty_dirty = true;
+        self.hex_text.clear();
+        self.hex_dirty = true;
         self.assoc_req_raw.clear();
         self.assoc_req_display.clear();
         self.assoc_req_canvas = FileTabState::new(PathBuf::from("proxy-assoc-req.http"), String::new(), None, false);
@@ -1114,8 +1272,8 @@ impl ProxyState {
         self.resp_rendered_dirty = true;
     }
 
-    /// Recomputes `pretty_text` from the current intercepted message using the same HTTP/HTML/JSON/
-    /// CSS/JS/Form formatter used by Repeater.
+    /// Recomputes `pretty_text` from the current intercepted message using the same 512 KiB &
+    /// binary-safe HTTP/HTML/JSON/CSS/JS/Form formatter used by Repeater & History.
     pub fn sync_pretty_preview(&mut self) {
         if !self.pretty_dirty {
             return;
@@ -1137,13 +1295,49 @@ impl ProxyState {
             .selected_request()
             .is_some_and(|r| r.body_decompressed);
         let eff_ce = if body_decompressed { None } else { ce.as_deref() };
-        self.pretty_text = floatsuite_core::http_wire::format_pretty_message(
+        let (text, notice) = format_head_and_body_preview(
             head_str.as_bytes(),
             &body_bytes,
-            eff_ce,
             ct.as_deref(),
+            eff_ce,
+            PayloadViewMode::Pretty,
         );
+        self.pretty_text = text;
+        self.pretty_notice = notice;
         self.pretty_dirty = false;
+    }
+
+    /// Recomputes `hex_text` lazily from live edited wire bytes (when modified) or `original_wire`
+    /// (capped at 16 KiB) so `Hex` view never reformats every frame and reflects live edits.
+    pub fn sync_hex_preview(&mut self) {
+        const HEX_CAP: usize = 16 * 1024;
+        if !self.hex_dirty {
+            return;
+        }
+        if !self.editor_dirty
+            && let Some(req) = self.selected_request()
+        {
+            self.hex_text = format_hex_dump(&req.original_wire, HEX_CAP);
+            self.hex_dirty = false;
+            return;
+        }
+        let (head_str, body_bytes): (String, Vec<u8>) = if self.is_inline_editable() {
+            let (h, b) = split_head_and_body_str(&self.editor_unified);
+            (h, b.into_bytes())
+        } else {
+            let bytes = match &self.editor_body {
+                RequestBody::Utf8(s) => s.as_bytes().to_vec(),
+                RequestBody::RawBytes(b) => b.clone(),
+            };
+            (self.editor_head.clone(), bytes)
+        };
+        let head_crlf = head_str.replace("\r\n", "\n").replace('\n', "\r\n");
+        let mut wire = Vec::with_capacity(head_crlf.len() + 4 + body_bytes.len().min(HEX_CAP));
+        wire.extend_from_slice(head_crlf.as_bytes());
+        wire.extend_from_slice(b"\r\n\r\n");
+        wire.extend_from_slice(&body_bytes);
+        self.hex_text = format_hex_dump(&wire, HEX_CAP);
+        self.hex_dirty = false;
     }
 
     /// Recomputes `assoc_req_display` for the left read-only Request pane during Response interception.
@@ -1156,12 +1350,14 @@ impl ProxyState {
             let (h, b) = split_head_and_body_str(&self.assoc_req_raw);
             let ct = extract_header_value_ci(&h, "content-type");
             let ce = extract_header_value_ci(&h, "content-encoding");
-            self.assoc_req_display = floatsuite_core::http_wire::format_pretty_message(
+            self.assoc_req_display = format_head_and_body_preview(
                 h.as_bytes(),
                 b.as_bytes(),
-                ce.as_deref(),
                 ct.as_deref(),
-            );
+                ce.as_deref(),
+                PayloadViewMode::Pretty,
+            )
+            .0;
         } else {
             self.assoc_req_display = self.assoc_req_raw.clone();
         }
@@ -1278,7 +1474,10 @@ impl Default for ProxyState {
             editor_canvas: FileTabState::new(PathBuf::from("proxy-msg.http"), String::new(), None, false),
             pretty_canvas: FileTabState::new(PathBuf::from("proxy-pretty.http"), String::new(), None, false),
             pretty_text: String::new(),
+            pretty_notice: None,
             pretty_dirty: true,
+            hex_text: String::new(),
+            hex_dirty: true,
             assoc_req_raw: String::new(),
             assoc_req_display: String::new(),
             assoc_req_canvas: FileTabState::new(PathBuf::from("proxy-assoc-req.http"), String::new(), None, false),
@@ -1304,9 +1503,19 @@ impl Default for ProxyState {
             proxy_cmd_display,
             proxy_cmd_addr: default_addr,
             stream_proxy_template: String::new(),
+            rendered_stream_proxy_cache: String::new(),
+            rendered_stream_proxy_key: (String::new(), String::new(), String::new()),
             last_error: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+struct HistoryRowIndexCache {
+    len: usize,
+    first_id: Option<i64>,
+    last_id: Option<i64>,
+    map: HashMap<i64, usize>,
 }
 
 /// State for the History view.
@@ -1316,6 +1525,7 @@ pub struct HistoryState {
     pub method_filter: String,
     pub status_filter: String,
     pub rows: Vec<HistorySummary>,
+    row_index_cache: RefCell<HistoryRowIndexCache>,
     pub total_count: usize,
     pub selected_id: Option<i64>,
     pub selected_ids: BTreeSet<i64>,
@@ -1346,6 +1556,26 @@ pub struct HistoryState {
 }
 
 impl HistoryState {
+    /// Returns the O(1) index of row `id` inside `self.rows`, lazily refreshing the cached
+    /// lookup map whenever `self.rows` changes.
+    pub fn row_index_for_id(&self, id: i64) -> Option<usize> {
+        let len = self.rows.len();
+        let first = self.rows.first().map(|r| r.id);
+        let last = self.rows.last().map(|r| r.id);
+        let mut cache = self.row_index_cache.borrow_mut();
+        if cache.len != len || cache.first_id != first || cache.last_id != last {
+            cache.map.clear();
+            cache.map.reserve(len);
+            for (idx, row) in self.rows.iter().enumerate() {
+                cache.map.insert(row.id, idx);
+            }
+            cache.len = len;
+            cache.first_id = first;
+            cache.last_id = last;
+        }
+        cache.map.get(&id).copied()
+    }
+
     /// Clears all memoized inspector previews (called on workspace switch or History clear).
     pub fn clear_preview_cache(&mut self) {
         self.req_preview_cache.clear();
@@ -1354,6 +1584,9 @@ impl HistoryState {
         self.cached_resp_key = None;
         self.resp_rendered = None;
         self.cached_render_id = None;
+        let mut cache = self.row_index_cache.borrow_mut();
+        cache.len = usize::MAX;
+        cache.map.clear();
     }
 
     /// Invalidates cached previews for a single deleted row.
@@ -1370,6 +1603,7 @@ impl HistoryState {
             self.resp_rendered = None;
             self.cached_render_id = None;
         }
+        self.row_index_cache.borrow_mut().len = usize::MAX;
     }
 }
 
@@ -1380,6 +1614,7 @@ impl Default for HistoryState {
             method_filter: "ALL".to_owned(),
             status_filter: "ALL".to_owned(),
             rows: Vec::new(),
+            row_index_cache: RefCell::new(HistoryRowIndexCache::default()),
             total_count: 0,
             selected_id: None,
             selected_ids: BTreeSet::new(),
@@ -1625,6 +1860,17 @@ pub struct AiSettingsDraft {
     pub save_notice: Option<String>,
 }
 
+/// Cached per-message / draft token estimates for O(1) `ai_context_usage()`.
+#[derive(Debug, Clone, Default)]
+struct AiTokenCache {
+    /// `msg_id -> (text_ptr, text_len, est_tokens)`
+    msg_tokens: HashMap<u64, (usize, usize, u64)>,
+    attached_key: (usize, usize),
+    attached_tokens: u64,
+    draft_key: (usize, usize),
+    draft_tokens: u64,
+}
+
 /// State for the AI assistant sidebar (persisted per workspace in `.floatsuite/data.db`).
 #[derive(Debug, Clone, Default)]
 pub struct AiState {
@@ -1632,6 +1878,11 @@ pub struct AiState {
     pub messages: Vec<AiChatMessage>,
     pub sessions: Vec<AiSessionSummary>,
     pub active_session_id: Option<i64>,
+    /// Monotonic session generation bumped on `new_ai_session`, `select_ai_session`, and
+    /// `open_workspace` so stale async `AiSessionSaved` events never hijack a newer session.
+    pub session_gen: u64,
+    pub save_in_flight: bool,
+    pub save_pending: bool,
     pub next_msg_id: u64,
     pub sending: bool,
     pub thinking_started_at: Option<std::time::Instant>,
@@ -1669,6 +1920,7 @@ pub struct AiState {
     pub last_usage_msg_count: usize,
     /// Uncommitted AI Settings form draft state.
     pub settings_draft: AiSettingsDraft,
+    token_cache: RefCell<AiTokenCache>,
 }
 
 /// Breakdown of current AI conversation context token consumption.
@@ -2049,6 +2301,10 @@ pub struct FloatSuiteApp {
     pub plugin_badges: HashMap<String, SidebarBadge>,
     pub plugin_page_render_seq: u64,
     pub ai: AiState,
+    ai_request_seq: u64,
+    ai_session_gen_seq: u64,
+    workspace_gen: u64,
+    waker_installed: bool,
     pub active_history_req_id: u64,
     pub theme_mode: ThemeMode,
     pub keymap_preset: KeymapPreset,
@@ -2241,6 +2497,10 @@ impl FloatSuiteApp {
             plugin_badges: HashMap::new(),
             plugin_page_render_seq: 0,
             ai: AiState::default(),
+            ai_request_seq: 0,
+            ai_session_gen_seq: 0,
+            workspace_gen: 0,
+            waker_installed: false,
             active_history_req_id: 0,
             theme_mode: ThemeMode::Light,
             keymap_preset: initial_preset,
@@ -2322,10 +2582,20 @@ impl FloatSuiteApp {
         self.proxy.clear_editor();
         self.proxy.last_error = None;
         self.proxy.stream_proxy_template = stream_proxy_template;
-        self.ai = AiState::default();
+        self.workspace_gen = self.workspace_gen.saturating_add(1);
+        self.ai_request_seq = self.ai_request_seq.max(self.ai.request_id).saturating_add(1);
+        self.ai_session_gen_seq = self.ai_session_gen_seq.saturating_add(1);
+        self.ai = AiState {
+            request_id: self.ai_request_seq,
+            session_gen: self.ai_session_gen_seq,
+            ..AiState::default()
+        };
         self.backend.load_ai_sessions(true);
         self.plugin_pages.clear();
         self.plugin_badges.clear();
+        // Purge plugin notices from the previous workspace so their actions cannot target
+        // unloaded or wrong-workspace plugins.
+        self.notices.items.retain(|n| n.source_plugin_id.is_none());
 
         self.history = HistoryState::default();
         self.active_history_req_id = 0;
@@ -2386,20 +2656,21 @@ impl FloatSuiteApp {
 
         self.open_history_tab();
         self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
-        if let Some(warn) = plugin_db_warning {
-            self.status_message = Some(warn);
-        }
         self.backend.refresh_history_count();
         self.reload_plugins_with_workspace_config();
         if self.ai_panel_visible {
             self.refresh_ai_models();
             self.lookup_ai_model_info();
         }
-        self.status_message = Some(if is_trusted {
-            "工作区已打开".to_owned()
+        self.status_message = if let Some(warn) = plugin_db_warning {
+            Some(warn)
         } else {
-            "工作区已打开（受限模式 · 插件未启用）".to_owned()
-        });
+            Some(if is_trusted {
+                "工作区已打开".to_owned()
+            } else {
+                "工作区已打开（受限模式 · 插件未启用）".to_owned()
+            })
+        };
         Ok(())
     }
 
@@ -2447,6 +2718,7 @@ impl FloatSuiteApp {
         self.plugins.logs.clear();
         self.plugin_pages.clear();
         self.plugin_badges.clear();
+        self.notices.items.retain(|n| n.source_plugin_id.is_none());
         self.reload_plugins_with_workspace_config();
         self.status_message = Some(format!("已撤销工作区信任并停用插件: {ws_name}"));
     }
@@ -3801,18 +4073,40 @@ impl FloatSuiteApp {
         );
     }
 
-    /// Clears `fs.state` for `plugin_id` and immediately refreshes its rendered UI page.
+    /// Clears `fs.state` for `plugin_id` and resets local UI control values before re-rendering.
     pub fn clear_plugin_page_state(&mut self, plugin_id: &str) {
         self.backend.plugin_manager().clear_plugin_state(plugin_id);
+        if let Some(entry) = self.plugin_pages.get_mut(plugin_id) {
+            entry.values.clear();
+            entry.selected_rows.clear();
+            entry.collapse_open.clear();
+        }
         self.request_plugin_page_render(plugin_id);
     }
 
-    /// Returns the registered plugin matching `path` (entry script OR `.plugin/` bundle root).
+    /// Returns the registered plugin matching `path` (entry script OR `.plugin/` bundle root,
+    /// including a global `~/.floatsuite/plugins/<name>.plugin` bundle linked into the workspace).
     pub fn plugin_info_for_path(&self, path: &Path) -> Option<&PluginInfo> {
-        self.plugins
+        if let Some(found) = self
+            .plugins
             .list
             .iter()
             .find(|p| p.path == path || p.bundle_dir.as_deref() == Some(path))
+        {
+            return Some(found);
+        }
+        if path.parent() == Some(self.global_dir.plugins_dir().as_path())
+            && let Some(ws) = self.workspace.as_ref()
+            && let Some(name) = path.file_name()
+        {
+            let linked_bundle = ws.plugins_dir().join(name);
+            return self
+                .plugins
+                .list
+                .iter()
+                .find(|p| p.bundle_dir.as_deref() == Some(linked_bundle.as_path()));
+        }
+        None
     }
 
     /// If the currently active tab is a `.plugin/` bundle render tab (`TabKind::Plugin`) whose
@@ -4007,17 +4301,20 @@ impl FloatSuiteApp {
             .iter()
             .find(|(_, f)| f.path == path)
             .map(|(&id, _)| id);
-        let content = if let Some(fid) = open_file_id {
+        let (content, load_failed) = if let Some(fid) = open_file_id {
             self.files
                 .get(&fid)
-                .map(|f| f.content.clone())
+                .map(|f| (f.content.clone(), f.load_failed))
                 .ok_or_else(|| "找不到配置标签状态".to_owned())?
         } else {
             self.config_docs
                 .get(path)
-                .map(|f| f.content.clone())
+                .map(|f| (f.content.clone(), f.load_failed))
                 .ok_or_else(|| "找不到配置文档状态".to_owned())?
         };
+        if load_failed {
+            return Err("当前配置文件读取失败，已阻止保存以避免覆盖原文件".to_owned());
+        }
 
         // Guard against writing broken TOML syntax from visual/source edits.
         toml::from_str::<toml::Table>(&content)
@@ -4389,6 +4686,8 @@ impl FloatSuiteApp {
                         file.undo_stack.clear();
                         file.redo_stack.clear();
                         file.toml_array_drafts.clear();
+                        file.md_editing_block = None;
+                        file.md_editing_draft.clear();
                         file.clamp_offsets();
                     }
                 }
@@ -4462,6 +4761,8 @@ impl FloatSuiteApp {
                         file.undo_stack.clear();
                         file.redo_stack.clear();
                         file.toml_array_drafts.clear();
+                        file.md_editing_block = None;
+                        file.md_editing_draft.clear();
                         file.clamp_offsets();
                     }
                 }
@@ -4790,10 +5091,14 @@ impl FloatSuiteApp {
         })
     }
 
-    /// Computes current context token usage (using API-reported `usage.total_tokens` when
-    /// available for the latest turn, plus live estimates for draft input and attached context).
+    /// Computes current context token usage in O(1) cached time (using API-reported
+    /// `usage.total_tokens` when available for the latest turn, plus cached live estimates for
+    /// draft input and attached context).
     pub fn ai_context_usage(&self) -> AiContextUsage {
-        let system_tokens = estimate_tokens(AI_SYSTEM_PROMPT);
+        static AI_SYSTEM_PROMPT_TOKENS: OnceLock<u64> = OnceLock::new();
+        let system_tokens = *AI_SYSTEM_PROMPT_TOKENS.get_or_init(|| estimate_tokens(AI_SYSTEM_PROMPT));
+        let mut cache = self.ai.token_cache.borrow_mut();
+
         let start = self.ai.messages.len().saturating_sub(24);
         let mut history_tokens = 0u64;
         for msg in &self.ai.messages[start..] {
@@ -4802,15 +5107,35 @@ impl FloatSuiteApp {
             } else {
                 msg.content.as_str()
             };
+            let ptr = body.as_ptr() as usize;
+            let len = body.len();
+            let text_tok = match cache.msg_tokens.get(&msg.id) {
+                Some(&(c_ptr, c_len, tok)) if c_ptr == ptr && c_len == len => tok,
+                _ => {
+                    let tok = estimate_tokens(body);
+                    if cache.msg_tokens.len() > 256 {
+                        cache.msg_tokens.clear();
+                    }
+                    cache.msg_tokens.insert(msg.id, (ptr, len, tok));
+                    tok
+                }
+            };
             history_tokens +=
-                estimate_tokens(body) + (msg.images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE + 4;
+                text_tok + (msg.images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE + 4;
         }
-        let attached_tokens = self
-            .ai
-            .attached_context
-            .as_ref()
-            .map_or(0, |c| estimate_tokens(&c.payload))
-            + (self.ai.pending_images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE;
+        let attached_text_tokens = match self.ai.attached_context.as_ref() {
+            Some(c) => {
+                let key = (c.payload.as_ptr() as usize, c.payload.len());
+                if cache.attached_key != key {
+                    cache.attached_key = key;
+                    cache.attached_tokens = estimate_tokens(&c.payload);
+                }
+                cache.attached_tokens
+            }
+            None => 0,
+        };
+        let attached_tokens =
+            attached_text_tokens + (self.ai.pending_images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE;
         let queued_tokens: u64 = self
             .ai
             .queued_prompts
@@ -4823,7 +5148,19 @@ impl FloatSuiteApp {
                     + (q.images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE
             })
             .sum();
-        let draft_tokens = estimate_tokens(self.ai.input.trim()) + queued_tokens;
+        let trimmed_input = self.ai.input.trim();
+        let draft_key = (trimmed_input.as_ptr() as usize, trimmed_input.len());
+        let input_tokens = if trimmed_input.is_empty() {
+            0
+        } else if cache.draft_key == draft_key {
+            cache.draft_tokens
+        } else {
+            let tok = estimate_tokens(trimmed_input);
+            cache.draft_key = draft_key;
+            cache.draft_tokens = tok;
+            tok
+        };
+        let draft_tokens = input_tokens + queued_tokens;
         let (base_total, from_api) = match self.ai.last_usage_tokens {
             Some(api_total) if self.ai.last_usage_msg_count == self.ai.messages.len() => {
                 (api_total, true)
@@ -4843,9 +5180,30 @@ impl FloatSuiteApp {
         }
     }
 
+    /// O(1) allocation-free check for whether an active Repeater, Proxy, or History item can be
+    /// attached as AI context (safe to call on UI passes instead of `capture_active_ai_context`).
+    pub fn has_active_ai_context(&self) -> bool {
+        let active_kind = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind);
+        if let Some(TabKind::Repeater(rep_id)) = active_kind
+            && self.repeaters.contains_key(&rep_id)
+        {
+            return true;
+        }
+        if let Some(TabKind::Proxy) = active_kind
+            && self.proxy.selected_request().is_some()
+        {
+            return true;
+        }
+        self.history.selected_detail.is_some()
+    }
+
     /// Builds an [`AiAttachedContext`] from the active Repeater, Proxy, or History selection.
     pub fn capture_active_ai_context(&self) -> Option<AiAttachedContext> {
         const MAX_CTX_CHARS: usize = 6000;
+        const MAX_RAW_PREFIX_BYTES: usize = MAX_CTX_CHARS * 4;
         let active_kind = self
             .active_tab_id
             .and_then(|id| self.tabs.iter().find(|t| t.id == id))
@@ -4871,16 +5229,27 @@ impl FloatSuiteApp {
             }
         };
 
-        // 1) Active Repeater tab
+        // 1) Active Repeater tab (pick live `raw_editor` vs `head_text` via `is_inline_editable()`)
         if let Some(TabKind::Repeater(rep_id)) = active_kind
             && let Some(rep) = self.repeaters.get(&rep_id)
         {
-            let first_line = rep.head_text.lines().next().unwrap_or("REQUEST").trim();
+            let inline = rep.is_inline_editable();
+            let req_src = if inline {
+                rep.raw_editor.as_str()
+            } else {
+                rep.head_text.as_str()
+            };
+            let first_line = req_src.lines().next().unwrap_or("REQUEST").trim();
             let label = format!("Repeater · {} {}", rep.host, first_line);
             let mut payload = format!(
                 "[当前 Repeater 请求]\nTarget: {}://{}:{}\n\n{}\n",
-                rep.scheme, rep.host, rep.port, rep.raw_editor
+                rep.scheme, rep.host, rep.port, req_src
             );
+            if !inline && !rep.body_preview_text.is_empty() {
+                payload.push_str("\n[不可变 Body 预览]\n");
+                payload.push_str(&rep.body_preview_text);
+                payload.push('\n');
+            }
             if !rep.resp_view_text.is_empty() {
                 payload.push_str("\n[最近响应]\n");
                 payload.push_str(&rep.resp_view_text);
@@ -4893,17 +5262,20 @@ impl FloatSuiteApp {
 
         // 2) Active Proxy intercept item
         if let Some(TabKind::Proxy) = active_kind
-            && let Some(item) = self
-                .proxy
-                .selected_id
-                .and_then(|sid| self.proxy.queue.iter().find(|q| q.id == sid))
+            && let Some(item) = self.proxy.selected_request()
         {
             let first_line = item.head_text.lines().next().unwrap_or("REQUEST").trim();
             let label = format!("Proxy · {} {}", item.target.host, first_line);
-            let body_preview = if !self.proxy.editor_unified.is_empty() {
-                self.proxy.editor_unified.clone()
+            let body_preview = if self.proxy.editor_req_id == Some(item.id) {
+                if self.proxy.is_inline_editable() && !self.proxy.editor_unified.is_empty() {
+                    self.proxy.editor_unified.as_str()
+                } else if !self.proxy.editor_head.is_empty() {
+                    self.proxy.editor_head.as_str()
+                } else {
+                    item.head_text.as_str()
+                }
             } else {
-                item.head_text.clone()
+                item.head_text.as_str()
             };
             let payload = format!(
                 "[当前 Proxy 拦截请求]\nTarget: {}://{}:{}\n\n{}",
@@ -4915,7 +5287,7 @@ impl FloatSuiteApp {
             });
         }
 
-        // 3) Selected History record (works from any tab as fallback)
+        // 3) Selected History record (works from any tab as fallback; cap raw prefix bytes before decoding)
         if let Some(detail) = self.history.selected_detail.as_ref() {
             let s = &detail.summary;
             let status_part = if s.status_code > 0 {
@@ -4924,8 +5296,12 @@ impl FloatSuiteApp {
                 String::new()
             };
             let label = format!("{} {}{}{}", s.method, s.host, s.path, status_part);
-            let req_text = String::from_utf8_lossy(&detail.request_raw);
-            let resp_text = String::from_utf8_lossy(&detail.response_raw);
+            let req_slice =
+                &detail.request_raw[..detail.request_raw.len().min(MAX_RAW_PREFIX_BYTES)];
+            let resp_slice =
+                &detail.response_raw[..detail.response_raw.len().min(MAX_RAW_PREFIX_BYTES)];
+            let req_text = String::from_utf8_lossy(req_slice);
+            let resp_text = String::from_utf8_lossy(resp_slice);
             let payload = format!(
                 "[当前 History 流量]\nURL: {}://{}:{}{}\nStatus: {}\n\n--- Request ---\n{}\n\n--- Response ---\n{}",
                 s.scheme, s.host, s.port, s.path, s.status_code, req_text, resp_text
@@ -5295,10 +5671,38 @@ impl FloatSuiteApp {
         self.send_ai_prompt_with_images(prompt, None, Vec::new());
     }
 
+    fn next_ai_request_id(&mut self) -> u64 {
+        self.ai_request_seq = self.ai_request_seq.max(self.ai.request_id).saturating_add(1);
+        self.ai.request_id = self.ai_request_seq;
+        self.ai_request_seq
+    }
+
+    fn bump_ai_session_gen(&mut self) {
+        self.ai_session_gen_seq = self.ai_session_gen_seq.saturating_add(1);
+        self.ai.session_gen = self.ai_session_gen_seq;
+        self.ai.save_in_flight = false;
+        self.ai.save_pending = false;
+    }
+
+    fn finalize_incomplete_ai_tool_calls(messages: &mut [AiChatMessage]) {
+        for msg in messages {
+            for tc in &mut msg.tool_calls {
+                if !tc.done {
+                    tc.done = true;
+                    tc.ok = false;
+                    if tc.output_preview.is_empty() {
+                        tc.output_preview = "已中断".to_owned();
+                    }
+                }
+            }
+        }
+    }
+
     /// Starts a fresh empty AI conversation session while preserving all previous sessions.
     pub fn new_ai_session(&mut self) {
         self.backend.cancel_ai_chat();
         self.ai.active_session_id = None;
+        self.bump_ai_session_gen();
         self.ai.messages.clear();
         self.ai.input.clear();
         self.ai.attached_context = None;
@@ -5311,7 +5715,7 @@ impl FloatSuiteApp {
         self.ai.last_usage_tokens = None;
         self.ai.last_usage_msg_count = 0;
         self.ai.focus_input_requested = true;
-        self.ai.request_id = self.ai.request_id.saturating_add(1);
+        self.next_ai_request_id();
     }
 
     /// Switches to a persisted historical AI session by ID, loading its messages asynchronously.
@@ -5321,6 +5725,7 @@ impl FloatSuiteApp {
         }
         self.backend.cancel_ai_chat();
         self.ai.active_session_id = Some(session_id);
+        self.bump_ai_session_gen();
         self.ai.messages.clear();
         self.ai.attached_context = None;
         self.ai.pending_images.clear();
@@ -5331,7 +5736,7 @@ impl FloatSuiteApp {
         self.ai.thinking_started_at = None;
         self.ai.last_usage_tokens = None;
         self.ai.last_usage_msg_count = 0;
-        self.ai.request_id = self.ai.request_id.saturating_add(1);
+        self.next_ai_request_id();
         self.backend.load_ai_session_messages(session_id);
     }
 
@@ -5366,8 +5771,14 @@ impl FloatSuiteApp {
         "新会话".to_owned()
     }
 
-    fn persist_current_ai_session(&self) {
+    fn persist_current_ai_session(&mut self) {
         if self.workspace.is_none() || self.ai.messages.is_empty() {
+            return;
+        }
+        if self.ai.save_in_flight {
+            // Coalesce overlapping saves until the active create/save returns with its `session_id`
+            // so rapid calls never create duplicate DB rows for the same fresh session.
+            self.ai.save_pending = true;
             return;
         }
         let persisted: Vec<PersistedAiMessage> = self
@@ -5422,8 +5833,14 @@ impl FloatSuiteApp {
             return;
         }
         let title = self.derive_ai_session_title();
-        self.backend
-            .save_ai_session(self.ai.active_session_id, title, persisted);
+        self.ai.save_in_flight = true;
+        self.ai.save_pending = false;
+        self.backend.save_ai_session(
+            self.ai.active_session_id,
+            self.ai.session_gen,
+            title,
+            persisted,
+        );
     }
 
     fn hydrate_persisted_ai_messages(&mut self, rows: Vec<PersistedAiMessage>) {
@@ -5471,13 +5888,21 @@ impl FloatSuiteApp {
             let tool_calls: Vec<AiToolCallStep> = row
                 .tool_calls
                 .into_iter()
-                .map(|tc| AiToolCallStep {
-                    id: tc.id,
-                    name: tc.name,
-                    summary: tc.summary,
-                    output_preview: tc.output_preview,
-                    ok: tc.ok,
-                    done: tc.done,
+                .map(|tc| {
+                    let ok = if tc.done { tc.ok } else { false };
+                    let output_preview = if !tc.done && tc.output_preview.is_empty() {
+                        "已中断".to_owned()
+                    } else {
+                        tc.output_preview
+                    };
+                    AiToolCallStep {
+                        id: tc.id,
+                        name: tc.name,
+                        summary: tc.summary,
+                        output_preview,
+                        ok,
+                        done: true,
+                    }
                 })
                 .collect();
             self.ai.messages.push(AiChatMessage {
@@ -5621,8 +6046,7 @@ impl FloatSuiteApp {
         self.ai.sending = true;
         self.ai.scroll_to_bottom_requested = true;
         self.ai.thinking_started_at = Some(std::time::Instant::now());
-        self.ai.request_id = self.ai.request_id.saturating_add(1);
-        let request_id = self.ai.request_id;
+        let request_id = self.next_ai_request_id();
         let workspace_ctx = self.build_ai_workspace_context();
         self.backend
             .send_ai_chat(request_id, cfg, api_messages, workspace_ctx);
@@ -5640,7 +6064,8 @@ impl FloatSuiteApp {
             .thinking_started_at
             .take()
             .map(|t| t.elapsed().as_secs_f32());
-        self.ai.request_id = self.ai.request_id.saturating_add(1);
+        self.next_ai_request_id();
+        Self::finalize_incomplete_ai_tool_calls(&mut self.ai.messages);
         if let Some(last) = self.ai.messages.last()
             && last.role == AiRole::Assistant
             && last.content.trim().is_empty()
@@ -6481,7 +6906,13 @@ impl FloatSuiteApp {
         {
             let extend = Duration::from_millis(3_000);
             let target = Instant::now() + extend;
-            if item.popup_expires_at.is_none_or(|cur| cur < target) {
+            // Throttle reschedules to >= 500ms deltas so hovering at 60fps never spawns a
+            // Tokio sleep timer task on every frame.
+            let should_extend = match item.popup_expires_at {
+                None => true,
+                Some(cur) => target.saturating_duration_since(cur) >= Duration::from_millis(500),
+            };
+            if should_extend {
                 item.popup_expires_at = Some(target);
                 schedule_dur = Some(extend + Duration::from_millis(40));
             }
@@ -6522,6 +6953,15 @@ impl FloatSuiteApp {
                 action_id,
                 payload,
             } => {
+                if !self.workspace_trusted
+                    || !self
+                        .plugins
+                        .list
+                        .iter()
+                        .any(|p| p.manifest.id == plugin_id && p.enabled)
+                {
+                    return;
+                }
                 let event_id = format!("notice:{action_id}");
                 let wrapped = serde_json::json!({
                     "noticeId": notice_id,
@@ -6736,6 +7176,9 @@ impl FloatSuiteApp {
                         self.proxy.editor_body_notice = None;
                     }
                     self.proxy.editor_dirty = true;
+                    self.proxy.pretty_dirty = true;
+                    self.proxy.hex_dirty = true;
+                    self.proxy.resp_rendered_dirty = true;
                     summary_parts.push("已更新拦截请求".to_owned());
                 }
             }
@@ -7019,21 +7462,25 @@ impl FloatSuiteApp {
         }
         if let Some(method) = spec.method {
             let trimmed = method.trim().to_ascii_uppercase();
-            self.history.filter.method = if trimmed.is_empty() || trimmed == "*" {
-                None
+            if trimmed.is_empty() || trimmed == "*" || trimmed == "ALL" {
+                self.history.filter.method = None;
+                self.history.method_filter = "ALL".to_owned();
             } else {
-                Some(trimmed)
-            };
+                self.history.filter.method = Some(trimmed.clone());
+                self.history.method_filter = trimmed;
+            }
         }
         if let Some(sc) = spec.status_class {
             let trimmed = sc.trim().to_ascii_lowercase();
-            self.history.filter.status_class = match trimmed.as_str() {
-                "2xx" | "2" => Some(2),
-                "3xx" | "3" => Some(3),
-                "4xx" | "4" => Some(4),
-                "5xx" | "5" => Some(5),
-                _ => None,
+            let (cls, label) = match trimmed.as_str() {
+                "2xx" | "2" => (Some(2), "2xx"),
+                "3xx" | "3" => (Some(3), "3xx"),
+                "4xx" | "4" => (Some(4), "4xx"),
+                "5xx" | "5" => (Some(5), "5xx"),
+                _ => (None, "ALL"),
             };
+            self.history.filter.status_class = cls;
+            self.history.status_filter = label.to_owned();
         }
         self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
     }
@@ -7482,6 +7929,26 @@ impl FloatSuiteApp {
                         file.error = Some(msg.clone());
                         blocked_msg = Some(msg);
                     } else {
+                        // Commit any active Markdown Preview inline block edit before saving to disk.
+                        if let Some((start_line, end_line)) = file.md_editing_block.take() {
+                            let updated = replace_source_lines_for_save(
+                                &file.content,
+                                start_line,
+                                end_line,
+                                &file.md_editing_draft,
+                            );
+                            file.md_editing_draft.clear();
+                            if updated != file.content {
+                                file.undo_stack.push(EditorSnapshot {
+                                    content: file.content.clone(),
+                                    cursor: file.cursor,
+                                    anchor: file.anchor,
+                                });
+                                file.redo_stack.clear();
+                                file.content = updated;
+                                file.clamp_offsets();
+                            }
+                        }
                         match fs::write(&file.path, &file.content) {
                             Ok(()) => {
                                 file.saved_content = file.content.clone();
@@ -7619,9 +8086,14 @@ impl FloatSuiteApp {
             self.rename_tab_id = None;
             self.rename_tab_input.clear();
         }
+        let mut closed_config_toml = false;
         match removed.kind {
             TabKind::File(id) => {
-                self.files.remove(&id);
+                if let Some(removed_file) = self.files.remove(&id)
+                    && (removed_file.is_config_toml || self.is_config_toml_path(&removed_file.path))
+                {
+                    closed_config_toml = true;
+                }
             }
             TabKind::Plugin(id) => {
                 self.plugin_tabs.remove(&id);
@@ -7637,6 +8109,9 @@ impl FloatSuiteApp {
                 self.terminals.remove(&id);
             }
             TabKind::History | TabKind::Proxy | TabKind::Plugins | TabKind::Settings => {}
+        }
+        if closed_config_toml {
+            self.refresh_config_meta();
         }
         if self.active_tab_id == Some(tab_id) {
             self.active_tab_id = self
@@ -7794,7 +8269,10 @@ impl FloatSuiteApp {
         self.proxy.editor_canvas = FileTabState::new(PathBuf::from("proxy-msg.http"), String::new(), None, false);
         self.proxy.pretty_canvas = FileTabState::new(PathBuf::from("proxy-pretty.http"), String::new(), None, false);
         self.proxy.pretty_text.clear();
+        self.proxy.pretty_notice = None;
         self.proxy.pretty_dirty = true;
+        self.proxy.hex_text.clear();
+        self.proxy.hex_dirty = true;
         self.proxy.assoc_req_raw = assoc_req_raw;
         self.proxy.assoc_req_canvas = FileTabState::new(PathBuf::from("proxy-assoc-req.http"), String::new(), None, false);
         self.proxy.sync_assoc_req_display();
@@ -7990,18 +8468,27 @@ impl FloatSuiteApp {
         let Some((_, head_text, body)) = self.intercept_head_and_body_for(id) else {
             return;
         };
+        if !is_inline_editable_body(&body) {
+            self.status_message = Some(
+                "不可变二进制或超过 512 KiB 的请求体不支持 GET ↔ POST 切换".to_owned(),
+            );
+            return;
+        }
         let (new_head, new_body) = toggle_request_method(&head_text, &body);
+        let normalized_head = new_head.replace("\r\n", "\n");
         let inline_editable = is_inline_editable_body(&new_body);
         let unified = match &new_body {
-            RequestBody::Utf8(s) if inline_editable && s.is_empty() => new_head.clone(),
-            RequestBody::Utf8(s) if inline_editable => format!("{new_head}\n\n{s}"),
-            _ => new_head.clone(),
+            RequestBody::Utf8(s) if inline_editable && s.is_empty() => normalized_head.clone(),
+            RequestBody::Utf8(s) if inline_editable => format!("{normalized_head}\n\n{s}"),
+            _ => normalized_head.clone(),
         };
-        self.proxy.editor_head = new_head;
+        self.proxy.editor_head = normalized_head;
         self.proxy.editor_body = new_body;
         self.proxy.editor_unified = unified;
         self.proxy.editor_dirty = true;
         self.proxy.pretty_dirty = true;
+        self.proxy.hex_dirty = true;
+        self.proxy.resp_rendered_dirty = true;
         self.status_message = Some("已切换请求方法 (GET ↔ POST)".to_owned());
     }
 
@@ -8400,6 +8887,34 @@ impl FloatSuiteApp {
         }
     }
 
+    /// Returns the text to copy when the user clicks "Copy Response" in the History inspector,
+    /// falling back to formatting `selected_detail.response_raw` when in `Render` mode.
+    pub fn history_response_copy_text(&self) -> String {
+        if self.history.resp_view != PayloadViewMode::Render
+            && !self.history.resp_inspector_text.is_empty()
+        {
+            return self.history.resp_inspector_text.clone();
+        }
+        let Some(detail) = self.history.selected_detail.as_ref() else {
+            return self.history.resp_inspector_text.clone();
+        };
+        let resp_ct = if detail.summary.mime_type.is_empty() {
+            extract_header_value_from_raw(&detail.response_raw, "content-type")
+        } else {
+            Some(detail.summary.mime_type.clone())
+        };
+        let resp_ce = detail.response_content_encoding.clone().or_else(|| {
+            extract_header_value_from_raw(&detail.response_raw, "content-encoding")
+        });
+        format_http_message_preview(
+            &detail.response_raw,
+            resp_ct.as_deref(),
+            resp_ce.as_deref(),
+            PayloadViewMode::Raw,
+        )
+        .0
+    }
+
     /// Opens the currently selected History item's URL in the OS default browser.
     pub fn open_history_response_in_browser(&mut self) {
         let url = self.history.selected_url_display.trim().to_owned();
@@ -8575,6 +9090,9 @@ impl FloatSuiteApp {
             let Some(rep) = self.repeaters.get_mut(&rep_id) else {
                 return;
             };
+            if rep.sending {
+                return;
+            }
             if rep.parse_failed {
                 rep.error = Some("当前 .http 文件解析失败，请先修复后再发送".to_owned());
                 rep.error_is_send = false;
@@ -8643,8 +9161,13 @@ impl FloatSuiteApp {
         if let Some(rep) = self.repeaters.get_mut(&rep_id) {
             rep.sending = false;
             rep.active_send_id = 0;
+            let has_prior_resp = rep
+                .history_index
+                .and_then(|idx| rep.history.get(idx))
+                .is_some_and(|item| item.raw_response.is_some());
             rep.error = Some("请求已取消".to_owned());
-            rep.error_is_send = true;
+            // Keep prior response accessible in the response pane if one already exists.
+            rep.error_is_send = !has_prior_resp;
         }
     }
 
@@ -9054,12 +9577,38 @@ impl FloatSuiteApp {
                     }
                 }
                 BackendEvent::AiSessionSaved {
+                    session_gen,
                     session_id,
                     sessions,
                 } => {
-                    self.ai.sessions = sessions;
-                    if self.ai.active_session_id.is_none() && !self.ai.messages.is_empty() {
-                        self.ai.active_session_id = Some(session_id);
+                    if session_gen == self.ai.session_gen {
+                        self.ai.save_in_flight = false;
+                        if let Some(list) = sessions {
+                            self.ai.sessions = list;
+                        }
+                        if let Some(sid) = session_id
+                            && self.ai.active_session_id.is_none()
+                            && !self.ai.messages.is_empty()
+                        {
+                            self.ai.active_session_id = Some(sid);
+                        }
+                        if self.ai.save_pending {
+                            self.ai.save_pending = false;
+                            self.persist_current_ai_session();
+                        }
+                    } else if let Some(list) = sessions
+                        && session_gen > 0
+                        && self.workspace.is_some()
+                    {
+                        // Refresh sidebar session list from a prior session in the same workspace
+                        // without binding `active_session_id` of the newer session.
+                        if self.ai.active_session_id.is_none()
+                            || list
+                                .iter()
+                                .any(|s| Some(s.id) == self.ai.active_session_id)
+                        {
+                            self.ai.sessions = list;
+                        }
                     }
                 }
                 BackendEvent::AiChatUsage {
@@ -9078,6 +9627,7 @@ impl FloatSuiteApp {
                 } => {
                     if request_id == self.ai.request_id {
                         self.ai.sending = false;
+                        Self::finalize_incomplete_ai_tool_calls(&mut self.ai.messages);
                         if let Some(started) = self.ai.thinking_started_at.take()
                             && let Some(msg) = self.ai.messages.last_mut()
                             && msg.role == AiRole::Assistant
@@ -9317,24 +9867,29 @@ impl FloatSuiteApp {
                     let mut pending_effects: Option<ActionEffects> = None;
                     {
                         let entry = self.plugin_pages.entry(plugin_id.clone()).or_default();
-                        if render_id >= entry.in_flight_render_id {
+                        let is_latest = render_id >= entry.in_flight_render_id;
+                        if is_latest {
                             entry.loading = false;
                             entry.rendered_reload_gen = reload_gen;
                             entry.rendered_state_rev = state_rev;
-                            match result {
-                                Ok(outcome) => {
-                                    for (k, v) in outcome.set_values {
-                                        entry.values.insert(k, v);
-                                    }
+                        }
+                        match result {
+                            Ok(outcome) => {
+                                // Always apply `set_values` and `effects` even if a concurrent
+                                // render superseded `render_id`, gating only page replacement.
+                                for (k, v) in outcome.set_values {
+                                    entry.values.insert(k, v);
+                                }
+                                if is_latest {
                                     if outcome.page.is_some() {
                                         entry.page = outcome.page;
                                     }
                                     entry.error = None;
-                                    pending_effects = Some(outcome.effects);
                                 }
-                                Err(err) => {
-                                    entry.error = Some(err);
-                                }
+                                pending_effects = Some(outcome.effects);
+                            }
+                            Err(err) => {
+                                entry.error = Some(err);
                             }
                         }
                     }
@@ -9411,6 +9966,7 @@ impl FloatSuiteApp {
                     request_id,
                     result,
                 } => {
+                    let mut clamped_requery = false;
                     if let Some(db) = self.databases.get_mut(&tab_id)
                         && db.page_req_id == request_id
                     {
@@ -9418,6 +9974,17 @@ impl FloatSuiteApp {
                         match result {
                             Ok(page) => {
                                 db.error = None;
+                                if page.offset > 0 && page.rows.is_empty() && page.total_rows > 0 {
+                                    let page_size = db.page_limit.max(1);
+                                    let total = usize::try_from(page.total_rows).unwrap_or(usize::MAX);
+                                    let last_page_offset =
+                                        ((total - 1) / page_size) * page_size;
+                                    if last_page_offset < page.offset {
+                                        db.page_offset = last_page_offset;
+                                        db.selected_row = None;
+                                        clamped_requery = true;
+                                    }
+                                }
                                 if let Some(sel) = db.selected_row
                                     && sel >= page.rows.len()
                                 {
@@ -9429,6 +9996,9 @@ impl FloatSuiteApp {
                                 db.error = Some(err);
                             }
                         }
+                    }
+                    if clamped_requery {
+                        self.query_database_tab_page(tab_id);
                     }
                 }
                 BackendEvent::TerminalOutput => {
@@ -9535,7 +10105,10 @@ impl Drop for FloatSuiteApp {
 
 impl App for FloatSuiteApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
-        self.backend.set_waker(app.waker());
+        if !self.waker_installed {
+            self.backend.set_waker(app.waker());
+            self.waker_installed = true;
+        }
         self.process_backend_events();
         if app.windows().is_empty() {
             app.quit();
@@ -9543,13 +10116,76 @@ impl App for FloatSuiteApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.backend.set_waker(ui.waker());
+        if !self.waker_installed {
+            self.backend.set_waker(ui.waker());
+            self.waker_installed = true;
+        }
         if self.keymap_needs_sync || ui.keymap().keys(Cmd::ToggleSidebar).next().is_none() {
             ui.set_keymap(build_keymap_for(self.keymap_preset));
             self.keymap_needs_sync = false;
         }
         views::show_workbench(self, ui);
     }
+}
+
+/// Replaces 1-based inclusive line range `start_line..=end_line` in `content` with `replacement`
+/// (matches `views::markdown_doc::replace_source_lines` so `save_active_tab` commits inline edits).
+fn replace_source_lines_for_save(
+    content: &str,
+    start_line: usize,
+    end_line: usize,
+    replacement: &str,
+) -> String {
+    let had_trailing_nl = content.ends_with('\n');
+    let mut lines: Vec<String> = content.lines().map(ToOwned::to_owned).collect();
+    let s = start_line.saturating_sub(1).min(lines.len());
+    let e = end_line.min(lines.len()).max(s);
+    let rep_lines: Vec<String> = if replacement.is_empty() {
+        Vec::new()
+    } else {
+        replacement.lines().map(ToOwned::to_owned).collect()
+    };
+    lines.splice(s..e, rep_lines);
+    let mut out = lines.join("\n");
+    if had_trailing_nl && !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Formats up to `cap` bytes into a canonical 16-column offset + hex + ASCII dump.
+pub(crate) fn format_hex_dump(bytes: &[u8], cap: usize) -> String {
+    use std::fmt::Write;
+    let slice = &bytes[..bytes.len().min(cap)];
+    let mut out = String::with_capacity(slice.len() * 4 + 64);
+    for (i, chunk) in slice.chunks(16).enumerate() {
+        let offset = i * 16;
+        let _ = write!(out, "{offset:08x}  ");
+        for j in 0..16 {
+            if let Some(&b) = chunk.get(j) {
+                let _ = write!(out, "{b:02x} ");
+            } else {
+                out.push_str("   ");
+            }
+            if j == 7 {
+                out.push(' ');
+            }
+        }
+        out.push_str(" |");
+        for &b in chunk {
+            let ch = if (0x20..=0x7e).contains(&b) {
+                b as char
+            } else {
+                '.'
+            };
+            out.push(ch);
+        }
+        out.push_str("|\n");
+    }
+    if bytes.len() > cap {
+        let _ = writeln!(out, "... ({} more bytes truncated)", bytes.len() - cap);
+    }
+    out
 }
 
 /// Extracts the first JavaScript / `.plugin` code block from an AI assistant reply.

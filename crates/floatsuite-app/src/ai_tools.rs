@@ -466,38 +466,65 @@ fn resolve_workspace_path(
 
     let canon_root = fs::canonicalize(workspace_root)
         .map_err(|e| format!("failed to resolve workspace root: {e}"))?;
-    let full = if clean_rel.as_os_str().is_empty() {
-        canon_root.clone()
-    } else {
-        canon_root.join(&clean_rel)
-    };
 
-    // Walk up until we find an existing ancestor and verify canonical containment (blocks symlink escape).
-    let mut probe = full.as_path();
-    while !probe.exists() {
-        let Some(parent) = probe.parent() else {
-            return Err("invalid target path".to_owned());
+    // Walk every path component with `symlink_metadata` so dangling symlinks (`exists() == false`),
+    // symlink escapes outside `canon_root`, and internal symlinks aliasing protected paths
+    // (e.g. `.floatsuite/data.db` or `.git`) are all caught before any read/write.
+    let mut resolved = canon_root.clone();
+    let mut comps = clean_rel.components();
+    while let Some(comp) = comps.next() {
+        let Component::Normal(seg) = comp else {
+            continue;
         };
-        probe = parent;
+        resolved.push(seg);
+        match fs::symlink_metadata(&resolved) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::canonicalize(&resolved).map_err(|_| {
+                    format!(
+                        "path '{raw_rel}' traverses a dangling or unresolvable symlink"
+                    )
+                })?;
+                if !target.starts_with(&canon_root) {
+                    return Err(format!(
+                        "path '{raw_rel}' escapes the workspace directory via symlink"
+                    ));
+                }
+                resolved = target;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                for rest in comps {
+                    if let Component::Normal(s) = rest {
+                        resolved.push(s);
+                    }
+                }
+                break;
+            }
+            Err(e) => {
+                return Err(format!("failed to inspect path '{raw_rel}': {e}"));
+            }
+        }
     }
-    let canon_existing = fs::canonicalize(probe)
-        .map_err(|e| format!("failed to canonicalize path: {e}"))?;
-    if !canon_existing.starts_with(&canon_root) {
+
+    if !resolved.starts_with(&canon_root) {
         return Err(format!(
             "path '{raw_rel}' escapes the workspace directory via symlink"
         ));
     }
-    if full.exists() {
-        let canon_full = fs::canonicalize(&full)
-            .map_err(|e| format!("failed to canonicalize target: {e}"))?;
-        if !canon_full.starts_with(&canon_root) {
+
+    if for_write {
+        let canon_rel = resolved
+            .strip_prefix(&canon_root)
+            .map_err(|_| format!("path '{raw_rel}' escapes the workspace directory"))?;
+        if canon_rel.as_os_str().is_empty() || is_write_protected_internal(canon_rel) {
             return Err(format!(
-                "path '{raw_rel}' escapes the workspace directory via symlink"
+                "writing to protected path '{}' is not permitted",
+                canon_rel.display()
             ));
         }
     }
 
-    Ok((full, clean_rel))
+    Ok((resolved, clean_rel))
 }
 
 fn tool_list_files(root: &Path, args: &serde_json::Value, summary: String) -> AiToolOutcome {

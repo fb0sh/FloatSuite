@@ -151,29 +151,37 @@ pub fn show_ai_panel(
     let mut action: Option<AiSidebarAction> = None;
 
     let has_workspace = app.workspace.is_some();
-    let eff = app.effective_config();
-    let base_url = eff.ai_base_url;
-    let api_key = eff.ai_api_key;
-    let model = eff.ai_model;
-    let reasoning_effort = eff.ai_reasoning_effort;
-    let sending = app.ai.sending;
-    let pending_images = app.ai.pending_images.clone();
-    let queued_prompts = app.ai.queued_prompts.clone();
-    let sessions = app.ai.sessions.clone();
-    let active_session_id = app.ai.active_session_id;
-    let input_ready = !app.ai.input.trim().is_empty() || !pending_images.is_empty();
-    let messages = app.ai.messages.clone();
-    let last_error = app.ai.last_error.clone();
-    let models = app.ai.models.clone();
-    let models_loading = app.ai.models_loading;
-    let models_error = app.ai.models_error.clone();
-    let model_info = app.ai.model_info.clone();
-    let model_info_loading = app.ai.model_info_loading;
-    let model_info_error = app.ai.model_info_error.clone();
-    let model_info_not_found = app.ai.model_info_not_found;
-    let attached_label = app.ai.attached_context.as_ref().map(|c| c.label.clone());
-    let has_active_ctx = has_workspace && app.capture_active_ai_context().is_some();
+    let has_active_ctx = has_workspace && app.ai.messages.is_empty() && app.has_active_ai_context();
     let ctx_usage = app.ai_context_usage();
+    let cfg = &app.global_dir.config;
+    let base_url = cfg.ai_base_url.as_str();
+    let api_key = cfg.ai_api_key.as_str();
+    let model = cfg.ai_model.as_str();
+    let reasoning_effort = cfg.ai_reasoning_effort.as_str();
+    let clipboard = &app.clipboard;
+    let ai = &mut app.ai;
+
+    let sending = ai.sending;
+    let active_session_id = ai.active_session_id;
+    let input_ready = !ai.input.trim().is_empty() || !ai.pending_images.is_empty();
+    let models_loading = ai.models_loading;
+    let model_info_loading = ai.model_info_loading;
+    let model_info_not_found = ai.model_info_not_found;
+    let messages = &ai.messages;
+    let pending_images = &ai.pending_images;
+    let queued_prompts = &ai.queued_prompts;
+    let sessions = &ai.sessions;
+    let last_error = ai.last_error.as_deref();
+    let models = &ai.models;
+    let models_error = ai.models_error.as_deref();
+    let model_info = ai.model_info.as_ref();
+    let model_info_error = ai.model_info_error.as_deref();
+    let attached_label = ai.attached_context.as_ref().map(|c| c.label.as_str());
+    let ai_input = &mut ai.input;
+    let ai_model_filter = &mut ai.model_filter;
+    let ai_scroll_to_bottom = &mut ai.scroll_to_bottom_requested;
+    let ai_focus_input = &mut ai.focus_input_requested;
+    let ai_input_focused = &mut ai.input_focused;
 
     let composer_bg = if is_dark {
         Color::hex(0x1e232d)
@@ -242,7 +250,7 @@ pub fn show_ai_panel(
                                     ui.with_theme(t, |ui| {
                                         show_sessions_popover(
                                             ui,
-                                            &sessions,
+                                            sessions,
                                             active_session_id,
                                             is_dark,
                                             &mut action,
@@ -292,7 +300,7 @@ pub fn show_ai_panel(
             ui.separator();
 
             // 2) Actionable banner ONLY when a cloud endpoint is missing its API key.
-            if has_workspace && looks_like_cloud_without_key(&base_url, &api_key) {
+            if has_workspace && looks_like_cloud_without_key(base_url, api_key) {
                 ui.row()
                     .w_fill()
                     .px(12)
@@ -359,7 +367,7 @@ pub fn show_ai_panel(
                                     .muted();
                             });
 
-                            let starters: Vec<(&str, &str, bool)> = vec![
+                            let starters: [(&str, &str, bool); 3] = [
                                 if has_active_ctx {
                                     (
                                         "分析当前选中的请求与响应",
@@ -672,13 +680,13 @@ pub fn show_ai_panel(
                     });
                 }
             });
-            if app.ai.scroll_to_bottom_requested {
+            if *ai_scroll_to_bottom {
                 ui.scroll_to_end(&chat_scroll);
-                app.ai.scroll_to_bottom_requested = false;
+                *ai_scroll_to_bottom = false;
             }
 
             // 4) Inline error strip (if last request failed)
-            if let Some(err) = last_error.as_deref() {
+            if let Some(err) = last_error {
                 ui.row()
                     .w_fill()
                     .px(10)
@@ -714,11 +722,11 @@ pub fn show_ai_panel(
 
             // 4.5) Pending Steer / Follow-up Queue strip (auto-sends when current reply finishes)
             if !queued_prompts.is_empty() {
-                show_queued_prompts_strip(ui, &queued_prompts, sending, is_dark, &mut action);
+                show_queued_prompts_strip(ui, queued_prompts, sending, is_dark, &mut action);
             }
 
             // 5) Unified seamless floating Composer dock (unframed multiline input + sleek bottom bar)
-            let was_focused = app.ai.input_focused;
+            let was_focused = *ai_input_focused;
             let composer_border = if was_focused {
                 t.accent.alpha(if is_dark { 0.70 } else { 0.55 })
             } else {
@@ -741,7 +749,7 @@ pub fn show_ai_panel(
                     .border(1, composer_border)
                     .children(|ui| {
                         // Attached HTTP flow / Repeater context chip
-                        if let Some(ctx_label) = attached_label.as_deref() {
+                        if let Some(ctx_label) = attached_label {
                             ui.row()
                                 .w_fill()
                                 .px(7)
@@ -835,7 +843,7 @@ pub fn show_ai_panel(
                         };
 
                         let input_resp = ui
-                            .text_input(&mut app.ai.input)
+                            .text_input(ai_input)
                             .unframed()
                             .placeholder(placeholder.as_str())
                             .multiline(4)
@@ -846,22 +854,22 @@ pub fn show_ai_panel(
 
                         if has_workspace
                             && input_resp.pasted()
-                            && let Some(img) = app.clipboard.read_image(ui)
+                            && let Some(img) = clipboard.read_image(ui)
                         {
                             action = Some(AiSidebarAction::PasteImage(img));
                         }
 
-                        if app.ai.focus_input_requested {
+                        if *ai_focus_input {
                             ui.focus(&input_resp);
-                            app.ai.focus_input_requested = false;
+                            *ai_focus_input = false;
                         }
-                        app.ai.input_focused = input_resp.focused();
+                        *ai_input_focused = input_resp.focused();
 
                         // Sleek composer bottom bar: [model ▾] [中 ▾]   [◔ 1.2K] [🔗] [🖼] [➤]
                         ui.row().w_fill().min_w(0).gap(2).items_center().children(|ui| {
                             if has_workspace {
                                 // Model picker trigger (arrow on the right, subtle muted ink)
-                                let short_name = compact_model_label(&model);
+                                let short_name = compact_model_label(model);
                                 let model_trig = ui
                                     .button(format_args!("{short_name} ▾"))
                                     .small()
@@ -869,7 +877,7 @@ pub fn show_ai_panel(
                                     .aria_label("AI 模型选择")
                                     .tooltip(format_args!(
                                         "切换模型 · 当前: {}",
-                                        if model.is_empty() { "未设置" } else { model.as_str() }
+                                        if model.is_empty() { "未设置" } else { model }
                                     ))
                                     .response();
                                 ui.popover(&model_trig)
@@ -879,14 +887,14 @@ pub fn show_ai_panel(
                                         ui.with_theme(t, |ui| {
                                             show_model_picker_popover(
                                                 ui,
-                                                &mut app.ai.model_filter,
-                                                &model,
-                                                &models,
+                                                ai_model_filter,
+                                                model,
+                                                models,
                                                 models_loading,
-                                                models_error.as_deref(),
-                                                model_info.as_ref(),
+                                                models_error,
+                                                model_info,
                                                 model_info_loading,
-                                                model_info_error.as_deref(),
+                                                model_info_error,
                                                 model_info_not_found,
                                                 &mut action,
                                             );
@@ -895,32 +903,7 @@ pub fn show_ai_panel(
 
                                 // Direct reasoning tier trigger (shows current tier directly; opens
                                 // a compact 96pt left-aligned popover instead of a wide menu).
-                                let levels: Vec<(String, String)> = model_info
-                                    .as_ref()
-                                    .filter(|i| !i.reasoning_options.is_empty())
-                                    .map(|i| {
-                                        let mut opts = vec![(String::new(), "默认".to_owned())];
-                                        for lvl in &i.reasoning_options {
-                                            if !lvl.is_empty() {
-                                                opts.push((
-                                                    lvl.clone(),
-                                                    reasoning_label(lvl).to_owned(),
-                                                ));
-                                            }
-                                        }
-                                        opts
-                                    })
-                                    .unwrap_or_else(|| {
-                                        vec![
-                                            (String::new(), "默认".to_owned()),
-                                            ("none".to_owned(), "关闭".to_owned()),
-                                            ("low".to_owned(), "低".to_owned()),
-                                            ("medium".to_owned(), "中".to_owned()),
-                                            ("high".to_owned(), "高".to_owned()),
-                                            ("max".to_owned(), "最高".to_owned()),
-                                        ]
-                                    });
-                                let tier_text = reasoning_label(&reasoning_effort);
+                                let tier_text = reasoning_label(reasoning_effort);
                                 let eff_active =
                                     !reasoning_effort.is_empty() && reasoning_effort != "none";
                                 let eff_trig = ui
@@ -928,22 +911,61 @@ pub fn show_ai_panel(
                                     .rounded(6)
                                     .when(eff_active, |r| {
                                         r.bg(t.accent.alpha(if is_dark { 0.20 } else { 0.10 }))
-                                            .text_color(t.accent)
                                     })
                                     .children(|ui| {
-                                        ui.button(format_args!("{tier_text} ▾"))
-                                            .small()
-                                            .ghost()
-                                            .aria_label("AI 推理档位")
-                                            .tooltip(format_args!(
-                                                "推理档位: {tier_text}（点击切换）"
-                                            ))
-                                            .response()
+                                        if eff_active {
+                                            let mut active_t = ui.theme();
+                                            active_t.foreground = t.accent;
+                                            ui.with_theme(active_t, |ui| {
+                                                ui.button(format_args!("{tier_text} ▾"))
+                                                    .small()
+                                                    .ghost()
+                                                    .aria_label("AI 推理档位")
+                                                    .tooltip(format_args!(
+                                                        "推理档位: {tier_text}（点击切换）"
+                                                    ))
+                                                    .response()
+                                            })
+                                        } else {
+                                            ui.button(format_args!("{tier_text} ▾"))
+                                                .small()
+                                                .ghost()
+                                                .aria_label("AI 推理档位")
+                                                .tooltip(format_args!(
+                                                    "推理档位: {tier_text}（点击切换）"
+                                                ))
+                                                .response()
+                                        }
                                     });
                                 ui.popover(&eff_trig)
                                     .side(Side::Top)
                                     .align(Align::Start)
                                     .children(|ui| {
+                                        let levels: Vec<(String, String)> = model_info
+                                            .filter(|i| !i.reasoning_options.is_empty())
+                                            .map(|i| {
+                                                let mut opts =
+                                                    vec![(String::new(), "默认".to_owned())];
+                                                for lvl in &i.reasoning_options {
+                                                    if !lvl.is_empty() {
+                                                        opts.push((
+                                                            lvl.clone(),
+                                                            reasoning_label(lvl).to_owned(),
+                                                        ));
+                                                    }
+                                                }
+                                                opts
+                                            })
+                                            .unwrap_or_else(|| {
+                                                vec![
+                                                    (String::new(), "默认".to_owned()),
+                                                    ("none".to_owned(), "关闭".to_owned()),
+                                                    ("low".to_owned(), "低".to_owned()),
+                                                    ("medium".to_owned(), "中".to_owned()),
+                                                    ("high".to_owned(), "高".to_owned()),
+                                                    ("max".to_owned(), "最高".to_owned()),
+                                                ]
+                                            });
                                         ui.with_theme(t, |ui| {
                                             ui.column().w(96).p(4).gap(1).children(|ui| {
                                                 ui.text("推理档位")
@@ -952,7 +974,7 @@ pub fn show_ai_panel(
                                                     .mx(7)
                                                     .my(3);
                                                 for (val, label) in &levels {
-                                                    let active = reasoning_effort == *val;
+                                                    let active = reasoning_effort == val.as_str();
                                                     let active_bg = t.accent.alpha(if is_dark {
                                                         0.20
                                                     } else {
@@ -1092,14 +1114,14 @@ pub fn show_ai_panel(
                                     });
 
                                 // Attach active HTTP flow / Repeater context toggle
+                                let ctx_active = attached_label.is_some();
                                 ui.row()
                                     .rounded(6)
-                                    .when(attached_label.is_some(), |r| {
+                                    .when(ctx_active, |r| {
                                         r.bg(t.accent.alpha(if is_dark { 0.22 } else { 0.12 }))
-                                            .text_color(t.accent)
                                     })
                                     .children(|ui| {
-                                        with_chrome_icons(ui, |ui| {
+                                        let show_btn = |ui: &mut Ui<'_>| {
                                             if ui
                                                 .button("引用当前流量")
                                                 .icon(IconName::Link)
@@ -1112,18 +1134,25 @@ pub fn show_ai_panel(
                                             {
                                                 action = Some(AiSidebarAction::ToggleContext);
                                             }
-                                        });
+                                        };
+                                        if ctx_active {
+                                            let mut active_t = ui.theme();
+                                            active_t.foreground = t.accent;
+                                            ui.with_theme(active_t, show_btn);
+                                        } else {
+                                            with_chrome_icons(ui, show_btn);
+                                        }
                                     });
 
                                 // Pick local image file (also supports direct Cmd/Ctrl+V paste)
+                                let img_active = !pending_images.is_empty();
                                 ui.row()
                                     .rounded(6)
-                                    .when(!pending_images.is_empty(), |r| {
+                                    .when(img_active, |r| {
                                         r.bg(t.accent.alpha(if is_dark { 0.22 } else { 0.12 }))
-                                            .text_color(t.accent)
                                     })
                                     .children(|ui| {
-                                        with_chrome_icons(ui, |ui| {
+                                        let show_btn = |ui: &mut Ui<'_>| {
                                             if ui
                                                 .button("添加图片")
                                                 .icon(IconName::FileImage)
@@ -1141,7 +1170,14 @@ pub fn show_ai_panel(
                                             {
                                                 action = Some(AiSidebarAction::PickImage);
                                             }
-                                        });
+                                        };
+                                        if img_active {
+                                            let mut active_t = ui.theme();
+                                            active_t.foreground = t.accent;
+                                            ui.with_theme(active_t, show_btn);
+                                        } else {
+                                            with_chrome_icons(ui, show_btn);
+                                        }
                                     });
                             }
 

@@ -137,8 +137,9 @@ pub enum BackendEvent {
     },
     /// Persisted AI session save completed on the background pool.
     AiSessionSaved {
-        session_id: i64,
-        sessions: Vec<AiSessionSummary>,
+        session_gen: u64,
+        session_id: Option<i64>,
+        sessions: Option<Vec<AiSessionSummary>>,
     },
     /// Token usage metadata reported by the AI endpoint for the active chat completion.
     AiChatUsage {
@@ -329,10 +330,14 @@ fn parse_http_endpoint(
     url: &str,
     what: &str,
 ) -> Result<(TargetEndpoint, String, String), String> {
-    let trimmed = url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
+    let raw_trimmed = url.trim();
+    if raw_trimmed.is_empty() {
         return Err(format!("{what}为空"));
     }
+    if raw_trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("{what}包含非法控制字符"));
+    }
+    let trimmed = raw_trimmed.trim_end_matches('/');
     let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
         return Err(format!("{what}需以 http:// 或 https:// 开头"));
     };
@@ -347,6 +352,9 @@ fn parse_http_endpoint(
     };
     if authority.is_empty() {
         return Err(format!("{what}缺少主机名"));
+    }
+    if authority.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(format!("{what}主机名包含非法空白字符"));
     }
     let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
         // IPv6 literal: `[::1]` or `[::1]:8080`.
@@ -373,7 +381,12 @@ fn parse_http_endpoint(
     if host.is_empty() {
         return Err(format!("{what}缺少主机名"));
     }
-    let path_part = path_part.trim_end_matches('/').to_owned();
+    let path_trimmed = path_part.trim_end_matches('/');
+    let path_part = if path_trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        path_trimmed.to_owned()
+    };
     let host_header = if port == default_port {
         host.clone()
     } else {
@@ -386,19 +399,23 @@ fn parse_http_endpoint(
 /// Parses an OpenAI-compatible `base_url` into a target plus the `/chat/completions` path.
 fn parse_ai_endpoint(base_url: &str) -> Result<(TargetEndpoint, String, String), String> {
     let (target, base_path, host_header) = parse_http_endpoint(base_url, "AI 接口地址")?;
-    let endpoint = if base_path.ends_with("/chat/completions") {
-        base_path
-    } else if base_path.is_empty() {
+    let base_trimmed = base_path.trim_end_matches('/');
+    let endpoint = if base_trimmed.ends_with("/chat/completions") {
+        base_trimmed.to_owned()
+    } else if base_trimmed.is_empty() {
         "/chat/completions".to_owned()
     } else {
-        format!("{base_path}/chat/completions")
+        format!("{base_trimmed}/chat/completions")
     };
     Ok((target, endpoint, host_header))
 }
 
 /// Derives the `/models` listing path from a base URL path (or a full chat path).
 fn ai_models_path(base_path: &str) -> String {
-    let trimmed = base_path.strip_suffix("/chat/completions").unwrap_or(base_path);
+    let trimmed = base_path
+        .trim_end_matches('/')
+        .strip_suffix("/chat/completions")
+        .unwrap_or(base_path.trim_end_matches('/'));
     if trimmed.is_empty() {
         "/models".to_owned()
     } else {
@@ -418,13 +435,17 @@ async fn send_json_http(
     timeout_secs: u64,
     upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
 ) -> Result<(u16, String), String> {
+    let api_key = api_key.trim();
+    if api_key.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err("API Key 包含非法换行或控制字符".to_owned());
+    }
+    let endpoint = if endpoint.is_empty() { "/" } else { endpoint };
     let mut raw = format!(
         "{method} {endpoint} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n"
     );
     if body.is_some() {
         raw.push_str("Content-Type: application/json\r\n");
     }
-    let api_key = api_key.trim();
     if !api_key.is_empty() {
         raw.push_str(&format!("Authorization: Bearer {api_key}\r\n"));
     }
@@ -878,10 +899,13 @@ where
     let body = serde_json::to_string(&payload)
         .map_err(|err| (false, None, format!("序列化 AI 请求失败: {err}")))?;
 
+    let api_key = cfg.api_key.trim();
+    if api_key.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err((false, None, "API Key 包含非法换行或控制字符".to_owned()));
+    }
     let mut raw = format!(
         "POST {endpoint} HTTP/1.1\r\nHost: {host_header}\r\nAccept: text/event-stream, application/json\r\nContent-Type: application/json\r\nConnection: close\r\n"
     );
-    let api_key = cfg.api_key.trim();
     if !api_key.is_empty() {
         raw.push_str(&format!("Authorization: Bearer {api_key}\r\n"));
     }
@@ -1171,11 +1195,28 @@ where
             let ctx_clone = ws_ctx.clone();
             let name_clone = call.name.clone();
             let args_clone = call.arguments.clone();
-            let tool_out = tokio::task::spawn_blocking(move || {
+            let mut tool_handle = tokio::task::spawn_blocking(move || {
                 ai_tools::execute_tool(&ctx_clone, &name_clone, &args_clone)
-            })
-            .await
-            .unwrap_or_else(|e| ai_tools::AiToolOutcome {
+            });
+            let mut cancel_watch = cancel_rx.clone();
+            let tool_join = tokio::select! {
+                res = &mut tool_handle => Some(res),
+                _ = async {
+                    while !*cancel_watch.borrow() {
+                        if cancel_watch.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => None,
+            };
+            let Some(join_res) = tool_join else {
+                tool_handle.abort();
+                return Err((true, String::new()));
+            };
+            if *cancel_rx.borrow() {
+                return Err((true, String::new()));
+            }
+            let tool_out = join_res.unwrap_or_else(|e| ai_tools::AiToolOutcome {
                 ok: false,
                 summary: summary.clone(),
                 output_preview: format!("工具执行异常: {e}"),
@@ -1679,57 +1720,127 @@ enum ProxyControlMsg {
 /// Process-wide cached models.dev catalog keyed by its source URL.
 type ModelsDevCache = Arc<Mutex<Option<(String, Arc<serde_json::Value>)>>>;
 
-/// Snapshot of `(mtime_nanos, len)` for every watched workspace file.
-type WorkspaceFileStamps = HashMap<PathBuf, (u128, u64)>;
-
-fn snapshot_workspace_files(root: &Path) -> WorkspaceFileStamps {
-    let mut out = HashMap::new();
-    collect_workspace_file_stamps(root, &mut out);
-    out
+/// Reusable in-place file stamp tracker that scans a directory tree with zero `PathBuf` or
+/// `HashMap` reallocations on unchanged/idle ticks.
+struct WorkspaceWatchState {
+    root: PathBuf,
+    /// `path -> (mtime_nanos, len, last_seen_tick)`
+    entries: HashMap<PathBuf, (u128, u64, u64)>,
+    tick: u64,
+    path_buf: PathBuf,
 }
 
-fn collect_workspace_file_stamps(dir: &Path, out: &mut WorkspaceFileStamps) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
+impl WorkspaceWatchState {
+    fn new(root: PathBuf) -> Self {
+        let mut state = Self {
+            path_buf: root.clone(),
+            root,
+            entries: HashMap::new(),
+            tick: 1,
         };
-        if file_type.is_symlink() {
-            // Track `.plugin` directory symlinks inside `.floatsuite/plugins` so external
-            // symlink creation/removal triggers tree refresh and plugin hot-reload.
-            if name_str.to_ascii_lowercase().ends_with(".plugin") {
-                let target_stamp = std::fs::canonicalize(entry.path())
-                    .ok()
-                    .and_then(|canon| std::fs::metadata(canon).ok())
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(1);
-                out.insert(entry.path(), (target_stamp, 1));
+        let mut ignored = Vec::new();
+        state.scan_dir_in_place(&mut ignored, false);
+        state
+    }
+
+    /// Scans the watched tree in-place and returns only paths that were added, modified, or removed.
+    /// When nothing changed on disk, returns an empty `Vec` with zero heap allocations.
+    fn poll_changes(&mut self) -> Vec<PathBuf> {
+        self.tick = self.tick.saturating_add(1);
+        self.path_buf.clear();
+        self.path_buf.push(&self.root);
+        let mut changed = Vec::new();
+        self.scan_dir_in_place(&mut changed, true);
+        let cur_tick = self.tick;
+        self.entries.retain(|path, entry| {
+            if entry.2 != cur_tick {
+                changed.push(path.clone());
+                false
+            } else {
+                true
             }
-            continue;
+        });
+        changed
+    }
+
+    fn scan_dir_in_place(&mut self, changed: &mut Vec<PathBuf>, record_changes: bool) {
+        let Ok(read_dir) = std::fs::read_dir(&self.path_buf) else {
+            return;
+        };
+        let cur_tick = self.tick;
+        for entry in read_dir.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if file_type.is_symlink() {
+                // Track `.plugin` directory symlinks inside `.floatsuite/plugins` so external
+                // symlink creation/removal triggers tree refresh and plugin hot-reload.
+                let is_plugin_link = name_str.len() >= 7
+                    && name_str[name_str.len() - 7..].eq_ignore_ascii_case(".plugin");
+                if is_plugin_link {
+                    self.path_buf.push(&name);
+                    let target_stamp = std::fs::canonicalize(&self.path_buf)
+                        .ok()
+                        .and_then(|canon| std::fs::metadata(canon).ok())
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(1);
+                    self.record_stamp(target_stamp, 1, cur_tick, changed, record_changes);
+                    self.path_buf.pop();
+                }
+                continue;
+            }
+            if file_type.is_dir() {
+                if matches!(name_str.as_ref(), ".git" | "target" | "node_modules") {
+                    continue;
+                }
+                self.path_buf.push(&name);
+                self.scan_dir_in_place(changed, record_changes);
+                self.path_buf.pop();
+            } else if file_type.is_file() {
+                if name_str.starts_with("history.flow") || name_str.starts_with("data.db") {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    self.path_buf.push(&name);
+                    self.record_stamp(mtime, meta.len(), cur_tick, changed, record_changes);
+                    self.path_buf.pop();
+                }
+            }
         }
-        if file_type.is_dir() {
-            if matches!(name_str.as_ref(), ".git" | "target" | "node_modules") {
-                continue;
+    }
+
+    fn record_stamp(
+        &mut self,
+        mtime: u128,
+        len: u64,
+        cur_tick: u64,
+        changed: &mut Vec<PathBuf>,
+        record_changes: bool,
+    ) {
+        if let Some(existing) = self.entries.get_mut(self.path_buf.as_path()) {
+            existing.2 = cur_tick;
+            if existing.0 != mtime || existing.1 != len {
+                existing.0 = mtime;
+                existing.1 = len;
+                if record_changes {
+                    changed.push(self.path_buf.clone());
+                }
             }
-            collect_workspace_file_stamps(&entry.path(), out);
-        } else if file_type.is_file() {
-            if name_str.starts_with("history.flow") || name_str.starts_with("data.db") {
-                continue;
-            }
-            if let Ok(meta) = entry.metadata() {
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                out.insert(entry.path(), (mtime, meta.len()));
+        } else {
+            let owned = self.path_buf.clone();
+            self.entries.insert(owned.clone(), (mtime, len, cur_tick));
+            if record_changes {
+                changed.push(owned);
             }
         }
     }
@@ -2285,36 +2396,50 @@ impl BackendBridge {
     pub fn save_ai_session(
         &self,
         session_id: Option<i64>,
+        session_gen: u64,
         title: String,
         messages: Vec<PersistedAiMessage>,
     ) {
         let Some(store) = self.workspace_data_store.clone() else {
+            let _ = self
+                .event_tx
+                .send(RawBackendEvent::Other(BackendEvent::AiSessionSaved {
+                    session_gen,
+                    session_id: None,
+                    sessions: None,
+                }));
+            self.wake_now();
             return;
         };
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
-            let sid = match session_id {
-                Some(id) => id,
-                None => match store.create_ai_session(&title) {
-                    Ok(created) => created.id,
-                    Err(_) => return,
-                },
+            let outcome = (|| -> Option<(i64, Vec<AiSessionSummary>)> {
+                let sid = match session_id {
+                    Some(id) => id,
+                    None => store.create_ai_session(&title).ok()?.id,
+                };
+                let title_opt = if title.trim().is_empty() {
+                    None
+                } else {
+                    Some(title.as_str())
+                };
+                store
+                    .save_ai_session_messages(sid, title_opt, &messages)
+                    .ok()?;
+                let sessions = store.list_ai_sessions(50).ok()?;
+                Some((sid, sessions))
+            })();
+            let (saved_id, sessions) = match outcome {
+                Some((sid, list)) => (Some(sid), Some(list)),
+                None => (None, None),
             };
-            let title_opt = if title.trim().is_empty() {
-                None
-            } else {
-                Some(title.as_str())
-            };
-            if store.save_ai_session_messages(sid, title_opt, &messages).is_ok()
-                && let Ok(sessions) = store.list_ai_sessions(50)
-            {
-                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionSaved {
-                    session_id: sid,
-                    sessions,
-                }));
-                wake();
-            }
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionSaved {
+                session_gen,
+                session_id: saved_id,
+                sessions,
+            }));
+            wake();
         });
     }
 
@@ -2479,38 +2604,37 @@ impl BackendBridge {
     }
 
     /// Spawns a lightweight background poller for global `~/.floatsuite` changes so edits to
-    /// global config files or plugins hot-reload in real time.
+    /// global config files or plugins hot-reload in real time without blocking Tokio workers.
     fn start_global_watch(&mut self, root: &Path) {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Some(prev) = self.global_watch_cancel.replace(Arc::clone(&cancel)) {
             prev.store(true, Ordering::Release);
         }
-        let initial = snapshot_workspace_files(root);
-        let root = root.to_path_buf();
+        let state = WorkspaceWatchState::new(root.to_path_buf());
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
-            let mut known = initial;
+            let mut state = Some(state);
             loop {
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
-                let next = snapshot_workspace_files(&root);
-                if next == known {
-                    continue;
+                let Some(mut cur_state) = state.take() else {
+                    break;
+                };
+                let Ok((next_state, paths)) = tokio::task::spawn_blocking(move || {
+                    let paths = cur_state.poll_changes();
+                    (cur_state, paths)
+                })
+                .await
+                else {
+                    break;
+                };
+                state = Some(next_state);
+                if cancel.load(Ordering::Acquire) {
+                    break;
                 }
-                let mut paths: Vec<PathBuf> = next
-                    .iter()
-                    .filter(|(path, stamp)| known.get(*path) != Some(*stamp))
-                    .map(|(path, _)| path.clone())
-                    .collect();
-                for path in known.keys() {
-                    if !next.contains_key(path) {
-                        paths.push(path.clone());
-                    }
-                }
-                known = next;
                 if !paths.is_empty() {
                     let _ = event_tx.send(RawBackendEvent::Other(
                         BackendEvent::GlobalFilesChanged { paths },
@@ -2523,38 +2647,37 @@ impl BackendBridge {
 
     /// Spawns a lightweight background poller that detects filesystem changes inside the
     /// workspace and emits [`BackendEvent::WorkspaceFilesChanged`] so open tabs and metadata
-    /// stay in sync with the files on disk in real time.
+    /// stay in sync with the files on disk in real time without blocking Tokio workers.
     fn start_workspace_watch(&mut self, root: &Path) {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Some(prev) = self.workspace_watch_cancel.replace(Arc::clone(&cancel)) {
             prev.store(true, Ordering::Release);
         }
-        let initial = snapshot_workspace_files(root);
-        let root = root.to_path_buf();
+        let state = WorkspaceWatchState::new(root.to_path_buf());
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
-            let mut known = initial;
+            let mut state = Some(state);
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
-                let next = snapshot_workspace_files(&root);
-                if next == known {
-                    continue;
+                let Some(mut cur_state) = state.take() else {
+                    break;
+                };
+                let Ok((next_state, paths)) = tokio::task::spawn_blocking(move || {
+                    let paths = cur_state.poll_changes();
+                    (cur_state, paths)
+                })
+                .await
+                else {
+                    break;
+                };
+                state = Some(next_state);
+                if cancel.load(Ordering::Acquire) {
+                    break;
                 }
-                let mut paths: Vec<PathBuf> = next
-                    .iter()
-                    .filter(|(path, stamp)| known.get(*path) != Some(*stamp))
-                    .map(|(path, _)| path.clone())
-                    .collect();
-                for path in known.keys() {
-                    if !next.contains_key(path) {
-                        paths.push(path.clone());
-                    }
-                }
-                known = next;
                 if !paths.is_empty() {
                     let _ = event_tx.send(RawBackendEvent::Other(
                         BackendEvent::WorkspaceFilesChanged { paths },
@@ -2575,6 +2698,7 @@ impl BackendBridge {
         if let Some(cancel) = self.workspace_watch_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
+        self.cancel_ai_chat();
         self.stop_proxy();
         self.desired_intercept = false;
         self.history_cancel.store(true, Ordering::Release);
@@ -2606,7 +2730,11 @@ impl BackendBridge {
             return Err("请先打开项目文件夹".to_owned());
         };
         let ca = self.ensure_ca()?;
-        self.stop_proxy();
+        // Take the previous handle and await its shutdown inside the new start task before
+        // binding the listener so rapid restarts on the same port never race with EADDRINUSE.
+        let prev_handle = self.proxy_handle.take();
+        self.proxy_intercept = None;
+        self.plugin_manager.set_proxy_addr(None);
         if cfg.plugin_hook.is_none() {
             cfg.plugin_hook = Some(Arc::new(ProxyPluginAdapter(Arc::clone(
                 &self.plugin_manager,
@@ -2633,6 +2761,9 @@ impl BackendBridge {
         let ctl_tx = self.proxy_ctl_tx.clone();
         let wake_for_ctl = Arc::clone(&wake);
         self.runtime.spawn(async move {
+            if let Some(prev) = prev_handle {
+                prev.stop().await;
+            }
             match start_proxy(cfg, ca, store, proxy_ev_tx, wake).await {
                 Ok(handle) => {
                     let _ = ctl_tx.send(ProxyControlMsg::Started { generation, handle });
@@ -2925,6 +3056,9 @@ impl BackendBridge {
                 RawBackendEvent::Proxy { generation, event } => {
                     if generation == self.proxy_gen {
                         if matches!(event, ProxyEvent::Stopped) {
+                            self.proxy_starting = false;
+                            self.proxy_handle = None;
+                            self.proxy_intercept = None;
                             self.plugin_manager.set_proxy_addr(None);
                         }
                         events.push(BackendEvent::Proxy(event));
@@ -3018,6 +3152,7 @@ impl Drop for BackendBridge {
         if let Some(cancel) = self.global_watch_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
+        self.cancel_ai_chat();
         self.history_cancel.store(true, Ordering::Release);
         for (_, (_, cancel_tx)) in self.repeater_cancels.drain() {
             let _ = cancel_tx.send(true);

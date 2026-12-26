@@ -2,11 +2,10 @@
 //! renderers embedded directly inside `~/.floatsuite/config/proxy.toml` (and `设置 -> 代理与 TLS`).
 
 use cpui::{Color, FileDialog, IconName, Tone, Ui};
-use floatsuite_core::http_wire::RequestBody;
+use floatsuite_core::http_wire::{MAX_INLINE_EDIT_BYTES, RequestBody};
 use floatsuite_core::proxy_rules::{
     MatchReplaceRule, MatchReplaceScope, UpstreamProxyKind, extract_path_extension,
 };
-use floatsuite_core::workspace::render_stream_proxy_content;
 use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 use floatsuite_proxy::{InterceptDirection, InterceptedRequest};
 
@@ -93,28 +92,32 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let running = app.proxy.running;
     let queue_len = app.proxy.queue.len();
     let queue_empty = queue_len == 0;
-    let selected_item = app.proxy.selected_request().cloned();
-    let selected_id = selected_item.as_ref().map(|r| r.id);
-    let selected_is_request = selected_item
-        .as_ref()
-        .is_some_and(|r| r.direction == InterceptDirection::Request);
-    let selected_ext = selected_item
-        .as_ref()
-        .filter(|r| r.direction == InterceptDirection::Request)
-        .and_then(|r| {
-            let path = r
-                .head_text
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .unwrap_or("/");
-            extract_path_extension(path)
-        });
+    // Extract only lightweight metadata — NEVER clone `InterceptedRequest` (up to 20 MiB)!
+    let (selected_id, selected_is_request, selected_ext, selected_can_toggle_method) =
+        match app.proxy.selected_request() {
+            Some(r) => {
+                let is_req = r.direction == InterceptDirection::Request;
+                let ext = is_req.then(|| {
+                    let path = r
+                        .head_text
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    extract_path_extension(path)
+                })
+                .flatten();
+                let inline_ok = if app.proxy.editor_req_id == Some(r.id) {
+                    app.proxy.is_inline_editable()
+                } else {
+                    matches!(&r.body, RequestBody::Utf8(s) if s.len() <= MAX_INLINE_EDIT_BYTES)
+                };
+                (Some(r.id), is_req, ext, is_req && inline_ok)
+            }
+            None => (None, false, None, false),
+        };
     let mut intercept_on = app.proxy.intercept_enabled;
-    let saved_listen_addr = app
-        .workspace
-        .as_ref()
-        .map(|_| app.effective_config().listen_addr);
+    let has_workspace = app.workspace.is_some();
 
     let active_rules_count = app
         .proxy
@@ -286,7 +289,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     // Change request method, Send to AI / Repeater, Copy URL / cURL, Forward/Drop All).
                     let action_btn = ui
                         .button("Action")
-                        .icon(IconName::ChevronDown)
+                        .icon_end(IconName::ChevronDown)
                         .small()
                         .outline()
                         .aria_label("Proxy Action 菜单")
@@ -322,6 +325,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 if ui
                                     .menu_item("切换请求方法 (GET ↔ POST)")
                                     .icon(IconName::Refresh)
+                                    .disabled(!selected_can_toggle_method)
                                     .clicked()
                                 {
                                     row_action = Some(QueueRowAction::ToggleMethod(sel_id));
@@ -380,8 +384,8 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .aria_label("监听地址")
                     .response();
                 if (addr_input.submitted() || addr_input.lost_focus())
-                    && saved_listen_addr
-                        .is_some_and(|saved| saved != app.proxy.listen_addr_input.trim())
+                    && has_workspace
+                    && app.global_dir.config.listen_addr != app.proxy.listen_addr_input.trim()
                 {
                     config_changed = true;
                 }
@@ -396,28 +400,28 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     toggle_proxy = true;
                 }
 
-                let settings_btn_label = if active_rules_count > 0 {
-                    format!("代理设置 ({active_rules_count})")
-                } else {
-                    "代理设置".to_owned()
-                };
-                let settings_btn = ui
-                    .button(settings_btn_label)
-                    .icon(IconName::Settings)
-                    .small()
-                    .ghost()
-                    .aria_label("打开代理设置 proxy.toml")
-                    .tooltip("打开 ~/.floatsuite/config/proxy.toml 配置上游代理、拦截过滤与 Match & Replace");
-                let settings_clicked = if compact_bar {
-                    settings_btn.icon_only().clicked()
-                } else {
-                    settings_btn.clicked()
-                };
-                if settings_clicked {
-                    open_proxy_settings = true;
-                }
-
                 with_chrome_icons(ui, |ui| {
+                    let settings_btn_label = if active_rules_count > 0 {
+                        format!("代理设置 ({active_rules_count})")
+                    } else {
+                        "代理设置".to_owned()
+                    };
+                    let settings_btn = ui
+                        .button(settings_btn_label)
+                        .icon(IconName::Settings)
+                        .small()
+                        .ghost()
+                        .aria_label("打开代理设置 proxy.toml")
+                        .tooltip("打开 ~/.floatsuite/config/proxy.toml 配置上游代理、拦截过滤与 Match & Replace");
+                    let settings_clicked = if compact_bar {
+                        settings_btn.icon_only().clicked()
+                    } else {
+                        settings_btn.clicked()
+                    };
+                    if settings_clicked {
+                        open_proxy_settings = true;
+                    }
+
                     if ui
                         .button("导出 CA 证书")
                         .icon(IconName::Shield)
@@ -500,11 +504,8 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         // 2) Adaptive body: calm single centered idle view when queue is empty; full Burp
         //    vertical split (Intercept Queue Table + Message Editor) once items arrive.
         if app.proxy.queue.is_empty() {
-            let rendered = render_stream_proxy_content(
-                &app.proxy.stream_proxy_template,
-                &app.proxy.proxy_cmd_display,
-                &app.ca_cert_display,
-            );
+            let intercept_enabled = app.proxy.intercept_enabled;
+            let rendered = app.proxy.rendered_stream_proxy(&app.ca_cert_display);
             ui.column()
                 .fill()
                 .center()
@@ -513,14 +514,14 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 .bg(t.background)
                 .children(|ui| {
                     ui.row().gap(8).items_center().children(|ui| {
-                        ui.icon(IconName::Zap).text_color(if running {
+                        ui.icon(IconName::Zap).size(15).text_color(if running {
                             t.accent
                         } else {
                             t.muted_foreground
                         });
                         ui.text(if !running {
                             "代理已停止 — 点击右上角「启动代理」开始捕获流量"
-                        } else if app.proxy.intercept_enabled {
+                        } else if intercept_enabled {
                             "等待拦截请求 — 命中代理的 HTTP/HTTPS 报文将在此实时显示"
                         } else {
                             "Intercept 已关闭 — 流量自动放行并记录至 history.flow"
@@ -589,244 +590,240 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             });
                         ui.separator();
 
-                        ui.scroll().fill().children(|ui| {
-                            ui.column().w_fill().children(|ui| {
-                                for req in &app.proxy.queue {
-                                    let req_id = req.id;
-                                    let is_selected = selected_id == Some(req_id);
-                                    let is_response =
-                                        req.direction == InterceptDirection::Response;
-                                    let (method_or_status, url) = extract_method_and_url(req);
-                                    let row_ext = if is_response {
-                                        None
+                        let queue_ref = &app.proxy.queue;
+                        let editor_req_id = app.proxy.editor_req_id;
+                        let editor_inline_editable = app.proxy.is_inline_editable();
+                        let mut queue_menu_open = false;
+                        ui.list(queue_ref.len())
+                            .row_height(26)
+                            .fill()
+                            .show(|ui, idx| {
+                                let req = &queue_ref[idx];
+                                let req_id = req.id;
+                                let is_selected = selected_id == Some(req_id);
+                                let is_response = req.direction == InterceptDirection::Response;
+                                let (method_or_status, url) = extract_method_and_url(req);
+                                let row_ext = if is_response {
+                                    None
+                                } else {
+                                    let path = req
+                                        .head_text
+                                        .lines()
+                                        .next()
+                                        .and_then(|l| l.split_whitespace().nth(1))
+                                        .unwrap_or("/");
+                                    extract_path_extension(path)
+                                };
+                                let row_can_toggle_method = !is_response
+                                    && if editor_req_id == Some(req_id) {
+                                        editor_inline_editable
                                     } else {
-                                        let path = req
-                                            .head_text
-                                            .lines()
-                                            .next()
-                                            .and_then(|l| l.split_whitespace().nth(1))
-                                            .unwrap_or("/");
-                                        extract_path_extension(path)
+                                        matches!(&req.body, RequestBody::Utf8(s) if s.len() <= MAX_INLINE_EDIT_BYTES)
                                     };
-                                    let proto = if req
-                                        .target
-                                        .scheme
-                                        .eq_ignore_ascii_case("https")
-                                    {
-                                        "HTTPS"
-                                    } else {
-                                        "HTTP"
-                                    };
-                                    let time_label = format_time_hms(req.received_at_ms);
-                                    let length = req.original_wire.len();
-                                    let col_color = if is_response {
-                                        match status_tone(req.status_code.unwrap_or(0)) {
-                                            Tone::Success => t.success,
-                                            Tone::Accent => t.accent,
-                                            Tone::Warning => t.warning,
-                                            Tone::Danger => t.danger,
-                                            Tone::Neutral => t.muted_foreground,
-                                        }
-                                    } else {
-                                        method_color(&method_or_status, t)
-                                    };
+                                let proto = if req.target.scheme.eq_ignore_ascii_case("https") {
+                                    "HTTPS"
+                                } else {
+                                    "HTTP"
+                                };
+                                let time_label = format_time_hms(req.received_at_ms);
+                                let length = req.original_wire.len();
+                                let col_color = if is_response {
+                                    match status_tone(req.status_code.unwrap_or(0)) {
+                                        Tone::Success => t.success,
+                                        Tone::Accent => t.accent,
+                                        Tone::Warning => t.warning,
+                                        Tone::Danger => t.danger,
+                                        Tone::Neutral => t.muted_foreground,
+                                    }
+                                } else {
+                                    method_color(&method_or_status, t)
+                                };
 
-                                    ui.key(("proxy_row", req_id), |ui| {
-                                        let hovered =
-                                            ui.local(("proxy_row_hover", req_id), || false);
-                                        let bg = if is_selected {
-                                            row_selected_bg
-                                        } else if hovered {
-                                            t.muted
-                                        } else {
-                                            t.background
-                                        };
-                                        let (_, resp) = ui
-                                            .row()
-                                            .w_fill()
-                                            .h(26)
-                                            .px(10)
-                                            .gap(8)
-                                            .items_center()
-                                            .bg(bg)
-                                            .children_with_response(|ui| {
-                                                ui.row().w(74).children(|ui| {
-                                                    ui.text(time_label)
-                                                        .text_size(11.5)
-                                                        .mono()
-                                                        .muted()
-                                                        .tabular_nums(true);
-                                                });
-                                                ui.row().w(50).children(|ui| {
-                                                    ui.text(proto).text_size(11.5).muted();
-                                                });
-                                                ui.row().w(92).children(|ui| {
-                                                    if is_response {
-                                                        ui.text("← Response")
-                                                            .text_size(11.5)
-                                                            .text_color(t.success);
-                                                    } else {
-                                                        ui.text("→ Request")
-                                                            .text_size(11.5)
-                                                            .muted();
-                                                    }
-                                                });
-                                                ui.row().w(66).children(|ui| {
-                                                    ui.text(method_or_status)
-                                                        .text_size(11.5)
-                                                        .mono()
-                                                        .text_color(col_color);
-                                                });
-                                                ui.row()
-                                                    .w_fill()
-                                                    .min_w(0)
-                                                    .overflow_hidden()
-                                                    .children(|ui| {
-                                                        ui.text(url)
-                                                            .text_size(12.0)
-                                                            .mono()
-                                                            .truncate();
-                                                    });
-                                                ui.row().w(68).justify_end().children(|ui| {
-                                                    ui.text(format_args!("{length}"))
-                                                        .text_size(11.5)
-                                                        .mono()
-                                                        .muted()
-                                                        .tabular_nums(true);
-                                                });
+                                ui.key(("proxy_row", req_id), |ui| {
+                                    let hovered = ui.local(("proxy_row_hover", req_id), || false);
+                                    let bg = if is_selected {
+                                        row_selected_bg
+                                    } else if hovered {
+                                        t.muted
+                                    } else {
+                                        t.background
+                                    };
+                                    let (_, resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h(26)
+                                        .px(10)
+                                        .gap(8)
+                                        .items_center()
+                                        .bg(bg)
+                                        .children_with_response(|ui| {
+                                            ui.row().w(74).children(|ui| {
+                                                ui.text(time_label)
+                                                    .text_size(11.5)
+                                                    .mono()
+                                                    .muted()
+                                                    .tabular_nums(true);
                                             });
-                                        ui.local_mut(
-                                            ("proxy_row_hover", req_id),
-                                            || false,
-                                            |h| *h = resp.hovered(),
-                                        );
-                                        if resp.clicked() {
-                                            row_action = Some(QueueRowAction::Select(req_id));
-                                        }
+                                            ui.row().w(50).children(|ui| {
+                                                ui.text(proto).text_size(11.5).muted();
+                                            });
+                                            ui.row().w(92).children(|ui| {
+                                                if is_response {
+                                                    ui.text("← Response")
+                                                        .text_size(11.5)
+                                                        .text_color(t.success);
+                                                } else {
+                                                    ui.text("→ Request").text_size(11.5).muted();
+                                                }
+                                            });
+                                            ui.row().w(66).children(|ui| {
+                                                ui.text(method_or_status)
+                                                    .text_size(11.5)
+                                                    .mono()
+                                                    .text_color(col_color);
+                                            });
+                                            ui.row()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .overflow_hidden()
+                                                .children(|ui| {
+                                                    ui.text(url)
+                                                        .text_size(12.0)
+                                                        .mono()
+                                                        .truncate();
+                                                });
+                                            ui.row().w(68).justify_end().children(|ui| {
+                                                ui.text(format_args!("{length}"))
+                                                    .text_size(11.5)
+                                                    .mono()
+                                                    .muted()
+                                                    .tabular_nums(true);
+                                            });
+                                        });
+                                    ui.local_mut(
+                                        ("proxy_row_hover", req_id),
+                                        || false,
+                                        |h| *h = resp.hovered(),
+                                    );
+                                    if resp.clicked() {
+                                        row_action = Some(QueueRowAction::Select(req_id));
+                                    }
 
-                                        // Burp-style right-click context menu on every intercepted row
-                                        ui.context_menu(&resp).children(|ui| {
-                                            app.preview_webview_obscured = true;
-                                            if ui
-                                                .menu_item("Forward")
-                                                .icon(IconName::ArrowRight)
+                                    // Burp-style right-click context menu on every intercepted row
+                                    ui.context_menu(&resp).children(|ui| {
+                                        queue_menu_open = true;
+                                        if ui
+                                            .menu_item("Forward")
+                                            .icon(IconName::ArrowRight)
+                                            .clicked()
+                                        {
+                                            row_action = Some(QueueRowAction::Forward(req_id));
+                                        }
+                                        if !is_response
+                                            && ui
+                                                .menu_item("Do intercept → 拦截此请求的响应")
+                                                .icon(IconName::ArrowLeft)
                                                 .clicked()
-                                            {
-                                                row_action = Some(QueueRowAction::Forward(req_id));
-                                            }
-                                            if !is_response
-                                                && ui
-                                                    .menu_item("Do intercept → 拦截此请求的响应")
-                                                    .icon(IconName::ArrowLeft)
-                                                    .clicked()
-                                            {
-                                                row_action = Some(
-                                                    QueueRowAction::DoInterceptResponse(req_id),
-                                                );
-                                            }
-                                            if ui
-                                                .menu_item("Drop")
-                                                .icon(IconName::Close)
-                                                .clicked()
-                                            {
-                                                row_action = Some(QueueRowAction::Drop(req_id));
-                                            }
-                                            if !is_response {
-                                                ui.menu_separator();
-                                                if ui
-                                                    .menu_item("Don't intercept → 此 Host")
-                                                    .icon(IconName::EyeOff)
-                                                    .clicked()
-                                                {
-                                                    row_action = Some(
-                                                        QueueRowAction::DontInterceptHost(req_id),
-                                                    );
-                                                }
-                                                if let Some(ext) = row_ext.as_deref()
-                                                    && ui
-                                                        .menu_item(format!(
-                                                            "Don't intercept → .{ext} 后缀"
-                                                        ))
-                                                        .icon(IconName::Filter)
-                                                        .clicked()
-                                                {
-                                                    row_action = Some(
-                                                        QueueRowAction::DontInterceptExt(req_id),
-                                                    );
-                                                }
-                                                if ui
-                                                    .menu_item("切换请求方法 (GET ↔ POST)")
-                                                    .icon(IconName::Refresh)
-                                                    .clicked()
-                                                {
-                                                    row_action =
-                                                        Some(QueueRowAction::ToggleMethod(req_id));
-                                                }
-                                            }
+                                        {
+                                            row_action = Some(
+                                                QueueRowAction::DoInterceptResponse(req_id),
+                                            );
+                                        }
+                                        if ui.menu_item("Drop").icon(IconName::Close).clicked() {
+                                            row_action = Some(QueueRowAction::Drop(req_id));
+                                        }
+                                        if !is_response {
                                             ui.menu_separator();
-                                            if !is_response {
-                                                if ui
-                                                    .menu_item("发送到 Repeater")
-                                                    .icon(IconName::Send)
-                                                    .clicked()
-                                                {
-                                                    row_action = Some(
-                                                        QueueRowAction::SendToRepeater(req_id),
-                                                    );
-                                                }
-                                                if ui
-                                                    .menu_item("复制 URL")
-                                                    .icon(IconName::Link)
-                                                    .clicked()
-                                                {
-                                                    row_action =
-                                                        Some(QueueRowAction::CopyUrl(req_id));
-                                                }
-                                                if ui
-                                                    .menu_item("复制为 cURL")
-                                                    .icon(IconName::Copy)
-                                                    .clicked()
-                                                {
-                                                    row_action =
-                                                        Some(QueueRowAction::CopyCurl(req_id));
-                                                }
-                                            }
                                             if ui
-                                                .menu_item("发送到 AI 助手")
-                                                .icon(IconName::MessageSquare)
+                                                .menu_item("Don't intercept → 此 Host")
+                                                .icon(IconName::EyeOff)
                                                 .clicked()
                                             {
                                                 row_action =
-                                                    Some(QueueRowAction::SendToAi(req_id));
+                                                    Some(QueueRowAction::DontInterceptHost(req_id));
                                             }
-                                            if !is_response
-                                                && let Some(inv) = show_plugin_menu_items(
-                                                    ui,
-                                                    ActionTarget::Proxy,
-                                                    &proxy_row_plugin_actions,
-                                                    false,
-                                                    true,
-                                                )
+                                            if let Some(ext) = row_ext.as_deref()
+                                                && ui
+                                                    .menu_item(format!(
+                                                        "Don't intercept → .{ext} 后缀"
+                                                    ))
+                                                    .icon(IconName::Filter)
+                                                    .clicked()
                                             {
-                                                row_action = Some(QueueRowAction::RunPluginAction {
-                                                    req_id,
-                                                    target: ActionTarget::Proxy,
-                                                    selection: None,
-                                                    inv,
-                                                });
+                                                row_action =
+                                                    Some(QueueRowAction::DontInterceptExt(req_id));
                                             }
-                                            ui.menu_separator();
-                                            if ui.menu_item("Forward All").clicked() {
-                                                row_action = Some(QueueRowAction::ForwardAll);
+                                            if ui
+                                                .menu_item("切换请求方法 (GET ↔ POST)")
+                                                .icon(IconName::Refresh)
+                                                .disabled(!row_can_toggle_method)
+                                                .clicked()
+                                            {
+                                                row_action =
+                                                    Some(QueueRowAction::ToggleMethod(req_id));
                                             }
-                                            if ui.menu_item("Drop All").clicked() {
-                                                row_action = Some(QueueRowAction::DropAll);
+                                        }
+                                        ui.menu_separator();
+                                        if !is_response {
+                                            if ui
+                                                .menu_item("发送到 Repeater")
+                                                .icon(IconName::Send)
+                                                .clicked()
+                                            {
+                                                row_action =
+                                                    Some(QueueRowAction::SendToRepeater(req_id));
                                             }
-                                        });
+                                            if ui
+                                                .menu_item("复制 URL")
+                                                .icon(IconName::Link)
+                                                .clicked()
+                                            {
+                                                row_action = Some(QueueRowAction::CopyUrl(req_id));
+                                            }
+                                            if ui
+                                                .menu_item("复制为 cURL")
+                                                .icon(IconName::Copy)
+                                                .clicked()
+                                            {
+                                                row_action = Some(QueueRowAction::CopyCurl(req_id));
+                                            }
+                                        }
+                                        if ui
+                                            .menu_item("发送到 AI 助手")
+                                            .icon(IconName::MessageSquare)
+                                            .clicked()
+                                        {
+                                            row_action = Some(QueueRowAction::SendToAi(req_id));
+                                        }
+                                        if !is_response
+                                            && let Some(inv) = show_plugin_menu_items(
+                                                ui,
+                                                ActionTarget::Proxy,
+                                                &proxy_row_plugin_actions,
+                                                false,
+                                                true,
+                                            )
+                                        {
+                                            row_action = Some(QueueRowAction::RunPluginAction {
+                                                req_id,
+                                                target: ActionTarget::Proxy,
+                                                selection: None,
+                                                inv,
+                                            });
+                                        }
+                                        ui.menu_separator();
+                                        if ui.menu_item("Forward All").clicked() {
+                                            row_action = Some(QueueRowAction::ForwardAll);
+                                        }
+                                        if ui.menu_item("Drop All").clicked() {
+                                            row_action = Some(QueueRowAction::DropAll);
+                                        }
                                     });
-                                }
+                                });
                             });
-                        });
+                        if queue_menu_open {
+                            app.preview_webview_obscured = true;
+                        }
                     });
                 })
                 .second(|ui| {
@@ -1327,6 +1324,8 @@ pub(crate) fn show_proxy_upstream_slot(
                 ui.key(("upstream_rule", idx), |ui| {
                     ui.row()
                         .w_fill()
+                        .min_w(0)
+                        .overflow_hidden()
                         .px(8)
                         .py(6)
                         .gap(8)
@@ -1347,15 +1346,24 @@ pub(crate) fn show_proxy_upstream_slot(
                                 UpstreamProxyKind::Http => Tone::Accent,
                                 UpstreamProxyKind::Socks5 => Tone::Success,
                             });
-                            ui.text(format_args!("目标 {}", rule.destination_host))
-                                .text_size(12.0)
-                                .mono();
-                            ui.text("→").text_size(11.5).muted();
-                            ui.text(format_args!("{target_str}"))
-                                .text_size(12.0)
-                                .mono()
-                                .muted();
-                            ui.spacer();
+                            ui.row()
+                                .w_fill()
+                                .min_w(0)
+                                .gap(6)
+                                .items_center()
+                                .overflow_hidden()
+                                .children(|ui| {
+                                    ui.text(format_args!("目标 {}", rule.destination_host))
+                                        .text_size(12.0)
+                                        .mono()
+                                        .truncate();
+                                    ui.text("→").text_size(11.5).muted();
+                                    ui.text(format_args!("{target_str}"))
+                                        .text_size(12.0)
+                                        .mono()
+                                        .muted()
+                                        .truncate();
+                                });
                             with_chrome_icons(ui, |ui| {
                                 if idx > 0
                                     && ui
@@ -1546,6 +1554,8 @@ pub(crate) fn show_proxy_match_replace_slot(
                 ui.key(("mr_rule", idx), |ui| {
                     ui.row()
                         .w_fill()
+                        .min_w(0)
+                        .overflow_hidden()
                         .px(8)
                         .py(6)
                         .gap(8)
@@ -1562,22 +1572,30 @@ pub(crate) fn show_proxy_match_replace_slot(
                                 *action = Some(ProxySettingsAction::ToggleMatchReplace(idx));
                             }
                             ui.badge(rule.scope.label()).tone(Tone::Accent);
-                            ui.text(format_args!("{m_disp}"))
-                                .text_size(11.5)
-                                .mono()
-                                .truncate();
-                            ui.text("→").text_size(11.5).muted();
-                            ui.text(format_args!("{r_disp}"))
-                                .text_size(11.5)
-                                .mono()
-                                .muted()
-                                .truncate();
-                            if !rule.comment.is_empty() {
-                                ui.text(format_args!("({})", rule.comment))
-                                    .text_size(11.0)
-                                    .muted();
-                            }
-                            ui.spacer();
+                            ui.row()
+                                .w_fill()
+                                .min_w(0)
+                                .gap(6)
+                                .items_center()
+                                .overflow_hidden()
+                                .children(|ui| {
+                                    ui.text(format_args!("{m_disp}"))
+                                        .text_size(11.5)
+                                        .mono()
+                                        .truncate();
+                                    ui.text("→").text_size(11.5).muted();
+                                    ui.text(format_args!("{r_disp}"))
+                                        .text_size(11.5)
+                                        .mono()
+                                        .muted()
+                                        .truncate();
+                                    if !rule.comment.is_empty() {
+                                        ui.text(format_args!("({})", rule.comment))
+                                            .text_size(11.0)
+                                            .muted()
+                                            .truncate();
+                                    }
+                                });
                             with_chrome_icons(ui, |ui| {
                                 if ui
                                     .button("删除")
@@ -1725,6 +1743,8 @@ pub(crate) fn show_proxy_host_overrides_slot(
             ui.key(("host_ov", idx), |ui| {
                 ui.row()
                     .w_fill()
+                    .min_w(0)
+                    .overflow_hidden()
                     .px(8)
                     .py(5)
                     .gap(6)
@@ -1740,10 +1760,16 @@ pub(crate) fn show_proxy_host_overrides_slot(
                         {
                             *action = Some(ProxySettingsAction::ToggleHostOverride(idx));
                         }
-                        ui.text(format_args!("{} → {}", rule.host, rule.ip))
-                            .text_size(11.5)
-                            .mono();
-                        ui.spacer();
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .overflow_hidden()
+                            .children(|ui| {
+                                ui.text(format_args!("{} → {}", rule.host, rule.ip))
+                                    .text_size(11.5)
+                                    .mono()
+                                    .truncate();
+                            });
                         with_chrome_icons(ui, |ui| {
                             if ui
                                 .button("删除")
@@ -1804,7 +1830,19 @@ fn show_intercept_request_pane(
     row_action: &mut Option<QueueRowAction>,
 ) {
     let t = ui.theme();
-    let Some(selected) = app.proxy.selected_request().cloned() else {
+    // Extract strictly lightweight Copy metadata — NEVER clone `InterceptedRequest` (up to 20 MiB)!
+    let Some((req_id, is_response, status_code, was_chunked, body_decompressed, wire_len)) =
+        app.proxy.selected_request().map(|r| {
+            (
+                r.id,
+                r.direction == InterceptDirection::Response,
+                r.status_code.unwrap_or(0),
+                r.was_chunked,
+                r.body_decompressed,
+                r.original_wire.len(),
+            )
+        })
+    else {
         ui.column().fill().center().bg(t.background).children(|ui| {
             ui.text("选择上方拦截队列中的请求或响应以查看、编辑、放行或发送到 Repeater")
                 .text_sm()
@@ -1814,10 +1852,6 @@ fn show_intercept_request_pane(
     };
 
     let inline_editable = app.proxy.is_inline_editable();
-    let req_id = selected.id;
-    let is_response = selected.direction == InterceptDirection::Response;
-    let was_chunked = selected.was_chunked;
-    let body_decompressed = selected.body_decompressed;
     let native_webview_available = app.preview_webview.is_available(ui);
     let allow_external = app.preview_allow_external;
     let base_url = app.proxy.response_base_url();
@@ -1903,13 +1937,13 @@ fn show_intercept_request_pane(
                         .overflow_hidden()
                         .bg(t.background)
                         .children(|ui| {
-                            let code = selected.status_code.unwrap_or(0);
+                            let code = status_code;
                             ui.text("Response").text_size(12.0);
                             if code > 0 {
                                 ui.badge(format_args!("{code}")).tone(status_tone(code));
                             }
                             if resp_w >= 440.0 {
-                                ui.text(format_wire_bytes(selected.original_wire.len()))
+                                ui.text(format_wire_bytes(wire_len))
                                     .text_size(11.0)
                                     .muted()
                                     .tabular_nums(true);
@@ -1962,6 +1996,7 @@ fn show_intercept_request_pane(
                                 if out.edited {
                                     proxy.editor_dirty = true;
                                     proxy.pretty_dirty = true;
+                                    proxy.hex_dirty = true;
                                     proxy.resp_rendered_dirty = true;
                                 }
                             } else {
@@ -1970,6 +2005,11 @@ fn show_intercept_request_pane(
                         }
                         PayloadViewMode::Pretty => {
                             proxy.sync_pretty_preview();
+                            if let Some(notice) = &proxy.pretty_notice {
+                                ui.row().w_fill().px(10).pt(8).children(|ui| {
+                                    ui.alert(format_args!("{notice}")).warning();
+                                });
+                            }
                             show_http_pane_canvas(
                                 &mut proxy.pretty_canvas,
                                 &mut proxy.pretty_text,
@@ -2045,6 +2085,7 @@ fn show_intercept_request_pane(
     let mut req_view_changed = false;
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+        let req_w = ui.available_width();
         ui.row()
             .w_fill()
             .min_w(0)
@@ -2056,14 +2097,14 @@ fn show_intercept_request_pane(
             .bg(t.background)
             .children(|ui| {
                 ui.text("Request").text_size(12.0);
-                if was_chunked {
+                if was_chunked && req_w >= 560.0 {
                     ui.badge("chunked").tone(Tone::Neutral);
                 }
-                if proxy.editor_dirty || proxy.editor_target_dirty {
+                if (proxy.editor_dirty || proxy.editor_target_dirty) && req_w >= 500.0 {
                     ui.badge("已修改").warning();
                 }
 
-                // Compact inline Target override controls (matching Repeater scheme/host:port)
+                // Compact inline Target override controls (responsive width so Raw|Pretty|Hex never clips)
                 ui.row().gap(4).items_center().children(|ui| {
                     let is_https = proxy.editor_target_scheme.eq_ignore_ascii_case("https");
                     if ui
@@ -2086,11 +2127,12 @@ fn show_intercept_request_pane(
                         }
                         proxy.editor_target_dirty = true;
                     }
+                    let host_w = if req_w < 540.0 { 104 } else { 150 };
                     if ui
                         .text_input(&mut proxy.editor_target_host)
                         .mono()
                         .small()
-                        .w(150)
+                        .w(host_w)
                         .aria_label("拦截目标 Host")
                         .changed()
                     {
@@ -2112,8 +2154,10 @@ fn show_intercept_request_pane(
                 ui.spacer();
 
                 with_toolbar_controls(ui, |ui| {
-                    ui.checkbox(&mut proxy.auto_content_length, "Auto CL")
-                        .aria_label("Proxy Auto Content-Length");
+                    let cl_label = if req_w < 520.0 { "CL" } else { "Auto CL" };
+                    ui.checkbox(&mut proxy.auto_content_length, cl_label)
+                        .aria_label("Proxy Auto Content-Length")
+                        .tooltip("自动重算 Content-Length");
                 });
                 if ui
                     .segmented(&mut proxy.request_view)
@@ -2148,6 +2192,7 @@ fn show_intercept_request_pane(
                     if out.edited {
                         proxy.editor_dirty = true;
                         proxy.pretty_dirty = true;
+                        proxy.hex_dirty = true;
                     }
                     if let Some((inv, selection)) = out.plugin_action {
                         *row_action = Some(QueueRowAction::RunPluginAction {
@@ -2171,7 +2216,12 @@ fn show_intercept_request_pane(
             }
             ProxyRequestViewMode::Pretty => {
                 proxy.sync_pretty_preview();
-                show_http_pane_canvas(
+                if let Some(notice) = &proxy.pretty_notice {
+                    ui.row().w_fill().px(10).pt(8).children(|ui| {
+                        ui.alert(format_args!("{notice}")).warning();
+                    });
+                }
+                let out = show_http_pane_canvas(
                     &mut proxy.pretty_canvas,
                     &mut proxy.pretty_text,
                     "拦截请求 Pretty 视图",
@@ -2182,11 +2232,19 @@ fn show_intercept_request_pane(
                     clipboard,
                     ui,
                 );
+                if let Some((inv, selection)) = out.plugin_action {
+                    *row_action = Some(QueueRowAction::RunPluginAction {
+                        req_id,
+                        target: ActionTarget::ProxyRequest,
+                        selection,
+                        inv,
+                    });
+                }
             }
             ProxyRequestViewMode::Hex => {
-                let mut hex = format_hex_dump(&selected.original_wire, 16 * 1024);
+                proxy.sync_hex_preview();
                 ui.column().w_fill().h_fill().p(6).children(|ui| {
-                    ui.textarea(&mut hex)
+                    ui.textarea(&mut proxy.hex_text)
                         .unframed()
                         .mono()
                         .no_wrap()
@@ -2199,8 +2257,12 @@ fn show_intercept_request_pane(
         }
     });
 
-    if req_view_changed && proxy.request_view == ProxyRequestViewMode::Pretty {
-        proxy.sync_pretty_preview();
+    if req_view_changed {
+        match proxy.request_view {
+            ProxyRequestViewMode::Pretty => proxy.sync_pretty_preview(),
+            ProxyRequestViewMode::Hex => proxy.sync_hex_preview(),
+            ProxyRequestViewMode::Raw => {}
+        }
     }
 }
 
@@ -2251,6 +2313,7 @@ fn show_split_binary_editor(
         if out.edited {
             proxy.editor_dirty = true;
             proxy.pretty_dirty = true;
+            proxy.hex_dirty = true;
             proxy.resp_rendered_dirty = true;
         }
         if let Some((inv, selection)) = out.plugin_action {
@@ -2341,37 +2404,4 @@ fn method_color(method: &str, t: cpui::Theme) -> Color {
         "DELETE" => t.danger,
         _ => t.foreground,
     }
-}
-
-fn format_hex_dump(bytes: &[u8], cap: usize) -> String {
-    let slice = &bytes[..bytes.len().min(cap)];
-    let mut out = String::with_capacity(slice.len() * 4);
-    for (i, chunk) in slice.chunks(16).enumerate() {
-        let offset = i * 16;
-        out.push_str(&format!("{offset:08x}  "));
-        for j in 0..16 {
-            if let Some(&b) = chunk.get(j) {
-                out.push_str(&format!("{b:02x} "));
-            } else {
-                out.push_str("   ");
-            }
-            if j == 7 {
-                out.push(' ');
-            }
-        }
-        out.push_str(" |");
-        for &b in chunk {
-            let ch = if (0x20..=0x7e).contains(&b) {
-                b as char
-            } else {
-                '.'
-            };
-            out.push(ch);
-        }
-        out.push_str("|\n");
-    }
-    if bytes.len() > cap {
-        out.push_str(&format!("... ({} more bytes truncated)\n", bytes.len() - cap));
-    }
-    out
 }
