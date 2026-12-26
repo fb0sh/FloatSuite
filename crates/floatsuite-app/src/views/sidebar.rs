@@ -2,24 +2,142 @@
 //! compact project selector, Winc file-type icons, full context menu, drag-and-drop move,
 //! copy/cut/paste/rename/delete dialogs.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use cpui::{Color, FileDialog, Font, IconName, Key, Place, Rect, Sizing, Ui};
 use floatsuite_core::workspace::FileTreeNode;
-use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction, bundle_dir_for_entry};
+use floatsuite_plugin::{
+    ActionTarget, GlobalPluginCatalogItem, PluginManager, bundle_dir_for_entry,
+};
 
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
 use crate::state::{
-    CaExportFormat, FloatSuiteApp, NoticeTone, RenderableDirKind, SidebarBadge, SidebarModal,
-    SidebarMode, TabKind, resolve_renderable_dir,
+    CaExportFormat, FloatSuiteApp, NoticeTone, PinnedTreeItem, RenderableDirKind, SidebarBadge,
+    SidebarModal, SidebarMode, TabKind, resolve_renderable_dir,
 };
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::{
     CARD_RADIUS, TopBarChrome, card_border, card_shadow, path_name_cow, sidebar_bg,
     with_chrome_icons, with_top_chrome_icons,
 };
+
+struct SidebarPathsCache {
+    ws_root: Option<PathBuf>,
+    ws_floatsuite_dir: Option<PathBuf>,
+    ws_plugins_dir: Option<PathBuf>,
+    ws_repeater_dir: Option<PathBuf>,
+    ws_history_db: Option<PathBuf>,
+    ws_stream_proxy: Option<PathBuf>,
+    global_root: PathBuf,
+    global_config_dir: PathBuf,
+    global_plugins_dir: PathBuf,
+    protected_paths: HashSet<PathBuf>,
+}
+
+impl SidebarPathsCache {
+    fn build(app: &FloatSuiteApp) -> Self {
+        let mut protected_paths: HashSet<PathBuf> =
+            app.global_dir.protected_paths().into_iter().collect();
+        let (
+            ws_root,
+            ws_floatsuite_dir,
+            ws_plugins_dir,
+            ws_repeater_dir,
+            ws_history_db,
+            ws_stream_proxy,
+        ) = if let Some(ws) = app.workspace.as_ref() {
+            let fs_dir = ws.floatsuite_dir();
+            let plugins_dir = ws.plugins_dir();
+            let repeater_dir = ws.repeater_dir();
+            let history_db = ws.history_db_path();
+            let stream_proxy = ws.stream_proxy_path();
+            protected_paths.extend([
+                ws.root.clone(),
+                fs_dir.clone(),
+                plugins_dir.clone(),
+                repeater_dir.clone(),
+                history_db.clone(),
+                ws.data_db_path(),
+                stream_proxy.clone(),
+            ]);
+            (
+                Some(ws.root.clone()),
+                Some(fs_dir),
+                Some(plugins_dir),
+                Some(repeater_dir),
+                Some(history_db),
+                Some(stream_proxy),
+            )
+        } else {
+            (None, None, None, None, None, None)
+        };
+        Self {
+            ws_root,
+            ws_floatsuite_dir,
+            ws_plugins_dir,
+            ws_repeater_dir,
+            ws_history_db,
+            ws_stream_proxy,
+            global_root: app.global_dir.root.clone(),
+            global_config_dir: app.global_dir.config_dir(),
+            global_plugins_dir: app.global_dir.plugins_dir(),
+            protected_paths,
+        }
+    }
+
+    fn matches(&self, app: &FloatSuiteApp) -> bool {
+        self.ws_root.as_deref() == app.workspace.as_ref().map(|ws| ws.root.as_path())
+            && self.global_root.as_path() == app.global_dir.root.as_path()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BadgeSection {
+    Pinned,
+    Main,
+    Global,
+}
+
+#[derive(Clone, Copy)]
+enum BadgeText<'a> {
+    Count(usize),
+    Text(&'a str),
+}
+
+impl BadgeText<'_> {
+    fn to_owned_string(self) -> String {
+        match self {
+            Self::Count(n) => format_badge_count(n),
+            Self::Text(s) => s.to_owned(),
+        }
+    }
+}
+
+struct PendingBadge {
+    section: BadgeSection,
+    path: PathBuf,
+    item_name: String,
+    row_rect: Rect,
+    text: String,
+    tone: NoticeTone,
+}
+
+enum PinnedNodeRef<'a> {
+    Borrowed(&'a FileTreeNode),
+    Fallback(FileTreeNode),
+}
+
+impl PinnedNodeRef<'_> {
+    fn as_node(&self) -> &FileTreeNode {
+        match self {
+            Self::Borrowed(n) => n,
+            Self::Fallback(n) => n,
+        }
+    }
+}
 
 /// Drag-and-drop payload representing one or more workspace files/directories dragged from the sidebar.
 #[derive(Debug, Clone)]
@@ -97,46 +215,33 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         _ => None,
     };
 
-    let ws_root = app.workspace.as_ref().map(|ws| ws.root.clone());
-    let ws_plugins_dir = app.workspace.as_ref().map(|ws| ws.plugins_dir());
-    let ws_repeater_dir = app.workspace.as_ref().map(|ws| ws.repeater_dir());
-    let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
-    let global_root = app.global_dir.root.clone();
-    let global_config_dir = app.global_dir.config_dir();
-    let global_plugins_dir = app.global_dir.plugins_dir();
-    let mut protected_paths: Vec<PathBuf> = app.global_dir.protected_paths();
-    if let Some(ws) = app.workspace.as_ref() {
-        protected_paths.extend([
-            ws.root.clone(),
-            ws.floatsuite_dir(),
-            ws.plugins_dir(),
-            ws.repeater_dir(),
-            ws.history_db_path(),
-            ws.data_db_path(),
-            ws.stream_proxy_path(),
-        ]);
-    }
+    let paths_cache: Rc<SidebarPathsCache> = ui.local_mut(
+        "sb_paths_cache",
+        || Rc::new(SidebarPathsCache::build(app)),
+        |slot| {
+            if !slot.matches(app) {
+                *slot = Rc::new(SidebarPathsCache::build(app));
+            }
+            Rc::clone(slot)
+        },
+    );
+    let ws_root = paths_cache.ws_root.as_deref();
+    let ws_floatsuite_dir = paths_cache.ws_floatsuite_dir.as_deref();
+    let ws_plugins_dir = paths_cache.ws_plugins_dir.as_deref();
+    let ws_repeater_dir = paths_cache.ws_repeater_dir.as_deref();
+    let ws_history_db = paths_cache.ws_history_db.as_deref();
+    let global_root = paths_cache.global_root.as_path();
+    let global_config_dir = paths_cache.global_config_dir.as_path();
+    let global_plugins_dir = paths_cache.global_plugins_dir.as_path();
     let inline_in_global = app.sidebar_modal.as_ref().is_some_and(|m| match m {
         SidebarModal::NewFile { parent_dir, .. } | SidebarModal::NewFolder { parent_dir } => {
-            parent_dir.starts_with(&global_root)
+            parent_dir.starts_with(global_root)
         }
-        SidebarModal::Rename { target } => target.starts_with(&global_root),
+        SidebarModal::Rename { target } => target.starts_with(global_root),
     });
     let mut inline_submit = false;
     let mut inline_cancel = false;
     let has_clipboard = app.file_clipboard.is_some();
-    let selected_snapshot = app.tree_selection.clone();
-    let pinned_order: Vec<PathBuf> = app.tree_pinned.iter().map(|i| i.path.clone()).collect();
-    let pinned_snapshot: BTreeSet<PathBuf> = pinned_order.iter().cloned().collect();
-    let linked_global_bundles: BTreeSet<PathBuf> = app
-        .plugins
-        .global_catalog
-        .iter()
-        .filter(|g| g.linked_in_workspace)
-        .map(|g| g.bundle_dir.clone())
-        .collect();
-    let file_plugin_actions = app.plugin_actions_for_target(ActionTarget::File);
-    let folder_plugin_actions = app.plugin_actions_for_target(ActionTarget::Folder);
 
     // Floating drag preview pill following cursor while reordering a pinned item.
     if let Some(DraggedPinnedItem(pinned_path)) = ui.drag_payload::<DraggedPinnedItem>().cloned() {
@@ -146,16 +251,16 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 IconName::Globe
             } else if let Some(kind) = resolve_renderable_dir(
                 &pinned_path,
-                ws_plugins_dir.as_deref(),
-                Some(global_config_dir.as_path()),
-                Some(global_plugins_dir.as_path()),
+                ws_plugins_dir,
+                Some(global_config_dir),
+                Some(global_plugins_dir),
             ) {
                 renderable_dir_icon(kind)
             } else {
                 IconName::Folder
             }
         } else {
-            icon_for_file(&pinned_path, ws_history_db.as_deref())
+            icon_for_file(&pinned_path, ws_history_db)
         };
         ui.drag_preview(|ui| {
             ui.row()
@@ -186,20 +291,20 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         let icon = if dragged.len() > 1 {
             IconName::Files
         } else if first.is_dir() {
-            if first == &global_root {
+            if first == global_root {
                 IconName::Globe
             } else if let Some(kind) = resolve_renderable_dir(
                 first,
-                ws_plugins_dir.as_deref(),
-                Some(global_config_dir.as_path()),
-                Some(global_plugins_dir.as_path()),
+                ws_plugins_dir,
+                Some(global_config_dir),
+                Some(global_plugins_dir),
             ) {
                 renderable_dir_icon(kind)
             } else {
                 IconName::Folder
             }
         } else {
-            icon_for_file(first, ws_history_db.as_deref())
+            icon_for_file(first, ws_history_db)
         };
         ui.drag_preview(|ui| {
             ui.row()
@@ -226,8 +331,11 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         .when(is_dark, |c| c.border(1.0, border))
         .overflow_hidden()
         .children(|ui| {
-            // Top bar: macOS traffic lights aligned + collapse icon + Winc pill mode switcher
-            ui.row()
+            // Top bar: macOS traffic lights aligned + collapse icon + Winc pill mode switcher.
+            // Capturing its response also gives the sidebar card's exact `(x, y)` origin on the
+            // same layout pass as the tree rows (zero padding/margin between card and top bar).
+            let (_, top_bar_resp) = ui
+                .row()
                 .w_fill()
                 .h(chrome.height)
                 .pl(chrome.left_pad)
@@ -235,7 +343,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 .gap(4)
                 .items_center()
                 .drag_window()
-                .children(|ui| {
+                .children_with_response(|ui| {
                     let toggle_key = cmd_shortcut_label(ui, Cmd::ToggleSidebar);
                     with_top_chrome_icons(ui, |ui| {
                         let collapse = ui
@@ -265,7 +373,11 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 ui.row()
                                     .rounded(6)
                                     .when(files_active, |r| {
-                                        r.bg(t.background).border(1.0, border)
+                                        if is_dark {
+                                            r.bg(t.background).border(1.0, border)
+                                        } else {
+                                            r.bg(t.background).shadow_sm()
+                                        }
                                     })
                                     .children(|ui| {
                                         let files_btn = ui
@@ -286,7 +398,11 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 ui.row()
                                     .rounded(6)
                                     .when(modules_active, |r| {
-                                        r.bg(t.background).border(1.0, border)
+                                        if is_dark {
+                                            r.bg(t.background).border(1.0, border)
+                                        } else {
+                                            r.bg(t.background).shadow_sm()
+                                        }
                                     })
                                     .children(|ui| {
                                         let modules_btn = ui
@@ -381,7 +497,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     if has_workspace {
                         with_chrome_icons(ui, |ui| {
                             ui.row().gap(2).items_center().children(|ui| {
-                                if let Some(root) = ws_root.as_ref() {
+                                if let Some(root) = ws_root {
                                     let new_btn = ui
                                         .button("新建文件")
                                         .icon(IconName::FilePlus)
@@ -392,7 +508,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         .tooltip("在工作区根目录新建文件");
                                     if new_btn.clicked() {
                                         action = Some(SidebarAction::PromptNewFile {
-                                            parent_dir: root.clone(),
+                                            parent_dir: root.to_path_buf(),
                                             is_http: false,
                                         });
                                     }
@@ -407,7 +523,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         .tooltip("在工作区根目录新建文件夹");
                                     if new_dir_btn.clicked() {
                                         action = Some(SidebarAction::PromptNewFolder {
-                                            parent_dir: root.clone(),
+                                            parent_dir: root.to_path_buf(),
                                         });
                                     }
                                 }
@@ -422,14 +538,14 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     .tooltip("更多工作区操作")
                                     .response();
                                 ui.dropdown_menu(&more_btn).children(|ui| {
-                                    if let Some(root) = ws_root.as_ref() {
+                                    if let Some(root) = ws_root {
                                         if ui
                                             .menu_item("在根目录新建文件")
                                             .icon(IconName::FilePlus)
                                             .clicked()
                                         {
                                             action = Some(SidebarAction::PromptNewFile {
-                                                parent_dir: root.clone(),
+                                                parent_dir: root.to_path_buf(),
                                                 is_http: false,
                                             });
                                         }
@@ -439,7 +555,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                             .clicked()
                                         {
                                             action = Some(SidebarAction::PromptNewFolder {
-                                                parent_dir: root.clone(),
+                                                parent_dir: root.to_path_buf(),
                                             });
                                         }
                                         if has_clipboard
@@ -449,7 +565,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                 .clicked()
                                         {
                                             action = Some(SidebarAction::PasteInto {
-                                                dest_dir: root.clone(),
+                                                dest_dir: root.to_path_buf(),
                                             });
                                         }
                                         ui.menu_separator();
@@ -483,60 +599,109 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 });
 
             // Dropping dragged files onto the project header moves them to workspace root.
-            if let Some(root) = ws_root.as_ref() {
+            if let Some(root) = ws_root {
                 let mut root_drop = ui.drop_target::<DraggedTreePaths>(&header_resp);
                 if let Some(DraggedTreePaths(srcs)) = root_drop.drop() {
                     action = Some(SidebarAction::MoveEntries {
                         srcs,
-                        dest_dir: root.clone(),
+                        dest_dir: root.to_path_buf(),
                     });
                 }
             }
 
             // Main scrollable tree or module list
-            let open_folder_key = cmd_shortcut_label(ui, Cmd::OpenFolder);
-            let sidebar_badges = collect_sidebar_badges(app);
-            let pinned_clip = ui.local("sb_pinned_clip", || Option::<Rect>::None);
-            let main_clip = ui.local("sb_main_clip", || Option::<Rect>::None);
-            let global_clip = ui.local("sb_global_clip", || Option::<Rect>::None);
-            let expanded_snapshot = app.tree_expanded.clone();
-            let ctx = TreeRenderCtx {
-                ws_root: ws_root.as_deref(),
-                plugins_dir: ws_plugins_dir.as_deref(),
-                repeater_dir: ws_repeater_dir.as_deref(),
-                global_root: global_root.as_path(),
-                global_config_dir: global_config_dir.as_path(),
-                global_plugins_dir: global_plugins_dir.as_path(),
-                history_db: ws_history_db.as_deref(),
-                protected_paths: &protected_paths,
-                has_clipboard,
-                selected_paths: &selected_snapshot,
-                expanded_paths: &expanded_snapshot,
-                pinned_paths: &pinned_snapshot,
-                pinned_order: &pinned_order,
-                linked_global_bundles: &linked_global_bundles,
-                file_plugin_actions: &file_plugin_actions,
-                folder_plugin_actions: &folder_plugin_actions,
-                badges: &sidebar_badges,
-                clip_rect: main_clip,
-                in_pinned_section: false,
-            };
-
             match app.sidebar_mode {
                 SidebarMode::Files => {
+                    let open_folder_key = cmd_shortcut_label(ui, Cmd::OpenFolder);
+                    let sidebar_badges = collect_sidebar_badges(
+                        app.proxy.queue.len(),
+                        app.history.total_count,
+                        &app.floatsuite_tree,
+                        &app.plugins.list,
+                        &app.plugin_badges,
+                        &paths_cache,
+                    );
+                    let multi_selected_snapshot: Option<BTreeSet<PathBuf>> =
+                        (app.tree_selection.len() > 1).then(|| app.tree_selection.clone());
+                    let expanded_renderable: Vec<PathBuf> = app
+                        .tree_expanded
+                        .iter()
+                        .filter(|p| {
+                            resolve_renderable_dir(
+                                p,
+                                ws_plugins_dir,
+                                Some(global_config_dir),
+                                Some(global_plugins_dir),
+                            )
+                            .is_some()
+                        })
+                        .cloned()
+                        .collect();
+                    let pinned_expanded_renderable: Vec<PathBuf> = if ws_root.is_some()
+                        && !app.tree_pinned.is_empty()
+                        && !app.pinned_tree_expanded.is_empty()
+                    {
+                        app.pinned_tree_expanded
+                            .iter()
+                            .filter(|p| {
+                                resolve_renderable_dir(
+                                    p,
+                                    ws_plugins_dir,
+                                    Some(global_config_dir),
+                                    Some(global_plugins_dir),
+                                )
+                                .is_some()
+                            })
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let ctx = TreeRenderCtx {
+                        ws_root,
+                        plugins_dir: ws_plugins_dir,
+                        repeater_dir: ws_repeater_dir,
+                        global_root,
+                        global_config_dir,
+                        global_plugins_dir,
+                        history_db: ws_history_db,
+                        protected_paths: &paths_cache.protected_paths,
+                        has_clipboard,
+                        selected_paths: multi_selected_snapshot.as_ref(),
+                        expanded_renderable: &expanded_renderable,
+                        pinned_items: &app.tree_pinned,
+                        global_catalog: &app.plugins.global_catalog,
+                        plugin_manager: app.backend.plugin_manager(),
+                        badges: &sidebar_badges,
+                        badge_section: BadgeSection::Main,
+                        in_pinned_section: false,
+                    };
+
+                    let mut pending_badges: Vec<PendingBadge> = Vec::new();
+                    let mut pinned_clip: Option<Rect> = None;
+                    let mut main_clip: Option<Rect> = None;
+                    let mut global_clip: Option<Rect> = None;
+
                     // Pinned workspace entries rendered with the exact same `ui.tree` widget as
                     // `.floatsuite` below: identical chevron gutter, icon alignment line, guide
-                    // lines, and recursive folder expansion.
+                    // lines, and recursive folder expansion. Nodes are borrowed directly from
+                    // cached trees with zero `FileTreeNode` subtree cloning.
                     if ws_root.is_some() && !app.tree_pinned.is_empty() {
-                        let pinned_nodes: Vec<FileTreeNode> = app
+                        let pinned_nodes: Vec<PinnedNodeRef<'_>> = app
                             .tree_pinned
                             .iter()
                             .map(|item| {
-                                find_node_in_tree(&app.floatsuite_tree, &item.path)
-                                    .or_else(|| find_node_in_tree(&app.global_tree, &item.path))
-                                    .or_else(|| find_node_in_tree(&app.file_tree, &item.path))
-                                    .cloned()
-                                    .unwrap_or_else(|| FileTreeNode {
+                                find_node_in_all_trees(
+                                    &app.floatsuite_tree,
+                                    &app.global_tree,
+                                    &app.file_tree,
+                                    ws_floatsuite_dir,
+                                    global_root,
+                                    &item.path,
+                                )
+                                .map(PinnedNodeRef::Borrowed)
+                                .unwrap_or_else(|| {
+                                    PinnedNodeRef::Fallback(FileTreeNode {
                                         name: path_name_cow(&item.path).into_owned(),
                                         path: item.path.clone(),
                                         is_dir: item.is_dir,
@@ -549,25 +714,21 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         is_symlink: false,
                                         children: Vec::new(),
                                     })
+                                })
                             })
                             .collect();
-                        let pinned_expanded_snapshot = app.pinned_tree_expanded.clone();
+                        let needs_scroll =
+                            !app.pinned_tree_expanded.is_empty() || pinned_nodes.len() > 6;
                         let pinned_ctx = TreeRenderCtx {
-                            expanded_paths: &pinned_expanded_snapshot,
-                            clip_rect: if pinned_expanded_snapshot.is_empty() && pinned_nodes.len() <= 6 {
-                                None
-                            } else {
-                                pinned_clip
-                            },
+                            expanded_renderable: &pinned_expanded_renderable,
+                            badge_section: BadgeSection::Pinned,
                             in_pinned_section: true,
                             ..ctx
                         };
-                        let needs_scroll =
-                            !pinned_expanded_snapshot.is_empty() || pinned_nodes.len() > 6;
                         ui.column()
                             .w_fill()
                             .px(6)
-                            .pt(2)
+                            .pt(6)
                             .pb(4)
                             .gap(2)
                             .children(|ui| {
@@ -590,21 +751,22 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                     .selection(&mut app.tree_selection)
                                                     .expanded(&mut app.pinned_tree_expanded)
                                                     .children(|tree| {
-                                                        render_tree_nodes(
-                                                            tree,
-                                                            &pinned_nodes,
-                                                            &pinned_ctx,
-                                                            0,
-                                                            &mut action,
-                                                        );
+                                                        for pinned in &pinned_nodes {
+                                                            render_tree_node(
+                                                                tree,
+                                                                pinned.as_node(),
+                                                                &pinned_ctx,
+                                                                0,
+                                                                &mut action,
+                                                                &mut pending_badges,
+                                                            );
+                                                        }
                                                     });
                                             });
                                         });
                                     let r = sp_resp.rect();
                                     if r.h > 0.0 {
-                                        ui.local_mut("sb_pinned_clip", || Option::<Rect>::None, |c| {
-                                            *c = Some(r);
-                                        });
+                                        pinned_clip = Some(r);
                                     }
                                 } else {
                                     ui.key("sidebar_pinned_tree", |ui| {
@@ -612,13 +774,16 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                             .selection(&mut app.tree_selection)
                                             .expanded(&mut app.pinned_tree_expanded)
                                             .children(|tree| {
-                                                render_tree_nodes(
-                                                    tree,
-                                                    &pinned_nodes,
-                                                    &pinned_ctx,
-                                                    0,
-                                                    &mut action,
-                                                );
+                                                for pinned in &pinned_nodes {
+                                                    render_tree_node(
+                                                        tree,
+                                                        pinned.as_node(),
+                                                        &pinned_ctx,
+                                                        0,
+                                                        &mut action,
+                                                        &mut pending_badges,
+                                                    );
+                                                }
                                             });
                                     });
                                 }
@@ -652,14 +817,19 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     ui.row().w_fill().px(6).pt(2).children(|ui| {
                                         ui.text("全局").text_size(10.5).muted();
                                     });
-                                    if inline_in_global {
+                                    if inline_in_global
+                                        && let Some(modal) = app.sidebar_modal.as_ref()
+                                    {
                                         render_inline_entry_input(
-                                            app,
+                                            modal,
+                                            &mut app.sidebar_modal_input,
+                                            app.sidebar_modal_error.as_deref(),
+                                            &mut app.sidebar_inline_focus_pending,
                                             ui,
                                             is_dark,
-                                            ws_root.as_deref(),
-                                            global_root.as_path(),
-                                            ws_history_db.as_deref(),
+                                            ws_root,
+                                            global_root,
+                                            ws_history_db,
                                             &mut inline_submit,
                                             &mut inline_cancel,
                                         );
@@ -676,6 +846,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                     &ctx,
                                                     0,
                                                     &mut action,
+                                                    &mut pending_badges,
                                                 );
                                             });
                                     });
@@ -683,14 +854,19 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 return;
                             }
 
-                            if app.sidebar_modal.is_some() && !inline_in_global {
+                            if !inline_in_global
+                                && let Some(modal) = app.sidebar_modal.as_ref()
+                            {
                                 render_inline_entry_input(
-                                    app,
+                                    modal,
+                                    &mut app.sidebar_modal_input,
+                                    app.sidebar_modal_error.as_deref(),
+                                    &mut app.sidebar_inline_focus_pending,
                                     ui,
                                     is_dark,
-                                    ws_root.as_deref(),
-                                    global_root.as_path(),
-                                    ws_history_db.as_deref(),
+                                    ws_root,
+                                    global_root,
+                                    ws_history_db,
                                     &mut inline_submit,
                                     &mut inline_cancel,
                                 );
@@ -703,7 +879,14 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         .selection(&mut app.tree_selection)
                                         .expanded(&mut app.tree_expanded)
                                         .children(|tree| {
-                                            render_tree_nodes(tree, fs_nodes, &ctx, 0, &mut action);
+                                            render_tree_nodes(
+                                                tree,
+                                                fs_nodes,
+                                                &ctx,
+                                                0,
+                                                &mut action,
+                                                &mut pending_badges,
+                                            );
                                         });
                                 });
                             }
@@ -718,7 +901,14 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         .selection(&mut app.tree_selection)
                                         .expanded(&mut app.tree_expanded)
                                         .children(|tree| {
-                                            render_tree_nodes(tree, nodes, &ctx, 0, &mut action);
+                                            render_tree_nodes(
+                                                tree,
+                                                nodes,
+                                                &ctx,
+                                                0,
+                                                &mut action,
+                                                &mut pending_badges,
+                                            );
                                         });
                                 });
                             }
@@ -726,7 +916,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             // Invisible interactive empty canvas below the tree: double-click to
                             // create a new file in the workspace root (matching Winc), or
                             // right-click for workspace root actions.
-                            if let Some(root) = ws_root.as_ref() {
+                            if let Some(root) = ws_root {
                                 ui.stack().w_fill().h(180).children(|ui| {
                                     let empty_resp = ui
                                         .canvas(Sizing::FILL, Sizing::FILL)
@@ -736,7 +926,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         .paint(|_| {});
                                     if empty_resp.double_clicked() {
                                         action = Some(SidebarAction::PromptNewFile {
-                                            parent_dir: root.clone(),
+                                            parent_dir: root.to_path_buf(),
                                             is_http: false,
                                         });
                                     }
@@ -745,7 +935,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     if let Some(DraggedTreePaths(srcs)) = empty_drop.drop() {
                                         action = Some(SidebarAction::MoveEntries {
                                             srcs,
-                                            dest_dir: root.clone(),
+                                            dest_dir: root.to_path_buf(),
                                         });
                                     }
                                     ui.context_menu(&empty_resp).children(|ui| {
@@ -755,7 +945,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                             .clicked()
                                         {
                                             action = Some(SidebarAction::PromptNewFile {
-                                                parent_dir: root.clone(),
+                                                parent_dir: root.to_path_buf(),
                                                 is_http: false,
                                             });
                                         }
@@ -765,7 +955,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                             .clicked()
                                         {
                                             action = Some(SidebarAction::PromptNewFolder {
-                                                parent_dir: root.clone(),
+                                                parent_dir: root.to_path_buf(),
                                             });
                                         }
                                         if has_clipboard
@@ -775,7 +965,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                 .clicked()
                                         {
                                             action = Some(SidebarAction::PasteInto {
-                                                dest_dir: root.clone(),
+                                                dest_dir: root.to_path_buf(),
                                             });
                                         }
                                         ui.menu_separator();
@@ -793,9 +983,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     });
                     let mr = main_scroll_resp.rect();
                     if mr.h > 0.0 {
-                        ui.local_mut("sb_main_clip", || Option::<Rect>::None, |c| {
-                            *c = Some(mr);
-                        });
+                        main_clip = Some(mr);
                     }
 
                     // Bottom collapsible Global dock (`~/.floatsuite`): matches Winc's bottom
@@ -803,24 +991,29 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     // top divider, single compact collapsible row without a grey background band
                     // or redundant second header line.
                     if ws_root.is_some() && !app.global_tree.is_empty() {
-                        let global_expanded = app.tree_expanded.contains(&global_root);
+                        let global_expanded = app.tree_expanded.contains(global_root);
                         let global_ctx = TreeRenderCtx {
-                            clip_rect: if global_expanded { global_clip } else { None },
+                            badge_section: BadgeSection::Global,
                             ..ctx
                         };
                         ui.separator();
                         ui.column()
                             .w_fill()
                             .children(|ui| {
-                                if inline_in_global {
+                                if inline_in_global
+                                    && let Some(modal) = app.sidebar_modal.as_ref()
+                                {
                                     ui.column().w_fill().px(6).pt(4).pb(2).children(|ui| {
                                         render_inline_entry_input(
-                                            app,
+                                            modal,
+                                            &mut app.sidebar_modal_input,
+                                            app.sidebar_modal_error.as_deref(),
+                                            &mut app.sidebar_inline_focus_pending,
                                             ui,
                                             is_dark,
-                                            ws_root.as_deref(),
-                                            global_root.as_path(),
-                                            ws_history_db.as_deref(),
+                                            ws_root,
+                                            global_root,
+                                            ws_history_db,
                                             &mut inline_submit,
                                             &mut inline_cancel,
                                         );
@@ -846,15 +1039,14 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                             &global_ctx,
                                                             0,
                                                             &mut action,
+                                                            &mut pending_badges,
                                                         );
                                                     });
                                             });
                                         });
                                     let gr = gs_resp.rect();
                                     if gr.h > 0.0 {
-                                        ui.local_mut("sb_global_clip", || Option::<Rect>::None, |c| {
-                                            *c = Some(gr);
-                                        });
+                                        global_clip = Some(gr);
                                     }
                                 } else {
                                     ui.column().w_fill().px(6).py(4).children(|ui| {
@@ -869,12 +1061,38 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                         &global_ctx,
                                                         0,
                                                         &mut action,
+                                                        &mut pending_badges,
                                                     );
                                                 });
                                         });
                                     });
                                 }
                             });
+                    }
+
+                    // Render collected trailing badges inside the sidebar card's own non-overlay
+                    // layer (NOT `ui.overlay`): strictly below every `ui.context_menu`,
+                    // `ui.dropdown_menu`, tooltip, and modal dialog, clipped by the card's
+                    // `.overflow_hidden()`, and 100% click-through via `.pointer_events_none()`.
+                    let card_origin = top_bar_resp.rect();
+                    if card_origin.w > 0.0 && !pending_badges.is_empty() {
+                        let scale = ui.subtree_scale().max(0.01);
+                        for badge in pending_badges {
+                            let clip_rect = match badge.section {
+                                BadgeSection::Pinned => pinned_clip,
+                                BadgeSection::Main => main_clip,
+                                BadgeSection::Global => global_clip,
+                            };
+                            render_trailing_badge_in_card(
+                                ui,
+                                card_origin,
+                                scale,
+                                clip_rect,
+                                badge,
+                                &t,
+                                is_dark,
+                            );
+                        }
                     }
                 }
                 SidebarMode::Modules => {
@@ -942,16 +1160,13 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     }
                                 });
                             } else {
-                                let mut selected_http: Option<String> = active_repeater_path
-                                    .as_deref()
-                                    .map(|path| format!("http:{}", path.display()));
+                                let mut selected_http: Option<PathBuf> = active_repeater_path;
                                 ui.key("sidebar_http_tree", |ui| {
                                     ui.tree(&mut selected_http).children(|tree| {
                                         for path in &app.http_files_cache {
                                             let label = path_name_cow(path);
-                                            let key = format!("http:{}", path.display());
                                             let resp = tree
-                                                .item(key, format_args!("{label}"))
+                                                .item(path.clone(), format_args!("{label}"))
                                                 .icon(IconName::Send)
                                                 .show();
                                             if resp.clicked() || resp.submitted() {
@@ -1204,7 +1419,10 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
 
 #[allow(clippy::too_many_arguments)]
 fn render_inline_entry_input(
-    app: &mut FloatSuiteApp,
+    modal: &SidebarModal,
+    modal_input: &mut String,
+    modal_error: Option<&str>,
+    focus_pending: &mut bool,
     ui: &mut Ui<'_>,
     is_dark: bool,
     ws_root: Option<&Path>,
@@ -1213,9 +1431,6 @@ fn render_inline_entry_input(
     submit: &mut bool,
     cancel: &mut bool,
 ) {
-    let Some(modal) = app.sidebar_modal.as_ref() else {
-        return;
-    };
     let t = ui.theme();
     let pill_bg = if is_dark {
         Color::hex(0x282e3b)
@@ -1257,24 +1472,22 @@ fn render_inline_entry_input(
             .items_center()
             .rounded(6)
             .bg(pill_bg)
-            .when(app.sidebar_modal_error.is_some(), |r| {
-                r.border(1.0, t.danger)
-            })
+            .when(modal_error.is_some(), |r| r.border(1.0, t.danger))
             .children(|ui| {
                 ui.icon(icon).size(14).text_color(t.muted_foreground);
                 if let Some(prefix) = prefix_opt.as_deref() {
                     ui.text(prefix).text_size(11.5).muted();
                 }
                 let input = ui
-                    .text_input(&mut app.sidebar_modal_input)
+                    .text_input(modal_input)
                     .unframed()
                     .placeholder(placeholder)
                     .w_fill()
                     .aria_label("侧栏名称输入")
                     .response();
-                if app.sidebar_inline_focus_pending {
+                if *focus_pending {
                     ui.focus(&input);
-                    app.sidebar_inline_focus_pending = false;
+                    *focus_pending = false;
                 }
                 if input.submitted() {
                     *submit = true;
@@ -1282,7 +1495,7 @@ fn render_inline_entry_input(
                     *cancel = true;
                 }
             });
-        if let Some(err) = app.sidebar_modal_error.as_deref() {
+        if let Some(err) = modal_error {
             ui.text(err).text_size(11.0).text_color(t.danger).mx(6);
         }
     });
@@ -1396,12 +1609,36 @@ fn find_node_in_tree<'a>(nodes: &'a [FileTreeNode], target: &Path) -> Option<&'a
             return Some(n);
         }
         if !n.children.is_empty()
+            && target.starts_with(&n.path)
             && let Some(found) = find_node_in_tree(&n.children, target)
         {
             return Some(found);
         }
     }
     None
+}
+
+fn find_node_in_all_trees<'a>(
+    floatsuite_tree: &'a [FileTreeNode],
+    global_tree: &'a [FileTreeNode],
+    file_tree: &'a [FileTreeNode],
+    ws_floatsuite_dir: Option<&Path>,
+    global_root: &Path,
+    target: &Path,
+) -> Option<&'a FileTreeNode> {
+    if target.starts_with(global_root) {
+        return find_node_in_tree(global_tree, target)
+            .or_else(|| find_node_in_tree(floatsuite_tree, target))
+            .or_else(|| find_node_in_tree(file_tree, target));
+    }
+    if ws_floatsuite_dir.is_some_and(|dir| target.starts_with(dir)) {
+        return find_node_in_tree(floatsuite_tree, target)
+            .or_else(|| find_node_in_tree(file_tree, target))
+            .or_else(|| find_node_in_tree(global_tree, target));
+    }
+    find_node_in_tree(file_tree, target)
+        .or_else(|| find_node_in_tree(floatsuite_tree, target))
+        .or_else(|| find_node_in_tree(global_tree, target))
 }
 
 fn is_symlink_in_cached_trees(app: &FloatSuiteApp, target: &Path) -> bool {
@@ -1442,17 +1679,15 @@ struct TreeRenderCtx<'a> {
     global_config_dir: &'a Path,
     global_plugins_dir: &'a Path,
     history_db: Option<&'a Path>,
-    protected_paths: &'a [PathBuf],
+    protected_paths: &'a HashSet<PathBuf>,
     has_clipboard: bool,
-    selected_paths: &'a BTreeSet<PathBuf>,
-    expanded_paths: &'a BTreeSet<PathBuf>,
-    pinned_paths: &'a BTreeSet<PathBuf>,
-    pinned_order: &'a [PathBuf],
-    linked_global_bundles: &'a BTreeSet<PathBuf>,
-    file_plugin_actions: &'a [ResolvedPluginMenuAction],
-    folder_plugin_actions: &'a [ResolvedPluginMenuAction],
-    badges: &'a HashMap<PathBuf, SidebarBadge>,
-    clip_rect: Option<Rect>,
+    selected_paths: Option<&'a BTreeSet<PathBuf>>,
+    expanded_renderable: &'a [PathBuf],
+    pinned_items: &'a [PinnedTreeItem],
+    global_catalog: &'a [GlobalPluginCatalogItem],
+    plugin_manager: &'a PluginManager,
+    badges: &'a SidebarBadges<'a>,
+    badge_section: BadgeSection,
     in_pinned_section: bool,
 }
 
@@ -1467,7 +1702,7 @@ impl TreeRenderCtx<'_> {
     }
 
     fn is_protected(&self, path: &Path) -> bool {
-        self.protected_paths.iter().any(|p| p.as_path() == path)
+        self.protected_paths.contains(path)
     }
 
     fn is_in_repeater_dir(&self, path: &Path) -> bool {
@@ -1475,10 +1710,35 @@ impl TreeRenderCtx<'_> {
             .is_some_and(|rep_dir| path == rep_dir || path.starts_with(rep_dir))
     }
 
+    fn is_pinned(&self, path: &Path) -> bool {
+        self.pinned_items.iter().any(|item| item.path == path)
+    }
+
+    fn pinned_index(&self, path: &Path) -> Option<usize> {
+        self.pinned_items.iter().position(|item| item.path == path)
+    }
+
+    fn is_linked_global_bundle(&self, path: &Path) -> bool {
+        self.global_catalog
+            .iter()
+            .any(|g| g.linked_in_workspace && g.bundle_dir == path)
+    }
+
+    fn has_mutable_drag_target(&self, path: &Path) -> bool {
+        if let Some(sel) = self.selected_paths
+            && sel.contains(path)
+        {
+            sel.iter().any(|p| !self.is_protected(p))
+        } else {
+            !self.is_protected(path)
+        }
+    }
+
     fn mutable_batch_for(&self, path: &Path) -> Vec<PathBuf> {
-        if self.selected_paths.len() > 1 && self.selected_paths.contains(path) {
-            self.selected_paths
-                .iter()
+        if let Some(sel) = self.selected_paths
+            && sel.contains(path)
+        {
+            sel.iter()
                 .filter(|p| !self.is_protected(p))
                 .cloned()
                 .collect()
@@ -1518,79 +1778,143 @@ fn count_http_files_in_node(node: &FileTreeNode) -> usize {
     node.children.iter().map(count_http_files_in_node).sum()
 }
 
-/// Computes live trailing sidebar badges without any disk IO:
+struct SidebarBadges<'a> {
+    stream_proxy: Option<(&'a Path, usize)>,
+    history_db: Option<(&'a Path, usize)>,
+    repeater_dir: Option<(&'a Path, usize)>,
+    plugin_badges: Vec<(PathBuf, &'a SidebarBadge)>,
+}
+
+impl<'a> SidebarBadges<'a> {
+    fn empty() -> Self {
+        Self {
+            stream_proxy: None,
+            history_db: None,
+            repeater_dir: None,
+            plugin_badges: Vec::new(),
+        }
+    }
+
+    fn get(&self, path: &Path) -> Option<(BadgeText<'a>, NoticeTone)> {
+        if let Some((p, n)) = self.stream_proxy
+            && p == path
+        {
+            return Some((BadgeText::Count(n), NoticeTone::Info));
+        }
+        if let Some((p, n)) = self.history_db
+            && p == path
+        {
+            return Some((BadgeText::Count(n), NoticeTone::Neutral));
+        }
+        if let Some((p, n)) = self.repeater_dir
+            && p == path
+        {
+            return Some((BadgeText::Count(n), NoticeTone::Neutral));
+        }
+        for (bundle, badge) in &self.plugin_badges {
+            if bundle.as_path() == path {
+                return Some((BadgeText::Text(badge.text.as_str()), badge.tone));
+            }
+        }
+        None
+    }
+}
+
+/// Computes live trailing sidebar badges without any disk IO and zero HashMap allocations:
 /// - `stream.proxy`: active intercept queue length (`Info` / accent blue when > 0)
 /// - `history.flow`: captured history count (`Neutral` muted pill when > 0)
 /// - `repeater`: `.http` request count (`Neutral` muted pill when > 0)
 /// - `*.plugin/`: plugin-controlled badge via `floatsuite.badge.set/clear`
-fn collect_sidebar_badges(app: &FloatSuiteApp) -> HashMap<PathBuf, SidebarBadge> {
-    let mut map = HashMap::new();
-    let Some(ws) = app.workspace.as_ref() else {
-        return map;
-    };
-    let q_len = app.proxy.queue.len();
-    if q_len > 0 {
-        map.insert(
-            ws.stream_proxy_path(),
-            SidebarBadge {
-                text: format_badge_count(q_len),
-                tone: NoticeTone::Info,
-            },
-        );
+fn collect_sidebar_badges<'a>(
+    proxy_queue_len: usize,
+    history_total_count: usize,
+    floatsuite_tree: &'a [FileTreeNode],
+    plugins_list: &'a [floatsuite_plugin::PluginInfo],
+    plugin_badges_map: &'a std::collections::HashMap<String, SidebarBadge>,
+    paths: &'a SidebarPathsCache,
+) -> SidebarBadges<'a> {
+    if paths.ws_root.is_none() {
+        return SidebarBadges::empty();
     }
-    if app.history.total_count > 0 {
-        map.insert(
-            ws.history_db_path(),
-            SidebarBadge {
-                text: format_badge_count(app.history.total_count),
-                tone: NoticeTone::Neutral,
-            },
-        );
-    }
-    let repeater_dir = ws.repeater_dir();
-    if let Some(rep_node) = find_node_in_tree(&app.floatsuite_tree, &repeater_dir) {
+    let stream_proxy = (proxy_queue_len > 0)
+        .then_some(paths.ws_stream_proxy.as_deref())
+        .flatten()
+        .map(|p| (p, proxy_queue_len));
+    let history_db = (history_total_count > 0)
+        .then_some(paths.ws_history_db.as_deref())
+        .flatten()
+        .map(|p| (p, history_total_count));
+    let repeater_dir = paths.ws_repeater_dir.as_deref().and_then(|rep_dir| {
+        let rep_node = find_node_in_tree(floatsuite_tree, rep_dir)?;
         let http_count = count_http_files_in_node(rep_node);
-        if http_count > 0 {
-            map.insert(
-                repeater_dir,
-                SidebarBadge {
-                    text: format_badge_count(http_count),
-                    tone: NoticeTone::Neutral,
-                },
-            );
+        (http_count > 0).then_some((rep_dir, http_count))
+    });
+    let mut plugin_badges = Vec::new();
+    if !plugin_badges_map.is_empty() {
+        for plugin in plugins_list {
+            if !plugin.enabled {
+                continue;
+            }
+            if let Some(badge) = plugin_badges_map.get(&plugin.manifest.id) {
+                let bundle =
+                    bundle_dir_for_entry(&plugin.path).unwrap_or_else(|| plugin.path.clone());
+                if let Some(existing) = plugin_badges
+                    .iter_mut()
+                    .find(|(p, _): &&mut (PathBuf, &SidebarBadge)| *p == bundle)
+                {
+                    existing.1 = badge;
+                } else {
+                    plugin_badges.push((bundle, badge));
+                }
+            }
         }
     }
-    for plugin in &app.plugins.list {
-        if !plugin.enabled {
-            continue;
-        }
-        if let Some(badge) = app.plugin_badges.get(&plugin.manifest.id) {
-            let bundle = bundle_dir_for_entry(&plugin.path)
-                .unwrap_or_else(|| plugin.path.clone());
-            map.insert(bundle, badge.clone());
-        }
+    SidebarBadges {
+        stream_proxy,
+        history_db,
+        repeater_dir,
+        plugin_badges,
     }
-    map
 }
 
-fn render_trailing_badge(
-    ui: &mut Ui<'_>,
+fn collect_pending_badge(
+    pending_badges: &mut Vec<PendingBadge>,
     resp: &cpui::Response,
+    path: &Path,
     item_name: &str,
-    badge: &SidebarBadge,
-    clip_rect: Option<Rect>,
+    badge_text: BadgeText<'_>,
+    tone: NoticeTone,
+    section: BadgeSection,
 ) {
-    let rect = resp.rect();
-    if rect.w < 48.0 || rect.h < 14.0 {
+    let row_rect = resp.rect();
+    if row_rect.w < 48.0 || row_rect.h < 14.0 {
         return;
     }
+    pending_badges.push(PendingBadge {
+        section,
+        path: path.to_path_buf(),
+        item_name: item_name.to_owned(),
+        row_rect,
+        text: badge_text.to_owned_string(),
+        tone,
+    });
+}
+
+fn render_trailing_badge_in_card(
+    ui: &mut Ui<'_>,
+    card_origin: Rect,
+    scale: f32,
+    clip_rect: Option<Rect>,
+    badge: PendingBadge,
+    t: &cpui::Theme,
+    is_dark: bool,
+) {
+    let rect = badge.row_rect;
     if let Some(clip) = clip_rect
         && (rect.y + 4.0 < clip.y || rect.y + rect.h - 4.0 > clip.y + clip.h)
     {
         return;
     }
-    let t = ui.theme();
-    let is_dark = t.is_dark();
     let (bg, fg) = match badge.tone {
         NoticeTone::Info => (t.accent, Color::hex(0xffffff)),
         NoticeTone::Danger => (t.danger, Color::hex(0xffffff)),
@@ -1631,20 +1955,34 @@ fn render_trailing_badge(
     let pill_w = (badge.text.chars().count() as f32 * 6.4 + 10.0)
         .clamp(18.0, 66.0)
         .round();
-    let x = (rect.x + rect.w - pill_w - 6.0).max(rect.x + 24.0);
-    let y = (rect.y + (rect.h - pill_h) * 0.5).round();
-    let text = badge.text.clone();
-    let label = format!("角标 {item_name}: {text}");
-    ui.overlay(Place::At(x, y)).children(|ui| {
-        ui.canvas(pill_w, pill_h)
-            .pointer_events_none()
-            .aria_label(label.as_str())
-            .paint(move |p| {
-                let font = Font::ui(10.5).bold();
-                let tw = p.measure(font, &text);
-                p.rounded(Rect::new(0.0, 0.0, pill_w, pill_h), pill_h * 0.5, bg);
-                let tx = ((pill_w - tw) * 0.5).max(3.0);
-                p.text(font, (tx, 2.0), &text, fg);
+    let win_x = (rect.x + rect.w - pill_w - 6.0).max(rect.x + 24.0);
+    let win_y = (rect.y + (rect.h - pill_h) * 0.5).round();
+    let local_x = (win_x - card_origin.x) / scale;
+    let local_y = (win_y - card_origin.y) / scale;
+    let PendingBadge {
+        section,
+        path,
+        item_name,
+        text,
+        ..
+    } = badge;
+    ui.key(("sb_badge", section, &path), |ui| {
+        ui.row()
+            .absolute()
+            .left(local_x)
+            .top(local_y)
+            .children(|ui| {
+                let aria_text = text.as_str();
+                ui.canvas(pill_w, pill_h)
+                    .pointer_events_none()
+                    .aria_label(format_args!("角标 {item_name}: {aria_text}"))
+                    .paint(move |p| {
+                        let font = Font::ui(10.5).bold();
+                        let tw = p.measure(font, &text);
+                        p.rounded(Rect::new(0.0, 0.0, pill_w, pill_h), pill_h * 0.5, bg);
+                        let tx = ((pill_w - tw) * 0.5).max(3.0);
+                        p.text(font, (tx, 2.0), &text, fg);
+                    });
             });
     });
 }
@@ -1655,8 +1993,7 @@ fn handle_pinned_reorder_dnd(
     path: &Path,
     action: &mut Option<SidebarAction>,
 ) {
-    let drag_path = path.to_path_buf();
-    ui.drag_source(resp, move || DraggedPinnedItem(drag_path));
+    ui.drag_source(resp, || DraggedPinnedItem(path.to_path_buf()));
     let (after, hovering_other, dropped) = {
         let mut pin_drop = ui.drop_target::<DraggedPinnedItem>(resp);
         let after = pin_drop
@@ -1699,146 +2036,176 @@ fn render_tree_nodes(
     ctx: &TreeRenderCtx<'_>,
     depth: usize,
     action: &mut Option<SidebarAction>,
+    pending_badges: &mut Vec<PendingBadge>,
+) {
+    for node in nodes {
+        render_tree_node(tree, node, ctx, depth, action, pending_badges);
+    }
+}
+
+fn render_tree_node(
+    tree: &mut cpui::TreeUi<'_, '_, PathBuf>,
+    node: &FileTreeNode,
+    ctx: &TreeRenderCtx<'_>,
+    depth: usize,
+    action: &mut Option<SidebarAction>,
+    pending_badges: &mut Vec<PendingBadge>,
 ) {
     let is_top_pinned = ctx.in_pinned_section && depth == 0;
-    for node in nodes {
-        let path = node.path.clone();
-        let protected = ctx.is_protected(&path);
-        if node.is_dir {
-            let dir_path = path.clone();
-            let renderable_kind = ctx.renderable_kind(&dir_path);
-            let was_expanded = ctx.expanded_paths.contains(&dir_path);
-            let icon = if dir_path == ctx.global_root {
-                IconName::Globe
-            } else if node.is_symlink && renderable_kind == Some(RenderableDirKind::PluginBundle) {
-                IconName::Link
-            } else {
-                renderable_kind
-                    .map(renderable_dir_icon)
-                    .unwrap_or(IconName::Folder)
-            };
-            let resp = tree
-                .item(path.clone(), format_args!("{}", node.name))
-                .icon(icon)
-                .children(|child_tree| {
-                    render_tree_nodes(child_tree, &node.children, ctx, depth + 1, action);
-                });
-            let ui = tree.ui();
-            let mods = ui.input().shift || ui.input().command;
-            if renderable_kind.is_some() {
-                // Undo any pending double-click/Enter auto-toggle scheduled by cpui::Tree on the
-                // previous frame so ONLY the leading chevron arrow (or Left/Right) expands a
-                // renderable directory (`.floatsuite/config`, `.floatsuite/plugins`, `*.plugin/`).
-                let mut restore_target: Option<bool> = None;
-                ui.local_mut(
-                    ("pkg_expand_lock", ctx.in_pinned_section, dir_path.clone()),
-                    || None::<bool>,
-                    |slot| {
-                        restore_target = slot.take();
-                    },
-                );
-                if let Some(prev_open) = restore_target {
-                    *action = Some(if ctx.in_pinned_section {
-                        SidebarAction::RestorePinnedDirExpanded(dir_path.clone(), prev_open)
-                    } else {
-                        SidebarAction::RestoreDirExpanded(dir_path.clone(), prev_open)
-                    });
-                }
-                if resp.submitted() {
-                    ui.local_mut(
-                        ("pkg_expand_lock", ctx.in_pinned_section, dir_path.clone()),
-                        || None::<bool>,
-                        |slot| *slot = Some(was_expanded),
-                    );
-                }
-                // Double-clicking a mutable renderable dir (e.g. `*.plugin/` bundle) prompts
-                // rename (matching Winc); single-click selects & opens its rendered view.
-                if resp.double_clicked() && !mods && !protected {
-                    *action = Some(SidebarAction::PromptRename {
-                        target: dir_path.clone(),
-                    });
-                } else if (resp.clicked() && !mods) || resp.submitted() {
-                    *action = Some(SidebarAction::OpenPath(dir_path.clone()));
-                }
-            } else {
-                // Ordinary folders: single-click expands/collapses; double-click on a non-protected
-                // folder prompts rename (matching Winc) without leaving expansion flipped.
-                if resp.double_clicked() && !mods && !protected {
-                    *action = Some(SidebarAction::PromptRename {
-                        target: dir_path.clone(),
-                    });
-                } else if resp.clicked() && !resp.double_clicked() && !mods {
-                    *action = Some(if ctx.in_pinned_section {
-                        SidebarAction::TogglePinnedDir(dir_path.clone())
-                    } else {
-                        SidebarAction::ToggleDir(dir_path.clone())
-                    });
-                }
-            }
-            if is_top_pinned {
-                handle_pinned_reorder_dnd(ui, &resp, &dir_path, action);
-            } else {
-                let drag_batch = ctx.mutable_batch_for(&dir_path);
-                if !drag_batch.is_empty() {
-                    ui.drag_source(&resp, || DraggedTreePaths(drag_batch));
-                }
-            }
-            let mut drop = ui.drop_target::<DraggedTreePaths>(&resp);
-            if let Some(DraggedTreePaths(srcs)) = drop.drop() {
-                let filtered: Vec<PathBuf> = srcs
-                    .into_iter()
-                    .filter(|s| s != &dir_path)
-                    .collect();
-                if !filtered.is_empty() {
-                    *action = Some(SidebarAction::MoveEntries {
-                        srcs: filtered,
-                        dest_dir: dir_path.clone(),
-                    });
-                }
-            }
-            if let Some(badge) = ctx.badges.get(&dir_path) {
-                render_trailing_badge(ui, &resp, &node.name, badge, ctx.clip_rect);
-            }
-            render_dir_context_menu(
-                ui,
-                &resp,
-                node,
-                protected,
-                renderable_kind,
-                is_top_pinned,
-                ctx,
-                action,
-            );
+    let path = node.path.as_path();
+    let protected = ctx.is_protected(path);
+    if node.is_dir {
+        let dir_path = path;
+        let renderable_kind = ctx.renderable_kind(dir_path);
+        let was_expanded = renderable_kind.is_some()
+            && ctx.expanded_renderable.iter().any(|p| p.as_path() == dir_path);
+        let icon = if dir_path == ctx.global_root {
+            IconName::Globe
+        } else if node.is_symlink && renderable_kind == Some(RenderableDirKind::PluginBundle) {
+            IconName::Link
         } else {
-            let icon = icon_for_file(&path, ctx.history_db);
-            let resp = tree
-                .item(path.clone(), format_args!("{}", node.name))
-                .icon(icon)
-                .show();
-            let ui = tree.ui();
-            // Single-click (without Shift/Cmd multi-select modifiers) or Enter opens immediately
-            // (matching Winc); double-click on any non-protected file prompts rename!
-            let mods = ui.input().shift || ui.input().command;
+            renderable_kind
+                .map(renderable_dir_icon)
+                .unwrap_or(IconName::Folder)
+        };
+        let resp = tree
+            .item(dir_path.to_path_buf(), format_args!("{}", node.name))
+            .icon(icon)
+            .children(|child_tree| {
+                render_tree_nodes(
+                    child_tree,
+                    &node.children,
+                    ctx,
+                    depth + 1,
+                    action,
+                    pending_badges,
+                );
+            });
+        let ui = tree.ui();
+        let mods = ui.input().shift || ui.input().command;
+        if renderable_kind.is_some() {
+            // Undo any pending double-click/Enter auto-toggle scheduled by cpui::Tree on the
+            // previous frame so ONLY the leading chevron arrow (or Left/Right) expands a
+            // renderable directory (`.floatsuite/config`, `.floatsuite/plugins`, `*.plugin/`).
+            let mut restore_target: Option<bool> = None;
+            ui.local_mut(
+                ("pkg_expand_lock", ctx.in_pinned_section, dir_path),
+                || None::<bool>,
+                |slot| {
+                    restore_target = slot.take();
+                },
+            );
+            if let Some(prev_open) = restore_target {
+                *action = Some(if ctx.in_pinned_section {
+                    SidebarAction::RestorePinnedDirExpanded(dir_path.to_path_buf(), prev_open)
+                } else {
+                    SidebarAction::RestoreDirExpanded(dir_path.to_path_buf(), prev_open)
+                });
+            }
+            if resp.submitted() {
+                ui.local_mut(
+                    ("pkg_expand_lock", ctx.in_pinned_section, dir_path),
+                    || None::<bool>,
+                    |slot| *slot = Some(was_expanded),
+                );
+            }
+            // Double-clicking a mutable renderable dir (e.g. `*.plugin/` bundle) prompts
+            // rename (matching Winc); single-click selects & opens its rendered view.
             if resp.double_clicked() && !mods && !protected {
                 *action = Some(SidebarAction::PromptRename {
-                    target: path.clone(),
+                    target: dir_path.to_path_buf(),
                 });
             } else if (resp.clicked() && !mods) || resp.submitted() {
-                *action = Some(SidebarAction::OpenPath(path.clone()));
+                *action = Some(SidebarAction::OpenPath(dir_path.to_path_buf()));
             }
-            if is_top_pinned {
-                handle_pinned_reorder_dnd(ui, &resp, &path, action);
-            } else {
-                let drag_batch = ctx.mutable_batch_for(&path);
-                if !drag_batch.is_empty() {
-                    ui.drag_source(&resp, || DraggedTreePaths(drag_batch));
-                }
+        } else {
+            // Ordinary folders: single-click expands/collapses; double-click on a non-protected
+            // folder prompts rename (matching Winc) without leaving expansion flipped.
+            if resp.double_clicked() && !mods && !protected {
+                *action = Some(SidebarAction::PromptRename {
+                    target: dir_path.to_path_buf(),
+                });
+            } else if resp.clicked() && !resp.double_clicked() && !mods {
+                *action = Some(if ctx.in_pinned_section {
+                    SidebarAction::TogglePinnedDir(dir_path.to_path_buf())
+                } else {
+                    SidebarAction::ToggleDir(dir_path.to_path_buf())
+                });
             }
-            if let Some(badge) = ctx.badges.get(&path) {
-                render_trailing_badge(ui, &resp, &node.name, badge, ctx.clip_rect);
-            }
-            render_file_context_menu(ui, &resp, &path, protected, is_top_pinned, ctx, action);
         }
+        if is_top_pinned {
+            handle_pinned_reorder_dnd(ui, &resp, dir_path, action);
+        } else if ctx.has_mutable_drag_target(dir_path) {
+            ui.drag_source(&resp, || DraggedTreePaths(ctx.mutable_batch_for(dir_path)));
+        }
+        let mut drop = ui.drop_target::<DraggedTreePaths>(&resp);
+        if let Some(DraggedTreePaths(srcs)) = drop.drop() {
+            let filtered: Vec<PathBuf> = srcs
+                .into_iter()
+                .filter(|s| s.as_path() != dir_path)
+                .collect();
+            if !filtered.is_empty() {
+                *action = Some(SidebarAction::MoveEntries {
+                    srcs: filtered,
+                    dest_dir: dir_path.to_path_buf(),
+                });
+            }
+        }
+        if let Some((badge_text, tone)) = ctx.badges.get(dir_path) {
+            collect_pending_badge(
+                pending_badges,
+                &resp,
+                dir_path,
+                &node.name,
+                badge_text,
+                tone,
+                ctx.badge_section,
+            );
+        }
+        render_dir_context_menu(
+            ui,
+            &resp,
+            node,
+            protected,
+            renderable_kind,
+            is_top_pinned,
+            ctx,
+            action,
+        );
+    } else {
+        let icon = icon_for_file(path, ctx.history_db);
+        let resp = tree
+            .item(path.to_path_buf(), format_args!("{}", node.name))
+            .icon(icon)
+            .show();
+        let ui = tree.ui();
+        // Single-click (without Shift/Cmd multi-select modifiers) or Enter opens immediately
+        // (matching Winc); double-click on any non-protected file prompts rename!
+        let mods = ui.input().shift || ui.input().command;
+        if resp.double_clicked() && !mods && !protected {
+            *action = Some(SidebarAction::PromptRename {
+                target: path.to_path_buf(),
+            });
+        } else if (resp.clicked() && !mods) || resp.submitted() {
+            *action = Some(SidebarAction::OpenPath(path.to_path_buf()));
+        }
+        if is_top_pinned {
+            handle_pinned_reorder_dnd(ui, &resp, path, action);
+        } else if ctx.has_mutable_drag_target(path) {
+            ui.drag_source(&resp, || DraggedTreePaths(ctx.mutable_batch_for(path)));
+        }
+        if let Some((badge_text, tone)) = ctx.badges.get(path) {
+            collect_pending_badge(
+                pending_badges,
+                &resp,
+                path,
+                &node.name,
+                badge_text,
+                tone,
+                ctx.badge_section,
+            );
+        }
+        render_file_context_menu(ui, &resp, path, protected, is_top_pinned, ctx, action);
     }
 }
 
@@ -1855,22 +2222,17 @@ fn render_dir_context_menu(
 ) {
     let dir_path = node.path.as_path();
     let is_symlink = node.is_symlink;
-    let dir_buf = node.path.clone();
-    let batch = ctx.mutable_batch_for(dir_path);
-    let multi_count = batch.len();
-    let abs_text = dir_path.display().to_string();
-    let rel_text = ctx.relative_display(dir_path);
-    let is_global_bundle = renderable_kind == Some(RenderableDirKind::PluginBundle)
-        && dir_path.parent() == Some(ctx.global_plugins_dir);
-    let is_ws_linked_bundle = renderable_kind == Some(RenderableDirKind::PluginBundle)
-        && is_symlink
-        && dir_path.parent() == ctx.plugins_dir;
-    let bundle_name = dir_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
 
     ui.context_menu(resp).children(|ui| {
+        let dir_buf = dir_path.to_path_buf();
+        let batch = ctx.mutable_batch_for(dir_path);
+        let multi_count = batch.len();
+        let is_global_bundle = renderable_kind == Some(RenderableDirKind::PluginBundle)
+            && dir_path.parent() == Some(ctx.global_plugins_dir);
+        let is_ws_linked_bundle = renderable_kind == Some(RenderableDirKind::PluginBundle)
+            && is_symlink
+            && dir_path.parent() == ctx.plugins_dir;
+
         if let Some(kind) = renderable_kind {
             if ui
                 .menu_item(renderable_dir_open_label(kind))
@@ -1880,14 +2242,15 @@ fn render_dir_context_menu(
                 *action = Some(SidebarAction::OpenPath(dir_buf.clone()));
             }
             if is_global_bundle && ctx.ws_root.is_some() {
-                if ctx.linked_global_bundles.contains(dir_path) {
+                if ctx.is_linked_global_bundle(dir_path) {
                     if ui
                         .menu_item("在当前工作区取消启用")
                         .icon(IconName::Trash)
                         .danger()
                         .clicked()
                     {
-                        *action = Some(SidebarAction::DisableGlobalPlugin(bundle_name.clone()));
+                        let bundle_name = path_name_cow(dir_path).into_owned();
+                        *action = Some(SidebarAction::DisableGlobalPlugin(bundle_name));
                     }
                 } else if ui
                     .menu_item("在当前工作区启用")
@@ -1903,7 +2266,8 @@ fn render_dir_context_menu(
                     .danger()
                     .clicked()
             {
-                *action = Some(SidebarAction::DisableGlobalPlugin(bundle_name.clone()));
+                let bundle_name = path_name_cow(dir_path).into_owned();
+                *action = Some(SidebarAction::DisableGlobalPlugin(bundle_name));
             }
             ui.menu_separator();
         }
@@ -1934,7 +2298,7 @@ fn render_dir_context_menu(
             });
         }
         if ctx.ws_root.is_some() {
-            let is_pinned = ctx.pinned_paths.contains(dir_path);
+            let is_pinned = ctx.is_pinned(dir_path);
             if ui
                 .menu_item(if is_pinned { "取消置顶" } else { "置顶" })
                 .icon(if is_pinned {
@@ -1947,8 +2311,8 @@ fn render_dir_context_menu(
                 *action = Some(SidebarAction::TogglePin(dir_buf.clone()));
             }
             if is_top_pinned
-                && ctx.pinned_order.len() > 1
-                && let Some(pin_idx) = ctx.pinned_order.iter().position(|p| p == dir_path)
+                && ctx.pinned_items.len() > 1
+                && let Some(pin_idx) = ctx.pinned_index(dir_path)
             {
                 if ui
                     .menu_item("上移")
@@ -1964,7 +2328,7 @@ fn render_dir_context_menu(
                 if ui
                     .menu_item("下移")
                     .icon(IconName::ArrowDown)
-                    .disabled(pin_idx + 1 >= ctx.pinned_order.len())
+                    .disabled(pin_idx + 1 >= ctx.pinned_items.len())
                     .clicked()
                 {
                     *action = Some(SidebarAction::MovePinBy {
@@ -1988,23 +2352,27 @@ fn render_dir_context_menu(
             });
         }
         if !batch.is_empty() {
-            let copy_label = if multi_count > 1 {
-                format!("复制 ({multi_count} 项)")
+            let copy_clicked = if multi_count > 1 {
+                ui.menu_item(format_args!("复制 ({multi_count} 项)"))
+                    .icon(IconName::Copy)
+                    .clicked()
             } else {
-                "复制".to_owned()
+                ui.menu_item("复制").icon(IconName::Copy).clicked()
             };
-            let cut_label = if multi_count > 1 {
-                format!("剪切 ({multi_count} 项)")
-            } else {
-                "剪切".to_owned()
-            };
-            if ui.menu_item(copy_label).icon(IconName::Copy).clicked() {
+            if copy_clicked {
                 *action = Some(SidebarAction::CopyEntries {
                     paths: batch.clone(),
                     cut: false,
                 });
             }
-            if ui.menu_item(cut_label).icon(IconName::Scissors).clicked() {
+            let cut_clicked = if multi_count > 1 {
+                ui.menu_item(format_args!("剪切 ({multi_count} 项)"))
+                    .icon(IconName::Scissors)
+                    .clicked()
+            } else {
+                ui.menu_item("剪切").icon(IconName::Scissors).clicked()
+            };
+            if cut_clicked {
                 *action = Some(SidebarAction::CopyEntries {
                     paths: batch.clone(),
                     cut: true,
@@ -2024,21 +2392,22 @@ fn render_dir_context_menu(
 
         if ui.menu_item("复制路径").icon(IconName::Link).clicked() {
             *action = Some(SidebarAction::CopyPathText {
-                text: abs_text,
+                text: dir_path.display().to_string(),
                 relative: false,
             });
         }
         if ui.menu_item("复制相对路径").icon(IconName::Copy).clicked() {
             *action = Some(SidebarAction::CopyPathText {
-                text: rel_text,
+                text: ctx.relative_display(dir_path),
                 relative: true,
             });
         }
 
+        let folder_plugin_actions = ctx.plugin_manager.actions_for_target(ActionTarget::Folder);
         if let Some(inv) = show_plugin_menu_items(
             ui,
             ActionTarget::Folder,
-            ctx.folder_plugin_actions,
+            &folder_plugin_actions,
             false,
             true,
         ) {
@@ -2049,18 +2418,19 @@ fn render_dir_context_menu(
         }
 
         if !batch.is_empty() {
-            let del_label = if multi_count > 1 {
-                format!("删除 ({multi_count} 项)")
-            } else {
-                "删除".to_owned()
-            };
             ui.menu_separator();
-            if ui
-                .menu_item(del_label)
-                .icon(IconName::Trash)
-                .danger()
-                .clicked()
-            {
+            let del_clicked = if multi_count > 1 {
+                ui.menu_item(format_args!("删除 ({multi_count} 项)"))
+                    .icon(IconName::Trash)
+                    .danger()
+                    .clicked()
+            } else {
+                ui.menu_item("删除")
+                    .icon(IconName::Trash)
+                    .danger()
+                    .clicked()
+            };
+            if del_clicked {
                 *action = Some(SidebarAction::PromptDelete { targets: batch });
             }
         }
@@ -2076,22 +2446,17 @@ fn render_file_context_menu(
     ctx: &TreeRenderCtx<'_>,
     action: &mut Option<SidebarAction>,
 ) {
-    let file_buf = file_path.to_path_buf();
-    let batch = ctx.mutable_batch_for(file_path);
-    let multi_count = batch.len();
-    let parent_dir = file_path
-        .parent()
-        .map(Path::to_path_buf)
-        .or_else(|| ctx.ws_root.map(Path::to_path_buf));
-    let abs_text = file_path.display().to_string();
-    let rel_text = ctx.relative_display(file_path);
-
     ui.context_menu(resp).children(|ui| {
+        let file_buf = file_path.to_path_buf();
+        let batch = ctx.mutable_batch_for(file_path);
+        let multi_count = batch.len();
+        let parent_dir = file_path.parent().or(ctx.ws_root);
+
         if ui.menu_item("打开").icon(IconName::FileOpen).clicked() {
             *action = Some(SidebarAction::OpenPath(file_buf.clone()));
         }
         if ctx.ws_root.is_some() {
-            let is_pinned = ctx.pinned_paths.contains(file_path);
+            let is_pinned = ctx.is_pinned(file_path);
             if ui
                 .menu_item(if is_pinned { "取消置顶" } else { "置顶" })
                 .icon(if is_pinned {
@@ -2104,8 +2469,8 @@ fn render_file_context_menu(
                 *action = Some(SidebarAction::TogglePin(file_buf.clone()));
             }
             if is_top_pinned
-                && ctx.pinned_order.len() > 1
-                && let Some(pin_idx) = ctx.pinned_order.iter().position(|p| p == file_path)
+                && ctx.pinned_items.len() > 1
+                && let Some(pin_idx) = ctx.pinned_index(file_path)
             {
                 if ui
                     .menu_item("上移")
@@ -2121,7 +2486,7 @@ fn render_file_context_menu(
                 if ui
                     .menu_item("下移")
                     .icon(IconName::ArrowDown)
-                    .disabled(pin_idx + 1 >= ctx.pinned_order.len())
+                    .disabled(pin_idx + 1 >= ctx.pinned_items.len())
                     .clicked()
                 {
                     *action = Some(SidebarAction::MovePinBy {
@@ -2131,7 +2496,7 @@ fn render_file_context_menu(
                 }
             }
         }
-        if let Some(parent) = parent_dir.as_ref() {
+        if let Some(parent) = parent_dir {
             if ctx.is_in_repeater_dir(parent)
                 && ui
                     .menu_item("在此目录新建 Repeater (.http)")
@@ -2139,7 +2504,7 @@ fn render_file_context_menu(
                     .clicked()
             {
                 *action = Some(SidebarAction::PromptNewFile {
-                    parent_dir: parent.clone(),
+                    parent_dir: parent.to_path_buf(),
                     is_http: true,
                 });
             }
@@ -2149,7 +2514,7 @@ fn render_file_context_menu(
                 .clicked()
             {
                 *action = Some(SidebarAction::PromptNewFile {
-                    parent_dir: parent.clone(),
+                    parent_dir: parent.to_path_buf(),
                     is_http: false,
                 });
             }
@@ -2158,23 +2523,27 @@ fn render_file_context_menu(
         ui.menu_separator();
 
         if !batch.is_empty() {
-            let copy_label = if multi_count > 1 {
-                format!("复制 ({multi_count} 项)")
+            let copy_clicked = if multi_count > 1 {
+                ui.menu_item(format_args!("复制 ({multi_count} 项)"))
+                    .icon(IconName::Copy)
+                    .clicked()
             } else {
-                "复制".to_owned()
+                ui.menu_item("复制").icon(IconName::Copy).clicked()
             };
-            let cut_label = if multi_count > 1 {
-                format!("剪切 ({multi_count} 项)")
-            } else {
-                "剪切".to_owned()
-            };
-            if ui.menu_item(copy_label).icon(IconName::Copy).clicked() {
+            if copy_clicked {
                 *action = Some(SidebarAction::CopyEntries {
                     paths: batch.clone(),
                     cut: false,
                 });
             }
-            if ui.menu_item(cut_label).icon(IconName::Scissors).clicked() {
+            let cut_clicked = if multi_count > 1 {
+                ui.menu_item(format_args!("剪切 ({multi_count} 项)"))
+                    .icon(IconName::Scissors)
+                    .clicked()
+            } else {
+                ui.menu_item("剪切").icon(IconName::Scissors).clicked()
+            };
+            if cut_clicked {
                 *action = Some(SidebarAction::CopyEntries {
                     paths: batch.clone(),
                     cut: true,
@@ -2196,7 +2565,9 @@ fn render_file_context_menu(
                 .disabled(!ctx.has_clipboard)
                 .clicked()
         {
-            *action = Some(SidebarAction::PasteInto { dest_dir: parent });
+            *action = Some(SidebarAction::PasteInto {
+                dest_dir: parent.to_path_buf(),
+            });
         }
         if multi_count == 1
             && !protected
@@ -2211,24 +2582,21 @@ fn render_file_context_menu(
 
         if ui.menu_item("复制路径").icon(IconName::Link).clicked() {
             *action = Some(SidebarAction::CopyPathText {
-                text: abs_text,
+                text: file_path.display().to_string(),
                 relative: false,
             });
         }
         if ui.menu_item("复制相对路径").icon(IconName::Copy).clicked() {
             *action = Some(SidebarAction::CopyPathText {
-                text: rel_text,
+                text: ctx.relative_display(file_path),
                 relative: true,
             });
         }
 
-        if let Some(inv) = show_plugin_menu_items(
-            ui,
-            ActionTarget::File,
-            ctx.file_plugin_actions,
-            false,
-            true,
-        ) {
+        let file_plugin_actions = ctx.plugin_manager.actions_for_target(ActionTarget::File);
+        if let Some(inv) =
+            show_plugin_menu_items(ui, ActionTarget::File, &file_plugin_actions, false, true)
+        {
             *action = Some(SidebarAction::RunFilePluginAction {
                 path: file_buf.clone(),
                 inv,
@@ -2236,22 +2604,27 @@ fn render_file_context_menu(
         }
 
         if !batch.is_empty() {
-            let del_label = if multi_count > 1 {
-                format!("删除 ({multi_count} 项)")
-            } else {
-                "删除".to_owned()
-            };
             ui.menu_separator();
-            if ui
-                .menu_item(del_label)
-                .icon(IconName::Trash)
-                .danger()
-                .clicked()
-            {
+            let del_clicked = if multi_count > 1 {
+                ui.menu_item(format_args!("删除 ({multi_count} 项)"))
+                    .icon(IconName::Trash)
+                    .danger()
+                    .clicked()
+            } else {
+                ui.menu_item("删除")
+                    .icon(IconName::Trash)
+                    .danger()
+                    .clicked()
+            };
+            if del_clicked {
                 *action = Some(SidebarAction::PromptDelete { targets: batch });
             }
         }
     });
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
 /// Maps filenames and extensions to Winc-consistent `cpui_icons::IconName` variants.
@@ -2263,30 +2636,40 @@ pub(crate) fn icon_for_file(path: &Path, history_db: Option<&Path>) -> IconName 
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    let lower_name = name.to_ascii_lowercase();
-    if lower_name == "cargo.toml" || lower_name == "package.json" || lower_name == "pnpm-workspace.yaml"
+    if name.eq_ignore_ascii_case("cargo.toml")
+        || name.eq_ignore_ascii_case("package.json")
+        || name.eq_ignore_ascii_case("pnpm-workspace.yaml")
     {
         return IconName::FilePackage;
     }
-    if lower_name.starts_with("readme") {
+    if starts_with_ignore_ascii_case(name, "readme") {
         return IconName::FileInfo;
     }
-    if lower_name.starts_with("license") {
+    if starts_with_ignore_ascii_case(name, "license") {
         return IconName::FileLicense;
     }
-    if lower_name.starts_with(".git") {
+    if starts_with_ignore_ascii_case(name, ".git") {
         return IconName::FileGit;
     }
-    if lower_name == "dockerfile" || lower_name.starts_with("docker-compose") {
+    if name.eq_ignore_ascii_case("dockerfile")
+        || starts_with_ignore_ascii_case(name, "docker-compose")
+    {
         return IconName::FileDocker;
     }
 
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .as_deref()
-    {
+    let mut ext_buf = [0u8; 16];
+    let ext_lower: Option<&str> = path.extension().and_then(|e| e.to_str()).and_then(|e| {
+        let bytes = e.as_bytes();
+        if bytes.len() > ext_buf.len() {
+            return None;
+        }
+        for (dst, &b) in ext_buf.iter_mut().zip(bytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&ext_buf[..bytes.len()]).ok()
+    });
+
+    match ext_lower {
         Some("http") => IconName::Send,
         Some("flow") => IconName::History,
         Some("db" | "sqlite" | "sqlite3") => IconName::Database,

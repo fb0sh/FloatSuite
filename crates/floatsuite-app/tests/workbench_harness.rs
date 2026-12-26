@@ -8020,3 +8020,249 @@ export function onEvent(eventId) {
     assert!(!has_badge(&h, "角标 badge-demo.plugin: 3"));
 }
 
+#[test]
+fn sidebar_trailing_badges_render_strictly_behind_open_context_menu() {
+    use floatsuite_app::{ThemeMode, build_theme};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repeater_dir = dir.path().join(".floatsuite/repeater");
+    fs::create_dir_all(&repeater_dir).expect("create repeater dir");
+    fs::write(
+        repeater_dir.join("login.http"),
+        "# @target https://api.example.com:443\nPOST /v1/login HTTP/1.1\nHost: api.example.com\n\n",
+    )
+    .expect("write login.http");
+    fs::write(
+        repeater_dir.join("profile.http"),
+        "# @target https://api.example.com:443\nGET /v1/profile HTTP/1.1\nHost: api.example.com\n\n",
+    )
+    .expect("write profile.http");
+
+    let bundle_dir = dir.path().join(".floatsuite/plugins/fw-probe.plugin");
+    fs::create_dir_all(&bundle_dir).expect("create fw-probe plugin bundle dir");
+    fs::write(
+        bundle_dir.join("index.js"),
+        r#"
+export const manifest = {
+  id: "fw-probe",
+  name: "Firewall Probe",
+  version: "0.1.0",
+  scopes: [],
+};
+
+export function render() {
+  return {
+    title: "Firewall Probe",
+    body: [{ type: "text", value: "Ready" }],
+  };
+}
+"#,
+    )
+    .expect("write fw-probe plugin");
+
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1280, 800)
+            .theme(build_theme(ThemeMode::Light)),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.trust_current_workspace();
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "fw-probe")
+    });
+
+    // Pin `fw-probe.plugin` at the bottom of "置顶" directly above `.floatsuite/`.
+    h.app.toggle_sidebar_pin(bundle_dir.clone());
+    h.app.history.total_count = 4;
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 1,
+        direction: floatsuite_proxy::InterceptDirection::Request,
+        received_at_ms: 1_700_039_880_000,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "api.example.com".to_owned(),
+            port: 443,
+        },
+        head_text: "GET /v1/probe HTTP/1.1\nHost: api.example.com".to_owned(),
+        body: RequestBody::Utf8(String::new()),
+        was_chunked: false,
+        original_wire: b"GET /v1/probe HTTP/1.1\r\nHost: api.example.com\r\n\r\n".to_vec(),
+        request_summary: None,
+        associated_request: None,
+        status_code: None,
+        body_decompressed: false,
+    });
+    h.frame();
+    h.frame();
+
+    let badge_rects = |h: &Harness<FloatSuiteApp>, needle: &str| -> Vec<cpui::Rect> {
+        let mut rects: Vec<cpui::Rect> = h
+            .all(Role::Canvas)
+            .into_iter()
+            .chain(h.all(Role::Image))
+            .chain(h.all(Role::GenericContainer))
+            .filter(|el| el.name() == Some(needle))
+            .map(|el| el.rect())
+            .collect();
+        rects.sort_by(|a, b| a.y.total_cmp(&b.y));
+        rects
+    };
+
+    let proxy_badges = badge_rects(&h, "角标 stream.proxy: 1");
+    assert_eq!(
+        proxy_badges.len(),
+        2,
+        "expected stream.proxy badge in both 置顶 and .floatsuite/"
+    );
+    let top_proxy_badge = proxy_badges[0];
+    let bottom_proxy_badge = proxy_badges[1];
+
+    let history_badges = badge_rects(&h, "角标 history.flow: 4");
+    assert_eq!(
+        history_badges.len(),
+        2,
+        "expected history.flow badge in both 置顶 and .floatsuite/"
+    );
+    let repeater_badges = badge_rects(&h, "角标 repeater: 2");
+    assert_eq!(repeater_badges.len(), 1, "expected repeater: 2 badge");
+
+    // 1) Badges are 100% click-through: clicking directly on the blue `1` pill opens Proxy.
+    h.click_at((
+        top_proxy_badge.x + top_proxy_badge.w * 0.5,
+        top_proxy_badge.y + top_proxy_badge.h * 0.5,
+    ));
+    h.frame();
+    let active_is_proxy = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .is_some_and(|t| matches!(t.kind, TabKind::Proxy));
+    assert!(
+        active_is_proxy,
+        "clicking directly on trailing badge pill must pass through to the tree row underneath"
+    );
+
+    let count_blue_accent_pixels =
+        |pixels: &[u32], width: u32, height: u32, r: cpui::Rect| -> usize {
+            let x0 = (r.x.floor().max(0.0) as u32).min(width);
+            let y0 = (r.y.floor().max(0.0) as u32).min(height);
+            let x1 = (r.x + r.w).ceil().max(0.0).min(width as f32) as u32;
+            let y1 = (r.y + r.h).ceil().max(0.0).min(height as f32) as u32;
+            let mut hits = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = pixels[(y * width + x) as usize];
+                    let red = ((p >> 16) & 0xFF) as i32;
+                    let blue = (p & 0xFF) as i32;
+                    if blue > red + 40 && blue > 150 {
+                        hits += 1;
+                    }
+                }
+            }
+            hits
+        };
+
+    // Baseline: both upper (pinned) and lower (.floatsuite/) blue badges are visibly painted.
+    let snap_before = h.snapshot();
+    assert!(
+        count_blue_accent_pixels(
+            &snap_before.pixels,
+            snap_before.width,
+            snap_before.height,
+            top_proxy_badge
+        ) > 40,
+        "expected upper stream.proxy blue badge pixels before opening context menu"
+    );
+    assert!(
+        count_blue_accent_pixels(
+            &snap_before.pixels,
+            snap_before.width,
+            snap_before.height,
+            bottom_proxy_badge
+        ) > 40,
+        "expected lower stream.proxy blue badge pixels before opening context menu"
+    );
+
+    // 2) Right-click `fw-probe.plugin` near the middle-right so the context menu extends down
+    // directly over `.floatsuite/stream.proxy` (blue `1`), `history.flow` (`4`), and `repeater` (`2`).
+    let probe_items: Vec<cpui::Rect> = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .filter(|el| el.name() == Some("fw-probe.plugin"))
+        .map(|el| el.rect())
+        .collect();
+    assert!(!probe_items.is_empty(), "expected fw-probe.plugin tree item");
+    let probe_rect = probe_items[0];
+    let click_x = (bottom_proxy_badge.x - 40.0).max(probe_rect.x + 24.0);
+    let click_y = probe_rect.y + probe_rect.h * 0.5;
+    h.secondary_click_at((click_x, click_y));
+    h.frame();
+
+    assert!(
+        h.find(Role::MenuItem, "打开插件页面").is_some(),
+        "expected context menu to open on fw-probe.plugin"
+    );
+
+    // Verify the open context menu physically overlaps the lower `stream.proxy: 1` badge rect.
+    let menu_items = h.all(Role::MenuItem);
+    assert!(!menu_items.is_empty(), "expected open context menu items");
+    let mut menu_x0 = f32::INFINITY;
+    let mut menu_y0 = f32::INFINITY;
+    let mut menu_x1 = f32::NEG_INFINITY;
+    let mut menu_y1 = f32::NEG_INFINITY;
+    for item in &menu_items {
+        let r = item.rect();
+        menu_x0 = menu_x0.min(r.x);
+        menu_y0 = menu_y0.min(r.y);
+        menu_x1 = menu_x1.max(r.x + r.w);
+        menu_y1 = menu_y1.max(r.y + r.h);
+    }
+    let bottom_history_badge = history_badges[1];
+    let repeater_badge = repeater_badges[0];
+    for (name, r) in [
+        ("lower stream.proxy: 1", bottom_proxy_badge),
+        ("lower history.flow: 4", bottom_history_badge),
+        ("repeater: 2", repeater_badge),
+    ] {
+        assert!(
+            r.x >= menu_x0
+                && r.x + r.w <= menu_x1
+                && r.y >= menu_y0
+                && r.y + r.h <= menu_y1,
+            "test setup invariant: open context menu ({menu_x0}..{menu_x1}, {menu_y0}..{menu_y1}) must cover {name} ({r:?})"
+        );
+    }
+
+    // 3) Pixel-level z-order check:
+    // - Covered lower `stream.proxy: 1` blue badge MUST have 0 blue pixels bleeding through!
+    // - Uncovered upper `stream.proxy: 1` badge in "置顶" MUST stay visibly painted!
+    let snap_open = h.snapshot();
+    assert_eq!(
+        count_blue_accent_pixels(
+            &snap_open.pixels,
+            snap_open.width,
+            snap_open.height,
+            bottom_proxy_badge
+        ),
+        0,
+        "covered lower stream.proxy badge must render strictly BEHIND the open context menu"
+    );
+    assert!(
+        count_blue_accent_pixels(
+            &snap_open.pixels,
+            snap_open.width,
+            snap_open.height,
+            top_proxy_badge
+        ) > 40,
+        "uncovered upper stream.proxy badge must stay visibly painted while context menu is open"
+    );
+
+    if let Ok(dump_path) = std::env::var("FLOATSUITE_DUMP_SIDEBAR_CTX_PNG") {
+        save_harness_png(&h, std::path::Path::new(&dump_path));
+    }
+}
+
