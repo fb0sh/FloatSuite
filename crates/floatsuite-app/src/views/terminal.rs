@@ -175,7 +175,7 @@ pub fn show_terminal_pane(
         return events;
     }
 
-    let Some(session) = term.session.as_ref() else {
+    if term.session.is_none() {
         ui.column().fill().center().gap(10).children(|ui| {
             ui.text("终端会话未启动").text_sm().muted();
             if ui.button("启动终端").outline().small().clicked() {
@@ -183,31 +183,10 @@ pub fn show_terminal_pane(
             }
         });
         return events;
-    };
-
-    // Skip rebuilding `TerminalSnapshot` when the PTY revision has not advanced.
-    let rev = session.revision();
-    if term.cached_snapshot.is_none() || term.cached_revision != rev {
-        term.cached_snapshot = Some(session.snapshot());
-        term.cached_revision = rev;
-        term.snapshot_builds = term.snapshot_builds.saturating_add(1);
     }
 
-    // Clamp `term.scrollback_offset` against live `scrollback_len` so clearing scrollback
-    // (`\x1b[3J`), resizing, or PTY reset never leaves a stale `"回到底部"` pill stuck.
-    if let Some(snap) = term.cached_snapshot.as_ref() {
-        let clamped = term.scrollback_offset.min(snap.scrollback_len);
-        if clamped != term.scrollback_offset {
-            term.scrollback_offset = clamped;
-            session.set_scrollback_offset(clamped);
-            let new_rev = session.revision();
-            if new_rev != term.cached_revision {
-                term.cached_snapshot = Some(session.snapshot());
-                term.cached_revision = new_rev;
-                term.snapshot_builds = term.snapshot_builds.saturating_add(1);
-            }
-        }
-    }
+    // Reuse `TerminalSnapshot`'s `cells` Vec in-place via `snapshot_into` when PTY revision advances.
+    term.refresh_snapshot();
 
     let t = ui.theme();
     let is_dark = t.is_dark();

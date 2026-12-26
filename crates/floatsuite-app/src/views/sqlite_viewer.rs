@@ -462,7 +462,6 @@ pub fn show_sqlite_viewer(
                                     ui.column()
                                         .w_fill()
                                         .rounded(8)
-                                        .overflow_hidden()
                                         .border(1, t.border)
                                         .children(|ui| {
                                             ui.row()

@@ -279,20 +279,24 @@ pub fn show_toml_editor_with_host(
             .bg(t.background)
             .children(|ui| {
                 ui.icon(header_icon).size(14).text_color(t.muted_foreground);
-                ui.row().min_w(0).overflow_hidden().gap(8).items_center().children(|ui| {
-                    ui.text(title).text_size(12.5).truncate();
-                    if meta.title.is_none()
-                        && let Some(badge) = meta.badge.as_deref()
-                    {
-                        ui.badge(badge).tone(meta.badge_tone.to_cpui());
-                    }
-                    ui.text(header_subtitle).text_size(11.5).muted().truncate();
-                });
-                if file.dirty {
-                    ui.badge("未保存").warning();
-                }
-
-                ui.spacer();
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .overflow_hidden()
+                    .gap(8)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text(title).text_size(12.5).truncate();
+                        if meta.title.is_none()
+                            && let Some(badge) = meta.badge.as_deref()
+                        {
+                            ui.badge(badge).tone(meta.badge_tone.to_cpui());
+                        }
+                        ui.text(header_subtitle).text_size(11.5).muted().truncate();
+                        if file.dirty {
+                            ui.badge("未保存").warning();
+                        }
+                    });
 
                 // Segmented pill aligned with native `ui.segmented` styling while preserving
                 // explicit `Role::Button` aria labels (`TOML 可视化模式` / `TOML 源码模式`).

@@ -615,7 +615,6 @@ fn show_code_card(
     ui.column()
         .w_fill()
         .rounded(8)
-        .overflow_hidden()
         .bg(code_bg)
         .border(1, t.border)
         .children(|ui| {

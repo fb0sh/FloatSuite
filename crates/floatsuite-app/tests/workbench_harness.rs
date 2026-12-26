@@ -1424,7 +1424,8 @@ fn capture_visual_screenshots() {
     h.frame();
     save_harness_png(&h, &out_dir.join("proxy_stream_light.png"));
 
-    h.app.tree_expanded.insert(dir.path().join(".floatsuite/config"));
+    h.app.tree_expanded.insert(h.app.global_dir.root.clone());
+    h.app.tree_expanded.insert(h.app.global_dir.config_dir());
     h.frame();
     h.click(Role::TreeItem, "proxy.toml");
     h.frame();
@@ -1440,8 +1441,9 @@ fn capture_visual_screenshots() {
     h.click(Role::Button, "切换底部终端");
     h.frame();
 
-    // Switch to Dark Theme
+    // Switch to Dark Theme (settle cpui's theme cross-fade animation after prior paint)
     h.click(Role::Button, "切换主题");
+    h.advance(Duration::from_millis(400));
     h.frame();
     assert!(h.ctx.theme().is_dark(), "theme toggle must switch to dark theme");
 

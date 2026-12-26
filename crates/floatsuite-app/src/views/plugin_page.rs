@@ -1732,7 +1732,6 @@ fn render_node(
                 .column()
                 .w_fill()
                 .rounded(8)
-                .overflow_hidden()
                 .bg(code_bg)
                 .border(1, t.border)
                 .children_with_response(|ui| {
@@ -1889,7 +1888,6 @@ fn render_node(
                 .w_fill()
                 .min_w(0)
                 .rounded(8)
-                .overflow_hidden()
                 .bg(t.background)
                 .border(1, t.border)
                 .children(|ui| {
@@ -2500,7 +2498,6 @@ fn render_http_view_node(
         .w_fill()
         .min_w(0)
         .rounded(8)
-        .overflow_hidden()
         .bg(body_bg)
         .border(1, t.border)
         .children_with_response(|ui| {
@@ -2702,7 +2699,6 @@ fn render_plugin_markdown(
                     ui.column()
                         .w_fill()
                         .rounded(8)
-                        .overflow_hidden()
                         .bg(code_bg)
                         .border(1, t.border)
                         .children(|ui| {

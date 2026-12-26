@@ -1102,6 +1102,40 @@ pub struct TerminalTabState {
 }
 
 impl TerminalTabState {
+    /// Refreshes `cached_snapshot` in-place via [`TerminalSession::snapshot_into`] when the PTY
+    /// revision has advanced (reusing the `cells` Vec capacity across PTY bursts), and clamps
+    /// `scrollback_offset` against live `scrollback_len`.
+    pub fn refresh_snapshot(&mut self) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let rev = session.revision();
+        if self.cached_snapshot.is_none() || self.cached_revision != rev {
+            let snap = self
+                .cached_snapshot
+                .get_or_insert_with(TerminalSnapshot::default);
+            session.snapshot_into(snap);
+            self.cached_revision = rev;
+            self.snapshot_builds = self.snapshot_builds.saturating_add(1);
+        }
+
+        // Clamp `scrollback_offset` against live `scrollback_len` so clearing scrollback
+        // (`\x1b[3J`), resizing, or PTY reset never leaves a stale `"回到底部"` pill stuck.
+        if let Some(snap) = self.cached_snapshot.as_mut() {
+            let clamped = self.scrollback_offset.min(snap.scrollback_len);
+            if clamped != self.scrollback_offset {
+                self.scrollback_offset = clamped;
+                session.set_scrollback_offset(clamped);
+                let new_rev = session.revision();
+                if new_rev != self.cached_revision {
+                    session.snapshot_into(snap);
+                    self.cached_revision = new_rev;
+                    self.snapshot_builds = self.snapshot_builds.saturating_add(1);
+                }
+            }
+        }
+    }
+
     /// Returns the clean display label for a terminal tab pill (live OSC title or shell name).
     pub fn display_label(&self) -> &str {
         if let Some(snap) = &self.cached_snapshot {

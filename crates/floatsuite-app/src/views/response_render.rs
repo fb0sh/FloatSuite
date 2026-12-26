@@ -421,16 +421,21 @@ pub fn show_rendered_response(
             .overflow_hidden()
             .bg(t.background)
             .children(|ui| {
-                ui.row().min_w(0).overflow_hidden().children(|ui| {
-                    ui.text(summary_title.as_str()).text_size(11.5).truncate();
-                });
-                if !summary_badge.is_empty() {
-                    ui.text(summary_badge.as_str())
-                        .text_size(11.0)
-                        .muted()
-                        .truncate();
-                }
-                ui.spacer();
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .gap(8)
+                    .items_center()
+                    .overflow_hidden()
+                    .children(|ui| {
+                        ui.text(summary_title.as_str()).text_size(11.5).truncate();
+                        if !summary_badge.is_empty() {
+                            ui.text(summary_badge.as_str())
+                                .text_size(11.0)
+                                .muted()
+                                .truncate();
+                        }
+                    });
                 if is_html {
                     let mut allow_ext = cfg.allow_external;
                     crate::views::with_toolbar_controls(ui, |ui| {
@@ -816,7 +821,6 @@ fn render_html_block(
             ui.column()
                 .w_fill()
                 .rounded(7)
-                .overflow_hidden()
                 .border(1.0, t.border)
                 .children(|ui| {
                     if !headers.is_empty() {
@@ -825,6 +829,7 @@ fn render_html_block(
                             .px(10)
                             .py(6)
                             .gap(8)
+                            .rounded_t(6)
                             .bg(card_bg)
                             .children(|ui| {
                                 for c in 0..col_count {
