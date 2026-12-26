@@ -144,6 +144,16 @@ pub(crate) fn with_toolbar_controls<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'
     ui.with_theme(bar_theme, f)
 }
 
+/// Computes `(current_px, min_pane_px, max_first_px)` for a proportional horizontal two-pane
+/// `ui.resizable`, keeping both panes balanced when the AI sidebar toggles or the window narrows.
+pub(crate) fn responsive_split_bounds(avail_w: f32, ratio: f32) -> (f32, f32, f32) {
+    let w = avail_w.max(1.0);
+    let min_pane = (w * 0.28).clamp(150.0, 240.0).min((w * 0.45).max(1.0));
+    let max_first = (w - min_pane).max(min_pane);
+    let current = (w * ratio).clamp(min_pane, max_first);
+    (current, min_pane, max_first)
+}
+
 /// Renders a quiet Winc-style centered empty state (`13pt` muted slate instead of loud `17pt` black).
 pub(crate) fn show_quiet_empty(ui: &mut Ui<'_>, icon: IconName, message: impl std::fmt::Display) {
     let t = ui.theme();

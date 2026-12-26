@@ -18,7 +18,10 @@ use crate::state::{
 use crate::views::file_editor::show_http_pane_canvas;
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::response_render::{RenderViewAction, RenderViewConfig, show_rendered_response};
-use crate::views::{show_quiet_empty, status_tone, with_chrome_icons, with_toolbar_controls};
+use crate::views::{
+    responsive_split_bounds, show_quiet_empty, status_tone, with_chrome_icons,
+    with_toolbar_controls,
+};
 
 enum QueueRowAction {
     Select(u64),
@@ -367,12 +370,13 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
                 ui.spacer();
 
+                let compact_bar = !queue_empty && ui.available_width() < 860.0;
                 let addr_input = ui
                     .text_input(&mut app.proxy.listen_addr_input)
                     .placeholder("127.0.0.1:8080")
                     .mono()
                     .small()
-                    .w(122)
+                    .w(if compact_bar { 96 } else { 122 })
                     .aria_label("监听地址")
                     .response();
                 if (addr_input.submitted() || addr_input.lost_focus())
@@ -397,15 +401,19 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 } else {
                     "代理设置".to_owned()
                 };
-                if ui
+                let settings_btn = ui
                     .button(settings_btn_label)
                     .icon(IconName::Settings)
                     .small()
                     .ghost()
                     .aria_label("打开代理设置 proxy.toml")
-                    .tooltip("打开 ~/.floatsuite/config/proxy.toml 配置上游代理、拦截过滤与 Match & Replace")
-                    .clicked()
-                {
+                    .tooltip("打开 ~/.floatsuite/config/proxy.toml 配置上游代理、拦截过滤与 Match & Replace");
+                let settings_clicked = if compact_bar {
+                    settings_btn.icon_only().clicked()
+                } else {
+                    settings_btn.clicked()
+                };
+                if settings_clicked {
                     open_proxy_settings = true;
                 }
 
@@ -1821,8 +1829,12 @@ fn show_intercept_request_pane(
     let base_url = app.proxy.response_base_url();
 
     if is_response {
-        // Dual-pane layout matching Repeater (`Request` read-only left | editable `Response` right)
-        let mut split_w = app.proxy.resp_split_size;
+        // Proportional 50/50 dual-pane layout matching Repeater (`Request` left | `Response` right),
+        // smoothly rebalancing when the AI sidebar toggles or the window narrows.
+        let avail_w = ui.available_width();
+        let (mut split_w, min_pane, max_first) =
+            responsive_split_bounds(avail_w, app.proxy.resp_split_ratio);
+        let before_w = split_w;
         let mut assoc_view_changed = false;
         let mut resp_view_changed = false;
         let mut webview_slot = None;
@@ -1830,11 +1842,12 @@ fn show_intercept_request_pane(
         let proxy = &mut app.proxy;
 
         ui.resizable(&mut split_w)
-            .min(220)
-            .max(960)
-            .min_rest(220)
+            .min(min_pane)
+            .max(max_first)
+            .min_rest(min_pane)
             .first(|ui| {
                 ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                    let req_w = ui.available_width();
                     ui.row()
                         .w_fill()
                         .min_w(0)
@@ -1846,7 +1859,9 @@ fn show_intercept_request_pane(
                         .bg(pane_hdr_bg)
                         .children(|ui| {
                             ui.text("Request").text_size(12.0);
-                            ui.text("只读").text_size(11.0).muted();
+                            if req_w >= 260.0 {
+                                ui.text("只读").text_size(11.0).muted();
+                            }
                             ui.spacer();
                             if ui
                                 .segmented(&mut proxy.assoc_req_view)
@@ -1883,6 +1898,7 @@ fn show_intercept_request_pane(
             })
             .second(|ui| {
                 ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                    let resp_w = ui.available_width();
                     ui.row()
                         .w_fill()
                         .min_w(0)
@@ -1898,23 +1914,27 @@ fn show_intercept_request_pane(
                             if code > 0 {
                                 ui.badge(format_args!("{code}")).tone(status_tone(code));
                             }
-                            ui.text(format_wire_bytes(selected.original_wire.len()))
-                                .text_size(11.0)
-                                .muted()
-                                .tabular_nums(true);
-                            if was_chunked {
+                            if resp_w >= 440.0 {
+                                ui.text(format_wire_bytes(selected.original_wire.len()))
+                                    .text_size(11.0)
+                                    .muted()
+                                    .tabular_nums(true);
+                            }
+                            if was_chunked && resp_w >= 500.0 {
                                 ui.badge("chunked").tone(Tone::Neutral);
                             }
-                            if body_decompressed {
+                            if body_decompressed && resp_w >= 430.0 {
                                 ui.badge("已解压").tone(Tone::Accent);
                             }
-                            if proxy.editor_dirty {
+                            if proxy.editor_dirty && resp_w >= 390.0 {
                                 ui.badge("已修改").warning();
                             }
                             ui.spacer();
                             with_toolbar_controls(ui, |ui| {
-                                ui.checkbox(&mut proxy.auto_content_length, "Auto CL")
-                                    .aria_label("Proxy Auto Content-Length");
+                                let cl_label = if resp_w < 365.0 { "CL" } else { "Auto CL" };
+                                ui.checkbox(&mut proxy.auto_content_length, cl_label)
+                                    .aria_label("Proxy Auto Content-Length")
+                                    .tooltip("自动重算 Content-Length");
                             });
                             if ui
                                 .segmented(&mut proxy.response_view)
@@ -2006,7 +2026,9 @@ fn show_intercept_request_pane(
                 });
             });
 
-        proxy.resp_split_size = split_w;
+        if (split_w - before_w).abs() > 0.5 && avail_w > 1.0 {
+            proxy.resp_split_ratio = (split_w / avail_w).clamp(0.25, 0.75);
+        }
         if assoc_view_changed {
             proxy.sync_assoc_req_display();
         }

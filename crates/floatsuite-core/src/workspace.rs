@@ -1,6 +1,7 @@
 //! Folder-based workspace manager, config persistence, tree scanning, and `.http` creation.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
@@ -271,6 +272,7 @@ const REPEATER_DIR: &str = "repeater";
 const PLUGINS_DIR: &str = "plugins";
 const RECENT_FILENAME: &str = "recent.json";
 const TRUSTED_WORKSPACES_FILENAME: &str = "trusted-workspaces.json";
+const SIDEBAR_PINS_FILENAME: &str = "sidebar-pins.json";
 const MAX_RECENT_WORKSPACES: usize = 20;
 const MAX_SLUG_LEN: usize = 64;
 const SKIPPED_DIRS: &[&str] = &[".git", ".floatsuite", "target", "node_modules"];
@@ -999,6 +1001,15 @@ pub struct RecentWorkspaces {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedWorkspaces {
     pub paths: Vec<PathBuf>,
+}
+
+/// Persisted per-workspace pinned sidebar entries stored in `<config_dir>/sidebar-pins.json`.
+///
+/// Workspaces without an explicit saved list default to pinning `.floatsuite/history.flow`,
+/// `.floatsuite/stream.proxy`, and `.floatsuite/data.db`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarPins {
+    pub workspaces: BTreeMap<String, Vec<PathBuf>>,
 }
 
 /// Errors produced by workspace filesystem and config operations.
@@ -2232,6 +2243,84 @@ impl TrustedWorkspaces {
     }
 }
 
+impl SidebarPins {
+    /// Returns the default pinned entries for a workspace (`history.flow`, `stream.proxy`, `data.db`).
+    pub fn default_paths_for(ws: &Workspace) -> Vec<PathBuf> {
+        vec![
+            ws.history_db_path(),
+            ws.stream_proxy_path(),
+            ws.data_db_path(),
+        ]
+    }
+
+    /// Loads `<config_dir>/sidebar-pins.json`, returning empty on missing or unreadable file.
+    pub fn load(config_dir: &Path) -> Self {
+        let path = config_dir.join(SIDEBAR_PINS_FILENAME);
+        let Ok(content) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&content).unwrap_or_default()
+    }
+
+    fn workspace_key(ws_root: &Path) -> String {
+        TrustedWorkspaces::normalize_path(ws_root)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Loads the ordered list of existing pinned paths for `ws`, falling back to
+    /// [`Self::default_paths_for`] when this workspace has never customized its pins.
+    pub fn load_for_workspace(config_dir: &Path, ws: &Workspace) -> Vec<PathBuf> {
+        let pins = Self::load(config_dir);
+        let key = Self::workspace_key(&ws.root);
+        let Some(stored) = pins.workspaces.get(&key) else {
+            return Self::default_paths_for(ws);
+        };
+        let builtins = Self::default_paths_for(ws);
+        let mut resolved = Vec::with_capacity(stored.len());
+        for entry in stored {
+            let full = if entry.is_absolute() {
+                entry.clone()
+            } else {
+                ws.root.join(entry)
+            };
+            let valid = full.exists()
+                || is_path_symlink(&full)
+                || builtins.iter().any(|b| b == &full);
+            if valid && !resolved.contains(&full) {
+                resolved.push(full);
+            }
+        }
+        resolved
+    }
+
+    /// Persists the ordered pinned paths for `ws` into `<config_dir>/sidebar-pins.json`.
+    pub fn save_for_workspace(
+        config_dir: &Path,
+        ws: &Workspace,
+        paths: &[PathBuf],
+    ) -> Result<(), WorkspaceError> {
+        fs::create_dir_all(config_dir)?;
+        let mut pins = Self::load(config_dir);
+        let key = Self::workspace_key(&ws.root);
+        let encoded: Vec<PathBuf> = paths
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&ws.root)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|_| p.clone())
+            })
+            .collect();
+        pins.workspaces.insert(key, encoded);
+        let serialized = serde_json::to_string_pretty(&pins)?;
+        atomic_write(
+            &config_dir.join(SIDEBAR_PINS_FILENAME),
+            serialized.as_bytes(),
+        )?;
+        Ok(())
+    }
+}
+
 /// Returns `true` if `path` is a symlink (or NTFS directory junction / reparse point on Windows).
 pub fn is_path_symlink(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
@@ -3050,5 +3139,29 @@ mod tests {
         assert!(ws.unlink_global_plugin("shiro-detect.plugin").expect("unlink"));
         assert!(fs::symlink_metadata(&relinked).is_err());
         assert!(global_entry.is_file());
+    }
+
+    #[test]
+    fn sidebar_pins_default_to_history_stream_and_data_db_and_persist_edits() {
+        let cfg = tempfile::tempdir().expect("cfg");
+        let ws_tmp = tempfile::tempdir().expect("ws");
+        let ws = Workspace::open(ws_tmp.path().to_path_buf()).expect("open ws");
+        let custom = ws.root.join("notes.md");
+        fs::write(&custom, "# notes").expect("write notes");
+
+        let defaults = SidebarPins::load_for_workspace(cfg.path(), &ws);
+        assert_eq!(
+            defaults,
+            vec![
+                ws.history_db_path(),
+                ws.stream_proxy_path(),
+                ws.data_db_path()
+            ]
+        );
+
+        let updated = vec![ws.history_db_path(), custom.clone()];
+        SidebarPins::save_for_workspace(cfg.path(), &ws, &updated).expect("save pins");
+        let reloaded = SidebarPins::load_for_workspace(cfg.path(), &ws);
+        assert_eq!(reloaded, updated);
     }
 }

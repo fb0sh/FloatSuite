@@ -27,8 +27,8 @@ use floatsuite_core::sqlite_viewer::{
 };
 use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistorySummary};
 use floatsuite_core::workspace::{
-    FileTreeNode, GlobalConfigDir, RecentWorkspaces, TrustedWorkspaces, Workspace, WorkspaceConfig,
-    is_path_symlink, remove_symlink_only,
+    FileTreeNode, GlobalConfigDir, RecentWorkspaces, SidebarPins, TrustedWorkspaces, Workspace,
+    WorkspaceConfig, is_path_symlink, remove_symlink_only,
 };
 use floatsuite_plugin::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionRequestData,
@@ -490,7 +490,7 @@ pub struct RepeaterTabState {
     pub view_mode: PayloadViewMode,
     pub history: Vec<RepeaterHistoryItem>,
     pub history_index: Option<usize>,
-    pub split_size: f32,
+    pub split_ratio: f32,
     pub error: Option<String>,
     pub error_is_send: bool,
     pub parse_failed: bool,
@@ -546,7 +546,7 @@ impl RepeaterTabState {
             view_mode: PayloadViewMode::Pretty,
             history: Vec::new(),
             history_index: None,
-            split_size: 460.0,
+            split_ratio: 0.5,
             error: None,
             error_is_send: false,
             parse_failed: false,
@@ -595,7 +595,7 @@ impl RepeaterTabState {
             view_mode: PayloadViewMode::Pretty,
             history: Vec::new(),
             history_index: None,
-            split_size: 460.0,
+            split_ratio: 0.5,
             error: Some(error_msg),
             error_is_send: false,
             parse_failed: true,
@@ -980,7 +980,7 @@ pub struct ProxyState {
     pub request_view: ProxyRequestViewMode,
     pub response_view: PayloadViewMode,
     pub assoc_req_view: PayloadViewMode,
-    pub resp_split_size: f32,
+    pub resp_split_ratio: f32,
     pub editor_req_id: Option<u64>,
     pub editor_target_display: String,
     pub editor_target_scheme: String,
@@ -1227,7 +1227,7 @@ impl Default for ProxyState {
             request_view: ProxyRequestViewMode::Raw,
             response_view: PayloadViewMode::Raw,
             assoc_req_view: PayloadViewMode::Raw,
-            resp_split_size: 460.0,
+            resp_split_ratio: 0.5,
             editor_req_id: None,
             editor_target_display: String::new(),
             editor_target_scheme: String::new(),
@@ -1293,6 +1293,11 @@ pub struct HistoryState {
     pub req_inspector_notice: Option<String>,
     pub resp_inspector_text: String,
     pub resp_inspector_notice: Option<String>,
+    pub req_canvas: FileTabState,
+    pub resp_canvas: FileTabState,
+    pub resp_rendered: Option<crate::views::response_render::RenderedResponse>,
+    cached_render_id: Option<i64>,
+    pub inspector_split_ratio: f32,
     req_preview_cache: HashMap<(i64, PayloadViewMode), (String, Option<String>)>,
     resp_preview_cache: HashMap<(i64, PayloadViewMode), (String, Option<String>)>,
     cached_req_key: Option<(i64, PayloadViewMode)>,
@@ -1313,6 +1318,8 @@ impl HistoryState {
         self.resp_preview_cache.clear();
         self.cached_req_key = None;
         self.cached_resp_key = None;
+        self.resp_rendered = None;
+        self.cached_render_id = None;
     }
 
     /// Invalidates cached previews for a single deleted row.
@@ -1324,6 +1331,10 @@ impl HistoryState {
         }
         if self.cached_resp_key.is_some_and(|(row_id, _)| row_id == id) {
             self.cached_resp_key = None;
+        }
+        if self.cached_render_id == Some(id) {
+            self.resp_rendered = None;
+            self.cached_render_id = None;
         }
     }
 }
@@ -1346,6 +1357,11 @@ impl Default for HistoryState {
             req_inspector_notice: None,
             resp_inspector_text: String::new(),
             resp_inspector_notice: None,
+            req_canvas: FileTabState::new(PathBuf::from("history-req.http"), String::new(), None, false),
+            resp_canvas: FileTabState::new(PathBuf::from("history-resp.http"), String::new(), None, false),
+            resp_rendered: None,
+            cached_render_id: None,
+            inspector_split_ratio: 0.5,
             req_preview_cache: HashMap::new(),
             resp_preview_cache: HashMap::new(),
             cached_req_key: None,
@@ -1914,6 +1930,13 @@ fn format_local_hms_now() -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+/// In-memory metadata for a pinned sidebar entry (populated off `App::ui`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedTreeItem {
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
 /// Root `cpui::App` hosting the Winc-style FloatSuite workbench.
 pub struct FloatSuiteApp {
     pub workspace: Option<Workspace>,
@@ -1931,6 +1954,7 @@ pub struct FloatSuiteApp {
     pub tree_selected: Option<PathBuf>,
     pub tree_selection: BTreeSet<PathBuf>,
     pub tree_expanded: BTreeSet<PathBuf>,
+    pub tree_pinned: Vec<PinnedTreeItem>,
     pub file_clipboard: Option<FileClipboard>,
     pub sidebar_modal: Option<SidebarModal>,
     pub sidebar_modal_input: String,
@@ -2123,6 +2147,7 @@ impl FloatSuiteApp {
             tree_selected: None,
             tree_selection: BTreeSet::new(),
             tree_expanded: initial_expanded,
+            tree_pinned: Vec::new(),
             file_clipboard: None,
             sidebar_modal: None,
             sidebar_modal_input: String::new(),
@@ -2283,6 +2308,15 @@ impl FloatSuiteApp {
             self.plugins.logs.clear();
         }
 
+        let loaded_pins: Vec<PinnedTreeItem> =
+            SidebarPins::load_for_workspace(self.backend.config_dir(), &ws)
+                .into_iter()
+                .map(|path| {
+                    let is_dir = path.is_dir();
+                    PinnedTreeItem { path, is_dir }
+                })
+                .collect();
+
         self.workspace = Some(ws);
         if let Ok(g_tree) = self.global_dir.scan_tree() {
             self.global_tree = g_tree;
@@ -2293,6 +2327,7 @@ impl FloatSuiteApp {
         self.tree_selected = None;
         self.tree_selection.clear();
         self.tree_expanded = expanded;
+        self.tree_pinned = loaded_pins;
         self.file_clipboard = None;
         self.sidebar_modal = None;
         self.sidebar_modal_input.clear();
@@ -2456,6 +2491,73 @@ impl FloatSuiteApp {
             }
         }
         self.refresh_stream_proxy_template();
+        self.refresh_sidebar_pins_meta();
+    }
+
+    /// Returns `true` if `path` is currently pinned at the top of the sidebar tree.
+    pub fn is_sidebar_pinned(&self, path: &Path) -> bool {
+        self.tree_pinned.iter().any(|item| item.path == path)
+    }
+
+    /// Toggles sidebar pinning for `path` and persists the workspace's pinned list.
+    pub fn toggle_sidebar_pin(&mut self, path: PathBuf) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        if let Some(pos) = self.tree_pinned.iter().position(|item| item.path == path) {
+            self.tree_pinned.remove(pos);
+            self.persist_sidebar_pins();
+            self.status_message = Some(format!("已取消置顶: {name}"));
+        } else {
+            let is_dir = path.is_dir();
+            self.tree_pinned.push(PinnedTreeItem { path, is_dir });
+            self.persist_sidebar_pins();
+            self.status_message = Some(format!("已置顶: {name}"));
+        }
+    }
+
+    /// Reveals and expands a pinned directory inside the sidebar file tree.
+    pub fn reveal_pinned_dir(&mut self, dir: PathBuf) {
+        let mut cur = Some(dir.as_path());
+        while let Some(p) = cur {
+            self.tree_expanded.insert(p.to_path_buf());
+            if self.workspace.as_ref().is_some_and(|ws| p == ws.root)
+                || p == self.global_dir.root
+            {
+                break;
+            }
+            cur = p.parent();
+        }
+        self.set_single_tree_selection(dir);
+    }
+
+    fn persist_sidebar_pins(&self) {
+        if let Some(ws) = &self.workspace {
+            let paths: Vec<PathBuf> = self.tree_pinned.iter().map(|i| i.path.clone()).collect();
+            let _ = SidebarPins::save_for_workspace(self.backend.config_dir(), ws, &paths);
+        }
+    }
+
+    fn refresh_sidebar_pins_meta(&mut self) {
+        let builtins: Vec<PathBuf> = self
+            .workspace
+            .as_ref()
+            .map(SidebarPins::default_paths_for)
+            .unwrap_or_default();
+        let before = self.tree_pinned.len();
+        self.tree_pinned.retain_mut(|item| {
+            let exists = item.path.exists()
+                || is_path_symlink(&item.path)
+                || builtins.iter().any(|b| b == &item.path);
+            if exists {
+                item.is_dir = item.path.is_dir();
+            }
+            exists
+        });
+        if self.tree_pinned.len() != before {
+            self.persist_sidebar_pins();
+        }
     }
 
     /// Reloads the raw `.floatsuite/stream.proxy` template from disk for the idle Proxy view.
@@ -3066,6 +3168,17 @@ impl FloatSuiteApp {
                 None
             }
         };
+
+        let mut pins_changed = false;
+        for item in &mut self.tree_pinned {
+            if let Some(next) = remap(&item.path) {
+                item.path = next;
+                pins_changed = true;
+            }
+        }
+        if pins_changed {
+            self.persist_sidebar_pins();
+        }
 
         let mut updated_titles: HashMap<TabKind, String> = HashMap::new();
         for (&id, file) in &mut self.files {
@@ -8034,6 +8147,8 @@ impl FloatSuiteApp {
             self.history.resp_inspector_notice = None;
             self.history.cached_req_key = None;
             self.history.cached_resp_key = None;
+            self.history.resp_rendered = None;
+            self.history.cached_render_id = None;
             return;
         };
 
@@ -8066,12 +8181,8 @@ impl FloatSuiteApp {
             self.history.cached_req_key = Some(req_key);
         }
 
-        let resp_key = (detail_id, self.history.resp_view);
-        if self.history.cached_resp_key != Some(resp_key) {
-            if let Some((text, notice)) = self.history.resp_preview_cache.get(&resp_key) {
-                self.history.resp_inspector_text = text.clone();
-                self.history.resp_inspector_notice = notice.clone();
-            } else {
+        if self.history.resp_view == PayloadViewMode::Render {
+            if self.history.cached_render_id != Some(detail_id) {
                 let resp_ct = if detail.summary.mime_type.is_empty() {
                     extract_header_value_from_raw(&detail.response_raw, "content-type")
                 } else {
@@ -8080,25 +8191,64 @@ impl FloatSuiteApp {
                 let resp_ce = detail.response_content_encoding.clone().or_else(|| {
                     extract_header_value_from_raw(&detail.response_raw, "content-encoding")
                 });
-                let (resp_text, resp_notice) = format_http_message_preview(
-                    &detail.response_raw,
-                    resp_ct.as_deref(),
-                    resp_ce.as_deref(),
-                    self.history.resp_view,
+                let body = floatsuite_core::http_wire::split_head_and_body(&detail.response_raw)
+                    .map(|(_, b)| b)
+                    .unwrap_or(&[]);
+                self.history.resp_rendered = Some(
+                    crate::views::response_render::build_rendered_response_from_parts(
+                        body,
+                        resp_ct.as_deref(),
+                        resp_ce.as_deref(),
+                    ),
                 );
-                self.history.preview_format_count =
-                    self.history.preview_format_count.saturating_add(1);
-                if self.history.resp_preview_cache.len() >= MAX_PREVIEW_CACHE_ENTRIES {
-                    self.history.resp_preview_cache.clear();
-                }
-                self.history
-                    .resp_preview_cache
-                    .insert(resp_key, (resp_text.clone(), resp_notice.clone()));
-                self.history.resp_inspector_text = resp_text;
-                self.history.resp_inspector_notice = resp_notice;
+                self.history.cached_render_id = Some(detail_id);
             }
-            self.history.cached_resp_key = Some(resp_key);
+        } else {
+            let resp_key = (detail_id, self.history.resp_view);
+            if self.history.cached_resp_key != Some(resp_key) {
+                if let Some((text, notice)) = self.history.resp_preview_cache.get(&resp_key) {
+                    self.history.resp_inspector_text = text.clone();
+                    self.history.resp_inspector_notice = notice.clone();
+                } else {
+                    let resp_ct = if detail.summary.mime_type.is_empty() {
+                        extract_header_value_from_raw(&detail.response_raw, "content-type")
+                    } else {
+                        Some(detail.summary.mime_type.clone())
+                    };
+                    let resp_ce = detail.response_content_encoding.clone().or_else(|| {
+                        extract_header_value_from_raw(&detail.response_raw, "content-encoding")
+                    });
+                    let (resp_text, resp_notice) = format_http_message_preview(
+                        &detail.response_raw,
+                        resp_ct.as_deref(),
+                        resp_ce.as_deref(),
+                        self.history.resp_view,
+                    );
+                    self.history.preview_format_count =
+                        self.history.preview_format_count.saturating_add(1);
+                    if self.history.resp_preview_cache.len() >= MAX_PREVIEW_CACHE_ENTRIES {
+                        self.history.resp_preview_cache.clear();
+                    }
+                    self.history
+                        .resp_preview_cache
+                        .insert(resp_key, (resp_text.clone(), resp_notice.clone()));
+                    self.history.resp_inspector_text = resp_text;
+                    self.history.resp_inspector_notice = resp_notice;
+                }
+                self.history.cached_resp_key = Some(resp_key);
+            }
         }
+    }
+
+    /// Opens the currently selected History item's URL in the OS default browser.
+    pub fn open_history_response_in_browser(&mut self) {
+        let url = self.history.selected_url_display.trim().to_owned();
+        if url.is_empty() {
+            self.status_message = Some("当前记录缺少有效的目标 URL".to_owned());
+            return;
+        }
+        let launch_os_browser = self.temp_config_dir.is_none();
+        self.backend.open_url_in_browser(url, launch_os_browser);
     }
 
     /// Creates a new `.http` file in `<workspace>/repeater/` from a History row and focuses it.
@@ -8303,70 +8453,28 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Opens the active Repeater response body in the OS default browser via a background temp
-    /// preview file (never blocks the UI thread).
+    /// Opens the active Repeater request URL in the OS default browser on a background thread.
     pub fn open_repeater_response_in_browser(&mut self, rep_id: u64) {
-        let Some(rep) = self.repeaters.get(&rep_id) else {
-            return;
-        };
-        let Some(resp) = rep
-            .history_index
-            .and_then(|idx| rep.history.get(idx))
-            .and_then(|item| item.raw_response.as_ref())
+        let Some(url) = self
+            .repeaters
+            .get(&rep_id)
+            .and_then(RepeaterTabState::active_base_url)
         else {
-            self.status_message = Some("当前暂无可预览的响应内容".to_owned());
+            self.status_message = Some("当前请求缺少有效的目标 URL".to_owned());
             return;
         };
-        let decompressed = if resp.content_encoding.is_some() {
-            decompress_body_prefix(&resp.body, resp.content_encoding.as_deref(), 16 * 1024 * 1024)
-        } else {
-            None
-        };
-        let bytes = decompressed.unwrap_or_else(|| resp.body.clone());
-        let ext = crate::views::response_render::preview_file_extension(resp, &bytes);
         let launch_os_browser = self.temp_config_dir.is_none();
-        self.backend
-            .open_preview_in_browser(bytes, ext, launch_os_browser);
+        self.backend.open_url_in_browser(url, launch_os_browser);
     }
 
-    /// Opens the currently selected intercepted Proxy Response body in the OS default browser.
+    /// Opens the currently selected intercepted Proxy item's URL in the OS default browser.
     pub fn open_proxy_response_in_browser(&mut self) {
-        let Some(selected) = self.proxy.selected_request().cloned() else {
+        let Some(url) = self.proxy.response_base_url() else {
+            self.status_message = Some("当前拦截项缺少有效的目标 URL".to_owned());
             return;
         };
-        if selected.direction != floatsuite_proxy::InterceptDirection::Response {
-            return;
-        }
-        let inline_editable = self.proxy.is_inline_editable();
-        let (head_str, raw_body): (String, Vec<u8>) = if inline_editable {
-            let (h, b) = split_head_and_body_str(&self.proxy.editor_unified);
-            (h, b.into_bytes())
-        } else {
-            let b = match &self.proxy.editor_body {
-                RequestBody::Utf8(s) => s.as_bytes().to_vec(),
-                RequestBody::RawBytes(raw) => raw.clone(),
-            };
-            (self.proxy.editor_head.clone(), b)
-        };
-        let ct = extract_header_value_ci(&head_str, "content-type");
-        let ce = if selected.body_decompressed {
-            None
-        } else {
-            extract_header_value_ci(&head_str, "content-encoding")
-        };
-        let decompressed = if ce.is_some() {
-            decompress_body_prefix(&raw_body, ce.as_deref(), 16 * 1024 * 1024)
-        } else {
-            None
-        };
-        let bytes = decompressed.unwrap_or(raw_body);
-        let ext = crate::views::response_render::preview_file_extension_from_parts(
-            ct.as_deref(),
-            &bytes,
-        );
         let launch_os_browser = self.temp_config_dir.is_none();
-        self.backend
-            .open_preview_in_browser(bytes, ext, launch_os_browser);
+        self.backend.open_url_in_browser(url, launch_os_browser);
     }
 
     /// Cancels an in-flight request for Repeater tab `rep_id`.
@@ -8628,13 +8736,8 @@ impl FloatSuiteApp {
                     }
                 }
                 BackendEvent::BrowserPreviewOpened(result) => match result {
-                    Ok(path) => {
-                        self.status_message = Some(format!(
-                            "已在系统浏览器打开预览 ({})",
-                            path.file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string())
-                        ));
+                    Ok(url) => {
+                        self.status_message = Some(format!("已在系统浏览器打开: {url}"));
                     }
                     Err(err) => {
                         self.status_message = Some(err);

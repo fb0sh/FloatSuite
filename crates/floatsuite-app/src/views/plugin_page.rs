@@ -1151,11 +1151,18 @@ fn render_node(
                 .unwrap_or_else(|| format!("split_{path_hash}"));
             let default_size = size.unwrap_or(280.0);
             let min_v = min.unwrap_or(100.0).max(60.0);
-            let max_v = max.unwrap_or(900.0).max(min_v + 40.0);
-            let mut cur = *page_state
+            let mut max_v = max.unwrap_or(900.0).max(min_v + 40.0);
+            if matches!(direction, PluginUiSplitDirection::Horizontal) {
+                let avail_w = ui.available_width();
+                if avail_w > 160.0 {
+                    max_v = max_v.min((avail_w - 120.0).max(min_v));
+                }
+            }
+            let mut cur = page_state
                 .split_sizes
                 .entry(split_key.clone())
-                .or_insert_with(|| default_size.clamp(min_v, max_v));
+                .or_insert_with(|| default_size.clamp(min_v, max_v))
+                .clamp(min_v, max_v);
             let res = ui.resizable(&mut cur);
             let res = match direction {
                 PluginUiSplitDirection::Vertical => res.vertical(),

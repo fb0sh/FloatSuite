@@ -7528,14 +7528,75 @@ fn repeater_render_mode_displays_html_and_opens_system_browser_preview() {
     );
     assert!(h.find(Role::Button, "在系统浏览器中打开").is_some());
 
-    // Clicking "浏览器打开" writes the preview file asynchronously on the background pool.
+    // Clicking "浏览器打开" opens the target request URL asynchronously on the background pool.
+    let expected_url = format!("http://127.0.0.1:{mock_port}/");
     h.click(Role::Button, "在系统浏览器中打开");
     pump_until(&mut h, Duration::from_secs(3), |h| {
         h.app
             .status_message
             .as_deref()
-            .is_some_and(|m| m.contains("已在系统浏览器打开预览") && m.contains(".html"))
+            .is_some_and(|m| m.contains("已在系统浏览器打开:") && m.contains(&expected_url))
     });
+}
+
+#[test]
+fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_panel() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let custom_file = dir.path().join("notes.md");
+    fs::write(&custom_file, "# Target Notes\n").expect("write notes.md");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+
+    // 1) Default sidebar pins: history.flow, stream.proxy, data.db
+    assert!(h.find(Role::Button, "置顶项 history.flow").is_some());
+    assert!(h.find(Role::Button, "置顶项 stream.proxy").is_some());
+    assert!(h.find(Role::Button, "置顶项 data.db").is_some());
+
+    // Clicking pinned stream.proxy opens the Proxy tab directly.
+    h.click(Role::Button, "置顶项 stream.proxy");
+    h.frame();
+    assert!(
+        h.app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| t.kind == TabKind::Proxy)
+    );
+
+    // 2) Right-click project file `notes.md` -> "置顶" pins it; right-click pinned row -> "取消置顶" removes it.
+    h.secondary_click(Role::TreeItem, "notes.md");
+    h.frame();
+    h.click(Role::MenuItem, "置顶");
+    h.frame();
+    assert!(h.find(Role::Button, "置顶项 notes.md").is_some());
+
+    h.secondary_click(Role::Button, "置顶项 notes.md");
+    h.frame();
+    h.click(Role::MenuItem, "取消置顶");
+    h.frame();
+    assert!(h.find(Role::Button, "置顶项 notes.md").is_none());
+
+    // 3) With the right AI sidebar open on a 1280px window, Repeater's Request|Response split
+    //    rebalances proportionally so Response's `Render` button stays fully visible inside the pane.
+    h.app.new_repeater_tab();
+    h.app.ai_panel_visible = true;
+    h.advance(Duration::from_millis(350));
+    h.frame();
+    let render_btn = h
+        .find(Role::RadioButton, "Render")
+        .expect("Repeater Render radio button");
+    let ai_input = h
+        .find(Role::MultilineTextInput, "AI 输入框")
+        .expect("AI panel input");
+    assert!(
+        render_btn.rect().x + render_btn.rect().w <= ai_input.rect().x,
+        "Repeater Render button ({:?}) must stay completely left of AI panel ({:?})",
+        render_btn.rect(),
+        ai_input.rect()
+    );
 }
 
 

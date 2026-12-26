@@ -8,7 +8,10 @@ use crate::state::{FloatSuiteApp, PayloadViewMode};
 use crate::views::file_editor::show_http_pane_canvas;
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::response_render::{RenderViewAction, RenderViewConfig, show_rendered_response};
-use crate::views::{show_quiet_empty, status_tone, with_chrome_icons, with_toolbar_controls};
+use crate::views::{
+    responsive_split_bounds, show_quiet_empty, status_tone, with_chrome_icons,
+    with_toolbar_controls,
+};
 
 const SCHEME_OPTIONS: [(&str, &str); 2] = [("https", "https"), ("http", "http")];
 
@@ -126,12 +129,13 @@ pub fn show_repeater_view(
                         target_edited = true;
                     }
 
+                    let host_w = if ui.available_width() < 620.0 { 128 } else { 176 };
                     if ui
                         .text_input(&mut rep.host)
                         .placeholder("api.example.com")
                         .mono()
                         .small()
-                        .w(176)
+                        .w(host_w)
                         .aria_label("目标 Host")
                         .changed()
                     {
@@ -271,12 +275,14 @@ pub fn show_repeater_view(
             });
         }
 
-        // Resizable 50/50 split: symmetrical flush Request editor (left) | Response viewer (right)
-        let mut split_w = rep.split_size;
+        // Proportional 50/50 split: symmetrical flush Request editor (left) | Response viewer (right)
+        let avail_w = ui.available_width();
+        let (mut split_w, min_pane, max_first) = responsive_split_bounds(avail_w, rep.split_ratio);
+        let before_w = split_w;
         ui.resizable(&mut split_w)
-            .min(220)
-            .max(960)
-            .min_rest(220)
+            .min(min_pane)
+            .max(max_first)
+            .min_rest(min_pane)
             .first(|ui| {
                 ui.column().fill().min_w(0).bg(t.background).children(|ui| {
                     ui.row()
@@ -381,6 +387,7 @@ pub fn show_repeater_view(
             })
             .second(|ui| {
                 ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                    let resp_w = ui.available_width();
                     ui.row()
                         .w_fill()
                         .min_w(0)
@@ -397,13 +404,15 @@ pub fn show_repeater_view(
                             {
                                 ui.badge(format_args!("{status_code}"))
                                     .tone(status_tone(status_code));
-                                ui.text(format_args!(
-                                    "{duration_ms}ms · {}",
-                                    format_response_bytes(response_len)
-                                ))
-                                .text_size(11.0)
-                                .muted()
-                                .tabular_nums(true);
+                                if resp_w >= 360.0 {
+                                    ui.text(format_args!(
+                                        "{duration_ms}ms · {}",
+                                        format_response_bytes(response_len)
+                                    ))
+                                    .text_size(11.0)
+                                    .muted()
+                                    .tabular_nums(true);
+                                }
                             }
                             ui.spacer();
                             if ui
@@ -506,7 +515,9 @@ pub fn show_repeater_view(
                     }
                 });
             });
-        rep.split_size = split_w;
+        if (split_w - before_w).abs() > 0.5 && avail_w > 1.0 {
+            rep.split_ratio = (split_w / avail_w).clamp(0.25, 0.75);
+        }
     });
 
     if target_edited && !rep.parse_failed && !rep.error_is_send && rep.validated_target().is_ok() {

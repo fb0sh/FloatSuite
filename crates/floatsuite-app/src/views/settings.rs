@@ -568,9 +568,10 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut embedded_outcome: Option<(PathBuf, TomlEditorOutcome, HostSlotEvents)> = None;
 
     ui.row().fill().bg(t.background).children(|ui| {
-        // Left navigation rail (196pt)
+        // Left navigation rail (responsive width so narrow middle pane stays spacious)
+        let rail_w = if ui.available_width() < 740.0 { 168 } else { 196 };
         ui.column()
-            .w(196)
+            .w(rail_w)
             .h_fill()
             .p(12)
             .gap(4)

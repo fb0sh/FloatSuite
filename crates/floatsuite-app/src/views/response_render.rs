@@ -270,55 +270,6 @@ pub fn build_rendered_response_from_parts(
     }
 }
 
-/// Derives a safe temporary preview filename extension from `Content-Type` / body bytes.
-pub fn preview_file_extension(resp: &RawHttpResponse, effective: &[u8]) -> &'static str {
-    preview_file_extension_from_parts(resp.content_type.as_deref(), effective)
-}
-
-/// Derives a safe temporary preview filename extension from raw `Content-Type` and body bytes.
-pub fn preview_file_extension_from_parts(
-    content_type: Option<&str>,
-    effective: &[u8],
-) -> &'static str {
-    let ct = content_type.unwrap_or("").to_ascii_lowercase();
-    if ct.contains("html") || ct.contains("xhtml") {
-        return "html";
-    }
-    if ct.contains("svg") {
-        return "svg";
-    }
-    if ct.contains("png") || effective.starts_with(&[0x89, b'P', b'N', b'G']) {
-        return "png";
-    }
-    if ct.contains("jpeg") || ct.contains("jpg") || effective.starts_with(&[0xff, 0xd8, 0xff]) {
-        return "jpg";
-    }
-    if ct.contains("webp")
-        || (effective.len() >= 12 && &effective[0..4] == b"RIFF" && &effective[8..12] == b"WEBP")
-    {
-        return "webp";
-    }
-    if ct.contains("gif") || effective.starts_with(b"GIF8") {
-        return "gif";
-    }
-    if ct.contains("pdf") || effective.starts_with(b"%PDF") {
-        return "pdf";
-    }
-    if ct.contains("json") {
-        return "json";
-    }
-    if ct.contains("xml") {
-        return "xml";
-    }
-    if let Ok(s) = std::str::from_utf8(&effective[..effective.len().min(512)]) {
-        let t = s.trim_start();
-        if t.starts_with("<!doctype") || t.starts_with("<!DOCTYPE") || t.starts_with("<html") {
-            return "html";
-        }
-    }
-    "txt"
-}
-
 fn decode_image_bitmap(bytes: &[u8], ct_low: &str) -> Option<(Bitmap, &'static str)> {
     if (bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
         || ct_low.contains("image/png"))
@@ -454,14 +405,14 @@ pub fn show_rendered_response(
                         }
                     });
                 }
-                if !matches!(rendered, RenderedResponse::Empty)
+                if cfg.base_url.is_some()
                     && ui
                         .button("浏览器打开")
                         .icon(IconName::Globe)
                         .small()
                         .outline()
                         .aria_label("在系统浏览器中打开")
-                        .tooltip("将响应体写入临时文件并用系统默认浏览器打开")
+                        .tooltip("在系统默认浏览器中打开当前请求的 URL")
                         .clicked()
                 {
                     action = Some(RenderViewAction::OpenInBrowser);

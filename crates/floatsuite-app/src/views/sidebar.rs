@@ -45,6 +45,8 @@ enum SidebarAction {
     RefreshTree,
     ExportCa(CaExportFormat),
     OpenPath(PathBuf),
+    TogglePin(PathBuf),
+    RevealPinnedDir(PathBuf),
     RestoreDirExpanded(PathBuf, bool),
     OpenProxy,
     OpenHistory,
@@ -108,6 +110,8 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let mut inline_cancel = false;
     let has_clipboard = app.file_clipboard.is_some();
     let selected_snapshot = app.tree_selection.clone();
+    let pinned_snapshot: BTreeSet<PathBuf> =
+        app.tree_pinned.iter().map(|i| i.path.clone()).collect();
     let linked_global_bundles: BTreeSet<PathBuf> = app
         .plugins
         .global_catalog
@@ -457,6 +461,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 has_clipboard,
                 selected_paths: &selected_snapshot,
                 expanded_paths: &expanded_snapshot,
+                pinned_paths: &pinned_snapshot,
                 linked_global_bundles: &linked_global_bundles,
                 file_plugin_actions: &file_plugin_actions,
                 folder_plugin_actions: &folder_plugin_actions,
@@ -464,6 +469,203 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
 
             match app.sidebar_mode {
                 SidebarMode::Files => {
+                    // Pinned workspace entries stay anchored right below the workspace header
+                    // above the scrollable file tree (default: history.flow, stream.proxy, data.db).
+                    if ws_root.is_some() && !app.tree_pinned.is_empty() {
+                        let pinned_items = app.tree_pinned.clone();
+                        let active_selected = app.tree_selected.clone();
+                        let active_pill_bg = crate::views::active_tab_bg(is_dark);
+                        ui.column()
+                            .w_fill()
+                            .px(6)
+                            .pt(2)
+                            .pb(4)
+                            .gap(1)
+                            .children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .px(8)
+                                    .py(2)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.text("置顶").text_size(10.5).muted();
+                                    });
+                                for item in &pinned_items {
+                                    let p = item.path.clone();
+                                    let name = path_name_cow(&p).into_owned();
+                                    let renderable_kind = item
+                                        .is_dir
+                                        .then(|| ctx.renderable_kind(&p))
+                                        .flatten();
+                                    let icon = if item.is_dir {
+                                        if p == global_root {
+                                            IconName::Globe
+                                        } else if let Some(kind) = renderable_kind {
+                                            renderable_dir_icon(kind)
+                                        } else {
+                                            IconName::Folder
+                                        }
+                                    } else {
+                                        icon_for_file(&p, ctx.history_db)
+                                    };
+                                    let is_active = active_selected.as_deref() == Some(p.as_path());
+                                    let abs_text = p.display().to_string();
+                                    let rel_text = ctx.relative_display(&p);
+                                    ui.key(("pinned_row", &p), |ui| {
+                                        let hovered =
+                                            ui.local(("pinned_row_hover", &p), || false);
+                                        let row_bg = if is_active {
+                                            active_pill_bg
+                                        } else if hovered {
+                                            t.muted
+                                        } else {
+                                            sb_bg
+                                        };
+                                        let mut unpin_clicked = false;
+                                        let (_, row_resp) = ui
+                                            .row()
+                                            .w_fill()
+                                            .h(26)
+                                            .px(4)
+                                            .gap(2)
+                                            .rounded(6)
+                                            .items_center()
+                                            .bg(row_bg)
+                                            .children_with_response(|ui| {
+                                                let hit = ui
+                                                    .stack()
+                                                    .w_fill()
+                                                    .min_w(0)
+                                                    .h_fill()
+                                                    .children(|ui| {
+                                                        ui.row()
+                                                            .w_fill()
+                                                            .h_fill()
+                                                            .px(4)
+                                                            .gap(7)
+                                                            .items_center()
+                                                            .children(|ui| {
+                                                                ui.icon(icon).size(14).text_color(
+                                                                    if is_active {
+                                                                        t.accent
+                                                                    } else {
+                                                                        crate::views::chrome_icon(
+                                                                            is_dark,
+                                                                        )
+                                                                    },
+                                                                );
+                                                                ui.row()
+                                                                    .w_fill()
+                                                                    .min_w(0)
+                                                                    .overflow_hidden()
+                                                                    .children(|ui| {
+                                                                        ui.text(name.as_str())
+                                                                            .text_size(12.5)
+                                                                            .truncate();
+                                                                    });
+                                                            });
+                                                        ui.canvas(Sizing::FILL, Sizing::FILL)
+                                                            .track_pointer()
+                                                            .aria_role(cpui::accesskit::Role::Button)
+                                                            .aria_label(format_args!("置顶项 {name}"))
+                                                            .paint(|_| {})
+                                                    });
+                                                if hit.clicked() {
+                                                    if item.is_dir && renderable_kind.is_none() {
+                                                        action = Some(
+                                                            SidebarAction::RevealPinnedDir(
+                                                                p.clone(),
+                                                            ),
+                                                        );
+                                                    } else {
+                                                        action = Some(SidebarAction::OpenPath(
+                                                            p.clone(),
+                                                        ));
+                                                    }
+                                                }
+                                                ui.context_menu(&hit).children(|ui| {
+                                                    if ui
+                                                        .menu_item("打开")
+                                                        .icon(IconName::FileOpen)
+                                                        .clicked()
+                                                    {
+                                                        if item.is_dir && renderable_kind.is_none()
+                                                        {
+                                                            action = Some(
+                                                                SidebarAction::RevealPinnedDir(
+                                                                    p.clone(),
+                                                                ),
+                                                            );
+                                                        } else {
+                                                            action = Some(SidebarAction::OpenPath(
+                                                                p.clone(),
+                                                            ));
+                                                        }
+                                                    }
+                                                    if ui
+                                                        .menu_item("取消置顶")
+                                                        .icon(IconName::PinOff)
+                                                        .clicked()
+                                                    {
+                                                        action = Some(SidebarAction::TogglePin(
+                                                            p.clone(),
+                                                        ));
+                                                    }
+                                                    ui.menu_separator();
+                                                    if ui
+                                                        .menu_item("复制路径")
+                                                        .icon(IconName::Link)
+                                                        .clicked()
+                                                    {
+                                                        action = Some(SidebarAction::CopyPathText {
+                                                            text: abs_text.clone(),
+                                                            relative: false,
+                                                        });
+                                                    }
+                                                    if ui
+                                                        .menu_item("复制相对路径")
+                                                        .icon(IconName::Copy)
+                                                        .clicked()
+                                                    {
+                                                        action = Some(SidebarAction::CopyPathText {
+                                                            text: rel_text.clone(),
+                                                            relative: true,
+                                                        });
+                                                    }
+                                                });
+                                                if hovered {
+                                                    with_chrome_icons(ui, |ui| {
+                                                        if ui
+                                                            .button("取消置顶")
+                                                            .icon(IconName::PinOff)
+                                                            .icon_only()
+                                                            .small()
+                                                            .ghost()
+                                                            .aria_label(format_args!(
+                                                                "取消置顶 {name}"
+                                                            ))
+                                                            .tooltip("取消置顶")
+                                                            .clicked()
+                                                        {
+                                                            unpin_clicked = true;
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                        ui.local_mut(
+                                            ("pinned_row_hover", &p),
+                                            || false,
+                                            |h| *h = row_resp.hovered(),
+                                        );
+                                        if unpin_clicked {
+                                            action = Some(SidebarAction::TogglePin(p.clone()));
+                                        }
+                                    });
+                                }
+                            });
+                        ui.separator();
+                    }
+
                     // Upper main scroll area: active workspace file tree (or welcome global view
                     // when no workspace folder is open).
                     ui.scroll().w_fill().h_fill().px(6).py(4).children(|ui| {
@@ -965,6 +1167,8 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 );
             }
             SidebarAction::OpenPath(path) => app.open_path(path),
+            SidebarAction::TogglePin(path) => app.toggle_sidebar_pin(path),
+            SidebarAction::RevealPinnedDir(dir) => app.reveal_pinned_dir(dir),
             SidebarAction::RestoreDirExpanded(dir_path, was_open) => {
                 if was_open {
                     app.tree_expanded.insert(dir_path);
@@ -1247,6 +1451,7 @@ struct TreeRenderCtx<'a> {
     has_clipboard: bool,
     selected_paths: &'a BTreeSet<PathBuf>,
     expanded_paths: &'a BTreeSet<PathBuf>,
+    pinned_paths: &'a BTreeSet<PathBuf>,
     linked_global_bundles: &'a BTreeSet<PathBuf>,
     file_plugin_actions: &'a [ResolvedPluginMenuAction],
     folder_plugin_actions: &'a [ResolvedPluginMenuAction],
@@ -1512,6 +1717,20 @@ fn render_dir_context_menu(
                 parent_dir: dir_buf.clone(),
             });
         }
+        if ctx.ws_root.is_some() {
+            let is_pinned = ctx.pinned_paths.contains(dir_path);
+            if ui
+                .menu_item(if is_pinned { "取消置顶" } else { "置顶" })
+                .icon(if is_pinned {
+                    IconName::PinOff
+                } else {
+                    IconName::Pin
+                })
+                .clicked()
+            {
+                *action = Some(SidebarAction::TogglePin(dir_buf.clone()));
+            }
+        }
 
         ui.menu_separator();
 
@@ -1626,6 +1845,20 @@ fn render_file_context_menu(
     ui.context_menu(resp).children(|ui| {
         if ui.menu_item("打开").icon(IconName::FileOpen).clicked() {
             *action = Some(SidebarAction::OpenPath(file_buf.clone()));
+        }
+        if ctx.ws_root.is_some() {
+            let is_pinned = ctx.pinned_paths.contains(file_path);
+            if ui
+                .menu_item(if is_pinned { "取消置顶" } else { "置顶" })
+                .icon(if is_pinned {
+                    IconName::PinOff
+                } else {
+                    IconName::Pin
+                })
+                .clicked()
+            {
+                *action = Some(SidebarAction::TogglePin(file_buf.clone()));
+            }
         }
         if let Some(parent) = parent_dir.as_ref() {
             if ctx.is_in_repeater_dir(parent)

@@ -151,12 +151,13 @@ pub fn show_sqlite_viewer(
 
                 ui.spacer();
 
+                let avail_w = ui.available_width();
                 if mode == SqliteViewMode::Data && selected_table.is_some() {
                     let search_resp = ui
                         .text_input(&mut db.search_input)
                         .placeholder("搜索表内文本…")
                         .small()
-                        .w(190)
+                        .w(if avail_w < 760.0 { 136 } else { 190 })
                         .aria_label("SQLite 搜索框")
                         .response();
                     if search_resp.changed() {
@@ -269,8 +270,9 @@ pub fn show_sqlite_viewer(
                 .filter(|tb| is_sqlite_system_table(&tb.name))
                 .collect();
 
+            let rail_w = if ui.available_width() < 780.0 { 196 } else { 248 };
             ui.scroll()
-                .w(248)
+                .w(rail_w)
                 .h_fill()
                 .bg(t.background)
                 .p(8)
