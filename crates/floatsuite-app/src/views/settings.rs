@@ -530,25 +530,34 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 ui.column().w_fill().gap(2).pt(4).children(|ui| {
                     for (path, icon, label, sec) in &nav_items {
                         let is_active = active_path.as_ref() == Some(path);
-                        ui.row()
+                        let mut clicked = false;
+                        let row_resp = ui
+                            .row()
                             .w_fill()
+                            .h(30)
+                            .px(2)
+                            .items_center()
                             .rounded(7)
                             .when(is_active, |r| {
                                 r.bg(active_tab_bg(is_dark)).text_color(t.accent)
                             })
-                            .children(|ui| {
+                            .when(!is_active, |r| r.hover(|s| s.bg(t.muted)))
+                            .children_with_response(|ui| {
                                 if ui
                                     .button(label.as_str())
                                     .icon(*icon)
                                     .small()
                                     .ghost()
-                                    .w_fill()
                                     .aria_label(label.as_str())
                                     .clicked()
                                 {
-                                    next_path = Some((path.clone(), *sec));
+                                    clicked = true;
                                 }
-                            });
+                            })
+                            .1;
+                        if clicked || row_resp.clicked() {
+                            next_path = Some((path.clone(), *sec));
+                        }
                     }
                 });
 
@@ -556,26 +565,55 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 ui.separator();
 
                 if let Some(cfg_path) = active_path.clone() {
-                    if ui
-                        .button("恢复默认配置")
-                        .icon(IconName::Refresh)
-                        .small()
-                        .ghost()
+                    let mut reset_clicked = false;
+                    let reset_row = ui
+                        .row()
                         .w_fill()
-                        .aria_label("恢复当前配置默认值")
-                        .clicked()
-                    {
+                        .h(28)
+                        .px(2)
+                        .items_center()
+                        .rounded(7)
+                        .hover(|s| s.bg(t.muted))
+                        .children_with_response(|ui| {
+                            if ui
+                                .button("恢复默认配置")
+                                .icon(IconName::Refresh)
+                                .small()
+                                .ghost()
+                                .aria_label("恢复当前配置默认值")
+                                .clicked()
+                            {
+                                reset_clicked = true;
+                            }
+                        })
+                        .1;
+                    if reset_clicked || reset_row.clicked() {
                         open_reset_confirm = true;
                     }
-                    if ui
-                        .button(format_args!("查看 {active_cfg_name} 源码"))
-                        .icon(IconName::FileCode)
-                        .small()
-                        .ghost()
+
+                    let mut src_clicked = false;
+                    let src_row = ui
+                        .row()
                         .w_fill()
-                        .aria_label("查看当前配置文件源码")
-                        .clicked()
-                    {
+                        .h(28)
+                        .px(2)
+                        .items_center()
+                        .rounded(7)
+                        .hover(|s| s.bg(t.muted))
+                        .children_with_response(|ui| {
+                            if ui
+                                .button(format_args!("查看 {active_cfg_name} 源码"))
+                                .icon(IconName::FileCode)
+                                .small()
+                                .ghost()
+                                .aria_label("查看当前配置文件源码")
+                                .clicked()
+                            {
+                                src_clicked = true;
+                            }
+                        })
+                        .1;
+                    if src_clicked || src_row.clicked() {
                         open_source_toml = Some(cfg_path);
                     }
                 }
@@ -862,25 +900,34 @@ fn show_no_workspace_settings(
                 ui.column().w_fill().gap(2).pt(4).children(|ui| {
                     for (sec, icon, label) in nav_items {
                         let is_active = active_section == sec;
-                        ui.row()
+                        let mut clicked = false;
+                        let row_resp = ui
+                            .row()
                             .w_fill()
+                            .h(30)
+                            .px(2)
+                            .items_center()
                             .rounded(7)
                             .when(is_active, |r| {
                                 r.bg(active_tab_bg(is_dark)).text_color(t.accent)
                             })
-                            .children(|ui| {
+                            .when(!is_active, |r| r.hover(|s| s.bg(t.muted)))
+                            .children_with_response(|ui| {
                                 if ui
                                     .button(label)
                                     .icon(icon)
                                     .small()
                                     .ghost()
-                                    .w_fill()
                                     .aria_label(label)
                                     .clicked()
                                 {
-                                    next_section = Some(sec);
+                                    clicked = true;
                                 }
-                            });
+                            })
+                            .1;
+                        if clicked || row_resp.clicked() {
+                            next_section = Some(sec);
+                        }
                     }
                 });
                 ui.spacer();
