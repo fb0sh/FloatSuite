@@ -2,6 +2,8 @@
 
 pub mod ai_sidebar;
 pub mod file_editor;
+pub mod find_bar;
+pub mod global_search;
 pub mod history;
 pub mod markdown;
 pub mod markdown_doc;
@@ -10,6 +12,7 @@ pub mod plugin_menu;
 pub mod plugin_page;
 pub mod plugins;
 pub mod proxy;
+pub mod quick_open;
 pub mod repeater;
 pub mod response_render;
 pub mod settings;
@@ -50,13 +53,13 @@ const MIN_AI_PANEL_WIDTH: f32 = 280.0;
 
 fn min_sidebar_width(chrome: TopBarChrome) -> f32 {
     // Base minimum keeps `[FS] name ∨` and toolbar icons legible; on macOS / left-button chrome
-    // also reserve room for traffic lights + collapse button + `[Files|Modules]` pill.
+    // also reserve room for traffic lights + collapse button + `[Files|Search|Modules]` pill.
     let chrome_min = if chrome.left_pad > 20.0 {
-        chrome.left_pad + 28.0 + 68.0 + 18.0
+        chrome.left_pad + 28.0 + 96.0 + 18.0
     } else {
-        180.0
+        196.0
     };
-    chrome_min.max(180.0).round()
+    chrome_min.max(196.0).round()
 }
 
 fn max_sidebar_width(window_width: f32, min_w: f32) -> f32 {
@@ -284,6 +287,16 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     if !app.ai_panel_visible {
         app.ai.input_focused = false;
     }
+    // Debounced global workspace search trigger (zero idle repaint when no deadline is armed).
+    if let Some(deadline) = app.global_search.debounce_deadline {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            app.global_search.debounce_deadline = None;
+            app.start_global_search();
+        } else {
+            ui.request_repaint_after(deadline.saturating_duration_since(now));
+        }
+    }
     dispatch_actions(app, ui);
     app.terminal_focused = false;
     handle_file_dialogs(app, ui);
@@ -380,6 +393,7 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut ai_action: Option<ai_sidebar::AiSidebarAction> = None;
 
     let linux_border = cfg!(target_os = "linux") && !ui.window_maximized();
+    ui.stack().fill().children(|ui| {
     ui.column()
         .fill()
         .bg(outer_bg)
@@ -522,9 +536,14 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             notice::show_notice_overlay(app, ui);
         });
 
+    quick_open::show_navigation_overlays(app, ui);
+    });
+
     show_workspace_trust_modal(app, ui);
 
     let webview_obscured = app.preview_webview_obscured
+        || app.quick_open.open
+        || app.goto_line.open
         || app.notices.panel_open
         || app.trust_prompt_pending
         || ui.is_dialog_open("workspace_trust_modal")

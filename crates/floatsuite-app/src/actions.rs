@@ -51,7 +51,16 @@ cpui::actions! {
     pub enum Cmd {
         ToggleSidebar = "toggle_sidebar",
         ShowSidebarFiles = "show_sidebar_files",
+        ShowSidebarSearch = "show_sidebar_search",
         ShowSidebarModules = "show_sidebar_modules",
+        FindInFile = "find_in_file",
+        ReplaceInFile = "replace_in_file",
+        FindNext = "find_next",
+        FindPrev = "find_prev",
+        FindInFiles = "find_in_files",
+        ReplaceInFiles = "replace_in_files",
+        QuickOpen = "quick_open",
+        GoToLine = "go_to_line",
         ToggleBottomTerminal = "toggle_bottom_terminal",
         ToggleAiPanel = "toggle_ai_panel",
         OpenSettings = "open_settings",
@@ -79,10 +88,19 @@ cpui::actions! {
 
 impl Cmd {
     /// All commands polled by the workbench dispatcher each frame.
-    pub const DISPATCH_ALL: [Cmd; 25] = [
+    pub const DISPATCH_ALL: [Cmd; 34] = [
         Cmd::ToggleSidebar,
         Cmd::ShowSidebarFiles,
+        Cmd::ShowSidebarSearch,
         Cmd::ShowSidebarModules,
+        Cmd::FindInFile,
+        Cmd::ReplaceInFile,
+        Cmd::FindNext,
+        Cmd::FindPrev,
+        Cmd::FindInFiles,
+        Cmd::ReplaceInFiles,
+        Cmd::QuickOpen,
+        Cmd::GoToLine,
         Cmd::ToggleBottomTerminal,
         Cmd::ToggleAiPanel,
         Cmd::OpenSettings,
@@ -118,7 +136,10 @@ impl Cmd {
             Cmd::ToggleSidebar
             | Cmd::ToggleBottomTerminal
             | Cmd::OpenSettings
-            | Cmd::ToggleIntercept => true,
+            | Cmd::ToggleIntercept
+            | Cmd::FindInFiles
+            | Cmd::ReplaceInFiles
+            | Cmd::QuickOpen => true,
             // macOS `⌘R` does not conflict with shell `Ctrl+R` reverse-i-search; on Linux/Windows
             // `mod-r` is `Ctrl+R`, so let the focused terminal handle it.
             Cmd::ToggleAiPanel => cfg!(target_os = "macos"),
@@ -157,8 +178,24 @@ pub fn build_keymap_for(preset: KeymapPreset) -> Keymap {
         .bind("mod-enter", Cmd::SendRepeater)
         .bind("mod-shift-i", Cmd::ToggleIntercept)
         .bind("mod-o", Cmd::OpenFolder)
+        .bind("mod-f", Cmd::FindInFile)
+        .bind("f3", Cmd::FindNext)
+        .bind("shift-f3", Cmd::FindPrev)
+        .bind("mod-shift-f", Cmd::FindInFiles)
+        .bind("mod-shift-h", Cmd::ReplaceInFiles)
+        .bind("mod-p", Cmd::QuickOpen)
+        .bind("ctrl-g", Cmd::GoToLine)
         .bind("ctrl-tab", Cmd::NextTab)
         .bind("ctrl-shift-tab", Cmd::PrevTab);
+
+    #[cfg(target_os = "macos")]
+    let common = common
+        .bind("alt-cmd-f", Cmd::ReplaceInFile)
+        .bind("cmd-g", Cmd::FindNext)
+        .bind("shift-cmd-g", Cmd::FindPrev);
+
+    #[cfg(not(target_os = "macos"))]
+    let common = common.bind("ctrl-h", Cmd::ReplaceInFile);
 
     match preset {
         KeymapPreset::VsCode => build_vscode_keymap(common),
@@ -220,6 +257,8 @@ fn build_idea_keymap(base: Keymap) -> Keymap {
     let km = km
         .bind("cmd-1", Cmd::ShowSidebarFiles)
         .bind("cmd-2", Cmd::ShowSidebarModules)
+        .bind("cmd-3", Cmd::ShowSidebarSearch)
+        .bind("cmd-l", Cmd::GoToLine)
         .bind("cmd-n", Cmd::NewRepeater)
         .bind("cmd-w", Cmd::CloseActiveTab)
         .bind("cmd-shift-]", Cmd::NextTab)
@@ -231,6 +270,7 @@ fn build_idea_keymap(base: Keymap) -> Keymap {
     let km = km
         .bind("alt-1", Cmd::ShowSidebarFiles)
         .bind("alt-2", Cmd::ShowSidebarModules)
+        .bind("alt-3", Cmd::ShowSidebarSearch)
         .bind("alt-insert", Cmd::NewRepeater)
         .bind("mod-n", Cmd::NewRepeater)
         .bind("ctrl-f4", Cmd::CloseActiveTab)

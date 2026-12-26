@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::hash::Hasher as _;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpui::accesskit::Role;
@@ -17,11 +18,27 @@ use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
 use crate::clipboard::Clipboard;
 use crate::state::{EditorSnapshot, FileTabState};
+use crate::views::find_bar::{
+    self, FIND_BAR_HEIGHT_DOUBLE, FIND_BAR_HEIGHT_SINGLE, FIND_BAR_WIDTH,
+};
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::syntax::{
     HighlightSpan, SyntaxLang, detect_http_body_section, highlight_http_document_line,
     highlight_line, token_style,
 };
+
+static EDITOR_FOCUS_TICK: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_focus_tick() -> u64 {
+    EDITOR_FOCUS_TICK.fetch_add(1, Ordering::Relaxed)
+}
+
+#[inline]
+fn content_fp_pair(content: &str) -> (usize, u64) {
+    let fp = ContentFingerprint::compute(content, 0, 0);
+    (fp.len, fp.hash)
+}
 
 /// Result emitted by [`show_file_editor`] and [`show_code_canvas`].
 #[derive(Debug, Default)]
@@ -316,6 +333,31 @@ fn show_code_canvas_core(
     let is_dark = t.is_dark();
 
     file.clamp_offsets();
+    if read_only {
+        file.find.replace_open = false;
+    }
+
+    // Sync pending Find commands (open seed, F3/Shift+F3 step, match recomputation) while
+    // `file.content` holds the active buffer (including swapped HTTP Request/Response panes!).
+    let find_fp_before = content_fp_pair(&file.content);
+    if file.find.pending_open_seed {
+        file.find.pending_open_seed = false;
+        find_bar::seed_find_query(file);
+        find_bar::sync_find_matches(file, find_fp_before);
+        if !file.find.matches.is_empty() {
+            find_bar::select_current_match(file);
+            file.find.pending_reveal_current = true;
+        }
+    } else if file.find.open {
+        find_bar::sync_find_matches(file, find_fp_before);
+    }
+    if file.find.pending_step != 0 {
+        let step = file.find.pending_step;
+        file.find.pending_step = 0;
+        find_bar::sync_find_matches(file, find_fp_before);
+        find_bar::step_find_match(file, step);
+    }
+
     let path_hash = hash_u64(&file.path);
     let cache_key = (
         "editor_doc_cache",
@@ -394,6 +436,45 @@ fn show_code_canvas_core(
     } else {
         Color::hex(0xa6d2ff).alpha(0.50)
     };
+    let selection_inactive_bg = if is_dark {
+        Color::hex(0x4b5563).alpha(0.45)
+    } else {
+        Color::hex(0xcbd5e1).alpha(0.55)
+    };
+    // Exact Winc highlight & overview-ruler tokens
+    let search_match_bg = if is_dark {
+        Color::hex(0xe8b34a).alpha(0.18)
+    } else {
+        Color::hex(0xf5c542).alpha(0.24)
+    };
+    let search_current_bg = Color::hex(0xff9f1c).alpha(if is_dark { 0.50 } else { 0.62 });
+    let search_ruler_col = if is_dark {
+        Color::hex(0xffa726).alpha(0.88)
+    } else {
+        Color::hex(0xf08c00).alpha(0.85)
+    };
+    let occurrence_bg = t.accent.alpha(if is_dark { 0.14 } else { 0.10 });
+    let ruler_occurrence_col = t.accent.alpha(if is_dark { 0.55 } else { 0.45 });
+    let ruler_caret_col = if is_dark {
+        Color::hex(0x94a3b8).alpha(0.75)
+    } else {
+        Color::hex(0x64748b).alpha(0.65)
+    };
+    let match_brace_bg = if is_dark {
+        Color::hex(0xdfe1e5).alpha(0.12)
+    } else {
+        Color::hex(0x1e1f22).alpha(0.10)
+    };
+    let indent_guide_col = if is_dark {
+        Color::hex(0xdfe1e5).alpha(0.07)
+    } else {
+        Color::hex(0x1e1f22).alpha(0.08)
+    };
+    let indent_guide_active_col = if is_dark {
+        Color::hex(0xdfe1e5).alpha(0.20)
+    } else {
+        Color::hex(0x1e1f22).alpha(0.24)
+    };
 
     let mut save_clicked = false;
     let mut dirty_update: Option<bool> = None;
@@ -403,14 +484,26 @@ fn show_code_canvas_core(
 
     let (cursor_line_idx, _) = byte_to_line_col(&file.content, line_starts, file.cursor);
     let sel_range = ordered_selection(file.anchor, file.cursor);
+    let matching_brackets = find_matching_bracket(&file.content, file.cursor);
+    let occurrences: Vec<Range<usize>> = if !file.find.open {
+        compute_word_occurrences(&file.content, file.anchor, file.cursor, sel_range.as_ref())
+    } else {
+        Vec::new()
+    };
+    let active_indent_block =
+        compute_active_indent_block(&file.content, line_starts, cursor_line_idx);
     let mut measured_metrics: Option<(f32, f32)> = None;
     let mut measured_viewport: (f32, f32) = (0.0, 0.0);
     let mut canvas_res: Option<cpui::Response> = None;
+    let mut find_out = find_bar::FindBarOutcome::default();
     let pointer_now = ui.pointer();
     let scroll_x = file.scroll_x;
     let scroll_y = file.scroll_y;
     let scrollbar_drag = file.scrollbar_drag_y;
+    let find_open = file.find.open;
+    let avail_w = ui.available_width();
 
+    ui.stack().fill().children(|ui| {
     ui.column().fill().bg(bg_color).children(|ui| {
         if let Some(err) = &file.error {
             ui.row().w_fill().px(14).py(6).children(|ui| {
@@ -472,6 +565,11 @@ fn show_code_canvas_core(
                 } else {
                     ""
                 };
+                let active_sel_bg = if focused {
+                    selection_bg
+                } else {
+                    selection_inactive_bg
+                };
 
                 // 1) Current line subtle rounded pill highlight (exact Winc `#F5F8FE` / `#222733`)
                 const LINE_HL_INSET: f32 = 6.0;
@@ -491,12 +589,15 @@ fn show_code_canvas_core(
                     }
                 }
 
-                // 2) Visible lines: selection fill, cached syntax-highlighted text, and right-aligned gutter
+                // 2) Visible lines: indent guides, occurrences, matching brackets, find matches,
+                //    active/inactive selection, cached syntax-highlighted text, and gutter
                 let mut span_cache = snap_for_paint
                     .line_spans
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let mut num_buf = [0u8; 20];
+                let indent_step_w = char_w * 2.0;
+
                 for line_idx in first_vis..last_vis {
                     let y = TOP_PAD + (line_idx as f32) * line_h - scroll_y;
                     if y + line_h < 0.0 || y > h {
@@ -505,26 +606,140 @@ fn show_code_canvas_core(
                     let (ls, le) = line_byte_bounds(&file.content, line_starts, line_idx);
                     let line_str = &file.content[ls..le];
 
-                    // Selection highlight on this line
+                    // 2a) Subtle 1px Winc indent guides (with active block highlight)
+                    let line_indent_cols = leading_indent_cols(line_str);
+                    if line_indent_cols >= 2 {
+                        let guides = line_indent_cols / 2;
+                        for g in 1..=guides {
+                            let gx = text_origin_x + (g as f32) * indent_step_w - scroll_x;
+                            if gx > gutter_w + 1.0 && gx < w - SCROLLBAR_TRACK_W {
+                                let is_active_guide = active_indent_block.is_some_and(
+                                    |(blk_level, blk_s, blk_e)| {
+                                        g == blk_level && line_idx >= blk_s && line_idx <= blk_e
+                                    },
+                                );
+                                p.rect(
+                                    Rect::new(gx.round(), y, 1.0, line_h),
+                                    if is_active_guide {
+                                        indent_guide_active_col
+                                    } else {
+                                        indent_guide_col
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                    // 2b) Word/selection occurrence highlights (skipped while Find bar is open)
+                    if !occurrences.is_empty() {
+                        let start_occ = occurrences.partition_point(|r| r.end <= ls);
+                        for occ in &occurrences[start_occ..] {
+                            if occ.start > le {
+                                break;
+                            }
+                            let s_in = occ.start.saturating_sub(ls).min(line_str.len());
+                            let e_in = occ.end.saturating_sub(ls).min(line_str.len());
+                            if e_in > s_in {
+                                let x0 = text_origin_x
+                                    + measure_prefix(p, base_font, &line_str[..s_in])
+                                    - scroll_x;
+                                let x1 = text_origin_x
+                                    + measure_prefix(p, base_font, &line_str[..e_in])
+                                    - scroll_x;
+                                let dx0 = x0.max(gutter_w);
+                                let dx1 = x1.min(w);
+                                if dx1 > dx0 {
+                                    p.rounded(
+                                        Rect::new(dx0, y + 1.0, dx1 - dx0, line_h - 2.0),
+                                        3.0,
+                                        occurrence_bg,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 2c) Matching bracket pill (`()`, `[]`, `{}`)
+                    if let Some((b0, b1)) = matching_brackets {
+                        for bpos in [b0, b1] {
+                            if bpos >= ls && bpos < le {
+                                let rel = bpos - ls;
+                                let x0 = text_origin_x
+                                    + measure_prefix(p, base_font, &line_str[..rel])
+                                    - scroll_x;
+                                if x0 + char_w > gutter_w && x0 < w {
+                                    p.rounded(
+                                        Rect::new(x0, y + 1.0, char_w, line_h - 2.0),
+                                        2.5,
+                                        match_brace_bg,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 2d) In-file Find match highlights (Winc pale yellow + bright amber current)
+                    if find_open && !file.find.matches.is_empty() {
+                        let start_m = file.find.matches.partition_point(|r| r.end <= ls);
+                        for (off, mr) in file.find.matches[start_m..].iter().enumerate() {
+                            if mr.start > le {
+                                break;
+                            }
+                            let match_idx = start_m + off;
+                            let s_in = mr.start.saturating_sub(ls).min(line_str.len());
+                            let e_in = mr.end.saturating_sub(ls).min(line_str.len());
+                            if e_in > s_in {
+                                let x0 = text_origin_x
+                                    + measure_prefix(p, base_font, &line_str[..s_in])
+                                    - scroll_x;
+                                let x1 = text_origin_x
+                                    + measure_prefix(p, base_font, &line_str[..e_in])
+                                    - scroll_x;
+                                let dx0 = x0.max(gutter_w);
+                                let dx1 = x1.min(w);
+                                if dx1 > dx0 {
+                                    let fill = if file.find.current == Some(match_idx) {
+                                        search_current_bg
+                                    } else {
+                                        search_match_bg
+                                    };
+                                    p.rounded(
+                                        Rect::new(dx0, y + 1.0, dx1 - dx0, line_h - 2.0),
+                                        3.0,
+                                        fill,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 2e) Selection highlight on this line (dimmed when focus leaves editor)
                     if let Some(ref sel) = sel_range
                         && sel.end > ls
                         && sel.start <= le
                     {
                         let s_in_line = sel.start.saturating_sub(ls).min(line_str.len());
                         let e_in_line = sel.end.saturating_sub(ls).min(line_str.len());
-                        let x0 = text_origin_x + measure_prefix(p, base_font, &line_str[..s_in_line]) - scroll_x;
-                        let mut x1 = text_origin_x + measure_prefix(p, base_font, &line_str[..e_in_line]) - scroll_x;
+                        let x0 = text_origin_x
+                            + measure_prefix(p, base_font, &line_str[..s_in_line])
+                            - scroll_x;
+                        let mut x1 = text_origin_x
+                            + measure_prefix(p, base_font, &line_str[..e_in_line])
+                            - scroll_x;
                         if sel.end > le {
                             x1 += char_w * 0.6;
                         }
                         let draw_x0 = x0.max(gutter_w);
                         let draw_x1 = x1.max(draw_x0);
                         if draw_x1 > draw_x0 {
-                            p.rect(Rect::new(draw_x0, y, draw_x1 - draw_x0, line_h), selection_bg);
+                            p.rect(
+                                Rect::new(draw_x0, y, draw_x1 - draw_x0, line_h),
+                                active_sel_bg,
+                            );
                         }
                     }
 
-                    // Cached syntax-highlighted spans (O(1) hit on unchanged lines)
+                    // 2f) Cached syntax-highlighted spans (O(1) hit on unchanged lines)
                     if !span_cache.contains_key(&line_idx) {
                         if span_cache.len() >= MAX_CACHED_HIGHLIGHT_LINES {
                             span_cache.clear();
@@ -618,8 +833,68 @@ fn show_code_canvas_core(
                     }
                 }
 
-                // 4) Thin Winc overlay vertical scrollbar when content exceeds viewport height
+                // 4) Scrollbar Overview Ruler Ticks (search matches, occurrences, caret) + Overlay Scrollbar
                 let content_h = TOP_PAD + (line_count as f32) * line_h + BOTTOM_PAD;
+                let track_top = 6.0;
+                let track_h = (h - 12.0).max(16.0);
+                let denom_lines = line_count.max(1) as f32;
+                let tick_x = w - SCROLLBAR_TRACK_W + 2.0;
+                let tick_w = (SCROLLBAR_TRACK_W - 4.0).max(4.0);
+
+                if h > 24.0 && w > SCROLLBAR_TRACK_W * 2.0 {
+                    // 4a) Caret tick
+                    if content_h > h + 1.0 || find_open {
+                        let caret_y =
+                            track_top + ((cursor_line_idx as f32 + 0.5) / denom_lines) * track_h;
+                        p.rect(
+                            Rect::new(tick_x, caret_y.round(), tick_w, 1.5),
+                            ruler_caret_col,
+                        );
+                    }
+                    // 4b) Occurrence ticks (when Find bar is closed)
+                    if !find_open && !occurrences.is_empty() {
+                        let mut last_px: i32 = -10;
+                        for occ in &occurrences {
+                            let li = match line_starts.binary_search(&occ.start) {
+                                Ok(i) => i,
+                                Err(i) => i.saturating_sub(1),
+                            };
+                            let ty =
+                                (track_top + ((li as f32 + 0.5) / denom_lines) * track_h).round();
+                            let py = ty as i32;
+                            if py >= last_px + 2 {
+                                last_px = py;
+                                p.rounded(
+                                    Rect::new(tick_x, ty, tick_w, 2.0),
+                                    1.0,
+                                    ruler_occurrence_col,
+                                );
+                            }
+                        }
+                    }
+                    // 4c) Bright amber Find match ruler ticks (deduplicated per 2px row)
+                    if find_open && !file.find.matches.is_empty() {
+                        let mut last_px: i32 = -10;
+                        for mr in &file.find.matches {
+                            let li = match line_starts.binary_search(&mr.start) {
+                                Ok(i) => i,
+                                Err(i) => i.saturating_sub(1),
+                            };
+                            let ty =
+                                (track_top + ((li as f32 + 0.5) / denom_lines) * track_h).round();
+                            let py = ty as i32;
+                            if py >= last_px + 2 {
+                                last_px = py;
+                                p.rounded(
+                                    Rect::new(tick_x, ty, tick_w, 2.5),
+                                    1.0,
+                                    search_ruler_col,
+                                );
+                            }
+                        }
+                    }
+                }
+
                 if content_h > h + 1.0 && h > 24.0 {
                     let canvas_rect = p.response().rect();
                     let over_sb = pointer_now.is_some_and(|(px, _)| {
@@ -627,8 +902,6 @@ fn show_code_canvas_core(
                     });
                     let active_sb = scrollbar_drag || over_sb;
                     let thumb_w = if active_sb { 6.0 } else { 4.0 };
-                    let track_top = 6.0;
-                    let track_h = (h - 12.0).max(16.0);
                     let thumb_h = (track_h * (h / content_h)).max(26.0).min(track_h);
                     let max_scroll = (content_h - h).max(1.0);
                     let ratio = (scroll_y / max_scroll).clamp(0.0, 1.0);
@@ -674,9 +947,22 @@ fn show_code_canvas_core(
         canvas_res = Some(res);
     });
 
+    if file.find.open {
+        find_out = find_bar::show_find_bar(file, read_only, avail_w, content_fp_pair, ui);
+    }
+    });
+
     let Some(res) = canvas_res else {
         return EditorCanvasOutcome::default();
     };
+
+    if file.pending_focus_editor {
+        file.pending_focus_editor = false;
+        ui.focus(&res);
+    }
+    if res.focused() || res.pressed() || find_out.focused_any {
+        file.last_focus_tick = next_focus_tick();
+    }
 
     if let Some(m) = measured_metrics {
         file.last_metrics = m;
@@ -852,7 +1138,7 @@ fn show_code_canvas_core(
     }
 
     // Keyboard / IME / Context Menu actions
-    let mut edited = false;
+    let mut edited = find_out.edited;
     let mut moved = false;
     let mut want_copy = false;
     let mut want_cut = false;
@@ -860,8 +1146,16 @@ fn show_code_canvas_core(
     let mut want_select_all = false;
     let mut want_undo = false;
     let mut want_redo = false;
+    let mut want_toggle_comment = false;
+    let mut want_move_lines: isize = 0;
+    let mut want_delete_lines = false;
+    let mut want_dup_or_next = false;
 
     if res.focused() {
+        if file.find.open && ui.key_pressed(Key::Escape) {
+            file.find.open = false;
+        }
+
         let mut ime_pasted = false;
         if !read_only
             && let Some(ime) = ui.ime_on(&res)
@@ -869,10 +1163,58 @@ fn show_code_canvas_core(
             ime_pasted = ime.pasted();
             if !ime.text().is_empty() {
                 let normalized = ime.text().replace("\r\n", "\n").replace('\r', "\n");
-                push_undo(file);
-                replace_selection(file, &normalized);
-                edited = true;
-                moved = true;
+                if !ime_pasted && normalized.len() == 1 {
+                    let ch = normalized.as_bytes()[0] as char;
+                    if try_auto_pair_input(file, ch) {
+                        edited = true;
+                        moved = true;
+                    } else {
+                        push_undo(file);
+                        replace_selection(file, &normalized);
+                        edited = true;
+                        moved = true;
+                    }
+                } else {
+                    push_undo(file);
+                    replace_selection(file, &normalized);
+                    edited = true;
+                    moved = true;
+                }
+            }
+        }
+
+        // Check Alt+Up / Alt+Down and Mod+/, Mod+Shift+K, Mod+D before plain arrow handling.
+        for sc in &ui.input().shortcuts {
+            let cmd = if cfg!(target_os = "macos") {
+                sc.mods.cmd && !sc.mods.ctrl && !sc.mods.alt
+            } else {
+                sc.mods.ctrl && !sc.mods.cmd && !sc.mods.alt
+            };
+            let plain_alt = sc.mods.alt && !sc.mods.ctrl && !sc.mods.cmd && !sc.mods.shift;
+            if plain_alt && !read_only {
+                match sc.key {
+                    KeyCode::Named(Key::Up) => want_move_lines = -1,
+                    KeyCode::Named(Key::Down) => want_move_lines = 1,
+                    _ => {}
+                }
+                continue;
+            }
+            if !cmd {
+                continue;
+            }
+            if let KeyCode::Char(c) = sc.key {
+                match (c.to_ascii_lowercase(), sc.mods.shift) {
+                    ('a', false) => want_select_all = true,
+                    ('c', false) => want_copy = true,
+                    ('x', false) if !read_only => want_cut = true,
+                    ('v', false) if !read_only && !ime_pasted => want_paste = true,
+                    ('z', false) if !read_only => want_undo = true,
+                    ('z', true) | ('y', false) if !read_only => want_redo = true,
+                    ('/', false) if !read_only => want_toggle_comment = true,
+                    ('k', true) if !read_only => want_delete_lines = true,
+                    ('d', false) if !read_only => want_dup_or_next = true,
+                    _ => {}
+                }
             }
         }
 
@@ -929,6 +1271,9 @@ fn show_code_canvas_core(
             } else if ordered_selection(file.anchor, file.cursor).is_some() {
                 push_undo(file);
                 replace_selection(file, "");
+                edited = true;
+                moved = true;
+            } else if !word_del && try_backspace_pair(file) {
                 edited = true;
                 moved = true;
             } else if file.cursor > 0 {
@@ -1028,11 +1373,11 @@ fn show_code_canvas_core(
             file.preferred_col = None;
             moved = true;
         }
-        if ui.key_pressed_on(&res, Key::Up) {
+        if want_move_lines == 0 && ui.key_pressed_on(&res, Key::Up) {
             move_vertical(file, line_starts, -1, shift);
             moved = true;
         }
-        if ui.key_pressed_on(&res, Key::Down) {
+        if want_move_lines == 0 && ui.key_pressed_on(&res, Key::Down) {
             move_vertical(file, line_starts, 1, shift);
             moved = true;
         }
@@ -1061,28 +1406,6 @@ fn show_code_canvas_core(
         }
         if !read_only && ui.key_pressed_on(&res, Key::Redo) {
             want_redo = true;
-        }
-
-        for sc in &ui.input().shortcuts {
-            let cmd = if cfg!(target_os = "macos") {
-                sc.mods.cmd && !sc.mods.ctrl && !sc.mods.alt
-            } else {
-                sc.mods.ctrl && !sc.mods.cmd && !sc.mods.alt
-            };
-            if !cmd {
-                continue;
-            }
-            if let KeyCode::Char(c) = sc.key {
-                match (c.to_ascii_lowercase(), sc.mods.shift) {
-                    ('a', false) => want_select_all = true,
-                    ('c', false) => want_copy = true,
-                    ('x', false) if !read_only => want_cut = true,
-                    ('v', false) if !read_only && !ime_pasted => want_paste = true,
-                    ('z', false) if !read_only => want_undo = true,
-                    ('z', true) | ('y', false) if !read_only => want_redo = true,
-                    _ => {}
-                }
-            }
         }
     }
 
@@ -1213,7 +1536,30 @@ fn show_code_canvas_core(
         moved = true;
     }
 
+    if want_toggle_comment && toggle_line_comment(file, lang) {
+        edited = true;
+        moved = true;
+    }
+    if want_move_lines != 0 && move_selected_lines(file, want_move_lines) {
+        edited = true;
+        moved = true;
+    }
+    if want_delete_lines && delete_selected_lines(file) {
+        edited = true;
+        moved = true;
+    }
+    if want_dup_or_next {
+        let (did_edit, did_move) = duplicate_or_select_next(file);
+        if did_edit {
+            edited = true;
+        }
+        if did_move {
+            moved = true;
+        }
+    }
+
     if edited {
+        file.find.cache_valid = false;
         ui.local_mut(cache_key, EditorDocCacheSlot::default, |slot| {
             slot.valid = false;
         });
@@ -1224,10 +1570,26 @@ fn show_code_canvas_core(
         }
     }
 
-    if moved && vh > 0.0 && vw > 0.0 {
+    let need_center = file.pending_center_caret;
+    let need_reveal_find = file.find.pending_reveal_current || find_out.navigated;
+    let need_scroll_caret = file.pending_scroll_to_caret;
+    if vh > 0.0 && vw > 0.0 && (need_center || need_reveal_find || need_scroll_caret || moved) {
+        file.pending_center_caret = false;
+        file.find.pending_reveal_current = false;
+        file.pending_scroll_to_caret = false;
         if edited {
             let (fresh_starts, fresh_max_units, _) = scan_document_layout(&file.content);
-            ensure_caret_visible(file, &fresh_starts, fresh_max_units, vw, vh, char_w, line_h);
+            if need_center {
+                center_caret_in_viewport(file, &fresh_starts, fresh_max_units, vw, vh, char_w, line_h);
+            } else if need_reveal_find && file.find.open {
+                reveal_match_with_occlusion(file, &fresh_starts, fresh_max_units, vw, vh, char_w, line_h);
+            } else {
+                ensure_caret_visible(file, &fresh_starts, fresh_max_units, vw, vh, char_w, line_h);
+            }
+        } else if need_center {
+            center_caret_in_viewport(file, line_starts, max_line_units, vw, vh, char_w, line_h);
+        } else if need_reveal_find && file.find.open {
+            reveal_match_with_occlusion(file, line_starts, max_line_units, vw, vh, char_w, line_h);
         } else {
             ensure_caret_visible(file, line_starts, max_line_units, vw, vh, char_w, line_h);
         }
@@ -1649,4 +2011,652 @@ fn ensure_caret_visible(
     } else {
         file.scroll_x = file.scroll_x.clamp(0.0, max_scroll_x);
     }
+}
+
+/// Centers the active caret vertically in the viewport (used on search jump / Quick Open / Go to Line).
+fn center_caret_in_viewport(
+    file: &mut FileTabState,
+    starts: &[usize],
+    max_line_units: f32,
+    vw: f32,
+    vh: f32,
+    char_w: f32,
+    line_h: f32,
+) {
+    let line_count = starts.len().max(1);
+    let (li, _) = byte_to_line_col(&file.content, starts, file.cursor);
+    let cy = TOP_PAD + (li as f32) * line_h;
+    let max_scroll = (TOP_PAD + (line_count as f32) * line_h + BOTTOM_PAD - vh).max(0.0);
+    file.scroll_y = (cy - vh * 0.42).clamp(0.0, max_scroll);
+    ensure_caret_visible(file, starts, max_line_units, vw, vh, char_w, line_h);
+}
+
+/// Occlusion-aware scroll reveal for in-file Find navigation: if the active match is off-screen
+/// OR sits underneath the top-right floating Find/Replace bar, centers it vertically in the viewport.
+fn reveal_match_with_occlusion(
+    file: &mut FileTabState,
+    starts: &[usize],
+    max_line_units: f32,
+    vw: f32,
+    vh: f32,
+    char_w: f32,
+    line_h: f32,
+) {
+    let line_count = starts.len().max(1);
+    let (li, _) = byte_to_line_col(&file.content, starts, file.cursor);
+    let cy = TOP_PAD + (li as f32) * line_h;
+    let bar_w = FIND_BAR_WIDTH.min((vw - 28.0).max(280.0));
+    let bar_h = if file.find.replace_open {
+        FIND_BAR_HEIGHT_DOUBLE
+    } else {
+        FIND_BAR_HEIGHT_SINGLE
+    };
+    let bar_left = (vw - bar_w - 14.0).max(0.0);
+    let gutter_w = gutter_width(decimal_digits(line_count).max(2), char_w);
+    let text_origin_x = gutter_w + TEXT_LEFT_GAP;
+    let (ls, le) = line_byte_bounds(&file.content, starts, li);
+    let col_bytes = file.cursor.saturating_sub(ls).min(le - ls);
+    let match_right_x =
+        text_origin_x + line_visual_width(&file.content[ls..ls + col_bytes], char_w) - file.scroll_x;
+    let rel_y = cy - file.scroll_y;
+    let off_screen = rel_y < TOP_PAD || rel_y + line_h > vh - 8.0;
+    let occluded = match_right_x > bar_left - 8.0 && rel_y < bar_h + 16.0;
+    if off_screen || occluded {
+        center_caret_in_viewport(file, starts, max_line_units, vw, vh, char_w, line_h);
+    } else {
+        ensure_caret_visible(file, starts, max_line_units, vw, vh, char_w, line_h);
+    }
+}
+
+/// Counts leading indentation columns (tabs count as 2 columns matching the editor's tab width).
+fn leading_indent_cols(line: &str) -> usize {
+    let mut cols = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => cols += 1,
+            b'\t' => cols += 2,
+            _ => break,
+        }
+    }
+    cols
+}
+
+/// Computes the active indent-guide block `(guide_level, start_line, end_line)` around `cursor_line`.
+fn compute_active_indent_block(
+    content: &str,
+    starts: &[usize],
+    cursor_line: usize,
+) -> Option<(usize, usize, usize)> {
+    let total = starts.len();
+    if cursor_line >= total {
+        return None;
+    }
+    let (ls, le) = line_byte_bounds(content, starts, cursor_line);
+    let cur_cols = leading_indent_cols(&content[ls..le]);
+    let level = cur_cols / 2;
+    if level == 0 {
+        return None;
+    }
+    let min_cols = level * 2;
+    let mut top = cursor_line;
+    let mut steps = 0usize;
+    while top > 0 && steps < 200 {
+        let (pls, ple) = line_byte_bounds(content, starts, top - 1);
+        let prev = &content[pls..ple];
+        if prev.trim().is_empty() || leading_indent_cols(prev) >= min_cols {
+            top -= 1;
+            steps += 1;
+        } else {
+            break;
+        }
+    }
+    let mut bot = cursor_line;
+    steps = 0;
+    while bot + 1 < total && steps < 200 {
+        let (nls, nle) = line_byte_bounds(content, starts, bot + 1);
+        let next = &content[nls..nle];
+        if next.trim().is_empty() || leading_indent_cols(next) >= min_cols {
+            bot += 1;
+            steps += 1;
+        } else {
+            break;
+        }
+    }
+    Some((level, top, bot))
+}
+
+/// Finds matching `()` / `[]` / `{}` bracket byte offsets around `cursor` (bounded to 64 KiB scan).
+fn find_matching_bracket(content: &str, cursor: usize) -> Option<(usize, usize)> {
+    const MAX_SCAN: usize = 65_536;
+    let bytes = content.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut candidates = [None, None];
+    if cursor < bytes.len() && is_bracket_byte(bytes[cursor]) {
+        candidates[0] = Some(cursor);
+    }
+    if cursor > 0 && is_bracket_byte(bytes[cursor - 1]) {
+        candidates[1] = Some(cursor - 1);
+    }
+    for pos in candidates.into_iter().flatten() {
+        let b = bytes[pos];
+        let (partner, forward) = match b {
+            b'(' => (b')', true),
+            b'[' => (b']', true),
+            b'{' => (b'}', true),
+            b')' => (b'(', false),
+            b']' => (b'[', false),
+            b'}' => (b'{', false),
+            _ => continue,
+        };
+        let mut depth = 1i32;
+        if forward {
+            let end = (pos + 1 + MAX_SCAN).min(bytes.len());
+            for (i, &c) in bytes.iter().enumerate().take(end).skip(pos + 1) {
+                if c == b {
+                    depth += 1;
+                } else if c == partner {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((pos, i));
+                    }
+                }
+            }
+        } else {
+            let start = pos.saturating_sub(MAX_SCAN);
+            for i in (start..pos).rev() {
+                let c = bytes[i];
+                if c == b {
+                    depth += 1;
+                } else if c == partner {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((i, pos));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn is_bracket_byte(b: u8) -> bool {
+    matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}')
+}
+
+/// Computes word/selection occurrence ranges for subtle accent highlighting when Find bar is closed.
+/// Bounded to documents `<= 256 KiB` and capped at 400 hits so large buffers stay O(1).
+fn compute_word_occurrences(
+    content: &str,
+    anchor: usize,
+    cursor: usize,
+    sel_range: Option<&Range<usize>>,
+) -> Vec<Range<usize>> {
+    if content.is_empty() || content.len() > 262_144 {
+        return Vec::new();
+    }
+    let (needle, whole_word, skip_range): (&str, bool, Option<Range<usize>>) =
+        if let Some(sel) = sel_range {
+            if sel.len() < 2 || sel.len() > 120 {
+                return Vec::new();
+            }
+            let slice = &content[sel.clone()];
+            if slice.contains('\n') || slice.contains('\r') || slice.trim().is_empty() {
+                return Vec::new();
+            }
+            (slice, false, Some(sel.clone()))
+        } else {
+            let pos = cursor.min(content.len());
+            let mut cur = pos;
+            let at_word = cur < content.len()
+                && content[cur..].chars().next().is_some_and(is_word_char);
+            if !at_word {
+                if cur == 0 {
+                    return Vec::new();
+                }
+                let prev = prev_char_boundary(content, cur);
+                if !content[prev..cur].chars().next().is_some_and(is_word_char) {
+                    return Vec::new();
+                }
+                cur = prev;
+            }
+            let mut ws = cur;
+            while ws > 0 {
+                let p = prev_char_boundary(content, ws);
+                if content[p..ws].chars().next().is_some_and(is_word_char) {
+                    ws = p;
+                } else {
+                    break;
+                }
+            }
+            let mut we = cur;
+            while we < content.len() {
+                if content[we..].chars().next().is_some_and(is_word_char) {
+                    we = next_char_boundary(content, we);
+                } else {
+                    break;
+                }
+            }
+            let word = &content[ws..we];
+            if word.chars().count() < 2 || word.len() > 120 {
+                return Vec::new();
+            }
+            let _ = anchor;
+            (word, true, None)
+        };
+
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos <= content.len() {
+        let Some(rel) = content[pos..].find(needle) else {
+            break;
+        };
+        let s = pos + rel;
+        let e = s + needle.len();
+        let boundary_ok = !whole_word
+            || (!content[..s]
+                .chars()
+                .next_back()
+                .is_some_and(is_word_char)
+                && !content[e..].chars().next().is_some_and(is_word_char));
+        if boundary_ok {
+            if skip_range.as_ref() != Some(&(s..e)) {
+                out.push(s..e);
+                if out.len() >= 400 {
+                    break;
+                }
+            }
+            pos = e;
+        } else {
+            pos = next_char_boundary(content, s);
+        }
+    }
+    // Only show occurrences when there are at least 2 occurrences in the document (or 1 other when selected)
+    if skip_range.is_none() && out.len() < 2 {
+        out.clear();
+    }
+    out
+}
+
+/// Auto-pairs `(`, `[`, `{`, `"`, `'` with wrap-selection and closing delimiter skip-over.
+fn try_auto_pair_input(file: &mut FileTabState, ch: char) -> bool {
+    let pair = match ch {
+        '(' => Some(('(', ')')),
+        '[' => Some(('[', ']')),
+        '{' => Some(('{', '}')),
+        '"' => Some(('"', '"')),
+        '\'' => Some(('\'', '\'')),
+        _ => None,
+    };
+    let sel = ordered_selection(file.anchor, file.cursor);
+
+    // 1) Wrap non-empty selection with opening delimiter
+    if let (Some((open, close)), Some(range)) = (pair, sel.clone()) {
+        push_undo(file);
+        let inner = file.content[range.clone()].to_owned();
+        let mut wrapped = String::with_capacity(inner.len() + 2);
+        wrapped.push(open);
+        wrapped.push_str(&inner);
+        wrapped.push(close);
+        file.content.replace_range(range.clone(), &wrapped);
+        file.anchor = range.start + 1;
+        file.cursor = range.start + 1 + inner.len();
+        file.preferred_col = None;
+        return true;
+    }
+
+    // 2) Skip over matching closing bracket or quote directly after cursor
+    if sel.is_none()
+        && matches!(ch, ')' | ']' | '}' | '"' | '\'')
+        && file.content[file.cursor..].starts_with(ch)
+    {
+        file.cursor += ch.len_utf8();
+        file.anchor = file.cursor;
+        file.preferred_col = None;
+        return true;
+    }
+
+    // 3) Auto-insert pair when next char is not a word char (and for quotes, prev char is not word)
+    if let Some((open, close)) = pair
+        && sel.is_none()
+    {
+        let next_is_word = file.content[file.cursor..]
+            .chars()
+            .next()
+            .is_some_and(is_word_char);
+        let prev_is_word = file.content[..file.cursor]
+            .chars()
+            .next_back()
+            .is_some_and(is_word_char);
+        let is_quote = open == close;
+        if !next_is_word && (!is_quote || !prev_is_word) {
+            push_undo(file);
+            let mut buf = [0u8; 2];
+            buf[0] = open as u8;
+            buf[1] = close as u8;
+            let pair_str = std::str::from_utf8(&buf).unwrap_or("");
+            let pos = file.cursor;
+            file.content.insert_str(pos, pair_str);
+            file.cursor = pos + 1;
+            file.anchor = pos + 1;
+            file.preferred_col = None;
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Deletes an empty auto-pair (`()`, `[]`, `{}`, `""`, `''`) around the caret on Backspace.
+fn try_backspace_pair(file: &mut FileTabState) -> bool {
+    if file.cursor == 0 || file.cursor >= file.content.len() {
+        return false;
+    }
+    let b = file.content.as_bytes();
+    let is_pair = matches!(
+        (b[file.cursor - 1], b[file.cursor]),
+        (b'(', b')') | (b'[', b']') | (b'{', b'}') | (b'"', b'"') | (b'\'', b'\'')
+    );
+    if !is_pair {
+        return false;
+    }
+    push_undo(file);
+    let start = file.cursor - 1;
+    file.content.replace_range(start..start + 2, "");
+    file.cursor = start;
+    file.anchor = start;
+    file.preferred_col = None;
+    true
+}
+
+fn comment_tokens_for_file(path: &std::path::Path, lang: SyntaxLang) -> (&'static str, Option<&'static str>) {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("sql") || e.eq_ignore_ascii_case("lua"))
+    {
+        return ("--", None);
+    }
+    match lang {
+        SyntaxLang::Toml
+        | SyntaxLang::Yaml
+        | SyntaxLang::Python
+        | SyntaxLang::Shell
+        | SyntaxLang::Http => ("#", None),
+        SyntaxLang::Html | SyntaxLang::Markdown => ("<!-- ", Some(" -->")),
+        SyntaxLang::Css => ("/* ", Some(" */")),
+        SyntaxLang::Json
+        | SyntaxLang::JavaScript
+        | SyntaxLang::Rust
+        | SyntaxLang::FormUrlEncoded
+        | SyntaxLang::Plain => ("//", None),
+    }
+}
+
+/// Toggles language-aware line comments (`Mod+/`) across the current line or selected lines.
+fn toggle_line_comment(file: &mut FileTabState, lang: SyntaxLang) -> bool {
+    let (prefix, suffix) = comment_tokens_for_file(&file.path, lang);
+    let reversed = file.anchor > file.cursor;
+    let (sel_start, sel_end) = if reversed {
+        (file.cursor, file.anchor)
+    } else {
+        (file.anchor, file.cursor)
+    };
+    let block_start = file.content[..sel_start].rfind('\n').map_or(0, |i| i + 1);
+    let ends_at_next_col0 =
+        sel_end > sel_start && file.content.as_bytes()[sel_end - 1] == b'\n';
+    let block_end = if ends_at_next_col0 {
+        sel_end - 1
+    } else {
+        file.content[sel_end..]
+            .find('\n')
+            .map_or(file.content.len(), |p| sel_end + p)
+    };
+
+    let lines: Vec<&str> = file.content[block_start..block_end].split('\n').collect();
+    if lines.is_empty() {
+        return false;
+    }
+    let all_commented = lines.iter().filter(|l| !l.trim().is_empty()).all(|l| {
+        let trimmed = l.trim_start();
+        let has_pre = trimmed.starts_with(prefix);
+        let has_suf = suffix.is_none_or(|s| l.trim_end().ends_with(s.trim()));
+        has_pre && has_suf
+    });
+    let has_non_empty = lines.iter().any(|l| !l.trim().is_empty());
+    let uncomment = has_non_empty && all_commented;
+
+    let mut out = String::with_capacity(file.content.len() + lines.len() * (prefix.len() + 2));
+    out.push_str(&file.content[..block_start]);
+    let mut first_delta: isize = 0;
+    let mut total_delta: isize = 0;
+
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let (clean_line, cr) = match line.strip_suffix('\r') {
+            Some(stripped) => (stripped, "\r"),
+            None => (*line, ""),
+        };
+        let delta: isize;
+        if uncomment {
+            let ws_len = clean_line.len() - clean_line.trim_start().len();
+            let rest = &clean_line[ws_len..];
+            if let Some(after_pre) = rest.strip_prefix(prefix) {
+                let mut body = after_pre.strip_prefix(' ').unwrap_or(after_pre);
+                let mut removed = clean_line.len() - ws_len - body.len();
+                if let Some(suf) = suffix {
+                    if let Some(stripped) = body.strip_suffix(suf) {
+                        removed += suf.len();
+                        body = stripped;
+                    } else if let Some(stripped) = body.strip_suffix(suf.trim()) {
+                        removed += suf.trim().len();
+                        body = stripped;
+                    }
+                }
+                out.push_str(&clean_line[..ws_len]);
+                out.push_str(body);
+                out.push_str(cr);
+                delta = -(removed as isize);
+            } else {
+                out.push_str(line);
+                delta = 0;
+            }
+        } else if clean_line.trim().is_empty() && has_non_empty {
+            out.push_str(line);
+            delta = 0;
+        } else {
+            let ws_len = clean_line.len() - clean_line.trim_start().len();
+            out.push_str(&clean_line[..ws_len]);
+            out.push_str(prefix);
+            let mut added = prefix.len();
+            if suffix.is_none() {
+                out.push(' ');
+                added += 1;
+            }
+            out.push_str(&clean_line[ws_len..]);
+            if let Some(suf) = suffix {
+                out.push_str(suf);
+                added += suf.len();
+            }
+            out.push_str(cr);
+            delta = added as isize;
+        }
+        if idx == 0 {
+            first_delta = delta;
+        }
+        total_delta += delta;
+    }
+
+    out.push_str(&file.content[block_end..]);
+    push_undo(file);
+    file.content = out;
+    let new_start = (sel_start as isize + first_delta).clamp(0, file.content.len() as isize) as usize;
+    let new_end = (sel_end as isize + total_delta).clamp(0, file.content.len() as isize) as usize;
+    if reversed {
+        file.cursor = new_start;
+        file.anchor = new_end;
+    } else {
+        file.anchor = new_start;
+        file.cursor = new_end;
+    }
+    file.clamp_offsets();
+    file.preferred_col = None;
+    true
+}
+
+/// Moves the current line (or selected lines) up (`dir < 0`) or down (`dir > 0`) via `Alt+Up/Down`.
+fn move_selected_lines(file: &mut FileTabState, dir: isize) -> bool {
+    let (starts, _, _) = scan_document_layout(&file.content);
+    let line_count = starts.len();
+    if line_count <= 1 {
+        return false;
+    }
+    let reversed = file.anchor > file.cursor;
+    let (sel_start, sel_end) = if reversed {
+        (file.cursor, file.anchor)
+    } else {
+        (file.anchor, file.cursor)
+    };
+    let (first_line, _) = byte_to_line_col(&file.content, &starts, sel_start);
+    let eff_end = if sel_end > sel_start && file.content.as_bytes()[sel_end - 1] == b'\n' {
+        sel_end - 1
+    } else {
+        sel_end
+    };
+    let (last_line, _) = byte_to_line_col(&file.content, &starts, eff_end);
+
+    if dir < 0 && first_line == 0 {
+        return false;
+    }
+    if dir > 0 && last_line + 1 >= line_count {
+        return false;
+    }
+
+    let line_raw = |idx: usize| -> &str {
+        let s = starts[idx];
+        let e = if idx + 1 < line_count {
+            starts[idx + 1] - 1
+        } else {
+            file.content.len()
+        };
+        &file.content[s..e]
+    };
+
+    let mut lines: Vec<&str> = (0..line_count).map(line_raw).collect();
+    let delta_bytes: isize;
+    if dir < 0 {
+        let swap_idx = first_line - 1;
+        let swapped = lines.remove(swap_idx);
+        delta_bytes = -(swapped.len() as isize + 1);
+        lines.insert(last_line, swapped);
+    } else {
+        let swap_idx = last_line + 1;
+        let swapped = lines.remove(swap_idx);
+        delta_bytes = swapped.len() as isize + 1;
+        lines.insert(first_line, swapped);
+    }
+
+    let updated = lines.join("\n");
+    push_undo(file);
+    file.content = updated;
+    let new_start =
+        (sel_start as isize + delta_bytes).clamp(0, file.content.len() as isize) as usize;
+    let new_end = (sel_end as isize + delta_bytes).clamp(0, file.content.len() as isize) as usize;
+    if reversed {
+        file.cursor = new_start;
+        file.anchor = new_end;
+    } else {
+        file.anchor = new_start;
+        file.cursor = new_end;
+    }
+    file.clamp_offsets();
+    file.preferred_col = None;
+    true
+}
+
+/// Deletes the current line or all selected lines (`Mod+Shift+K`).
+fn delete_selected_lines(file: &mut FileTabState) -> bool {
+    if file.content.is_empty() {
+        return false;
+    }
+    let (sel_start, sel_end) = if file.anchor <= file.cursor {
+        (file.anchor, file.cursor)
+    } else {
+        (file.cursor, file.anchor)
+    };
+    let line_start = file.content[..sel_start].rfind('\n').map_or(0, |i| i + 1);
+    let eff_end = if sel_end > sel_start && file.content.as_bytes()[sel_end - 1] == b'\n' {
+        sel_end - 1
+    } else {
+        sel_end
+    };
+    let after_end = file.content[eff_end..]
+        .find('\n')
+        .map_or(file.content.len(), |rel| eff_end + rel + 1);
+    let (del_start, del_end) = if after_end == file.content.len() && line_start > 0 {
+        (line_start - 1, after_end)
+    } else {
+        (line_start, after_end)
+    };
+    push_undo(file);
+    file.content.replace_range(del_start..del_end, "");
+    let next = del_start.min(file.content.len());
+    file.cursor = next;
+    file.anchor = next;
+    file.clamp_offsets();
+    file.preferred_col = None;
+    true
+}
+
+/// `Mod+D`: duplicates current line below when no selection; when a single-line selection exists,
+/// jumps to and selects the next occurrence (or duplicates the selection if it is unique).
+fn duplicate_or_select_next(file: &mut FileTabState) -> (bool /* edited */, bool /* moved */) {
+    if let Some(sel) = ordered_selection(file.anchor, file.cursor) {
+        let needle = &file.content[sel.clone()];
+        if !needle.contains('\n') && !needle.contains('\r') && !needle.is_empty() {
+            let next_hit = file.content[sel.end..]
+                .find(needle)
+                .map(|rel| sel.end + rel)
+                .or_else(|| {
+                    file.content[..sel.start]
+                        .find(needle)
+                });
+            if let Some(pos) = next_hit {
+                file.anchor = pos;
+                file.cursor = pos + needle.len();
+                file.preferred_col = None;
+                return (false, true);
+            }
+        }
+        // Unique or multi-line selection -> duplicate selected text right after selection
+        let dup = file.content[sel.clone()].to_owned();
+        push_undo(file);
+        file.content.insert_str(sel.end, &dup);
+        file.anchor = sel.end;
+        file.cursor = sel.end + dup.len();
+        file.preferred_col = None;
+        return (true, true);
+    }
+
+    let ls = file.content[..file.cursor].rfind('\n').map_or(0, |i| i + 1);
+    let le = file.content[file.cursor..]
+        .find('\n')
+        .map_or(file.content.len(), |rel| file.cursor + rel);
+    let line_text = file.content[ls..le].to_owned();
+    let col_off = file.cursor - ls;
+    push_undo(file);
+    let mut insert = String::with_capacity(line_text.len() + 1);
+    insert.push('\n');
+    insert.push_str(&line_text);
+    file.content.insert_str(le, &insert);
+    let new_pos = (le + 1 + col_off).min(file.content.len());
+    file.cursor = new_pos;
+    file.anchor = new_pos;
+    file.clamp_offsets();
+    file.preferred_col = None;
+    (true, true)
 }

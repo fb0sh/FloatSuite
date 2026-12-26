@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +23,9 @@ use floatsuite_core::proxy_rules::{
     UpstreamProxyRule, extract_path_extension,
 };
 use floatsuite_core::repeater::SendOptions;
+use floatsuite_core::search::{
+    CompiledMatcher, FileSearchResult, SearchQuery, parse_goto_target, resolve_goto_line,
+};
 use floatsuite_core::sqlite_viewer::{
     DEFAULT_SQLITE_PAGE_LIMIT, SqlitePageQuery, SqlitePageResult, SqliteSchemaSummary,
 };
@@ -102,7 +105,84 @@ impl TerminalSelection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarMode {
     Files,
+    Search,
     Modules,
+}
+
+/// Per-editor floating Find & Replace state (embedded in every [`FileTabState`], so code tabs,
+/// Markdown/TOML source panes, and Repeater/History/Proxy HTTP panes all get independent Find).
+#[derive(Debug, Clone, Default)]
+pub struct EditorFindState {
+    pub open: bool,
+    pub replace_open: bool,
+    pub query: String,
+    pub replacement: String,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+    pub matches: Vec<std::ops::Range<usize>>,
+    pub current: Option<usize>,
+    pub error: Option<String>,
+    pub pending_open_seed: bool,
+    pub pending_focus_find: bool,
+    pub pending_focus_replace: bool,
+    pub pending_reveal_current: bool,
+    /// `+1` for `FindNext`, `-1` for `FindPrev`, `0` for idle.
+    pub pending_step: i8,
+    pub cache_fp: (usize, u64),
+    pub cache_query: String,
+    pub cache_flags: (bool, bool, bool),
+    pub cache_valid: bool,
+}
+
+/// Global workspace Search & Replace state rendered in the sidebar `Search` tab.
+#[derive(Debug, Clone, Default)]
+pub struct GlobalSearchState {
+    pub query: String,
+    pub replace: String,
+    pub include_glob: String,
+    pub exclude_glob: String,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+    pub include_ignored: bool,
+    pub replace_open: bool,
+    pub filters_open: bool,
+    pub active_search_id: u64,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub debounce_deadline: Option<Instant>,
+    pub running: bool,
+    pub scanned_files: usize,
+    pub total_matches: usize,
+    pub truncated: bool,
+    pub error: Option<String>,
+    pub results: Vec<FileSearchResult>,
+    pub collapsed_files: HashSet<PathBuf>,
+    pub selected_row: Option<usize>,
+    pub pending_focus_query: bool,
+    pub pending_focus_replace: bool,
+}
+
+/// Quick Open (`Mod+P`) floating file-picker overlay state.
+#[derive(Debug, Clone, Default)]
+pub struct QuickOpenState {
+    pub open: bool,
+    pub query: String,
+    pub selected: usize,
+    pub cached_paths: Vec<(PathBuf, String)>,
+    pub pending_focus: bool,
+}
+
+/// Go to Line (`Ctrl+G`) floating overlay state with live scroll preview and `Esc` restore.
+#[derive(Debug, Clone, Default)]
+pub struct GoToLineState {
+    pub open: bool,
+    pub input: String,
+    pub origin_scroll_y: Option<f32>,
+    pub origin_cursor: Option<usize>,
+    pub origin_anchor: Option<usize>,
+    pub total_lines: usize,
+    pub pending_focus: bool,
 }
 
 /// In-app file/folder clipboard for sidebar Copy / Cut / Paste (single or multi-select).
@@ -417,6 +497,11 @@ pub struct FileTabState {
     pub md_toc_open: bool,
     pub md_jump_line: Option<usize>,
     pub md_active_heading: Option<usize>,
+    pub find: EditorFindState,
+    pub pending_scroll_to_caret: bool,
+    pub pending_center_caret: bool,
+    pub pending_focus_editor: bool,
+    pub last_focus_tick: u64,
     text_meta_cache: Cell<FileTextMetaCache>,
 }
 
@@ -466,6 +551,11 @@ impl FileTabState {
             md_toc_open: false,
             md_jump_line: None,
             md_active_heading: None,
+            find: EditorFindState::default(),
+            pending_scroll_to_caret: false,
+            pending_center_caret: false,
+            pending_focus_editor: false,
+            last_focus_tick: 0,
             text_meta_cache: Cell::new(FileTextMetaCache::default()),
         }
     }
@@ -613,6 +703,48 @@ fn snap_char_boundary(s: &str, idx: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+/// Resolves a 0-based `(line_0, col_0)` or explicit `byte_range` inside `text` into valid
+/// UTF-8 `(anchor, cursor)` byte offsets.
+fn resolve_range_in_text(
+    text: &str,
+    line_0: usize,
+    col_0: Option<usize>,
+    byte_range: Option<std::ops::Range<usize>>,
+) -> (usize, usize) {
+    if let Some(r) = byte_range {
+        let s = snap_char_boundary(text, r.start);
+        let e = snap_char_boundary(text, r.end.max(s));
+        return (s, e);
+    }
+    let mut cur_line = 0usize;
+    let mut line_start = 0usize;
+    for (idx, b) in text.bytes().enumerate() {
+        if cur_line == line_0 {
+            break;
+        }
+        if b == b'\n' {
+            cur_line += 1;
+            line_start = idx + 1;
+        }
+    }
+    let mut line_end = text[line_start..]
+        .find('\n')
+        .map_or(text.len(), |rel| line_start + rel);
+    if line_end > line_start && text.as_bytes().get(line_end - 1) == Some(&b'\r') {
+        line_end -= 1;
+    }
+    let line_str = &text[line_start..line_end];
+    let col_bytes = match col_0 {
+        Some(c) => line_str
+            .char_indices()
+            .nth(c)
+            .map_or(line_str.len(), |(i, _)| i),
+        None => 0,
+    };
+    let pos = snap_char_boundary(text, line_start + col_bytes);
+    (pos, pos)
 }
 
 /// Recorded response entry in a Repeater tab's session history.
@@ -2296,6 +2428,9 @@ pub struct FloatSuiteApp {
     pub sidebar_width: f32,
     pub sidebar_drag: Option<SidebarDrag>,
     pub sidebar_mode: SidebarMode,
+    pub global_search: GlobalSearchState,
+    pub quick_open: QuickOpenState,
+    pub goto_line: GoToLineState,
     pub ai_panel_visible: bool,
     pub ai_panel_width: f32,
     pub ai_panel_drag: Option<SidebarDrag>,
@@ -2495,6 +2630,9 @@ impl FloatSuiteApp {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             sidebar_drag: None,
             sidebar_mode: SidebarMode::Files,
+            global_search: GlobalSearchState::default(),
+            quick_open: QuickOpenState::default(),
+            goto_line: GoToLineState::default(),
             ai_panel_visible: false,
             ai_panel_width: DEFAULT_AI_PANEL_WIDTH,
             ai_panel_drag: None,
@@ -2683,6 +2821,16 @@ impl FloatSuiteApp {
         self.file_clipboard = None;
         self.sidebar_modal = None;
         self.sidebar_modal_input.clear();
+        self.cancel_global_search();
+        self.global_search.results.clear();
+        self.global_search.collapsed_files.clear();
+        self.global_search.total_matches = 0;
+        self.global_search.scanned_files = 0;
+        self.global_search.truncated = false;
+        self.global_search.error = None;
+        self.global_search.selected_row = None;
+        self.quick_open = QuickOpenState::default();
+        self.goto_line = GoToLineState::default();
         self.sidebar_modal_error = None;
         self.sidebar_inline_focus_pending = false;
         self.pending_delete_paths.clear();
@@ -9289,6 +9437,790 @@ impl FloatSuiteApp {
         crate::file_dialog::show_dialog(ui, &self.file_dialogs, purpose, dialog);
     }
 
+    /// Returns the currently selected single-line text (<200 bytes) in the active editor tab,
+    /// used to pre-seed Global Workspace Search (`Mod+Shift+F`).
+    fn active_editor_selection_seed(&self) -> Option<String> {
+        let kind = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind)?;
+        let extract = |text: &str, anchor: usize, cursor: usize| -> Option<String> {
+            if anchor == cursor {
+                return None;
+            }
+            let (s, e) = if anchor < cursor {
+                (anchor, cursor)
+            } else {
+                (cursor, anchor)
+            };
+            let s = snap_char_boundary(text, s);
+            let e = snap_char_boundary(text, e);
+            if e <= s || e - s >= 200 {
+                return None;
+            }
+            let slice = &text[s..e];
+            if slice.contains('\n') || slice.contains('\r') {
+                return None;
+            }
+            Some(slice.to_owned())
+        };
+        match kind {
+            TabKind::File(fid) => {
+                let f = self.files.get(&fid)?;
+                extract(&f.content, f.anchor, f.cursor)
+            }
+            TabKind::Repeater(rid) => {
+                let r = self.repeaters.get(&rid)?;
+                if r.resp_canvas.last_focus_tick > r.req_canvas.last_focus_tick {
+                    extract(&r.resp_view_text, r.resp_canvas.anchor, r.resp_canvas.cursor)
+                } else {
+                    extract(&r.raw_editor, r.req_canvas.anchor, r.req_canvas.cursor)
+                }
+            }
+            TabKind::History => {
+                if self.history.resp_canvas.last_focus_tick > self.history.req_canvas.last_focus_tick
+                {
+                    extract(
+                        &self.history.resp_inspector_text,
+                        self.history.resp_canvas.anchor,
+                        self.history.resp_canvas.cursor,
+                    )
+                } else {
+                    extract(
+                        &self.history.req_inspector_text,
+                        self.history.req_canvas.anchor,
+                        self.history.req_canvas.cursor,
+                    )
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves the active editor `FileTabState` for in-file Find/Replace/Go-to-Line commands,
+    /// closing any sibling find bar inside multi-pane views (Repeater / History / Proxy).
+    fn active_find_target_mut(&mut self) -> Option<(&mut FileTabState, bool /* read_only */)> {
+        let kind = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind)?;
+        match kind {
+            TabKind::File(fid) => {
+                let file = self.files.get_mut(&fid)?;
+                if file.load_failed {
+                    return None;
+                }
+                // Switch dual-mode visual/preview tabs into Source mode so Find / Go-to-Line is visible.
+                if file.uses_visual_toml_editor() && file.toml_mode == TomlEditMode::Visual {
+                    file.toml_mode = TomlEditMode::Source;
+                }
+                if file.is_markdown() && file.md_mode == MarkdownViewMode::Preview {
+                    file.md_mode = MarkdownViewMode::Source;
+                }
+                Some((file, false))
+            }
+            TabKind::Repeater(rid) => {
+                let rep = self.repeaters.get_mut(&rid)?;
+                let resp_visible = rep.view_mode != PayloadViewMode::Render
+                    && !rep.resp_view_text.is_empty();
+                let use_resp =
+                    resp_visible && rep.resp_canvas.last_focus_tick > rep.req_canvas.last_focus_tick;
+                if use_resp {
+                    rep.req_canvas.find.open = false;
+                    Some((&mut rep.resp_canvas, true))
+                } else {
+                    rep.resp_canvas.find.open = false;
+                    Some((&mut rep.req_canvas, rep.parse_failed))
+                }
+            }
+            TabKind::History => {
+                let resp_visible = self.history.resp_view != PayloadViewMode::Render
+                    && !self.history.resp_inspector_text.is_empty();
+                let req_visible = !self.history.req_inspector_text.is_empty();
+                if !resp_visible && !req_visible {
+                    return None;
+                }
+                let use_resp = resp_visible
+                    && (self.history.resp_canvas.last_focus_tick
+                        >= self.history.req_canvas.last_focus_tick
+                        || !req_visible);
+                if use_resp {
+                    self.history.req_canvas.find.open = false;
+                    Some((&mut self.history.resp_canvas, true))
+                } else {
+                    self.history.resp_canvas.find.open = false;
+                    Some((&mut self.history.req_canvas, true))
+                }
+            }
+            TabKind::Proxy => {
+                self.proxy.editor_req_id?;
+                let is_resp = self
+                    .proxy
+                    .queue
+                    .iter()
+                    .find(|q| Some(q.id) == self.proxy.editor_req_id)
+                    .is_some_and(|q| q.direction == floatsuite_proxy::InterceptDirection::Response);
+                if is_resp {
+                    let use_assoc = !self.proxy.assoc_req_display.is_empty()
+                        && self.proxy.assoc_req_canvas.last_focus_tick
+                            > self.proxy.editor_canvas.last_focus_tick
+                        && self.proxy.assoc_req_canvas.last_focus_tick
+                            > self.proxy.pretty_canvas.last_focus_tick;
+                    if use_assoc {
+                        self.proxy.editor_canvas.find.open = false;
+                        self.proxy.pretty_canvas.find.open = false;
+                        Some((&mut self.proxy.assoc_req_canvas, true))
+                    } else if self.proxy.response_view == PayloadViewMode::Pretty {
+                        self.proxy.assoc_req_canvas.find.open = false;
+                        self.proxy.editor_canvas.find.open = false;
+                        Some((&mut self.proxy.pretty_canvas, true))
+                    } else if self.proxy.response_view == PayloadViewMode::Raw {
+                        self.proxy.assoc_req_canvas.find.open = false;
+                        self.proxy.pretty_canvas.find.open = false;
+                        Some((&mut self.proxy.editor_canvas, false))
+                    } else {
+                        None
+                    }
+                } else {
+                    match self.proxy.request_view {
+                        ProxyRequestViewMode::Raw => {
+                            self.proxy.pretty_canvas.find.open = false;
+                            Some((&mut self.proxy.editor_canvas, false))
+                        }
+                        ProxyRequestViewMode::Pretty => {
+                            self.proxy.editor_canvas.find.open = false;
+                            Some((&mut self.proxy.pretty_canvas, true))
+                        }
+                        ProxyRequestViewMode::Hex => None,
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Opens (or re-focuses) the floating Find / Replace bar in the active editor or HTTP pane.
+    pub fn trigger_find_in_active_pane(&mut self, open_replace: bool) {
+        let Some((editor, read_only)) = self.active_find_target_mut() else {
+            return;
+        };
+        let was_open = editor.find.open;
+        editor.find.open = true;
+        if open_replace && !read_only {
+            editor.find.replace_open = true;
+        } else if read_only {
+            editor.find.replace_open = false;
+        }
+        if !was_open {
+            editor.find.pending_open_seed = true;
+        }
+        if open_replace && !read_only && !editor.find.query.is_empty() && was_open {
+            editor.find.pending_focus_replace = true;
+            editor.find.pending_focus_find = false;
+        } else {
+            editor.find.pending_focus_find = true;
+            editor.find.pending_focus_replace = false;
+        }
+        editor.find.pending_reveal_current = true;
+    }
+
+    /// Steps to the next (`delta > 0`) or previous (`delta < 0`) in-file match.
+    pub fn trigger_find_step_in_active_pane(&mut self, delta: i8) {
+        let Some((editor, _)) = self.active_find_target_mut() else {
+            return;
+        };
+        if !editor.find.open && editor.find.query.is_empty() {
+            return;
+        }
+        editor.find.open = true;
+        editor.find.pending_step = delta;
+    }
+
+    /// Opens the sidebar `Search` tab (`Mod+Shift+F` / `Mod+Shift+H`), expanding the sidebar if
+    /// collapsed and seeding the search input from any single-line editor selection.
+    pub fn open_global_search(&mut self, open_replace: bool) {
+        let seed = self.active_editor_selection_seed();
+        self.sidebar_visible = true;
+        self.sidebar_mode = SidebarMode::Search;
+        if open_replace {
+            self.global_search.replace_open = true;
+        }
+        if let Some(sel) = seed
+            && !sel.trim().is_empty()
+        {
+            let changed = self.global_search.query != sel;
+            self.global_search.query = sel;
+            if changed {
+                self.schedule_global_search(true);
+            }
+        }
+        if open_replace && !self.global_search.query.is_empty() {
+            self.global_search.pending_focus_replace = true;
+            self.global_search.pending_focus_query = false;
+        } else {
+            self.global_search.pending_focus_query = true;
+            self.global_search.pending_focus_replace = false;
+        }
+    }
+
+    /// Cancels any active background workspace search.
+    pub fn cancel_global_search(&mut self) {
+        if let Some(cancel) = self.global_search.cancel_flag.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.global_search.debounce_deadline = None;
+        self.global_search.running = false;
+    }
+
+    /// Clears global search query, results, and errors.
+    pub fn clear_global_search(&mut self) {
+        self.cancel_global_search();
+        self.global_search.query.clear();
+        self.global_search.results.clear();
+        self.global_search.collapsed_files.clear();
+        self.global_search.total_matches = 0;
+        self.global_search.scanned_files = 0;
+        self.global_search.truncated = false;
+        self.global_search.error = None;
+        self.global_search.selected_row = None;
+    }
+
+    /// Schedules a debounced (or immediate) workspace search.
+    pub fn schedule_global_search(&mut self, immediate: bool) {
+        if self.global_search.query.is_empty() {
+            self.cancel_global_search();
+            self.global_search.results.clear();
+            self.global_search.collapsed_files.clear();
+            self.global_search.total_matches = 0;
+            self.global_search.scanned_files = 0;
+            self.global_search.truncated = false;
+            self.global_search.error = None;
+            return;
+        }
+        if immediate {
+            self.start_global_search();
+        } else {
+            if let Some(cancel) = self.global_search.cancel_flag.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            self.global_search.debounce_deadline =
+                Some(Instant::now() + Duration::from_millis(120));
+        }
+    }
+
+    /// Collects current in-memory dirty buffers across open file tabs & Repeater `.http` tabs
+    /// so workspace search overlays unsaved edits accurately.
+    fn collect_dirty_search_buffers(&self) -> HashMap<PathBuf, String> {
+        let mut map = HashMap::new();
+        for file in self.files.values() {
+            if file.dirty && !file.load_failed {
+                map.insert(file.path.clone(), file.content.clone());
+            }
+        }
+        for rep in self.repeaters.values() {
+            if rep.dirty
+                && let Some(path) = rep.path.as_ref()
+            {
+                map.insert(path.clone(), rep.raw_editor.clone());
+            }
+        }
+        map
+    }
+
+    /// Immediately launches a non-blocking streaming workspace search on the background pool.
+    pub fn start_global_search(&mut self) {
+        self.cancel_global_search();
+        let Some(root) = self.workspace.as_ref().map(|ws| ws.root.clone()) else {
+            self.global_search.results.clear();
+            self.global_search.total_matches = 0;
+            self.global_search.error = Some("请先打开工作区目录".to_owned());
+            return;
+        };
+        if self.global_search.query.is_empty() {
+            self.global_search.results.clear();
+            self.global_search.total_matches = 0;
+            self.global_search.error = None;
+            return;
+        }
+
+        let next_id = self.global_search.active_search_id.saturating_add(1);
+        self.global_search.active_search_id = next_id;
+        self.global_search.results.clear();
+        self.global_search.collapsed_files.clear();
+        self.global_search.total_matches = 0;
+        self.global_search.scanned_files = 0;
+        self.global_search.truncated = false;
+        self.global_search.error = None;
+        self.global_search.running = true;
+        self.global_search.selected_row = None;
+
+        let query = SearchQuery {
+            pattern: self.global_search.query.clone(),
+            case_sensitive: self.global_search.case_sensitive,
+            whole_word: self.global_search.whole_word,
+            is_regex: self.global_search.regex,
+            include_globs: self.global_search.include_glob.clone(),
+            exclude_globs: self.global_search.exclude_glob.clone(),
+            include_ignored: self.global_search.include_ignored,
+        };
+        let dirty = self.collect_dirty_search_buffers();
+        let cancel = self
+            .backend
+            .start_workspace_search(next_id, root, query, dirty);
+        self.global_search.cancel_flag = Some(cancel);
+    }
+
+    /// Executes Global Replace across all currently matched files: updates open file tabs in-memory
+    /// (with atomic undo snapshots pushed!) and dispatches non-open files to the background pool
+    /// for atomic disk replacement.
+    pub fn execute_global_replace(&mut self) {
+        if self.global_search.query.is_empty() || self.global_search.results.is_empty() {
+            return;
+        }
+        let query = SearchQuery {
+            pattern: self.global_search.query.clone(),
+            case_sensitive: self.global_search.case_sensitive,
+            whole_word: self.global_search.whole_word,
+            is_regex: self.global_search.regex,
+            include_globs: self.global_search.include_glob.clone(),
+            exclude_globs: self.global_search.exclude_glob.clone(),
+            include_ignored: self.global_search.include_ignored,
+        };
+        let matcher = match CompiledMatcher::compile(&query) {
+            Ok(m) => m,
+            Err(err) => {
+                self.global_search.error = Some(err);
+                return;
+            }
+        };
+        let replacement = self.global_search.replace.clone();
+        let matched_paths: Vec<PathBuf> = self
+            .global_search
+            .results
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+
+        let mut open_paths_handled: HashSet<PathBuf> = HashSet::new();
+        let mut open_files_changed = 0usize;
+        let mut open_replacements = 0usize;
+        let mut dirty_tabs_to_mark: Vec<(u64, bool)> = Vec::new();
+        let mut clean_open_to_disk: Vec<PathBuf> = Vec::new();
+
+        for (&tab_id, file) in &mut self.files {
+            if !matched_paths.contains(&file.path) || file.load_failed {
+                continue;
+            }
+            let (updated, count) = matcher.replace_all(&file.content, &replacement);
+            open_paths_handled.insert(file.path.clone());
+            if count == 0 {
+                continue;
+            }
+            if file.undo_stack.len() >= 200 {
+                file.undo_stack.remove(0);
+            }
+            file.undo_stack.push(EditorSnapshot {
+                content: file.content.clone(),
+                cursor: file.cursor,
+                anchor: file.anchor,
+            });
+            file.redo_stack.clear();
+            let was_dirty = file.dirty;
+            file.content = updated;
+            file.clamp_offsets();
+            file.find.cache_valid = false;
+            open_files_changed += 1;
+            open_replacements += count;
+            if was_dirty {
+                file.dirty = file.content != file.saved_content;
+                dirty_tabs_to_mark.push((tab_id, file.dirty));
+            } else {
+                // Keep clean open tabs synced with disk as well while preserving Undo!
+                clean_open_to_disk.push(file.path.clone());
+                file.saved_content = file.content.clone();
+                file.dirty = false;
+                dirty_tabs_to_mark.push((tab_id, false));
+            }
+        }
+        for (tab_id, dirty) in dirty_tabs_to_mark {
+            self.set_tab_dirty(tab_id, dirty);
+        }
+
+        let mut disk_paths: Vec<PathBuf> = matched_paths
+            .into_iter()
+            .filter(|p| !open_paths_handled.contains(p))
+            .collect();
+        disk_paths.extend(clean_open_to_disk);
+
+        if open_replacements > 0 {
+            self.status_message = Some(format!(
+                "已在 {open_files_changed} 个已打开标签页中替换 {open_replacements} 处"
+            ));
+        }
+
+        if disk_paths.is_empty() {
+            self.start_global_search();
+        } else {
+            self.backend
+                .replace_workspace_files(disk_paths, query, replacement);
+        }
+    }
+
+    /// Opens `path` (reusing an open tab when present), switches `.md`/`.toml` dual-mode tabs to
+    /// Source mode when needed, jumps to `line_0`, selects `byte_range` (if any), centers scroll,
+    /// and focuses the editor.
+    pub fn open_file_at_range(
+        &mut self,
+        path: PathBuf,
+        line_0: usize,
+        byte_range: Option<std::ops::Range<usize>>,
+    ) {
+        let is_http = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("http"));
+        if is_http {
+            self.open_repeater_file(path);
+            if let Some(TabKind::Repeater(rid)) = self
+                .active_tab_id
+                .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+                .map(|t| t.kind)
+                && let Some(rep) = self.repeaters.get_mut(&rid)
+            {
+                let (anchor, cursor) =
+                    resolve_range_in_text(&rep.raw_editor, line_0, None, byte_range);
+                rep.req_canvas.anchor = anchor;
+                rep.req_canvas.cursor = cursor;
+                rep.req_canvas.preferred_col = None;
+                rep.req_canvas.pending_center_caret = true;
+                rep.req_canvas.pending_focus_editor = true;
+            }
+            return;
+        }
+
+        self.open_file_tab(path);
+        if let Some(TabKind::File(fid)) = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind)
+            && let Some(file) = self.files.get_mut(&fid)
+        {
+            if file.is_markdown() && file.md_mode == MarkdownViewMode::Preview {
+                file.md_mode = MarkdownViewMode::Source;
+            }
+            if file.uses_visual_toml_editor() && file.toml_mode == TomlEditMode::Visual {
+                file.toml_mode = TomlEditMode::Source;
+            }
+            let (anchor, cursor) =
+                resolve_range_in_text(&file.content, line_0, None, byte_range);
+            file.anchor = anchor;
+            file.cursor = cursor;
+            file.preferred_col = None;
+            file.pending_center_caret = true;
+            file.pending_focus_editor = true;
+        }
+    }
+
+    /// Opens `path` and jumps to 0-based `(line_0, col_0)` (used by Quick Open `file:line:col`).
+    pub fn open_file_at_line_col(&mut self, path: PathBuf, line_0: usize, col_0: Option<usize>) {
+        let is_http = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("http"));
+        if is_http {
+            self.open_repeater_file(path);
+            if let Some(TabKind::Repeater(rid)) = self
+                .active_tab_id
+                .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+                .map(|t| t.kind)
+                && let Some(rep) = self.repeaters.get_mut(&rid)
+            {
+                let (anchor, cursor) = resolve_range_in_text(&rep.raw_editor, line_0, col_0, None);
+                rep.req_canvas.anchor = anchor;
+                rep.req_canvas.cursor = cursor;
+                rep.req_canvas.preferred_col = None;
+                rep.req_canvas.pending_center_caret = true;
+                rep.req_canvas.pending_focus_editor = true;
+            }
+            return;
+        }
+
+        self.open_file_tab(path);
+        if let Some(TabKind::File(fid)) = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind)
+            && let Some(file) = self.files.get_mut(&fid)
+        {
+            if file.is_markdown() && file.md_mode == MarkdownViewMode::Preview {
+                file.md_mode = MarkdownViewMode::Source;
+            }
+            if file.uses_visual_toml_editor() && file.toml_mode == TomlEditMode::Visual {
+                file.toml_mode = TomlEditMode::Source;
+            }
+            let (anchor, cursor) = resolve_range_in_text(&file.content, line_0, col_0, None);
+            file.anchor = anchor;
+            file.cursor = cursor;
+            file.preferred_col = None;
+            file.pending_center_caret = true;
+            file.pending_focus_editor = true;
+        }
+    }
+
+    /// Opens Quick Open (`Mod+P`), flattening the already-cached workspace trees with zero disk IO.
+    pub fn open_quick_open(&mut self) {
+        self.goto_line.open = false;
+        let mut paths = Vec::new();
+        let root = self.workspace.as_ref().map(|ws| ws.root.clone());
+        let mut collect = |nodes: &[FileTreeNode]| {
+            fn walk(nodes: &[FileTreeNode], root: Option<&Path>, out: &mut Vec<(PathBuf, String)>) {
+                for node in nodes {
+                    if node.is_dir {
+                        walk(&node.children, root, out);
+                    } else {
+                        let rel = root
+                            .and_then(|r| node.path.strip_prefix(r).ok())
+                            .unwrap_or(&node.path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        out.push((node.path.clone(), rel));
+                    }
+                }
+            }
+            walk(nodes, root.as_deref(), &mut paths);
+        };
+        collect(&self.file_tree);
+        collect(&self.floatsuite_tree);
+        paths.sort_by(|a, b| a.1.cmp(&b.1));
+        paths.dedup_by(|a, b| a.0 == b.0);
+
+        self.quick_open.open = true;
+        self.quick_open.query.clear();
+        self.quick_open.selected = 0;
+        self.quick_open.cached_paths = paths;
+        self.quick_open.pending_focus = true;
+    }
+
+    /// Closes Quick Open (`Mod+P`).
+    pub fn close_quick_open(&mut self) {
+        self.quick_open.open = false;
+        self.quick_open.pending_focus = false;
+    }
+
+    /// Opens Go to Line (`Ctrl+G`) for the active editor, saving its origin scroll/caret for `Esc`.
+    pub fn open_goto_line(&mut self) {
+        self.quick_open.open = false;
+        let Some((scroll_y, cursor, anchor, total_lines)) = self.active_goto_snapshot() else {
+            return;
+        };
+        self.goto_line = GoToLineState {
+            open: true,
+            input: String::new(),
+            origin_scroll_y: Some(scroll_y),
+            origin_cursor: Some(cursor),
+            origin_anchor: Some(anchor),
+            total_lines,
+            pending_focus: true,
+        };
+    }
+
+    fn active_goto_snapshot(&mut self) -> Option<(f32, usize, usize, usize)> {
+        let kind = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind)?;
+        match kind {
+            TabKind::File(fid) => {
+                let f = self.files.get_mut(&fid)?;
+                if f.load_failed {
+                    return None;
+                }
+                if f.is_markdown() && f.md_mode == MarkdownViewMode::Preview {
+                    f.md_mode = MarkdownViewMode::Source;
+                }
+                if f.uses_visual_toml_editor() && f.toml_mode == TomlEditMode::Visual {
+                    f.toml_mode = TomlEditMode::Source;
+                }
+                let lines = f.content.bytes().filter(|&b| b == b'\n').count() + 1;
+                Some((f.scroll_y, f.cursor, f.anchor, lines))
+            }
+            TabKind::Repeater(rid) => {
+                let r = self.repeaters.get(&rid)?;
+                let use_resp = r.view_mode != PayloadViewMode::Render
+                    && !r.resp_view_text.is_empty()
+                    && r.resp_canvas.last_focus_tick > r.req_canvas.last_focus_tick;
+                if use_resp {
+                    let lines = r.resp_view_text.bytes().filter(|&b| b == b'\n').count() + 1;
+                    Some((r.resp_canvas.scroll_y, r.resp_canvas.cursor, r.resp_canvas.anchor, lines))
+                } else {
+                    let lines = r.raw_editor.bytes().filter(|&b| b == b'\n').count() + 1;
+                    Some((r.req_canvas.scroll_y, r.req_canvas.cursor, r.req_canvas.anchor, lines))
+                }
+            }
+            TabKind::History => {
+                let use_resp = self.history.resp_view != PayloadViewMode::Render
+                    && !self.history.resp_inspector_text.is_empty()
+                    && self.history.resp_canvas.last_focus_tick
+                        >= self.history.req_canvas.last_focus_tick;
+                if use_resp {
+                    let lines = self
+                        .history
+                        .resp_inspector_text
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count()
+                        + 1;
+                    Some((
+                        self.history.resp_canvas.scroll_y,
+                        self.history.resp_canvas.cursor,
+                        self.history.resp_canvas.anchor,
+                        lines,
+                    ))
+                } else if !self.history.req_inspector_text.is_empty() {
+                    let lines = self
+                        .history
+                        .req_inspector_text
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count()
+                        + 1;
+                    Some((
+                        self.history.req_canvas.scroll_y,
+                        self.history.req_canvas.cursor,
+                        self.history.req_canvas.anchor,
+                        lines,
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Live-scrolls the active editor to preview the parsed Go-to-Line target while typing.
+    pub fn preview_goto_line(&mut self) {
+        if !self.goto_line.open {
+            return;
+        }
+        let Some((signed_line, col_1)) = parse_goto_target(&self.goto_line.input) else {
+            if let Some(orig_y) = self.goto_line.origin_scroll_y
+                && let Some((editor, _)) = self.active_find_target_mut()
+            {
+                editor.scroll_y = orig_y;
+            }
+            return;
+        };
+        let total = self.goto_line.total_lines.max(1);
+        let line_0 = resolve_goto_line(signed_line, total);
+        let col_0 = col_1.map(|c| c.saturating_sub(1));
+        self.apply_goto_to_active_editor(line_0, col_0, false);
+    }
+
+    /// Commits the parsed Go-to-Line target, focuses the editor, and closes the overlay.
+    pub fn commit_goto_line(&mut self) {
+        if let Some((signed_line, col_1)) = parse_goto_target(&self.goto_line.input) {
+            let total = self.goto_line.total_lines.max(1);
+            let line_0 = resolve_goto_line(signed_line, total);
+            let col_0 = col_1.map(|c| c.saturating_sub(1));
+            self.apply_goto_to_active_editor(line_0, col_0, true);
+        }
+        self.goto_line.open = false;
+        self.goto_line.pending_focus = false;
+        if let Some((editor, _)) = self.active_find_target_mut() {
+            editor.pending_focus_editor = true;
+        }
+    }
+
+    /// Cancels Go to Line (`Esc`), restoring the original scroll offset and caret position.
+    pub fn cancel_goto_line(&mut self) {
+        let orig_y = self.goto_line.origin_scroll_y.take();
+        let orig_cursor = self.goto_line.origin_cursor.take();
+        let orig_anchor = self.goto_line.origin_anchor.take();
+        self.goto_line.open = false;
+        self.goto_line.pending_focus = false;
+        if let Some((editor, _)) = self.active_find_target_mut() {
+            if let Some(y) = orig_y {
+                editor.scroll_y = y;
+            }
+            if let Some(c) = orig_cursor {
+                editor.cursor = c;
+            }
+            if let Some(a) = orig_anchor {
+                editor.anchor = a;
+            }
+            editor.pending_center_caret = false;
+            editor.pending_scroll_to_caret = false;
+            editor.pending_focus_editor = true;
+        }
+    }
+
+    fn apply_goto_to_active_editor(&mut self, line_0: usize, col_0: Option<usize>, commit: bool) {
+        let kind = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind);
+        let Some(kind) = kind else {
+            return;
+        };
+        let apply = |editor: &mut FileTabState, text: &str| {
+            let (anchor, cursor) = resolve_range_in_text(text, line_0, col_0, None);
+            if commit {
+                editor.anchor = anchor;
+                editor.cursor = cursor;
+                editor.preferred_col = None;
+                editor.pending_center_caret = true;
+                editor.pending_focus_editor = true;
+            } else {
+                // Live scroll preview (~1/3 viewport from top using line_h = 20.0)
+                let line_h = editor.last_metrics.1.max(18.0);
+                let target_y = (10.0 + (line_0 as f32) * line_h - 140.0).max(0.0);
+                editor.scroll_y = target_y;
+            }
+        };
+        match kind {
+            TabKind::File(fid) => {
+                if let Some(file) = self.files.get_mut(&fid) {
+                    let (anchor, cursor) = resolve_range_in_text(&file.content, line_0, col_0, None);
+                    if commit {
+                        file.anchor = anchor;
+                        file.cursor = cursor;
+                        file.preferred_col = None;
+                        file.pending_center_caret = true;
+                        file.pending_focus_editor = true;
+                    } else {
+                        let line_h = file.last_metrics.1.max(18.0);
+                        file.scroll_y = (10.0 + (line_0 as f32) * line_h - 140.0).max(0.0);
+                    }
+                }
+            }
+            TabKind::Repeater(rid) => {
+                if let Some(rep) = self.repeaters.get_mut(&rid) {
+                    let use_resp = rep.view_mode != PayloadViewMode::Render
+                        && !rep.resp_view_text.is_empty()
+                        && rep.resp_canvas.last_focus_tick > rep.req_canvas.last_focus_tick;
+                    if use_resp {
+                        apply(&mut rep.resp_canvas, &rep.resp_view_text);
+                    } else {
+                        apply(&mut rep.req_canvas, &rep.raw_editor);
+                    }
+                }
+            }
+            TabKind::History => {
+                let use_resp = self.history.resp_view != PayloadViewMode::Render
+                    && !self.history.resp_inspector_text.is_empty()
+                    && self.history.resp_canvas.last_focus_tick
+                        >= self.history.req_canvas.last_focus_tick;
+                if use_resp {
+                    apply(&mut self.history.resp_canvas, &self.history.resp_inspector_text);
+                } else {
+                    apply(&mut self.history.req_canvas, &self.history.req_inspector_text);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Handles global `Cmd` actions dispatched by shortcuts, menus, or buttons.
     pub fn handle_command(&mut self, cmd: Cmd, ui: &mut Ui<'_>) {
         if let Some(idx) = cmd.focus_tab_index() {
@@ -9301,10 +10233,21 @@ impl FloatSuiteApp {
                 self.sidebar_visible = true;
                 self.sidebar_mode = SidebarMode::Files;
             }
+            Cmd::ShowSidebarSearch => {
+                self.open_global_search(false);
+            }
             Cmd::ShowSidebarModules => {
                 self.sidebar_visible = true;
                 self.sidebar_mode = SidebarMode::Modules;
             }
+            Cmd::FindInFile => self.trigger_find_in_active_pane(false),
+            Cmd::ReplaceInFile => self.trigger_find_in_active_pane(true),
+            Cmd::FindNext => self.trigger_find_step_in_active_pane(1),
+            Cmd::FindPrev => self.trigger_find_step_in_active_pane(-1),
+            Cmd::FindInFiles => self.open_global_search(false),
+            Cmd::ReplaceInFiles => self.open_global_search(true),
+            Cmd::QuickOpen => self.open_quick_open(),
+            Cmd::GoToLine => self.open_goto_line(),
             Cmd::ToggleBottomTerminal => self.toggle_bottom_terminal(),
             Cmd::ToggleAiPanel => self.toggle_ai_panel(),
             Cmd::OpenSettings => self.open_settings_tab(self.settings_section),
@@ -10033,6 +10976,55 @@ impl FloatSuiteApp {
                     }
                     if clamped_requery {
                         self.query_database_tab_page(tab_id);
+                    }
+                }
+                BackendEvent::WorkspaceSearchBatch {
+                    search_id,
+                    files,
+                    scanned,
+                } => {
+                    if search_id == self.global_search.active_search_id {
+                        for f in files {
+                            self.global_search.total_matches += f.matches.len();
+                            self.global_search.results.push(f);
+                        }
+                        self.global_search.scanned_files =
+                            self.global_search.scanned_files.max(scanned);
+                    }
+                }
+                BackendEvent::WorkspaceSearchDone {
+                    search_id,
+                    scanned,
+                    truncated,
+                    error,
+                } => {
+                    if search_id == self.global_search.active_search_id {
+                        self.global_search.running = false;
+                        self.global_search.cancel_flag = None;
+                        self.global_search.scanned_files = scanned;
+                        self.global_search.truncated = truncated;
+                        self.global_search.error = error;
+                    }
+                }
+                BackendEvent::WorkspaceReplaceDone {
+                    files_changed,
+                    replacements,
+                    errors,
+                } => {
+                    if !errors.is_empty() {
+                        self.status_message = Some(format!(
+                            "全局替换完成（{files_changed} 个文件，{replacements} 处），{} 个错误: {}",
+                            errors.len(),
+                            errors[0]
+                        ));
+                    } else if replacements > 0 {
+                        self.status_message = Some(format!(
+                            "已在 {files_changed} 个磁盘文件中替换 {replacements} 处"
+                        ));
+                    }
+                    // Refresh workspace search results to reflect the updated disk files.
+                    if !self.global_search.query.is_empty() {
+                        self.start_global_search();
                     }
                 }
                 BackendEvent::TerminalOutput => {

@@ -15,6 +15,9 @@ use floatsuite_core::plugin_data::{AiSessionSummary, PersistedAiMessage, PluginD
 use floatsuite_core::repeater::{
     RepeaterError, RepeaterOutcome, SendOptions, send_raw_request, send_raw_request_streaming,
 };
+use floatsuite_core::search::{
+    CompiledMatcher, FileSearchResult, SearchQuery, replace_in_disk_file, search_workspace,
+};
 use floatsuite_core::sqlite_viewer::{
     SqlitePageQuery, SqlitePageResult, SqliteSchemaSummary, load_sqlite_schema, query_sqlite_page,
 };
@@ -207,6 +210,25 @@ pub enum BackendEvent {
         tab_id: u64,
         request_id: u64,
         result: Result<SqlitePageResult, String>,
+    },
+    /// Incremental batch of workspace search results streamed from the background pool.
+    WorkspaceSearchBatch {
+        search_id: u64,
+        files: Vec<FileSearchResult>,
+        scanned: usize,
+    },
+    /// Background workspace search completed (or failed with an invalid regex/glob error).
+    WorkspaceSearchDone {
+        search_id: u64,
+        scanned: usize,
+        truncated: bool,
+        error: Option<String>,
+    },
+    /// Background workspace disk-replace batch completed.
+    WorkspaceReplaceDone {
+        files_changed: usize,
+        replacements: usize,
+        errors: Vec<String>,
     },
     TerminalOutput,
     Error(String),
@@ -3080,6 +3102,135 @@ impl BackendBridge {
             }
         }
         events
+    }
+
+    /// Starts a non-blocking cancelable streaming workspace search on the background blocking pool.
+    ///
+    /// Flushes batched [`BackendEvent::WorkspaceSearchBatch`] events at most every 50ms
+    /// (matching Winc's wake throttle) and wakes the UI thread cleanly.
+    pub fn start_workspace_search(
+        &self,
+        search_id: u64,
+        root: PathBuf,
+        query: SearchQuery,
+        dirty_buffers: HashMap<PathBuf, String>,
+    ) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+
+        self.runtime.spawn_blocking(move || {
+            let mut batch: Vec<FileSearchResult> = Vec::with_capacity(16);
+            let mut last_flush = Instant::now();
+            let mut files_emitted = 0usize;
+
+            let outcome = search_workspace(&root, &query, &dirty_buffers, &cancel_bg, |file_res| {
+                files_emitted += 1;
+                batch.push(file_res);
+                if batch.len() >= 24 || last_flush.elapsed() >= Duration::from_millis(50) {
+                    let files = std::mem::take(&mut batch);
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::WorkspaceSearchBatch {
+                            search_id,
+                            files,
+                            scanned: files_emitted,
+                        },
+                    ));
+                    wake();
+                    last_flush = Instant::now();
+                }
+            });
+
+            if cancel_bg.load(Ordering::Relaxed) {
+                return;
+            }
+            if !batch.is_empty() {
+                let _ = event_tx.send(RawBackendEvent::Other(
+                    BackendEvent::WorkspaceSearchBatch {
+                        search_id,
+                        files: batch,
+                        scanned: files_emitted,
+                    },
+                ));
+            }
+            match outcome {
+                Ok(summary) => {
+                    if !summary.cancelled {
+                        let _ = event_tx.send(RawBackendEvent::Other(
+                            BackendEvent::WorkspaceSearchDone {
+                                search_id,
+                                scanned: summary.scanned_files,
+                                truncated: summary.truncated,
+                                error: None,
+                            },
+                        ));
+                        wake();
+                    }
+                }
+                Err(err) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::WorkspaceSearchDone {
+                            search_id,
+                            scanned: 0,
+                            truncated: false,
+                            error: Some(err),
+                        },
+                    ));
+                    wake();
+                }
+            }
+        });
+
+        cancel
+    }
+
+    /// Applies a global replace across non-open workspace disk files on the background pool.
+    pub fn replace_workspace_files(
+        &self,
+        paths: Vec<PathBuf>,
+        query: SearchQuery,
+        replacement: String,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let matcher = match CompiledMatcher::compile(&query) {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::WorkspaceReplaceDone {
+                            files_changed: 0,
+                            replacements: 0,
+                            errors: vec![err],
+                        },
+                    ));
+                    wake();
+                    return;
+                }
+            };
+            let mut files_changed = 0usize;
+            let mut replacements = 0usize;
+            let mut errors = Vec::new();
+            for path in paths {
+                match replace_in_disk_file(&path, &matcher, &replacement) {
+                    Ok(n) if n > 0 => {
+                        files_changed += 1;
+                        replacements += n;
+                    }
+                    Ok(_) => {}
+                    Err(err) => errors.push(err),
+                }
+            }
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::WorkspaceReplaceDone {
+                    files_changed,
+                    replacements,
+                    errors,
+                },
+            ));
+            wake();
+        });
     }
 
     /// Opens an HTTP/HTTPS `url` in the OS default browser on the background pool

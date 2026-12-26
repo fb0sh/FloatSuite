@@ -360,8 +360,9 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
 
                     ui.spacer();
 
-                    // Winc-style pill segmented bar (`[Files | Modules]`)
+                    // Winc-style 3-segment pill switcher (`[Files | Search | Modules]`)
                     with_top_chrome_icons(ui, |ui| {
+                        let search_key = cmd_shortcut_label(ui, Cmd::FindInFiles);
                         ui.row()
                             .p(2)
                             .gap(2)
@@ -394,6 +395,31 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         }
                                     });
 
+                                let search_active = app.sidebar_mode == SidebarMode::Search;
+                                ui.row()
+                                    .rounded(6)
+                                    .when(search_active, |r| {
+                                        if is_dark {
+                                            r.bg(t.background).border(1.0, border)
+                                        } else {
+                                            r.bg(t.background).shadow_sm()
+                                        }
+                                    })
+                                    .children(|ui| {
+                                        let search_btn = ui
+                                            .button("全局搜索模式")
+                                            .icon(IconName::Search)
+                                            .icon_only()
+                                            .small()
+                                            .ghost()
+                                            .aria_label("全局搜索模式")
+                                            .tooltip(format_args!("全局搜索 ({search_key})"));
+                                        if search_btn.clicked() {
+                                            action =
+                                                Some(SidebarAction::SetMode(SidebarMode::Search));
+                                        }
+                                    });
+
                                 let modules_active = app.sidebar_mode == SidebarMode::Modules;
                                 ui.row()
                                     .rounded(6)
@@ -418,7 +444,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                 Some(SidebarAction::SetMode(SidebarMode::Modules));
                                         }
                                     });
-
                             });
                     });
                 });
@@ -1095,6 +1120,9 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         }
                     }
                 }
+                SidebarMode::Search => {
+                    crate::views::global_search::show_global_search(app, ui);
+                }
                 SidebarMode::Modules => {
                     ui.scroll().w_fill().h_fill().px(6).py(4).children(|ui| {
                         // Selection mirrors the active tab so the left list stays in sync with
@@ -1237,7 +1265,12 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     if let Some(act) = action {
         match act {
             SidebarAction::Collapse => app.sidebar_visible = false,
-            SidebarAction::SetMode(mode) => app.sidebar_mode = mode,
+            SidebarAction::SetMode(mode) => {
+                app.sidebar_mode = mode;
+                if mode == SidebarMode::Search {
+                    app.global_search.pending_focus_query = true;
+                }
+            }
             SidebarAction::OpenWorkspace(path) => {
                 if let Err(err) = app.open_workspace(path) {
                     app.status_message = Some(err);
