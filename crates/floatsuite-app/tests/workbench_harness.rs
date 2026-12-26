@@ -7427,6 +7427,82 @@ fn sidebar_double_click_creates_file_renames_entry_and_cmd_j_autofocuses_termina
     );
 }
 
+#[test]
+fn repeater_render_mode_displays_html_and_opens_system_browser_preview() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock html server");
+    let mock_port = listener.local_addr().expect("mock addr").port();
+    let _srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = "<!doctype html><html><head><title>Login Portal</title></head><body><h1>Sign In</h1><form method=\"POST\" action=\"/auth\"><input type=\"text\" name=\"user\"></form></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let http_path = dir.path().join(".floatsuite/repeater/portal.http");
+    fs::create_dir_all(http_path.parent().unwrap()).expect("rep dir");
+    fs::write(
+        &http_path,
+        format!(
+            "# @target http://127.0.0.1:{mock_port}\n# @auto-content-length true\nGET / HTTP/1.1\nHost: 127.0.0.1:{mock_port}\nConnection: close\n\n"
+        ),
+    )
+    .expect("write portal.http");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.click(Role::TreeItem, "portal.http");
+    h.click(Role::Button, "发送");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app
+            .repeaters
+            .values()
+            .any(|r| r.history.len() == 1 && !r.sending)
+    });
+
+    // Pretty mode formats minified HTML across multiple lines.
+    let rep_id = *h.app.repeaters.keys().next().expect("repeater id");
+    assert!(
+        h.app.repeaters[&rep_id]
+            .resp_view_text
+            .contains("<!doctype html>\n<html>\n  <head>\n    <title>Login Portal</title>"),
+        "Pretty mode should indent HTML response, got:\n{}",
+        h.app.repeaters[&rep_id].resp_view_text
+    );
+
+    // Switch to Render mode -> renders title, form, and "浏览器打开" button.
+    h.click(Role::RadioButton, "Render");
+    h.frame();
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name() == Some("Login Portal")),
+        "Render header should display HTML <title>"
+    );
+    assert!(h.find(Role::Button, "在系统浏览器中打开").is_some());
+
+    // Clicking "浏览器打开" writes the preview file asynchronously on the background pool.
+    h.click(Role::Button, "在系统浏览器中打开");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("已在系统浏览器打开预览") && m.contains(".html"))
+    });
+}
+
+
 
 
 

@@ -10,6 +10,7 @@ pub mod plugin_page;
 pub mod plugins;
 pub mod proxy;
 pub mod repeater;
+pub mod response_render;
 pub mod settings;
 pub mod sidebar;
 pub mod sqlite_viewer;

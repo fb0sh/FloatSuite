@@ -7,6 +7,7 @@ use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{FloatSuiteApp, PayloadViewMode};
 use crate::views::file_editor::show_http_pane_canvas;
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
+use crate::views::response_render::{RenderViewAction, show_rendered_response};
 use crate::views::{show_quiet_empty, status_tone, with_chrome_icons, with_toolbar_controls};
 
 const SCHEME_OPTIONS: [(&str, &str); 2] = [("https", "https"), ("http", "http")];
@@ -27,6 +28,8 @@ enum RepeaterAction {
     Save,
     StepPrev,
     StepNext,
+    OpenInBrowser,
+    CopyText(String, &'static str),
     RunPluginAction {
         target: ActionTarget,
         selection: Option<String>,
@@ -402,7 +405,7 @@ pub fn show_repeater_view(
                                 .children(|g| {
                                     g.item(PayloadViewMode::Raw, "Raw");
                                     g.item(PayloadViewMode::Pretty, "Pretty");
-                                    g.item(PayloadViewMode::Headers, "Headers");
+                                    g.item(PayloadViewMode::Render, "Render");
                                 })
                             {
                                 view_changed = true;
@@ -423,30 +426,49 @@ pub fn show_repeater_view(
                             ui.alert(format_args!("请求失败: {err}")).danger();
                         });
                     } else if active_meta.is_some_and(|m| m.3) {
-                        if let Some(notice) = &rep.resp_view_notice {
-                            ui.row().w_fill().px(10).pt(8).children(|ui| {
-                                ui.alert(format_args!("{notice}"))
-                                    .title("响应体安全预览")
-                                    .warning();
-                            });
-                        }
-                        let out = show_http_pane_canvas(
-                            &mut rep.resp_canvas,
-                            &mut rep.resp_view_text,
-                            "Repeater 响应报文",
-                            true,
-                            "复制响应报文",
-                            ActionTarget::RepeaterResponse,
-                            &repeater_resp_plugin_actions,
-                            clipboard,
-                            ui,
-                        );
-                        if let Some((inv, selection)) = out.plugin_action {
-                            action = Some(RepeaterAction::RunPluginAction {
-                                target: ActionTarget::RepeaterResponse,
-                                selection,
-                                inv,
-                            });
+                        if rep.view_mode == PayloadViewMode::Render {
+                            if let Some(rendered) = rep.resp_rendered.as_ref() {
+                                if let Some(ev) = show_rendered_response(rendered, ui) {
+                                    match ev {
+                                        RenderViewAction::OpenInBrowser => {
+                                            action = Some(RepeaterAction::OpenInBrowser);
+                                        }
+                                        RenderViewAction::CopyText(text, msg) => {
+                                            action = Some(RepeaterAction::CopyText(text, msg));
+                                        }
+                                    }
+                                }
+                            } else {
+                                ui.column().fill().center().children(|ui| {
+                                    show_quiet_empty(ui, IconName::Eye, "正在准备渲染预览…");
+                                });
+                            }
+                        } else {
+                            if let Some(notice) = &rep.resp_view_notice {
+                                ui.row().w_fill().px(10).pt(8).children(|ui| {
+                                    ui.alert(format_args!("{notice}"))
+                                        .title("响应体安全预览")
+                                        .warning();
+                                });
+                            }
+                            let out = show_http_pane_canvas(
+                                &mut rep.resp_canvas,
+                                &mut rep.resp_view_text,
+                                "Repeater 响应报文",
+                                true,
+                                "复制响应报文",
+                                ActionTarget::RepeaterResponse,
+                                &repeater_resp_plugin_actions,
+                                clipboard,
+                                ui,
+                            );
+                            if let Some((inv, selection)) = out.plugin_action {
+                                action = Some(RepeaterAction::RunPluginAction {
+                                    target: ActionTarget::RepeaterResponse,
+                                    selection,
+                                    inv,
+                                });
+                            }
                         }
                     } else {
                         ui.column().fill().center().children(|ui| {
@@ -480,6 +502,8 @@ pub fn show_repeater_view(
             RepeaterAction::Send
             | RepeaterAction::Cancel
             | RepeaterAction::Save
+            | RepeaterAction::OpenInBrowser
+            | RepeaterAction::CopyText(..)
             | RepeaterAction::RunPluginAction { .. } => {}
         }
     }
@@ -494,6 +518,13 @@ pub fn show_repeater_view(
             RepeaterAction::Save => {
                 app.active_tab_id = Some(tab_id);
                 app.save_active_tab();
+            }
+            RepeaterAction::OpenInBrowser => {
+                app.open_repeater_response_in_browser(rep_id);
+            }
+            RepeaterAction::CopyText(text, msg) => {
+                app.clipboard.write_text(ui, &text);
+                app.status_message = Some(msg.to_owned());
             }
             RepeaterAction::RunPluginAction {
                 target,

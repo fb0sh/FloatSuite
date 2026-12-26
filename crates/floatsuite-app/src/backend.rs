@@ -89,6 +89,8 @@ pub enum BackendEvent {
         send_id: u64,
         result: Result<RepeaterOutcome, String>,
     },
+    /// Completed writing a temporary response preview file and handing it off to the OS browser.
+    BrowserPreviewOpened(Result<PathBuf, String>),
     PluginsReloaded {
         reload_id: u64,
         plugins: Vec<PluginInfo>,
@@ -2953,6 +2955,57 @@ impl BackendBridge {
             }
         }
         events
+    }
+
+    /// Writes `bytes` to a temporary preview file with extension `ext` on the background pool
+    /// and opens it in the OS default browser when `launch_os_browser` is `true`.
+    pub fn open_preview_in_browser(
+        &self,
+        bytes: Vec<u8>,
+        ext: &'static str,
+        launch_os_browser: bool,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let outcome = (|| -> Result<PathBuf, String> {
+                let dir = std::env::temp_dir().join("floatsuite-preview");
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("创建预览临时目录失败: {e}"))?;
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let path = dir.join(format!("response-{stamp}.{ext}"));
+                std::fs::write(&path, &bytes)
+                    .map_err(|e| format!("写入浏览器预览文件失败: {e}"))?;
+                if launch_os_browser {
+                    #[cfg(target_os = "macos")]
+                    let status = std::process::Command::new("open").arg(&path).status();
+                    #[cfg(target_os = "windows")]
+                    let status = std::process::Command::new("cmd")
+                        .args(["/C", "start", ""])
+                        .arg(&path)
+                        .status();
+                    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+                    let status = std::process::Command::new("xdg-open").arg(&path).status();
+                    match status {
+                        Ok(s) if s.success() => {}
+                        Ok(s) => {
+                            return Err(format!("系统浏览器打开失败 (exit={s})"));
+                        }
+                        Err(e) => {
+                            return Err(format!("调用系统浏览器失败: {e}"));
+                        }
+                    }
+                }
+                Ok(path)
+            })();
+            let _ = event_tx.send(RawBackendEvent::Other(
+                BackendEvent::BrowserPreviewOpened(outcome),
+            ));
+            wake();
+        });
     }
 
     #[cfg(test)]

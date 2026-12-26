@@ -138,7 +138,7 @@ pub enum CaExportFormat {
 pub enum PayloadViewMode {
     Raw,
     Pretty,
-    Headers,
+    Render,
 }
 
 /// Request view mode inside the Burp-style `stream.proxy` lower inspector/editor pane.
@@ -498,6 +498,8 @@ pub struct RepeaterTabState {
     pub body_preview_notice: Option<String>,
     pub resp_view_text: String,
     pub resp_view_notice: Option<String>,
+    pub resp_rendered: Option<crate::views::response_render::RenderedResponse>,
+    cached_render_idx: Option<usize>,
     pub req_canvas: FileTabState,
     pub resp_canvas: FileTabState,
     resp_preview_cache: HashMap<(usize, PayloadViewMode), (String, Option<String>)>,
@@ -552,6 +554,8 @@ impl RepeaterTabState {
             body_preview_notice,
             resp_view_text: String::new(),
             resp_view_notice: None,
+            resp_rendered: None,
+            cached_render_idx: None,
             req_canvas: FileTabState::new(req_path, String::new(), None, false),
             resp_canvas: FileTabState::new(
                 PathBuf::from("response.http"),
@@ -599,6 +603,8 @@ impl RepeaterTabState {
             body_preview_notice: None,
             resp_view_text: String::new(),
             resp_view_notice: None,
+            resp_rendered: None,
+            cached_render_idx: None,
             req_canvas: FileTabState::new(req_path, String::new(), None, false),
             resp_canvas: FileTabState::new(
                 PathBuf::from("response.http"),
@@ -684,9 +690,22 @@ impl RepeaterTabState {
         let Some(idx) = self.history_index else {
             self.resp_view_text.clear();
             self.resp_view_notice = None;
+            self.resp_rendered = None;
+            self.cached_render_idx = None;
             self.cached_resp_key = None;
             return;
         };
+        if self.view_mode == PayloadViewMode::Render {
+            if self.cached_render_idx != Some(idx) {
+                self.resp_rendered = self
+                    .history
+                    .get(idx)
+                    .and_then(|item| item.raw_response.as_ref())
+                    .map(crate::views::response_render::build_rendered_response);
+                self.cached_render_idx = Some(idx);
+            }
+            return;
+        }
         let key = (idx, self.view_mode);
         if self.cached_resp_key == Some(key) {
             return;
@@ -8069,6 +8088,32 @@ impl FloatSuiteApp {
         }
     }
 
+    /// Opens the active Repeater response body in the OS default browser via a background temp
+    /// preview file (never blocks the UI thread).
+    pub fn open_repeater_response_in_browser(&mut self, rep_id: u64) {
+        let Some(rep) = self.repeaters.get(&rep_id) else {
+            return;
+        };
+        let Some(resp) = rep
+            .history_index
+            .and_then(|idx| rep.history.get(idx))
+            .and_then(|item| item.raw_response.as_ref())
+        else {
+            self.status_message = Some("当前暂无可预览的响应内容".to_owned());
+            return;
+        };
+        let decompressed = if resp.content_encoding.is_some() {
+            decompress_body_prefix(&resp.body, resp.content_encoding.as_deref(), 16 * 1024 * 1024)
+        } else {
+            None
+        };
+        let bytes = decompressed.unwrap_or_else(|| resp.body.clone());
+        let ext = crate::views::response_render::preview_file_extension(resp, &bytes);
+        let launch_os_browser = self.temp_config_dir.is_none();
+        self.backend
+            .open_preview_in_browser(bytes, ext, launch_os_browser);
+    }
+
     /// Cancels an in-flight request for Repeater tab `rep_id`.
     pub fn cancel_repeater_tab(&mut self, rep_id: u64) {
         self.backend.cancel_repeater(rep_id);
@@ -8327,6 +8372,19 @@ impl FloatSuiteApp {
                         rep.sync_response_view();
                     }
                 }
+                BackendEvent::BrowserPreviewOpened(result) => match result {
+                    Ok(path) => {
+                        self.status_message = Some(format!(
+                            "已在系统浏览器打开预览 ({})",
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string())
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err);
+                    }
+                },
                 BackendEvent::PluginsReloaded {
                     reload_id,
                     plugins,
@@ -9290,7 +9348,7 @@ fn format_head_and_body_preview(
         .trim_end_matches('\n')
         .to_owned();
 
-    if matches!(mode, PayloadViewMode::Headers) || body.is_empty() {
+    if body.is_empty() {
         return (head_str, None);
     }
 
