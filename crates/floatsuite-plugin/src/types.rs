@@ -568,10 +568,98 @@ pub struct OpenPluginSpec {
     pub payload: serde_json::Value,
 }
 
+fn default_true_notice() -> bool {
+    true
+}
+
+/// Interactive button attached to a plugin notice popup / Notice Center item.
+///
+/// Clicking the button dispatches `onEvent("notice:" + action.id, { noticeId, key, actionId, payload }, ctx)`
+/// to the owning plugin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginNoticeAction {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub variant: PluginUiButtonVariant,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    /// When `true` (default), clicking this button also dismisses the floating popup card
+    /// (the notice remains in history unless `remove` is `true`).
+    #[serde(default = "default_true_notice")]
+    pub dismiss: bool,
+    /// When `true`, clicking this button removes the notice from the Notice Center completely.
+    #[serde(default)]
+    pub remove: bool,
+}
+
+/// Rich interactive notification pushed by a plugin via `fs.notice.push(...)` or returned via
+/// `ActionEffects.notice`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginNoticeSpec {
+    /// Optional stable key scoped to the plugin for in-place upsert / progress updates.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Optional short heading (defaults to plugin name when omitted).
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Primary notification body text.
+    pub message: String,
+    #[serde(default)]
+    pub tone: PluginUiTone,
+    /// When `true`, the bottom-right floating popup stays open until explicitly dismissed.
+    #[serde(default)]
+    pub sticky: bool,
+    /// Optional auto-hide timeout in milliseconds for the floating popup (default 5000 ms).
+    #[serde(default, rename = "durationMs")]
+    pub duration_ms: Option<u64>,
+    /// Optional progress ratio (`0.0..=1.0`) rendered as a progress bar inside the notice card.
+    #[serde(default)]
+    pub progress: Option<f64>,
+    /// Optional short counter/badge label rendered on the notice card (e.g. `"3"`, `"高危"`).
+    #[serde(default)]
+    pub badge: Option<String>,
+    /// Whether this notice increments the bottom-right unread badge (defaults to `true`).
+    #[serde(default = "default_true_notice", rename = "countUnread")]
+    pub count_unread: bool,
+    /// Up to 3 interactive action buttons rendered on the notice card.
+    #[serde(default)]
+    pub actions: Vec<PluginNoticeAction>,
+}
+
+/// Partial in-place update emitted by `fs.notice.update(key, patch)`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginNoticePatch {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub tone: Option<PluginUiTone>,
+    #[serde(default)]
+    pub sticky: Option<bool>,
+    #[serde(default, rename = "durationMs")]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub progress: Option<f64>,
+    #[serde(default, rename = "clearProgress")]
+    pub clear_progress: bool,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default, rename = "clearBadge")]
+    pub clear_badge: bool,
+    #[serde(default)]
+    pub actions: Option<Vec<PluginNoticeAction>>,
+    /// When `true`, re-opens the floating popup card if it was previously auto-hidden/closed.
+    #[serde(default, rename = "reopenPopup")]
+    pub reopen_popup: bool,
+}
+
 /// Structured effects returned by `onAction(actionId, ctx)` or `onEvent(eventId, payload, ctx)`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActionEffects {
     pub notify: Option<String>,
+    pub notice: Option<PluginNoticeSpec>,
     pub copy: Option<String>,
     pub replace_repeater: Option<RepeaterMutation>,
     pub replace_proxy: Option<RepeaterMutation>,

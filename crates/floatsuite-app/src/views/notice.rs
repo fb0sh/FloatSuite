@@ -1,0 +1,520 @@
+//! Winc-style bottom-right Notice Center:
+//! - Status-bar bell button with live unread badge count
+//! - Floating bottom-right interactive popup stack (auto-hide with hover pause + sticky option)
+//! - Expandable Notice Center history popover with read/clear/DND controls and interactive plugin buttons
+
+use cpui::{Color, IconName, Key, Rect, Ui};
+use floatsuite_plugin::PluginUiButtonVariant;
+
+use crate::state::{FloatSuiteApp, MAX_VISIBLE_NOTICE_POPUPS, NoticeItem, NoticeTone};
+use crate::views::{card_border, card_shadow, with_chrome_icons};
+
+enum NoticeUiAction {
+    ClosePanel,
+    ToggleDnd,
+    MarkAllRead,
+    ClearAll,
+    MarkRead(u64),
+    DismissPopup(u64),
+    RemoveItem(u64),
+    HoverPopup(u64),
+    TriggerAction { notice_id: u64, action_index: usize },
+}
+
+fn tone_color(tone: NoticeTone, ui: &Ui<'_>) -> Color {
+    let t = ui.theme();
+    match tone {
+        NoticeTone::Info => t.accent,
+        NoticeTone::Success => t.success,
+        NoticeTone::Warning => t.warning,
+        NoticeTone::Danger => t.danger,
+        NoticeTone::Neutral => t.muted_foreground,
+    }
+}
+
+fn tone_icon(tone: NoticeTone) -> IconName {
+    match tone {
+        NoticeTone::Info | NoticeTone::Neutral => IconName::Info,
+        NoticeTone::Success => IconName::Check,
+        NoticeTone::Warning => IconName::Warning,
+        NoticeTone::Danger => IconName::Alert,
+    }
+}
+
+/// Renders the compact bell + unread badge count trigger in the bottom-right status bar.
+pub fn show_status_bar_notice_button(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let unread = app.notices.unread_count();
+    let total = app.notices.items.len();
+    let panel_open = app.notices.panel_open;
+    let dnd = app.notices.do_not_disturb;
+    let highest_tone = app.notices.highest_unread_tone().unwrap_or(NoticeTone::Info);
+
+    let tip = if dnd {
+        format!("通知中心（免打扰已开启 · {unread} 条未读 / 共 {total} 条）")
+    } else if unread > 0 {
+        format!("通知中心（{unread} 条未读 / 共 {total} 条）")
+    } else {
+        format!("通知中心（共 {total} 条）")
+    };
+    let icon = if dnd {
+        IconName::BellOff
+    } else {
+        IconName::Bell
+    };
+    let badge_bg = match highest_tone {
+        NoticeTone::Danger => t.danger,
+        NoticeTone::Warning => t.warning,
+        NoticeTone::Success => t.success,
+        NoticeTone::Info | NoticeTone::Neutral => t.accent,
+    };
+
+    let mut toggle_clicked = false;
+    let (_, row_resp) = ui
+        .row()
+        .h(22)
+        .px(5)
+        .gap(4)
+        .items_center()
+        .rounded(5)
+        .when(panel_open, |r| {
+            r.bg(t.accent.alpha(if is_dark { 0.24 } else { 0.14 }))
+                .text_color(t.accent)
+        })
+        .when(!panel_open, |r| r.hover(|s| s.bg(t.muted)))
+        .children_with_response(|ui| {
+            let btn = ui
+                .button("通知中心")
+                .icon(icon)
+                .icon_only()
+                .small()
+                .ghost()
+                .aria_label("通知中心")
+                .tooltip(tip.as_str());
+            if btn.clicked() {
+                toggle_clicked = true;
+            }
+            if unread > 0 {
+                let count_text = if unread > 99 {
+                    "99+".to_owned()
+                } else {
+                    unread.to_string()
+                };
+                ui.row()
+                    .h(15)
+                    .min_w(16)
+                    .px(4)
+                    .center()
+                    .rounded_full()
+                    .bg(badge_bg)
+                    .children(|ui| {
+                        ui.text(format_args!("{count_text}"))
+                            .text_size(10.0)
+                            .tabular_nums(true)
+                            .text_color(t.accent_foreground);
+                    });
+            }
+        });
+
+    if toggle_clicked || row_resp.clicked() {
+        app.toggle_notice_panel();
+    }
+}
+
+/// Renders the bottom-right floating Notice Center panel (when open) or floating interactive
+/// popup stack (when closed and not muted). Must be called inside the root workbench container.
+pub fn show_notice_overlay(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    app.expire_notice_popups();
+
+    let (win_w, _) = ui.window_size();
+    let is_dark = ui.theme().is_dark();
+    let mut ui_action: Option<NoticeUiAction> = None;
+
+    if app.notices.panel_open {
+        if ui.key_pressed(Key::Escape) {
+            app.notices.panel_open = false;
+            return;
+        }
+        let panel_w = (win_w - 20.0).clamp(260.0, 388.0);
+        let items: Vec<NoticeItem> = app.notices.items.iter().cloned().collect();
+        let unread = app.notices.unread_count();
+        let dnd = app.notices.do_not_disturb;
+        render_notice_panel(&items, unread, dnd, panel_w, is_dark, ui, &mut ui_action);
+    } else if !app.notices.do_not_disturb {
+        let popups: Vec<NoticeItem> = app
+            .notices
+            .items
+            .iter()
+            .filter(|n| n.popup_visible)
+            .take(MAX_VISIBLE_NOTICE_POPUPS)
+            .cloned()
+            .collect();
+        if !popups.is_empty() {
+            let popup_w = (win_w - 20.0).clamp(240.0, 344.0);
+            render_floating_popup_stack(&popups, popup_w, is_dark, ui, &mut ui_action);
+        }
+    }
+
+    if let Some(act) = ui_action {
+        match act {
+            NoticeUiAction::ClosePanel => app.notices.panel_open = false,
+            NoticeUiAction::ToggleDnd => {
+                app.notices.do_not_disturb = !app.notices.do_not_disturb;
+            }
+            NoticeUiAction::MarkAllRead => app.mark_all_notices_read(),
+            NoticeUiAction::ClearAll => app.clear_all_notices(),
+            NoticeUiAction::MarkRead(id) => app.mark_notice_read(id),
+            NoticeUiAction::DismissPopup(id) => app.dismiss_notice_popup(id),
+            NoticeUiAction::RemoveItem(id) => app.remove_notice(id),
+            NoticeUiAction::HoverPopup(id) => app.extend_notice_popup_hover(id),
+            NoticeUiAction::TriggerAction {
+                notice_id,
+                action_index,
+            } => app.trigger_notice_action(notice_id, action_index),
+        }
+    }
+}
+
+fn render_floating_popup_stack(
+    popups: &[NoticeItem],
+    popup_w: f32,
+    is_dark: bool,
+    ui: &mut Ui<'_>,
+    action: &mut Option<NoticeUiAction>,
+) {
+    let t = ui.theme();
+    let border = card_border(is_dark);
+    let shadow = card_shadow(is_dark);
+
+    ui.column()
+        .absolute()
+        .right(10)
+        .bottom(34)
+        .w(popup_w)
+        .gap(8)
+        .children(|ui| {
+            // Render oldest of the visible slice on top, newest closest to the status bar bell.
+            for item in popups.iter().rev() {
+                let accent = tone_color(item.tone, ui);
+                let id = item.id;
+                ui.key(("notice_popup", id), |ui| {
+                    let (_, resp) = ui
+                        .row()
+                        .w_fill()
+                        .bg(t.background)
+                        .rounded(10)
+                        .border(1.0, border)
+                        .shadow(12.0, 3.0, shadow)
+                        .overflow_hidden()
+                        .children_with_response(|ui| {
+                            // Subtle 3px severity accent stripe on the left edge
+                            ui.canvas(3, cpui::Sizing::FILL)
+                                .pointer_events_none()
+                                .paint(move |p| {
+                                    p.rect(Rect::new(0.0, 0.0, 3.0, 400.0), accent);
+                                });
+
+                            ui.column().w_fill().min_w(0).p(10).gap(6).children(|ui| {
+                                render_notice_card_content(item, true, is_dark, ui, action);
+                            });
+                        });
+                    if resp.hovered() && !item.sticky && action.is_none() {
+                        *action = Some(NoticeUiAction::HoverPopup(id));
+                    }
+                });
+            }
+        });
+}
+
+fn render_notice_panel(
+    items: &[NoticeItem],
+    unread: usize,
+    dnd: bool,
+    panel_w: f32,
+    is_dark: bool,
+    ui: &mut Ui<'_>,
+    action: &mut Option<NoticeUiAction>,
+) {
+    let t = ui.theme();
+    let border = card_border(is_dark);
+    let shadow = card_shadow(is_dark);
+    let header_bg = if is_dark {
+        Color::hex(0x181c23)
+    } else {
+        Color::hex(0xf8f9fb)
+    };
+    let unread_row_bg = t.accent.alpha(if is_dark { 0.10 } else { 0.05 });
+
+    ui.column()
+        .absolute()
+        .right(10)
+        .bottom(34)
+        .w(panel_w)
+        .max_h(468)
+        .bg(t.background)
+        .rounded(12)
+        .border(1.0, border)
+        .shadow(18.0, 5.0, shadow)
+        .overflow_hidden()
+        .children(|ui| {
+            // Header bar
+            ui.row()
+                .w_fill()
+                .h(38)
+                .px(12)
+                .gap(6)
+                .bg(header_bg)
+                .items_center()
+                .children(|ui| {
+                    ui.icon(IconName::Bell).size(14).text_color(t.foreground);
+                    ui.text("通知").text_size(13.0);
+                    if unread > 0 {
+                        ui.row()
+                            .h(18)
+                            .px(6)
+                            .center()
+                            .rounded_full()
+                            .bg(t.accent.alpha(if is_dark { 0.24 } else { 0.13 }))
+                            .children(|ui| {
+                                ui.text(format_args!("{unread} 未读"))
+                                    .text_size(10.5)
+                                    .tabular_nums(true)
+                                    .text_color(t.accent);
+                            });
+                    }
+                    ui.spacer();
+                    with_chrome_icons(ui, |ui| {
+                        ui.row().gap(2).items_center().children(|ui| {
+                            let dnd_btn = ui
+                                .button("免打扰")
+                                .icon(if dnd {
+                                    IconName::BellOff
+                                } else {
+                                    IconName::Bell
+                                })
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("切换免打扰")
+                                .tooltip(if dnd {
+                                    "免打扰已开启（点击恢复右下角弹窗）"
+                                } else {
+                                    "开启免打扰（静默右下角弹窗，仍记录历史）"
+                                });
+                            if dnd_btn.clicked() {
+                                *action = Some(NoticeUiAction::ToggleDnd);
+                            }
+
+                            if unread > 0
+                                && ui
+                                    .button("全部已读")
+                                    .small()
+                                    .ghost()
+                                    .aria_label("全部标记已读")
+                                    .clicked()
+                            {
+                                *action = Some(NoticeUiAction::MarkAllRead);
+                            }
+
+                            if !items.is_empty()
+                                && ui
+                                    .button("清空")
+                                    .small()
+                                    .ghost()
+                                    .aria_label("清空全部通知")
+                                    .clicked()
+                            {
+                                *action = Some(NoticeUiAction::ClearAll);
+                            }
+
+                            if ui
+                                .button("关闭通知中心")
+                                .icon(IconName::Close)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .aria_label("关闭通知中心")
+                                .tooltip("关闭通知中心")
+                                .clicked()
+                            {
+                                *action = Some(NoticeUiAction::ClosePanel);
+                            }
+                        });
+                    });
+                });
+
+            ui.separator();
+
+            if items.is_empty() {
+                ui.column()
+                    .w_fill()
+                    .py(36)
+                    .px(20)
+                    .gap(8)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Bell)
+                            .size(22)
+                            .text_color(t.muted_foreground);
+                        ui.text("暂无通知").text_sm().muted();
+                        ui.text("插件告警、扫描进度与系统重要提示会汇总在这里")
+                            .text_size(11.5)
+                            .muted();
+                    });
+            } else {
+                ui.scroll().w_fill().max_h(410).children(|ui| {
+                    ui.column().w_fill().children(|ui| {
+                        for (idx, item) in items.iter().enumerate() {
+                            if idx > 0 {
+                                ui.separator();
+                            }
+                            let id = item.id;
+                            let is_unread = item.unread;
+                            ui.key(("notice_row", id), |ui| {
+                                let (_, row_resp) = ui
+                                    .column()
+                                    .w_fill()
+                                    .px(12)
+                                    .py(10)
+                                    .gap(6)
+                                    .when(is_unread, |c| c.bg(unread_row_bg))
+                                    .children_with_response(|ui| {
+                                        render_notice_card_content(
+                                            item, false, is_dark, ui, action,
+                                        );
+                                    });
+                                if row_resp.clicked() && is_unread && action.is_none() {
+                                    *action = Some(NoticeUiAction::MarkRead(id));
+                                }
+                            });
+                        }
+                    });
+                });
+            }
+        });
+}
+
+fn render_notice_card_content(
+    item: &NoticeItem,
+    is_popup: bool,
+    is_dark: bool,
+    ui: &mut Ui<'_>,
+    action: &mut Option<NoticeUiAction>,
+) {
+    let accent = tone_color(item.tone, ui);
+    let icon = tone_icon(item.tone);
+    let id = item.id;
+
+    // Header row: [unread dot?] + tone icon + title + optional badge + source/time + close button
+    ui.row()
+        .w_fill()
+        .gap(6)
+        .items_center()
+        .children(|ui| {
+            if !is_popup && item.unread {
+                ui.canvas(6, 6).pointer_events_none().paint(move |p| {
+                    p.rounded(Rect::new(0.0, 0.0, 6.0, 6.0), 3.0, accent);
+                });
+            }
+            ui.icon(icon).size(13).text_color(accent);
+            ui.text(format_args!("{}", item.title))
+                .text_size(12.5)
+                .truncate()
+                .w_fill();
+
+            if let Some(badge) = item.badge.as_deref() {
+                ui.row()
+                    .h(16)
+                    .px(5)
+                    .center()
+                    .rounded_full()
+                    .bg(accent.alpha(if is_dark { 0.24 } else { 0.14 }))
+                    .children(|ui| {
+                        ui.text(format_args!("{badge}"))
+                            .text_size(10.0)
+                            .tabular_nums(true)
+                            .text_color(accent);
+                    });
+            }
+
+            if !item.source_label.is_empty() && item.source_label != item.title {
+                ui.text(format_args!("{}", item.source_label))
+                    .text_size(10.5)
+                    .muted();
+            }
+            if !is_popup && !item.timestamp_label.is_empty() {
+                ui.text(format_args!("{}", item.timestamp_label))
+                    .text_size(10.5)
+                    .tabular_nums(true)
+                    .muted();
+            }
+
+            with_chrome_icons(ui, |ui| {
+                let close_aria = if is_popup {
+                    format!("关闭通知弹窗 {id}")
+                } else {
+                    format!("移除通知 {id}")
+                };
+                if ui
+                    .button("关闭")
+                    .icon(IconName::Close)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .aria_label(close_aria.as_str())
+                    .tooltip(if is_popup { "收起弹窗" } else { "移除通知" })
+                    .clicked()
+                {
+                    *action = Some(if is_popup {
+                        NoticeUiAction::DismissPopup(id)
+                    } else {
+                        NoticeUiAction::RemoveItem(id)
+                    });
+                }
+            });
+        });
+
+    // Body text
+    if !item.message.is_empty() {
+        let txt = ui.text(format_args!("{}", item.message)).text_size(12.0).muted();
+        if is_popup {
+            txt.line_clamp(3);
+        }
+    }
+
+    // Optional progress bar
+    if let Some(ratio) = item.progress {
+        let pct = (ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.row().w_fill().children(|ui| {
+                ui.progress(Some(ratio.clamp(0.0, 1.0)));
+            });
+            ui.text(format_args!("{pct}%"))
+                .text_size(10.5)
+                .tabular_nums(true)
+                .muted();
+        });
+    }
+
+    // Optional interactive action buttons
+    if !item.actions.is_empty() {
+        ui.row().w_fill().gap(6).pt(2).items_center().children(|ui| {
+            for (idx, act) in item.actions.iter().enumerate() {
+                let btn = ui.button(act.label.as_str()).small();
+                let resp = match act.variant {
+                    PluginUiButtonVariant::Primary => btn.primary(),
+                    PluginUiButtonVariant::Outline => btn.outline(),
+                    PluginUiButtonVariant::Ghost => btn.ghost(),
+                    PluginUiButtonVariant::Danger => btn.danger(),
+                };
+                if resp.clicked() {
+                    *action = Some(NoticeUiAction::TriggerAction {
+                        notice_id: id,
+                        action_index: idx,
+                    });
+                }
+            }
+        });
+    }
+}

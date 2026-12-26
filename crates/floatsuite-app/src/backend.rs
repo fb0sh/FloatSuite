@@ -2886,6 +2886,16 @@ impl BackendBridge {
     pub fn notify_wake(&self) {
         self.wake_now();
     }
+
+    /// Schedules a single lightweight UI wakeup after `delay` (used to auto-hide transient
+    /// bottom-right notice popups without busy-polling).
+    pub fn schedule_wake_after(&self, delay: Duration) {
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            tokio::time::sleep(delay).await;
+            wake();
+        });
+    }
 }
 
 impl Drop for BackendBridge {

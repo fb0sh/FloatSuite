@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpui::{App, AppControl, BaseColor, Color, Theme, Ui};
 use floatsuite_core::http_file::{HttpFileDoc, parse_http_file, serialize_http_file};
@@ -29,10 +29,11 @@ use floatsuite_plugin::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionRequestData,
     ActionResponseData, ActionTarget, BUILTIN_TEMPLATES, MemoryClipboardProvider, NewRepeaterSpec,
     OpenDatabaseSpec, OpenHistorySpec, OpenPluginSpec, PluginHostEvent, PluginInfo, PluginLogEntry,
-    PluginStatus, PluginUiContext, PluginUiHttpMode, PluginUiItemContext, PluginUiPage,
-    PluginUiRequestRef, PluginUiTone, ResolvedPluginMenuAction, SendToAiSpec, SendToTerminalSpec,
-    SystemClipboardProvider, apply_header_edit, bundle_dir_for_entry, combine_path_and_query,
-    format_request_url, is_plugin_bundle_dir, resolve_plugin_bundle_entry, resolve_updated_target,
+    PluginNoticePatch, PluginNoticeSpec, PluginStatus, PluginUiButtonVariant, PluginUiContext,
+    PluginUiHttpMode, PluginUiItemContext, PluginUiPage, PluginUiRequestRef, PluginUiTone,
+    ResolvedPluginMenuAction, SendToAiSpec, SendToTerminalSpec, SystemClipboardProvider,
+    apply_header_edit, bundle_dir_for_entry, combine_path_and_query, format_request_url,
+    is_plugin_bundle_dir, resolve_plugin_bundle_entry, resolve_updated_target,
 };
 use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent};
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
@@ -1419,7 +1420,7 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
   - `fs.env`：`get(name)` / `all()` / `workspaceDir()` / `pluginDir()` / `proxyAddr()` / `os()` / `arch()`。
 - **工作区抓包历史与即时宿主动作 (`fs.history` / `fs.notify` / `fs.clipboard` / `fs.repeater` / `fs.terminal`)**：
   - `fs.history`：`query({ search?, searchPayload?, method?, statusClass?, hideStatic?, host?, limit?, offset? })`、`get(id)`（含完整 `request`/`response` 头体与原始字节）、`count(filter?)`、`addTag(id, tag)`、`setTags(id, tags[])`、`setNote(id, note)`。
-  - `fs.notify(message, tone?)`（弹出彩色 Toast 并更新状态栏）、`fs.clipboard.read()` / `write(text)`、`fs.repeater.open(spec)`、`fs.terminal.run(command, { execute?, newTab? })`。
+  - `fs.notice.push({ key?, title?, message, tone?, sticky?, durationMs?, progress?, badge?, countUnread?, actions?: [{ id, label, variant?, payload?, dismiss?, remove? }] })` → `key`（在右下角弹出交互式小弹窗并计入通知中心未读标记数；同 `key` 原地更新不刷屏；点击按钮自动回调本插件 `onEvent("notice:" + action.id, { noticeId, key, actionId, payload }, ctx)`）；`fs.notice.update(key, patch)` / `fs.notice.dismiss(key)` / `fs.notice.clear()`；`fs.notify(message, tone?)`（快捷通知并归入通知中心）；`fs.clipboard.read()` / `write(text)`、`fs.repeater.open(spec)`、`fs.terminal.run(command, { execute?, newTab? })`。`onAction`/`onEvent` 也可直接返回 `{ notice: { title, message, tone, actions } }`。
 ### 1. 持久化存储（工作区 `.floatsuite/data.db` 与全局 `global-data.db`）
 点击侧栏 `.floatsuite/data.db` 可在内置只读 SQLite 预览器中直接查看全部表结构、数据与格式化 JSON。所有写操作均自动刷新打开中的插件页：
 - `fs.state` / `fs.global`：持久化 KV（`fs.state` 工作区隔离、无工作区降级内存；`fs.global` 跨工作区全局共享；单插件上限 16 MiB）：
@@ -1486,6 +1487,123 @@ pub struct PluginsState {
     pub last_reload_summary: Option<String>,
     pub last_reload_id: u64,
     pub was_window_focused: bool,
+}
+
+/// Maximum number of retained notices in the bottom-right Notice Center history.
+pub const MAX_NOTICES: usize = 80;
+/// Maximum number of simultaneous floating notice popups stacked at bottom-right.
+pub const MAX_VISIBLE_NOTICE_POPUPS: usize = 3;
+/// Default auto-hide timeout for non-sticky floating notice popups.
+pub const DEFAULT_NOTICE_DURATION_MS: u64 = 5_000;
+
+/// Visual severity tone of a notice card / badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NoticeTone {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Danger,
+    Neutral,
+}
+
+impl From<PluginUiTone> for NoticeTone {
+    fn from(tone: PluginUiTone) -> Self {
+        match tone {
+            PluginUiTone::Success => Self::Success,
+            PluginUiTone::Warning => Self::Warning,
+            PluginUiTone::Danger => Self::Danger,
+            PluginUiTone::Accent | PluginUiTone::Info => Self::Info,
+            PluginUiTone::Default | PluginUiTone::Neutral => Self::Neutral,
+        }
+    }
+}
+
+/// Action target executed when the user clicks a button inside a notice popup or Notice Center item.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NoticeActionTarget {
+    /// Dispatches `onEvent("notice:<action_id>", { noticeId, key, actionId, payload }, ctx)`.
+    PluginEvent {
+        plugin_id: String,
+        action_id: String,
+        payload: serde_json::Value,
+    },
+    OpenPlugins,
+    OpenProxy,
+    OpenSettings(SettingsSection),
+}
+
+/// Interactive button displayed on a notice card.
+#[derive(Debug, Clone)]
+pub struct NoticeAction {
+    pub id: String,
+    pub label: String,
+    pub variant: PluginUiButtonVariant,
+    pub dismiss_popup: bool,
+    pub remove_notice: bool,
+    pub target: NoticeActionTarget,
+}
+
+/// Single notification stored in the Notice Center (optionally popped up at bottom-right).
+#[derive(Debug, Clone)]
+pub struct NoticeItem {
+    pub id: u64,
+    pub dedup_key: Option<String>,
+    pub raw_key: Option<String>,
+    pub source_plugin_id: Option<String>,
+    pub source_label: String,
+    pub title: String,
+    pub message: String,
+    pub tone: NoticeTone,
+    pub badge: Option<String>,
+    pub progress: Option<f64>,
+    pub actions: Vec<NoticeAction>,
+    pub unread: bool,
+    pub sticky: bool,
+    pub popup_visible: bool,
+    pub popup_expires_at: Option<Instant>,
+    pub duration_ms: u64,
+    pub timestamp_label: String,
+}
+
+/// State of the bottom-right Notice Center (floating popups + bell badge + history popover).
+#[derive(Debug, Clone, Default)]
+pub struct NoticeCenterState {
+    pub items: VecDeque<NoticeItem>,
+    pub next_id: u64,
+    pub panel_open: bool,
+    pub do_not_disturb: bool,
+}
+
+impl NoticeCenterState {
+    pub fn unread_count(&self) -> usize {
+        self.items.iter().filter(|n| n.unread).count()
+    }
+
+    pub fn highest_unread_tone(&self) -> Option<NoticeTone> {
+        let mut best: Option<NoticeTone> = None;
+        for item in self.items.iter().filter(|n| n.unread) {
+            best = Some(match (best, item.tone) {
+                (Some(NoticeTone::Danger), _) | (_, NoticeTone::Danger) => NoticeTone::Danger,
+                (Some(NoticeTone::Warning), _) | (_, NoticeTone::Warning) => NoticeTone::Warning,
+                (Some(NoticeTone::Success), _) | (_, NoticeTone::Success) => NoticeTone::Success,
+                (Some(NoticeTone::Info), _) | (_, NoticeTone::Info) => NoticeTone::Info,
+                _ => NoticeTone::Neutral,
+            });
+        }
+        best
+    }
+}
+
+fn format_local_hms_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let day_secs = secs % 86_400;
+    let h = day_secs / 3_600;
+    let m = (day_secs % 3_600) / 60;
+    let s = day_secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 /// Root `cpui::App` hosting the Winc-style FloatSuite workbench.
@@ -1555,6 +1673,7 @@ pub struct FloatSuiteApp {
     pub terminal_focused: bool,
     pub status_message: Option<String>,
     pub pending_toasts: VecDeque<(String, cpui::Tone)>,
+    pub notices: NoticeCenterState,
     pub pending_ca_export_format: Option<CaExportFormat>,
     pub ca_cert_display: String,
     pub backend: BackendBridge,
@@ -1713,6 +1832,7 @@ impl FloatSuiteApp {
             terminal_focused: false,
             status_message: None,
             pending_toasts: VecDeque::new(),
+            notices: NoticeCenterState::default(),
             pending_ca_export_format: None,
             ca_cert_display,
             backend,
@@ -5266,23 +5386,420 @@ impl FloatSuiteApp {
         );
     }
 
-    /// Applies a live [`PluginHostEvent`] emitted by a plugin (`fs.notify`, `fs.clipboard`,
-    /// `fs.repeater.open`, `fs.terminal.run`, `fs.history` mutations) on the UI thread.
+    fn plugin_display_name(&self, plugin_id: &str) -> String {
+        self.plugins
+            .list
+            .iter()
+            .find(|p| p.manifest.id == plugin_id)
+            .map(|p| p.manifest.name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| plugin_id.to_owned())
+    }
+
+    /// Pushes (or updates in-place by `dedup_key`) a notification into the bottom-right Notice Center.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_notice_item(
+        &mut self,
+        dedup_key: Option<String>,
+        raw_key: Option<String>,
+        source_plugin_id: Option<String>,
+        source_label: String,
+        title: String,
+        message: String,
+        tone: NoticeTone,
+        badge: Option<String>,
+        progress: Option<f64>,
+        actions: Vec<NoticeAction>,
+        sticky: bool,
+        duration_ms: Option<u64>,
+        count_unread: bool,
+    ) -> u64 {
+        let duration_ms = duration_ms
+            .unwrap_or(DEFAULT_NOTICE_DURATION_MS)
+            .clamp(1_500, 30_000);
+        let should_popup = !self.notices.do_not_disturb && !self.notices.panel_open;
+        let popup_expires_at = if should_popup && !sticky {
+            let dur = Duration::from_millis(duration_ms);
+            self.backend.schedule_wake_after(dur + Duration::from_millis(40));
+            Some(Instant::now() + dur)
+        } else {
+            None
+        };
+        let timestamp_label = format_local_hms_now();
+
+        if let Some(dk) = dedup_key.as_deref()
+            && let Some(pos) = self
+                .notices
+                .items
+                .iter()
+                .position(|n| n.dedup_key.as_deref() == Some(dk))
+        {
+            let mut existing = self.notices.items.remove(pos).expect("valid pos");
+            existing.title = title;
+            existing.message = message;
+            existing.tone = tone;
+            existing.badge = badge;
+            existing.progress = progress;
+            existing.actions = actions;
+            existing.sticky = sticky;
+            existing.duration_ms = duration_ms;
+            existing.timestamp_label = timestamp_label;
+            if count_unread {
+                existing.unread = true;
+            }
+            existing.popup_visible = should_popup;
+            existing.popup_expires_at = popup_expires_at;
+            let id = existing.id;
+            self.notices.items.push_front(existing);
+            return id;
+        }
+
+        self.notices.next_id = self.notices.next_id.saturating_add(1);
+        let id = self.notices.next_id;
+        self.notices.items.push_front(NoticeItem {
+            id,
+            dedup_key,
+            raw_key,
+            source_plugin_id,
+            source_label,
+            title,
+            message,
+            tone,
+            badge,
+            progress,
+            actions,
+            unread: count_unread,
+            sticky,
+            popup_visible: should_popup,
+            popup_expires_at,
+            duration_ms,
+            timestamp_label,
+        });
+        while self.notices.items.len() > MAX_NOTICES {
+            self.notices.items.pop_back();
+        }
+        id
+    }
+
+    /// Pushes a rich interactive notice created by a plugin (`fs.notice.push` or `ActionEffects.notice`).
+    pub fn push_plugin_notice(&mut self, plugin_id: &str, spec: PluginNoticeSpec) -> u64 {
+        let source_label = self.plugin_display_name(plugin_id);
+        let title = spec
+            .title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| source_label.clone());
+        let raw_key = spec.key.filter(|s| !s.trim().is_empty());
+        let dedup_key = raw_key
+            .as_ref()
+            .map(|k| format!("plugin:{plugin_id}:{k}"));
+        let actions: Vec<NoticeAction> = spec
+            .actions
+            .into_iter()
+            .take(3)
+            .map(|a| NoticeAction {
+                id: a.id.clone(),
+                label: a.label,
+                variant: a.variant,
+                dismiss_popup: a.dismiss,
+                remove_notice: a.remove,
+                target: NoticeActionTarget::PluginEvent {
+                    plugin_id: plugin_id.to_owned(),
+                    action_id: a.id,
+                    payload: a.payload,
+                },
+            })
+            .collect();
+        self.push_notice_item(
+            dedup_key,
+            raw_key,
+            Some(plugin_id.to_owned()),
+            source_label,
+            title,
+            spec.message,
+            NoticeTone::from(spec.tone),
+            spec.badge,
+            spec.progress,
+            actions,
+            spec.sticky,
+            spec.duration_ms,
+            spec.count_unread,
+        )
+    }
+
+    /// Applies a partial in-place update (`fs.notice.update`) to an existing plugin notice.
+    pub fn update_plugin_notice(&mut self, plugin_id: &str, key: &str, patch: PluginNoticePatch) {
+        let dk = format!("plugin:{plugin_id}:{key}");
+        let mut schedule_dur: Option<Duration> = None;
+        if let Some(item) = self
+            .notices
+            .items
+            .iter_mut()
+            .find(|n| n.dedup_key.as_deref() == Some(dk.as_str()))
+        {
+            if let Some(title) = patch.title {
+                item.title = title;
+            }
+            if let Some(message) = patch.message {
+                item.message = message;
+            }
+            if let Some(tone) = patch.tone {
+                item.tone = NoticeTone::from(tone);
+            }
+            if let Some(sticky) = patch.sticky {
+                item.sticky = sticky;
+                if sticky {
+                    item.popup_expires_at = None;
+                }
+            }
+            if let Some(ms) = patch.duration_ms {
+                item.duration_ms = ms.clamp(1_500, 30_000);
+            }
+            if patch.clear_progress {
+                item.progress = None;
+            } else if let Some(progress) = patch.progress {
+                item.progress = Some(progress.clamp(0.0, 1.0));
+            }
+            if patch.clear_badge {
+                item.badge = None;
+            } else if let Some(badge) = patch.badge {
+                item.badge = Some(badge);
+            }
+            if let Some(actions) = patch.actions {
+                item.actions = actions
+                    .into_iter()
+                    .take(3)
+                    .map(|a| NoticeAction {
+                        id: a.id.clone(),
+                        label: a.label,
+                        variant: a.variant,
+                        dismiss_popup: a.dismiss,
+                        remove_notice: a.remove,
+                        target: NoticeActionTarget::PluginEvent {
+                            plugin_id: plugin_id.to_owned(),
+                            action_id: a.id,
+                            payload: a.payload,
+                        },
+                    })
+                    .collect();
+            }
+            item.timestamp_label = format_local_hms_now();
+            if patch.reopen_popup && !self.notices.do_not_disturb && !self.notices.panel_open {
+                item.popup_visible = true;
+            }
+            if item.popup_visible && !item.sticky {
+                let dur = Duration::from_millis(item.duration_ms);
+                item.popup_expires_at = Some(Instant::now() + dur);
+                schedule_dur = Some(dur + Duration::from_millis(40));
+            }
+        }
+        if let Some(dur) = schedule_dur {
+            self.backend.schedule_wake_after(dur);
+        }
+    }
+
+    /// Removes a plugin notice by key (`fs.notice.dismiss`).
+    pub fn dismiss_plugin_notice(&mut self, plugin_id: &str, key: &str) {
+        let dk = format!("plugin:{plugin_id}:{key}");
+        self.notices
+            .items
+            .retain(|n| n.dedup_key.as_deref() != Some(dk.as_str()));
+    }
+
+    /// Removes a system notice by dedup key.
+    pub fn dismiss_system_notice(&mut self, key: &str) {
+        self.notices
+            .items
+            .retain(|n| n.dedup_key.as_deref() != Some(key));
+    }
+
+    /// Removes all notices belonging to `plugin_id` (`fs.notice.clear`).
+    pub fn clear_plugin_notices(&mut self, plugin_id: &str) {
+        self.notices
+            .items
+            .retain(|n| n.source_plugin_id.as_deref() != Some(plugin_id));
+    }
+
+    /// Hides a single floating notice popup (keeping it in Notice Center history) and marks it read.
+    pub fn dismiss_notice_popup(&mut self, id: u64) {
+        if let Some(item) = self.notices.items.iter_mut().find(|n| n.id == id) {
+            item.popup_visible = false;
+            item.popup_expires_at = None;
+            item.unread = false;
+        }
+    }
+
+    /// Removes a notice completely from the Notice Center.
+    pub fn remove_notice(&mut self, id: u64) {
+        self.notices.items.retain(|n| n.id != id);
+    }
+
+    /// Marks one notice as read.
+    pub fn mark_notice_read(&mut self, id: u64) {
+        if let Some(item) = self.notices.items.iter_mut().find(|n| n.id == id) {
+            item.unread = false;
+        }
+    }
+
+    /// Marks every notice in the Notice Center as read.
+    pub fn mark_all_notices_read(&mut self) {
+        for item in &mut self.notices.items {
+            item.unread = false;
+        }
+    }
+
+    /// Clears all notices from the Notice Center.
+    pub fn clear_all_notices(&mut self) {
+        self.notices.items.clear();
+    }
+
+    /// Toggles the bottom-right Notice Center popover; opening it hides any overlapping floating popups.
+    pub fn toggle_notice_panel(&mut self) {
+        self.notices.panel_open = !self.notices.panel_open;
+        if self.notices.panel_open {
+            for item in &mut self.notices.items {
+                item.popup_visible = false;
+                item.popup_expires_at = None;
+            }
+        }
+    }
+
+    /// Auto-hides expired non-sticky floating popups while preserving them in Notice Center history.
+    pub fn expire_notice_popups(&mut self) {
+        let now = Instant::now();
+        for item in &mut self.notices.items {
+            if item.popup_visible
+                && !item.sticky
+                && let Some(exp) = item.popup_expires_at
+                && now >= exp
+            {
+                item.popup_visible = false;
+                item.popup_expires_at = None;
+            }
+        }
+    }
+
+    /// Pauses/extends auto-hide while the user hovers over a floating notice popup.
+    pub fn extend_notice_popup_hover(&mut self, id: u64) {
+        let mut schedule_dur: Option<Duration> = None;
+        if let Some(item) = self.notices.items.iter_mut().find(|n| n.id == id)
+            && item.popup_visible
+            && !item.sticky
+        {
+            let extend = Duration::from_millis(3_000);
+            let target = Instant::now() + extend;
+            if item.popup_expires_at.is_none_or(|cur| cur < target) {
+                item.popup_expires_at = Some(target);
+                schedule_dur = Some(extend + Duration::from_millis(40));
+            }
+        }
+        if let Some(dur) = schedule_dur {
+            self.backend.schedule_wake_after(dur);
+        }
+    }
+
+    /// Executes an interactive action button on notice `notice_id`.
+    pub fn trigger_notice_action(&mut self, notice_id: u64, action_index: usize) {
+        let Some((raw_key, action)) = self
+            .notices
+            .items
+            .iter()
+            .find(|n| n.id == notice_id)
+            .and_then(|n| {
+                n.actions
+                    .get(action_index)
+                    .cloned()
+                    .map(|a| (n.raw_key.clone(), a))
+            })
+        else {
+            return;
+        };
+
+        if action.remove_notice {
+            self.remove_notice(notice_id);
+        } else if action.dismiss_popup {
+            self.dismiss_notice_popup(notice_id);
+        } else {
+            self.mark_notice_read(notice_id);
+        }
+
+        match action.target {
+            NoticeActionTarget::PluginEvent {
+                plugin_id,
+                action_id,
+                payload,
+            } => {
+                let event_id = format!("notice:{action_id}");
+                let wrapped = serde_json::json!({
+                    "noticeId": notice_id,
+                    "key": raw_key,
+                    "actionId": action_id,
+                    "payload": payload,
+                });
+                self.dispatch_plugin_page_event(&plugin_id, &event_id, wrapped);
+            }
+            NoticeActionTarget::OpenPlugins => {
+                self.notices.panel_open = false;
+                self.open_plugins_tab();
+            }
+            NoticeActionTarget::OpenProxy => {
+                self.notices.panel_open = false;
+                self.open_proxy_tab();
+            }
+            NoticeActionTarget::OpenSettings(sec) => {
+                self.notices.panel_open = false;
+                self.open_settings_tab(sec);
+            }
+        }
+    }
+
+    /// Applies a live [`PluginHostEvent`] emitted by a plugin (`fs.notice`, `fs.notify`,
+    /// `fs.clipboard`, `fs.repeater.open`, `fs.terminal.run`, `fs.history` mutations) on the UI thread.
     pub fn apply_plugin_host_event(&mut self, event: PluginHostEvent) {
         match event {
-            PluginHostEvent::Notify { message, tone, .. } => {
-                let ui_tone = match tone {
-                    PluginUiTone::Success => cpui::Tone::Success,
-                    PluginUiTone::Warning => cpui::Tone::Warning,
-                    PluginUiTone::Danger => cpui::Tone::Danger,
-                    PluginUiTone::Accent | PluginUiTone::Info => cpui::Tone::Accent,
-                    PluginUiTone::Default | PluginUiTone::Neutral => cpui::Tone::Neutral,
-                };
-                if self.pending_toasts.len() >= 16 {
-                    self.pending_toasts.pop_front();
-                }
-                self.pending_toasts.push_back((message.clone(), ui_tone));
+            PluginHostEvent::Notify {
+                plugin_id,
+                message,
+                tone,
+            } => {
+                self.push_plugin_notice(
+                    &plugin_id,
+                    PluginNoticeSpec {
+                        key: None,
+                        title: None,
+                        message: message.clone(),
+                        tone,
+                        sticky: false,
+                        duration_ms: None,
+                        progress: None,
+                        badge: None,
+                        count_unread: true,
+                        actions: Vec::new(),
+                    },
+                );
                 self.status_message = Some(message);
+            }
+            PluginHostEvent::NoticePush { plugin_id, spec } => {
+                let status_line = spec
+                    .title
+                    .as_deref()
+                    .filter(|t| !t.is_empty())
+                    .map(|t| format!("{t}: {}", spec.message))
+                    .unwrap_or_else(|| spec.message.clone());
+                self.push_plugin_notice(&plugin_id, spec);
+                self.status_message = Some(status_line);
+            }
+            PluginHostEvent::NoticeUpdate {
+                plugin_id,
+                key,
+                patch,
+            } => {
+                self.update_plugin_notice(&plugin_id, &key, patch);
+            }
+            PluginHostEvent::NoticeDismiss { plugin_id, key } => {
+                self.dismiss_plugin_notice(&plugin_id, &key);
+            }
+            PluginHostEvent::NoticeClear { plugin_id } => {
+                self.clear_plugin_notices(&plugin_id);
             }
             PluginHostEvent::CopyClipboard { text } => {
                 self.plugins.pending_clipboard_text = Some(text);
@@ -5614,6 +6131,17 @@ impl FloatSuiteApp {
             } else {
                 summary_parts.push("目标插件未找到".to_owned());
             }
+        }
+
+        if let Some(notice_spec) = effects.notice {
+            let owner_id = self
+                .plugins
+                .list
+                .iter()
+                .find(|p| p.manifest.name == plugin_name || p.manifest.id == plugin_name)
+                .map(|p| p.manifest.id.clone())
+                .unwrap_or_else(|| plugin_name.to_owned());
+            self.push_plugin_notice(&owner_id, notice_spec);
         }
 
         if let Some(notify) = effects.notify {
@@ -7209,6 +7737,35 @@ impl FloatSuiteApp {
                     } else {
                         format!("已加载 {} 个插件", report.loaded)
                     });
+                    if report.errors > 0 {
+                        self.push_notice_item(
+                            Some("sys:plugin-reload-errors".to_owned()),
+                            Some("plugin-reload-errors".to_owned()),
+                            None,
+                            "插件".to_owned(),
+                            "插件加载异常".to_owned(),
+                            format!(
+                                "已加载 {} 个插件，有 {} 个插件加载失败，请检查日志。",
+                                report.loaded, report.errors
+                            ),
+                            NoticeTone::Warning,
+                            Some(report.errors.to_string()),
+                            None,
+                            vec![NoticeAction {
+                                id: "open-plugins".to_owned(),
+                                label: "查看插件".to_owned(),
+                                variant: PluginUiButtonVariant::Outline,
+                                dismiss_popup: true,
+                                remove_notice: false,
+                                target: NoticeActionTarget::OpenPlugins,
+                            }],
+                            false,
+                            Some(7_000),
+                            true,
+                        );
+                    } else {
+                        self.dismiss_system_notice("sys:plugin-reload-errors");
+                    }
                     self.ensure_active_plugin_page_fresh();
                 }
                 BackendEvent::AiChatDelta {
@@ -7496,6 +8053,28 @@ impl FloatSuiteApp {
                         Err(err) => {
                             self.status_message =
                                 Some(format!("插件「{plugin_name}」执行失败: {err}"));
+                            self.push_notice_item(
+                                None,
+                                None,
+                                None,
+                                plugin_name.clone(),
+                                format!("{action_title} 执行失败"),
+                                err,
+                                NoticeTone::Danger,
+                                None,
+                                None,
+                                vec![NoticeAction {
+                                    id: "open-plugins".to_owned(),
+                                    label: "查看插件日志".to_owned(),
+                                    variant: PluginUiButtonVariant::Outline,
+                                    dismiss_popup: true,
+                                    remove_notice: false,
+                                    target: NoticeActionTarget::OpenPlugins,
+                                }],
+                                false,
+                                Some(6_000),
+                                true,
+                            );
                         }
                     }
                 }
@@ -7678,6 +8257,38 @@ impl FloatSuiteApp {
             ProxyEvent::Error(err) => {
                 self.proxy.last_error = Some(err.clone());
                 self.status_message = Some(format!("代理错误: {err}"));
+                self.push_notice_item(
+                    Some("sys:proxy-error".to_owned()),
+                    Some("proxy-error".to_owned()),
+                    None,
+                    "代理".to_owned(),
+                    "代理运行异常".to_owned(),
+                    err,
+                    NoticeTone::Danger,
+                    None,
+                    None,
+                    vec![
+                        NoticeAction {
+                            id: "open-proxy".to_owned(),
+                            label: "查看代理".to_owned(),
+                            variant: PluginUiButtonVariant::Outline,
+                            dismiss_popup: true,
+                            remove_notice: false,
+                            target: NoticeActionTarget::OpenProxy,
+                        },
+                        NoticeAction {
+                            id: "open-proxy-settings".to_owned(),
+                            label: "检查端口设置".to_owned(),
+                            variant: PluginUiButtonVariant::Ghost,
+                            dismiss_popup: true,
+                            remove_notice: false,
+                            target: NoticeActionTarget::OpenSettings(SettingsSection::Proxy),
+                        },
+                    ],
+                    false,
+                    Some(8_000),
+                    true,
+                );
             }
             ProxyEvent::HistoryAdded(summary) => {
                 self.history.total_count = self.history.total_count.saturating_add(1);
@@ -9202,6 +9813,9 @@ mod tests {
             "fs.file",
             "fs.env",
             "fs.history",
+            "fs.notice.push",
+            "fs.notice.update",
+            "fs.notice.dismiss",
             "fs.notify",
             "fs.clipboard",
             "fs.repeater.open",
@@ -9227,8 +9841,10 @@ mod tests {
             tone: PluginUiTone::Success,
         });
         assert_eq!(app.status_message.as_deref(), Some("发现默认密钥"));
-        assert_eq!(app.pending_toasts.len(), 1);
-        assert_eq!(app.pending_toasts[0].1, cpui::Tone::Success);
+        assert_eq!(app.notices.items.len(), 1);
+        assert_eq!(app.notices.unread_count(), 1);
+        assert_eq!(app.notices.items[0].tone, NoticeTone::Success);
+        assert!(app.notices.items[0].popup_visible);
 
         app.apply_plugin_host_event(PluginHostEvent::CopyClipboard {
             text: "copied-key".to_owned(),

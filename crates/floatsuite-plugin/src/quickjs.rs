@@ -1623,8 +1623,15 @@ fn parse_action_effects<'js>(
         None
     };
 
+    let notice = if let Ok(v) = obj.get::<_, Value>("notice") {
+        crate::host_api::parse_js_notice_spec(ctx, v)?
+    } else {
+        None
+    };
+
     Ok(ActionEffects {
         notify,
+        notice,
         copy,
         replace_repeater,
         replace_proxy,

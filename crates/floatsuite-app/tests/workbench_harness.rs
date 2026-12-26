@@ -6754,6 +6754,192 @@ fn sidebar_drag_and_drop_moves_directories_and_plugins_between_workspace_and_glo
     assert!(!moved_folder.exists());
 }
 
+#[test]
+fn notice_center_shows_bottom_right_popup_unread_badge_panel_and_plugin_action_callbacks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle_dir = dir.path().join(".floatsuite/plugins/notice-demo.plugin");
+    fs::create_dir_all(&bundle_dir).expect("create bundle dir");
+    fs::write(
+        bundle_dir.join("index.js"),
+        r#"
+export const manifest = {
+  id: "notice-demo",
+  name: "Notice Demo",
+  version: "1.0.0",
+  scopes: ["*"],
+  actions: []
+};
+
+export function render() {
+  return {
+    title: "Notice Demo",
+    body: [
+      { type: "button", id: "fire", label: "触发告警通知", variant: "primary" },
+      { type: "button", id: "bump", label: "更新进度通知", variant: "outline" }
+    ]
+  };
+}
+
+export function onEvent(eventId, payload) {
+  if (eventId === "fire") {
+    fs.notice.push({
+      key: "shiro-vuln",
+      title: "发现 Shiro 默认密钥",
+      message: "target.local 默认密钥可解密",
+      tone: "danger",
+      sticky: true,
+      progress: 0.5,
+      badge: "1",
+      actions: [
+        { id: "open-probe", label: "发到 Repeater", variant: "primary", payload: { host: "target.local" } }
+      ]
+    });
+    return {};
+  }
+  if (eventId === "bump") {
+    fs.notice.update("shiro-vuln", {
+      message: "已确认 2 个脆弱端点",
+      progress: 1.0,
+      badge: "2",
+      reopenPopup: true
+    });
+    return {};
+  }
+  if (eventId === "notice:open-probe") {
+    const host = (payload && payload.payload && payload.payload.host) || "unknown";
+    return {
+      openRepeater: {
+        name: "shiro-notice-probe",
+        scheme: "https",
+        host,
+        port: 443,
+        method: "GET",
+        path: "/admin",
+        headers: { Cookie: "rememberMe=1" },
+        body: ""
+      }
+    };
+  }
+}
+"#,
+    )
+    .expect("write notice-demo plugin");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "notice-demo")
+    });
+
+    // Open plugin page and click "触发告警通知" -> bottom-right popup & unread badge "1" appear.
+    h.app.open_plugin_bundle_tab(bundle_dir);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Button, "触发告警通知").is_some()
+    });
+    h.click(Role::Button, "触发告警通知");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.notices.items.len() == 1
+            && h.find(Role::Label, "发现 Shiro 默认密钥").is_some()
+            && h.find(Role::Button, "发到 Repeater").is_some()
+    });
+    assert_eq!(h.app.notices.unread_count(), 1);
+    assert!(h.find(Role::Label, "50%").is_some());
+
+    // Update the same notice key in-place -> still 1 notice, message/progress/badge updated!
+    h.click(Role::Button, "更新进度通知");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "已确认 2 个脆弱端点").is_some()
+            && h.find(Role::Label, "100%").is_some()
+    });
+    assert_eq!(h.app.notices.items.len(), 1);
+    assert_eq!(h.app.notices.items[0].badge.as_deref(), Some("2"));
+
+    // Click interactive plugin action button directly on the bottom-right popup -> triggers
+    // `onEvent("notice:open-probe")` which opens a Repeater tab for `target.local`!
+    let repeaters_before = h.app.repeaters.len();
+    h.click(Role::Button, "发到 Repeater");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.repeaters.len() == repeaters_before + 1
+    });
+    assert!(
+        !h.app.notices.items[0].popup_visible,
+        "clicking action with default dismiss=true must hide the floating popup"
+    );
+    assert_eq!(
+        h.app.notices.unread_count(),
+        0,
+        "interacting with a notice marks it read"
+    );
+
+    // Push a second notice, then open the Notice Center panel via the bottom-right bell button.
+    h.app.push_notice_item(
+        None,
+        None,
+        None,
+        "系统".to_owned(),
+        "扫描完成".to_owned(),
+        "共检测 12 个目标".to_owned(),
+        floatsuite_app::state::NoticeTone::Success,
+        None,
+        None,
+        Vec::new(),
+        false,
+        None,
+        true,
+    );
+    h.frame();
+    assert_eq!(h.app.notices.unread_count(), 1);
+
+    h.click(Role::Button, "通知中心");
+    h.frame();
+    assert!(h.app.notices.panel_open);
+    assert!(h.find(Role::Label, "1 未读").is_some());
+    assert!(h.find(Role::Label, "扫描完成").is_some());
+    assert!(h.find(Role::Label, "发现 Shiro 默认密钥").is_some());
+
+    // Mark all read -> unread badge clears; then clear all -> empty state renders cleanly.
+    h.click(Role::Button, "全部标记已读");
+    h.frame();
+    assert_eq!(h.app.notices.unread_count(), 0);
+
+    h.click(Role::Button, "清空全部通知");
+    h.frame();
+    assert!(h.app.notices.items.is_empty());
+    assert!(h.find(Role::Label, "暂无通知").is_some());
+
+    // Toggle Do-Not-Disturb -> new notices record in history/unread without popping up.
+    h.click(Role::Button, "切换免打扰");
+    h.frame();
+    assert!(h.app.notices.do_not_disturb);
+    h.click(Role::Button, "关闭通知中心");
+    h.frame();
+    h.app.push_notice_item(
+        None,
+        None,
+        None,
+        "系统".to_owned(),
+        "静默消息".to_owned(),
+        "免打扰期间不弹浮窗".to_owned(),
+        floatsuite_app::state::NoticeTone::Info,
+        None,
+        None,
+        Vec::new(),
+        true,
+        None,
+        true,
+    );
+    h.frame();
+    assert_eq!(h.app.notices.unread_count(), 1);
+    assert!(!h.app.notices.items[0].popup_visible);
+    assert!(h.find(Role::Label, "静默消息").is_none());
+}
+
 
 
 

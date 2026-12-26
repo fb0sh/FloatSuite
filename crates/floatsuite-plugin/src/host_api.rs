@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,8 @@ use sha2::{Digest, Sha256, Sha512};
 
 use crate::runtime::LogSink;
 use crate::types::{
-    NewRepeaterSpec, PLUGIN_BUNDLE_ENTRY_FILES, PluginLogLevel, PluginUiTone, SendToTerminalSpec,
+    NewRepeaterSpec, PLUGIN_BUNDLE_ENTRY_FILES, PluginLogLevel, PluginNoticeAction,
+    PluginNoticePatch, PluginNoticeSpec, PluginUiButtonVariant, PluginUiTone, SendToTerminalSpec,
 };
 
 /// Maximum decompressed size allowed for `fs.compress.*` (32 MiB) to prevent zip bombs.
@@ -63,12 +64,28 @@ pub enum PluginHostMode {
 }
 
 /// Immediate host UI/workbench action emitted by a plugin from any non-render hook or task.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PluginHostEvent {
     Notify {
         plugin_id: String,
         message: String,
         tone: PluginUiTone,
+    },
+    NoticePush {
+        plugin_id: String,
+        spec: PluginNoticeSpec,
+    },
+    NoticeUpdate {
+        plugin_id: String,
+        key: String,
+        patch: PluginNoticePatch,
+    },
+    NoticeDismiss {
+        plugin_id: String,
+        key: String,
+    },
+    NoticeClear {
+        plugin_id: String,
     },
     CopyClipboard {
         text: String,
@@ -1409,11 +1426,413 @@ pub(crate) fn install_host_api<'js>(
             )?,
         )?;
     }
+    fs_obj.set(
+        "notice",
+        build_notice_obj(ctx, active_plugin.clone(), state_store.clone())?,
+    )?;
     crate::net_api::install_net_api(ctx, &fs_obj, active_plugin.clone(), state_store.clone())?;
     crate::sys_api::install_sys_api(ctx, &fs_obj, active_plugin, state_store)?;
     crate::util_api::install_util_api(ctx, &fs_obj)?;
     ctx.globals().set("fs", fs_obj)?;
     Ok(())
+}
+
+static AUTO_NOTICE_KEY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn parse_notice_tone_str(raw: &str) -> PluginUiTone {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "success" | "ok" => PluginUiTone::Success,
+        "warning" | "warn" => PluginUiTone::Warning,
+        "danger" | "error" => PluginUiTone::Danger,
+        "accent" | "info" => PluginUiTone::Accent,
+        _ => PluginUiTone::Default,
+    }
+}
+
+fn parse_notice_button_variant(raw: &str) -> PluginUiButtonVariant {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "primary" => PluginUiButtonVariant::Primary,
+        "danger" | "destructive" => PluginUiButtonVariant::Danger,
+        "ghost" => PluginUiButtonVariant::Ghost,
+        _ => PluginUiButtonVariant::Outline,
+    }
+}
+
+fn parse_notice_actions<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<Vec<PluginNoticeAction>> {
+    let Some(arr) = val.into_array() else {
+        return Ok(Vec::new());
+    };
+    let mut actions = Vec::new();
+    for item in arr.iter::<Value<'js>>() {
+        if actions.len() >= 3 {
+            break;
+        }
+        let Ok(v) = item else { continue };
+        let Some(obj) = v.into_object() else { continue };
+        let id = obj
+            .get::<_, Option<String>>("id")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let label = obj
+            .get::<_, Option<String>>("label")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if id.is_empty() || label.is_empty() {
+            continue;
+        }
+        let variant = obj
+            .get::<_, Option<String>>("variant")
+            .ok()
+            .flatten()
+            .as_deref()
+            .map(parse_notice_button_variant)
+            .unwrap_or(PluginUiButtonVariant::Outline);
+        let dismiss = obj
+            .get::<_, Option<bool>>("dismiss")
+            .ok()
+            .flatten()
+            .unwrap_or(true);
+        let remove = obj
+            .get::<_, Option<bool>>("remove")
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        let payload = if let Ok(pv) = obj.get::<_, Value>("payload")
+            && !pv.is_undefined()
+            && !pv.is_null()
+            && let Some(json_str) = ctx.json_stringify(pv)?
+            && let Ok(text) = json_str.to_string()
+        {
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        };
+        actions.push(PluginNoticeAction {
+            id,
+            label,
+            variant,
+            payload,
+            dismiss,
+            remove,
+        });
+    }
+    Ok(actions)
+}
+
+pub(crate) fn parse_js_notice_spec<'js>(
+    ctx: &Ctx<'js>,
+    val: Value<'js>,
+) -> Result<Option<PluginNoticeSpec>> {
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    if let Some(s) = val.as_string() {
+        let message = s.to_string()?.trim().to_owned();
+        if message.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(PluginNoticeSpec {
+            key: None,
+            title: None,
+            message,
+            tone: PluginUiTone::Accent,
+            sticky: false,
+            duration_ms: None,
+            progress: None,
+            badge: None,
+            count_unread: true,
+            actions: Vec::new(),
+        }));
+    }
+    let Some(obj) = val.into_object() else {
+        return Ok(None);
+    };
+    let key = obj
+        .get::<_, Option<String>>("key")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let title = obj
+        .get::<_, Option<String>>("title")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let message = obj
+        .get::<_, Option<String>>("message")
+        .ok()
+        .flatten()
+        .or_else(|| obj.get::<_, Option<String>>("body").ok().flatten())
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if message.is_empty() && title.is_none() {
+        return Ok(None);
+    }
+    let tone = obj
+        .get::<_, Option<String>>("tone")
+        .ok()
+        .flatten()
+        .as_deref()
+        .map(parse_notice_tone_str)
+        .unwrap_or(PluginUiTone::Accent);
+    let sticky = obj
+        .get::<_, Option<bool>>("sticky")
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    let duration_ms = obj
+        .get::<_, Option<f64>>("durationMs")
+        .ok()
+        .flatten()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v as u64).clamp(1_500, 30_000));
+    let progress = obj
+        .get::<_, Option<f64>>("progress")
+        .ok()
+        .flatten()
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0));
+    let badge = obj
+        .get::<_, Option<String>>("badge")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let count_unread = obj
+        .get::<_, Option<bool>>("countUnread")
+        .ok()
+        .flatten()
+        .unwrap_or(true);
+    let actions = match obj.get::<_, Value>("actions") {
+        Ok(av) if !av.is_undefined() && !av.is_null() => parse_notice_actions(ctx, av)?,
+        _ => Vec::new(),
+    };
+    Ok(Some(PluginNoticeSpec {
+        key,
+        title,
+        message,
+        tone,
+        sticky,
+        duration_ms,
+        progress,
+        badge,
+        count_unread,
+        actions,
+    }))
+}
+
+fn parse_js_notice_patch<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<PluginNoticePatch> {
+    let Some(obj) = val.into_object() else {
+        return Ok(PluginNoticePatch::default());
+    };
+    let title = obj
+        .get::<_, Option<String>>("title")
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let message = obj
+        .get::<_, Option<String>>("message")
+        .ok()
+        .flatten()
+        .or_else(|| obj.get::<_, Option<String>>("body").ok().flatten())
+        .map(|s| s.trim().to_owned());
+    let tone = obj
+        .get::<_, Option<String>>("tone")
+        .ok()
+        .flatten()
+        .as_deref()
+        .map(parse_notice_tone_str);
+    let sticky = obj.get::<_, Option<bool>>("sticky").ok().flatten();
+    let duration_ms = obj
+        .get::<_, Option<f64>>("durationMs")
+        .ok()
+        .flatten()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| (v as u64).clamp(1_500, 30_000));
+    let mut clear_progress = obj
+        .get::<_, Option<bool>>("clearProgress")
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    let progress = match obj.get::<_, Value>("progress") {
+        Ok(v) if v.is_null() => {
+            clear_progress = true;
+            None
+        }
+        Ok(v) => v
+            .as_number()
+            .filter(|n| n.is_finite())
+            .map(|n| n.clamp(0.0, 1.0)),
+        Err(_) => None,
+    };
+    let mut clear_badge = obj
+        .get::<_, Option<bool>>("clearBadge")
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    let badge = match obj.get::<_, Value>("badge") {
+        Ok(v) if v.is_null() => {
+            clear_badge = true;
+            None
+        }
+        Ok(v) => v
+            .as_string()
+            .and_then(|s| s.to_string().ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| {
+                if s.is_empty() {
+                    clear_badge = true;
+                    false
+                } else {
+                    true
+                }
+            }),
+        Err(_) => None,
+    };
+    let actions = match obj.get::<_, Value>("actions") {
+        Ok(av) if !av.is_undefined() => {
+            if av.is_null() {
+                Some(Vec::new())
+            } else {
+                Some(parse_notice_actions(ctx, av)?)
+            }
+        }
+        _ => None,
+    };
+    let reopen_popup = obj
+        .get::<_, Option<bool>>("reopenPopup")
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    Ok(PluginNoticePatch {
+        title,
+        message,
+        tone,
+        sticky,
+        duration_ms,
+        progress,
+        clear_progress,
+        badge,
+        clear_badge,
+        actions,
+        reopen_popup,
+    })
+}
+
+fn build_notice_obj<'js>(
+    ctx: &Ctx<'js>,
+    active_plugin: ActiveInvocationContext,
+    state_store: PluginStateStore,
+) -> Result<Object<'js>> {
+    let notice = Object::new(ctx.clone())?;
+
+    {
+        let inv = active_plugin.clone();
+        let st = state_store.clone();
+        notice.set(
+            "push",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, spec_val: Value<'js>| -> Result<String> {
+                    inv.ensure_not_render("fs.notice.push")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let Some(mut spec) = parse_js_notice_spec(&ctx, spec_val)? else {
+                        return Err(throw_err(
+                            &ctx,
+                            "fs.notice.push requires a non-empty message or { title, message }",
+                        ));
+                    };
+                    let resolved_key = spec.key.clone().unwrap_or_else(|| {
+                        let seq = AUTO_NOTICE_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
+                        format!("n-{seq}")
+                    });
+                    spec.key = Some(resolved_key.clone());
+                    st.emit_host_event(PluginHostEvent::NoticePush {
+                        plugin_id: inv.get(),
+                        spec,
+                    });
+                    Ok(resolved_key)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let inv = active_plugin.clone();
+        let st = state_store.clone();
+        notice.set(
+            "update",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, key: String, patch_val: Value<'js>| -> Result<bool> {
+                    inv.ensure_not_render("fs.notice.update")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let key = key.trim().to_owned();
+                    if key.is_empty() {
+                        return Ok(false);
+                    }
+                    let patch = parse_js_notice_patch(&ctx, patch_val)?;
+                    st.emit_host_event(PluginHostEvent::NoticeUpdate {
+                        plugin_id: inv.get(),
+                        key,
+                        patch,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let inv = active_plugin.clone();
+        let st = state_store.clone();
+        notice.set(
+            "dismiss",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, key: String| -> Result<bool> {
+                    inv.ensure_not_render("fs.notice.dismiss")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let key = key.trim().to_owned();
+                    if key.is_empty() {
+                        return Ok(false);
+                    }
+                    st.emit_host_event(PluginHostEvent::NoticeDismiss {
+                        plugin_id: inv.get(),
+                        key,
+                    });
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let inv = active_plugin;
+        let st = state_store;
+        notice.set(
+            "clear",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<bool> {
+                inv.ensure_not_render("fs.notice.clear")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                st.emit_host_event(PluginHostEvent::NoticeClear {
+                    plugin_id: inv.get(),
+                });
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    Ok(notice)
 }
 
 fn build_history_obj<'js>(
@@ -3585,5 +4004,93 @@ mod tests {
         assert!(emitted.iter().any(|e| matches!(e, PluginHostEvent::OpenRepeater(_))));
         assert!(emitted.iter().any(|e| matches!(e, PluginHostEvent::RunTerminal(_))));
         assert!(emitted.iter().any(|e| matches!(e, PluginHostEvent::HistoryChanged)));
+    }
+
+    #[test]
+    fn fs_notice_api_pushes_updates_dismisses_clears_and_blocks_in_render() {
+        let rt = rquickjs::Runtime::new().expect("rt");
+        let ctx = rquickjs::Context::full(&rt).expect("ctx");
+        let inv = ActiveInvocationContext::default();
+        inv.set("shiro-detect");
+        inv.set_hook_phase(HookKind::Event, 1_000);
+
+        let state = PluginStateStore::default();
+        let events: Arc<Mutex<Vec<PluginHostEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        state.set_host_event_sink(Some(Arc::new(move |ev| {
+            events_sink.lock().expect("lock").push(ev);
+        })));
+
+        let sink: LogSink = Arc::new(|_, _, _| {});
+        ctx.with(|c| {
+            install_host_api(&c, inv.clone(), sink.clone(), state.clone()).expect("install");
+            let key: String = c
+                .eval(
+                    r#"(function() {
+                        const k = fs.notice.push({
+                            key: "shiro-scan",
+                            title: "发现 Shiro 默认密钥",
+                            message: "target.local 可解密",
+                            tone: "danger",
+                            sticky: true,
+                            progress: 0.5,
+                            badge: "2",
+                            actions: [
+                                { id: "open-probe", label: "发到 Repeater", variant: "primary", payload: { host: "target.local" } }
+                            ]
+                        });
+                        fs.notice.update(k, { message: "已完成验证", progress: 1.0, badge: "3", reopenPopup: true });
+                        fs.notice.dismiss(k);
+                        fs.notice.clear();
+                        return k;
+                    })()"#,
+                )
+                .expect("eval fs.notice");
+            assert_eq!(key, "shiro-scan");
+
+            inv.set_hook_phase(HookKind::Render, 500);
+            for call in [
+                r#"fs.notice.push("x")"#,
+                r#"fs.notice.update("k", { message: "y" })"#,
+                r#"fs.notice.dismiss("k")"#,
+                r#"fs.notice.clear()"#,
+            ] {
+                assert!(
+                    c.eval::<Value, _>(call).is_err(),
+                    "render() must reject {call}"
+                );
+                let _ = c.catch();
+            }
+        });
+
+        let emitted = events.lock().expect("lock");
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::NoticePush { plugin_id, spec }
+                if plugin_id == "shiro-detect"
+                    && spec.key.as_deref() == Some("shiro-scan")
+                    && spec.title.as_deref() == Some("发现 Shiro 默认密钥")
+                    && spec.sticky
+                    && spec.badge.as_deref() == Some("2")
+                    && spec.actions.len() == 1
+                    && spec.actions[0].id == "open-probe"
+        )));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::NoticeUpdate { plugin_id, key, patch }
+                if plugin_id == "shiro-detect"
+                    && key == "shiro-scan"
+                    && patch.badge.as_deref() == Some("3")
+                    && patch.reopen_popup
+        )));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::NoticeDismiss { plugin_id, key }
+                if plugin_id == "shiro-detect" && key == "shiro-scan"
+        )));
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            PluginHostEvent::NoticeClear { plugin_id } if plugin_id == "shiro-detect"
+        )));
     }
 }

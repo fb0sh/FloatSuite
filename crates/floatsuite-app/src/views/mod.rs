@@ -4,6 +4,7 @@ pub mod ai_sidebar;
 pub mod file_editor;
 pub mod history;
 pub mod markdown;
+pub mod notice;
 pub mod plugin_menu;
 pub mod plugin_page;
 pub mod plugins;
@@ -497,6 +498,8 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 });
 
             show_status_bar(app, ui);
+
+            notice::show_notice_overlay(app, ui);
         });
 
     if let Some(act) = ai_action {
@@ -2219,6 +2222,8 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             open_settings = true;
                         }
                     });
+
+                notice::show_status_bar_notice_button(app, ui);
             });
         });
 
