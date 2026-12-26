@@ -12,7 +12,7 @@ use crate::state::{
     AiImageAttachment, AiQueuedPrompt, AiRole, AiToolCallStep, FloatSuiteApp,
     MAX_AI_MESSAGE_IMAGES, SettingsSection,
 };
-use crate::views::markdown::{MarkdownAction, show_markdown};
+use crate::views::markdown::{MarkdownAction, show_markdown_streaming};
 use crate::views::{
     CARD_RADIUS, TopBarChrome, card_border, card_shadow, show_quiet_empty, sidebar_bg,
     with_chrome_icons,
@@ -149,6 +149,7 @@ pub fn show_ai_panel(
     let shadow = card_shadow(is_dark);
     let toggle_ai_key = cmd_shortcut_label(ui, Cmd::ToggleAiPanel);
     let mut action: Option<AiSidebarAction> = None;
+    let mut open_link: Option<String> = None;
 
     let has_workspace = app.workspace.is_some();
     let has_active_ctx = has_workspace && app.ai.messages.is_empty() && app.has_active_ai_context();
@@ -434,16 +435,18 @@ pub fn show_ai_panel(
                         });
                 } else {
                     let msg_count = messages.len();
-                    ui.column().w_fill().gap(16).children(|ui| {
+                    let bubble_max_w = (ui.available_width() * 0.85).clamp(180.0, 480.0);
+                    ui.column().w_fill().min_w(0).gap(16).children(|ui| {
                         for (idx, msg) in messages.iter().enumerate() {
                             let is_last = idx + 1 == msg_count;
                             ui.key(("ai_msg", msg.id), |ui| match msg.role {
                                 AiRole::User => {
                                     let bubble_bg =
                                         t.accent.alpha(if is_dark { 0.22 } else { 0.10 });
-                                    ui.row().w_fill().justify_end().children(|ui| {
+                                    ui.row().w_fill().min_w(0).justify_end().children(|ui| {
                                         ui.column()
-                                            .max_w(290)
+                                            .max_w(bubble_max_w)
+                                            .min_w(0)
                                             .px(11)
                                             .py(8)
                                             .gap(5)
@@ -507,7 +510,7 @@ pub fn show_ai_panel(
                                 }
                                 AiRole::Assistant => {
                                     let is_streaming_here = sending && is_last;
-                                    ui.column().w_fill().gap(6).children(|ui| {
+                                    ui.column().w_fill().min_w(0).gap(6).children(|ui| {
                                         // Collapsible reasoning / thinking block
                                         if !msg.reasoning.is_empty() {
                                             let chev = if msg.reasoning_expanded {
@@ -587,7 +590,13 @@ pub fn show_ai_panel(
                                         // Markdown editorial body + syntax-highlighted code cards
                                         if !msg.content.is_empty() {
                                             let mut md_act: Option<MarkdownAction> = None;
-                                            show_markdown(ui, msg.id, &msg.content, &mut md_act);
+                                            show_markdown_streaming(
+                                                ui,
+                                                msg.id,
+                                                &msg.content,
+                                                is_streaming_here,
+                                                &mut md_act,
+                                            );
                                             if let Some(ma) = md_act {
                                                 match ma {
                                                     MarkdownAction::CopyCode(code) => {
@@ -604,6 +613,9 @@ pub fn show_ai_panel(
                                                                 source,
                                                             },
                                                         );
+                                                    }
+                                                    MarkdownAction::OpenLink(href) => {
+                                                        open_link = Some(href);
                                                     }
                                                 }
                                             }
@@ -1239,6 +1251,15 @@ pub fn show_ai_panel(
                     });
             });
         });
+
+    if let Some(href) = open_link {
+        let base = app
+            .workspace
+            .as_ref()
+            .map(|ws| ws.root.join("ai.md"))
+            .unwrap_or_else(|| std::path::PathBuf::from("ai.md"));
+        app.open_markdown_link(&base, &href);
+    }
 
     action
 }

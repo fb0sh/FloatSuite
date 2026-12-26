@@ -1,0 +1,822 @@
+use std::borrow::Cow;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use cpui_test::{Harness, Role, Setup};
+use floatsuite_app::state::{AiChatMessage, AiRole, ThemeMode};
+use floatsuite_app::views::markdown::{
+    MarkdownAction, MdAlert, MdInline, MdListKind, ParsedBlock, TableAlign,
+    compute_table_column_widths, parse_gfm_blocks, parse_inlines, parse_table_delimiter,
+    plain_inline_text, show_markdown_streaming, split_table_cells,
+};
+use floatsuite_app::views::markdown_doc::{MdDocBlock, parse_markdown_doc};
+use floatsuite_app::{FloatSuiteApp, build_theme};
+
+fn make_assistant_msg(id: u64, content: &str) -> AiChatMessage {
+    AiChatMessage {
+        id,
+        role: AiRole::Assistant,
+        content: content.to_owned(),
+        reasoning: String::new(),
+        thinking_secs: None,
+        reasoning_expanded: false,
+        context_label: None,
+        wire_content: content.to_owned(),
+        images: Vec::new(),
+        tool_calls: Vec::new(),
+        interrupted: false,
+    }
+}
+
+fn make_user_msg(id: u64, content: &str) -> AiChatMessage {
+    AiChatMessage {
+        id,
+        role: AiRole::User,
+        content: content.to_owned(),
+        reasoning: String::new(),
+        thinking_secs: None,
+        reasoning_expanded: false,
+        context_label: Some("POST /v1/auth/login".to_owned()),
+        wire_content: content.to_owned(),
+        images: Vec::new(),
+        tool_calls: Vec::new(),
+        interrupted: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Shared GFM Parser Unit Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parser_gfm_tables_one_dash_aligns_escapes_backticks_and_streaming_partial_rows() {
+    // 1) 1-dash and 2-dash GFM delimiters + alignments
+    assert_eq!(
+        parse_table_delimiter("|-|"),
+        Some(vec![TableAlign::None])
+    );
+    assert_eq!(
+        parse_table_delimiter("|:--|:-:|--:|"),
+        Some(vec![TableAlign::Left, TableAlign::Center, TableAlign::Right])
+    );
+
+    // 2) Escaped pipes (`\|`), escaped backslash before pipe (`\\|`), and multi-backtick pipes
+    assert_eq!(
+        split_table_cells(r"| a \| b | c \\| ``d|e`` |"),
+        vec!["a | b", r"c \\", "``d|e``"]
+    );
+    assert_eq!(
+        split_table_cells(r"| trailing escaped \|"),
+        vec!["trailing escaped |"]
+    );
+    assert_eq!(
+        split_table_cells(r"| trailing slash \\|"),
+        vec![r"trailing slash \\"]
+    );
+    assert_eq!(
+        split_table_cells("| `a|b` | ``x | `|` | y`` |"),
+        vec!["`a|b`", "``x | `|` | y``"]
+    );
+
+    // 3) Header / delimiter column count mismatch MUST NOT parse as a table
+    let non_table = "foo | bar\n---\n";
+    let nt_blocks = parse_gfm_blocks(non_table);
+    assert!(
+        !nt_blocks
+            .iter()
+            .any(|b| matches!(b, ParsedBlock::Table { .. })),
+        "header/delimiter column count mismatch must not become a table: {nt_blocks:?}"
+    );
+    assert!(matches!(nt_blocks[0], ParsedBlock::Paragraph { .. }));
+    assert!(matches!(nt_blocks[1], ParsedBlock::Rule { .. }));
+
+    // 4) Full GFM table with 1-dash delimiter, escapes, backtick pipes, and streaming partial row
+    let md = "\
+| 字段 | 含义 | 值 |
+| - | :--: | --: |
+| `X-Sig` | 签名 \\| 摘要 | ``a|b`` |
+| `Trace` | 流式未完成行";
+
+    let blocks = parse_gfm_blocks(md);
+    assert_eq!(blocks.len(), 1);
+    match &blocks[0] {
+        ParsedBlock::Table {
+            aligns,
+            header_line,
+            header,
+            rows,
+            start_line,
+            end_line,
+        } => {
+            assert_eq!(*header_line, 1);
+            assert_eq!(*start_line, 1);
+            assert_eq!(*end_line, 4);
+            assert_eq!(
+                aligns,
+                &vec![TableAlign::None, TableAlign::Center, TableAlign::Right]
+            );
+            assert_eq!(header, &vec!["字段", "含义", "值"]);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0], (3, vec!["`X-Sig`".into(), "签名 | 摘要".into(), "``a|b``".into()]));
+            // Streaming partial row padded cleanly to 3 columns!
+            assert_eq!(rows[1], (4, vec!["`Trace`".into(), "流式未完成行".into(), "".into()]));
+        }
+        other => panic!("expected Table, got {other:?}"),
+    }
+}
+
+#[test]
+fn parser_recursive_inlines_cjk_nested_word_boundary_escapes_and_autolinks() {
+    // 1) Nested bold + code: **`Authorization`**
+    let nested_code = parse_inlines("**`Authorization`**");
+    assert_eq!(
+        nested_code,
+        vec![MdInline::Bold(vec![MdInline::Code("Authorization")])]
+    );
+
+    // 2) Bold + italic combinations (`***...***`, `**bold *italic***`, `*italic **bold***`)
+    assert_eq!(
+        parse_inlines("***bold italic***"),
+        vec![MdInline::Bold(vec![MdInline::Italic(vec![MdInline::Text(
+            Cow::Borrowed("bold italic")
+        )])])]
+    );
+    assert_eq!(
+        parse_inlines("**bold *italic***"),
+        vec![MdInline::Bold(vec![
+            MdInline::Text(Cow::Borrowed("bold ")),
+            MdInline::Italic(vec![MdInline::Text(Cow::Borrowed("italic"))]),
+        ])]
+    );
+    assert_eq!(
+        parse_inlines("*italic **bold***"),
+        vec![MdInline::Italic(vec![
+            MdInline::Text(Cow::Borrowed("italic ")),
+            MdInline::Bold(vec![MdInline::Text(Cow::Borrowed("bold"))]),
+        ])]
+    );
+
+    // 3) CJK bold with CJK punctuation boundaries: 中文**「探测超时」**继续
+    let cjk = parse_inlines("中文**「探测超时」**继续");
+    assert_eq!(
+        cjk,
+        vec![
+            MdInline::Text(Cow::Borrowed("中文")),
+            MdInline::Bold(vec![MdInline::Text(Cow::Borrowed("「探测超时」"))]),
+            MdInline::Text(Cow::Borrowed("继续")),
+        ]
+    );
+
+    // 4) Code-formatted link & balanced parens in URL
+    let code_link = parse_inlines("[`src/app.rs`](https://en.wikipedia.org/wiki/HTTP_(protocol))");
+    assert_eq!(
+        code_link,
+        vec![MdInline::Link {
+            children: vec![MdInline::Code("src/app.rs")],
+            url: "https://en.wikipedia.org/wiki/HTTP_(protocol)",
+        }]
+    );
+
+    // 5) Bold inside link
+    let bold_link = parse_inlines("[**文档**](README.md)");
+    assert_eq!(
+        bold_link,
+        vec![MdInline::Link {
+            children: vec![MdInline::Bold(vec![MdInline::Text(Cow::Borrowed("文档"))])],
+            url: "README.md",
+        }]
+    );
+
+    // 6) Strikethrough
+    assert_eq!(
+        parse_inlines("旧接口 ~~v1/login~~ 已废弃"),
+        vec![
+            MdInline::Text(Cow::Borrowed("旧接口 ")),
+            MdInline::Strike(vec![MdInline::Text(Cow::Borrowed("v1/login"))]),
+            MdInline::Text(Cow::Borrowed(" 已废弃")),
+        ]
+    );
+
+    // 7) Underscore emphasis respects ASCII word boundaries (`foo_bar_baz` stays plain!)
+    let snake = parse_inlines("变量 foo_bar_baz 和 my__var__name 不应倾斜，但 _italic_ 与 __bold__ 生效");
+    assert!(
+        snake.iter().any(|n| matches!(n, MdInline::Text(s) if s.contains("foo_bar_baz"))),
+        "snake_case must stay plain text: {snake:?}"
+    );
+    assert!(
+        snake.iter().any(|n| matches!(n, MdInline::Text(s) if s.contains("my__var__name"))),
+        "double_underscore identifier must stay plain text: {snake:?}"
+    );
+    assert!(snake.contains(&MdInline::Italic(vec![MdInline::Text(Cow::Borrowed(
+        "italic"
+    ))])));
+    assert!(snake.contains(&MdInline::Bold(vec![MdInline::Text(Cow::Borrowed(
+        "bold"
+    ))])));
+
+    // 8) Backslash escapes and multi-backtick code spans
+    let escaped = parse_inlines(r"字面量 \*非斜体\* 与 \`非代码\` 与 ``a `b` c``");
+    assert!(
+        !escaped
+            .iter()
+            .any(|n| matches!(n, MdInline::Italic(_) | MdInline::Bold(_))),
+        "escaped asterisks must not create emphasis: {escaped:?}"
+    );
+    assert!(escaped.contains(&MdInline::Code("a `b` c")));
+    assert_eq!(
+        plain_inline_text(r"字面量 \*非斜体\* 与 \`非代码\` 与 ``a `b` c``"),
+        "字面量 *非斜体* 与 `非代码` 与 a `b` c"
+    );
+
+    // 9) Bold delimiter does NOT match across inline code span (`**a `b**c`**`)
+    let across_code = parse_inlines("**a `b**c`**");
+    assert_eq!(
+        across_code,
+        vec![MdInline::Bold(vec![
+            MdInline::Text(Cow::Borrowed("a ")),
+            MdInline::Code("b**c"),
+        ])]
+    );
+
+    // 10) `*foo * bar` must NOT italicize
+    let bad_star = parse_inlines("*foo * bar");
+    assert!(
+        !bad_star.iter().any(|n| matches!(n, MdInline::Italic(_))),
+        "trailing space before closing `*` must not italicize: {bad_star:?}"
+    );
+
+    // 11) Bare `https://` autolink + image + safe unclosed streaming fallback
+    let auto = parse_inlines("参考 https://api.example.com/v1/docs_(zh)。以及 ![架构](img.png)");
+    assert!(auto.contains(&MdInline::Link {
+        children: vec![MdInline::Text(Cow::Borrowed(
+            "https://api.example.com/v1/docs_(zh)"
+        ))],
+        url: "https://api.example.com/v1/docs_(zh)",
+    }));
+    assert!(auto.contains(&MdInline::Image {
+        alt: "架构",
+        url: "img.png",
+    }));
+
+    let streaming_unclosed = parse_inlines("正在生成 **未闭合加粗 与 `未闭合代码");
+    assert_eq!(
+        plain_inline_text("正在生成 **未闭合加粗 与 `未闭合代码"),
+        "正在生成 **未闭合加粗 与 `未闭合代码"
+    );
+    assert!(
+        !streaming_unclosed
+            .iter()
+            .any(|n| matches!(n, MdInline::Bold(_) | MdInline::Code(_)))
+    );
+}
+
+#[test]
+fn parser_blocks_h1_h6_unified_nested_task_lists_recursive_alerts_fences_and_comments() {
+    let md = "\
+<!-- single line comment -->
+<!--
+multi-line comment
+should be ignored
+-->
+# H1 Title
+#### H4 Heading
+###### H6 Heading
+
+1. 第一步主任务
+   多行续行说明
+   - 嵌套无序项
+   + 加号无序项
+   - [ ] 待排查 Cookie
+   - [x] 已验证 TLS
+2) 第二步括号序号
+
+> [!WARNING]
+> ### 告警子标题
+> - 检查 `Authorization`
+> - 检查重放签名
+
+````markdown
+```js
+const nested = true;
+```
+````
+
+~~~html
+<div class=\"ok\">hello</div>
+~~~
+
+```js
+// plugin: live-stream.plugin
+```foo
+export const manifest = { id: \"live\" };";
+
+    let blocks = parse_gfm_blocks(md);
+
+    // Headings H1, H4, H6
+    assert!(matches!(&blocks[0], ParsedBlock::Heading { level: 1, text, .. } if text == "H1 Title"));
+    assert!(matches!(&blocks[1], ParsedBlock::Heading { level: 4, text, .. } if text == "H4 Heading"));
+    assert!(matches!(&blocks[2], ParsedBlock::Heading { level: 6, text, .. } if text == "H6 Heading"));
+
+    // Unified nested/mixed list with continuation + task checkboxes + `2)` marker
+    match &blocks[3] {
+        ParsedBlock::List { items, .. } => {
+            assert_eq!(items.len(), 6);
+            assert_eq!(items[0].kind, MdListKind::Ordered("1.".into()));
+            assert!(items[0].text.contains("多行续行说明"));
+            assert_eq!(items[1].indent_level, 1);
+            assert_eq!(items[1].kind, MdListKind::Bullet);
+            assert_eq!(items[2].kind, MdListKind::Bullet);
+            assert_eq!(items[3].checked, Some(false));
+            assert_eq!(items[4].checked, Some(true));
+            assert_eq!(items[5].kind, MdListKind::Ordered("2)".into()));
+        }
+        other => panic!("expected unified List, got {other:?}"),
+    }
+
+    // Recursive GitHub Alert blockquote with inner Heading + List
+    match &blocks[4] {
+        ParsedBlock::Blockquote {
+            alert,
+            blocks: inner,
+            ..
+        } => {
+            assert_eq!(*alert, Some(MdAlert::Warning));
+            assert_eq!(inner.len(), 2);
+            assert!(matches!(&inner[0], ParsedBlock::Heading { level: 3, .. }));
+            assert!(matches!(&inner[1], ParsedBlock::List { items, .. } if items.len() == 2));
+        }
+        other => panic!("expected Blockquote with Alert, got {other:?}"),
+    }
+
+    // 4-backtick fence preserves inner 3-backtick fence!
+    match &blocks[5] {
+        ParsedBlock::CodeBlock {
+            lang, code, closed, ..
+        } => {
+            assert_eq!(lang, "markdown");
+            assert!(*closed);
+            assert!(code.contains("```js"));
+            assert!(code.contains("const nested = true;"));
+        }
+        other => panic!("expected 4-tick CodeBlock, got {other:?}"),
+    }
+
+    // Tilde `~~~html` fence
+    match &blocks[6] {
+        ParsedBlock::CodeBlock {
+            lang, code, closed, ..
+        } => {
+            assert_eq!(lang, "html");
+            assert!(*closed);
+            assert!(code.contains("<div"));
+        }
+        other => panic!("expected tilde CodeBlock, got {other:?}"),
+    }
+
+    // Streaming unclosed fence does NOT prematurely close on ```foo and sets `closed = false`
+    match &blocks[7] {
+        ParsedBlock::CodeBlock {
+            lang,
+            code,
+            closed,
+            plugin_file,
+            ..
+        } => {
+            assert_eq!(lang, "js");
+            assert!(!*closed, "unclosed streaming fence must have closed=false");
+            assert!(code.contains("```foo"));
+            assert!(code.contains("export const manifest"));
+            assert_eq!(plugin_file.as_deref(), Some("live-stream.plugin"));
+        }
+        other => panic!("expected unclosed streaming CodeBlock, got {other:?}"),
+    }
+}
+
+#[test]
+fn waterfill_table_widths_fit_and_hscroll_fallback() {
+    // 2-col table at 320px sidebar fits 100% without h-scroll
+    let (w2, hscroll2) = compute_table_column_widths(&[64.0, 108.0], &[84.0, 220.0], 296.0);
+    assert!(!hscroll2, "2-col table should fit inside 296px without h-scroll");
+    let sum2: f32 = w2.iter().sum();
+    assert!((sum2 - 294.0).abs() < 1.0, "expected full budget fill, got {sum2}");
+    assert!(w2[1] > w2[0], "wider column should receive more water-filled width");
+
+    // 5-col wide table at 320px triggers horizontal scroll with readable column widths
+    let mins5 = [72.0, 96.0, 108.0, 108.0, 108.0];
+    let maxs5 = [90.0, 120.0, 220.0, 200.0, 240.0];
+    let (w5, hscroll5) = compute_table_column_widths(&mins5, &maxs5, 296.0);
+    assert!(hscroll5, "5-col wide table at 296px must activate h-scroll");
+    for (i, &w) in w5.iter().enumerate() {
+        assert!(
+            w >= mins5[i],
+            "col {i} width {w} must never be crushed below min {}",
+            mins5[i]
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. cpui-test::Harness Tests (320px & 420px, Light & Dark, Interactive Flows)
+// ---------------------------------------------------------------------------
+
+const RICH_AI_REPLY: &str = "\
+## 探测结果汇总
+
+中文**「探测超时」**继续排查，核心鉴权头为 **`Authorization`**，详情见 [README.md](README.md) 或 https://docs.floatsuite.dev/guide。
+
+| 状态 | 路径 | 耗时 |
+| :-: | - | --: |
+| 200 | `/v1/auth/login` | 42ms |
+| 401 | `/v1/users/me` | 18ms |
+
+| ID | Method | Endpoint | Status | Diagnostic Notes |
+| --- | :---: | :--- | :---: | :--- |
+| 101 | `POST` | `/api/v2/checkout/confirm` | 200 | **签名校验通过**，响应体正常 |
+| 102 | `GET` | `/api/v2/orders/history?limit=50` | 504 | Upstream timeout on `edge-hk-03` |
+
+> [!WARNING]
+> 检测到未携带 `X-CSRF-Token` 请求头：
+> 1. 确认 Cookie 中的 `csrf_nonce`
+>    - [x] 已抓包定位请求来源
+>    - [ ] 待在 Repeater 中重放验证
+
+```js
+// plugin: auth-header.plugin
+export const manifest = { id: \"auth-header\", name: \"Auth Header Injector\" };
+export function onRequest(req) {
+  req.headers[\"X-Debug-Trace-Long-Header-Key\"] = \"trace_9f8e7d6c5b4a3210_abcdefghijklmnopqrstuvwxyz_0123456789\";
+  return req;
+}
+```
+";
+
+#[test]
+fn harness_sidebar_320px_and_420px_light_and_dark_no_raw_pipes_and_no_right_overflow() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("README.md"), "# Workspace Readme\n").expect("write README.md");
+
+    for theme_mode in [ThemeMode::Light, ThemeMode::Dark] {
+        for sidebar_w in [320.0_f32, 420.0_f32] {
+            let mut h = Harness::with(
+                Setup::new()
+                    .size(1280, 820)
+                    .theme(build_theme(theme_mode)),
+                FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+            );
+            h.app.theme_mode = theme_mode;
+            h.app.ai_panel_visible = true;
+            h.app.ai_panel_width = sidebar_w;
+            h.app.ai.messages = vec![
+                make_user_msg(1, "帮我总结刚才抓到的接口超时与鉴权异常，并给出表格和插件示例"),
+                make_assistant_msg(2, RICH_AI_REPLY),
+            ];
+            h.frame();
+            h.frame();
+
+            // 1) ZERO raw GFM table delimiter pipes (`| --- |` or `| :-: |`) in rendered labels!
+            for el in h.all(Role::Label) {
+                if let Some(name) = el.name() {
+                    assert!(
+                        !name.contains("| --- |") && !name.contains("| :-: |"),
+                        "raw table delimiter leaked into UI at width={sidebar_w} theme={theme_mode:?}: {name:?}"
+                    );
+                }
+            }
+
+            // 2) Verify key rendered elements exist and have positive non-collapsed bounds
+            assert!(
+                h.all(Role::Link)
+                    .into_iter()
+                    .any(|el| el.name() == Some("README.md")),
+                "README.md link should render as Role::Link at width={sidebar_w}"
+            );
+            assert!(
+                h.all(Role::Label)
+                    .into_iter()
+                    .any(|el| el.name() == Some("Warning")),
+                "GitHub alert title Warning should render at width={sidebar_w}"
+            );
+            let copy_btn = h
+                .find(Role::Button, "复制代码")
+                .expect("code block Copy button should be visible (no auto-height collapse!)");
+            assert!(copy_btn.rect().h > 10.0 && copy_btn.rect().w > 10.0);
+            let save_btn = h
+                .find(Role::Button, "保存 AI 插件")
+                .expect("closed plugin code block should show 保存插件");
+            assert!(save_btn.rect().h > 10.0);
+
+            // 3) No interactive control or panel overflows past the right window edge (1280px)
+            for role in [Role::Button, Role::Link] {
+                for el in h.all(role) {
+                    let r = el.rect();
+                    assert!(
+                        r.x + r.w <= 1281.0,
+                        "element {:?} ({:?}) overflowed right window edge at width={sidebar_w}: {r:?}",
+                        role,
+                        el.name()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn harness_clickable_links_copy_feedback_and_streaming_plugin_save_gate() {
+    // Part A: Full FloatSuiteApp AI sidebar link click -> invokes `app.open_markdown_link`!
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(dir.path().join("README.md"), "# Guide\nHello from AI link\n")
+            .expect("write README.md");
+
+        let mut h = Harness::with(
+            Setup::new().size(1280, 800),
+            FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+        );
+        h.app.ai_panel_visible = true;
+        h.app.ai_panel_width = 360.0;
+        h.app.ai.messages = vec![make_assistant_msg(
+            10,
+            "请查阅 [README.md](README.md) 获取详细配置说明。",
+        )];
+        h.frame();
+        h.frame();
+
+        let link_center = h
+            .all(Role::Link)
+            .into_iter()
+            .find(|el| el.name() == Some("README.md"))
+            .expect("AI sidebar README.md link")
+            .center();
+        h.click_at(link_center);
+        h.frame();
+
+        assert!(
+            h.app.tabs.iter().any(|t| t.title == "README.md"),
+            "clicking a workspace link in AI sidebar must open README.md tab via open_markdown_link"
+        );
+    }
+
+    // Part B: Standalone `show_markdown_streaming` verifying OpenLink, CopyCode + 2s `已复制`
+    // feedback, and streaming unclosed fence gating `保存插件`.
+    {
+        struct MdTestApp {
+            src: String,
+            is_streaming: bool,
+            actions: Vec<MarkdownAction>,
+        }
+        impl cpui::App for MdTestApp {
+            fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+                let mut act = None;
+                ui.column().fill().p(12).children(|ui| {
+                    show_markdown_streaming(ui, 77, &self.src, self.is_streaming, &mut act);
+                });
+                if let Some(a) = act {
+                    self.actions.push(a);
+                }
+            }
+        }
+
+        let unclosed_src = "\
+查看 [官方文档](https://example.com/docs)
+
+```js
+// plugin: demo.plugin
+export const manifest = { id: \"demo\" };";
+
+        let mut h = Harness::with(
+            Setup::new().size(320, 600),
+            MdTestApp {
+                src: unclosed_src.to_owned(),
+                is_streaming: true,
+                actions: Vec::new(),
+            },
+        );
+        h.frame();
+        h.frame();
+
+        // 1) Streaming unclosed fence MUST hide `保存插件`
+        assert!(
+            h.find(Role::Button, "保存 AI 插件").is_none(),
+            "unclosed streaming JS plugin fence must hide 保存插件"
+        );
+
+        // 2) Clicking external link emits MarkdownAction::OpenLink
+        let ext_center = h
+            .all(Role::Link)
+            .into_iter()
+            .find(|el| el.name() == Some("官方文档"))
+            .expect("external link")
+            .center();
+        h.click_at(ext_center);
+        h.frame();
+        assert!(
+            h.app
+                .actions
+                .contains(&MarkdownAction::OpenLink("https://example.com/docs".to_owned())),
+            "expected OpenLink action, got {:?}",
+            h.app.actions
+        );
+
+        // 3) Clicking Copy emits CopyCode and shows 2s `已复制` feedback
+        h.click(Role::Button, "复制代码");
+        h.frame();
+        assert!(
+            h.app
+                .actions
+                .iter()
+                .any(|a| matches!(a, MarkdownAction::CopyCode(c) if c.contains("export const manifest"))),
+            "expected CopyCode action, got {:?}",
+            h.app.actions
+        );
+        assert!(
+            h.find(Role::Button, "已复制代码").is_some(),
+            "copy button should display 已复制 feedback immediately after click"
+        );
+        h.advance(Duration::from_secs(3));
+        h.frame();
+        assert!(
+            h.find(Role::Button, "复制代码").is_some(),
+            "copy button should revert to 复制 after 2s"
+        );
+
+        // 4) Closing the fence reveals `保存插件` even while `is_streaming` is still true!
+        h.app.src.push_str("\n```\n");
+        h.frame();
+        h.frame();
+        h.click(Role::Button, "保存 AI 插件");
+        h.frame();
+        assert!(
+            h.app.actions.iter().any(|a| matches!(
+                a,
+                MarkdownAction::SavePlugin { file_name, .. } if file_name == "demo.plugin"
+            )),
+            "expected SavePlugin action once fence closes, got {:?}",
+            h.app.actions
+        );
+    }
+}
+
+#[test]
+fn harness_markdown_doc_shared_parser_one_dash_table_and_cjk_bold() {
+    let doc = "\
+# 接口表
+
+中文**「探测超时」**与 **`Authorization`** 检查。
+
+| 列A | 列B | 列C |
+| - | :-: | --: |
+| ``a|b`` | 值 \\\\| 尾巴 |
+";
+    let blocks = parse_markdown_doc(doc);
+    let table = blocks
+        .iter()
+        .find_map(|b| match b {
+            MdDocBlock::Table {
+                aligns,
+                header,
+                rows,
+                ..
+            } => Some((aligns, header, rows)),
+            _ => None,
+        })
+        .expect("markdown_doc must parse 1-dash GFM table via shared parser");
+    assert_eq!(
+        table.0,
+        &vec![TableAlign::None, TableAlign::Center, TableAlign::Right]
+    );
+    assert_eq!(table.1, &vec!["列A", "列B", "列C"]);
+    assert_eq!(table.2.len(), 1);
+    assert_eq!(table.2[0].1[0], "``a|b``");
+    assert_eq!(table.2[0].1[1], r"值 \\");
+    assert_eq!(table.2[0].1[2], "尾巴");
+
+    // Verify Preview renders cleanly in FloatSuiteApp without raw pipes
+    let dir = tempfile::tempdir().expect("tempdir");
+    let md_path = dir.path().join("shared_table.md");
+    fs::write(&md_path, doc).expect("write shared_table.md");
+    let mut h = Harness::with(
+        Setup::new().size(1100, 760),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.open_path(md_path);
+    h.frame();
+    h.frame();
+    for el in h.all(Role::Label) {
+        if let Some(name) = el.name() {
+            assert!(
+                !name.contains("| - | :-: |"),
+                "markdown_doc preview must not render raw 1-dash table delimiter: {name:?}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Headless PNG Screenshot Capture (Light & Dark AI Sidebar)
+// ---------------------------------------------------------------------------
+
+fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let stride = (width as usize) * 4;
+    let mut raw = Vec::with_capacity((stride + 1) * (height as usize));
+    for y in 0..height as usize {
+        raw.push(0);
+        raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
+    }
+
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let end = (offset + 65535).min(raw.len());
+        let len = (end - offset) as u16;
+        let is_final = u8::from(end == raw.len());
+        zlib.push(is_final);
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..end]);
+        offset = end;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn save_harness_png(h: &Harness<FloatSuiteApp>, path: &Path) {
+    let snap = h.snapshot();
+    let mut rgba = Vec::with_capacity(snap.pixels.len() * 4);
+    for &p in &snap.pixels {
+        rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 0xFF]);
+    }
+    let png = encode_png_rgba(snap.width, snap.height, &rgba);
+    fs::write(path, png).expect("write png screenshot");
+}
+
+#[test]
+#[ignore]
+fn capture_ai_markdown_screenshots() {
+    let out_dir = std::path::PathBuf::from(
+        std::env::var("FLOATSUITE_CAPTURE_DIR")
+            .unwrap_or_else(|_| "/tmp/floatsuite-ai-markdown-shots".to_owned()),
+    );
+    fs::create_dir_all(&out_dir).expect("create capture dir");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(dir.path().join("README.md"), "# FloatSuite\n").expect("write README.md");
+
+    for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+        let mut h = Harness::with(
+            Setup::new().size(1280, 920).theme(build_theme(mode)),
+            FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+        );
+        h.app.theme_mode = mode;
+        h.app.ai_panel_visible = true;
+        h.app.ai_panel_width = 400.0;
+        h.app.ai.messages = vec![
+            make_user_msg(1, "Analyze the captured API timeout & auth failures, and show a plugin"),
+            make_assistant_msg(2, RICH_AI_REPLY),
+        ];
+        h.frame();
+        h.advance(Duration::from_millis(450));
+        h.frame();
+        save_harness_png(&h, &out_dir.join(format!("ai_markdown_{suffix}.png")));
+    }
+}

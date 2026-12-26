@@ -20,13 +20,17 @@ use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cpui::{Color, CursorIcon, FontWeight, IconName, Key, KeyCode, Rect, Scrollbar, Ui};
+use cpui::{Align, Color, CursorIcon, FontWeight, IconName, Key, KeyCode, Rect, Scrollbar, Ui};
 use floatsuite_plugin::ResolvedPluginMenuAction;
 
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::clipboard::Clipboard;
 use crate::state::{EditorSnapshot, FileTabState, MarkdownViewMode};
 use crate::views::file_editor::{ContentFingerprint, EditorCanvasOutcome, show_code_canvas};
+pub use crate::views::markdown::parse::{MdAlert, TableAlign, heading_slug};
+use crate::views::markdown::parse::{
+    MdInline, MdListKind, ParsedBlock, parse_gfm_blocks, parse_inlines, plain_inline_text,
+};
 use crate::views::syntax::{HighlightSpan, SyntaxLang, highlight_line, token_style};
 use crate::views::with_chrome_icons;
 
@@ -93,37 +97,6 @@ impl WincMdColors {
             MdAlert::Caution => (0xd1242f, 0xf85149),
         };
         Color::hex(if self.is_dark { night } else { light })
-    }
-}
-
-/// Column alignment in a GFM table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TableAlign {
-    None,
-    Left,
-    Center,
-    Right,
-}
-
-/// GitHub-style blockquote alert kind (`> [!NOTE]` etc.).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MdAlert {
-    Note,
-    Tip,
-    Important,
-    Warning,
-    Caution,
-}
-
-impl MdAlert {
-    fn title(self) -> &'static str {
-        match self {
-            Self::Note => "Note",
-            Self::Tip => "Tip",
-            Self::Important => "Important",
-            Self::Warning => "Warning",
-            Self::Caution => "Caution",
-        }
     }
 }
 
@@ -237,24 +210,6 @@ pub enum MdInlineSpan<'a> {
     CodeLink { label: &'a str, url: &'a str },
 }
 
-/// Generates a GitHub/Winc-compatible anchor slug for a heading.
-pub fn heading_slug(text: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            for lower in ch.to_lowercase() {
-                out.push(lower);
-            }
-            prev_dash = false;
-        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !out.is_empty() && !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    out.trim_end_matches('-').to_owned()
-}
-
 fn lang_from_fence(lang: &str) -> SyntaxLang {
     match lang.trim().to_ascii_lowercase().as_str() {
         "js" | "javascript" | "mjs" | "cjs" | "plugin" | "ts" | "typescript" | "jsx" | "tsx" => {
@@ -268,566 +223,217 @@ fn lang_from_fence(lang: &str) -> SyntaxLang {
         "sh" | "bash" | "zsh" | "shell" => SyntaxLang::Shell,
         "md" | "markdown" => SyntaxLang::Markdown,
         "http" => SyntaxLang::Http,
-        "html" | "xml" => SyntaxLang::Html,
-        "css" => SyntaxLang::Css,
+        "html" | "htm" | "xml" | "svg" => SyntaxLang::Html,
+        "css" | "scss" | "less" => SyntaxLang::Css,
         _ => SyntaxLang::Plain,
     }
 }
 
-fn is_horizontal_rule(trimmed: &str) -> bool {
-    let stripped: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    if stripped.len() < 3 {
-        return false;
-    }
-    let first = stripped.as_bytes()[0];
-    matches!(first, b'-' | b'*' | b'_') && stripped.bytes().all(|b| b == first)
-}
-
-fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if !(1..=6).contains(&hashes) {
-        return None;
-    }
-    let rest = &trimmed[hashes..];
-    if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
-        return None;
-    }
-    let text = rest.trim().trim_end_matches('#').trim_end().to_owned();
-    Some((hashes as u8, text))
-}
-
-/// Splits a GFM table row into trimmed cells, preserving escaped `\|` and backtick-enclosed `|`.
-fn split_table_cells(line: &str) -> Vec<String> {
-    let trimmed = line.trim();
-    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let inner = if inner.ends_with('|') && !inner.ends_with("\\|") {
-        &inner[..inner.len() - 1]
-    } else {
-        inner
-    };
-    let mut cells = Vec::new();
-    let mut cur = String::new();
-    let mut chars = inner.chars().peekable();
-    let mut in_code = false;
-    while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek() == Some(&'|') {
-            chars.next();
-            cur.push('|');
-        } else if c == '`' {
-            in_code = !in_code;
-            cur.push(c);
-        } else if c == '|' && !in_code {
-            cells.push(cur.trim().to_owned());
-            cur.clear();
-        } else {
-            cur.push(c);
-        }
-    }
-    cells.push(cur.trim().to_owned());
-    cells
-}
-
-/// Parses a GFM table delimiter line like `| --- | :---: | ---: |`.
-fn parse_table_delimiter(line: &str) -> Option<Vec<TableAlign>> {
-    let trimmed = line.trim();
-    if !trimmed.contains('|') && !trimmed.contains('-') {
-        return None;
-    }
-    let cells = split_table_cells(trimmed);
-    if cells.is_empty() {
-        return None;
-    }
-    let mut aligns = Vec::with_capacity(cells.len());
-    for cell in &cells {
-        let s = cell.trim();
-        if s.is_empty() {
-            return None;
-        }
-        let left = s.starts_with(':');
-        let right = s.ends_with(':');
-        let core = s.trim_start_matches(':').trim_end_matches(':');
-        if core.len() < 3 || !core.bytes().all(|b| b == b'-') {
-            return None;
-        }
-        let align = match (left, right) {
-            (true, true) => TableAlign::Center,
-            (true, false) => TableAlign::Left,
-            (false, true) => TableAlign::Right,
-            (false, false) => TableAlign::None,
-        };
-        aligns.push(align);
-    }
-    Some(aligns)
-}
-
-fn leading_indent_level(line: &str) -> u8 {
-    let mut spaces = 0usize;
-    for ch in line.chars() {
-        match ch {
-            ' ' => spaces += 1,
-            '\t' => spaces += 2,
-            _ => break,
-        }
-    }
-    (spaces / 2).min(4) as u8
-}
-
-fn parse_bullet_line(line: &str) -> Option<(u8, Option<bool>, String)> {
-    let indent = leading_indent_level(line);
-    let trimmed = line.trim_start();
-    let rest = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .or_else(|| trimmed.strip_prefix("+ "))
-        .or_else(|| trimmed.strip_prefix("-\t"))
-        .or_else(|| trimmed.strip_prefix("*\t"))
-        .or_else(|| trimmed.strip_prefix("+\t"))?;
-    if let Some(after) = rest
-        .strip_prefix("[ ] ")
-        .or_else(|| rest.strip_prefix("[ ]\t"))
-    {
-        return Some((indent, Some(false), after.trim().to_owned()));
-    }
-    if let Some(after) = rest
-        .strip_prefix("[x] ")
-        .or_else(|| rest.strip_prefix("[X] "))
-        .or_else(|| rest.strip_prefix("[x]\t"))
-        .or_else(|| rest.strip_prefix("[X]\t"))
-    {
-        return Some((indent, Some(true), after.trim().to_owned()));
-    }
-    Some((indent, None, rest.trim().to_owned()))
-}
-
-fn parse_ordered_line(line: &str) -> Option<(u8, String, String)> {
-    let indent = leading_indent_level(line);
-    let trimmed = line.trim_start();
-    let dot = trimmed.find(". ")?;
-    if dot == 0 || dot > 4 {
-        return None;
-    }
-    let num = &trimmed[..dot];
-    if !num.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some((
-        indent,
-        format!("{num}."),
-        trimmed[dot + 2..].trim().to_owned(),
-    ))
-}
-
-fn parse_alert_marker(line: &str) -> Option<MdAlert> {
-    match line.trim() {
-        "[!NOTE]" => Some(MdAlert::Note),
-        "[!TIP]" => Some(MdAlert::Tip),
-        "[!IMPORTANT]" => Some(MdAlert::Important),
-        "[!WARNING]" => Some(MdAlert::Warning),
-        "[!CAUTION]" => Some(MdAlert::Caution),
-        _ => None,
-    }
-}
-
-/// Parses a Markdown document into structured blocks with exact 1-based source line numbers.
+/// Parses a Markdown document into structured blocks with exact 1-based source line numbers,
+/// backed by the shared GFM parser (`views/markdown_parse.rs`).
 pub fn parse_markdown_doc(src: &str) -> Vec<MdDocBlock> {
-    let lines: Vec<&str> = src.lines().collect();
     let mut blocks = Vec::new();
-    let mut i = 0;
-
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-
-        if trimmed.is_empty() {
-            i += 1;
-            continue;
-        }
-
-        // Skip HTML comment blocks (`<!-- ... -->`) cleanly in Preview mode.
-        if trimmed.starts_with("<!--") {
-            while i < lines.len() {
-                if lines[i].contains("-->") {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-
-        // Fenced code block (``` or ~~~)
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            let fence_char = trimmed.as_bytes()[0];
-            let fence_len = trimmed.bytes().take_while(|&b| b == fence_char).count();
-            let lang = trimmed[fence_len..]
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_owned();
-            let start_line = i + 1;
-            i += 1;
-            let mut code_lines = Vec::new();
-            while i < lines.len() {
-                let t = lines[i].trim();
-                let close_len = t.bytes().take_while(|&b| b == fence_char).count();
-                if close_len >= fence_len && t[close_len..].trim().is_empty() {
-                    i += 1;
-                    break;
-                }
-                code_lines.push(lines[i]);
-                i += 1;
-            }
-            let end_line = i;
-            blocks.push(MdDocBlock::CodeBlock {
-                lang,
-                code: code_lines.join("\n"),
-                start_line,
-                end_line,
-            });
-            continue;
-        }
-
-        // ATX Heading (# .. ######)
-        if let Some((level, text)) = parse_atx_heading(trimmed) {
-            let slug = heading_slug(&text);
-            let start_line = i + 1;
-            i += 1;
-            blocks.push(MdDocBlock::Heading {
+    for blk in parse_gfm_blocks(src) {
+        match blk {
+            ParsedBlock::Heading {
                 level,
                 text,
                 slug,
                 start_line,
-                end_line: start_line,
-            });
-            continue;
-        }
-
-        // Horizontal rule
-        if is_horizontal_rule(trimmed) {
-            blocks.push(MdDocBlock::Rule { start_line: i + 1 });
-            i += 1;
-            continue;
-        }
-
-        // GFM Table: header row containing `|` followed immediately by delimiter row
-        if trimmed.contains('|')
-            && i + 1 < lines.len()
-            && let Some(aligns) = parse_table_delimiter(lines[i + 1])
-        {
-            let header_line = i + 1;
-            let mut header = split_table_cells(line);
-            let cols = header.len().max(aligns.len());
-            header.resize(cols, String::new());
-            i += 2;
-            let mut rows = Vec::new();
-            while i < lines.len() {
-                let rt = lines[i].trim();
-                if rt.is_empty() || !rt.contains('|') {
-                    break;
-                }
-                let mut cells = split_table_cells(lines[i]);
-                cells.resize(cols, String::new());
-                rows.push((i + 1, cells));
-                i += 1;
-            }
-            let end_line = i;
-            blocks.push(MdDocBlock::Table {
+                end_line,
+            } => blocks.push(MdDocBlock::Heading {
+                level,
+                text,
+                slug,
+                start_line,
+                end_line,
+            }),
+            ParsedBlock::Paragraph {
+                text,
+                start_line,
+                end_line,
+            } => blocks.push(MdDocBlock::Paragraph {
+                text,
+                start_line,
+                end_line,
+            }),
+            ParsedBlock::Table {
                 aligns,
                 header_line,
                 header,
                 rows,
-                start_line: header_line,
+                start_line,
                 end_line,
-            });
-            continue;
-        }
-
-        // Blockquote / GitHub Alert
-        if trimmed.starts_with('>') {
-            let start_line = i + 1;
-            let mut quote_lines = Vec::new();
-            while i < lines.len() {
-                let q = lines[i].trim();
-                if let Some(rest) = q.strip_prefix('>') {
-                    quote_lines.push(rest.trim_start().to_owned());
-                    i += 1;
-                } else {
-                    break;
+            } => blocks.push(MdDocBlock::Table {
+                aligns,
+                header_line,
+                header,
+                rows,
+                start_line,
+                end_line,
+            }),
+            ParsedBlock::List { items, .. } => {
+                let mut bullets: Vec<MdBulletItem> = Vec::new();
+                let mut ordered: Vec<MdOrderedItem> = Vec::new();
+                for item in items {
+                    match item.kind {
+                        MdListKind::Bullet => {
+                            if !ordered.is_empty() {
+                                let sl = ordered.first().map_or(1, |i| i.start_line);
+                                let el = ordered.last().map_or(sl, |i| i.start_line);
+                                blocks.push(MdDocBlock::OrderedList {
+                                    items: std::mem::take(&mut ordered),
+                                    start_line: sl,
+                                    end_line: el,
+                                });
+                            }
+                            bullets.push(MdBulletItem {
+                                start_line: item.start_line,
+                                indent_level: item.indent_level,
+                                checked: item.checked,
+                                text: item.text,
+                            });
+                        }
+                        MdListKind::Ordered(marker) => {
+                            if !bullets.is_empty() {
+                                let sl = bullets.first().map_or(1, |i| i.start_line);
+                                let el = bullets.last().map_or(sl, |i| i.start_line);
+                                blocks.push(MdDocBlock::BulletList {
+                                    items: std::mem::take(&mut bullets),
+                                    start_line: sl,
+                                    end_line: el,
+                                });
+                            }
+                            ordered.push(MdOrderedItem {
+                                start_line: item.start_line,
+                                indent_level: item.indent_level,
+                                marker,
+                                text: item.text,
+                            });
+                        }
+                    }
+                }
+                if !bullets.is_empty() {
+                    let sl = bullets.first().map_or(1, |i| i.start_line);
+                    let el = bullets.last().map_or(sl, |i| i.start_line);
+                    blocks.push(MdDocBlock::BulletList {
+                        items: bullets,
+                        start_line: sl,
+                        end_line: el,
+                    });
+                }
+                if !ordered.is_empty() {
+                    let sl = ordered.first().map_or(1, |i| i.start_line);
+                    let el = ordered.last().map_or(sl, |i| i.start_line);
+                    blocks.push(MdDocBlock::OrderedList {
+                        items: ordered,
+                        start_line: sl,
+                        end_line: el,
+                    });
                 }
             }
-            let mut alert = None;
-            if let Some(first) = quote_lines.first()
-                && let Some(kind) = parse_alert_marker(first)
-            {
-                alert = Some(kind);
-                quote_lines.remove(0);
-            }
-            blocks.push(MdDocBlock::Blockquote {
+            ParsedBlock::Blockquote {
                 alert,
-                lines: quote_lines,
+                lines,
                 start_line,
-                end_line: i,
-            });
-            continue;
-        }
-
-        // Unordered bullet list (with nested indent & task checkboxes)
-        if parse_bullet_line(line).is_some() {
-            let start_line = i + 1;
-            let mut items = Vec::new();
-            while i < lines.len() {
-                if let Some((indent_level, checked, text)) = parse_bullet_line(lines[i]) {
-                    items.push(MdBulletItem {
-                        start_line: i + 1,
-                        indent_level,
-                        checked,
-                        text,
-                    });
-                    i += 1;
-                } else if !lines[i].trim().is_empty()
-                    && (lines[i].starts_with("  ") || lines[i].starts_with('\t'))
-                    && parse_ordered_line(lines[i]).is_none()
-                    && !lines[i].trim_start().starts_with("```")
-                {
-                    if let Some(last) = items.last_mut() {
-                        last.text.push(' ');
-                        last.text.push_str(lines[i].trim());
-                    }
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            blocks.push(MdDocBlock::BulletList {
-                items,
+                end_line,
+                ..
+            } => blocks.push(MdDocBlock::Blockquote {
+                alert,
+                lines,
                 start_line,
-                end_line: i,
-            });
-            continue;
-        }
-
-        // Ordered list
-        if parse_ordered_line(line).is_some() {
-            let start_line = i + 1;
-            let mut items = Vec::new();
-            while i < lines.len() {
-                if let Some((indent_level, marker, text)) = parse_ordered_line(lines[i]) {
-                    items.push(MdOrderedItem {
-                        start_line: i + 1,
-                        indent_level,
-                        marker,
-                        text,
-                    });
-                    i += 1;
-                } else if !lines[i].trim().is_empty()
-                    && (lines[i].starts_with("  ") || lines[i].starts_with('\t'))
-                    && parse_bullet_line(lines[i]).is_none()
-                {
-                    if let Some(last) = items.last_mut() {
-                        last.text.push(' ');
-                        last.text.push_str(lines[i].trim());
-                    }
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            blocks.push(MdDocBlock::OrderedList {
-                items,
+                end_line,
+            }),
+            ParsedBlock::CodeBlock {
+                lang,
+                code,
                 start_line,
-                end_line: i,
-            });
-            continue;
+                end_line,
+                ..
+            } => blocks.push(MdDocBlock::CodeBlock {
+                lang,
+                code,
+                start_line,
+                end_line,
+            }),
+            ParsedBlock::Rule { start_line } => blocks.push(MdDocBlock::Rule { start_line }),
         }
-
-        // Paragraph
-        let start_line = i + 1;
-        let mut para_lines = vec![line.trim_end()];
-        i += 1;
-        while i < lines.len() {
-            let next = lines[i];
-            let nt = next.trim();
-            if nt.is_empty()
-                || nt.starts_with("```")
-                || nt.starts_with("~~~")
-                || nt.starts_with("<!--")
-                || parse_atx_heading(nt).is_some()
-                || nt.starts_with('>')
-                || parse_bullet_line(next).is_some()
-                || parse_ordered_line(next).is_some()
-                || is_horizontal_rule(nt)
-                || (nt.contains('|')
-                    && i + 1 < lines.len()
-                    && parse_table_delimiter(lines[i + 1]).is_some())
-            {
-                break;
-            }
-            para_lines.push(next.trim_end());
-            i += 1;
-        }
-        blocks.push(MdDocBlock::Paragraph {
-            text: para_lines.join("\n"),
-            start_line,
-            end_line: i,
-        });
     }
-
     blocks
 }
 
-/// Parses inline Markdown spans (links, code-links, inline code, bold/italic, strikethrough).
+/// Parses inline Markdown spans (links, code-links, inline code, bold/italic, strikethrough)
+/// by projecting the shared recursive inline AST from `views/markdown_parse.rs`.
 pub fn parse_inline_spans<'a>(text: &'a str) -> Vec<MdInlineSpan<'a>> {
+    fn flatten<'a>(nodes: &[MdInline<'a>], out: &mut Vec<MdInlineSpan<'a>>) {
+        for node in nodes {
+            match node {
+                MdInline::Text(std::borrow::Cow::Borrowed(s)) => {
+                    if !s.is_empty() {
+                        out.push(MdInlineSpan::Plain(s));
+                    }
+                }
+                MdInline::Text(std::borrow::Cow::Owned(_)) => {}
+                MdInline::Code(s) => out.push(MdInlineSpan::Code(s)),
+                MdInline::Bold(children) => match children.as_slice() {
+                    [MdInline::Italic(inner)] => match inner.as_slice() {
+                        [MdInline::Text(std::borrow::Cow::Borrowed(s))] => {
+                            out.push(MdInlineSpan::BoldItalic(s));
+                        }
+                        _ => flatten(inner, out),
+                    },
+                    [MdInline::Text(std::borrow::Cow::Borrowed(s))] => {
+                        out.push(MdInlineSpan::Bold(s));
+                    }
+                    _ => flatten(children, out),
+                },
+                MdInline::Italic(children) => match children.as_slice() {
+                    [MdInline::Text(std::borrow::Cow::Borrowed(s))] => {
+                        out.push(MdInlineSpan::Italic(s));
+                    }
+                    _ => flatten(children, out),
+                },
+                MdInline::Strike(children) => match children.as_slice() {
+                    [MdInline::Text(std::borrow::Cow::Borrowed(s))] => {
+                        out.push(MdInlineSpan::Strike(s));
+                    }
+                    _ => flatten(children, out),
+                },
+                MdInline::Link { children, url } => match children.as_slice() {
+                    [MdInline::Code(label)] => out.push(MdInlineSpan::CodeLink { label, url }),
+                    [MdInline::Text(std::borrow::Cow::Borrowed(label))] => {
+                        out.push(MdInlineSpan::Link { label, url });
+                    }
+                    _ => {
+                        for child in children {
+                            match child {
+                                MdInline::Code(label) => {
+                                    out.push(MdInlineSpan::CodeLink { label, url });
+                                }
+                                MdInline::Text(std::borrow::Cow::Borrowed(label)) => {
+                                    out.push(MdInlineSpan::Link { label, url });
+                                }
+                                _ => flatten(std::slice::from_ref(child), out),
+                            }
+                        }
+                    }
+                },
+                MdInline::Image { alt, url } => {
+                    out.push(MdInlineSpan::Link { label: alt, url });
+                }
+            }
+        }
+    }
+
+    let ast = parse_inlines(text);
     let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    let mut plain_start = 0;
-
-    fn flush<'a>(out: &mut Vec<MdInlineSpan<'a>>, text: &'a str, start: usize, end: usize) {
-        if start < end {
-            out.push(MdInlineSpan::Plain(&text[start..end]));
-        }
-    }
-
-    while i < bytes.len() {
-        // Markdown link: [label](url) or [`code`](url)
-        if bytes[i] == b'['
-            && let Some(close_br) = find_link_label_end(text, i + 1)
-            && close_br + 1 < bytes.len()
-            && bytes[close_br + 1] == b'('
-            && let Some(rel_paren) = text[close_br + 2..].find(')')
-        {
-            let raw_label = &text[i + 1..close_br];
-            let url = text[close_br + 2..close_br + 2 + rel_paren].trim();
-            flush(&mut out, text, plain_start, i);
-            if raw_label.len() >= 2 && raw_label.starts_with('`') && raw_label.ends_with('`') {
-                out.push(MdInlineSpan::CodeLink {
-                    label: &raw_label[1..raw_label.len() - 1],
-                    url,
-                });
-            } else {
-                out.push(MdInlineSpan::Link {
-                    label: raw_label,
-                    url,
-                });
-            }
-            i = close_br + 3 + rel_paren;
-            plain_start = i;
-            continue;
-        }
-
-        // Inline code: `...` (also handles double backticks `` ... ``)
-        if bytes[i] == b'`' {
-            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            let delim = &text[i..i + ticks];
-            if let Some(rel_end) = text[i + ticks..].find(delim)
-                && rel_end > 0
-            {
-                flush(&mut out, text, plain_start, i);
-                let inner = &text[i + ticks..i + ticks + rel_end];
-                let inner = if ticks > 1 { inner.trim() } else { inner };
-                out.push(MdInlineSpan::Code(inner));
-                i = i + ticks * 2 + rel_end;
-                plain_start = i;
-                continue;
-            }
-        }
-
-        // Bold + italic: ***...***
-        if i + 2 < bytes.len()
-            && &bytes[i..i + 3] == b"***"
-            && let Some(rel_end) = text[i + 3..].find("***")
-            && rel_end > 0
-        {
-            flush(&mut out, text, plain_start, i);
-            out.push(MdInlineSpan::BoldItalic(&text[i + 3..i + 3 + rel_end]));
-            i = i + 6 + rel_end;
-            plain_start = i;
-            continue;
-        }
-
-        // Bold: **...**
-        if i + 1 < bytes.len()
-            && bytes[i] == b'*'
-            && bytes[i + 1] == b'*'
-            && let Some(rel_end) = text[i + 2..].find("**")
-            && rel_end > 0
-        {
-            flush(&mut out, text, plain_start, i);
-            out.push(MdInlineSpan::Bold(&text[i + 2..i + 2 + rel_end]));
-            i = i + 4 + rel_end;
-            plain_start = i;
-            continue;
-        }
-
-        // Strikethrough: ~~...~~
-        if i + 1 < bytes.len()
-            && bytes[i] == b'~'
-            && bytes[i + 1] == b'~'
-            && let Some(rel_end) = text[i + 2..].find("~~")
-            && rel_end > 0
-        {
-            flush(&mut out, text, plain_start, i);
-            out.push(MdInlineSpan::Strike(&text[i + 2..i + 2 + rel_end]));
-            i = i + 4 + rel_end;
-            plain_start = i;
-            continue;
-        }
-
-        // Italic: *...*
-        if bytes[i] == b'*'
-            && (i + 1 >= bytes.len() || bytes[i + 1] != b'*')
-            && let Some(rel_end) = text[i + 1..].find('*')
-            && rel_end > 0
-            && !text[i + 1..i + 1 + rel_end].starts_with(' ')
-            && !text[i + 1..i + 1 + rel_end].ends_with(' ')
-        {
-            flush(&mut out, text, plain_start, i);
-            out.push(MdInlineSpan::Italic(&text[i + 1..i + 1 + rel_end]));
-            i = i + 2 + rel_end;
-            plain_start = i;
-            continue;
-        }
-
-        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
-    }
-
-    flush(&mut out, text, plain_start, text.len());
+    flatten(&ast, &mut out);
     out
-}
-
-fn find_link_label_end(text: &str, from: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut i = from;
-    let mut in_code = false;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'`' => in_code = !in_code,
-            b']' if !in_code => return Some(i),
-            b'\n' => return None,
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Strips inline Markdown syntax for plain TOC labels.
 fn plain_heading_text(text: &str) -> String {
-    let mut out = String::new();
-    for span in parse_inline_spans(text) {
-        match span {
-            MdInlineSpan::Plain(s)
-            | MdInlineSpan::Bold(s)
-            | MdInlineSpan::Italic(s)
-            | MdInlineSpan::BoldItalic(s)
-            | MdInlineSpan::Strike(s)
-            | MdInlineSpan::Code(s)
-            | MdInlineSpan::Link { label: s, .. }
-            | MdInlineSpan::CodeLink { label: s, .. } => out.push_str(s),
-        }
-    }
-    out
+    plain_inline_text(text)
 }
 
 /// Computes which block indices are hidden because an ancestor heading is folded.
@@ -1867,7 +1473,7 @@ fn render_paragraph_block(
 
 #[allow(clippy::too_many_arguments)]
 fn render_table_block(
-    _aligns: &[TableAlign],
+    aligns: &[TableAlign],
     header_line: usize,
     header: &[String],
     rows: &[(usize, Vec<String>)],
@@ -1890,6 +1496,11 @@ fn render_table_block(
     let total_weight: f32 = weights.iter().sum::<f32>().max(1.0);
     let table_w = avail_table_w.max(200.0);
     let inner_w = (table_w - 24.0 - 12.0 * (header.len().saturating_sub(1) as f32)).max(120.0);
+    let to_align = |c: usize| match aligns.get(c).copied().unwrap_or(TableAlign::None) {
+        TableAlign::None | TableAlign::Left => Align::Start,
+        TableAlign::Center => Align::Center,
+        TableAlign::Right => Align::End,
+    };
 
     let (_, outer_resp) = ui
         .row()
@@ -1941,12 +1552,13 @@ fn render_table_block(
                                     ui.column().w(col_w).min_w(0)
                                 };
                                 col.children(|ui| {
-                                    render_rich_inline(
+                                    render_rich_inline_aligned(
                                         cell,
                                         table_size,
                                         1.45,
                                         true,
                                         colors.text,
+                                        Some(to_align(c)),
                                         colors,
                                         clicked_link,
                                         ui,
@@ -1995,12 +1607,13 @@ fn render_table_block(
                                         ui.column().w(col_w).min_w(0)
                                     };
                                     col.children(|ui| {
-                                        render_rich_inline(
+                                        render_rich_inline_aligned(
                                             cell,
                                             table_size,
                                             1.45,
                                             false,
                                             colors.text,
+                                            Some(to_align(c)),
                                             colors,
                                             clicked_link,
                                             ui,
@@ -2556,6 +2169,125 @@ fn render_floating_toc(
     }
 }
 
+#[derive(Clone, Copy)]
+struct DocInlineStyle<'a> {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    code: bool,
+    link_url: Option<&'a str>,
+}
+
+fn emit_doc_inline_nodes<'a>(
+    rt: &mut cpui::RichTextUi<'_, '_, String>,
+    nodes: &[MdInline<'a>],
+    style: DocInlineStyle<'a>,
+    base_color: Color,
+    colors: &WincMdColors,
+) {
+    for node in nodes {
+        match node {
+            MdInline::Text(s) => {
+                if !s.is_empty() {
+                    emit_doc_styled_leaf(rt, s.as_ref(), style, base_color, colors);
+                }
+            }
+            MdInline::Bold(children) => {
+                let mut next = style;
+                next.bold = true;
+                emit_doc_inline_nodes(rt, children, next, base_color, colors);
+            }
+            MdInline::Italic(children) => {
+                let mut next = style;
+                next.italic = true;
+                emit_doc_inline_nodes(rt, children, next, base_color, colors);
+            }
+            MdInline::Strike(children) => {
+                let mut next = style;
+                next.strike = true;
+                emit_doc_inline_nodes(rt, children, next, base_color, colors);
+            }
+            MdInline::Code(code) => {
+                let mut next = style;
+                next.code = true;
+                emit_doc_styled_leaf(rt, code, next, base_color, colors);
+            }
+            MdInline::Link { children, url } => {
+                let mut next = style;
+                next.link_url = Some(url);
+                if children.is_empty() {
+                    emit_doc_styled_leaf(rt, url, next, base_color, colors);
+                } else {
+                    emit_doc_inline_nodes(rt, children, next, base_color, colors);
+                }
+            }
+            MdInline::Image { alt, url } => {
+                let label = if alt.is_empty() { "[图片]" } else { alt };
+                if !url.is_empty() {
+                    let _ = rt.link(label, (*url).to_owned()).text_color(colors.accent);
+                } else {
+                    let _ = rt.text(label).text_color(colors.muted);
+                }
+            }
+        }
+    }
+}
+
+fn emit_doc_styled_leaf(
+    rt: &mut cpui::RichTextUi<'_, '_, String>,
+    text: &str,
+    style: DocInlineStyle<'_>,
+    base_color: Color,
+    colors: &WincMdColors,
+) {
+    if let Some(url) = style.link_url {
+        let mut r = rt.link(text, url.to_owned()).text_color(colors.accent);
+        if style.code {
+            // Winc signature blue monospaced rounded pill for `[`path`](url)` that wraps cleanly.
+            r = r.mono().bg(colors.code_inline);
+        }
+        if style.bold {
+            r = r.font_weight(FontWeight::BOLD);
+        }
+        if style.italic {
+            r = r.italic();
+        }
+        if style.strike {
+            r = r.line_through();
+        }
+        let _ = r;
+    } else if style.code {
+        let mut r = rt.code(text).text_color(base_color);
+        if style.bold {
+            r = r.font_weight(FontWeight::BOLD);
+        }
+        if style.italic {
+            r = r.italic();
+        }
+        if style.strike {
+            r = r.line_through();
+        }
+        let _ = r;
+    } else {
+        let color = if style.strike {
+            colors.muted
+        } else {
+            base_color
+        };
+        let mut r = rt.text(text).text_color(color);
+        if style.bold {
+            r = r.font_weight(FontWeight::BOLD);
+        }
+        if style.italic {
+            r = r.italic();
+        }
+        if style.strike {
+            r = r.line_through();
+        }
+        let _ = r;
+    }
+}
+
 /// Renders inline Markdown spans using `cpui::Ui::rich_text` with Winc's exact inline code pills
 /// and clickable blue monospaced link pills (`` [`path`](url) ``).
 #[allow(clippy::too_many_arguments)]
@@ -2569,60 +2301,60 @@ fn render_rich_inline(
     clicked_link: &mut Option<String>,
     ui: &mut Ui<'_>,
 ) {
-    let spans = parse_inline_spans(text);
+    render_rich_inline_aligned(
+        text,
+        size,
+        line_height,
+        bold_all,
+        base_color,
+        None,
+        colors,
+        clicked_link,
+        ui,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_rich_inline_aligned(
+    text: &str,
+    size: f32,
+    line_height: f32,
+    bold_all: bool,
+    base_color: Color,
+    align: Option<Align>,
+    colors: &WincMdColors,
+    clicked_link: &mut Option<String>,
+    ui: &mut Ui<'_>,
+) {
+    let nodes = parse_inlines(text);
     let mut rt_theme = ui.theme();
     rt_theme.muted = colors.code_inline;
     rt_theme.accent = colors.accent;
 
     let clicked = ui.with_theme(rt_theme, |ui| {
-        ui.rich_text::<String>(|rt| {
-            for span in &spans {
-                match span {
-                    MdInlineSpan::Plain(s) => {
-                        let r = rt.text(*s).text_color(base_color);
-                        if bold_all {
-                            r.font_weight(FontWeight::BOLD);
-                        }
-                    }
-                    MdInlineSpan::Bold(s) => {
-                        rt.bold(*s).text_color(base_color);
-                    }
-                    MdInlineSpan::Italic(s) => {
-                        let r = rt.italic(*s).text_color(base_color);
-                        if bold_all {
-                            r.font_weight(FontWeight::BOLD);
-                        }
-                    }
-                    MdInlineSpan::BoldItalic(s) => {
-                        rt.bold(*s).italic().text_color(base_color);
-                    }
-                    MdInlineSpan::Strike(s) => {
-                        rt.text(*s).line_through().text_color(colors.muted);
-                    }
-                    MdInlineSpan::Code(s) => {
-                        rt.code(*s).text_color(base_color);
-                    }
-                    MdInlineSpan::Link { label, url } => {
-                        let r = rt.link(*label, (*url).to_owned()).text_color(colors.accent);
-                        if bold_all {
-                            r.font_weight(FontWeight::BOLD);
-                        }
-                    }
-                    MdInlineSpan::CodeLink { label, url } => {
-                        // Winc signature blue monospaced rounded pill for `[`path`](url)` that
-                        // wraps cleanly inside narrow table cells instead of overflowing columns.
-                        rt.link(*label, (*url).to_owned())
-                            .mono()
-                            .text_color(colors.accent)
-                            .bg(colors.code_inline);
-                    }
-                }
-            }
-        })
-        .text_size(size)
-        .line_height((size * line_height).round())
-        .selectable()
-        .clicked_key()
+        let mut rich = ui
+            .rich_text::<String>(|rt| {
+                emit_doc_inline_nodes(
+                    rt,
+                    &nodes,
+                    DocInlineStyle {
+                        bold: bold_all,
+                        italic: false,
+                        strike: false,
+                        code: false,
+                        link_url: None,
+                    },
+                    base_color,
+                    colors,
+                );
+            })
+            .text_size(size)
+            .line_height((size * line_height).round())
+            .selectable();
+        if let Some(a) = align {
+            rich = rich.w_fill().text_align(a);
+        }
+        rich.clicked_key()
     });
     if let Some(url) = clicked {
         *clicked_link = Some(url);
