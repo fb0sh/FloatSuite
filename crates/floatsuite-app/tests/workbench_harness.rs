@@ -5714,6 +5714,357 @@ fn bottom_terminal_popup_and_hide_animate_smoothly() {
     assert!(h.find(Role::Button, "关闭底部终端").is_none());
 }
 
+#[test]
+fn plugin_active_http_batch_background_task_history_and_dry_run_check() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test target");
+    let port = listener.local_addr().expect("addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_ref = Arc::clone(&stop_srv);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_ref = Arc::clone(&hits);
+    let srv = thread::spawn(move || {
+        while !stop_ref.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let hits_c = Arc::clone(&hits_ref);
+                    thread::spawn(move || {
+                        let _ = sock.set_nonblocking(false);
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 1024];
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let is_shiro = req.contains("rememberMe=probe-hit");
+                        let resp = if is_shiro {
+                            "HTTP/1.1 200 OK\r\nSet-Cookie: rememberMe=deleteMe\r\nContent-Length: 9\r\nConnection: close\r\n\r\nSHIRO-YES"
+                        } else {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nNO"
+                        };
+                        let _ = sock.write_all(resp.as_bytes());
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("temp workspace");
+    let bundle = dir
+        .path()
+        .join(".floatsuite")
+        .join("plugins")
+        .join("active-probe.plugin");
+    fs::create_dir_all(&bundle).expect("mkdir plugin bundle");
+    let plugin_src = format!(
+        r#"
+export const manifest = {{
+  id: "active-probe",
+  name: "主动探测",
+  version: "1.0.0",
+  scopes: ["*"]
+}};
+
+export function onEvent(eventId) {{
+  if (eventId === "run-probe") {{
+    const t = fs.task.spawn("probe", {{ port: {port} }}, {{ title: "Shiro 主动探针", dedupeKey: "probe" }});
+    return {{ notify: "已启动 " + t.id }};
+  }}
+}}
+
+export function onTask(name, payload, task) {{
+  if (name !== "probe") return;
+  task.progress(1, 2, "发包中");
+  const results = fs.http.batch([
+    {{ url: "http://127.0.0.1:" + payload.port + "/a", headers: {{ Cookie: "rememberMe=miss" }}, recordToHistory: true }},
+    {{ url: "http://127.0.0.1:" + payload.port + "/b", headers: {{ Cookie: "rememberMe=probe-hit" }}, recordToHistory: true }}
+  ], {{ concurrency: 2 }});
+  const matched = results.filter(r => r.body === "SHIRO-YES");
+  const historyRows = fs.history.query({{ host: "127.0.0.1" }});
+  fs.state.set("findings", matched.map((r, i) => ({{
+    id: String(i + 1),
+    url: r.url,
+    historyCount: String(historyRows.length)
+  }})));
+  fs.file.writeText("probe-report.txt", "hits=" + matched.length + ",history=" + historyRows.length);
+  task.progress(2, 2, "完成");
+  fs.notify("探测完成", "success");
+  return {{ hits: matched.length }};
+}}
+
+export function render(ctx) {{
+  const rows = fs.state.get("findings") || [];
+  return {{
+    title: "主动探测",
+    subtitle: "任务数: " + ctx.tasks.length,
+    body: [
+      {{ type: "button", id: "run-probe", label: "开始主动探测", variant: "primary" }},
+      {{
+        type: "table",
+        columns: [
+          {{ key: "url", title: "URL", mono: true }},
+          {{ key: "historyCount", title: "历史条数" }}
+        ],
+        rows: rows.map(r => ({{
+          id: r.id,
+          cells: {{ url: r.url, historyCount: r.historyCount }}
+        }})),
+        emptyText: "尚未探测"
+      }}
+    ]
+  }};
+}}
+"#
+    );
+    let entry_path = bundle.join("index.js");
+    fs::write(&entry_path, &plugin_src).expect("write index.js");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    let wait_loaded = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait_loaded {
+        h.app.poll_backend();
+        h.frame();
+        if h.app.plugins.list.iter().any(|p| p.manifest.id == "active-probe") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Open pure Render plugin tab and wait for initial render.
+    h.app.open_path(bundle.clone());
+    let wait_render = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait_render {
+        h.app.poll_backend();
+        h.frame();
+        if h.find(Role::Button, "开始主动探测").is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Click button -> spawns background onTask -> sends real HTTP batch -> writes report & history -> updates UI.
+    h.click(Role::Button, "开始主动探测");
+    let wait_done = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_done {
+        h.app.poll_backend();
+        h.frame();
+        if h.app.status_message.as_deref() == Some("探测完成")
+            && h.find(Role::Label, &format!("http://127.0.0.1:{port}/b")).is_some()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    assert_eq!(h.app.status_message.as_deref(), Some("探测完成"));
+    assert!(
+        h.find(Role::Label, &format!("http://127.0.0.1:{port}/b")).is_some(),
+        "background task finding should auto-refresh into plugin table UI"
+    );
+    let report_path = dir.path().join("probe-report.txt");
+    let report_content = fs::read_to_string(&report_path).expect("probe-report.txt written");
+    assert_eq!(report_content, "hits=1,history=2");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // DryRun check_plugin_source on the exact same plugin must pass without touching the server or disk.
+    fs::remove_file(&report_path).expect("remove report before dry-run");
+    let before_hits = hits.load(Ordering::SeqCst);
+    let check_report = floatsuite_plugin::check_plugin_source(
+        entry_path,
+        plugin_src,
+        floatsuite_plugin::PluginCheckOptions {
+            test_event: Some(floatsuite_plugin::PluginCheckEvent {
+                event_id: "run-probe".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(check_report.ok, "DryRun check_plugin failed: {check_report:?}");
+    assert_eq!(check_report.task_checks.len(), 1);
+    assert!(check_report.task_checks[0].ok);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        before_hits,
+        "DryRun must not fire real HTTP requests"
+    );
+    assert!(
+        !report_path.exists(),
+        "DryRun must not write probe-report.txt to real disk"
+    );
+
+    stop_srv.store(true, Ordering::Release);
+    srv.join().expect("srv join");
+}
+
+#[test]
+fn plugin_http_proxy_true_bypasses_intercept_and_hooks_without_duplicate_history() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind target");
+    let target_port = listener.local_addr().expect("addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_ref = Arc::clone(&stop_srv);
+    let srv = thread::spawn(move || {
+        while !stop_ref.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let _ = sock.set_nonblocking(false);
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    assert!(
+                        !req.contains("x-floatsuite-plugin-internal"),
+                        "internal bypass header leaked upstream: {req}"
+                    );
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nPROXIEDOK",
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("temp workspace");
+    let bundle = dir
+        .path()
+        .join(".floatsuite")
+        .join("plugins")
+        .join("via-proxy.plugin");
+    fs::create_dir_all(&bundle).expect("mkdir");
+    fs::write(
+        bundle.join("index.js"),
+        format!(
+            r#"
+export const manifest = {{
+  id: "via-proxy",
+  name: "Via Proxy",
+  version: "1.0.0",
+  scopes: ["*"]
+}};
+export function onRequest(req) {{
+  fs.state.set("hook_hits", (fs.state.get("hook_hits") || 0) + 1);
+  return {{ drop: true }};
+}}
+export function onEvent(id) {{
+  if (id === "go") {{
+    const r = fs.http.get("http://127.0.0.1:{target_port}/via-local", {{
+      proxy: true,
+      recordToHistory: true
+    }});
+    fs.state.set("body", r.body);
+    return {{ notify: r.body }};
+  }}
+}}
+export function render() {{
+  return {{
+    title: "Via Proxy",
+    body: [
+      {{ type: "button", id: "go", label: "走本地代理发包" }},
+      {{ type: "text", text: "resp=" + (fs.state.get("body") || "") + " hooks=" + (fs.state.get("hook_hits") || 0) }}
+    ]
+  }};
+}}
+"#
+        ),
+    )
+    .expect("write plugin");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    // Start real local MITM proxy on an ephemeral port and enable manual Intercept via UI.
+    h.app.open_proxy_tab();
+    h.app.proxy.listen_addr_input = "127.0.0.1:0".to_owned();
+    h.frame();
+    h.click(Role::Switch, "Proxy Intercept 开关");
+    h.click(Role::Button, "启动代理");
+    let wait_proxy = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_proxy {
+        h.app.poll_backend();
+        h.frame();
+        if h.app.proxy.running
+            && h.app.proxy.bound_addr.is_some()
+            && h.app.plugins.list.iter().any(|p| p.manifest.id == "via-proxy")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(h.app.proxy.running, "local proxy failed to start");
+
+    h.app.open_path(bundle);
+    let wait_btn = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait_btn {
+        h.app.poll_backend();
+        h.frame();
+        if h.find(Role::Button, "走本地代理发包").is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    h.click(Role::Button, "走本地代理发包");
+    let wait_resp = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < wait_resp {
+        h.app.poll_backend();
+        h.frame();
+        if h.find(Role::Label, "resp=PROXIEDOK hooks=0").is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        h.find(Role::Label, "resp=PROXIEDOK hooks=0").is_some(),
+        "proxy: true must bypass Intercept and onRequest hooks cleanly"
+    );
+
+    // Wait briefly for proxy HistoryAdded event and verify exactly 1 History row (no duplicate).
+    let wait_hist = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < wait_hist {
+        h.app.poll_backend();
+        h.frame();
+        let count = h
+            .app
+            .backend
+            .history_store()
+            .and_then(|s| s.count().ok())
+            .unwrap_or(0);
+        if count >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let final_count = h
+        .app
+        .backend
+        .history_store()
+        .and_then(|s| s.count().ok())
+        .unwrap_or(0);
+    assert_eq!(
+        final_count, 1,
+        "proxy: true + recordToHistory: true must not create duplicate history rows"
+    );
+
+    h.app.backend.stop_proxy();
+    stop_srv.store(true, Ordering::Release);
+    srv.join().expect("srv join");
+}
+
+
 
 
 

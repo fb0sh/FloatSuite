@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyInit, KeyIvInit, block_padding::Pkcs7};
@@ -190,7 +190,7 @@ pub struct PluginStateStore {
     host_event_sink: Arc<RwLock<Option<HostEventSink>>>,
     clipboard: Arc<RwLock<Arc<dyn ClipboardProvider>>>,
     dry_run_file_overlay: Arc<RwLock<DryRunFileOverlay>>,
-    task_manager: Arc<RwLock<Option<Arc<crate::tasks::PluginTaskManager>>>>,
+    task_manager: Arc<RwLock<Weak<crate::tasks::PluginTaskManager>>>,
 }
 
 impl Default for PluginStateStore {
@@ -210,7 +210,7 @@ impl Default for PluginStateStore {
             host_event_sink: Arc::new(RwLock::new(None)),
             clipboard: Arc::new(RwLock::new(Arc::new(MemoryClipboardProvider::default()))),
             dry_run_file_overlay: Arc::new(RwLock::new(HashMap::new())),
-            task_manager: Arc::new(RwLock::new(None)),
+            task_manager: Arc::new(RwLock::new(Weak::new())),
         }
     }
 }
@@ -316,18 +316,18 @@ impl PluginStateStore {
         self.bump_revision_and_notify(plugin_id);
     }
 
-    pub fn attach_task_manager(&self, mgr: Option<Arc<crate::tasks::PluginTaskManager>>) {
+    pub fn attach_task_manager(&self, mgr: Option<&Arc<crate::tasks::PluginTaskManager>>) {
         *self
             .task_manager
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = mgr;
+            .unwrap_or_else(|e| e.into_inner()) = mgr.map(Arc::downgrade).unwrap_or_default();
     }
 
     pub fn task_manager(&self) -> Option<Arc<crate::tasks::PluginTaskManager>> {
         self.task_manager
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .upgrade()
     }
 
     pub fn set_change_sink(&self, sink: Option<StateChangeSink>) {

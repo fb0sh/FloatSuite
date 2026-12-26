@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -108,13 +108,13 @@ impl PluginTaskManager {
         let mut handles = Vec::with_capacity(TASK_WORKER_THREADS);
         for idx in 0..TASK_WORKER_THREADS {
             let rx_c = rx.clone();
-            let mgr_c = Arc::clone(&mgr);
+            let mgr_weak = Arc::downgrade(&mgr);
             let lookup_c = Arc::clone(&lookup);
             let sink_c = Arc::clone(&log_sink);
             let store_c = state_store.clone();
             let handle = thread::Builder::new()
                 .name(format!("floatsuite-qjs-task-{idx}"))
-                .spawn(move || task_worker_loop(rx_c, mgr_c, lookup_c, sink_c, store_c))
+                .spawn(move || task_worker_loop(rx_c, mgr_weak, lookup_c, sink_c, store_c))
                 .expect("failed to spawn plugin task worker thread");
             handles.push(handle);
         }
@@ -552,7 +552,7 @@ fn prune_finished_locked(st: &mut TaskManagerState, plugin_id: &str) {
 
 fn task_worker_loop(
     rx: Receiver<QueuedTask>,
-    mgr: Arc<PluginTaskManager>,
+    mgr_weak: Weak<PluginTaskManager>,
     lookup: PluginLookup,
     log_sink: LogSink,
     state_store: PluginStateStore,
@@ -560,6 +560,9 @@ fn task_worker_loop(
     let mut vm: Option<WorkerVm> = None;
 
     while let Ok(task) = rx.recv() {
+        let Some(mgr) = mgr_weak.upgrade() else {
+            break;
+        };
         if task.cancel.load(Ordering::Acquire) {
             mgr.mark_finished(&task.id, PluginTaskStatus::Cancelled, None, None);
             continue;
@@ -597,10 +600,14 @@ fn task_worker_loop(
             }
         }
         mgr.mark_running(&task.id);
-        let mgr_prog = Arc::clone(&mgr);
+        drop(mgr);
+
+        let mgr_prog = Weak::clone(&mgr_weak);
         let tid_prog = task.id.clone();
         let progress_cb = Arc::new(move |done: u64, total: u64, msg: String| {
-            mgr_prog.update_progress(&tid_prog, done, total, msg);
+            if let Some(m) = mgr_prog.upgrade() {
+                m.update_progress(&tid_prog, done, total, msg);
+            }
         });
 
         let active_vm = vm.as_mut().expect("vm initialized");
@@ -625,19 +632,21 @@ fn task_worker_loop(
                     || msg.to_ascii_lowercase().contains("stack overflow")
         );
 
-        if task.cancel.load(Ordering::Acquire) {
-            mgr.mark_finished(&task.id, PluginTaskStatus::Cancelled, None, None);
-        } else {
-            match res {
-                Ok(val) => mgr.mark_finished(&task.id, PluginTaskStatus::Done, val, None),
-                Err(err) => {
-                    let msg = err.to_string();
-                    log_sink(
-                        &task.plugin_id,
-                        PluginLogLevel::Error,
-                        format!("onTask({}) error: {msg}", task.name),
-                    );
-                    mgr.mark_finished(&task.id, PluginTaskStatus::Error, None, Some(msg));
+        if let Some(mgr) = mgr_weak.upgrade() {
+            if task.cancel.load(Ordering::Acquire) {
+                mgr.mark_finished(&task.id, PluginTaskStatus::Cancelled, None, None);
+            } else {
+                match res {
+                    Ok(val) => mgr.mark_finished(&task.id, PluginTaskStatus::Done, val, None),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        log_sink(
+                            &task.plugin_id,
+                            PluginLogLevel::Error,
+                            format!("onTask({}) error: {msg}", task.name),
+                        );
+                        mgr.mark_finished(&task.id, PluginTaskStatus::Error, None, Some(msg));
+                    }
                 }
             }
         }
@@ -645,5 +654,33 @@ fn task_worker_loop(
         if reset_vm {
             vm = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_task_manager_has_no_arc_cycle_and_joins_workers() {
+        let store = PluginStateStore::new();
+        let lookup: PluginLookup = Arc::new(|_| None);
+        let sink: LogSink = Arc::new(|_, _, _| {});
+        let mgr = PluginTaskManager::new(lookup, sink, store.clone());
+        store.attach_task_manager(Some(&mgr));
+        let weak = Arc::downgrade(&mgr);
+        assert!(store.task_manager().is_some());
+        drop(mgr);
+        assert!(
+            weak.upgrade().is_none(),
+            "PluginTaskManager must drop immediately without Arc reference cycle"
+        );
+        assert!(store.task_manager().is_none());
+
+        let dry = PluginTaskManager::new_dry_run(store.clone());
+        store.attach_task_manager(Some(&dry));
+        let dry_weak = Arc::downgrade(&dry);
+        drop(dry);
+        assert!(dry_weak.upgrade().is_none());
     }
 }

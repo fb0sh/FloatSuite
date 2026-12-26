@@ -302,6 +302,7 @@ struct CompletedHttpResponse {
     raw_bytes: Vec<u8>,
     duration_ms: u64,
     redirects: Vec<RedirectHop>,
+    truncated: bool,
     error: Option<String>,
 }
 
@@ -319,6 +320,7 @@ impl CompletedHttpResponse {
             raw_bytes: Vec::new(),
             duration_ms,
             redirects: Vec::new(),
+            truncated: false,
             error: Some(error),
         }
     }
@@ -342,6 +344,7 @@ impl CompletedHttpResponse {
             raw_bytes,
             duration_ms: 0,
             redirects: Vec::new(),
+            truncated: false,
             error: None,
         }
     }
@@ -1014,8 +1017,9 @@ async fn execute_http_spec_inner(
                 duration_ms,
                 Vec::new(),
                 spec.decompress,
+                spec.max_response_bytes,
             );
-            if spec.record_to_history {
+            if spec.record_to_history && !matches!(spec.proxy, ProxySpec::LocalInternal(_)) {
                 record_exchange_to_history(
                     state,
                     &target,
@@ -1096,7 +1100,7 @@ async fn execute_http_spec_inner(
                     }
                 };
 
-                if spec.record_to_history {
+                if spec.record_to_history && !matches!(spec.proxy, ProxySpec::LocalInternal(_)) {
                     record_exchange_to_history(
                         state,
                         &target,
@@ -1154,6 +1158,7 @@ async fn execute_http_spec_inner(
                     total_ms,
                     redirects,
                     spec.decompress,
+                    spec.max_response_bytes,
                 ));
             }
         }
@@ -1193,6 +1198,7 @@ fn finalize_raw_response(
     duration_ms: u64,
     redirects: Vec<RedirectHop>,
     decompress: bool,
+    max_response_bytes: usize,
 ) -> CompletedHttpResponse {
     let headers_list = extract_headers_from_raw_head(&raw.raw_head);
     let (http_version, status_text) = parse_status_line(&raw.raw_head);
@@ -1203,7 +1209,7 @@ fn finalize_raw_response(
 
     let body_bytes = if decompress
         && let Some(enc) = content_encoding
-        && let Some(decoded) = decompress_body_prefix(&raw.body, Some(enc), HARD_MAX_RESPONSE_BYTES)
+        && let Some(decoded) = decompress_body_prefix(&raw.body, Some(enc), max_response_bytes)
     {
         decoded
     } else {
@@ -1227,6 +1233,7 @@ fn finalize_raw_response(
         raw_bytes,
         duration_ms,
         redirects,
+        truncated: raw.truncated,
         error: None,
     }
 }
@@ -1345,6 +1352,7 @@ fn completed_response_to_js<'js>(
         redirects.set(i, h)?;
     }
     obj.set("redirects", redirects)?;
+    obj.set("truncated", resp.truncated)?;
     match &resp.error {
         Some(err) => obj.set("error", err.as_str())?,
         None => obj.set("error", Value::new_null(ctx.clone()))?,
@@ -1560,10 +1568,7 @@ fn build_http_obj<'js>(
                 move |ctx: Ctx<'js>, url: String, opts: Opt<Value<'js>>| -> Result<Value<'js>> {
                     inv.ensure_not_render(&format!("fs.http.{name}"))
                         .map_err(|e| throw_err(&ctx, e))?;
-                    let obj = match opts.0 {
-                        Some(v) if v.is_object() => v.into_object().expect("checked object"),
-                        _ => Object::new(ctx.clone())?,
-                    };
+                    let obj = clone_opt_js_object(&ctx, opts.0)?;
                     obj.set("url", url)?;
                     obj.set("method", method)?;
                     let pid = inv.get();
@@ -1593,10 +1598,7 @@ fn build_http_obj<'js>(
                 move |ctx: Ctx<'js>, url: String, body: Opt<Value<'js>>, opts: Opt<Value<'js>>| -> Result<Value<'js>> {
                     inv.ensure_not_render(&format!("fs.http.{name}"))
                         .map_err(|e| throw_err(&ctx, e))?;
-                    let obj = match opts.0 {
-                        Some(v) if v.is_object() => v.into_object().expect("checked object"),
-                        _ => Object::new(ctx.clone())?,
-                    };
+                    let obj = clone_opt_js_object(&ctx, opts.0)?;
                     obj.set("url", url)?;
                     obj.set("method", method)?;
                     if let Some(b) = body.0
@@ -1742,7 +1744,12 @@ fn build_http_obj<'js>(
                     }
 
                     // Live concurrent Tokio execution pumping results back to the QuickJS thread.
+                    let overall_batch_budget = inv
+                        .remaining_timeout(MAX_HTTP_TIMEOUT_MS * 10)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let batch_deadline = Instant::now() + overall_batch_budget;
                     let batch_cancel = Arc::new(AtomicBool::new(inv.is_cancelled()));
+                    let _cancel_guard = CancelOnDrop(Arc::clone(&batch_cancel));
                     let hook_cancel = inv.cancel_flag();
                     let (tx, rx) = crossbeam_channel::unbounded::<(usize, CompletedHttpResponse)>();
                     let urls_for_cancelled: Vec<String> =
@@ -1755,8 +1762,24 @@ fn build_http_obj<'js>(
                         let sem = Arc::new(Semaphore::new(concurrency));
                         let mut set = JoinSet::new();
                         for (idx, spec) in specs.into_iter().enumerate() {
+                            if delay_ms > 0 && idx > 0 {
+                                let delay_end = Instant::now() + Duration::from_millis(delay_ms);
+                                while Instant::now() < delay_end {
+                                    if batch_cancel_task.load(Ordering::Acquire)
+                                        || hook_cancel_task.load(Ordering::Acquire)
+                                        || Instant::now() >= batch_deadline
+                                    {
+                                        break;
+                                    }
+                                    let step = delay_end
+                                        .saturating_duration_since(Instant::now())
+                                        .min(Duration::from_millis(15));
+                                    tokio::time::sleep(step).await;
+                                }
+                            }
                             if batch_cancel_task.load(Ordering::Acquire)
                                 || hook_cancel_task.load(Ordering::Acquire)
+                                || Instant::now() >= batch_deadline
                             {
                                 let _ = tx.send((
                                     idx,
@@ -1771,11 +1794,10 @@ fn build_http_obj<'js>(
                             let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
                                 break;
                             };
-                            if delay_ms > 0 && idx > 0 {
-                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                            }
+                            let rem_budget = batch_deadline.saturating_duration_since(Instant::now());
                             if batch_cancel_task.load(Ordering::Acquire)
                                 || hook_cancel_task.load(Ordering::Acquire)
+                                || rem_budget.is_zero()
                             {
                                 drop(permit);
                                 let _ = tx.send((
@@ -1794,7 +1816,7 @@ fn build_http_obj<'js>(
                             let bc = Arc::clone(&batch_cancel_task);
                             let hc = Arc::clone(&hook_cancel_task);
                             let st = state_task.clone();
-                            let req_timeout = Duration::from_millis(spec.timeout_ms);
+                            let req_timeout = Duration::from_millis(spec.timeout_ms).min(rem_budget);
                             let url_copy = spec_display_url(&spec);
                             set.spawn(async move {
                                 let _permit = permit;
@@ -1846,11 +1868,11 @@ fn build_http_obj<'js>(
                     let mut results: Vec<Option<CompletedHttpResponse>> = vec![None; total];
                     let mut received = 0usize;
                     while received < total {
-                        if inv.remaining_timeout(50).is_err() {
+                        let Ok(rem) = inv.remaining_timeout(25) else {
                             batch_cancel.store(true, Ordering::Release);
                             break;
-                        }
-                        match rx.recv_timeout(Duration::from_millis(25)) {
+                        };
+                        match rx.recv_timeout(rem) {
                             Ok((idx, resp)) => {
                                 received += 1;
                                 let matched_rust = !batch_cancel.load(Ordering::Acquire)
@@ -1909,6 +1931,27 @@ fn build_http_obj<'js>(
     }
 
     Ok(http)
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn clone_opt_js_object<'js>(ctx: &Ctx<'js>, opt: Option<Value<'js>>) -> Result<Object<'js>> {
+    let out = Object::new(ctx.clone())?;
+    if let Some(v) = opt
+        && let Some(src) = v.as_object()
+    {
+        for prop in src.props::<String, Value<'js>>() {
+            let (k, val) = prop?;
+            out.set(k, val)?;
+        }
+    }
+    Ok(out)
 }
 
 fn is_truthy(v: &Value<'_>) -> bool {
@@ -2225,12 +2268,11 @@ fn run_tcp_or_tls<'js>(
     let insecure = opt_bool(obj, "insecure", true)?;
     let sni = opt_string(obj, "sni")?;
 
-    let eff_connect = inv
-        .remaining_timeout(timeout_ms)
+    let total_budget = inv
+        .remaining_timeout(timeout_ms.saturating_add(read_timeout_ms))
         .map_err(|e| throw_err(ctx, e))?;
-    let eff_read = inv
-        .remaining_timeout(read_timeout_ms)
-        .map_err(|e| throw_err(ctx, e))?;
+    let connect_cap = Duration::from_millis(timeout_ms).min(total_budget);
+    let read_cap = Duration::from_millis(read_timeout_ms).min(total_budget);
 
     if state.is_dry_run() {
         let out = Object::new(ctx.clone())?;
@@ -2252,7 +2294,81 @@ fn run_tcp_or_tls<'js>(
     let (mut cancel_rx, stop_poller) = spawn_cancel_bridge(cancel);
     let res = shared_tokio_runtime().block_on(async move {
         let started = Instant::now();
-        let tcp = tokio::select! {
+        let overall_deadline = tokio::time::Instant::now() + total_budget;
+        let cancel_rx_read = cancel_rx.clone();
+        let io_fut = async move {
+            let tcp = tokio::time::timeout(connect_cap, TcpStream::connect((host.as_str(), port)))
+                .await
+                .map_err(|_| format!("TCP connect timed out after {}ms", connect_cap.as_millis()))?
+                .map_err(|e| format!("TCP connect failed: {e}"))?;
+            let _ = tcp.set_nodelay(true);
+
+            if use_tls {
+                let sni_host = sni.unwrap_or_else(|| host.clone());
+                let server_name = ServerName::try_from(sni_host.clone())
+                    .map_err(|e| format!("invalid TLS SNI '{sni_host}': {e}"))?;
+                let connector = TlsConnector::from(build_tls_client_config(!insecure));
+                let rem_hs = overall_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(connect_cap);
+                let mut tls = tokio::time::timeout(rem_hs, connector.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| "TLS handshake timed out".to_owned())?
+                    .map_err(|e| format!("TLS handshake failed: {e}"))?;
+                let cert_summary = tls
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|certs| certs.first())
+                    .map(|c| summarize_peer_cert(c.as_ref()));
+                if !data.is_empty() {
+                    tls.write_all(&data)
+                        .await
+                        .map_err(|e| format!("TLS write failed: {e}"))?;
+                    tls.flush()
+                        .await
+                        .map_err(|e| format!("TLS flush failed: {e}"))?;
+                }
+                let rem_read = overall_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(read_cap);
+                let bytes = read_stream_until(
+                    &mut tls,
+                    max_bytes,
+                    rem_read,
+                    read_until.as_deref(),
+                    cancel_rx_read,
+                )
+                .await?;
+                let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                Ok((bytes, ms, cert_summary))
+            } else {
+                let mut tcp = tcp;
+                if !data.is_empty() {
+                    tcp.write_all(&data)
+                        .await
+                        .map_err(|e| format!("TCP write failed: {e}"))?;
+                    tcp.flush()
+                        .await
+                        .map_err(|e| format!("TCP flush failed: {e}"))?;
+                }
+                let rem_read = overall_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .min(read_cap);
+                let bytes = read_stream_until(
+                    &mut tcp,
+                    max_bytes,
+                    rem_read,
+                    read_until.as_deref(),
+                    cancel_rx_read,
+                )
+                .await?;
+                let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                Ok((bytes, ms, None))
+            }
+        };
+
+        tokio::select! {
             biased;
             () = async {
                 while !*cancel_rx.borrow_and_update() {
@@ -2260,68 +2376,11 @@ fn run_tcp_or_tls<'js>(
                         std::future::pending::<()>().await;
                     }
                 }
-            } => return Err("operation cancelled".to_owned()),
-            timed = tokio::time::timeout(eff_connect, TcpStream::connect((host.as_str(), port))) => match timed {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => return Err(format!("TCP connect failed: {e}")),
-                Err(_) => return Err(format!("TCP connect timed out after {}ms", eff_connect.as_millis())),
+            } => Err("operation cancelled".to_owned()),
+            timed = tokio::time::timeout_at(overall_deadline, io_fut) => match timed {
+                Ok(inner) => inner,
+                Err(_) => Err(format!("socket operation timed out after {}ms", total_budget.as_millis())),
             }
-        };
-        let _ = tcp.set_nodelay(true);
-
-        if use_tls {
-            let sni_host = sni.unwrap_or_else(|| host.clone());
-            let server_name = ServerName::try_from(sni_host.clone())
-                .map_err(|e| format!("invalid TLS SNI '{sni_host}': {e}"))?;
-            let connector = TlsConnector::from(build_tls_client_config(!insecure));
-            let mut tls = tokio::time::timeout(eff_connect, connector.connect(server_name, tcp))
-                .await
-                .map_err(|_| "TLS handshake timed out".to_owned())?
-                .map_err(|e| format!("TLS handshake failed: {e}"))?;
-            let cert_summary = tls
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(|certs| certs.first())
-                .map(|c| summarize_peer_cert(c.as_ref()));
-            if !data.is_empty() {
-                tls.write_all(&data)
-                    .await
-                    .map_err(|e| format!("TLS write failed: {e}"))?;
-                tls.flush()
-                    .await
-                    .map_err(|e| format!("TLS flush failed: {e}"))?;
-            }
-            let bytes = read_stream_until(
-                &mut tls,
-                max_bytes,
-                eff_read,
-                read_until.as_deref(),
-                cancel_rx,
-            )
-            .await?;
-            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            Ok((bytes, ms, cert_summary))
-        } else {
-            let mut tcp = tcp;
-            if !data.is_empty() {
-                tcp.write_all(&data)
-                    .await
-                    .map_err(|e| format!("TCP write failed: {e}"))?;
-                tcp.flush()
-                    .await
-                    .map_err(|e| format!("TCP flush failed: {e}"))?;
-            }
-            let bytes = read_stream_until(
-                &mut tcp,
-                max_bytes,
-                eff_read,
-                read_until.as_deref(),
-                cancel_rx,
-            )
-            .await?;
-            let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            Ok((bytes, ms, None))
         }
     });
     stop_poller.store(true, Ordering::Release);
@@ -2613,9 +2672,13 @@ mod tests {
                 }}
 
                 const r2 = fs.http.get("http://127.0.0.1:{port}/gzip");
-                if (JSON.parse(r2.body).hello !== "gzip") throw new Error("gzip failed");
+                if (JSON.parse(r2.body).hello !== "gzip" || r2.truncated !== false) throw new Error("gzip failed");
 
-                const r3 = fs.http.get("http://127.0.0.1:{port}/bin");
+                const sharedOpts = {{ headers: {{ "X-Test": "1" }} }};
+                const r3 = fs.http.get("http://127.0.0.1:{port}/bin", sharedOpts);
+                if (sharedOpts.url !== undefined || sharedOpts.method !== undefined) {{
+                    throw new Error("shortcut mutated caller opts");
+                }}
                 if (r3.bodyBytes.length !== 4 || r3.bodyBytes[0] !== 0xac || r3.bodyBytes[1] !== 0xed) {{
                     throw new Error("binary bodyBytes corrupted");
                 }}
@@ -2832,5 +2895,90 @@ mod tests {
         )
         .expect("dry-run net ok");
         assert!(ok);
+    }
+
+    #[test]
+    fn http_batch_cancels_on_throw_and_tcp_send_respects_single_hook_deadline() {
+        // 1) Stalled TCP server must finish within a single 150ms hook deadline (not 2x-3x).
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stalled");
+        let stalled_port = stalled.local_addr().expect("addr").port();
+        let hold_stop = Arc::new(AtomicBool::new(false));
+        let hold_stop_c = Arc::clone(&hold_stop);
+        let stalled_srv = std::thread::spawn(move || {
+            if let Ok((_sock, _)) = stalled.accept() {
+                while !hold_stop_c.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+        let started = Instant::now();
+        let _ = run_js_with_state::<bool>(
+            PluginStateStore::new(),
+            HookKind::Request,
+            150,
+            &format!(
+                r#"fs.net.tcpSend({{ host: "127.0.0.1", port: {stalled_port}, timeoutMs: 5000, readTimeoutMs: 5000 }}) && true"#
+            ),
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "tcpSend overran single hook deadline: {:?}",
+            started.elapsed()
+        );
+        hold_stop.store(true, Ordering::Release);
+        let _ = stalled_srv.join();
+
+        // 2) Throwing inside batch onResult cancels remaining queued items promptly.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = s.set_nonblocking(false);
+                        let mut b = [0u8; 256];
+                        let _ = std::io::Read::read(&mut s, &mut b);
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let err = run_js_with_state::<bool>(
+            PluginStateStore::new(),
+            HookKind::Event,
+            5_000,
+            &format!(
+                r#"(function() {{
+                    const reqs = [];
+                    for (let i = 0; i < 20; i++) reqs.push({{ url: "http://127.0.0.1:{port}/p" + i }});
+                    fs.http.batch(reqs, {{
+                        concurrency: 1,
+                        delayMs: 50,
+                        onResult: () => {{ throw new Error("boom-stop"); }}
+                    }});
+                    return true;
+                }})()"#
+            ),
+        )
+        .expect_err("throw in onResult must propagate");
+        assert!(err.contains("boom-stop"));
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            hits.load(Ordering::SeqCst) <= 2,
+            "remaining batch requests kept firing after onResult threw (hits={})",
+            hits.load(Ordering::SeqCst)
+        );
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
     }
 }

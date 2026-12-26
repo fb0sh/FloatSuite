@@ -1375,8 +1375,8 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
   - `fs.notify(message, tone?)`（弹出彩色 Toast 并更新状态栏）、`fs.clipboard.read()` / `write(text)`、`fs.repeater.open(spec)`、`fs.terminal.run(command, { execute?, newTab? })`。
 ### 1. 持久化存储（工作区 `.floatsuite/data.db` 与全局 `global-data.db`）
 点击侧栏 `.floatsuite/data.db` 可在内置只读 SQLite 预览器中直接查看全部表结构、数据与格式化 JSON。所有写操作均自动刷新打开中的插件页：
-- `fs.state` / `fs.global`：持久化 KV（`fs.state` 工作区隔离、无工作区降级内存；`fs.global` 跨工作区全局共享；单插件上限 2 MiB）：
-  - `get(key, defaultVal?)`、`set(key, value)`（传 `undefined` 即删除）、`delete(key)`、`clear()`、`keys()`、`push(key, item, maxLen?)`（默认保留 200，上限 1000）。
+- `fs.state` / `fs.global`：持久化 KV（`fs.state` 工作区隔离、无工作区降级内存；`fs.global` 跨工作区全局共享；单插件上限 16 MiB）：
+  - `get(key, defaultVal?)`、`set(key, value)`（传 `undefined` 即删除）、`delete(key)`、`clear()`、`keys()`、`push(key, item, maxLen?)`（默认保留 200，上限 2000）。
 - `fs.records` / `fs.globalRecords`：结构化历史记录（`plugin_records` 表；单条上限 256 KiB，单插件上限 50,000 条自动淘汰最旧；`fs.records` 需打开工作区）：
   - `append({ kind?, host?, path?, title?, summary?, tags?: string[], data?: any })` → `id`
   - `query({ kind?, host?, tag?, search?, limit?, offset?, order?: "desc"|"asc" })` → `[{ id, createdAt, kind, host, path, title, summary, tags, data }]`（limit 上限 500）
@@ -1385,10 +1385,10 @@ pub const AI_SYSTEM_PROMPT: &str = r#"你是 FloatSuite（Rust 构建的 Winc �
   - `registerPluginTable(name, schemaOrColumns)` 或单参数 `registerPluginTable(schemaOrColumns)` → `{ table, pluginId, created }`：例如 `manifest.id = "shiro-detect"` 时传 `"hosts"` → `"plugin_shiro_detect_hosts"`，省略/传 `""` → `"plugin_shiro_detect"`（同一插件重复调用幂等）；`schemaOrColumns` 支持列定义字符串、`{ columns: { col: "TYPE..." }, indexes?: ["col", ["a", "b"], { name?, columns, unique? }] }` 对象或完整 `CREATE TABLE` DDL。
   - `tableName(name?)` → 返回带自动前缀的完整表名（如 `fs.db.tableName("hosts")` → `"plugin_shiro_detect_hosts"`）。
   - `exec(sql, params?)` → `{ changes, lastInsertRowid }`（支持 `?` 数组或 `{ name: val }` 命名参数，对象/数组参数自动 JSON 序列化）。
-  - `query(sql, params?)` / `queryOne(sql, params?)` → 只读查询自定义 `plugin_*` 表（支持 `JOIN`/`GROUP BY`/CTE，建议加 `LIMIT`，上限 2000 行、500ms 超时）。
+  - `query(sql, params?)` / `queryOne(sql, params?)` → 只读查询自定义 `plugin_*` 表（支持 `JOIN`/`GROUP BY`/CTE，建议加 `LIMIT`，上限 20,000 行、5s 超时）。
   - `tables()` → `[{ name, pluginId, own, createdAt }]`；`dropTable(name?)` → boolean（支持短名或完整表名）。
 - **存储选型建议**：配置/开关用 `fs.state`（跨项目默认项用 `fs.global`）；通用时间线日志/命中流用 `fs.records`；需要自定义列、主键去重、索引或 SQL 聚合分析（如按 Host 汇总指纹/漏洞/接口表）优先用 `fs.db.registerPluginTable`。
-- `fs.bundle`（`.plugin/` 目录包内置资源访问 API，严格沙箱在当前 `.plugin/` 目录内，禁止 `..`/符号链接逃逸，单文件上限 2 MiB，禁止覆写入口 `index.js`；**大字典、密钥表、Payload 列表、静态模板优先放包内资源文件并用 `fs.bundle` 读取**，顶层模块加载与各钩子均可调用）：
+- `fs.bundle`（`.plugin/` 目录包内置资源访问 API，严格沙箱在当前 `.plugin/` 目录内，禁止 `..`/符号链接逃逸，单文件上限 16 MiB，禁止覆写入口 `index.js`；**大字典、密钥表、Payload 列表、静态模板优先放包内资源文件并用 `fs.bundle` 读取**，顶层模块加载与各钩子均可调用）：
   - `readText(rel)` → `string`；`readBytes(rel)` → `Uint8Array`；`readJson(rel)` → JS 对象；`exists(rel)` → `boolean`；`list(subDir?)` → `string[]`（目录以 `/` 结尾）。
   - `writeText(rel, text)` / `writeBytes(rel, bytes)` → 写入字节数（`check_plugin` 沙箱中自动写入内存覆盖层，不污染磁盘）。
 

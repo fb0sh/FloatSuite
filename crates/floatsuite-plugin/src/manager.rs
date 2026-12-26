@@ -135,7 +135,7 @@ impl PluginManager {
                 .and_then(|p| p.compiled.as_ref().map(|c| (snap.generation, c.clone())))
         });
         let task_manager = PluginTaskManager::new(lookup, sink, state_store.clone());
-        state_store.attach_task_manager(Some(Arc::clone(&task_manager)));
+        state_store.attach_task_manager(Some(&task_manager));
 
         Self {
             global_dir,

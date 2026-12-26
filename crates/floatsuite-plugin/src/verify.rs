@@ -207,7 +207,7 @@ pub fn check_plugin_source(
     state_store.set_clipboard_provider(Arc::new(MemoryClipboardProvider::default()));
     state_store.enable_sandbox_bundle_overlay();
     let dry_tasks = PluginTaskManager::new_dry_run(state_store.clone());
-    state_store.attach_task_manager(Some(Arc::clone(&dry_tasks)));
+    state_store.attach_task_manager(Some(&dry_tasks));
     if let Ok(mem_ws) = PluginDataStore::open_in_memory() {
         state_store.attach_workspace_store(Some(Arc::new(mem_ws)));
     }

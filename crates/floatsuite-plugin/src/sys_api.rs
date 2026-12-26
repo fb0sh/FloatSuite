@@ -194,6 +194,11 @@ fn run_command_impl<'js>(
         .current_dir(&cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -217,16 +222,35 @@ fn run_command_impl<'js>(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_thread = thread::spawn(move || {
-        stdout_pipe
+    let (out_tx, out_rx) = crossbeam_channel::bounded::<Vec<u8>>(1);
+    let (err_tx, err_rx) = crossbeam_channel::bounded::<Vec<u8>>(1);
+    thread::spawn(move || {
+        let data = stdout_pipe
             .map(|r| read_capped(r, max_output))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let _ = out_tx.send(data);
     });
-    let stderr_thread = thread::spawn(move || {
-        stderr_pipe
+    thread::spawn(move || {
+        let data = stderr_pipe
             .map(|r| read_capped(r, max_output))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let _ = err_tx.send(data);
     });
+
+    let kill_process_tree = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        {
+            let pgid = format!("-{}", child.id());
+            let _ = Command::new("kill")
+                .args(["-9", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
 
     let mut timed_out = false;
     let mut cancelled = false;
@@ -236,28 +260,30 @@ fn run_command_impl<'js>(
             Ok(None) => {
                 if inv.is_cancelled() {
                     cancelled = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(&mut child);
                     break -1;
                 }
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(&mut child);
                     break -1;
                 }
                 thread::sleep(Duration::from_millis(15));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child);
                 break -1;
             }
         }
     };
 
-    let stdout_bytes = stdout_thread.join().unwrap_or_default();
-    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    let pipe_wait = if timed_out || cancelled {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(2)
+    };
+    let stdout_bytes = out_rx.recv_timeout(pipe_wait).unwrap_or_default();
+    let stderr_bytes = err_rx.recv_timeout(pipe_wait).unwrap_or_default();
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let out = Object::new(ctx.clone())?;
@@ -900,6 +926,10 @@ mod tests {
                 const slow = fs.shell("sleep 5", { timeoutMs: 120 });
                 if (!slow.timedOut || slow.ok) {
                     throw new Error("expected timeout: " + JSON.stringify(slow));
+                }
+                const grand = fs.shell("sh -c 'sleep 30'", { timeoutMs: 120 });
+                if (!grand.timedOut || grand.ok || grand.durationMs > 1500) {
+                    throw new Error("grandchild leaked or blocked worker: " + JSON.stringify(grand));
                 }
                 return true;
             })()"#,

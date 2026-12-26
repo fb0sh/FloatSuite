@@ -2474,6 +2474,7 @@ impl BackendBridge {
         for (_, (_, cancel_tx)) in self.repeater_cancels.drain() {
             let _ = cancel_tx.send(true);
         }
+        self.plugin_manager.cancel_all_tasks();
         self.plugin_manager.set_workspace_data_store(None);
         self.plugin_manager.set_history_store(None);
         self.plugin_manager.set_workspace_root(None);
@@ -2799,6 +2800,9 @@ impl BackendBridge {
             match raw {
                 RawBackendEvent::Proxy { generation, event } => {
                     if generation == self.proxy_gen {
+                        if matches!(event, ProxyEvent::Stopped) {
+                            self.plugin_manager.set_proxy_addr(None);
+                        }
                         events.push(BackendEvent::Proxy(event));
                     }
                 }
