@@ -1105,3 +1105,93 @@ fn harness_ai_agent_activity_preserved_across_tab_switch_and_reopen() {
         "reopened AiChat tab must still show live running agent UI"
     );
 }
+
+#[test]
+fn harness_ai_quiet_collapsible_execution_trace_auto_collapses_and_toggles() {
+    use floatsuite_app::state::AiToolCallStep;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.open_ai_chat_tab(None);
+    let mut assistant = make_assistant_msg(2, "已完成 SDK 升级与插件重写。");
+    assistant.reasoning = "先读新版 SDK 文档和当前插件代码，确认接口变化。".to_owned();
+    assistant.thinking_secs = Some(4.5);
+    assistant.tool_calls = vec![
+        AiToolCallStep {
+            id: "tc-1".to_owned(),
+            name: "read_file".to_owned(),
+            summary: "读取 .floatsuite/plugins/demo.plugin/index.js".to_owned(),
+            output_preview: "300 / 1551 行".to_owned(),
+            ok: true,
+            done: true,
+        },
+        AiToolCallStep {
+            id: "tc-2".to_owned(),
+            name: "edit_file".to_owned(),
+            summary: "编辑 .floatsuite/plugins/demo.plugin/index.js".to_owned(),
+            output_preview: "已替换 1 处".to_owned(),
+            ok: true,
+            done: true,
+        },
+        AiToolCallStep {
+            id: "tc-3".to_owned(),
+            name: "check_plugin".to_owned(),
+            summary: "校验插件 .floatsuite/plugins/demo.plugin/index.js".to_owned(),
+            output_preview: "语法与沙箱通过".to_owned(),
+            ok: true,
+            done: true,
+        },
+    ];
+    h.app.ai.messages = vec![make_user_msg(1, "继续"), assistant];
+    h.app.ai.sending = false;
+    h.frame();
+    h.frame();
+
+    // 1) Completed reply auto-collapses the execution trace to a single quiet toggle button.
+    assert!(
+        h.find(Role::Button, "切换执行过程").is_some(),
+        "completed turn with tool calls must show unified collapsible trace toggle"
+    );
+    let count_target_labels = |h: &Harness<FloatSuiteApp>| {
+        h.all(Role::Label)
+            .into_iter()
+            .filter(|n| n.name() == Some(".floatsuite/plugins/demo.plugin/index.js"))
+            .count()
+    };
+    assert_eq!(
+        count_target_labels(&h),
+        0,
+        "collapsed trace must hide individual tool rows until expanded"
+    );
+
+    // 2) Clicking toggle expands the quiet borderless trace rows.
+    h.click(Role::Button, "切换执行过程");
+    h.frame();
+    assert_eq!(
+        count_target_labels(&h),
+        3,
+        "expanded trace must reveal all 3 tool call target rows"
+    );
+    assert!(
+        h.find(Role::Label, "300 / 1551 行").is_some(),
+        "expanded trace must show subtle right-aligned metadata"
+    );
+
+    // 3) Clicking toggle again collapses it back.
+    h.click(Role::Button, "切换执行过程");
+    h.frame();
+    assert_eq!(
+        count_target_labels(&h),
+        0,
+        "clicking trace toggle again must collapse rows"
+    );
+
+    // 4) User message also exposes quiet copy button.
+    assert!(
+        h.find(Role::Button, "复制用户消息").is_some(),
+        "user bubble must expose quiet copy button"
+    );
+}

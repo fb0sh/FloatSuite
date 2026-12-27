@@ -5091,7 +5091,15 @@ fn ai_sessions_persist_auto_resume_and_agent_tools_read_edit_write_hot_reload() 
             .last()
             .is_some_and(|m| m.tool_calls.len() == 2 && m.tool_calls.iter().all(|c| c.ok && c.done))
     );
-    assert!(h.find(Role::Label, "编辑 .floatsuite/plugins/shiro-demo.plugin/index.js").is_some());
+    assert!(h.find(Role::Button, "切换执行过程").is_some());
+    h.click(Role::Button, "切换执行过程");
+    h.frame();
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .any(|n| n.name() == Some(".floatsuite/plugins/shiro-demo.plugin/index.js")),
+        "expanded execution trace must show edited plugin path"
+    );
 
     // Wait for Session 1 to persist to data.db
     pump_until(&mut h, Duration::from_secs(3), |h| {
