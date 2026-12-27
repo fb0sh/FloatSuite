@@ -528,3 +528,142 @@ fn capture_status_bar_proxy_menu_screenshot() {
 
     save_harness_png(&h, &out_path);
 }
+
+#[test]
+fn esc_z_order_and_notice_backdrop_prevent_leaking_to_lower_layers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sample_path = dir.path().join("sample.txt");
+    fs::write(&sample_path, "alpha\nbeta\ngamma\n").expect("write sample.txt");
+
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1280, 800)
+            .theme(build_theme(ThemeMode::Light)),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+
+    // Close any default startup tabs so the Welcome view renders, and verify single-click hint.
+    h.app.tabs.clear();
+    h.app.active_tab_id = None;
+    h.frame();
+    assert!(
+        h.find(Role::Label, "单击侧栏文件").is_some(),
+        "Welcome view must say 单击侧栏文件"
+    );
+    assert!(h.find(Role::Label, "双击侧栏文件").is_none());
+
+    // Open a file and its Find Bar, then open Notice Center -> Esc closes ONLY Notice Center.
+    h.app.open_path(sample_path);
+    h.frame();
+    let fid = *h.app.files.keys().next().expect("file id");
+    h.app.files.get_mut(&fid).unwrap().find.open = true;
+    h.app.notices.panel_open = true;
+    h.frame();
+
+    h.key(Key::Escape);
+    h.frame();
+    assert!(!h.app.notices.panel_open, "Esc must close Notice Center");
+    assert!(
+        h.app.files[&fid].find.open,
+        "Esc closing Notice Center must NOT leak to Find Bar underneath"
+    );
+
+    // Clicking outside Notice Center panel closes it via transparent backdrop.
+    h.app.notices.panel_open = true;
+    h.frame();
+    h.click_at((300.0, 200.0));
+    h.frame();
+    assert!(
+        !h.app.notices.panel_open,
+        "clicking outside Notice Center must dismiss panel"
+    );
+
+    // Open Quick Open while Find Bar is open -> Esc closes ONLY Quick Open.
+    h.app.open_quick_open();
+    h.frame();
+    assert!(h.app.quick_open.open);
+    h.key(Key::Escape);
+    h.frame();
+    assert!(!h.app.quick_open.open, "Esc must close Quick Open");
+    assert!(
+        h.app.files[&fid].find.open,
+        "Esc closing Quick Open must NOT leak to Find Bar underneath"
+    );
+}
+
+#[test]
+fn rename_tab_esc_clears_state_long_tab_truncates_and_proxy_action_works_without_selection() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let long_name = "extremely_long_enterprise_controller_service_handler_name_for_truncation.rs";
+    let long_path = dir.path().join(long_name);
+    fs::write(&long_path, "fn main() {}\n").expect("write long file");
+
+    let mut h = Harness::with(
+        Setup::new()
+            .size(1024, 768)
+            .theme(build_theme(ThemeMode::Light)),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.open_path(long_path);
+    h.frame();
+
+    // Long tab label button is capped within max_w(180).
+    let tab_rect = h.get(Role::Button, long_name).rect();
+    assert!(
+        tab_rect.w <= 182.0,
+        "long main tab button width {} should be capped around 180px",
+        tab_rect.w
+    );
+
+    // Double-click tab to open rename_tab_modal, then Esc -> clears rename_tab_id cleanly.
+    h.double_click(Role::Button, long_name);
+    h.frame();
+    assert!(h.app.rename_tab_id.is_some());
+    h.key(Key::Escape);
+    h.frame();
+    assert!(
+        h.app.rename_tab_id.is_none(),
+        "Esc dismissing rename_tab_modal must clear rename_tab_id so WebView is never stuck hidden"
+    );
+
+    // Proxy Action dropdown works even when selected_id is None, and toolbar buttons stay in bounds
+    // in a narrow center pane (sidebar + AI panel both visible).
+    h.app.open_proxy_tab();
+    h.app.ai_panel_visible = true;
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 88,
+        direction: InterceptDirection::Request,
+        received_at_ms: 1_700_000_000_000,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "narrow.test".to_owned(),
+            port: 443,
+        },
+        head_text: "GET /narrow HTTP/1.1\nHost: narrow.test".to_owned(),
+        body: RequestBody::Utf8(String::new()),
+        was_chunked: false,
+        original_wire: b"GET /narrow HTTP/1.1\r\nHost: narrow.test\r\n\r\n".to_vec(),
+        request_summary: None,
+        associated_request: None,
+        status_code: None,
+        body_decompressed: false,
+    });
+    h.app.proxy.selected_id = None;
+    h.frame();
+
+    let toggle_btn = h.get(Role::Button, "启动代理").rect();
+    assert!(
+        toggle_btn.x + toggle_btn.w <= 1024.0,
+        "Proxy start/stop button must not clip past narrow center pane: {toggle_btn:?}"
+    );
+
+    h.click(Role::Button, "Proxy Action 菜单");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "Forward All").is_some(),
+        "Action dropdown must still offer Forward All when selected_id is None"
+    );
+    h.click(Role::MenuItem, "Forward All");
+    h.frame();
+    assert!(h.app.proxy.queue.is_empty());
+}

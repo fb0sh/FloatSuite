@@ -97,14 +97,14 @@ pub fn show_repeater_view(
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Slim Winc-style target & action toolbar
-        ui.row()
+        ui.flow()
             .w_fill()
             .min_w(0)
-            .h(38)
             .px(12)
-            .gap(6)
+            .py(6)
+            .gap_x(6)
+            .gap_y(6)
             .items_center()
-            .overflow_hidden()
             .bg(t.background)
             .children(|ui| {
                 // Compact grouped target address bar: scheme + host : port
@@ -138,9 +138,13 @@ pub fn show_repeater_view(
                     if parse_failed {
                         host_inp = host_inp.read_only();
                     }
-                    if host_inp.changed() {
+                    let host_resp = host_inp.response();
+                    if host_resp.changed() {
                         edited = true;
                         target_edited = true;
+                    }
+                    if host_resp.submitted() && !parse_failed && !sending {
+                        action = Some(RepeaterAction::Send);
                     }
 
                     ui.text(":").text_sm().muted();
@@ -156,9 +160,13 @@ pub fn show_repeater_view(
                     if parse_failed {
                         port_inp = port_inp.read_only();
                     }
-                    if port_inp.changed() {
+                    let port_resp = port_inp.response();
+                    if port_resp.changed() {
                         edited = true;
                         target_edited = true;
+                    }
+                    if port_resp.submitted() && !parse_failed && !sending {
+                        action = Some(RepeaterAction::Send);
                     }
                 });
 
@@ -225,8 +233,6 @@ pub fn show_repeater_view(
                         }
                     });
                 }
-
-                ui.spacer();
 
                 // Session history stepper — shown only once responses exist to keep idle view quiet
                 if hist_len > 0 {
@@ -415,14 +421,14 @@ pub fn show_repeater_view(
             .second(|ui| {
                 ui.column().fill().min_w(0).bg(t.background).children(|ui| {
                     let resp_w = ui.available_width();
-                    ui.row()
+                    ui.flow()
                         .w_fill()
                         .min_w(0)
-                        .h(32)
                         .px(10)
-                        .gap(6)
+                        .py(4)
+                        .gap_x(6)
+                        .gap_y(4)
                         .items_center()
-                        .overflow_hidden()
                         .bg(t.background)
                         .children(|ui| {
                             ui.text("Response").text_size(12.0);
@@ -431,7 +437,7 @@ pub fn show_repeater_view(
                             {
                                 ui.badge(format_args!("{status_code}"))
                                     .tone(status_tone(status_code));
-                                if resp_w >= 360.0 {
+                                if resp_w >= 340.0 {
                                     ui.text(format_args!(
                                         "{duration_ms}ms · {}",
                                         format_response_bytes(response_len)
@@ -441,7 +447,6 @@ pub fn show_repeater_view(
                                     .tabular_nums(true);
                                 }
                             }
-                            ui.spacer();
                             if ui
                                 .segmented(&mut rep.view_mode)
                                 .small()

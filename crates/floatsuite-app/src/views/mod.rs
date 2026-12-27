@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use cpui::accesskit::Role;
 use cpui::{
-    Color, CursorIcon, FileDialog, IconName, Motion, Rect, Scrollbar, Sizing, Tone, Ui,
+    Color, CursorIcon, FileDialog, IconName, Key, Motion, Rect, Scrollbar, Sizing, Tone, Ui,
 };
 
 use crate::actions::{Cmd, cmd_shortcut_label};
@@ -309,6 +309,45 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.handle_external_dropped_files(&dropped_external);
     }
 
+    // Strict top-down z-order Escape consumption before lower panes (Find Bar / Editor / Terminal)
+    // render so pressing Esc to close a modal, Quick Open, Go to Line, or Notice Center never
+    // leaks into layers underneath.
+    if ui.is_dialog_open("ai_global_write_approval_modal") {
+        if ui.take_key(Key::Escape) {
+            ui.close_dialog("ai_global_write_approval_modal");
+            app.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::Deny);
+        }
+    } else if ui.is_dialog_open("workspace_trust_modal") {
+        if ui.take_key(Key::Escape) {
+            ui.close_dialog("workspace_trust_modal");
+        }
+    } else if ui.is_dialog_open("rename_tab_modal") {
+        if ui.take_key(Key::Escape) {
+            ui.close_dialog("rename_tab_modal");
+            app.rename_tab_id = None;
+            app.rename_tab_input.clear();
+        }
+    } else if ui.is_dialog_open("delete_tree_entry") {
+        if ui.take_key(Key::Escape) {
+            ui.close_dialog("delete_tree_entry");
+            app.pending_delete_paths.clear();
+        }
+    } else if ui.is_dialog_open("reset_settings_section_confirm") {
+        if ui.take_key(Key::Escape) {
+            ui.close_dialog("reset_settings_section_confirm");
+        }
+    } else if app.quick_open.open {
+        if ui.take_key(Key::Escape) {
+            app.close_quick_open();
+        }
+    } else if app.goto_line.open {
+        if ui.take_key(Key::Escape) {
+            app.cancel_goto_line();
+        }
+    } else if app.notices.panel_open && ui.take_key(Key::Escape) {
+        app.notices.panel_open = false;
+    }
+
     let base_theme = ui.theme();
     let is_dark = base_theme.is_dark();
     let outer_bg = shell_bg(is_dark);
@@ -554,9 +593,10 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         || ui.is_dialog_open("workspace_trust_modal")
         || app.ai.pending_write_approval.is_some()
         || ui.is_dialog_open("ai_global_write_approval_modal")
-        || app.rename_tab_id.is_some()
+        || ui.is_dialog_open("rename_tab_modal")
+        || ui.is_dialog_open("delete_tree_entry")
+        || ui.is_dialog_open("reset_settings_section_confirm")
         || app.sidebar_modal.is_some()
-        || !app.pending_delete_paths.is_empty()
         || app.sidebar_drag.is_some()
         || app.bottom_terminal_drag.is_some()
         || app.ai_panel_drag.is_some();
@@ -776,7 +816,7 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
         let mut pane_drop = ui.drop_target::<sidebar::DraggedTreePaths>(&pane_resp);
         if let Some(sidebar::DraggedTreePaths(paths)) = pane_drop.drop() {
             for path in paths {
-                if path.is_file() {
+                if !sidebar::is_dir_in_cached_trees(app, &path) {
                     dropped_to_open.push(path);
                 }
             }
@@ -1106,6 +1146,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
     let sidebar_visible = app.sidebar_visible;
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
     let mut action: Option<TabBarAction> = None;
+    let mut menu_open = false;
 
     ui.row()
         .w_fill()
@@ -1239,19 +1280,36 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                             chrome_icon(is_dark)
                                         };
                                         label_theme.muted = t.background.alpha(0.0);
-                                        let tab_resp = ui.with_theme(label_theme, |ui| {
-                                            ui.button(label_text.as_str())
-                                                .icon(tab_icon)
-                                                .ghost()
-                                                .response()
-                                        });
+                                        let display_label = truncate_tab_label(&label_text, 146.0);
+                                        let tab_resp = ui
+                                            .row()
+                                            .max_w(180)
+                                            .min_w(0)
+                                            .overflow_hidden()
+                                            .items_center()
+                                            .children(|ui| {
+                                                ui.with_theme(label_theme, |ui| {
+                                                    let mut btn = ui
+                                                        .button(display_label.as_ref())
+                                                        .icon(tab_icon)
+                                                        .ghost()
+                                                        .aria_label(label_text.as_str());
+                                                    if display_label.as_ref() != label_text.as_str() {
+                                                        btn = btn.tooltip(label_text.as_str());
+                                                    }
+                                                    btn.response()
+                                                })
+                                            });
                                         label_hovered = tab_resp.hovered();
-                                        if tab_resp.double_clicked() {
+                                        if tab_resp.middle_clicked() && !is_pinned {
+                                            action = Some(TabBarAction::Close(tab_id));
+                                        } else if tab_resp.double_clicked() {
                                             action = Some(TabBarAction::PromptRename(tab_id));
                                         } else if tab_resp.clicked() {
                                             action = Some(TabBarAction::Activate(tab_id));
                                         }
                                         ui.context_menu(&tab_resp).children(|ui| {
+                                            menu_open = true;
                                             if ui
                                                 .menu_item("重命名标签页")
                                                 .icon(IconName::Edit)
@@ -1385,6 +1443,9 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                 ui.local_mut(("tab_pill_hover", tab_id), || false, |h| {
                                     *h = pill_resp.hovered() || label_hovered || trail_hovered;
                                 });
+                                if pill_resp.middle_clicked() && !is_pinned && action.is_none() {
+                                    action = Some(TabBarAction::Close(tab_id));
+                                }
                                 // Reveal the active tab whenever the active tab changes.
                                 if is_active {
                                     let revealed =
@@ -1421,6 +1482,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                     .tooltip("新建标签页")
                     .response();
                 ui.dropdown_menu(&add_btn).children(|ui| {
+                    menu_open = true;
                     if ui
                         .menu_item("打开目录...")
                         .icon(IconName::FolderOpen)
@@ -1469,6 +1531,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                         .tooltip("全部标签页")
                         .response();
                     ui.dropdown_menu(&list_btn).children(|ui| {
+                        menu_open = true;
                         for tab in &app.tabs {
                             let tab_id = tab.id;
                             let marker = if active_id == Some(tab_id) {
@@ -1552,6 +1615,10 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
             show_window_controls(ui);
         });
 
+    if menu_open {
+        app.preview_webview_obscured = true;
+    }
+
     if let Some(act) = action {
         match act {
             TabBarAction::Activate(id) => app.activate_tab(id),
@@ -1634,6 +1701,37 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                 app.rename_tab_input.clear();
                 ui.close_dialog("rename_tab_modal");
             }
+        } else if !ui.is_dialog_open("rename_tab_modal") {
+            app.rename_tab_id = None;
+            app.rename_tab_input.clear();
+        }
+    }
+}
+
+fn truncate_tab_label(label: &str, max_px: f32) -> std::borrow::Cow<'_, str> {
+    let mut width = 0.0_f32;
+    let mut cut_byte: Option<usize> = None;
+    for (byte_idx, ch) in label.char_indices() {
+        let cw = if ch.is_ascii() { 7.0 } else { 12.5 };
+        if width + cw > max_px {
+            cut_byte = Some(byte_idx);
+            break;
+        }
+        width += cw;
+    }
+    match cut_byte {
+        None => std::borrow::Cow::Borrowed(label),
+        Some(idx) => {
+            let mut prefix = &label[..idx];
+            if let Some((last_idx, _)) = prefix.char_indices().next_back()
+                && width > max_px - 8.0
+            {
+                prefix = &prefix[..last_idx];
+            }
+            let mut out = String::with_capacity(prefix.len() + 3);
+            out.push_str(prefix.trim_end());
+            out.push('…');
+            std::borrow::Cow::Owned(out)
         }
     }
 }
@@ -1781,7 +1879,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             }
                         });
                         ui.spacer();
-                        ui.text("双击侧栏文件").text_size(11.5).muted();
+                        ui.text("单击侧栏文件").text_size(11.5).muted();
                     });
                 }
 
@@ -2057,6 +2155,7 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
     let tab_active_fill = active_tab_bg(is_dark);
     let active_idx = app.active_bottom_terminal;
     let mut header_act: Option<BottomTermAction> = None;
+    let mut term_menu_open = false;
     let mut term_ev = terminal::TerminalPaneEvents::default();
 
     // Pre-collect tab header metadata to keep borrows clean.
@@ -2092,6 +2191,7 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                     let (_, strip_resp) = ui
                         .scroll()
                         .w_fill()
+                        .min_w(0)
                         .h(30)
                         .flex_row()
                         .scrollbar(Scrollbar::Never)
@@ -2292,6 +2392,7 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                                     .tooltip("全部终端标签")
                                     .response();
                                 ui.dropdown_menu(&list_btn).children(|ui| {
+                                    term_menu_open = true;
                                     for (idx, (_, label, _)) in term_tabs.iter().enumerate() {
                                         let marker = if idx == active_idx { "● " } else { "" };
                                         if ui
@@ -2364,6 +2465,10 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                 });
             }
         });
+
+    if term_menu_open {
+        app.preview_webview_obscured = true;
+    }
 
     if term_ev.focused && app.bottom_terminal_open {
         app.terminal_focused = true;
@@ -2468,6 +2573,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let is_dark = t.is_dark();
     let outer_bg = shell_bg(is_dark);
     let mut action: Option<StatusBarAction> = None;
+    let mut status_menu_open = false;
     let bottom_term_key = cmd_shortcut_label(ui, Cmd::ToggleBottomTerminal);
     let toggle_ai_key = cmd_shortcut_label(ui, Cmd::ToggleAiPanel);
     let open_settings_key = cmd_shortcut_label(ui, Cmd::OpenSettings);
@@ -2571,6 +2677,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     action = Some(StatusBarAction::OpenProxyTab);
                 }
                 ui.context_menu(&proxy_btn).children(|ui| {
+                    status_menu_open = true;
                     ui.with_theme(t, |ui| {
                         let (toggle_label, toggle_icon) = if proxy_running {
                             ("停止代理", IconName::Pause)
@@ -2655,6 +2762,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     action = Some(StatusBarAction::ToggleIntercept);
                 }
                 ui.context_menu(&intercept_btn).children(|ui| {
+                    status_menu_open = true;
                     ui.with_theme(t, |ui| {
                         let toggle_label = if intercept_on {
                             "关闭拦截"
@@ -2723,6 +2831,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     action = Some(StatusBarAction::ExportCa(CaExportFormat::Pem));
                 }
                 ui.context_menu(&ca_btn).children(|ui| {
+                    status_menu_open = true;
                     ui.with_theme(t, |ui| {
                         if ui
                             .menu_item("导出 PEM 证书")
@@ -2758,6 +2867,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     action = Some(StatusBarAction::OpenHistoryTab);
                 }
                 ui.context_menu(&history_btn).children(|ui| {
+                    status_menu_open = true;
                     ui.with_theme(t, |ui| {
                         if ui
                             .menu_item("打开 history.flow")
@@ -2815,6 +2925,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     action = Some(StatusBarAction::ToggleBottomTerminal);
                 }
                 ui.context_menu(&term_btn).children(|ui| {
+                    status_menu_open = true;
                     ui.with_theme(t, |ui| {
                         let toggle_label = if bottom_open {
                             "隐藏终端面板"
@@ -2872,6 +2983,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     action = Some(StatusBarAction::ToggleAiPanel);
                 }
                 ui.context_menu(&ai_btn).children(|ui| {
+                    status_menu_open = true;
                     ui.with_theme(t, |ui| {
                         let toggle_label = if ai_visible {
                             "隐藏 AI 面板"
@@ -2935,6 +3047,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     action = Some(StatusBarAction::OpenSettings(app.settings_section));
                 }
                 ui.context_menu(&settings_btn).children(|ui| {
+                    status_menu_open = true;
                     ui.with_theme(t, |ui| {
                         if ui
                             .menu_item("AI 助手设置")
@@ -3050,6 +3163,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     action = Some(StatusBarAction::ToggleNoticePanel);
                 }
                 ui.context_menu(&notice_btn).children(|ui| {
+                    status_menu_open = true;
                     ui.with_theme(t, |ui| {
                         let toggle_label = if notice_panel_open {
                             "关闭通知中心"
@@ -3088,6 +3202,10 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 });
             });
         });
+
+    if status_menu_open {
+        app.preview_webview_obscured = true;
+    }
 
     if let Some(act) = action {
         match act {

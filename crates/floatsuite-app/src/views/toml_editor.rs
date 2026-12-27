@@ -51,6 +51,23 @@ struct CachedTomlSlot {
 struct ScalarDraftState {
     last_canonical: String,
     text: String,
+    error: Option<String>,
+}
+
+fn format_numeric_range(min_bound: Option<f64>, max_bound: Option<f64>, as_int: bool) -> Option<String> {
+    let fmt = |v: f64| {
+        if as_int {
+            (v.round() as i64).to_string()
+        } else {
+            v.to_string()
+        }
+    };
+    match (min_bound, max_bound) {
+        (Some(lo), Some(hi)) => Some(format!("{} ~ {}", fmt(lo), fmt(hi))),
+        (Some(lo), None) => Some(format!("≥ {}", fmt(lo))),
+        (None, Some(hi)) => Some(format!("≤ {}", fmt(hi))),
+        (None, None) => None,
+    }
 }
 
 enum TomlMutation {
@@ -383,10 +400,10 @@ pub fn show_toml_editor_with_host(
                 if file.dirty
                     && !meta.auto_save
                     && ui
-                        .button("撤销")
+                        .button("放弃修改")
                         .small()
                         .ghost()
-                        .aria_label(format_args!("撤销 {title} 修改"))
+                        .aria_label(format_args!("放弃 {title} 修改"))
                         .clicked()
                 {
                     outcome.revert_clicked = true;
@@ -753,27 +770,33 @@ pub(crate) fn show_toml_visual_canvas_cached(
                     ui.column().w_fill().gap(8).children(|ui| {
                         ui.text("添加配置项").text_size(12.0).muted();
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text_input(&mut file.toml_add_key)
+                            let key_resp = ui
+                                .text_input(&mut file.toml_add_key)
                                 .placeholder("键名 (例如 timeout)")
                                 .mono()
                                 .small()
                                 .w(180)
-                                .aria_label("新增 TOML 键名");
-                            ui.text_input(&mut file.toml_add_val)
+                                .aria_label("新增 TOML 键名")
+                                .response();
+                            let val_resp = ui
+                                .text_input(&mut file.toml_add_val)
                                 .placeholder("值 (自动识别 true/false/数字/字符串)")
                                 .mono()
                                 .small()
                                 .w_fill()
-                                .aria_label("新增 TOML 值");
+                                .aria_label("新增 TOML 值")
+                                .response();
                             let can_add = !file.toml_add_key.trim().is_empty();
-                            if ui
+                            let btn_clicked = ui
                                 .button("添加")
                                 .icon(IconName::Plus)
                                 .small()
                                 .outline()
                                 .disabled(!can_add)
                                 .aria_label("添加 TOML 配置项")
-                                .clicked()
+                                .clicked();
+                            if can_add
+                                && (btn_clicked || key_resp.submitted() || val_resp.submitted())
                             {
                                 let k = file.toml_add_key.trim().to_owned();
                                 let v = parse_scalar_guess(file.toml_add_val.trim());
@@ -2068,34 +2091,25 @@ fn show_generic_field(
             Value::Integer(n) => {
                 let canonical = n.to_string();
                 let draft_key = ("toml_int_draft", hash_key(&full_id));
-                let mut cur = ui.local_mut(draft_key, ScalarDraftState::default, |d| {
+                let (mut cur, prev_err) = ui.local_mut(draft_key, ScalarDraftState::default, |d| {
                     if d.last_canonical != canonical {
                         d.last_canonical = canonical.clone();
                         d.text = canonical.clone();
+                        d.error = None;
                     }
-                    d.text.clone()
+                    (d.text.clone(), d.error.clone())
                 });
-                let mut sync_draft: Option<(String, String)> = None;
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .justify_between()
-                    .gap(12)
-                    .children(|ui| {
-                        if stacked {
-                            show_field_label_block(full_id, key, meta, field_meta, ui);
-                        } else {
-                            ui.row().w(180).overflow_hidden().children(|ui| {
-                                ui.text(key).mono().text_sm().truncate();
-                            });
-                        }
-                        ui.row().gap(6).items_center().children(|ui| {
+                let range_hint = format_numeric_range(min_bound, max_bound, true);
+                let mut sync_draft: Option<(String, String, Option<String>)> = None;
+                let mut render_int_ctrl =
+                    |ui: &mut Ui<'_>, sync_draft: &mut Option<(String, String, Option<String>)>| {
+                        ui.row().w_fill().min_w(0).gap(6).items_center().children(|ui| {
                             let mut inp = ui
                                 .text_input(&mut cur)
                                 .mono()
                                 .small()
-                                .w(160)
                                 .aria_label(format_args!("TOML {full_id}"));
+                            inp = if stacked { inp.w_fill() } else { inp.w(160) };
                             if let Some(ph) = placeholder {
                                 inp = inp.placeholder(ph);
                             }
@@ -2117,16 +2131,26 @@ fn show_generic_field(
                                             });
                                             field_changed = true;
                                         }
-                                        sync_draft = Some((parsed.to_string(), cur.clone()));
+                                        *sync_draft = Some((parsed.to_string(), cur.clone(), None));
                                     } else {
-                                        sync_draft = Some((canonical.clone(), cur.clone()));
+                                        let err = range_hint
+                                            .as_deref()
+                                            .map(|r| format!("超出允许范围（{r}）"))
+                                            .unwrap_or_else(|| "数值超出允许范围".to_owned());
+                                        *sync_draft = Some((canonical.clone(), cur.clone(), Some(err)));
                                     }
                                 } else {
-                                    sync_draft = Some((canonical.clone(), cur.clone()));
+                                    let err = if trimmed.is_empty() || trimmed == "-" {
+                                        "请输入有效整数".to_owned()
+                                    } else {
+                                        "格式错误：请输入整数".to_owned()
+                                    };
+                                    *sync_draft = Some((canonical.clone(), cur.clone(), Some(err)));
                                 }
                             }
                             if (resp.submitted() || resp.lost_focus()) && !readonly {
-                                if let Ok(mut parsed) = cur.trim().parse::<i64>() {
+                                if let Ok(raw_parsed) = cur.trim().parse::<i64>() {
+                                    let mut parsed = raw_parsed;
                                     if let Some(min_v) = min_bound {
                                         parsed = parsed.max(min_v.ceil() as i64);
                                     }
@@ -2142,13 +2166,22 @@ fn show_generic_field(
                                         field_changed = true;
                                     }
                                     let norm = parsed.to_string();
-                                    sync_draft = Some((norm.clone(), norm));
+                                    let clamp_err = (parsed != raw_parsed).then(|| {
+                                        range_hint
+                                            .as_deref()
+                                            .map(|r| format!("已自动限制到范围 {r}"))
+                                            .unwrap_or_else(|| format!("已自动调整为 {norm}"))
+                                    });
+                                    *sync_draft = Some((norm.clone(), norm, clamp_err));
                                     if field_changed || file_was_dirty {
                                         out.immediate_commit = true;
                                     }
                                 } else {
-                                    // Invalid intermediate draft on blur/submit: restore canonical
-                                    sync_draft = Some((canonical.clone(), canonical.clone()));
+                                    *sync_draft = Some((
+                                        canonical.clone(),
+                                        canonical.clone(),
+                                        Some(format!("输入无效，已恢复为 {canonical}")),
+                                    ));
                                 }
                             }
                             if let Some(u) = unit {
@@ -2170,45 +2203,65 @@ fn show_generic_field(
                                 out.delete = true;
                             }
                         });
-                    });
-                if let Some((canon, text)) = sync_draft {
+                    };
+                ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                    if stacked {
+                        show_field_label_block(full_id, key, meta, field_meta, ui);
+                        render_int_ctrl(ui, &mut sync_draft);
+                    } else {
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(12)
+                            .children(|ui| {
+                                ui.row().w(180).overflow_hidden().children(|ui| {
+                                    ui.text(key).mono().text_sm().truncate();
+                                });
+                                render_int_ctrl(ui, &mut sync_draft);
+                            });
+                    }
+                    let danger = ui.theme().danger;
+                    let shown_err = sync_draft
+                        .as_ref()
+                        .and_then(|(_, _, e)| e.as_deref())
+                        .or(prev_err.as_deref());
+                    if let Some(err) = shown_err {
+                        ui.text(err).text_size(11.0).text_color(danger);
+                    } else if let Some(rh) = range_hint.as_deref() {
+                        ui.text(format_args!("范围: {rh}")).text_size(10.5).muted();
+                    }
+                });
+                if let Some((canon, text, err)) = sync_draft {
                     ui.local_mut(draft_key, ScalarDraftState::default, |d| {
                         d.last_canonical = canon;
                         d.text = text;
+                        d.error = err;
                     });
                 }
             }
             Value::Float(f) => {
                 let canonical = f.to_string();
                 let draft_key = ("toml_flt_draft", hash_key(&full_id));
-                let mut cur = ui.local_mut(draft_key, ScalarDraftState::default, |d| {
+                let (mut cur, prev_err) = ui.local_mut(draft_key, ScalarDraftState::default, |d| {
                     if d.last_canonical != canonical {
                         d.last_canonical = canonical.clone();
                         d.text = canonical.clone();
+                        d.error = None;
                     }
-                    d.text.clone()
+                    (d.text.clone(), d.error.clone())
                 });
-                let mut sync_draft: Option<(String, String)> = None;
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .justify_between()
-                    .gap(12)
-                    .children(|ui| {
-                        if stacked {
-                            show_field_label_block(full_id, key, meta, field_meta, ui);
-                        } else {
-                            ui.row().w(180).overflow_hidden().children(|ui| {
-                                ui.text(key).mono().text_sm().truncate();
-                            });
-                        }
-                        ui.row().gap(6).items_center().children(|ui| {
+                let range_hint = format_numeric_range(min_bound, max_bound, false);
+                let mut sync_draft: Option<(String, String, Option<String>)> = None;
+                let mut render_flt_ctrl =
+                    |ui: &mut Ui<'_>, sync_draft: &mut Option<(String, String, Option<String>)>| {
+                        ui.row().w_fill().min_w(0).gap(6).items_center().children(|ui| {
                             let mut inp = ui
                                 .text_input(&mut cur)
                                 .mono()
                                 .small()
-                                .w(160)
                                 .aria_label(format_args!("TOML {full_id}"));
+                            inp = if stacked { inp.w_fill() } else { inp.w(160) };
                             if let Some(ph) = placeholder {
                                 inp = inp.placeholder(ph);
                             }
@@ -2234,18 +2287,29 @@ fn show_generic_field(
                                             });
                                             field_changed = true;
                                         }
-                                        sync_draft = Some((parsed.to_string(), cur.clone()));
+                                        *sync_draft = Some((parsed.to_string(), cur.clone(), None));
                                     } else {
-                                        sync_draft = Some((canonical.clone(), cur.clone()));
+                                        let err = range_hint
+                                            .as_deref()
+                                            .map(|r| format!("超出允许范围（{r}）"))
+                                            .unwrap_or_else(|| "数值超出允许范围".to_owned());
+                                        *sync_draft = Some((canonical.clone(), cur.clone(), Some(err)));
                                     }
+                                } else if trailing_dot {
+                                    *sync_draft = Some((canonical.clone(), cur.clone(), None));
                                 } else {
-                                    sync_draft = Some((canonical.clone(), cur.clone()));
+                                    *sync_draft = Some((
+                                        canonical.clone(),
+                                        cur.clone(),
+                                        Some("格式错误：请输入有效数字".to_owned()),
+                                    ));
                                 }
                             }
                             if (resp.submitted() || resp.lost_focus()) && !readonly {
-                                if let Ok(mut parsed) = cur.trim().parse::<f64>()
-                                    && parsed.is_finite()
+                                if let Ok(raw_parsed) = cur.trim().parse::<f64>()
+                                    && raw_parsed.is_finite()
                                 {
+                                    let mut parsed = raw_parsed;
                                     if let Some(min_v) = min_bound {
                                         parsed = parsed.max(min_v);
                                     }
@@ -2261,12 +2325,23 @@ fn show_generic_field(
                                         field_changed = true;
                                     }
                                     let norm = parsed.to_string();
-                                    sync_draft = Some((norm.clone(), norm));
+                                    let clamp_err = ((parsed - raw_parsed).abs() > f64::EPSILON)
+                                        .then(|| {
+                                            range_hint
+                                                .as_deref()
+                                                .map(|r| format!("已自动限制到范围 {r}"))
+                                                .unwrap_or_else(|| format!("已自动调整为 {norm}"))
+                                        });
+                                    *sync_draft = Some((norm.clone(), norm, clamp_err));
                                     if field_changed || file_was_dirty {
                                         out.immediate_commit = true;
                                     }
                                 } else {
-                                    sync_draft = Some((canonical.clone(), canonical.clone()));
+                                    *sync_draft = Some((
+                                        canonical.clone(),
+                                        canonical.clone(),
+                                        Some(format!("输入无效，已恢复为 {canonical}")),
+                                    ));
                                 }
                             }
                             if let Some(u) = unit {
@@ -2288,11 +2363,40 @@ fn show_generic_field(
                                 out.delete = true;
                             }
                         });
-                    });
-                if let Some((canon, text)) = sync_draft {
+                    };
+                ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                    if stacked {
+                        show_field_label_block(full_id, key, meta, field_meta, ui);
+                        render_flt_ctrl(ui, &mut sync_draft);
+                    } else {
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(12)
+                            .children(|ui| {
+                                ui.row().w(180).overflow_hidden().children(|ui| {
+                                    ui.text(key).mono().text_sm().truncate();
+                                });
+                                render_flt_ctrl(ui, &mut sync_draft);
+                            });
+                    }
+                    let danger = ui.theme().danger;
+                    let shown_err = sync_draft
+                        .as_ref()
+                        .and_then(|(_, _, e)| e.as_deref())
+                        .or(prev_err.as_deref());
+                    if let Some(err) = shown_err {
+                        ui.text(err).text_size(11.0).text_color(danger);
+                    } else if let Some(rh) = range_hint.as_deref() {
+                        ui.text(format_args!("范围: {rh}")).text_size(10.5).muted();
+                    }
+                });
+                if let Some((canon, text, err)) = sync_draft {
                     ui.local_mut(draft_key, ScalarDraftState::default, |d| {
                         d.last_canonical = canon;
                         d.text = text;
+                        d.error = err;
                     });
                 }
             }
@@ -2352,34 +2456,24 @@ fn show_generic_field(
             Value::Datetime(dt) => {
                 let canonical = dt.to_string();
                 let draft_key = ("toml_dt_draft", hash_key(&full_id));
-                let mut cur = ui.local_mut(draft_key, ScalarDraftState::default, |d| {
+                let (mut cur, prev_err) = ui.local_mut(draft_key, ScalarDraftState::default, |d| {
                     if d.last_canonical != canonical {
                         d.last_canonical = canonical.clone();
                         d.text = canonical.clone();
+                        d.error = None;
                     }
-                    d.text.clone()
+                    (d.text.clone(), d.error.clone())
                 });
-                let mut sync_draft: Option<(String, String)> = None;
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .justify_between()
-                    .gap(12)
-                    .children(|ui| {
-                        if stacked {
-                            show_field_label_block(full_id, key, meta, field_meta, ui);
-                        } else {
-                            ui.row().w(180).overflow_hidden().children(|ui| {
-                                ui.text(key).mono().text_sm().truncate();
-                            });
-                        }
-                        ui.row().gap(6).items_center().children(|ui| {
+                let mut sync_draft: Option<(String, String, Option<String>)> = None;
+                let mut render_dt_ctrl =
+                    |ui: &mut Ui<'_>, sync_draft: &mut Option<(String, String, Option<String>)>| {
+                        ui.row().w_fill().min_w(0).gap(6).items_center().children(|ui| {
                             let mut inp = ui
                                 .text_input(&mut cur)
                                 .mono()
                                 .small()
-                                .w(220)
                                 .aria_label(format_args!("TOML {full_id}"));
+                            inp = if stacked { inp.w_fill() } else { inp.w(220) };
                             if let Some(ph) = placeholder {
                                 inp = inp.placeholder(ph);
                             }
@@ -2397,9 +2491,13 @@ fn show_generic_field(
                                         });
                                         field_changed = true;
                                     }
-                                    sync_draft = Some((parsed.to_string(), cur.clone()));
+                                    *sync_draft = Some((parsed.to_string(), cur.clone(), None));
                                 } else {
-                                    sync_draft = Some((canonical.clone(), cur.clone()));
+                                    *sync_draft = Some((
+                                        canonical.clone(),
+                                        cur.clone(),
+                                        Some("日期时间格式无效（例如 2026-01-01T00:00:00Z）".to_owned()),
+                                    ));
                                 }
                             }
                             if (resp.submitted() || resp.lost_focus()) && !readonly {
@@ -2413,12 +2511,16 @@ fn show_generic_field(
                                         field_changed = true;
                                     }
                                     let norm = parsed.to_string();
-                                    sync_draft = Some((norm.clone(), norm));
+                                    *sync_draft = Some((norm.clone(), norm, None));
                                     if field_changed || file_was_dirty {
                                         out.immediate_commit = true;
                                     }
                                 } else {
-                                    sync_draft = Some((canonical.clone(), canonical.clone()));
+                                    *sync_draft = Some((
+                                        canonical.clone(),
+                                        canonical.clone(),
+                                        Some(format!("格式无效，已恢复为 {canonical}")),
+                                    ));
                                 }
                             }
                             if can_reset
@@ -2437,11 +2539,38 @@ fn show_generic_field(
                                 out.delete = true;
                             }
                         });
-                    });
-                if let Some((canon, text)) = sync_draft {
+                    };
+                ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                    if stacked {
+                        show_field_label_block(full_id, key, meta, field_meta, ui);
+                        render_dt_ctrl(ui, &mut sync_draft);
+                    } else {
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(12)
+                            .children(|ui| {
+                                ui.row().w(180).overflow_hidden().children(|ui| {
+                                    ui.text(key).mono().text_sm().truncate();
+                                });
+                                render_dt_ctrl(ui, &mut sync_draft);
+                            });
+                    }
+                    let danger = ui.theme().danger;
+                    let shown_err = sync_draft
+                        .as_ref()
+                        .and_then(|(_, _, e)| e.as_deref())
+                        .or(prev_err.as_deref());
+                    if let Some(err) = shown_err {
+                        ui.text(err).text_size(11.0).text_color(danger);
+                    }
+                });
+                if let Some((canon, text, err)) = sync_draft {
                     ui.local_mut(draft_key, ScalarDraftState::default, |d| {
                         d.last_canonical = canon;
                         d.text = text;
+                        d.error = err;
                     });
                 }
             }
@@ -2487,7 +2616,14 @@ fn show_string_array_editor_with_readonly(
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
                     };
-                    ui.key((field_id, idx), |ui| {
+                    let dup_occ = arr[..idx]
+                        .iter()
+                        .filter(|prev| match prev {
+                            Value::String(s) => s == &label,
+                            other => other.to_string() == label,
+                        })
+                        .count();
+                    ui.key((field_id, label.as_str(), dup_occ), |ui| {
                         ui.row()
                             .pl(8)
                             .pr(if readonly { 8 } else { 4 })

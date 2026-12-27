@@ -383,10 +383,14 @@ export function render() {
         );
     }
 
-    // 2) Markdown inside PluginUiNode must NOT render the dead "保存插件" button
+    // 2) Markdown inside PluginUiNode delegates to `markdown::show_markdown` with live CopyCode wired
+    let copy_out = h.click(Role::Button, "复制代码");
     assert!(
-        h.find(Role::Button, "保存插件").is_none() && h.find(Role::Button, "保存 AI 插件").is_none(),
-        "PluginUiNode::Markdown must not render dead AI-only '保存插件' button"
+        copy_out
+            .clipboard
+            .as_deref()
+            .is_some_and(|s| s.contains("export const manifest")),
+        "PluginUiNode::Markdown CopyCode action must copy fenced code block to clipboard"
     );
 
     // 3) Select with stale value falls back cleanly to first valid option ("选项 Beta") instead of blank
@@ -899,4 +903,186 @@ fn capture_aux_views_screenshots() {
     }
     h.frame();
     save_png(&h, &out_dir.join("sqlite_viewer_light.png"));
+}
+
+#[test]
+fn sqlite_viewer_wide_table_preserves_column_widths_and_empty_search_differs_from_empty_table() {
+    let dir = tempfile::tempdir().expect("temp ws");
+    let db_path = dir.path().join("wide.db");
+    let store = PluginDataStore::open(&db_path).expect("open sqlite db");
+    let big_blob = "x".repeat(4096);
+    for i in 1..=40 {
+        store
+            .append_record(
+                "demo",
+                NewPluginRecord {
+                    kind: "events".to_owned(),
+                    host: "api.example.com".to_owned(),
+                    path: format!("/v1/item/{i}"),
+                    title: format!("Item #{i}"),
+                    data: serde_json::json!({ "id": i, "payload": &big_blob }),
+                    ..NewPluginRecord::default()
+                },
+            )
+            .expect("insert wide record");
+    }
+    drop(store);
+
+    let mut h = Harness::with(
+        Setup::new().size(960, 720),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.open_database_tab(db_path);
+    let db_id = *h.app.databases.keys().next().expect("db id");
+    wait_until(&mut h, 60, |app| {
+        app.databases
+            .get(&db_id)
+            .is_some_and(|db| !db.schema_loading && !db.page_loading && db.page.is_some())
+    });
+    h.app.select_database_table(db_id, "plugin_records".to_owned());
+    wait_until(&mut h, 60, |app| {
+        app.databases.get(&db_id).is_some_and(|db| {
+            !db.page_loading
+                && db
+                    .page
+                    .as_ref()
+                    .is_some_and(|p| p.table == "plugin_records" && !p.rows.is_empty())
+        })
+    });
+    h.frame();
+
+    // Adjacent column headers in wide `plugin_records` table must keep >= 100px spacing (never crushed).
+    let col0_rect = h.get(Role::Label, "id").rect();
+    let col1_rect = h.get(Role::Label, "plugin_id").rect();
+    assert!(
+        col1_rect.x - col0_rect.x >= 100.0,
+        "wide SQLite table columns must keep sensible min width (got delta {})",
+        col1_rect.x - col0_rect.x
+    );
+
+    // Search for a non-matching term -> shows "没有匹配的行" instead of "当前表暂无数据".
+    h.click(Role::TextInput, "SQLite 搜索框");
+    h.type_text("zzz_definitely_no_match");
+    wait_until(&mut h, 60, |app| {
+        app.databases
+            .get(&db_id)
+            .is_some_and(|db| !db.page_loading && db.page.as_ref().is_some_and(|p| p.rows.is_empty()))
+    });
+    h.frame();
+    assert!(
+        h.find(Role::Label, "没有匹配的行").is_some(),
+        "empty SQLite search result must display '没有匹配的行'"
+    );
+    assert!(h.find(Role::Label, "当前表暂无数据").is_none());
+}
+
+#[test]
+fn plugin_page_header_source_button_centered_scroll_and_markdown_table() {
+    let dir = tempfile::tempdir().expect("temp ws");
+    let bundle_dir = dir
+        .path()
+        .join(".floatsuite")
+        .join("plugins")
+        .join("ux-check.plugin");
+    fs::create_dir_all(&bundle_dir).expect("create plugin bundle");
+    fs::write(
+        bundle_dir.join("index.js"),
+        r#"export const manifest = {
+  id: "ux-check",
+  name: "UX Check",
+  version: "1.0.0",
+  description: "Verify centered scroll, source button, and GFM markdown"
+};
+export function render() {
+  return {
+    layout: "centered",
+    title: "UX Check Page",
+    body: [
+      {
+        type: "scroll",
+        children: [
+          { type: "text", text: "VISIBLE_INSIDE_CENTERED_SCROLL" },
+          {
+            type: "markdown",
+            content: "| Endpoint | Method |\n| --- | --- |\n| /api/v1/login | POST |\n\nSee [Docs](https://example.test/docs)"
+          },
+          {
+            type: "code",
+            lang: "json",
+            title: "payload.json",
+            code: "{\"ok\":true,\"items\":[1,2,3]}"
+          }
+        ]
+      }
+    ]
+  };
+}
+"#,
+    )
+    .expect("write plugin index.js");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.open_plugin_bundle_tab(bundle_dir.clone());
+    wait_until(&mut h, 80, |app| {
+        app.plugin_pages
+            .get("ux-check")
+            .is_some_and(|st| st.page.is_some() && !st.loading)
+    });
+    h.frame();
+
+    // 1) Centered Scroll without explicit height must not collapse to 0px -> child text visible!
+    let scroll_text = h.get(Role::Label, "VISIBLE_INSIDE_CENTERED_SCROLL");
+    assert!(
+        scroll_text.rect().h > 5.0,
+        "Centered Scroll without height must keep children visible"
+    );
+
+    // 2) GFM Markdown table inside PluginUiNode::Markdown renders table cells cleanly (not raw pipes).
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name().is_some_and(|n| n.contains("/api/v1/login"))),
+        "PluginUiNode::Markdown must render GFM table cell text"
+    );
+
+    // 3) Compact "源码" button exists on loaded plugin page header and opens index.js!
+    assert!(
+        h.find(Role::Button, "编辑插件源码").is_some(),
+        "loaded plugin page header must expose compact 源码 button"
+    );
+    h.click(Role::Button, "编辑插件源码");
+    h.frame();
+    assert!(
+        h.app
+            .files
+            .values()
+            .any(|f| f.path == bundle_dir.join("index.js")),
+        "clicking 源码 on loaded plugin page must open index.js in editor"
+    );
+}
+
+#[test]
+fn terminal_copy_with_empty_selection_is_noop() {
+    let dir = tempfile::tempdir().expect("temp ws");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.click(Role::Button, "切换底部终端");
+    h.frame();
+    h.click(Role::Document, "终端画布");
+    h.frame();
+
+    if let Some(term) = h.app.active_bottom_terminal_mut() {
+        term.selection = None;
+    }
+    let copy_shortcut = cpui::Shortcut::parse("mod-shift-c").expect("parse mod-shift-c");
+    let out = h.shortcut(copy_shortcut);
+    assert_eq!(
+        out.clipboard, None,
+        "copy shortcut with empty terminal selection must be a no-op and never clobber clipboard"
+    );
 }

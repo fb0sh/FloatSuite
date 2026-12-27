@@ -436,7 +436,7 @@ pub fn show_rendered_response(
                                 .truncate();
                         }
                     });
-                if is_html {
+                if use_native_webview {
                     let mut allow_ext = cfg.allow_external;
                     crate::views::with_toolbar_controls(ui, |ui| {
                         if ui

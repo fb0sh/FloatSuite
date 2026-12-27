@@ -127,8 +127,19 @@ struct PendingBadge {
     path: PathBuf,
     item_name: String,
     row_rect: Rect,
+    row_selected: bool,
+    row_hovered: bool,
     text: String,
     tone: NoticeTone,
+}
+
+/// Estimates badge pill width with wider CJK/non-ASCII glyph weight so Chinese labels never clip.
+pub(crate) fn estimate_badge_pill_width(text: &str) -> f32 {
+    let text_w: f32 = text
+        .chars()
+        .map(|ch| if ch.is_ascii() { 6.4 } else { 11.5 })
+        .sum();
+    (text_w + 10.0).clamp(18.0, 96.0).round()
 }
 
 enum PinnedNodeRef<'a> {
@@ -213,6 +224,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let shadow = card_shadow(is_dark);
     let sb_bg = sidebar_bg(is_dark);
     let mut action: Option<SidebarAction> = None;
+    let mut menu_open = false;
 
     let active_tab_kind = app
         .active_tab_id
@@ -248,6 +260,10 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         }
         SidebarModal::Rename { target } => target.starts_with(global_root),
     });
+    let rename_target_is_dir = match app.sidebar_modal.as_ref() {
+        Some(SidebarModal::Rename { target }) => is_dir_in_cached_trees(app, target),
+        _ => false,
+    };
     let mut inline_submit = false;
     let mut inline_cancel = false;
     let has_clipboard = app.file_clipboard.is_some();
@@ -255,7 +271,12 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     // Floating drag preview pill following cursor while reordering a pinned item.
     if let Some(DraggedPinnedItem(pinned_path)) = ui.drag_payload::<DraggedPinnedItem>().cloned() {
         let label = path_name_cow(&pinned_path).into_owned();
-        let icon = if pinned_path.is_dir() {
+        let is_dir = is_dir_in_cached_trees(app, &pinned_path)
+            || app
+                .tree_pinned
+                .iter()
+                .any(|p| p.path == pinned_path && p.is_dir);
+        let icon = if is_dir {
             if pinned_path == global_root {
                 IconName::Globe
             } else if let Some(kind) = resolve_renderable_dir(
@@ -300,7 +321,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         };
         let icon = if dragged.len() > 1 {
             IconName::Files
-        } else if first.is_dir() {
+        } else if is_dir_in_cached_trees(app, first) {
             if first == global_root {
                 IconName::Globe
             } else if let Some(kind) = resolve_renderable_dir(
@@ -504,6 +525,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 .tooltip(format_args!("{ws_name}"))
                                 .response();
                             ui.dropdown_menu(&proj_btn).children(|ui| {
+                                menu_open = true;
                                 for path in &app.recent_workspaces {
                                     let label = path_name_cow(path);
                                     ui.key(path, |ui| {
@@ -574,6 +596,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     .tooltip("更多工作区操作")
                                     .response();
                                 ui.dropdown_menu(&more_btn).children(|ui| {
+                                    menu_open = true;
                                     if let Some(root) = ws_root {
                                         if ui
                                             .menu_item("在根目录新建文件")
@@ -798,6 +821,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                                 0,
                                                                 &mut action,
                                                                 &mut pending_badges,
+                                                                &mut menu_open,
                                                             );
                                                         }
                                                     });
@@ -821,6 +845,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                         0,
                                                         &mut action,
                                                         &mut pending_badges,
+                                                        &mut menu_open,
                                                     );
                                                 }
                                             });
@@ -861,6 +886,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     {
                                         render_inline_entry_input(
                                             modal,
+                                            rename_target_is_dir,
                                             &mut app.sidebar_modal_input,
                                             app.sidebar_modal_error.as_deref(),
                                             &mut app.sidebar_inline_focus_pending,
@@ -886,6 +912,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                     0,
                                                     &mut action,
                                                     &mut pending_badges,
+                                                    &mut menu_open,
                                                 );
                                             });
                                     });
@@ -898,6 +925,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             {
                                 render_inline_entry_input(
                                     modal,
+                                    rename_target_is_dir,
                                     &mut app.sidebar_modal_input,
                                     app.sidebar_modal_error.as_deref(),
                                     &mut app.sidebar_inline_focus_pending,
@@ -925,6 +953,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                 0,
                                                 &mut action,
                                                 &mut pending_badges,
+                                                &mut menu_open,
                                             );
                                         });
                                 });
@@ -947,6 +976,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                 0,
                                                 &mut action,
                                                 &mut pending_badges,
+                                                &mut menu_open,
                                             );
                                         });
                                 });
@@ -978,6 +1008,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         });
                                     }
                                     ui.context_menu(&empty_resp).children(|ui| {
+                                        menu_open = true;
                                         if ui
                                             .menu_item("新建文件")
                                             .icon(IconName::FilePlus)
@@ -1045,6 +1076,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     ui.column().w_fill().px(6).pt(4).pb(2).children(|ui| {
                                         render_inline_entry_input(
                                             modal,
+                                            rename_target_is_dir,
                                             &mut app.sidebar_modal_input,
                                             app.sidebar_modal_error.as_deref(),
                                             &mut app.sidebar_inline_focus_pending,
@@ -1079,6 +1111,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                             0,
                                                             &mut action,
                                                             &mut pending_badges,
+                                                            &mut menu_open,
                                                         );
                                                     });
                                             });
@@ -1101,6 +1134,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                         0,
                                                         &mut action,
                                                         &mut pending_badges,
+                                                        &mut menu_open,
                                                     );
                                                 });
                                         });
@@ -1274,6 +1308,10 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     }
 
     // Destructive Delete confirmation dialog
+    if menu_open {
+        app.preview_webview_obscured = true;
+    }
+
     show_sidebar_dialogs(app, ui, &mut action);
 
     if let Some(act) = action {
@@ -1469,6 +1507,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
 #[allow(clippy::too_many_arguments)]
 fn render_inline_entry_input(
     modal: &SidebarModal,
+    rename_target_is_dir: bool,
     modal_input: &mut String,
     modal_error: Option<&str>,
     focus_pending: &mut bool,
@@ -1503,7 +1542,7 @@ fn render_inline_entry_input(
             (IconName::Folder, "目录名称，可用 / 创建子目录", prefix)
         }
         SidebarModal::Rename { target } => {
-            let icon = if target.is_dir() {
+            let icon = if rename_target_is_dir {
                 IconName::Folder
             } else {
                 icon_for_file(target, history_db)
@@ -1536,6 +1575,7 @@ fn render_inline_entry_input(
                     .response();
                 if *focus_pending {
                     ui.focus(&input);
+                    ui.scroll_into_view(&input);
                     *focus_pending = false;
                 }
                 if input.submitted() {
@@ -1649,6 +1689,8 @@ fn show_sidebar_dialogs(
         .confirmed();
     if confirmed_delete {
         *action = Some(SidebarAction::ConfirmDelete);
+    } else if !app.pending_delete_paths.is_empty() && !ui.is_dialog_open("delete_tree_entry") {
+        app.pending_delete_paths.clear();
     }
 }
 
@@ -1697,7 +1739,7 @@ fn is_symlink_in_cached_trees(app: &FloatSuiteApp, target: &Path) -> bool {
         .is_some_and(|n| n.is_symlink)
 }
 
-fn is_dir_in_cached_trees(app: &FloatSuiteApp, target: &Path) -> bool {
+pub(crate) fn is_dir_in_cached_trees(app: &FloatSuiteApp, target: &Path) -> bool {
     find_node_in_tree(&app.floatsuite_tree, target)
         .or_else(|| find_node_in_tree(&app.global_tree, target))
         .or_else(|| find_node_in_tree(&app.file_tree, target))
@@ -1935,11 +1977,13 @@ fn collect_sidebar_badges<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_pending_badge(
     pending_badges: &mut Vec<PendingBadge>,
     resp: &cpui::Response,
     path: &Path,
     item_name: &str,
+    row_selected: bool,
     badge_text: BadgeText<'_>,
     tone: NoticeTone,
     section: BadgeSection,
@@ -1953,6 +1997,8 @@ fn collect_pending_badge(
         path: path.to_path_buf(),
         item_name: item_name.to_owned(),
         row_rect,
+        row_selected,
+        row_hovered: resp.hovered(),
         text: badge_text.to_owned_string(),
         tone,
     });
@@ -2010,13 +2056,22 @@ fn render_trailing_badge_in_card(
         ),
     };
     let pill_h = 17.0_f32;
-    let pill_w = (badge.text.chars().count() as f32 * 6.4 + 10.0)
-        .clamp(18.0, 66.0)
-        .round();
-    let win_x = (rect.x + rect.w - pill_w - 6.0).max(rect.x + 24.0);
-    let win_y = (rect.y + (rect.h - pill_h) * 0.5).round();
+    let pill_w = estimate_badge_pill_width(&badge.text);
+    let fade_w = 10.0_f32;
+    let right_pad = 6.0_f32;
+    let shield_w = fade_w + pill_w + right_pad;
+    let shield_h = (rect.h - 2.0).max(pill_h).round();
+    let win_x = (rect.x + rect.w - shield_w).max(rect.x + 24.0);
+    let win_y = (rect.y + (rect.h - shield_h) * 0.5).round();
     let local_x = (win_x - card_origin.x) / scale;
     let local_y = (win_y - card_origin.y) / scale;
+    let row_bg = if badge.row_selected {
+        sidebar_bg(is_dark).mix(t.accent, 0.12)
+    } else if badge.row_hovered {
+        t.muted
+    } else {
+        sidebar_bg(is_dark)
+    };
     let PendingBadge {
         section,
         path,
@@ -2031,15 +2086,30 @@ fn render_trailing_badge_in_card(
             .top(local_y)
             .children(|ui| {
                 let aria_text = text.as_str();
-                ui.canvas(pill_w, pill_h)
+                ui.canvas(shield_w, shield_h)
                     .pointer_events_none()
                     .aria_label(format_args!("角标 {item_name}: {aria_text}"))
                     .paint(move |p| {
+                        // Reserve a clean right-edge inset behind the badge so long filenames
+                        // fade cleanly into the badge slot and never collide visually.
+                        let step = fade_w / 4.0;
+                        for s in 0..4 {
+                            let alpha = (s + 1) as f32 * 0.25;
+                            p.rect(
+                                Rect::new(s as f32 * step, 0.0, step + 0.5, shield_h),
+                                row_bg.alpha(alpha),
+                            );
+                        }
+                        p.rect(
+                            Rect::new(fade_w, 0.0, pill_w + right_pad, shield_h),
+                            row_bg,
+                        );
+                        let py = ((shield_h - pill_h) * 0.5).round();
                         let font = Font::ui(10.5).bold();
                         let tw = p.measure(font, &text);
-                        p.rounded(Rect::new(0.0, 0.0, pill_w, pill_h), pill_h * 0.5, bg);
-                        let tx = ((pill_w - tw) * 0.5).max(3.0);
-                        p.text(font, (tx, 2.0), &text, fg);
+                        p.rounded(Rect::new(fade_w, py, pill_w, pill_h), pill_h * 0.5, bg);
+                        let tx = fade_w + ((pill_w - tw) * 0.5).max(3.0);
+                        p.text(font, (tx, py + 2.0), &text, fg);
                     });
             });
     });
@@ -2095,12 +2165,14 @@ fn render_tree_nodes(
     depth: usize,
     action: &mut Option<SidebarAction>,
     pending_badges: &mut Vec<PendingBadge>,
+    menu_open: &mut bool,
 ) {
     for node in nodes {
-        render_tree_node(tree, node, ctx, depth, action, pending_badges);
+        render_tree_node(tree, node, ctx, depth, action, pending_badges, menu_open);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tree_node(
     tree: &mut cpui::TreeUi<'_, '_, PathBuf>,
     node: &FileTreeNode,
@@ -2108,10 +2180,14 @@ fn render_tree_node(
     depth: usize,
     action: &mut Option<SidebarAction>,
     pending_badges: &mut Vec<PendingBadge>,
+    menu_open: &mut bool,
 ) {
     let is_top_pinned = ctx.in_pinned_section && depth == 0;
     let path = node.path.as_path();
     let protected = ctx.is_protected(path);
+    let is_row_selected = ctx
+        .selected_paths
+        .is_some_and(|sel| sel.contains(path));
     if node.is_dir {
         let dir_path = path;
         let renderable_kind = ctx.renderable_kind(dir_path);
@@ -2139,6 +2215,7 @@ fn render_tree_node(
                     depth + 1,
                     action,
                     pending_badges,
+                    menu_open,
                 );
             });
         let ui = tree.ui();
@@ -2217,6 +2294,7 @@ fn render_tree_node(
                 &resp,
                 dir_path,
                 &node.name,
+                is_row_selected,
                 badge_text,
                 tone,
                 ctx.badge_section,
@@ -2231,6 +2309,7 @@ fn render_tree_node(
             is_top_pinned,
             ctx,
             action,
+            menu_open,
         );
     } else {
         let icon = icon_for_file(path, ctx.history_db);
@@ -2260,12 +2339,22 @@ fn render_tree_node(
                 &resp,
                 path,
                 &node.name,
+                is_row_selected,
                 badge_text,
                 tone,
                 ctx.badge_section,
             );
         }
-        render_file_context_menu(ui, &resp, path, protected, is_top_pinned, ctx, action);
+        render_file_context_menu(
+            ui,
+            &resp,
+            path,
+            protected,
+            is_top_pinned,
+            ctx,
+            action,
+            menu_open,
+        );
     }
 }
 
@@ -2279,11 +2368,13 @@ fn render_dir_context_menu(
     is_top_pinned: bool,
     ctx: &TreeRenderCtx<'_>,
     action: &mut Option<SidebarAction>,
+    menu_open: &mut bool,
 ) {
     let dir_path = node.path.as_path();
     let is_symlink = node.is_symlink;
 
     ui.context_menu(resp).children(|ui| {
+        *menu_open = true;
         let dir_buf = dir_path.to_path_buf();
         let batch = ctx.mutable_batch_for(dir_path);
         let multi_count = batch.len();
@@ -2505,6 +2596,7 @@ fn render_dir_context_menu(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_file_context_menu(
     ui: &mut Ui<'_>,
     resp: &cpui::Response,
@@ -2513,8 +2605,10 @@ fn render_file_context_menu(
     is_top_pinned: bool,
     ctx: &TreeRenderCtx<'_>,
     action: &mut Option<SidebarAction>,
+    menu_open: &mut bool,
 ) {
     ui.context_menu(resp).children(|ui| {
+        *menu_open = true;
         let file_buf = file_path.to_path_buf();
         let batch = ctx.mutable_batch_for(file_path);
         let multi_count = batch.len();

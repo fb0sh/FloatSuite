@@ -440,12 +440,12 @@ default = []
         );
     }
 
-    // 5) Clicking "撤销" on a generic workspace `.toml` must revert to `saved_content` and clear `dirty`!
-    h.click(Role::Button, "撤销 custom.toml 修改");
+    // 5) Clicking "放弃修改" on a generic workspace `.toml` must revert to `saved_content` and clear `dirty`!
+    h.click(Role::Button, "放弃 custom.toml 修改");
     h.frame();
     {
         let f = h.app.files.get(&fid).unwrap();
-        assert!(!f.dirty, "clicking 撤销 must clear dirty on generic .toml");
+        assert!(!f.dirty, "clicking 放弃修改 must clear dirty on generic .toml");
         assert_eq!(f.content, initial);
     }
 }
@@ -665,4 +665,143 @@ fn bench_editor_1mb_and_markdown_5k_lines() {
     );
 
     let _ = PathBuf::new();
+}
+
+#[test]
+fn toml_editor_inline_range_error_add_key_submit_and_settings_complete_shortcuts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("bounded.toml");
+    fs::write(
+        &cfg_path,
+        r#"limit = 50
+
+[meta]
+title = "Bounded"
+allow_add = true
+auto_save = false
+
+[layout.fields.limit]
+label = "并发上限"
+min = 10
+max = 100
+"#,
+    )
+    .expect("write bounded.toml");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.open_path(cfg_path);
+    h.frame();
+    let fid = *h.app.files.keys().next().expect("file id");
+
+    // 1) Typing an out-of-range integer shows an inline range error hint instead of failing silently.
+    h.click(Role::TextInput, "TOML limit");
+    h.key(Key::Backspace);
+    h.key(Key::Backspace);
+    h.type_text("999");
+    h.frame();
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .any(|el| el.name().is_some_and(|n| n.contains("超出允许范围"))),
+        "out-of-range TOML integer must show inline range error hint"
+    );
+    h.key(Key::Enter);
+    h.frame();
+    {
+        let f = h.app.files.get(&fid).unwrap();
+        let parsed: toml::Table = toml::from_str(&f.content).expect("valid toml");
+        assert_eq!(parsed.get("limit").and_then(toml::Value::as_integer), Some(100));
+    }
+
+    // 2) Pressing Enter inside Add Key bar submits and inserts the new key.
+    h.click(Role::TextInput, "新增 TOML 键名");
+    h.type_text("timeout");
+    h.click(Role::TextInput, "新增 TOML 值");
+    h.type_text("30");
+    h.key(Key::Enter);
+    h.frame();
+    {
+        let f = h.app.files.get(&fid).unwrap();
+        let parsed: toml::Table = toml::from_str(&f.content).expect("valid toml");
+        assert_eq!(parsed.get("timeout").and_then(toml::Value::as_integer), Some(30));
+    }
+
+    // 3) Settings -> Workbench shortcut sheet includes Quick Open, Global Search, Find/Replace,
+    //    Go to Line, Toggle Intercept, and New Repeater.
+    h.app.open_settings_tab(SettingsSection::Workbench);
+    h.frame();
+    h.frame();
+    let labels: Vec<String> = h
+        .all(Role::Label)
+        .into_iter()
+        .filter_map(|el| el.name().map(ToOwned::to_owned))
+        .collect();
+    for expected in [
+        "快速打开 (Quick Open)",
+        "全局搜索 (工作区)",
+        "文件内查找",
+        "文件内替换",
+        "跳转到行",
+        "切换 Proxy 拦截",
+        "新建 Repeater 请求",
+    ] {
+        assert!(
+            labels.iter().any(|l| l == expected),
+            "Settings workbench.shortcuts missing {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn response_render_gates_external_resource_toggle_on_native_webview() {
+    use floatsuite_app::views::response_render::{
+        RenderViewConfig, build_rendered_response_from_parts, show_rendered_response,
+    };
+
+    struct RenderGateApp {
+        rendered: floatsuite_app::views::response_render::RenderedResponse,
+        native_webview: bool,
+    }
+    impl cpui::App for RenderGateApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            let _ = show_rendered_response(
+                &self.rendered,
+                RenderViewConfig {
+                    base_url: Some("https://example.test/"),
+                    allow_external: false,
+                    native_webview_available: self.native_webview,
+                    content_key_salt: 1,
+                },
+                ui,
+            );
+        }
+    }
+
+    let rendered = build_rendered_response_from_parts(
+        b"<html><body><h1>Hello</h1></body></html>",
+        Some("text/html"),
+        None,
+    );
+    let mut h = Harness::with(
+        Setup::new().size(720, 480),
+        RenderGateApp {
+            rendered,
+            native_webview: false,
+        },
+    );
+    h.frame();
+    assert!(
+        h.find(Role::CheckBox, "允许加载外链样式和图片").is_none(),
+        "external resource toggle must be hidden when native WebView is unavailable"
+    );
+
+    h.app.native_webview = true;
+    h.frame();
+    assert!(
+        h.find(Role::CheckBox, "允许加载外链样式和图片").is_some(),
+        "external resource toggle must render when native WebView is available"
+    );
 }

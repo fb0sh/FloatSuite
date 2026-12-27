@@ -169,7 +169,7 @@ pub fn show_notice_overlay(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut ui_action: Option<NoticeUiAction> = None;
 
     if app.notices.panel_open {
-        if ui.key_pressed(Key::Escape) {
+        if ui.take_key(Key::Escape) {
             app.notices.panel_open = false;
             return;
         }
@@ -318,6 +318,18 @@ fn render_notice_panel(
     let border = card_border(is_dark);
     let shadow = card_shadow(is_dark);
     let unread_row_bg = t.accent.alpha(if is_dark { 0.10 } else { 0.05 });
+
+    // Transparent full-window outside-click backdrop sits behind the panel so clicking anywhere
+    // outside dismisses the Notice Center without leaking the click into lower workbench panes.
+    let backdrop = ui.column().absolute().inset(0).children(|ui| {
+        ui.canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+            .track_pointer()
+            .aria_label("关闭通知中心遮罩")
+            .paint(|_| {})
+    });
+    if backdrop.clicked() {
+        *action = Some(NoticeUiAction::ClosePanel);
+    }
 
     ui.column()
         .absolute()

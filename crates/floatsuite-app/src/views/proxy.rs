@@ -179,16 +179,16 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     };
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-        // 1) Single unified Winc top bar: clean Intercept ON/OFF switch + inline quick filters
-        //    (when idle) or active queue actions (when intercepting) + listener + proxy.toml settings.
-        ui.row()
+        // 1) Unified Winc top bar using responsive `ui.flow()` so 450-650px center panes never
+        //    clip `停止代理`, `代理设置`, or `CA` buttons when both side panels are open.
+        ui.flow()
             .w_fill()
             .min_w(0)
-            .h(38)
             .px(12)
-            .gap(8)
+            .py(6)
+            .gap_x(8)
+            .gap_y(6)
             .items_center()
-            .overflow_hidden()
             .bg(t.background)
             .children(|ui| {
                 let mut switch_theme = ui.theme();
@@ -285,8 +285,8 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         drop_selected = true;
                     }
 
-                    // Burp-style Action dropdown menu (Do intercept -> Response, Don't intercept,
-                    // Change request method, Send to AI / Repeater, Copy URL / cURL, Forward/Drop All).
+                    // Burp-style Action dropdown menu (always wired: includes selected-item actions
+                    // when a row is selected, plus Forward All / Drop All for the whole queue).
                     let action_btn = ui
                         .button("Action")
                         .icon_end(IconName::ChevronDown)
@@ -294,9 +294,9 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .outline()
                         .aria_label("Proxy Action 菜单")
                         .response();
-                    if let Some(sel_id) = selected_id {
-                        ui.dropdown_menu(&action_btn).children(|ui| {
-                            app.preview_webview_obscured = true;
+                    ui.dropdown_menu(&action_btn).children(|ui| {
+                        app.preview_webview_obscured = true;
+                        if let Some(sel_id) = selected_id {
                             if selected_is_request {
                                 if ui
                                     .menu_item("Do intercept → 拦截此请求的响应")
@@ -360,21 +360,19 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 row_action = Some(QueueRowAction::SendToAi(sel_id));
                             }
                             ui.menu_separator();
-                            if ui.menu_item("Forward All").clicked() {
-                                row_action = Some(QueueRowAction::ForwardAll);
-                            }
-                            if ui.menu_item("Drop All").clicked() {
-                                row_action = Some(QueueRowAction::DropAll);
-                            }
-                        });
-                    }
+                        }
+                        if ui.menu_item("Forward All").clicked() {
+                            row_action = Some(QueueRowAction::ForwardAll);
+                        }
+                        if ui.menu_item("Drop All").clicked() {
+                            row_action = Some(QueueRowAction::DropAll);
+                        }
+                    });
 
                     ui.badge(format_args!("队列 {queue_len}")).tone(Tone::Accent);
                 }
 
-                ui.spacer();
-
-                let compact_bar = !queue_empty && ui.available_width() < 860.0;
+                let compact_bar = ui.available_width() < 760.0;
                 let addr_input = ui
                     .text_input(&mut app.proxy.listen_addr_input)
                     .placeholder("127.0.0.1:8080")
@@ -447,11 +445,13 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
         // Secondary filter & active-rules strip only appears while queue actions occupy the top bar.
         if !queue_empty {
-            ui.row()
+            ui.flow()
                 .w_fill()
-                .h(32)
+                .min_w(0)
                 .px(12)
-                .gap(12)
+                .py(5)
+                .gap_x(10)
+                .gap_y(5)
                 .items_center()
                 .bg(t.background)
                 .children(|ui| {
@@ -1127,7 +1127,11 @@ pub(crate) fn show_proxy_intercept_rules_slot(
                 .muted();
             ui.flow().w_fill().gap(6).items_center().children(|ui| {
                 for (idx, host) in include_hosts.iter().enumerate() {
-                    ui.key(("inc_host", idx), |ui| {
+                    let dup_occ = include_hosts[..idx]
+                        .iter()
+                        .filter(|prev| prev.as_str() == host.as_str())
+                        .count();
+                    ui.key(("inc_host", host.as_str(), dup_occ), |ui| {
                         ui.row()
                             .px(8)
                             .py(2)
@@ -1183,7 +1187,11 @@ pub(crate) fn show_proxy_intercept_rules_slot(
                 .muted();
             ui.flow().w_fill().gap(6).items_center().children(|ui| {
                 for (idx, host) in exclude_hosts.iter().enumerate() {
-                    ui.key(("exc_host", idx), |ui| {
+                    let dup_occ = exclude_hosts[..idx]
+                        .iter()
+                        .filter(|prev| prev.as_str() == host.as_str())
+                        .count();
+                    ui.key(("exc_host", host.as_str(), dup_occ), |ui| {
                         ui.row()
                             .px(8)
                             .py(2)
@@ -1239,7 +1247,11 @@ pub(crate) fn show_proxy_intercept_rules_slot(
                 .muted();
             ui.flow().w_fill().gap(6).items_center().children(|ui| {
                 for (idx, ext) in exclude_exts.iter().enumerate() {
-                    ui.key(("exc_ext", idx), |ui| {
+                    let dup_occ = exclude_exts[..idx]
+                        .iter()
+                        .filter(|prev| prev.as_str() == ext.as_str())
+                        .count();
+                    ui.key(("exc_ext", ext.as_str(), dup_occ), |ui| {
                         ui.row()
                             .px(8)
                             .py(2)
@@ -1321,7 +1333,27 @@ pub(crate) fn show_proxy_upstream_slot(
                 } else {
                     format!("{}:{}", rule.proxy_host, rule.proxy_port)
                 };
-                ui.key(("upstream_rule", idx), |ui| {
+                let dup_occ = upstream_rules[..idx]
+                    .iter()
+                    .filter(|prev| {
+                        prev.destination_host == rule.destination_host
+                            && prev.kind == rule.kind
+                            && prev.proxy_host == rule.proxy_host
+                            && prev.proxy_port == rule.proxy_port
+                            && prev.username == rule.username
+                    })
+                    .count();
+                ui.key(
+                    (
+                        "upstream_rule",
+                        rule.destination_host.as_str(),
+                        rule.kind.label(),
+                        rule.proxy_host.as_str(),
+                        rule.proxy_port,
+                        rule.username.as_str(),
+                        dup_occ,
+                    ),
+                    |ui| {
                     ui.row()
                         .w_fill()
                         .min_w(0)
@@ -1397,12 +1429,18 @@ pub(crate) fn show_proxy_upstream_slot(
         }
 
         ui.flow().w_fill().gap(6).items_center().children(|ui| {
-            ui.text_input(&mut proxy.new_upstream_dest)
+            let mut submit_upstream = false;
+            if ui
+                .text_input(&mut proxy.new_upstream_dest)
                 .placeholder("目标 Host (*)")
                 .mono()
                 .small()
                 .w(120)
-                .aria_label("上游规则目标 Host");
+                .aria_label("上游规则目标 Host")
+                .submitted()
+            {
+                submit_upstream = true;
+            }
             ui.row().gap(2).items_center().children(|ui| {
                 for kind in [
                     UpstreamProxyKind::Http,
@@ -1431,37 +1469,58 @@ pub(crate) fn show_proxy_upstream_slot(
                 }
             });
             if proxy.new_upstream_kind != UpstreamProxyKind::Direct {
-                ui.text_input(&mut proxy.new_upstream_host)
+                if ui
+                    .text_input(&mut proxy.new_upstream_host)
                     .placeholder("127.0.0.1")
                     .mono()
                     .small()
                     .w(118)
-                    .aria_label("上游代理主机");
-                ui.text_input(&mut proxy.new_upstream_port)
+                    .aria_label("上游代理主机")
+                    .submitted()
+                {
+                    submit_upstream = true;
+                }
+                if ui
+                    .text_input(&mut proxy.new_upstream_port)
                     .placeholder("7890")
                     .mono()
                     .small()
                     .w(68)
-                    .aria_label("上游代理端口");
-                ui.text_input(&mut proxy.new_upstream_user)
+                    .aria_label("上游代理端口")
+                    .submitted()
+                {
+                    submit_upstream = true;
+                }
+                if ui
+                    .text_input(&mut proxy.new_upstream_user)
                     .placeholder("用户名(可选)")
                     .small()
                     .w(105)
-                    .aria_label("上游代理用户名");
-                ui.text_input(&mut proxy.new_upstream_pass)
+                    .aria_label("上游代理用户名")
+                    .submitted()
+                {
+                    submit_upstream = true;
+                }
+                if ui
+                    .text_input(&mut proxy.new_upstream_pass)
                     .placeholder("密码(可选)")
                     .password()
                     .small()
                     .w(105)
-                    .aria_label("上游代理密码");
+                    .aria_label("上游代理密码")
+                    .submitted()
+                {
+                    submit_upstream = true;
+                }
             }
-            if ui
-                .button("添加上游")
-                .icon(IconName::Plus)
-                .small()
-                .primary()
-                .aria_label("添加上游代理规则")
-                .clicked()
+            if submit_upstream
+                || ui
+                    .button("添加上游")
+                    .icon(IconName::Plus)
+                    .small()
+                    .primary()
+                    .aria_label("添加上游代理规则")
+                    .clicked()
             {
                 *action = Some(ProxySettingsAction::AddUpstream);
             }
@@ -1551,7 +1610,25 @@ pub(crate) fn show_proxy_match_replace_slot(
                 } else {
                     rule.replace.as_str()
                 };
-                ui.key(("mr_rule", idx), |ui| {
+                let dup_occ = mr_rules[..idx]
+                    .iter()
+                    .filter(|prev| {
+                        prev.scope == rule.scope
+                            && prev.match_pattern == rule.match_pattern
+                            && prev.replace == rule.replace
+                            && prev.comment == rule.comment
+                    })
+                    .count();
+                ui.key(
+                    (
+                        "mr_rule",
+                        rule.scope.label(),
+                        rule.match_pattern.as_str(),
+                        rule.replace.as_str(),
+                        rule.comment.as_str(),
+                        dup_occ,
+                    ),
+                    |ui| {
                     ui.row()
                         .w_fill()
                         .min_w(0)
@@ -1629,30 +1706,47 @@ pub(crate) fn show_proxy_match_replace_slot(
             }
         });
         ui.flow().w_fill().gap(6).items_center().children(|ui| {
-            ui.text_input(&mut proxy.new_mr_match)
+            let mut submit_mr = false;
+            if ui
+                .text_input(&mut proxy.new_mr_match)
                 .placeholder("Match (如 User-Agent:*，留空=新增)")
                 .mono()
                 .small()
                 .w(230)
-                .aria_label("Match 匹配规则");
-            ui.text_input(&mut proxy.new_mr_replace)
+                .aria_label("Match 匹配规则")
+                .submitted()
+            {
+                submit_mr = true;
+            }
+            if ui
+                .text_input(&mut proxy.new_mr_replace)
                 .placeholder("Replace (留空=删除)")
                 .mono()
                 .small()
                 .w(230)
-                .aria_label("Replace 替换内容");
-            ui.text_input(&mut proxy.new_mr_comment)
+                .aria_label("Replace 替换内容")
+                .submitted()
+            {
+                submit_mr = true;
+            }
+            if ui
+                .text_input(&mut proxy.new_mr_comment)
                 .placeholder("备注")
                 .small()
                 .w(110)
-                .aria_label("替换规则备注");
-            if ui
-                .button("添加规则")
-                .icon(IconName::Plus)
-                .small()
-                .primary()
-                .aria_label("添加 Match & Replace 规则")
-                .clicked()
+                .aria_label("替换规则备注")
+                .submitted()
+            {
+                submit_mr = true;
+            }
+            if submit_mr
+                || ui
+                    .button("添加规则")
+                    .icon(IconName::Plus)
+                    .small()
+                    .primary()
+                    .aria_label("添加 Match & Replace 规则")
+                    .clicked()
             {
                 *action = Some(ProxySettingsAction::AddMatchReplace);
             }
@@ -1675,7 +1769,11 @@ pub(crate) fn show_proxy_tls_passthrough_slot(
             .muted();
         ui.flow().w_fill().gap(6).items_center().children(|ui| {
             for (idx, pat) in tls_passthrough.iter().enumerate() {
-                ui.key(("tls_pt", idx), |ui| {
+                let dup_occ = tls_passthrough[..idx]
+                    .iter()
+                    .filter(|prev| prev.as_str() == pat.as_str())
+                    .count();
+                ui.key(("tls_pt", pat.as_str(), dup_occ), |ui| {
                     ui.row()
                         .px(8)
                         .py(2)
@@ -1740,7 +1838,11 @@ pub(crate) fn show_proxy_host_overrides_slot(
             .muted();
         for (idx, rule) in host_overrides.iter().enumerate() {
             let mut en = rule.enabled;
-            ui.key(("host_ov", idx), |ui| {
+            let dup_occ = host_overrides[..idx]
+                .iter()
+                .filter(|prev| prev.host == rule.host && prev.ip == rule.ip)
+                .count();
+            ui.key(("host_ov", rule.host.as_str(), rule.ip.as_str(), dup_occ), |ui| {
                 ui.row()
                     .w_fill()
                     .min_w(0)
@@ -1788,24 +1890,36 @@ pub(crate) fn show_proxy_host_overrides_slot(
             });
         }
         ui.flow().w_fill().gap(6).items_center().children(|ui| {
-            ui.text_input(&mut proxy.new_host_override_host)
+            let mut submit_host = false;
+            if ui
+                .text_input(&mut proxy.new_host_override_host)
                 .placeholder("api.target.com")
                 .mono()
                 .small()
                 .w(180)
-                .aria_label("映射域名");
-            ui.text_input(&mut proxy.new_host_override_ip)
+                .aria_label("映射域名")
+                .submitted()
+            {
+                submit_host = true;
+            }
+            if ui
+                .text_input(&mut proxy.new_host_override_ip)
                 .placeholder("127.0.0.1")
                 .mono()
                 .small()
                 .w(130)
-                .aria_label("映射目标 IP");
-            if ui
-                .button("添加")
-                .small()
-                .outline()
-                .aria_label("添加自定义 Hosts 映射")
-                .clicked()
+                .aria_label("映射目标 IP")
+                .submitted()
+            {
+                submit_host = true;
+            }
+            if submit_host
+                || ui
+                    .button("添加")
+                    .small()
+                    .outline()
+                    .aria_label("添加自定义 Hosts 映射")
+                    .clicked()
             {
                 *action = Some(ProxySettingsAction::AddHostOverride);
             }
@@ -1927,14 +2041,14 @@ fn show_intercept_request_pane(
             .second(|ui| {
                 ui.column().fill().min_w(0).bg(t.background).children(|ui| {
                     let resp_w = ui.available_width();
-                    ui.row()
+                    ui.flow()
                         .w_fill()
                         .min_w(0)
-                        .h(32)
                         .px(10)
-                        .gap(6)
+                        .py(4)
+                        .gap_x(6)
+                        .gap_y(4)
                         .items_center()
-                        .overflow_hidden()
                         .bg(t.background)
                         .children(|ui| {
                             let code = status_code;
@@ -1957,7 +2071,6 @@ fn show_intercept_request_pane(
                             if proxy.editor_dirty && resp_w >= 390.0 {
                                 ui.badge("已修改").warning();
                             }
-                            ui.spacer();
                             with_toolbar_controls(ui, |ui| {
                                 let cl_label = if resp_w < 365.0 { "CL" } else { "Auto CL" };
                                 ui.checkbox(&mut proxy.auto_content_length, cl_label)
@@ -2086,14 +2199,14 @@ fn show_intercept_request_pane(
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         let req_w = ui.available_width();
-        ui.row()
+        ui.flow()
             .w_fill()
             .min_w(0)
-            .h(32)
             .px(10)
-            .gap(6)
+            .py(4)
+            .gap_x(6)
+            .gap_y(4)
             .items_center()
-            .overflow_hidden()
             .bg(t.background)
             .children(|ui| {
                 ui.text("Request").text_size(12.0);
@@ -2150,8 +2263,6 @@ fn show_intercept_request_pane(
                         proxy.editor_target_dirty = true;
                     }
                 });
-
-                ui.spacer();
 
                 with_toolbar_controls(ui, |ui| {
                     let cl_label = if req_w < 520.0 { "CL" } else { "Auto CL" };

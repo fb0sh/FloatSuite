@@ -914,19 +914,17 @@ pub fn show_terminal_pane(
             dragging: false,
         });
     }
-    if copy_selection_or_all && let Some(session) = &term.session {
-        let text = if let Some(sel) = term.selection.filter(|s| !s.is_empty()) {
-            let (raw_start, raw_end) = sel.normalized();
-            let max_row = snap_rows.saturating_sub(1);
-            let start = (raw_start.0.min(max_row), raw_start.1.min(snap_cols));
-            let end = (raw_end.0.min(max_row), raw_end.1.min(snap_cols));
-            let extracted = session.text_between(start, end);
-            term.selection = None;
-            extracted
-        } else {
-            session.plain_text()
-        };
-        clipboard.write_text(ui, &text);
+    if copy_selection_or_all
+        && let Some(session) = &term.session
+        && let Some(sel) = term.selection.filter(|s| !s.is_empty())
+    {
+        let (raw_start, raw_end) = sel.normalized();
+        let max_row = snap_rows.saturating_sub(1);
+        let start = (raw_start.0.min(max_row), raw_start.1.min(snap_cols));
+        let end = (raw_end.0.min(max_row), raw_end.1.min(snap_cols));
+        let extracted = session.text_between(start, end);
+        term.selection = None;
+        clipboard.write_text(ui, &extracted);
     }
     if copy_all_screen && let Some(session) = &term.session {
         let text = session.plain_text();

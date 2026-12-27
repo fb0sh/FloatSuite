@@ -552,18 +552,18 @@ fn show_inspector(
             .first(|ui| {
                 ui.column().fill().min_w(0).bg(t.background).children(|ui| {
                     let req_w = ui.available_width();
-                    ui.row()
+                    ui.flow()
                         .w_fill()
                         .min_w(0)
-                        .h(32)
                         .px(10)
-                        .gap(6)
+                        .py(4)
+                        .gap_x(6)
+                        .gap_y(4)
                         .items_center()
-                        .overflow_hidden()
                         .bg(t.background)
                         .children(|ui| {
                             ui.text("Request").text_size(12.0);
-                            if req_w >= 340.0 {
+                            if req_w >= 320.0 {
                                 ui.text(format_byte_size(req_bytes))
                                     .text_size(11.0)
                                     .muted()
@@ -577,7 +577,7 @@ fn show_inspector(
                                     .ghost()
                                     .aria_label("发送到 Repeater")
                                     .tooltip("将此请求发送到 Repeater");
-                                let clicked = if req_w < 395.0 {
+                                let clicked = if req_w < 380.0 {
                                     send_btn.icon_only().clicked()
                                 } else {
                                     send_btn.clicked()
@@ -586,7 +586,6 @@ fn show_inspector(
                                     *action = Some(HistoryAction::SendToRepeater(selected_id));
                                 }
                             });
-                            ui.spacer();
                             if ui
                                 .segmented(&mut history.req_view)
                                 .small()
@@ -647,21 +646,21 @@ fn show_inspector(
             .second(|ui| {
                 ui.column().fill().min_w(0).bg(t.background).children(|ui| {
                     let resp_w = ui.available_width();
-                    ui.row()
+                    ui.flow()
                         .w_fill()
                         .min_w(0)
-                        .h(32)
                         .px(10)
-                        .gap(6)
+                        .py(4)
+                        .gap_x(6)
+                        .gap_y(4)
                         .items_center()
-                        .overflow_hidden()
                         .bg(t.background)
                         .children(|ui| {
                             ui.text("Response").text_size(12.0);
                             if status_code > 0 {
                                 ui.badge(format_args!("{status_code}"))
                                     .tone(status_tone(status_code));
-                                if resp_w >= 390.0 {
+                                if resp_w >= 360.0 {
                                     ui.text(format_args!(
                                         "{duration_ms}ms · {}",
                                         format_byte_size(resp_bytes)
@@ -671,7 +670,6 @@ fn show_inspector(
                                     .tabular_nums(true);
                                 }
                             }
-                            ui.spacer();
                             if ui
                                 .segmented(&mut history.resp_view)
                                 .small()

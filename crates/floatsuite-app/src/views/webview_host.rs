@@ -17,6 +17,16 @@ use std::fmt;
 
 use cpui::{Rect, Ui};
 
+/// Converts a `cpui::Color` into an 8-bit `(r, g, b, a)` tuple for `wry`'s native WebView background.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    allow(dead_code)
+)]
+pub(crate) fn theme_bg_rgba(bg: cpui::Color) -> (u8, u8, u8, u8) {
+    let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    (to_u8(bg.r), to_u8(bg.g), to_u8(bg.b), to_u8(bg.a))
+}
+
 /// Desired frame-local placement and content of the embedded native WebView.
 #[derive(Debug, Clone)]
 pub struct PreviewWebViewSlot {
@@ -99,10 +109,11 @@ impl NativePreviewWebViewHost {
             };
 
             if self.webview.is_none() {
+                let bg_rgba = theme_bg_rgba(ui.theme().background);
                 let builder = wry::WebViewBuilder::new()
                     .with_incognito(true)
                     .with_javascript_disabled()
-                    .with_background_color((255, 255, 255, 255))
+                    .with_background_color(bg_rgba)
                     .with_bounds(wry_rect)
                     .with_visible(true)
                     .with_navigation_handler(|url| {
@@ -363,5 +374,13 @@ mod tests {
         assert!(!offline.contains("alert(1)"));
         assert!(offline.contains("Content-Security-Policy"));
         assert!(!offline.contains("<base href="));
+    }
+
+    #[test]
+    fn theme_bg_rgba_matches_light_and_dark_theme_backgrounds() {
+        let light = theme_bg_rgba(cpui::Color::hex(0xffffff));
+        assert_eq!(light, (255, 255, 255, 255));
+        let dark = theme_bg_rgba(cpui::Color::hex(0x181c23));
+        assert_eq!(dark, (0x18, 0x1c, 0x23, 255));
     }
 }

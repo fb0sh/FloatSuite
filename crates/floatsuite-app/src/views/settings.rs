@@ -16,8 +16,8 @@ use cpui::{Color, FileDialog, IconName, Ui};
 use crate::actions::{Cmd, build_keymap_for, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
 use crate::state::{
-    AiConnectionTestStatus, CaExportFormat, FileTabState, FloatSuiteApp, ProxyState,
-    SettingsSection, ThemeMode, TomlEditMode, build_theme,
+    AiConnectionTestStatus, CaExportFormat, FloatSuiteApp, ProxyState, SettingsSection, ThemeMode,
+    TomlEditMode, build_theme,
 };
 use crate::views::ai_sidebar::format_token_count;
 use crate::views::proxy::{
@@ -334,13 +334,20 @@ fn render_host_slot(
             } else {
                 Color::hex(0xf8f9fb)
             };
-            let bindings: [(&str, Cmd); 8] = [
+            let bindings: [(&str, Cmd); 15] = [
+                ("快速打开 (Quick Open)", Cmd::QuickOpen),
+                ("全局搜索 (工作区)", Cmd::FindInFiles),
+                ("文件内查找", Cmd::FindInFile),
+                ("文件内替换", Cmd::ReplaceInFile),
+                ("跳转到行", Cmd::GoToLine),
+                ("切换 Proxy 拦截", Cmd::ToggleIntercept),
+                ("新建 Repeater 请求", Cmd::NewRepeater),
+                ("发送 Repeater 请求", Cmd::SendRepeater),
                 ("打开设置", Cmd::OpenSettings),
                 ("切换 AI 助手面板", Cmd::ToggleAiPanel),
                 ("折叠/展开侧栏", Cmd::ToggleSidebar),
                 ("切换底部终端", Cmd::ToggleBottomTerminal),
                 ("新建终端标签", Cmd::NewTerminal),
-                ("发送 Repeater 请求", Cmd::SendRepeater),
                 ("保存当前标签页", Cmd::SaveActiveTab),
                 ("关闭当前标签页", Cmd::CloseActiveTab),
             ];
@@ -353,16 +360,18 @@ fn render_host_slot(
                 .children(|ui| {
                     for (label, cmd) in bindings {
                         let key_text = cmd_shortcut_label(ui, cmd);
-                        ui.row()
-                            .w_fill()
-                            .items_center()
-                            .justify_between()
-                            .children(|ui| {
-                                ui.text(label).text_size(12.0).muted();
-                                if !key_text.is_empty() {
-                                    ui.kbd(format_args!("{key_text}"));
-                                }
-                            });
+                        ui.key(("shortcut_row", label), |ui| {
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .justify_between()
+                                .children(|ui| {
+                                    ui.text(label).text_size(12.0).muted();
+                                    if !key_text.is_empty() {
+                                        ui.kbd(format_args!("{key_text}"));
+                                    }
+                                });
+                        });
                     }
                 });
         }
@@ -395,36 +404,38 @@ fn render_host_slot(
             } else {
                 ui.column().w_fill().gap(10).children(|ui| {
                     for (idx, (id, name, desc, enabled)) in snap.plugins.iter().enumerate() {
-                        if idx > 0 {
-                            ui.separator();
-                        }
-                        let mut cur_enabled = *enabled;
-                        ui.row()
-                            .w_fill()
-                            .items_center()
-                            .justify_between()
-                            .gap(12)
-                            .children(|ui| {
-                                ui.column().gap(2).w_fill().children(|ui| {
-                                    ui.row().gap(6).items_center().children(|ui| {
-                                        ui.text(name.as_str()).text_sm();
-                                        ui.text(format_args!("({id})"))
-                                            .mono()
-                                            .text_size(11.0)
-                                            .muted();
+                        ui.key(("settings_plugin", id.as_str()), |ui| {
+                            if idx > 0 {
+                                ui.separator();
+                            }
+                            let mut cur_enabled = *enabled;
+                            ui.row()
+                                .w_fill()
+                                .items_center()
+                                .justify_between()
+                                .gap(12)
+                                .children(|ui| {
+                                    ui.column().gap(2).w_fill().children(|ui| {
+                                        ui.row().gap(6).items_center().children(|ui| {
+                                            ui.text(name.as_str()).text_sm();
+                                            ui.text(format_args!("({id})"))
+                                                .mono()
+                                                .text_size(11.0)
+                                                .muted();
+                                        });
+                                        if !desc.is_empty() {
+                                            ui.text(desc.as_str()).text_size(11.5).muted();
+                                        }
                                     });
-                                    if !desc.is_empty() {
-                                        ui.text(desc.as_str()).text_size(11.5).muted();
+                                    if ui
+                                        .switch(&mut cur_enabled, "")
+                                        .aria_label(format_args!("启用插件 {id}"))
+                                        .changed()
+                                    {
+                                        events.toggle_plugin = Some(id.clone());
                                     }
                                 });
-                                if ui
-                                    .switch(&mut cur_enabled, "")
-                                    .aria_label(format_args!("启用插件 {id}"))
-                                    .changed()
-                                {
-                                    events.toggle_plugin = Some(id.clone());
-                                }
-                            });
+                        });
                     }
                 });
             }
@@ -546,32 +557,8 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let rail_bg = sidebar_bg(is_dark);
     let open_settings_key = cmd_shortcut_label(ui, Cmd::OpenSettings);
 
-    // Recover any `~/.floatsuite/config/*.toml` entry removed from `app.config_docs` when a
-    // standalone tab was opened and then closed (prevents permanently blank Settings panes).
-    let missing_paths: Vec<PathBuf> = app
-        .config_nav_paths
-        .iter()
-        .filter(|path| {
-            !app.files.values().any(|f| &f.path == *path) && !app.config_docs.contains_key(*path)
-        })
-        .cloned()
-        .collect();
-    for path in missing_paths {
-        let mut doc = match std::fs::read_to_string(&path) {
-            Ok(raw) => FileTabState::new(path.clone(), raw, None, false),
-            Err(err) => FileTabState::new(
-                path.clone(),
-                String::new(),
-                Some(format!("无法读取配置文件: {err}")),
-                true,
-            ),
-        };
-        doc.is_config_toml = true;
-        app.config_docs.insert(path, doc);
-    }
-
     // Build left-rail navigation entries from `~/.floatsuite/config/*.toml` (built-in + custom)
-    // using O(1) cached TOML parse results (zero per-frame `toml::from_str`).
+    // using O(1) cached TOML parse results (zero per-frame `toml::from_str` and zero disk IO).
     let mut nav_items: Vec<SettingsNavItem> = Vec::with_capacity(app.config_nav_paths.len());
     for path in &app.config_nav_paths {
         let sec = app.settings_section_for_path(path);
@@ -639,6 +626,7 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut next_path: Option<(PathBuf, Option<SettingsSection>)> = None;
     let mut open_source_toml: Option<PathBuf> = None;
     let mut open_reset_confirm = false;
+    let mut reload_config_meta = false;
     let mut jump_dirty_tab: Option<u64> = None;
     let mut save_dirty_config: Option<PathBuf> = None;
     let mut discard_dirty_config: Option<PathBuf> = None;
@@ -668,46 +656,49 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .mx(6)
                     .mb(4);
 
-                ui.column().w_fill().gap(2).pt(2).children(|ui| {
-                    for item in &nav_items {
-                        let is_active = active_path.as_ref() == Some(&item.path);
-                        let mut clicked = false;
-                        let btn_theme = if is_active {
-                            active_rail_btn_theme
-                        } else {
-                            rail_btn_theme
-                        };
-                        let row_resp = ui
-                            .row()
-                            .w_fill()
-                            .h(30)
-                            .px(2)
-                            .items_center()
-                            .rounded(7)
-                            .when(is_active, |r| r.bg(active_tab_bg(is_dark)))
-                            .when(!is_active, |r| r.hover(|s| s.bg(t.muted)))
-                            .children_with_response(|ui| {
-                                ui.with_theme(btn_theme, |ui| {
-                                    if ui
-                                        .button(item.label.as_str())
-                                        .icon(item.icon)
-                                        .small()
-                                        .ghost()
-                                        .aria_label(item.label.as_str())
-                                        .clicked()
-                                    {
-                                        clicked = true;
-                                    }
-                                });
-                            })
-                            .1;
-                        if clicked || row_resp.clicked() {
-                            next_path = Some((item.path.clone(), item.section));
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    ui.column().w_fill().gap(2).pt(2).children(|ui| {
+                        for item in &nav_items {
+                            let is_active = active_path.as_ref() == Some(&item.path);
+                            ui.key(("settings_nav", &item.path), |ui| {
+                                let mut clicked = false;
+                                let btn_theme = if is_active {
+                                    active_rail_btn_theme
+                                } else {
+                                    rail_btn_theme
+                                };
+                                let row_resp = ui
+                                    .row()
+                                    .w_fill()
+                                    .h(30)
+                                    .px(2)
+                                    .items_center()
+                                    .rounded(7)
+                                    .when(is_active, |r| r.bg(active_tab_bg(is_dark)))
+                                    .when(!is_active, |r| r.hover(|s| s.bg(t.muted)))
+                                    .children_with_response(|ui| {
+                                        ui.with_theme(btn_theme, |ui| {
+                                            if ui
+                                                .button(item.label.as_str())
+                                                .icon(item.icon)
+                                                .small()
+                                                .ghost()
+                                                .aria_label(item.label.as_str())
+                                                .clicked()
+                                            {
+                                                clicked = true;
+                                            }
+                                        });
+                                    })
+                                    .1;
+                                if clicked || row_resp.clicked() {
+                                    next_path = Some((item.path.clone(), item.section));
+                                }
+                            });
                         }
-                    }
+                    });
                 });
 
-                ui.spacer();
                 ui.separator();
 
                 if let Some(cfg_path) = active_path.clone() {
@@ -932,11 +923,28 @@ pub fn show_settings_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         if !force_readonly {
                             embedded_outcome = Some((path.clone(), out, slot_events));
                         }
+                    } else {
+                        ui.column().fill().center().gap(8).children(|ui| {
+                            ui.text("配置文件尚未加载").text_sm().muted();
+                            if ui
+                                .button("重新加载")
+                                .icon(IconName::Refresh)
+                                .small()
+                                .outline()
+                                .clicked()
+                            {
+                                reload_config_meta = true;
+                            }
+                        });
                     }
                 }
             }
         });
     });
+
+    if reload_config_meta {
+        app.refresh_config_meta();
+    }
 
     if let Some(path) = save_dirty_config
         && let Err(err) = app.save_config_doc_path(&path)

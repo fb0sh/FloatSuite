@@ -271,12 +271,14 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     };
 
                                     ui.key(&pid, |ui| {
-                                        ui.column()
+                                        let (_, card_resp) = ui
+                                            .column()
                                             .w_fill()
                                             .p(8)
                                             .gap(4)
                                             .rounded(7)
                                             .bg(if is_sel { selected_fill } else { t.surface })
+                                            .when(!is_sel, |c| c.hover(|s| s.bg(t.muted)))
                                             .border(
                                                 1.0,
                                                 if is_sel {
@@ -285,7 +287,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                     t.border
                                                 },
                                             )
-                                            .children(|ui| {
+                                            .children_with_response(|ui| {
                                                 ui.row()
                                                     .w_fill()
                                                     .gap(6)
@@ -410,6 +412,9 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                         .truncate();
                                                     });
                                             });
+                                        if card_resp.clicked() && action.is_none() {
+                                            action = Some(PluginsUiAction::Select(pid.clone()));
+                                        }
                                     });
                                 }
                             }
@@ -568,19 +573,27 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             } else {
                                 None
                             };
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text(format_args!(
-                                "{}  ({})",
-                                plugin.manifest.name, plugin.manifest.id
-                            ))
-                            .text_sm();
-                            if !plugin.manifest.version.is_empty() {
-                                ui.badge(format_args!("v{}", plugin.manifest.version));
-                            }
-                            if linked_bundle_name.is_some() {
-                                ui.badge("全局软链").tone(Tone::Neutral);
-                            }
-                            ui.spacer();
+                        ui.row().w_fill().min_w(0).gap(8).items_center().children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .min_w(0)
+                                .gap(6)
+                                .items_center()
+                                .overflow_hidden()
+                                .children(|ui| {
+                                    ui.text(format_args!(
+                                        "{}  ({})",
+                                        plugin.manifest.name, plugin.manifest.id
+                                    ))
+                                    .text_sm()
+                                    .truncate();
+                                    if !plugin.manifest.version.is_empty() {
+                                        ui.badge(format_args!("v{}", plugin.manifest.version));
+                                    }
+                                    if linked_bundle_name.is_some() {
+                                        ui.badge("全局软链").tone(Tone::Neutral);
+                                    }
+                                });
                             if let Some(bname) = linked_bundle_name
                                 && ui
                                     .button("取消启用")
@@ -663,6 +676,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         ui.scroll()
                             .w_fill()
                             .h_fill()
+                            .stick_to_end()
                             .bg(t.surface)
                             .border(1.0, t.border)
                             .rounded(6)
@@ -682,17 +696,35 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 PluginLogLevel::Warn => ("WARN", t.warning),
                                                 PluginLogLevel::Error => ("ERR ", t.danger),
                                             };
-                                            ui.key(idx, |ui| {
-                                                ui.row().w_fill().gap(6).children(|ui| {
-                                                    ui.text(lvl_label)
-                                                        .text_size(11.5)
-                                                        .mono()
-                                                        .text_color(color);
-                                                    ui.text(format_args!("{}", log.message))
-                                                        .text_size(11.5)
-                                                        .mono();
-                                                });
-                                            });
+                                            let dup_occ = app.plugins.logs[..idx]
+                                                .iter()
+                                                .filter(|prev| {
+                                                    prev.timestamp_ms == log.timestamp_ms
+                                                        && prev.level == log.level
+                                                        && prev.message == log.message
+                                                })
+                                                .count();
+                                            ui.key(
+                                                (
+                                                    "plog",
+                                                    log.timestamp_ms,
+                                                    lvl_label,
+                                                    log.message.as_str(),
+                                                    dup_occ,
+                                                ),
+                                                |ui| {
+                                                    ui.row().w_fill().min_w(0).gap(6).children(|ui| {
+                                                        ui.text(lvl_label)
+                                                            .text_size(11.5)
+                                                            .mono()
+                                                            .text_color(color);
+                                                        ui.text(format_args!("{}", log.message))
+                                                            .text_size(11.5)
+                                                            .mono()
+                                                            .selectable();
+                                                    });
+                                                },
+                                            );
                                         }
                                     });
                                 }

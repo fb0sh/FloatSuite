@@ -22,6 +22,42 @@ struct SqliteRowDetailCache {
     fields: Arc<Vec<CachedSqliteField>>,
 }
 
+#[derive(Debug, Default)]
+struct SqliteTableDisplayCache {
+    key: (u64, u64, u64, usize, usize, usize),
+    col_widths: Vec<f32>,
+    rows: Arc<Vec<Vec<(String, bool)>>>,
+}
+
+/// Builds a compact single-line preview of a cell value by scanning at most 121 chars.
+/// Never allocates or scans full multi-hundred-KiB text blobs.
+fn compact_cell_preview(cell: &SqliteCellValue) -> String {
+    match cell {
+        SqliteCellValue::Null => "NULL".to_owned(),
+        SqliteCellValue::Integer(i) => i.to_string(),
+        SqliteCellValue::Real(f) => format!("{f}"),
+        SqliteCellValue::Blob(len) => format!("<BLOB {len} B>"),
+        SqliteCellValue::Text { value, .. } => {
+            let mut out = String::with_capacity(value.len().min(124));
+            let mut truncated = false;
+            for (count, ch) in value.chars().enumerate() {
+                if count >= 120 {
+                    truncated = true;
+                    break;
+                }
+                match ch {
+                    '\r' | '\n' | '\t' => out.push(' '),
+                    other => out.push(other),
+                }
+            }
+            if truncated {
+                out.push('…');
+            }
+            out
+        }
+    }
+}
+
 enum SqliteViewerAction {
     Refresh,
     SelectTable(String),
@@ -693,6 +729,7 @@ pub fn show_sqlite_viewer(
                                 cached_fields.expect("sqlite detail cache populated");
 
                             let mut split = *split_size;
+                            let has_search = !search_input.trim().is_empty();
                             ui.resizable(&mut split)
                                 .vertical()
                                 .min(120)
@@ -701,8 +738,11 @@ pub fn show_sqlite_viewer(
                                 .first(|ui| {
                                     render_sqlite_rows_table(
                                         ui,
+                                        db_id,
+                                        page_req_id,
                                         page,
                                         actual_offset,
+                                        has_search,
                                         selected_row,
                                         selected_fill,
                                         &mut action,
@@ -876,8 +916,11 @@ pub fn show_sqlite_viewer(
                             // Full-height rows table when no row is selected (no empty detail box).
                             render_sqlite_rows_table(
                                 ui,
+                                db_id,
+                                page_req_id,
                                 page,
                                 actual_offset,
+                                !search_input.trim().is_empty(),
                                 selected_row,
                                 selected_fill,
                                 &mut action,
@@ -1015,108 +1058,233 @@ fn render_table_list_item(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_sqlite_rows_table(
     ui: &mut Ui<'_>,
+    db_id: u64,
+    page_req_id: u64,
     page: &SqlitePageResult,
     page_offset: usize,
+    has_search: bool,
     selected_row: Option<usize>,
     selected_fill: Color,
     action: &mut Option<SqliteViewerAction>,
 ) {
     let t = ui.theme();
-    ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-        // Sticky column header (directly on card bg per Winc no-grey-bar rule)
-        ui.row()
-            .w_fill()
-            .min_w(0)
-            .h(28)
-            .px(10)
-            .gap(8)
-            .items_center()
-            .bg(t.background)
-            .children(|ui| {
-                ui.row().w(38).children(|ui| {
-                    ui.text("#").text_size(11.0).muted();
-                });
-                for col in &page.columns {
-                    ui.row()
-                        .w_fill()
-                        .min_w(0)
-                        .overflow_hidden()
-                        .children(|ui| {
-                            ui.text(col.as_str())
-                                .text_size(11.5)
-                                .mono()
-                                .muted()
-                                .truncate();
-                        });
+    let cache_key = (
+        db_id,
+        page_req_id,
+        page.total_rows,
+        page_offset,
+        page.rows.len(),
+        page.columns.len(),
+    );
+    let (base_col_widths, cached_rows) = ui.local_mut(
+        ("sqlite_tbl_cache", db_id),
+        SqliteTableDisplayCache::default,
+        |cache| {
+            if cache.key != cache_key {
+                let built_rows: Vec<Vec<(String, bool)>> = page
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|cell| {
+                                let muted = matches!(
+                                    cell,
+                                    SqliteCellValue::Null | SqliteCellValue::Blob(_)
+                                );
+                                (compact_cell_preview(cell), muted)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let mut col_widths: Vec<f32> = page
+                    .columns
+                    .iter()
+                    .map(|col| {
+                        let cw: f32 = col
+                            .chars()
+                            .map(|ch| if ch.is_ascii() { 7.5 } else { 12.5 })
+                            .sum();
+                        (cw + 20.0).clamp(110.0, 260.0)
+                    })
+                    .collect();
+                for row in built_rows.iter().take(48) {
+                    for (ci, (preview, _)) in row.iter().enumerate() {
+                        if let Some(w) = col_widths.get_mut(ci) {
+                            let cw: f32 = preview
+                                .chars()
+                                .take(36)
+                                .map(|ch| if ch.is_ascii() { 7.4 } else { 12.2 })
+                                .sum();
+                            *w = (*w).max((cw + 18.0).clamp(110.0, 260.0));
+                        }
+                    }
                 }
-            });
-        ui.separator();
+                cache.col_widths = col_widths;
+                cache.rows = Arc::new(built_rows);
+                cache.key = cache_key;
+            }
+            (cache.col_widths.clone(), Arc::clone(&cache.rows))
+        },
+    );
 
-        if page.rows.is_empty() {
-            ui.column().fill().center().children(|ui| {
-                show_quiet_empty(ui, IconName::Table, "当前表暂无数据");
-            });
-        } else {
+    const ROW_NUM_W: f32 = 42.0;
+    const ROW_H: f32 = 29.0;
+    const COL_GAP: f32 = 8.0;
+    const H_PAD: f32 = 20.0;
+
+    let avail_w = ui.available_width().max(200.0);
+    let natural_cols_sum: f32 = base_col_widths.iter().sum();
+    let natural_w =
+        H_PAD + ROW_NUM_W + natural_cols_sum + (page.columns.len() as f32) * COL_GAP;
+    let mut eff_widths = base_col_widths;
+    let table_w = if natural_w < avail_w && !eff_widths.is_empty() {
+        let extra = (avail_w - natural_w) / (eff_widths.len() as f32);
+        for w in &mut eff_widths {
+            *w += extra;
+        }
+        avail_w
+    } else {
+        natural_w.max(avail_w)
+    };
+
+    if page.rows.is_empty() {
+        ui.column().fill().min_w(0).bg(t.background).children(|ui| {
             ui.scroll()
-                .fill()
+                .flex_row()
+                .w_fill()
+                .h(29)
                 .min_w(0)
                 .children(|ui| {
-                    ui.column().w_fill().min_w(0).children(|ui| {
-                        for (row_idx, row) in page.rows.iter().enumerate() {
+                    ui.row()
+                        .w(table_w)
+                        .h(28)
+                        .px(10)
+                        .gap(COL_GAP)
+                        .items_center()
+                        .bg(t.background)
+                        .children(|ui| {
+                            ui.row().w(ROW_NUM_W).children(|ui| {
+                                ui.text("#").text_size(11.0).muted();
+                            });
+                            for (ci, col) in page.columns.iter().enumerate() {
+                                let cw = eff_widths.get(ci).copied().unwrap_or(110.0);
+                                ui.row().w(cw).min_w(0).overflow_hidden().children(|ui| {
+                                    ui.text(col.as_str())
+                                        .text_size(11.5)
+                                        .mono()
+                                        .muted()
+                                        .truncate();
+                                });
+                            }
+                        });
+                });
+            ui.separator();
+            ui.column().fill().center().children(|ui| {
+                let msg = if has_search {
+                    "没有匹配的行"
+                } else {
+                    "当前表暂无数据"
+                };
+                show_quiet_empty(ui, IconName::Table, msg);
+            });
+        });
+        return;
+    }
+
+    // Synchronized horizontal scroll container wrapping both the sticky column header and the
+    // virtualized row list so wide 8+ column tables never crush columns and scroll in lockstep.
+    ui.scroll()
+        .flex_row()
+        .fill()
+        .min_w(0)
+        .bg(t.background)
+        .children(|ui| {
+            ui.column()
+                .w(table_w)
+                .h_fill()
+                .bg(t.background)
+                .children(|ui| {
+                    // Sticky column header (directly on card bg per Winc no-grey-bar rule)
+                    ui.row()
+                        .w(table_w)
+                        .h(28)
+                        .px(10)
+                        .gap(COL_GAP)
+                        .items_center()
+                        .bg(t.background)
+                        .children(|ui| {
+                            ui.row().w(ROW_NUM_W).children(|ui| {
+                                ui.text("#").text_size(11.0).muted();
+                            });
+                            for (ci, col) in page.columns.iter().enumerate() {
+                                let cw = eff_widths.get(ci).copied().unwrap_or(110.0);
+                                ui.row().w(cw).min_w(0).overflow_hidden().children(|ui| {
+                                    ui.text(col.as_str())
+                                        .text_size(11.5)
+                                        .mono()
+                                        .muted()
+                                        .truncate();
+                                });
+                            }
+                        });
+                    ui.separator();
+
+                    ui.list(cached_rows.len())
+                        .row_height(ROW_H)
+                        .w(table_w)
+                        .h_fill()
+                        .show(|ui, row_idx| {
                             let is_sel = selected_row == Some(row_idx);
                             let abs_row = page_offset + row_idx + 1;
-                            ui.key(("sqlrow", abs_row), |ui| {
-                                let r = ui
+                            let row_cells = &cached_rows[row_idx];
+                            ui.column().w(table_w).h(ROW_H).children(|ui| {
+                                let (_, r) = ui
                                     .row()
-                                    .w_fill()
-                                    .min_w(0)
+                                    .w(table_w)
+                                    .h(ROW_H - 1.0)
                                     .px(10)
-                                    .py(6)
-                                    .gap(8)
+                                    .gap(COL_GAP)
                                     .items_center()
                                     .when(is_sel, |el| el.bg(selected_fill))
                                     .when(!is_sel, |el| el.hover(|s| s.bg(t.muted)))
                                     .children_with_response(|ui| {
-                                        ui.row().w(38).children(|ui| {
+                                        ui.row().w(ROW_NUM_W).children(|ui| {
                                             ui.text(format_args!("{abs_row}"))
                                                 .text_size(11.0)
                                                 .tabular_nums(true)
                                                 .muted();
                                         });
-                                        for cell in row {
-                                            let compact = cell.display_compact();
-                                            let muted_cell = matches!(
-                                                cell,
-                                                SqliteCellValue::Null | SqliteCellValue::Blob(_)
-                                            );
+                                        for (ci, (compact, muted_cell)) in
+                                            row_cells.iter().enumerate()
+                                        {
+                                            let cw =
+                                                eff_widths.get(ci).copied().unwrap_or(110.0);
                                             ui.row()
-                                                .w_fill()
+                                                .w(cw)
                                                 .min_w(0)
                                                 .overflow_hidden()
                                                 .children(|ui| {
                                                     let mut txt = ui
-                                                        .text(compact)
+                                                        .text(compact.as_str())
                                                         .text_size(12.0)
                                                         .mono()
                                                         .truncate();
-                                                    if muted_cell {
+                                                    if *muted_cell {
                                                         txt = txt.muted();
                                                     }
                                                     drop(txt);
                                                 });
                                         }
-                                    })
-                                    .1;
+                                    });
                                 if r.clicked() {
                                     *action = Some(SqliteViewerAction::SelectRow(Some(row_idx)));
                                 }
                                 ui.separator();
                             });
-                        }
-                    });
+                        });
                 });
-        }
-    });
+        });
 }
