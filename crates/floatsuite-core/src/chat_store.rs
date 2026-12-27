@@ -22,6 +22,60 @@ static LAST_CHAT_TS_MS: AtomicI64 = AtomicI64::new(0);
 /// File extension used for FloatSuite AI chat conversation files.
 pub const CHAT_FILE_EXT: &str = "chat";
 
+/// Metadata summary for one persisted AI assistant conversation session (`.floatsuite/chat/*.chat`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiSessionSummary {
+    pub id: i64,
+    pub title: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub message_count: u64,
+}
+
+/// Serializable image attachment stored inside `.chat` message lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedAiImage {
+    pub id: u64,
+    pub label: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub size_bytes: usize,
+    pub data_url: String,
+}
+
+/// Serializable tool-call step stored inside `.chat` message lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedAiToolCall {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub output_preview: String,
+    pub ok: bool,
+    pub done: bool,
+}
+
+/// Persisted AI chat message payload hydrated into UI state from `.chat` JSONL files.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedAiMessage {
+    pub role: String,
+    pub content: String,
+    pub reasoning: String,
+    pub thinking_secs: Option<f32>,
+    pub context_label: Option<String>,
+    pub wire_content: String,
+    #[serde(default)]
+    pub images: Vec<PersistedAiImage>,
+    #[serde(default)]
+    pub tool_calls: Vec<PersistedAiToolCall>,
+    #[serde(default)]
+    pub interrupted: bool,
+    #[serde(default)]
+    pub compacted_count: usize,
+    #[serde(default)]
+    pub created_at: Option<i64>,
+}
+
 /// Header metadata written on line 1 of a `.chat` JSONL file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatFileMeta {

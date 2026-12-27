@@ -10,7 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpui::{App, AppControl, BaseColor, Color, Theme, Ui};
 use floatsuite_core::chat_store::{
-    ChatFileDocument, ChatFileMeta, ChatFileSummary, is_chat_file, new_chat_id, now_unix_secs,
+    AiSessionSummary, ChatFileDocument, ChatFileMeta, ChatFileSummary, PersistedAiImage,
+    PersistedAiMessage, PersistedAiToolCall, is_chat_file, new_chat_id, now_unix_secs,
     title_from_chat_path, unique_chat_path, write_chat_file,
 };
 use floatsuite_core::http_file::{HttpFileDoc, parse_http_file, serialize_http_file};
@@ -18,9 +19,6 @@ use floatsuite_core::http_wire::{
     MAX_INLINE_EDIT_BYTES, RawHttpRequest, RawHttpResponse, RequestBody, TargetEndpoint,
     decompress_body_prefix, format_pretty_message, parse_request_head, split_head_and_body,
     to_curl_command, toggle_request_method,
-};
-use floatsuite_core::plugin_data::{
-    AiSessionSummary, PersistedAiImage, PersistedAiMessage, PersistedAiToolCall,
 };
 use floatsuite_core::proxy_rules::{
     HostOverrideRule, MatchReplaceRule, MatchReplaceScope, ProxyRuntimeRules, UpstreamProxyKind,
@@ -244,7 +242,7 @@ pub struct GlobalSearchState {
 }
 
 impl GlobalSearchState {
-    /// Total matches across all active sources (files + History + Proxy + data.db + Plugins).
+    /// Total matches across all active sources (files + History + Proxy + SQLite DBs + Plugins).
     pub fn total_all_matches(&self) -> usize {
         self.total_matches
             + self.history_hits.len()
@@ -284,7 +282,6 @@ impl GlobalSearchState {
 pub enum QuickOpenModule {
     Proxy,
     History,
-    Database,
     Plugins,
     Settings,
 }
@@ -3083,7 +3080,7 @@ impl FloatSuiteApp {
         // tearing down its store so tool calls and partial replies are persisted to `.chat`.
         self.flush_all_running_ai_sessions_sync();
         let next_workspace_gen = self.workspace_gen.saturating_add(1);
-        let (_, plugin_db_warning) = self
+        let _ = self
             .backend
             .open_workspace_store_with_gen(&ws, next_workspace_gen)?;
         let fs_tree = ws
@@ -3214,15 +3211,11 @@ impl FloatSuiteApp {
             self.refresh_ai_models();
             self.lookup_ai_model_info();
         }
-        self.status_message = if let Some(warn) = plugin_db_warning {
-            Some(warn)
+        self.status_message = Some(if is_trusted {
+            "工作区已打开".to_owned()
         } else {
-            Some(if is_trusted {
-                "工作区已打开".to_owned()
-            } else {
-                "工作区已打开（受限模式 · 插件未启用）".to_owned()
-            })
-        };
+            "工作区已打开（受限模式 · 插件未启用）".to_owned()
+        });
         Ok(())
     }
 
@@ -3774,7 +3767,7 @@ impl FloatSuiteApp {
                 src == ws.root
                     || src == ws.floatsuite_dir()
                     || src == ws.history_db_path()
-                    || src == ws.data_db_path()
+                    || src == ws.data_dir()
                     || src == ws.stream_proxy_path()
             })
         {
@@ -4488,15 +4481,7 @@ impl FloatSuiteApp {
             self.open_proxy_tab();
             return;
         }
-        let is_sqlite = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| {
-                e.eq_ignore_ascii_case("db")
-                    || e.eq_ignore_ascii_case("sqlite")
-                    || e.eq_ignore_ascii_case("sqlite3")
-            });
-        if is_sqlite {
+        if Self::is_sqlite_file_path(&path) {
             self.open_database_tab(path);
             return;
         }
@@ -4935,7 +4920,7 @@ impl FloatSuiteApp {
             .load_ai_session_messages(self.ai.session_gen, sid, path);
     }
 
-    /// Opens or focuses a read-only SQLite preview tab for `path` (e.g. `.floatsuite/data.db`
+    /// Opens or focuses a read-only SQLite preview tab for `path` (e.g. `.floatsuite/data/<plugin>/*.db`
     /// or any `.db`/`.sqlite`/`.sqlite3` file).
     pub fn open_database_tab(&mut self, path: PathBuf) {
         self.tree_selected = Some(path.clone());
@@ -5206,7 +5191,7 @@ impl FloatSuiteApp {
         );
     }
 
-    /// Clears `fs.state` for `plugin_id` and resets local UI control values before re-rendering.
+    /// Clears `.floatsuite/data/<plugin-id>/` and resets local UI control values before re-rendering.
     pub fn clear_plugin_page_state(&mut self, plugin_id: &str) {
         self.backend.plugin_manager().clear_plugin_state(plugin_id);
         if let Some(entry) = self.plugin_pages.get_mut(plugin_id) {
@@ -9317,11 +9302,46 @@ impl FloatSuiteApp {
         self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
     }
 
+    fn is_sqlite_file_path(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                e.eq_ignore_ascii_case("db")
+                    || e.eq_ignore_ascii_case("sqlite")
+                    || e.eq_ignore_ascii_case("sqlite3")
+            })
+    }
+
     fn apply_open_database_spec(&mut self, spec: OpenDatabaseSpec) {
         let Some(ws) = &self.workspace else {
             return;
         };
-        let db_path = ws.data_db_path();
+        let data_dir = ws.data_dir();
+        let mut found_db: Option<PathBuf> = None;
+        if let Ok(entries) = fs::read_dir(&data_dir) {
+            'outer: for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && Self::is_sqlite_file_path(&p) {
+                    found_db = Some(p);
+                    break;
+                }
+                if p.is_dir()
+                    && let Ok(sub) = fs::read_dir(&p)
+                {
+                    for s in sub.flatten() {
+                        let sp = s.path();
+                        if sp.is_file() && Self::is_sqlite_file_path(&sp) {
+                            found_db = Some(sp);
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(db_path) = found_db else {
+            self.set_status_message("当前 .floatsuite/data/ 目录下尚无 SQLite 数据库文件");
+            return;
+        };
         self.open_database_tab(db_path.clone());
         if let Some(table) = spec.table.filter(|t| !t.trim().is_empty())
             && let Some((&db_id, _)) = self.databases.iter().find(|(_, st)| st.path == db_path)
@@ -11533,14 +11553,14 @@ impl FloatSuiteApp {
         };
         let global_root = (search_files && self.global_search.include_global)
             .then(|| self.global_dir.root.clone());
-        let data_db_path = search_data
-            .then(|| self.workspace.as_ref().map(|ws| ws.data_db_path()))
+        let data_dir = search_data
+            .then(|| self.workspace.as_ref().map(|ws| ws.data_dir()))
             .flatten();
         let cancel = self.backend.start_workspace_search(
             next_id,
             ws_root,
             global_root,
-            data_db_path,
+            data_dir,
             query,
             dirty,
             search_files,
@@ -11602,7 +11622,7 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Jumps from a `data.db` global search hit straight to the SQLite viewer tab, selects
+    /// Jumps from a SQLite global search hit straight to the SQLite viewer tab, selects
     /// the matched table, and filters it by the search query (using the matched literal snippet
     /// when regex mode is active because SQLite table filtering uses literal `LIKE`).
     pub fn jump_to_sqlite_search_hit(&mut self, hit: &SqliteSearchHit) {
@@ -11711,7 +11731,6 @@ impl FloatSuiteApp {
                 let s = second.to_string_lossy().to_ascii_lowercase();
                 if s.starts_with("history.flow")
                     || s.starts_with("history.db")
-                    || s.starts_with("data.db")
                     || s == "agents.md"
                     || s == "stream.proxy"
                     || s == "config"
@@ -12007,16 +12026,6 @@ impl FloatSuiteApp {
             badge: Some("模块"),
             priority_boost: 35,
         });
-        if self.workspace.is_some() {
-            entries.push(QuickOpenEntry {
-                target: QuickOpenTarget::Module(QuickOpenModule::Database),
-                match_key: "data.db sqlite 数据库 database".to_owned(),
-                title: "data.db".to_owned(),
-                subtitle: "项目 SQLite 数据库浏览器".to_owned(),
-                badge: Some("模块"),
-                priority_boost: 30,
-            });
-        }
         entries.push(QuickOpenEntry {
             target: QuickOpenTarget::Module(QuickOpenModule::Plugins),
             match_key: "plugins 插件 管理 列表".to_owned(),
@@ -12057,7 +12066,7 @@ impl FloatSuiteApp {
                             db_path: db.path.clone(),
                             table: table.name.clone(),
                         },
-                        match_key: format!("{} data.db sqlite table 表", table.name),
+                        match_key: format!("{} sqlite table 表 {}", table.name, file_label(&db.path)),
                         title: table.name.clone(),
                         subtitle: format!("数据表 · {}", file_label(&db.path)),
                         badge: Some("数据表"),
@@ -12167,11 +12176,6 @@ impl FloatSuiteApp {
             QuickOpenTarget::Module(module) => match module {
                 QuickOpenModule::Proxy => self.open_proxy_tab(),
                 QuickOpenModule::History => self.open_history_tab(),
-                QuickOpenModule::Database => {
-                    if let Some(ws) = &self.workspace {
-                        self.open_database_tab(ws.data_db_path());
-                    }
-                }
                 QuickOpenModule::Plugins => self.open_plugins_tab(),
                 QuickOpenModule::Settings => self.open_settings_tab(SettingsSection::Workbench),
             },
@@ -15545,14 +15549,13 @@ mod tests {
             "repeater.response",
             "\"folder\"",
             "\"editor\"",
-            // Storage & SQLite custom tables (project-level only)
+            // Per-plugin workspace data directory & optional SQLite (project-level only)
             "globalThis.floatsuite",
-            "floatsuite.state",
-            "floatsuite.records",
-            "floatsuite.db",
-            "registerPluginTable",
-            "tableName",
-            "dropTable",
+            "floatsuite.data",
+            "floatsuite.data.sqlite",
+            "writeJson",
+            "appendJsonl",
+            "readJsonl",
             "queryOne",
             // Native crypto / encoding / compress / log
             "floatsuite.crypto",
@@ -15618,12 +15621,10 @@ mod tests {
             "readIdleTimeoutMs",
             "floatsuite.ui",
             "ui.refresh()",
-            "floatsuite.db.table",
             "taskList",
             "actions?:",
             "confirm?",
             "changeEvent",
-            "getOrSet",
         ] {
             assert!(
                 AI_SYSTEM_PROMPT.contains(needle),

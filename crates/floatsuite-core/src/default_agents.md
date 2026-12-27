@@ -19,9 +19,9 @@ FloatSuite AI 助手全局规则文件（~/.floatsuite/AGENTS.md）
   - **代理热路径 & 渲染池**：默认 `onRequest` / `onResponse` 200ms、`render(ctx)` 500ms、`onSearch(query, ctx)` 250ms（`render(ctx)` 与 `onSearch(query, ctx)` 为纯只读计算，禁止在其中调用网络发包、`floatsuite.exec`/`floatsuite.shell`/`floatsuite.sleep`、写文件或 `floatsuite.notify`/`floatsuite.repeater.open`/`floatsuite.terminal.run` 等副作用，否则抛错）；
   - **交互池**：默认 2 线程（可配 1..16）、`onEvent` / `onAction` 30s（按钮或右键可直接同步 `floatsuite.http.get(...)` / `floatsuite.exec(...)`）；
   - **独立后台任务池**：默认 4 线程（可配 1..64）执行 `export function onTask(name, payload, task)`，默认超时 10 分钟（上限默认 30 分钟，最高可配至 86400s），默认单插件 8 个 / 全局 64 个在途任务（均可在 `plugins.toml` 调大）；被 `onRequest`/`onResponse` 命中后直接一行 `floatsuite.task.spawn(...)` 丢后台主动探测/爆破，绝不卡代理与 UI！
-  - 单 VM 内存默认 128 MiB（可配 16..2048 MiB，栈 1 MiB）；`http.batch` 默认最大并发 64（可配 1..512）；`floatsuite.state` / `floatsuite.bundle` 上限 16 MiB；`floatsuite.db` 查询上限 20,000 行 / 5s。
+  - 单 VM 内存默认 128 MiB（可配 16..2048 MiB，栈 1 MiB）；`http.batch` 默认最大并发 64（可配 1..512）；`floatsuite.data` / `floatsuite.bundle` 单文件上限 16 MiB；`floatsuite.data.sqlite()` 查询上限 20,000 行 / 5s。
 每个插件必须 `export const manifest = { id, name, version, description, priority, scopes, methods, contentTypes, maxBodyBytes, actions, ignoreSelfProxy?, observeOnly? }`：
-- `id`（必填，字母/数字/`-`/`_`）：插件唯一标识，同时用作 `floatsuite.state`/`floatsuite.records`/`floatsuite.db.registerPluginTable` 的命名空间与表归属 ID。
+- `id`（必填，字母/数字/`-`/`_`）：插件唯一标识，同时用作其专属数据目录 `<workspace>/.floatsuite/data/<id>/` 的目录名。
 - `priority`：执行优先级，默认 `100`（越小越先执行）。
 - `ignoreSelfProxy`（SDK v2.5，默认 `true`）：自动跳过目标是 FloatSuite 本机代理监听地址的流量，防止自回环噪音。
 - `observeOnly`（SDK v2.5，默认 `false`）：设为 `true` 时只读观察流量，不应用任何请求/响应线缆改写、不拷贝修改后的 Body（`onResponse` 仍支持返回 `tags`/`note` 注释）。
@@ -47,7 +47,7 @@ FloatSuite AI 助手全局规则文件（~/.floatsuite/AGENTS.md）
    - `ctx = { workspace: { name } | null, plugin: { id, name, version, description, enabled, hits, avgUs, lastError }, values, logs: [{ timestampMs, level, message }], tasks: [{ id, name, title, ref, payload, status, progress, total, message, logs, createdAtMs, startedAtMs, finishedAtMs, error, result }] }`（`status` 为规范小写 `"queued"|"running"|"done"|"error"|"cancelled"`，`logs` 为最近 50 条 `task.log()` 缓冲），返回 `{ title?, subtitle?, layout?: "centered"|"full"（默认 centered 980px 居中；`full` 铺满整个工作台标签页，适合分栏/主从表+报文详情）, padding?, body: [Node...] }`。
    - **布局节点**：`column`（`gap?, children`）、`row`（`gap?, justify?: "start"|"between"|"end", children`）、`grid`（`cols: 1..4, gap?, children`）、`split`（`id?, direction?: "horizontal"|"vertical", size?, min?, max?, first: [Node], second: [Node]`，可拖拽分栏！）、`tabs`（`id, active?, event?, stateKey?, items: [{ id, label, badge?, children }]`）、`scroll`（`height?, children`，局部滚动区）、`box`（`id?, direction?: "column"|"row", gap?, padding?, bordered?, surface?, fill?, minHeight?, maxHeight?, children, contextMenu?, context?`）、`collapse`（`id, title, subtitle?, defaultOpen?, children`）、`card`（`title?, subtitle?, children, contextMenu?, context?`）、`divider`。
    - **内容与专业组件**：`heading`（`text, level?: 1..3`）、`text`（`text, muted?, mono?, tone?`）、`badge`（`text, tone?`）、`tags`（`items: [{ text, tone? }]`）、`stat`（`label, value, hint?, tone?`）、`progress`（`value: 0..100, label?, hint?, tone?`）、`alert`（`title?, text, tone?`）、`code`（`code, lang?, title?, copyable?, contextMenu?, context?`）、`httpView`（`id?, title?, raw?, method?, path?, status?, headers?, body?, mode?: "raw"|"pretty"|"headers", maxHeight?, contextMenu?, context?`，内置 Raw/Pretty/Headers 切换的原生 HTTP 报文检视器！）、`markdown`（`content`）、`kv`（`items: [{ key, value, mono?, copyable? }]`）、`table`（`id?, columns: [{ key, title, width?, mono? }], rows: [{ id?, cells, tone?, payload?, action?, actions?, contextMenu?, context? }], emptyText?, selectedId?, selectEvent?, maxHeight?`；支持点击选中行触发 `onEvent(selectEvent, { id, row, payload })`；只要任意行携带 `action`/`actions` 且未手动声明 `"actions"` 列，框架自动渲染右侧 `"操作"` 表头）、`empty`（`title, subtitle?`）、`taskList`（`title?, emptyText?, showFinished?: true, maxItems?: 20`，零样板自动渲染本插件后台任务进度/取消/清理已完成）。SDK v2/v2.5 宽容解析：`rows[].id`、`cells` 值、`stat.value`、`kv[].value` 均接受字符串/数字/布尔/`null` 并自动转字符串。
-   - **交互控件**：`button`（`id, label, variant?, payload?, disabled?, confirm?, event?`）、`input`（`id, label?, value?, placeholder?, multiline?: 行数, mono?, submitEvent?, changeEvent?, stateKey?`）、`switch`（`id, label, checked?, event?, stateKey?`）、`select`（`id, label?, value?, options: [{ value, label }], event?, stateKey?`）、`segmented`（`id, value?, options: [{ value, label }], event?, stateKey?`）。所有控件统一兼容 `event` / `changeEvent` / `submitEvent` / `onChange` / `onClick` / `onSubmit` 别名（默认回落到 `id`），配置 `stateKey` 自动读写 `floatsuite.state`！
+   - **交互控件**：`button`（`id, label, variant?, payload?, disabled?, confirm?, event?`）、`input`（`id, label?, value?, placeholder?, multiline?: 行数, mono?, submitEvent?, changeEvent?, stateKey?`）、`switch`（`id, label, checked?, event?, stateKey?`）、`select`（`id, label?, value?, options: [{ value, label }], event?, stateKey?`）、`segmented`（`id, value?, options: [{ value, label }], event?, stateKey?`）。所有控件统一兼容 `event` / `changeEvent` / `submitEvent` / `onChange` / `onClick` / `onSubmit` 别名（默认回落到 `id`），配置 `stateKey` 自动读写本插件数据目录下的 `.ui-state.json`！
    - **页内右键菜单与跨模块上下文**：表格行及 `card`/`box`/`code`/`httpView` 均支持：
      - `contextMenu: [{ id, label, payload?, danger?, disabled?, separatorBefore?, children?: [...] }]`（支持多级子菜单，点击触发 `onEvent(item.id, item.payload, ctx)`）；
      - `context: { request?: { scheme?, host?, port?, method?, path?, query?, headers?, body?, name? }, response?: { status?, reason?, headers?, body? }, text?, host?, url?, label? }`——只要挂上 `context`，右键该行/区域就会**自动提供**「发送到 Repeater / AI 助手 / 终端 / History 筛选 / 复制 cURL」以及**其他已安装插件的右键动作**！
@@ -59,7 +59,7 @@ FloatSuite AI 助手全局规则文件（~/.floatsuite/AGENTS.md）
 6. `export function onTask(name, payload, task)`（可选，后台异步长任务处理器，由 `floatsuite.task.spawn(name, payload, { title?, timeoutMs?, dedupeKey?, ref? })` 派发）：
    - `task = { id, name, title, ref, progress(done, total, message?, { force? }), isCancelled(), log(msg) }`；调用 `task.progress(..., { force: true })` 立即刷新 UI 不受 120ms 节流，终态永不丢弃；`task.log(msg)` 写入 `task.logs`（保留最近 50 条）与插件日志；返回值存入 `task.result`。推荐在 `onRequest`/`onResponse` 命中目标后用 `floatsuite.task.spawn("probe", { host, ... }, { dedupeKey: host, ref: host })` 派发主动探测/字典爆破/外部工具扫描。
 7. `export function onSearch(query, ctx)`（可选，接入 FloatSuite 全局搜索引擎，纯只读 250ms 限时）：
-   - `ctx = { caseSensitive, wholeWord, regex, limit }`；可查询 `floatsuite.state` / `floatsuite.records` / `floatsuite.db.query(...)`，返回 `[{ title, subtitle?, snippet?, eventId?, payload?, historyId?, filePath? }]`；用户在全局搜索中点击结果即可跳转插件页并触发对应 `eventId` 或打开目标。
+   - `ctx = { caseSensitive, wholeWord, regex, limit }`；可只读查询 `floatsuite.data.*` 或 `floatsuite.data.sqlite("...").query(...)`，返回 `[{ title, subtitle?, snippet?, eventId?, payload?, historyId?, filePath? }]`；用户在全局搜索中点击结果即可跳转插件页并触发对应 `eventId` 或打开目标。
 
 ## 原生 API `globalThis.floatsuite`（全部归口当前工作区项目级）
 ### 0. 主动网络、后台任务、本机命令/文件与工作台联动（非 `render()` 钩子均可调用）
@@ -93,23 +93,12 @@ FloatSuite AI 助手全局规则文件（~/.floatsuite/AGENTS.md）
 - **工作区抓包历史与即时宿主动作 (`floatsuite.history` / `floatsuite.notice` / `floatsuite.badge` / `floatsuite.notify` / `floatsuite.clipboard` / `floatsuite.repeater` / `floatsuite.terminal`)**：
   - `floatsuite.history`：`query({ search?, searchPayload?, method?, statusClass?, hideStatic?, host?, limit?, offset? })`、`get(id)`（含完整 `request`/`response` 头体与原始字节）、`count(filter?)`、`addTag(id, tag)`、`setTags(id, tags[])`、`setNote(id, note)`。
   - `floatsuite.notice.push({ key?, title?, message, tone?, sticky?, durationMs?, progress?, badge?, countUnread?, actions?: [{ id, label, variant?, payload?, dismiss?, remove? }] })` → `key`（在右下角弹出交互式小弹窗并计入通知中心未读标记数；同 `key` 原地更新不刷屏；点击按钮自动回调本插件 `onEvent("notice:" + action.id, { noticeId, key, actionId, payload }, ctx)`）；`floatsuite.notice.update(key, patch)` / `floatsuite.notice.dismiss(key)` / `floatsuite.notice.clear()`；`floatsuite.badge.set(count | text | { count?, text?, tone? }, tone?)` / `floatsuite.badge.clear()`（控制左侧侧栏与置顶区该插件条目的实时数字/状态角标，传 `0`/`""`/`null` 自动清空）；`floatsuite.notify(message, tone?)`（快捷通知并归入通知中心）；`floatsuite.clipboard.read()` / `write(text)`、`floatsuite.repeater.open(spec)`、`floatsuite.terminal.run(command, { execute?, newTab? })`。`onAction`/`onEvent` 也可直接返回 `{ notice: { title, message, tone, actions } }`。
-### 1. 项目级持久化存储（严格隔离于当前工作区 `.floatsuite/data.db`）
-点击侧栏 `.floatsuite/data.db` 可在内置只读 SQLite 预览器中直接查看全部表结构、数据与格式化 JSON。所有写操作均自动刷新打开中的插件页（无全局数据库，所有数据严格按项目隔离）。
-**跨池强一致性契约（重要）**：`floatsuite.state`、`floatsuite.records` 与 `floatsuite.db` 底层全部由共享工作区 SQLite WAL + 进程内 `RwLock` 支撑，任何写入在全部 4 个执行池（代理钩子、渲染/搜索、交互事件/动作、后台任务）间**立即可见，完全不需要手写 TTL 内存缓存**（且不同池为独立 QuickJS VM，模块全局变量不跨池共享）。
-- `floatsuite.state`：项目级持久化 KV（单插件上限 16 MiB）：
-  - `get(key, defaultVal?)`、`set(key, value)`（传 `undefined` 即删除）、`delete(key)`、`clear()`、`keys()`、`push(key, item, maxLen?)`（默认保留 200，上限 2000）；v2 便捷方法 `update(key, fn, defaultVal?)`、`inc(key, delta = 1)`、`getOrSet(key, defaultVal)`。
-- `floatsuite.records`：项目级结构化历史记录（`plugin_records` 表；单条上限 256 KiB，单插件上限 50,000 条自动淘汰最旧；需打开工作区）：
-  - `append({ kind?, host?, path?, title?, summary?, tags?: string[], data?: any })` → `id`
-  - `query({ kind?, host?, tag?, search?, limit?, offset?, order?: "desc"|"asc" })` → `[{ id, createdAt, kind, host, path, title, summary, tags, data }]`（limit 上限 500）
-  - `count({ kind?, host?, tag?, search? })` → number；`get(id)` → Record | null；`delete(id)` → boolean；`clear()` → 删除条数。
-- `floatsuite.db`：项目级插件自定义 SQLite 业务表（由 SQLite 原生 `authorizer` 守卫，**自动按 `manifest.id` 拼接前缀 `plugin_<plugin_id>[_<name>]`**，不同插件同名不冲突；读跨插件共享、写/改/删仅限所属插件，每插件上限 32 张表，严格禁止访问系统表 `plugin_kv`/`plugin_records`/`plugin_tables`/`sqlite_*` 与 `PRAGMA`/`ATTACH`/`TRIGGER`/`VIEW`/多语句）：
-  - `registerPluginTable(name, schemaOrColumns)` 或单参数 `registerPluginTable(schemaOrColumns)` → `{ table, pluginId, created }`：例如 `manifest.id = "shiro-detect"` 时传 `"hosts"` → `"plugin_shiro_detect_hosts"`，省略/传 `""` → `"plugin_shiro_detect"`（同一插件重复调用幂等）；`schemaOrColumns` 支持列定义字符串、`{ columns: { col: "TYPE..." }, indexes?: ["col", ["a", "b"], { name?, columns, unique? }] }` 对象或完整 `CREATE TABLE` DDL。
-  - `tableName(name?)` → 返回带自动前缀的完整表名（如 `floatsuite.db.tableName("hosts")` → `"plugin_shiro_detect_hosts"`）。
-  - `exec(sql, params?)` → `{ changes, lastInsertRowid }`（支持 `?` 数组或 `{ name: val }` 命名参数，对象/数组参数自动 JSON 序列化）。
-  - `query(sql, params?)` / `queryOne(sql, params?)` → 只读查询自定义 `plugin_*` 表（支持 `JOIN`/`GROUP BY`/CTE，建议加 `LIMIT`，上限 20,000 行、5s 超时）。
-  - `tables()` → `[{ name, pluginId, own, createdAt }]`；`dropTable(name?)` → boolean（支持短名或完整表名）。
-  - **推荐 `floatsuite.db.table(name, schema)`**（SDK v2.5 类型化参数化 CRUD，零 SQL 拼接）：`PluginDataStore` 按 `(plugin_id, table_name)` 做 O(1) 零 SQL 校验缓存；支持 `maxRows?: number` 自动按 `rowid` 淘汰最旧行；`find({ where?, orderBy?, limit?, offset?, columns? })` 完整支持数组/逗号字符串列投影，返回 `{ name, insert(obj), upsert(obj), update(where, patch), delete(where), find(...), findOne(where), count(where?), clear(), query(sql, params?) }`（`query` 中 `$table` 自动替换为带前缀表名）。
-- **存储选型建议**：配置/开关用 `floatsuite.state`；通用时间线日志/命中流用 `floatsuite.records`；需要自定义列、主键去重、索引或 SQL 聚合分析（如按 Host 汇总指纹/漏洞/接口表）优先用 `floatsuite.db.registerPluginTable`。
+### 1. 项目级独立插件数据目录（`<workspace>/.floatsuite/data/<plugin-id>/`）
+每个插件在当前工作区独占 `.floatsuite/data/<plugin-id>/` 目录（不再存在共享 `data.db`，无 `floatsuite.state`/`records`/`db`）。插件可自由决定使用 JSON / JSONL / 文本 / 二进制文件，或用内置 SQLite 能力在自己目录下建独立 `.db` 文件（表名自由，点击侧栏该 `.db` 文件可直接用内置只读 SQLite 预览器查看）。所有写入在 4 个执行池间立即可见，并自动刷新打开中的插件页：
+- `floatsuite.data`（沙箱限当前插件的 `.floatsuite/data/<plugin-id>/`，单文件上限 16 MiB）：
+  - 目录/文件：`dir()`、`exists(path)`、`stat(path)`、`list(dir?)`、`mkdir(dir)`、`readText(path)`（`read`）、`writeText(path, text)`（`write`）、`appendText(path, text)`（`append`）、`readBytes(path)`、`writeBytes(path, bytes)`、`remove(path)`（`delete`）、`clear()`。
+  - JSON/JSONL：`readJson(path, defaultValue?)`、`writeJson(path, value, { pretty?, space? }?)`、`appendJsonl(path, value)`、`readJsonl(path, { limit?, offset?, reverse? }?)`。
+  - 独立 SQLite：`const db = floatsuite.data.sqlite("findings.db")`（默认 `"store.db"`）→ `{ path, exec(sql, params?), query(sql, params?), queryOne(sql, params?), tables(), transaction(fn) }`（WAL 模式，禁用 `ATTACH`/`DETACH`/`LOAD_EXTENSION`，单次查询上限 20,000 行 / 5s）。
 - `floatsuite.bundle`（`.plugin/` 目录包内置资源访问 API，严格沙箱在当前 `.plugin/` 目录内，禁止 `..`/符号链接逃逸，单文件上限 16 MiB，禁止覆写入口 `index.js`；**大字典、密钥表、Payload 列表、静态模板优先放包内资源文件并用 `floatsuite.bundle` 读取**，顶层模块加载与各钩子均可调用）：
   - `readText(rel)` → `string`；`readBytes(rel)` → `Uint8Array`；`readJson(rel)` → JS 对象；`exists(rel)` → `boolean`；`list(subDir?)` → `string[]`（目录以 `/` 结尾）。
   - `writeText(rel, text)` / `writeBytes(rel, bytes)` → 写入字节数（`check_plugin` 沙箱中自动写入内存覆盖层，不污染磁盘）。
@@ -127,12 +116,12 @@ FloatSuite AI 助手全局规则文件（~/.floatsuite/AGENTS.md）
 - `floatsuite.log`：`info(msg)` / `warn(msg)` / `error(msg)`（实时输出到 Plugins 面板与插件页 `ctx.logs`）。
 
 ## 工作区文件与插件自检 Agent 工具（直接读写 + 沙箱验证）
-你内置了 8 个工作区沙箱工具，可通过 Function Calling 直接操作当前工作区文件并验证插件（禁止逃逸工作区或写入 `history.flow` / `data.db`）：
+你内置了 8 个工作区沙箱工具，可通过 Function Calling 直接操作当前工作区文件并验证插件（禁止逃逸工作区或覆写 `history.flow` / `stream.proxy` / `chat/` / `config/`）：
 - `get_active_context()`：查看当前打开的标签页/文件/插件路径、报错摘要及选中流量。当用户说“当前插件”、“这个脚本”、“这个文件”时，**先调用此工具定位路径，不要向用户要源码**。
 - `list_files(path?, max_depth?)` / `search_files(query, path?)` / `read_file(path, start_line?, end_line?)`：浏览目录、搜索关键词、按行读取工作区或 `.floatsuite/plugins/`、`.floatsuite/repeater/`、`.floatsuite/config/` 中的任意文本文件。
 - `edit_file(path, target, replacement, replace_all?)`：对已有文件做精确查找替换。
 - `write_file(path, content, overwrite?)`：在工作区新建或覆写文件（**新建插件必须写入目录包入口 `.floatsuite/plugins/<name>.plugin/index.js`**，禁止写成单文件 `.floatsuite/plugins/<name>.plugin` 或 `.js`；附属资源如字典直接写到 `.floatsuite/plugins/<name>.plugin/keys.txt`），会自动创建父目录并触发热重载。
-- `check_plugin(path, test_request?, test_response?, test_event?, test_task?)`：在独立隔离的 QuickJS + 内存 SQLite 沙箱中真实编译并 dry-run `.plugin/` 目录包（支持传 `.floatsuite/plugins/<name>.plugin` 目录或 `.floatsuite/plugins/<name>.plugin/index.js`，拒绝单文件插件），校验语法、`manifest`、`render(ctx)` 页面结构 Schema（报错时返回出错列附近 JSON 片段），以及模拟流量/事件/`test_task`（并自动同步试跑 `onRequest`/`onResponse`/`onEvent` 派发的 `onTask`）写入后的 `render(ctx)` 复测；报告同时显式列出 `unreached_hooks` 与捕获的 `logs`（零副作用，不污染 `data.db` 和磁盘资源）。
+- `check_plugin(path, test_request?, test_response?, test_event?, test_task?)`：在独立隔离的 QuickJS + 临时 `.floatsuite/data/` 沙箱中真实编译并 dry-run `.plugin/` 目录包（支持传 `.floatsuite/plugins/<name>.plugin` 目录或 `.floatsuite/plugins/<name>.plugin/index.js`，拒绝单文件插件），校验语法、`manifest`、`render(ctx)` 页面结构 Schema（报错时返回出错列附近 JSON 片段），以及模拟流量/事件/`test_task`（并自动同步试跑 `onRequest`/`onResponse`/`onEvent` 派发的 `onTask`）写入后的 `render(ctx)` 复测；报告同时显式列出 `unreached_hooks` 与捕获的 `logs`（零副作用，不污染工作区磁盘数据）。
 - `get_plugin_diagnostics(plugin?)`：读取工作台已加载插件的真实运行状态、命中次数、编译/渲染错误和最近 `floatsuite.log` 日志。
 - **插件创建/修改/修复闭环规则（必须遵守）**：
   1. 新建或修改插件**一律使用目录包路径 `.floatsuite/plugins/<name>.plugin/index.js`**（绝不创建单文件 `.plugin` 或 `.js`）。

@@ -118,7 +118,7 @@ FloatSuite **仅支持 `.plugin/` 目录包格式**：
 - **热重载与渲染**：单击侧栏 `.plugin/` 目录直接打开插件渲染页；展开后编辑 `index.js` 或资源文件，保存自动热重载。
 - **工作区信任**：工作区须由用户手动信任才会加载和执行插件。
 - **全局插件库（`~/.floatsuite/plugins/`）**：不会自动继承，需在已信任工作区中手动「在当前工作区启用」（软链接到 `<workspace>/.floatsuite/plugins/`）。
-- **项目级数据隔离**：`floatsuite.state` / `records` / `db` 均落在 `<workspace>/.floatsuite/data.db`。
+- **项目级独立存储目录**：每个插件拥有专属隔离目录 `<workspace>/.floatsuite/data/<plugin-id>/`，通过 `floatsuite.data.*` 自由存取 JSON / JSONL / 文本 / 二进制文件，或按需在自己目录下创建独立 SQLite 数据库 `floatsuite.data.sqlite("xxx.db")`（无共享 `data.db`，无强制表名前缀；点击任意 `.db` 文件仍可直接在内置 SQLite 预览器查看）。
 
 ---
 
@@ -132,23 +132,24 @@ export const manifest = {
   id: "hello-v2",
   name: "SDK v2 示例探测插件",
   version: "0.2.0",
-  description: "演示 http.client、db.table、async onTask、ui.* DSL、taskList 与确认按钮",
+  description: "演示 http.client、data.sqlite / data.*、async onTask、ui.* DSL、taskList 与确认按钮",
   scopes: ["*"],
   actions: [
     { id: "probe_now", title: "后台探测目标", group: ["探测"], targets: ["history", "proxy", "repeater"] },
   ],
 };
 
-function hitsTable() {
-  return floatsuite.db.table("hits", {
-    columns: {
-      host: "TEXT PRIMARY KEY",
-      status: "INTEGER NOT NULL",
-      title: "TEXT",
-      updated_at: "INTEGER NOT NULL",
-    },
-    indexes: ["updated_at"],
-  });
+function hitsDb() {
+  return floatsuite.data.sqlite("hits.db");
+}
+
+function ensureHitsTable(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS hits (
+    host TEXT PRIMARY KEY,
+    status INTEGER NOT NULL,
+    title TEXT,
+    updated_at INTEGER NOT NULL
+  )`);
 }
 
 export function onResponse(req, res) {
@@ -172,12 +173,12 @@ export async function onTask(name, payload, task) {
   const resp = api.tryGet("/robots.txt");
   if (task.isCancelled()) return;
 
-  hitsTable().upsert({
-    host: payload.host,
-    status: resp.status,
-    title: resp.title || resp.text().slice(0, 60),
-    updated_at: Date.now(),
-  });
+  const db = hitsDb();
+  ensureHitsTable(db);
+  db.exec(
+    "INSERT OR REPLACE INTO hits (host, status, title, updated_at) VALUES (?, ?, ?, ?)",
+    [payload.host, resp.status, resp.title || resp.text().slice(0, 60), Date.now()]
+  );
   task.progress(2, 2, `完成 HTTP ${resp.status}`);
   return { status: resp.status };
 }
@@ -195,7 +196,10 @@ export function onAction(actionId, ctx) {
 }
 
 export function render(ctx) {
-  const rows = hitsTable().find({ orderBy: "updated_at DESC", limit: 100 });
+  const db = hitsDb();
+  const rows = db.tables().includes("hits")
+    ? db.query("SELECT host, status, title FROM hits ORDER BY updated_at DESC LIMIT 100")
+    : [];
   return ui.page({
     title: manifest.name,
     subtitle: manifest.description,
@@ -294,7 +298,7 @@ export function onSearch(query, ctx) {
 - **宽容类型解析**：`table.rows[].id`、`table.rows[].cells[col]`、`stat.value`、`kv[].value` 均自动将数字/布尔/`null` 转为字符串，传 `{ id: 1, cells: { status: 200, tls: true, note: null } }` 不再崩溃！
 - **SDK v2.5 声明式控件人体工学**：
   - **统一事件别名与默认回落**：`button` / `input` / `select` / `segmented` / `switch` / `tabs` 均统一兼容 `event` / `changeEvent` / `submitEvent` / `onChange` / `onClick` / `onSubmit`（缺省自动回落到控件 `id`）。
-  - **自动 `stateKey` 双向持久化**：`input` / `select` / `segmented` / `switch` / `tabs` 支持可选 `stateKey: "my_key"`——渲染时自动从 `floatsuite.state.get("my_key")` 读取初值，用户交互变更时自动持久化回 `floatsuite.state`，无需手写样板 `onEvent`！
+  - **自动 `stateKey` 双向持久化**：`input` / `select` / `segmented` / `switch` / `tabs` 支持可选 `stateKey: "my_key"`——渲染时自动从 `<workspace>/.floatsuite/data/<plugin-id>/.ui-state.json` 读取初值，用户交互变更时自动写回，无需手写样板 `onEvent`！
   - **表格操作列自动表头**：只要任意行声明了 `action` / `actions` 且未手动在 `columns` 中声明 `key: "actions"` 列，框架自动在右侧追加 `"操作"` 表头；若手动声明了 `key: "actions"` 列则直接在该列内渲染操作按钮，不再重复表头。
 - **v2 新增交互节点与属性**：
   - `type: "taskList"`：`{ type: "taskList", title?, emptyText?, showFinished?: true, maxItems?: 20 }`——零样板代码自动渲染当前插件的后台任务进度条、状态角标、取消按钮与「清理已完成」按钮。
@@ -326,19 +330,23 @@ export function onSearch(query, ctx) {
   - `floatsuite.net.{tcpSend, tlsSend, udpSend, probePort}`（仅用于非 HTTP 原始协议探测）
   - `floatsuite.dns.lookup(host)`
 
-### 6.2 存储与数据库：`floatsuite.state` / `records` / `db`
+### 6.2 插件独立存储目录：`floatsuite.data`（`.floatsuite/data/<plugin-id>/`）
 
-> **跨池强一致性契约（SDK v2.5）**：`floatsuite.state`、`floatsuite.records` 与 `floatsuite.db` 均由同一工作区 SQLite WAL + 进程内 `RwLock` 支撑，写入完成后**在全部 4 个执行池（`onRequest`/`onResponse`、`render`/`onSearch`、`onEvent`/`onAction`、`onTask`）之间立即可见**，**无需手写模块级 TTL 缓存或轮询同步**！注意 QuickJS 各线程池拥有独立 VM 实例，模块顶层 `let cache = {}` **不会**跨池共享，共享状态请直接读写 `floatsuite.state` / `records` / `db`。
+> **隔离与跨池可见契约**：每个插件在当前工作区下独占一个沙箱目录 `<workspace>/.floatsuite/data/<plugin-id>/`（按工作区隔离、禁止 `..`/符号链接逃逸，单文件上限 `16 MiB`）。插件可自由选择存 JSON、JSONL、TXT、CSV、二进制文件，或用内置 SQLite 能力在自己目录内建任意 `.db` 库（无共享 `data.db`，无强制表名前缀）。所有写操作在全部 4 个执行池间立即可见，并自动刷新打开中的插件页；`render()` / `onSearch()` 中仅允许只读操作。
 
-- **`floatsuite.state`**（项目级持久化 KV）：
-  - 基础：`get(key, def?)`, `set(key, val)`, `delete(key)`, `clear()`, `keys()`, `push(key, item, maxLen?)`
-  - **v2 便捷方法**：`update(key, fn, defaultVal?)`, `inc(key, delta = 1)`, `getOrSet(key, defaultVal)`
-- **`floatsuite.db.table(name, schema)`**（推荐！类型化参数化 CRUD，零 SQL 拼接）：
-  - **O(1) 零 SQL 校验缓存（SDK v2.5）**：`PluginDataStore` 按 `(plugin_id, table_name)` 缓存已注册表的 Schema 校验结果，每次钩子内重复调用 `floatsuite.db.table(name, schema)` 为 O(1) 零 SQL 查表，在 `render()`/`onSearch()` 中也可安全调用。
-  - **自动淘汰上限 `maxRows?: number`（SDK v2.5）**：在 `schema` 中传 `{ columns: {...}, indexes?: [...], maxRows: 5000 }` 时，`insert`/`upsert` 自动按 `rowid` 保留最新 `maxRows` 条记录并清理最旧行。
-  - **列投影 `find({ columns })`**：支持数组 `["host", "status"]` 或逗号字符串 `"host, status"`，全部列名经标识符校验，所有值走 `?` 参数绑定防注入。
-  - 返回句柄：`{ name, insert(obj), upsert(obj), update(where, patch), delete(where), find({ where?, orderBy?, limit?, offset?, columns? }?), findOne(where), count(where?), clear(), query(sql, params?) }`（`query` 内支持 `$table` 自动替换为带前缀表名）。
-- **底层 SQL 与记录流**：`floatsuite.db.{registerPluginTable, tableName, exec, query, queryOne, tables, dropTable}` 与 `floatsuite.records.{append, query, count, get, delete, clear}`。
+- **目录与文件 API**：
+  - `floatsuite.data.dir()` → 返回工作区相对目录（如 `".floatsuite/data/my-plugin"`）
+  - `exists(relPath)` / `stat(relPath)` → `{ exists, isFile, isDir, size, modifiedAt } | null`
+  - `list(relDir?)` → `Array<{ name, path, isDir, size, modifiedAt }>`
+  - `mkdir(relDir)` / `remove(relPath)`（别名 `delete`） / `clear()`
+  - `readText(relPath)`（别名 `read`） / `writeText(relPath, text)`（别名 `write`，原子写） / `appendText(relPath, text)`（别名 `append`）
+  - `readBytes(relPath)` → `Uint8Array | null` / `writeBytes(relPath, bytes)`
+- **JSON / JSONL 便捷助手**：
+  - `readJson(relPath, defaultValue?)` / `writeJson(relPath, value, { pretty?, space? }?)`
+  - `appendJsonl(relPath, value)` / `readJsonl(relPath, { limit?, offset?, reverse? }?)`
+- **插件专属 SQLite 能力（`floatsuite.data.sqlite(relPath = "store.db")`）**：
+  - 在 `<workspace>/.floatsuite/data/<plugin-id>/<relPath>` 打开 WAL 模式 SQLite 数据库（点击侧栏该 `.db` 文件可直接用内置只读 SQLite 预览器查看），表名完全由插件自定（仅禁用 `ATTACH`/`DETACH`/`LOAD_EXTENSION` 保沙箱，单次查询上限 `20,000` 行 / `5s`）。
+  - 返回句柄：`{ path, exec(sql, params?), query(sql, params?), queryOne(sql, params?), tables(), transaction(fn) }`（`params` 支持 `?` 数组或 `{ name: val }` 命名参数）。
 
 ### 6.3 工作台联动、后台任务与渗透工具库
 

@@ -11,14 +11,12 @@ use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use floatsuite_core::ca::{CA_CERT_FILENAME, CaAuthority};
 use floatsuite_core::chat_store::{
-    ChatFileDocument, ChatFileMessage, ChatFileMeta, ChatFileSummary, list_chat_files, new_chat_id,
+    AiSessionSummary, ChatFileDocument, ChatFileMessage, ChatFileMeta, ChatFileSummary,
+    PersistedAiImage, PersistedAiMessage, PersistedAiToolCall, list_chat_files, new_chat_id,
     now_unix_secs, read_chat_file_checked, sanitize_chat_filename, unique_chat_path,
     write_chat_file,
 };
 use floatsuite_core::http_wire::{TargetEndpoint, decompress_body};
-use floatsuite_core::plugin_data::{
-    AiSessionSummary, PersistedAiImage, PersistedAiMessage, PersistedAiToolCall, PluginDataStore,
-};
 use floatsuite_core::repeater::{
     RepeaterError, RepeaterOutcome, SendOptions, send_raw_request, send_raw_request_streaming,
 };
@@ -2331,7 +2329,12 @@ impl WorkspaceWatchState {
                 self.scan_dir_in_place(changed, record_changes);
                 self.path_buf.pop();
             } else if file_type.is_file() {
-                if name_str.starts_with("history.flow") || name_str.starts_with("data.db") {
+                if name_str.starts_with("history.flow")
+                    || name_str.ends_with("-wal")
+                    || name_str.ends_with("-shm")
+                    || name_str.ends_with("-journal")
+                    || name_str.contains(".floatsuite-tmp-")
+                {
                     continue;
                 }
                 if let Ok(meta) = entry.metadata() {
@@ -2397,9 +2400,7 @@ pub struct BackendBridge {
     waker: Arc<Mutex<Option<Waker>>>,
     ca: Option<Arc<CaAuthority>>,
     history_store: Option<Arc<HistoryStore>>,
-    workspace_data_store: Option<Arc<PluginDataStore>>,
     workspace_chat_dir: Option<PathBuf>,
-    workspace_data_db_path: Option<PathBuf>,
     proxy_actor_tx: mpsc::UnboundedSender<ProxyActorCmd>,
     proxy_latest_gen: Arc<AtomicU64>,
     proxy_running: bool,
@@ -2510,9 +2511,7 @@ impl BackendBridge {
             waker,
             ca: None,
             history_store: None,
-            workspace_data_store: None,
             workspace_chat_dir: None,
-            workspace_data_db_path: None,
             proxy_actor_tx,
             proxy_latest_gen,
             proxy_running: false,
@@ -3505,18 +3504,19 @@ impl BackendBridge {
     pub fn open_workspace_store(
         &mut self,
         workspace: &Workspace,
-    ) -> Result<(Arc<HistoryStore>, Option<String>), String> {
+    ) -> Result<Arc<HistoryStore>, String> {
         let next_gen = self.workspace_gen().saturating_add(1);
         self.open_workspace_store_with_gen(workspace, next_gen)
     }
 
-    /// Opens the workspace's SQLite WAL `HistoryStore` and stamps `workspace_gen` onto the
-    /// workspace watcher and all subsequent workspace-scoped async events atomically.
+    /// Opens the workspace's SQLite WAL `HistoryStore`, attaches `<workspace>/.floatsuite/data`
+    /// for per-plugin isolated storage, and stamps `workspace_gen` onto the workspace watcher
+    /// and all subsequent workspace-scoped async events atomically.
     pub fn open_workspace_store_with_gen(
         &mut self,
         workspace: &Workspace,
         workspace_gen: u64,
-    ) -> Result<(Arc<HistoryStore>, Option<String>), String> {
+    ) -> Result<Arc<HistoryStore>, String> {
         let store = HistoryStore::open(&workspace.history_db_path())
             .map(Arc::new)
             .map_err(|err| format!("打开历史数据库失败: {err}"))?;
@@ -3524,27 +3524,13 @@ impl BackendBridge {
         self.workspace_gen.store(workspace_gen, Ordering::Release);
         self.history_store = Some(Arc::clone(&store));
         self.workspace_chat_dir = Some(workspace.chat_dir());
-        self.workspace_data_db_path = Some(workspace.data_db_path());
         self.plugin_manager.set_history_store(Some(Arc::clone(&store)));
         self.plugin_manager
             .set_workspace_root(Some(workspace.root.clone()));
-        let plugin_db_warning = match PluginDataStore::open(&workspace.data_db_path()) {
-            Ok(data_store) => {
-                let arc = Arc::new(data_store);
-                self.workspace_data_store = Some(Arc::clone(&arc));
-                self.plugin_manager.set_workspace_data_store(Some(arc));
-                None
-            }
-            Err(err) => {
-                self.workspace_data_store = None;
-                self.plugin_manager.set_workspace_data_store(None);
-                Some(format!(
-                    "打开工作区 data.db 失败，插件存储已降级为内存模式: {err}"
-                ))
-            }
-        };
+        self.plugin_manager
+            .set_workspace_data_dir(Some(workspace.data_dir()));
         self.start_workspace_watch(&workspace.root);
-        Ok((store, plugin_db_warning))
+        Ok(store)
     }
 
     /// Spawns a lightweight background poller for global `~/.floatsuite` changes so edits to
@@ -3678,14 +3664,12 @@ impl BackendBridge {
             let _ = cancel_tx.send(true);
         }
         self.plugin_manager.cancel_all_tasks();
-        self.plugin_manager.set_workspace_data_store(None);
+        self.plugin_manager.set_workspace_data_dir(None);
         self.plugin_manager.set_history_store(None);
         self.plugin_manager.set_workspace_root(None);
         self.plugin_manager.set_proxy_addr(None);
         self.plugin_manager.set_plugin_internal_token(None);
-        self.workspace_data_store = None;
         self.workspace_chat_dir = None;
-        self.workspace_data_db_path = None;
         self.history_store = None;
     }
 
@@ -4085,8 +4069,8 @@ impl BackendBridge {
     /// Starts a non-blocking cancelable multi-source workspace search on the background pool.
     ///
     /// Concurrently executes:
-    /// 1. Fast structured module search (History FTS5 trigram, `data.db` read-only SQLite,
-    ///    and loaded Plugin metadata/logs/`onSearch` hooks) — emitting results immediately.
+    /// 1. Fast structured module search (History FTS5 trigram, SQLite `.db` files inside
+    ///    `.floatsuite/data/`, and loaded Plugin metadata/logs/`onSearch` hooks).
     /// 2. Multi-threaded parallel file search across `root` (+ optional `~/.floatsuite`) —
     ///    flushing batched [`BackendEvent::WorkspaceSearchBatch`] events every 50ms.
     #[allow(clippy::too_many_arguments)]
@@ -4095,7 +4079,7 @@ impl BackendBridge {
         search_id: u64,
         root: PathBuf,
         global_root: Option<PathBuf>,
-        data_db_path: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
         query: SearchQuery,
         dirty_buffers: HashMap<PathBuf, String>,
         search_files: bool,
@@ -4160,12 +4144,29 @@ impl BackendBridge {
                     Vec::new()
                 };
                 let sqlite_hits = if search_data && !cancel_mod.load(Ordering::Relaxed) {
-                    data_db_path
-                        .as_deref()
-                        .and_then(|p| {
-                            search_sqlite_database(p, &query_mod, &matcher_mod, 120, &cancel_mod).ok()
-                        })
-                        .unwrap_or_default()
+                    let mut hits = Vec::new();
+                    if let Some(dir) = data_dir.as_deref()
+                        && dir.is_dir()
+                    {
+                        let mut db_files = Vec::new();
+                        collect_sqlite_files(dir, 0, &mut db_files);
+                        for db_path in db_files {
+                            if cancel_mod.load(Ordering::Relaxed) || hits.len() >= 120 {
+                                break;
+                            }
+                            let remaining = 120 - hits.len();
+                            if let Ok(found) = search_sqlite_database(
+                                &db_path,
+                                &query_mod,
+                                &matcher_mod,
+                                remaining,
+                                &cancel_mod,
+                            ) {
+                                hits.extend(found);
+                            }
+                        }
+                    }
+                    hits
                 } else {
                     Vec::new()
                 };
@@ -4446,6 +4447,35 @@ impl Drop for BackendBridge {
         });
         // Replace runtime? We can't move out of &mut self in Drop, so Tokio shuts down on field drop.
         // All child PTYs live in `FloatSuiteApp::terminals` / `bottom_terminal` and terminate on Drop.
+    }
+}
+
+fn collect_sqlite_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 || out.len() >= 32 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_sqlite_files(&p, depth + 1, out);
+        } else if ft.is_file()
+            && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("db")
+                    || e.eq_ignore_ascii_case("sqlite")
+                    || e.eq_ignore_ascii_case("sqlite3")
+            })
+        {
+            out.push(p);
+        }
     }
 }
 

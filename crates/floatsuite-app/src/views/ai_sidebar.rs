@@ -2849,7 +2849,7 @@ fn show_trace_tool_row(ui: &mut Ui<'_>, msg_id: u64, tc: &AiToolCallStep, is_dar
 
 fn show_sessions_popover(
     ui: &mut Ui<'_>,
-    sessions: &[floatsuite_core::plugin_data::AiSessionSummary],
+    sessions: &[floatsuite_core::chat_store::AiSessionSummary],
     active_session_id: Option<i64>,
     is_dark: bool,
     action: &mut Option<AiSidebarAction>,

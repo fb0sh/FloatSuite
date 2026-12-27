@@ -7,8 +7,8 @@
 //! - `floatsuite.http.{client, parseRaw, buildRaw, toCurl, replay}`
 //! - Hook `req` / `res` / `ctx` prototypes (`header`, `json`, `params`, `cookies`, `replay`,
 //!   `openInRepeater`, `toCurl`, `notify`, `copy`, `setBadge`)
-//! - `floatsuite.state.{update, inc, getOrSet}`
-//! - `floatsuite.db.table(name, schema)` parameterized CRUD handle
+//! - `floatsuite.data.{readJson, writeJson, appendJsonl, readJsonl, sqlite}`
+//! - `floatsuite.ui.*` declarative Winc UI DSL builders
 //! - `floatsuite.ui.*` declarative Winc UI builders
 
 use rquickjs::{Ctx, Result};
@@ -917,267 +917,103 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
   };
 
   // ---------------------------------------------------------------------------
-  // 5. floatsuite.state ergonomics: update, inc, getOrSet
+  // 5. floatsuite.data ergonomics: JSON / JSONL helpers + per-plugin SQLite
   // ---------------------------------------------------------------------------
-  if (fs.state) {
-    fs.state.update = function update(key, fn, defaultVal) {
-      if (typeof fn !== "function") {
-        throw new TypeError("floatsuite.state.update expects an updater function");
+  if (fs.data) {
+    fs.data.readJson = function readJson(relPath, defaultValue) {
+      const raw = fs.data.readText(relPath);
+      if (raw === null || raw === undefined || raw.trim() === "") {
+        return defaultValue === undefined ? null : defaultValue;
       }
-      const cur = fs.state.get(key, defaultVal);
-      const next = fn(cur);
-      fs.state.set(key, next);
-      return next;
+      try {
+        return JSON.parse(raw);
+      } catch (err) {
+        if (defaultValue !== undefined) return defaultValue;
+        throw new Error(`floatsuite.data.readJson(${relPath}): ${err && err.message ? err.message : err}`);
+      }
     };
 
-    fs.state.inc = function inc(key, delta) {
-      const step = delta === undefined ? 1 : Number(delta);
-      const cur = Number(fs.state.get(key, 0)) || 0;
-      const next = cur + step;
-      fs.state.set(key, next);
-      return next;
+    fs.data.writeJson = function writeJson(relPath, value, opts) {
+      const o = opts && typeof opts === "object" ? opts : {};
+      const indent =
+        o.space !== undefined
+          ? o.space
+          : o.pretty === false
+            ? 0
+            : 2;
+      const serialized = JSON.stringify(value, null, indent);
+      if (serialized === undefined) {
+        throw new TypeError("floatsuite.data.writeJson: value is not JSON-serializable");
+      }
+      return fs.data.writeText(relPath, serialized + "\n");
     };
 
-    fs.state.getOrSet = function getOrSet(key, defaultVal) {
-      const cur = fs.state.get(key);
-      if (cur !== undefined) return cur;
-      const val = typeof defaultVal === "function" ? defaultVal() : defaultVal;
-      fs.state.set(key, val);
-      return val;
+    fs.data.appendJsonl = function appendJsonl(relPath, value) {
+      const line = JSON.stringify(value);
+      if (line === undefined) {
+        throw new TypeError("floatsuite.data.appendJsonl: value is not JSON-serializable");
+      }
+      return fs.data.appendText(relPath, line + "\n");
     };
-  }
 
-  // ---------------------------------------------------------------------------
-  // 6. floatsuite.db.table(name, schema) typed parameterized CRUD helper
-  // ---------------------------------------------------------------------------
-  if (fs.db) {
-    const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-    function checkIdent(col, label) {
-      const s = String(col || "");
-      if (!IDENT_RE.test(s)) {
-        throw new Error(`floatsuite.db.table: invalid ${label} identifier '${s}'`);
-      }
-      return `"${s}"`;
-    }
-
-    function buildWhereClause(where) {
-      if (!where || typeof where !== "object") return { sql: "", params: [] };
-      const keys = Object.keys(where).filter((k) => where[k] !== undefined);
-      if (keys.length === 0) return { sql: "", params: [] };
-      const parts = [];
-      const params = [];
-      for (const k of keys) {
-        const qk = checkIdent(k, "column");
-        const v = where[k];
-        if (v === null) {
-          parts.push(`${qk} IS NULL`);
-        } else {
-          parts.push(`${qk} = ?`);
-          params.push(v);
-        }
-      }
-      return { sql: " WHERE " + parts.join(" AND "), params };
-    }
-
-    function buildOrderBy(orderBy) {
-      if (!orderBy) return "";
-      if (typeof orderBy === "string") {
-        const items = orderBy
-          .split(",")
-          .map((seg) => seg.trim())
-          .filter(Boolean);
-        if (!items.length) return "";
-        const clauses = items.map((seg) => {
-          const toks = seg.split(/\s+/);
-          const col = checkIdent(toks[0], "orderBy column");
-          const dir = toks[1] ? toks[1].toUpperCase() : "ASC";
-          if (dir !== "ASC" && dir !== "DESC") {
-            throw new Error(`floatsuite.db.table: invalid sort direction '${toks[1]}'`);
-          }
-          return `${col} ${dir}`;
-        });
-        return " ORDER BY " + clauses.join(", ");
-      }
-      if (Array.isArray(orderBy) && orderBy.length > 0) {
-        const clauses = orderBy.map((entry) => {
-          if (Array.isArray(entry)) {
-            const col = checkIdent(entry[0], "orderBy column");
-            const dir = entry[1] ? String(entry[1]).toUpperCase() : "ASC";
-            if (dir !== "ASC" && dir !== "DESC") {
-              throw new Error(`floatsuite.db.table: invalid sort direction '${entry[1]}'`);
-            }
-            return `${col} ${dir}`;
-          }
-          return checkIdent(entry, "orderBy column") + " ASC";
-        });
-        return " ORDER BY " + clauses.join(", ");
-      }
-      return "";
-    }
-
-    fs.db.table = function openTable(name, schema) {
-      let tableName;
-      let readOnlyFallback = false;
-      const maxRows =
-        schema &&
-        typeof schema === "object" &&
-        schema.maxRows !== undefined &&
-        schema.maxRows !== null &&
-        Number.isFinite(Number(schema.maxRows)) &&
-        Number(schema.maxRows) > 0
-          ? Math.floor(Number(schema.maxRows))
-          : 0;
-
-      if (schema !== undefined && schema !== null) {
+    fs.data.readJsonl = function readJsonl(relPath, opts) {
+      const raw = fs.data.readText(relPath);
+      if (!raw) return [];
+      const o = opts && typeof opts === "object" ? opts : {};
+      const lines = raw.split(/\r?\n/);
+      const parsed = [];
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line) continue;
         try {
-          const reg = fs.db.registerPluginTable(name, schema);
-          tableName = reg.table;
-        } catch (err) {
-          const msg = String((err && err.message) || err || "");
-          if (msg.includes("render()") || msg.includes("onSearch()")) {
-            tableName = fs.db.tableName(name);
-            readOnlyFallback = true;
-          } else {
-            throw err;
-          }
+          parsed.push(JSON.parse(line));
+        } catch (_) {
+          // Skip malformed/truncated lines gracefully.
         }
-      } else {
-        tableName = fs.db.tableName(name);
       }
-      const quotedTable = checkIdent(tableName, "table");
+      if (o.reverse) parsed.reverse();
+      const offset = Math.max(0, Math.floor(Number(o.offset) || 0));
+      const limit =
+        o.limit !== undefined && o.limit !== null
+          ? Math.max(0, Math.floor(Number(o.limit) || 0))
+          : parsed.length;
+      return parsed.slice(offset, offset + limit);
+    };
 
-      function isNoSuchTableErr(err) {
-        const msg = String((err && err.message) || err || "");
-        return msg.toLowerCase().includes("no such table");
-      }
-
-      function insertLike(verb, obj) {
-        if (!obj || typeof obj !== "object") {
-          throw new Error(`floatsuite.db.table.${verb}: expected row object`);
-        }
-        const keys = Object.keys(obj).filter((k) => obj[k] !== undefined);
-        if (keys.length === 0) {
-          throw new Error(`floatsuite.db.table.${verb}: row object has no fields`);
-        }
-        const cols = keys.map((k) => checkIdent(k, "column")).join(", ");
-        const placeholders = keys.map(() => "?").join(", ");
-        const params = keys.map((k) => obj[k]);
-        const res = fs.db.exec(
-          `${verb} INTO ${quotedTable} (${cols}) VALUES (${placeholders})`,
-          params
-        );
-        if (maxRows > 0) {
-          fs.db.exec(
-            `DELETE FROM ${quotedTable} WHERE rowid NOT IN (SELECT rowid FROM ${quotedTable} ORDER BY rowid DESC LIMIT ?)`,
-            [maxRows]
-          );
-        }
-        return res;
-      }
-
+    fs.data.sqlite = function openSqlite(relPath) {
+      const dbRel =
+        relPath === undefined || relPath === null || String(relPath).trim() === ""
+          ? "store.db"
+          : String(relPath).trim();
+      const baseDir = fs.data.dir();
       const handle = {
-        name: tableName,
-        insert(obj) {
-          return insertLike("INSERT", obj);
-        },
-        upsert(obj) {
-          return insertLike("INSERT OR REPLACE", obj);
-        },
-        update(where, patch) {
-          if (!patch || typeof patch !== "object") {
-            throw new Error("floatsuite.db.table.update: expected patch object");
-          }
-          const setKeys = Object.keys(patch).filter((k) => patch[k] !== undefined);
-          if (setKeys.length === 0) {
-            return { changes: 0, lastInsertRowId: 0 };
-          }
-          const setSql = setKeys.map((k) => `${checkIdent(k, "column")} = ?`).join(", ");
-          const params = setKeys.map((k) => patch[k]);
-          const w = buildWhereClause(where);
-          return fs.db.exec(
-            `UPDATE ${quotedTable} SET ${setSql}${w.sql}`,
-            params.concat(w.params)
-          );
-        },
-        delete(where) {
-          const w = buildWhereClause(where);
-          if (!w.sql) {
-            throw new Error(
-              "floatsuite.db.table.delete requires a non-empty where filter; call clear() to delete all rows"
-            );
-          }
-          return fs.db.exec(`DELETE FROM ${quotedTable}${w.sql}`, w.params);
-        },
-        find(opts) {
-          const o = opts && typeof opts === "object" ? opts : {};
-          let colsSql = "*";
-          if (typeof o.columns === "string") {
-            const list = o.columns
-              .split(",")
-              .map((c) => c.trim())
-              .filter(Boolean);
-            if (list.length > 0) {
-              colsSql = list.map((c) => checkIdent(c, "column")).join(", ");
-            }
-          } else if (Array.isArray(o.columns) && o.columns.length > 0) {
-            const list = o.columns
-              .filter((c) => c !== null && c !== undefined)
-              .map((c) => String(c).trim())
-              .filter(Boolean);
-            if (list.length > 0) {
-              colsSql = list.map((c) => checkIdent(c, "column")).join(", ");
-            }
-          }
-          const w = buildWhereClause(o.where);
-          const orderSql = buildOrderBy(o.orderBy);
-          const params = w.params.slice();
-          let limitSql = "";
-          if (o.limit !== undefined && o.limit !== null) {
-            limitSql = " LIMIT ?";
-            params.push(Math.max(0, Math.floor(Number(o.limit) || 0)));
-          }
-          let offsetSql = "";
-          if (o.offset !== undefined && o.offset !== null) {
-            if (!limitSql) limitSql = " LIMIT -1";
-            offsetSql = " OFFSET ?";
-            params.push(Math.max(0, Math.floor(Number(o.offset) || 0)));
-          }
-          try {
-            return fs.db.query(
-              `SELECT ${colsSql} FROM ${quotedTable}${w.sql}${orderSql}${limitSql}${offsetSql}`,
-              params
-            );
-          } catch (err) {
-            if (readOnlyFallback && isNoSuchTableErr(err)) return [];
-            throw err;
-          }
-        },
-        findOne(where) {
-          const rows = handle.find({ where, limit: 1 });
-          return rows.length > 0 ? rows[0] : null;
-        },
-        count(where) {
-          const w = buildWhereClause(where);
-          try {
-            const row = fs.db.queryOne(
-              `SELECT COUNT(*) AS cnt FROM ${quotedTable}${w.sql}`,
-              w.params
-            );
-            return row ? Number(row.cnt) || 0 : 0;
-          } catch (err) {
-            if (readOnlyFallback && isNoSuchTableErr(err)) return 0;
-            throw err;
-          }
-        },
-        clear() {
-          return fs.db.exec(`DELETE FROM ${quotedTable}`);
+        path: baseDir ? `${baseDir}/${dbRel}` : dbRel,
+        exec(sql, params) {
+          return fs.data.__sqliteExec(dbRel, sql, params);
         },
         query(sql, params) {
-          const resolved = String(sql).replace(/\$table\b/g, tableName);
+          return fs.data.__sqliteQuery(dbRel, sql, params);
+        },
+        queryOne(sql, params) {
+          const rows = fs.data.__sqliteQuery(dbRel, sql, params);
+          return rows && rows.length > 0 ? rows[0] : null;
+        },
+        tables() {
+          return fs.data.__sqliteTables(dbRel);
+        },
+        transaction(fn) {
+          if (typeof fn !== "function") {
+            throw new TypeError("floatsuite.data.sqlite().transaction expects a function");
+          }
+          fs.data.__sqliteExec(dbRel, "BEGIN");
           try {
-            return fs.db.query(resolved, params);
+            const out = fn(handle);
+            fs.data.__sqliteExec(dbRel, "COMMIT");
+            return out;
           } catch (err) {
-            if (readOnlyFallback && isNoSuchTableErr(err)) return [];
+            try {
+              fs.data.__sqliteExec(dbRel, "ROLLBACK");
+            } catch (_) {}
             throw err;
           }
         },

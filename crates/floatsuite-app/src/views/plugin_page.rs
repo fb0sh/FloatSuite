@@ -332,7 +332,7 @@ pub fn show_plugin_bundle_tab(
                                 .small()
                                 .ghost()
                                 .aria_label("清空插件状态")
-                                .tooltip("清空该插件的 floatsuite.state 会话状态")
+                                .tooltip("清空该插件在 .floatsuite/data/ 中的数据与页面状态")
                                 .clicked()
                             {
                                 page_action =

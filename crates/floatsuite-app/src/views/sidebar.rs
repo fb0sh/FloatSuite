@@ -64,7 +64,7 @@ impl SidebarPathsCache {
                 repeater_dir.clone(),
                 chat_dir.clone(),
                 history_db.clone(),
-                ws.data_db_path(),
+                ws.data_dir(),
                 stream_proxy.clone(),
             ]);
             (

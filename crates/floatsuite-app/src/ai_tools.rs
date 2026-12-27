@@ -484,7 +484,6 @@ fn is_write_protected_internal(rel: &Path) -> bool {
     let s = second.to_string_lossy().to_ascii_lowercase();
     s.starts_with("history.flow")
         || s.starts_with("history.db")
-        || s.starts_with("data.db")
         || s == "agents.md"
         || s == "stream.proxy"
         || s == "config"
@@ -506,7 +505,6 @@ fn is_global_root_protected_rel(rel: &Path) -> bool {
         || s == "chat"
         || s.starts_with("history.flow")
         || s.starts_with("history.db")
-        || s.starts_with("data.db")
 }
 
 /// Canonicalizes `path` if it exists; otherwise canonicalizes its deepest existing ancestor
@@ -649,7 +647,7 @@ fn resolve_workspace_path(
 
     // Walk every path component with `symlink_metadata` so dangling symlinks (`exists() == false`),
     // symlink escapes outside `canon_root`, and internal symlinks aliasing protected paths
-    // (e.g. `.floatsuite/data.db` or `.git`) are all caught before any read/write.
+    // (e.g. `.floatsuite/history.flow` or `.git`) are all caught before any read/write.
     // The sole sanctioned cross-root symlink is `<workspace>/.floatsuite/plugins/<plugin>` ->
     // `<global_root>/plugins/<plugin>`, representing a workspace-enabled global plugin.
     let mut resolved = canon_root.clone();
@@ -2225,7 +2223,7 @@ mod tests {
             !execute_tool(
                 &ctx,
                 "write_file",
-                r#"{"path": ".floatsuite/data.db", "content": "corrupt"}"#
+                r#"{"path": ".floatsuite/history.flow", "content": "corrupt"}"#
             )
             .ok
         );
@@ -2563,10 +2561,10 @@ export function render() {
 
     #[test]
     fn ai_tools_case_insensitive_protection_home_workspace_gate_deferred_mkdir_and_mtime_recheck() {
-        // 1) Case-insensitive protection for `.git` and `.floatsuite/{AGENTS.md,stream.proxy,config,chat,history.flow,data.db}`.
+        // 1) Case-insensitive protection for `.git` and `.floatsuite/{AGENTS.md,stream.proxy,config,chat,history.flow}`.
         assert!(is_write_protected_internal(Path::new(".GIT/config")));
         assert!(is_write_protected_internal(Path::new(".FLOATSUITE/history.flow")));
-        assert!(is_write_protected_internal(Path::new(".Floatsuite/data.db-wal")));
+        assert!(is_write_protected_internal(Path::new(".Floatsuite/history.flow-wal")));
         assert!(is_write_protected_internal(Path::new(".floatsuite/AGENTS.md")));
         assert!(is_write_protected_internal(Path::new(".FLOATSUITE/agents.md")));
         assert!(is_write_protected_internal(Path::new(".floatsuite/stream.proxy")));

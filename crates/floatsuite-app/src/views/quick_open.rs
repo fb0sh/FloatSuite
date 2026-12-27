@@ -364,9 +364,6 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             }
                             QuickOpenTarget::Module(QuickOpenModule::Proxy) => IconName::Zap,
                             QuickOpenTarget::Module(QuickOpenModule::History) => IconName::History,
-                            QuickOpenTarget::Module(QuickOpenModule::Database) => {
-                                IconName::Database
-                            }
                             QuickOpenTarget::Module(QuickOpenModule::Plugins) => IconName::Plug,
                             QuickOpenTarget::Module(QuickOpenModule::Settings) => {
                                 IconName::Settings

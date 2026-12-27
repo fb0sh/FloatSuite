@@ -1,16 +1,15 @@
 //! Isolated sandbox verifier for FloatSuite `.plugin` / `.js` files.
 //!
-//! Compiles and dry-runs a plugin inside an ephemeral QuickJS `WorkerVm` backed by in-memory
-//! SQLite stores (`PluginDataStore::open_in_memory`) so the AI assistant can verify syntax,
-//! `manifest`, `render(ctx)` JSON schema (both empty and populated states), `onRequest`,
-//! `onResponse`, and `onEvent` without touching workspace `data.db` or live proxy state.
+//! Compiles and dry-runs a plugin inside an ephemeral QuickJS `WorkerVm` backed by an isolated
+//! temporary `.floatsuite/data/` directory so the AI assistant can verify syntax, `manifest`,
+//! `render(ctx)` JSON schema (both empty and populated states), `onRequest`, `onResponse`,
+//! `onEvent`, and `onTask` without touching the live workspace data directory or proxy state.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use floatsuite_core::plugin_data::PluginDataStore;
 use serde::{Deserialize, Serialize};
 
 use crate::host_api::{MemoryClipboardProvider, PluginHostMode, PluginStateStore};
@@ -228,8 +227,9 @@ pub fn check_plugin_source(
     state_store.enable_sandbox_bundle_overlay();
     let dry_tasks = PluginTaskManager::new_dry_run(state_store.clone());
     state_store.attach_task_manager(Some(&dry_tasks));
-    if let Ok(mem_ws) = PluginDataStore::open_in_memory() {
-        state_store.attach_workspace_store(Some(Arc::new(mem_ws)));
+    let _dry_data_tmp = tempfile::tempdir().ok();
+    if let Some(tmp) = _dry_data_tmp.as_ref() {
+        state_store.attach_workspace_data_dir(Some(tmp.path().to_path_buf()));
     }
 
     let mut report = PluginCheckReport {
@@ -1149,10 +1149,10 @@ export const manifest = {
   methods: ["GET"]
 };
 export function onResponse(req, res) {
-  fs.records.append({ kind: "hit", host: req.host, path: req.path, summary: "found" });
+  floatsuite.data.appendJsonl("hits.jsonl", { id: 1, host: req.host, path: req.path, summary: "found" });
 }
 export function render(ctx) {
-  const rows = fs.records.query({ kind: "hit", limit: 20 });
+  const rows = floatsuite.data.readJsonl("hits.jsonl", { limit: 20 });
   return {
     title: "Hits",
     body: [{
@@ -1206,10 +1206,10 @@ export const manifest = {
   methods: ["GET"]
 };
 export function onResponse(req, res) {
-  fs.records.append({ kind: "hit", host: req.host, path: req.path, summary: "found" });
+  floatsuite.data.appendJsonl("hits.jsonl", { id: 1, host: req.host, path: req.path, summary: "found" });
 }
 export function render(ctx) {
-  const rows = fs.records.query({ kind: "hit", limit: 20 });
+  const rows = floatsuite.data.readJsonl("hits.jsonl", { limit: 20 });
   return {
     title: "Hits",
     body: [{
@@ -1254,15 +1254,13 @@ export const manifest = {
   scopes: ["*"],
   methods: ["GET"]
 };
-function ensureTable() {
-  const t = fs.db.registerPluginTable("hosts", {
-    columns: { host: "TEXT PRIMARY KEY", hits: "INTEGER NOT NULL" }
-  });
-  return t.table;
+function getDb() {
+  return floatsuite.data.sqlite("hosts.db");
 }
 export function onRequest(req) {
-  const tbl = ensureTable();
-  fs.db.exec(`INSERT INTO ${tbl}(host, hits) VALUES (?, 1) ON CONFLICT(host) DO UPDATE SET hits = hits + 1`, [req.host]);
+  const db = getDb();
+  db.exec("CREATE TABLE IF NOT EXISTS hosts (host TEXT PRIMARY KEY, hits INTEGER NOT NULL)");
+  db.exec("INSERT INTO hosts(host, hits) VALUES (?, 1) ON CONFLICT(host) DO UPDATE SET hits = hits + 1", [req.host]);
   fs.log.info("seen " + req.host);
   return { headers: { "X-Probe": "1" } };
 }
@@ -1270,9 +1268,9 @@ export function onResponse(req, res) {
   return { tags: ["checked"], note: "ok" };
 }
 export function render(ctx) {
-  const tbl = fs.db.tableName("hosts");
-  const hasTbl = fs.db.tables().some(t => t.name === tbl);
-  const rows = hasTbl ? fs.db.query(`SELECT host, hits FROM ${tbl} ORDER BY hits DESC`) : [];
+  const db = getDb();
+  const hasTbl = db.tables().includes("hosts");
+  const rows = hasTbl ? db.query("SELECT host, hits FROM hosts ORDER BY hits DESC") : [];
   return {
     title: "Full OK",
     body: [
@@ -1506,14 +1504,14 @@ export function onTask(name, payload, task) {{
   const r = fs.http.get("http://127.0.0.1:1/never-sent");
   const sh = fs.exec("nonexistent_cmd_999", ["x"]);
   fs.file.writeText({report_path:?}, "virtual:" + r.status + ":" + sh.code);
-  fs.state.set("last", fs.file.readText({report_path:?}));
+  floatsuite.data.writeText("last.txt", fs.file.readText({report_path:?}));
   task.progress(2, 2, "done");
   return {{ status: r.status }};
 }}
 export function render(ctx) {{
   return {{
     title: "Active Dry",
-    subtitle: "tasks=" + ctx.tasks.length + " last=" + (fs.state.get("last") || ""),
+    subtitle: "tasks=" + ctx.tasks.length + " last=" + (floatsuite.data.readText("last.txt") || ""),
     body: [{{ type: "text", text: "ok" }}]
   }};
 }}
@@ -1566,11 +1564,11 @@ export function onSearch(q) {
         assert!(sc.ok);
         assert_eq!(sc.hit_count, 1);
 
-        // Mutating fs.state.set inside onSearch must be rejected by HookKind::Search guard.
+        // Mutating floatsuite.data inside onSearch must be rejected by HookKind::Search guard.
         let bad_src = r#"
 export const manifest = { id: "search-bad", name: "SearchBad", version: "1.0.0" };
 export function onSearch(q) {
-  fs.state.set("mutated", true);
+  floatsuite.data.writeText("mutated.txt", "true");
   return [];
 }
 "#;
@@ -1612,13 +1610,13 @@ export function onResponse(req, res) {
 export function onTask(name, payload, task) {
   task.log("running " + name + " ref=" + task.ref);
   task.progress(1, 1, "done", { force: true });
-  floatsuite.state.set("task_ran", name + ":" + payload.target);
+  floatsuite.data.writeText("task_ran.txt", name + ":" + payload.target);
   return { ok: true };
 }
 export function render(ctx) {
   return {
     title: "v25",
-    subtitle: String(floatsuite.state.get("task_ran", "none")),
+    subtitle: String(floatsuite.data.readText("task_ran.txt") || "none"),
     body: [{ type: "text", text: "ok" }]
   };
 }

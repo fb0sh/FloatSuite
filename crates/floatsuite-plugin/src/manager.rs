@@ -212,16 +212,13 @@ impl PluginManager {
         }
     }
 
-    /// Attaches (or detaches) the current workspace SQLite store (`<workspace>/.floatsuite/data.db`)
-    /// so `floatsuite.state`, `floatsuite.records`, and `floatsuite.db` persist for the active project.
-    pub fn set_workspace_data_store(
-        &self,
-        store: Option<Arc<floatsuite_core::plugin_data::PluginDataStore>>,
-    ) {
-        self.state_store.attach_workspace_store(store);
+    /// Attaches (or detaches) the current workspace plugin data root (`<workspace>/.floatsuite/data`)
+    /// so `floatsuite.data.*` (files, JSON/JSONL, and per-plugin SQLite `.db`) isolates per project.
+    pub fn set_workspace_data_dir(&self, data_dir: Option<PathBuf>) {
+        self.state_store.attach_workspace_data_dir(data_dir);
     }
 
-    /// Installs a callback notified whenever any plugin mutates `floatsuite.state`, `records`, or `db`.
+    /// Installs a callback notified whenever any plugin mutates its `.floatsuite/data/<plugin-id>/` storage.
     pub fn set_state_change_sink(&self, sink: Option<StateChangeSink>) {
         self.state_store.set_change_sink(sink);
     }
@@ -286,9 +283,9 @@ impl PluginManager {
         self.state_store.set_clipboard_provider(provider);
     }
 
-    /// Clears `fs.state` for one plugin.
+    /// Clears `.floatsuite/data/<plugin_id>/` storage for one plugin.
     pub fn clear_plugin_state(&self, plugin_id: &str) {
-        self.state_store.clear_plugin(plugin_id);
+        let _ = self.state_store.data_clear(plugin_id);
     }
 
     /// Clears `fs.state`, background task records, logs, badges, and notices for all plugins
@@ -1877,6 +1874,7 @@ mod tests {
             write_bundle(ws.path(), tpl.file_name, tpl.source);
         }
         let mgr = PluginManager::new(global.path().to_path_buf());
+        mgr.set_workspace_data_dir(Some(ws.path().join(".floatsuite/data")));
         let report = mgr.reload(Some(ws.path()), &[]);
         assert_eq!(report.loaded, BUILTIN_TEMPLATES.len());
         assert_eq!(report.errors, 0);
@@ -1967,10 +1965,10 @@ mod tests {
             r#"
             export const manifest = { id: "demo", name: "New Plugin", scopes: ["*"] };
             export function onResponse(req, resp) {
-                fs.state.push("hits", { host: req.host, status: resp.status }, 10);
+                floatsuite.data.appendJsonl("hits.jsonl", { host: req.host, status: resp.status });
             }
             export function render(ctx) {
-                const hits = fs.state.get("hits", []);
+                const hits = floatsuite.data.readJsonl("hits.jsonl");
                 const filter = ctx.values.filter || "";
                 return {
                     title: "Demo Page",
@@ -1982,17 +1980,18 @@ mod tests {
             }
             export function onEvent(eventId, payload, ctx) {
                 if (eventId === "reset") {
-                    fs.state.clear();
+                    floatsuite.data.clear();
                     return { notify: "cleared", setValues: { filter: "" } };
                 }
                 if (eventId === "copy_count") {
-                    return { copy: String((fs.state.get("hits", [])).length) };
+                    return { copy: String(floatsuite.data.readJsonl("hits.jsonl").length) };
                 }
             }
             "#,
         );
 
         let mgr = PluginManager::new(global.path().to_path_buf());
+        mgr.set_workspace_data_dir(Some(ws.path().join(".floatsuite/data")));
         let report = mgr.reload(Some(ws.path()), &[]);
         assert_eq!(report.errors, 0);
         let plugins = mgr.list_plugins();
@@ -2112,6 +2111,7 @@ export function onAction(actionId, ctx) {
         );
 
         let mgr = PluginManager::new(global.path().to_path_buf());
+        mgr.set_workspace_data_dir(Some(ws.path().join(".floatsuite/data")));
         let report = mgr.reload(Some(ws.path()), &[]);
         assert_eq!(report.loaded, 1);
         assert_eq!(report.errors, 0);
@@ -2183,12 +2183,12 @@ export function onAction(actionId, ctx) {
     }
 
     #[test]
-    fn sqlite_backed_fs_state_global_and_records_persist_and_isolate_workspaces() {
-        use floatsuite_core::plugin_data::PluginDataStore;
-
+    fn per_plugin_data_dir_persists_json_jsonl_and_sqlite_and_isolates_workspaces() {
         let global_dir = tempfile::tempdir().expect("global");
         let ws_a = tempfile::tempdir().expect("ws_a");
         let ws_b = tempfile::tempdir().expect("ws_b");
+        let data_a = ws_a.path().join(".floatsuite/data");
+        let data_b = ws_b.path().join(".floatsuite/data");
 
         let plugin_src = r#"
 export const manifest = {
@@ -2200,63 +2200,61 @@ export const manifest = {
 
 export function onEvent(eventId, payload) {
   if (eventId === "write_all") {
-    floatsuite.state.set("proj", payload.proj);
-    const id = floatsuite.records.append({
-      kind: "scan",
+    floatsuite.data.writeJson("meta.json", { proj: payload.proj });
+    floatsuite.data.appendJsonl("hits.jsonl", {
       host: payload.host,
-      path: "/admin",
       title: "Hit",
-      summary: "Found marker",
-      tags: ["shiro", "high"],
-      data: { score: 95 },
+      score: 95,
     });
-    return { notify: `id:${id}` };
+    const db = floatsuite.data.sqlite("findings.db");
+    db.exec("CREATE TABLE IF NOT EXISTS findings (id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT, title TEXT, score INTEGER)");
+    const res = db.exec(
+      "INSERT INTO findings (host, title, score) VALUES (?, ?, ?)",
+      [payload.host, "Hit", 95]
+    );
+    return { notify: `id:${res.lastInsertRowId}` };
   }
   if (eventId === "read_all") {
-    const rows = floatsuite.records.query({ tag: "shiro" });
-    const cnt = floatsuite.records.count({ host: "TARGET.LOCAL" });
-    const one = rows.length ? floatsuite.records.get(rows[0].id) : null;
-    const missing = floatsuite.records.get(999999);
+    const meta = floatsuite.data.readJson("meta.json") || {};
+    const jsonl = floatsuite.data.readJsonl("hits.jsonl");
+    const db = floatsuite.data.sqlite("findings.db");
+    const rows = db.tables().includes("findings")
+      ? db.query("SELECT host, title, score FROM findings")
+      : [];
     return {
       copy: JSON.stringify({
-        proj: floatsuite.state.get("proj") || null,
-        hasGlobal: typeof floatsuite.global !== "undefined" || typeof floatsuite.globalDb !== "undefined",
-        cnt,
-        firstTitle: one ? one.title : null,
-        firstScore: one ? one.data.score : null,
-        missing,
+        dir: floatsuite.data.dir(),
+        proj: meta.proj || null,
+        hasLegacy: typeof floatsuite.state !== "undefined" || typeof floatsuite.records !== "undefined" || typeof floatsuite.db !== "undefined",
+        jsonlLen: jsonl.length,
+        cnt: rows.length,
+        firstTitle: rows.length ? rows[0].title : null,
+        firstScore: rows.length ? rows[0].score : null,
       }),
     };
   }
-  if (eventId === "try_records_without_ws") {
-    floatsuite.records.append({ title: "should fail" });
+  if (eventId === "try_write_without_ws") {
+    floatsuite.data.writeText("x.txt", "should fail");
   }
 }
 "#;
         write_bundle(ws_a.path(), "persist-demo.plugin", plugin_src);
 
-        let db_a = Arc::new(
-            PluginDataStore::open(&ws_a.path().join("data.db")).expect("ws_a db"),
-        );
-        let db_b = Arc::new(
-            PluginDataStore::open(&ws_b.path().join("data.db")).expect("ws_b db"),
-        );
-
-        // 1) Without workspace data store attached, floatsuite.records throws a clear error.
+        // 1) Without workspace data dir attached, floatsuite.data writes fail clearly.
         let mgr1 = PluginManager::new(global_dir.path().to_path_buf());
         mgr1.reload(Some(ws_a.path()), &[]);
         let err = mgr1
             .dispatch_plugin_event(
                 "persist-demo",
-                "try_records_without_ws",
+                "try_write_without_ws",
                 serde_json::Value::Null,
                 PluginUiContext::default(),
             )
-            .expect_err("floatsuite.records must fail without open workspace");
-        assert!(err.contains("requires an open workspace"), "unexpected err: {err}");
+            .expect_err("floatsuite.data must fail without open workspace");
+        assert!(err.contains("no workspace"), "unexpected err: {err}");
 
-        // 2) Attach workspace A, write state + records.
-        mgr1.set_workspace_data_store(Some(Arc::clone(&db_a)));
+        // 2) Attach workspace A, write JSON + JSONL + per-plugin SQLite `.db`.
+        mgr1.set_workspace_data_dir(Some(data_a.clone()));
         let w = mgr1
             .dispatch_plugin_event(
                 "persist-demo",
@@ -2266,9 +2264,12 @@ export function onEvent(eventId, payload) {
             )
             .expect("write_all");
         assert_eq!(w.effects.notify.as_deref(), Some("id:1"));
+        assert!(data_a.join("persist-demo/meta.json").is_file());
+        assert!(data_a.join("persist-demo/hits.jsonl").is_file());
+        assert!(data_a.join("persist-demo/findings.db").is_file());
 
-        // 3) Switch to workspace B -> workspace state & records strictly isolated!
-        mgr1.set_workspace_data_store(Some(Arc::clone(&db_b)));
+        // 3) Switch to workspace B -> strictly isolated!
+        mgr1.set_workspace_data_dir(Some(data_b));
         let b_read = mgr1
             .dispatch_plugin_event(
                 "persist-demo",
@@ -2280,16 +2281,14 @@ export function onEvent(eventId, payload) {
         let b_json: serde_json::Value =
             serde_json::from_str(b_read.effects.copy.as_deref().unwrap()).expect("json");
         assert_eq!(b_json["proj"], serde_json::Value::Null);
-        assert_eq!(b_json["hasGlobal"], false);
+        assert_eq!(b_json["hasLegacy"], false);
+        assert_eq!(b_json["jsonlLen"], 0);
         assert_eq!(b_json["cnt"], 0);
 
         // 4) Brand new PluginManager reopening workspace A -> full data hydrated from disk!
         drop(mgr1);
-        drop(db_a);
         let mgr2 = PluginManager::new(global_dir.path().to_path_buf());
-        mgr2.set_workspace_data_store(Some(Arc::new(
-            PluginDataStore::open(&ws_a.path().join("data.db")).expect("reopen ws_a"),
-        )));
+        mgr2.set_workspace_data_dir(Some(data_a));
         mgr2.reload(Some(ws_a.path()), &[]);
         let a_read = mgr2
             .dispatch_plugin_event(
@@ -2301,20 +2300,20 @@ export function onEvent(eventId, payload) {
             .expect("read after reopen");
         let a_json: serde_json::Value =
             serde_json::from_str(a_read.effects.copy.as_deref().unwrap()).expect("json");
+        assert_eq!(a_json["dir"], ".floatsuite/data/persist-demo");
         assert_eq!(a_json["proj"], "alpha");
-        assert_eq!(a_json["hasGlobal"], false);
+        assert_eq!(a_json["hasLegacy"], false);
+        assert_eq!(a_json["jsonlLen"], 1);
         assert_eq!(a_json["cnt"], 1);
         assert_eq!(a_json["firstTitle"], "Hit");
         assert_eq!(a_json["firstScore"], 95);
-        assert_eq!(a_json["missing"], serde_json::Value::Null);
     }
 
     #[test]
-    fn custom_plugin_tables_via_fs_db_register_plugin_table_enforce_prefix_and_ownership() {
-        use floatsuite_core::plugin_data::PluginDataStore;
-
+    fn per_plugin_sqlite_and_files_isolate_different_plugins_with_free_table_names() {
         let global_dir = tempfile::tempdir().expect("global");
         let ws_dir = tempfile::tempdir().expect("ws");
+        let data_dir = ws_dir.path().join(".floatsuite/data");
 
         write_bundle(
             ws_dir.path(),
@@ -2322,40 +2321,16 @@ export function onEvent(eventId, payload) {
             r#"
 export const manifest = { id: "shiro-detect", name: "Shiro Detect", version: "1.0.0" };
 
-export function onEvent(eventId, payload, ctx) {
+export function onEvent(eventId) {
   if (eventId === "setup") {
-    // Auto-prefixes `plugin_shiro_detect_hosts` from manifest.id ("shiro-detect") + "hosts"
-    const r = floatsuite.db.registerPluginTable("hosts", {
-      columns: {
-        host: "TEXT PRIMARY KEY",
-        shiro: "INTEGER NOT NULL DEFAULT 0",
-        hits: "INTEGER NOT NULL DEFAULT 0",
-        tags: "TEXT NOT NULL DEFAULT '[]'"
-      },
-      indexes: ["hits", ["shiro", "hits"]]
-    });
-    // Single-argument form creates default table `plugin_shiro_detect`
-    const defTbl = floatsuite.db.registerPluginTable({
-      columns: { id: "INTEGER PRIMARY KEY AUTOINCREMENT", note: "TEXT" }
-    });
-    const hostTable = floatsuite.db.tableName("hosts");
-    floatsuite.db.exec(
-      `INSERT OR REPLACE INTO ${hostTable} (host, shiro, hits, tags) VALUES (?, ?, ?, ?)`,
-      ["app.example.test", true, 7, ["shiro", "cookie"]]
-    );
-    return {
-      copy: JSON.stringify({
-        table: r.table,
-        defaultTable: defTbl.table,
-        helperName: hostTable,
-        created: r.created,
-        owner: r.pluginId,
-        tables: floatsuite.db.tables(),
-      })
-    };
+    const db = floatsuite.data.sqlite("hosts.db");
+    db.exec("CREATE TABLE hosts (host TEXT PRIMARY KEY, hits INTEGER NOT NULL DEFAULT 0)");
+    db.exec("INSERT INTO hosts (host, hits) VALUES (?, ?)", ["app.example.test", 7]);
+    floatsuite.data.writeText("secret.txt", "owner-only");
+    return { copy: JSON.stringify({ tables: db.tables(), path: db.path }) };
   }
-  if (eventId === "bad_name") {
-    floatsuite.db.registerPluginTable("bad;drop", "id INTEGER PRIMARY KEY");
+  if (eventId === "try_attach") {
+    floatsuite.data.sqlite("hosts.db").exec("ATTACH DATABASE '/tmp/escape.db' AS ext");
     return {};
   }
 }
@@ -2364,36 +2339,35 @@ export function onEvent(eventId, payload, ctx) {
 
         write_bundle(
             ws_dir.path(),
-            "reader.plugin",
+            "other.plugin",
             r#"
-export const manifest = { id: "reader-plugin", name: "Reader", version: "1.0.0" };
+export const manifest = { id: "other-plugin", name: "Other", version: "1.0.0" };
 
-export function onEvent(eventId, payload, ctx) {
-  if (eventId === "read_owner_table") {
-    const row = floatsuite.db.queryOne("SELECT host, shiro, hits, tags FROM plugin_shiro_detect_hosts WHERE host = ?", ["app.example.test"]);
-    // Reader can also register its own "hosts" table without colliding!
-    const own = floatsuite.db.registerPluginTable("hosts", "host TEXT PRIMARY KEY");
-    return { copy: JSON.stringify({ row, ownTable: own.table, tables: floatsuite.db.tables() }) };
+export function onEvent(eventId) {
+  if (eventId === "check_isolation") {
+    // Same filename & table name do NOT collide because each plugin has its own data/<id>/ dir!
+    const db = floatsuite.data.sqlite("hosts.db");
+    db.exec("CREATE TABLE hosts (host TEXT PRIMARY KEY, hits INTEGER NOT NULL DEFAULT 0)");
+    db.exec("INSERT INTO hosts (host, hits) VALUES (?, ?)", ["other.test", 1]);
+    return {
+      copy: JSON.stringify({
+        ownRows: db.query("SELECT * FROM hosts"),
+        ownerSecret: floatsuite.data.readText("secret.txt"),
+      })
+    };
   }
-  if (eventId === "try_write_owner_table") {
-    floatsuite.db.exec("DELETE FROM plugin_shiro_detect_hosts");
-    return {};
-  }
-  if (eventId === "try_read_plugin_kv") {
-    return { copy: JSON.stringify(floatsuite.db.query("SELECT * FROM plugin_kv")) };
+  if (eventId === "try_escape") {
+    return { copy: floatsuite.data.readText("../shiro-detect/secret.txt") || "" };
   }
 }
 "#,
         );
 
         let mgr = PluginManager::new(global_dir.path().to_path_buf());
-        let ws_db =
-            Arc::new(PluginDataStore::open(&ws_dir.path().join("data.db")).expect("ws db"));
-        mgr.set_workspace_data_store(Some(ws_db));
+        mgr.set_workspace_data_dir(Some(data_dir.clone()));
         let report = mgr.reload(Some(ws_dir.path()), &[]);
         assert_eq!(report.errors, 0);
 
-        // 1) Owner registers `plugin_shiro_detect_hosts`, `plugin_shiro_detect`, and `plugin_shiro_detect_notes`
         let setup = mgr
             .dispatch_plugin_event(
                 "shiro-detect",
@@ -2404,59 +2378,44 @@ export function onEvent(eventId, payload, ctx) {
             .expect("setup");
         let setup_json: serde_json::Value =
             serde_json::from_str(setup.effects.copy.as_deref().unwrap()).expect("json");
-        assert_eq!(setup_json["created"], true);
-        assert_eq!(setup_json["owner"], "shiro-detect");
-        assert_eq!(setup_json["table"], "plugin_shiro_detect_hosts");
-        assert_eq!(setup_json["helperName"], "plugin_shiro_detect_hosts");
-        assert_eq!(setup_json["defaultTable"], "plugin_shiro_detect");
+        assert_eq!(setup_json["tables"], serde_json::json!(["hosts"]));
+        assert_eq!(setup_json["path"], ".floatsuite/data/shiro-detect/hosts.db");
 
-        // 2) Invalid characters rejected
-        let bad_err = mgr
-            .dispatch_plugin_event(
+        assert!(
+            mgr.dispatch_plugin_event(
                 "shiro-detect",
-                "bad_name",
+                "try_attach",
                 serde_json::Value::Null,
                 PluginUiContext::default(),
             )
-            .expect_err("must reject invalid table name characters");
-        assert!(bad_err.contains("ASCII"), "unexpected err: {bad_err}");
+            .is_err(),
+            "ATTACH DATABASE must be blocked"
+        );
 
-        // 3) Reader plugin can SELECT from owner's custom table AND register its own `hosts` table cleanly
-        let read = mgr
+        let iso = mgr
             .dispatch_plugin_event(
-                "reader-plugin",
-                "read_owner_table",
+                "other-plugin",
+                "check_isolation",
                 serde_json::Value::Null,
                 PluginUiContext::default(),
             )
-            .expect("reader select");
-        let read_json: serde_json::Value =
-            serde_json::from_str(read.effects.copy.as_deref().unwrap()).expect("json");
-        assert_eq!(read_json["row"]["host"], "app.example.test");
-        assert_eq!(read_json["row"]["shiro"], 1);
-        assert_eq!(read_json["row"]["hits"], 7);
-        assert_eq!(read_json["ownTable"], "plugin_reader_plugin_hosts");
+            .expect("check_isolation");
+        let iso_json: serde_json::Value =
+            serde_json::from_str(iso.effects.copy.as_deref().unwrap()).expect("json");
+        assert_eq!(iso_json["ownRows"].as_array().unwrap().len(), 1);
+        assert_eq!(iso_json["ownRows"][0]["host"], "other.test");
+        assert_eq!(iso_json["ownerSecret"], serde_json::Value::Null);
 
-        // 4) Reader plugin CANNOT write/delete owner's table or read system `plugin_kv`
-        let write_err = mgr
-            .dispatch_plugin_event(
-                "reader-plugin",
-                "try_write_owner_table",
+        assert!(
+            mgr.dispatch_plugin_event(
+                "other-plugin",
+                "try_escape",
                 serde_json::Value::Null,
                 PluginUiContext::default(),
             )
-            .expect_err("reader cannot delete owner table");
-        assert!(write_err.contains("shiro-detect"), "unexpected err: {write_err}");
-
-        let kv_err = mgr
-            .dispatch_plugin_event(
-                "reader-plugin",
-                "try_read_plugin_kv",
-                serde_json::Value::Null,
-                PluginUiContext::default(),
-            )
-            .expect_err("reader cannot query plugin_kv");
-        assert!(kv_err.contains("denied"), "unexpected err: {kv_err}");
+            .is_err(),
+            "path traversal into sibling plugin data dir must be rejected"
+        );
     }
 
     #[test]
@@ -2512,6 +2471,7 @@ export function onEvent(id) {
         .expect("write bundle index.js");
 
         let mgr = PluginManager::new(global.path().to_path_buf());
+        mgr.set_workspace_data_dir(Some(ws.path().join(".floatsuite/data")));
         let report = mgr.reload(Some(ws.path()), &[]);
         assert_eq!(report.errors, 0);
         let list = mgr.list_plugins();
@@ -2588,7 +2548,7 @@ export const manifest = {
 export function onRequest(req) {
   const t1 = fs.task.spawn("fast-scan", { host: req.host }, { dedupeKey: req.host });
   const t2 = fs.task.spawn("fast-scan", { host: req.host }, { dedupeKey: req.host });
-  fs.state.set("deduped", t1.id === t2.id);
+  floatsuite.data.writeJson("deduped.json", { deduped: t1.id === t2.id });
 }
 export function onEvent(id) {
   if (id === "start-slow") {
@@ -2599,7 +2559,7 @@ export function onEvent(id) {
 export function onTask(name, payload, task) {
   if (name === "fast-scan") {
     task.progress(1, 2, "step1");
-    fs.state.set("scanned_host", payload.host);
+    floatsuite.data.writeJson("host.json", { host: payload.host });
     task.progress(2, 2, "done");
     return { ok: true, host: payload.host };
   }
@@ -2612,9 +2572,10 @@ export function onTask(name, payload, task) {
   }
 }
 export function render(ctx) {
+  const h = floatsuite.data.readJson("host.json") || {};
   return {
     title: "BG Probe",
-    subtitle: "tasks=" + ctx.tasks.length + " host=" + (fs.state.get("scanned_host") || ""),
+    subtitle: "tasks=" + ctx.tasks.length + " host=" + (h.host || ""),
     body: [{ type: "text", text: "ok" }]
   };
 }
@@ -2623,6 +2584,7 @@ export function render(ctx) {
         .expect("write plugin");
 
         let mgr = PluginManager::new(global.path().to_path_buf());
+        mgr.set_workspace_data_dir(Some(ws.path().join(".floatsuite/data")));
         let rep = mgr.reload(Some(ws.path()), &[]);
         assert_eq!(rep.loaded, 1);
 
@@ -2642,10 +2604,12 @@ export function render(ctx) {
             headers: vec![("Host".to_owned(), "target.local".to_owned())],
             body: Arc::from(&[][..]),
         });
-        assert_eq!(
-            mgr.state_store.get("bg-probe", "deduped"),
-            Some(serde_json::json!(true))
-        );
+        let deduped_raw = mgr
+            .state_store
+            .data_read_text("bg-probe", "deduped.json")
+            .unwrap()
+            .expect("deduped.json");
+        assert!(deduped_raw.contains("true"));
 
         // Wait for background task to finish.
         let deadline = Instant::now() + std::time::Duration::from_secs(3);
@@ -3064,13 +3028,17 @@ export const manifest = {
   actions: [{ id: "check_origin", title: "Origin", targets: ["proxy", "repeater", "history"] }]
 };
 export function onRequest(req) {
-  floatsuite.state.set("last_req_origin", req.origin);
-  floatsuite.state.inc("req_hits", 1);
+  const st = floatsuite.data.readJson("obs.json") || { hits: 0 };
+  st.last_req_origin = req.origin;
+  st.hits += 1;
+  floatsuite.data.writeJson("obs.json", st);
   // Attempt to drop or mutate wire — must be ignored because observeOnly is true!
   return { drop: true, headers: { "X-Should-Not-Apply": "1" }, body: "mutated" };
 }
 export function onResponse(req, res) {
-  floatsuite.state.inc("resp_hits", 1);
+  const st = floatsuite.data.readJson("obs.json") || { hits: 0 };
+  st.resp_hits = (st.resp_hits || 0) + 1;
+  floatsuite.data.writeJson("obs.json", st);
   // Wire mutations must be ignored, while tags & note metadata are still preserved!
   return { status: 418, body: "hacked", tags: ["observed"], note: "passive-note" };
 }
@@ -3091,13 +3059,16 @@ export const manifest = {
   ignoreSelfProxy: false
 };
 export function onRequest(req) {
-  floatsuite.state.inc("self_hits", 1);
+  const st = floatsuite.data.readJson("self.json") || { hits: 0 };
+  st.hits += 1;
+  floatsuite.data.writeJson("self.json", st);
   return { headers: { "X-Self-Seen": "1" } };
 }
 "#,
         );
 
         let mgr = PluginManager::new(global.path().to_path_buf());
+        mgr.set_workspace_data_dir(Some(ws.path().join(".floatsuite/data")));
         mgr.set_proxy_addr(Some("0.0.0.0:8080".to_owned()));
         let rep = mgr.reload(Some(ws.path()), &[]);
         assert_eq!(rep.loaded, 2);
@@ -3121,11 +3092,18 @@ export function onRequest(req) {
             body: Arc::from(b"".as_slice()),
         });
         assert!(matches!(self_patch, RequestPatch::Modify(_)));
-        assert_eq!(mgr.state_store.get("obs-default", "req_hits"), None);
         assert_eq!(
-            mgr.state_store.get("allow-self", "self_hits"),
-            Some(serde_json::json!(1))
+            mgr.state_store.data_read_text("obs-default", "obs.json").unwrap(),
+            None
         );
+        let self_json: serde_json::Value = serde_json::from_str(
+            &mgr.state_store
+                .data_read_text("allow-self", "self.json")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(self_json["hits"], 1);
 
         // 2) Normal traffic hits `obs-default` with req.origin == "proxy", but observeOnly blocks drop & wire mutation!
         let normal_meta = RequestHookMeta {
@@ -3154,14 +3132,15 @@ export function onRequest(req) {
             }
             other => panic!("expected Modify from allow-self only, got {other:?}"),
         }
-        assert_eq!(
-            mgr.state_store.get("obs-default", "last_req_origin"),
-            Some(serde_json::json!("proxy"))
-        );
-        assert_eq!(
-            mgr.state_store.get("obs-default", "req_hits"),
-            Some(serde_json::json!(1))
-        );
+        let obs_json: serde_json::Value = serde_json::from_str(
+            &mgr.state_store
+                .data_read_text("obs-default", "obs.json")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(obs_json["last_req_origin"], "proxy");
+        assert_eq!(obs_json["hits"], 1);
 
         let resp_patch = mgr.run_response_hooks(ResponseHookInput {
             req_meta: normal_meta,

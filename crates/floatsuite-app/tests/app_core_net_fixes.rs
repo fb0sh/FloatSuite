@@ -88,7 +88,8 @@ fn ai_tools_blocks_dangling_and_internal_symlink_escapes() {
     let ws_dir = tempfile::tempdir().expect("ws tempdir");
     let outside_dir = tempfile::tempdir().expect("outside tempdir");
     fs::create_dir_all(ws_dir.path().join(".floatsuite")).expect("mkdir .floatsuite");
-    fs::write(ws_dir.path().join(".floatsuite/data.db"), "PROTECTED_DB").expect("write data.db");
+    fs::write(ws_dir.path().join(".floatsuite/stream.proxy"), "PROTECTED_PROXY")
+        .expect("write stream.proxy");
     fs::write(
         ws_dir.path().join(".floatsuite/history.flow"),
         "PROTECTED_HIST",
@@ -104,9 +105,12 @@ fn ai_tools_blocks_dangling_and_internal_symlink_escapes() {
     let dangling_dir = ws_dir.path().join("dangling-dir");
     symlink(&outside_missing_dir, &dangling_dir).expect("symlink dangling dir");
 
-    let internal_db_link = ws_dir.path().join("alias-db.txt");
-    symlink(ws_dir.path().join(".floatsuite/data.db"), &internal_db_link)
-        .expect("symlink internal data.db");
+    let internal_proxy_link = ws_dir.path().join("alias-proxy.txt");
+    symlink(
+        ws_dir.path().join(".floatsuite/stream.proxy"),
+        &internal_proxy_link,
+    )
+    .expect("symlink internal stream.proxy");
 
     let internal_hist_link = ws_dir.path().join("alias-hist.txt");
     symlink(
@@ -153,16 +157,16 @@ fn ai_tools_blocks_dangling_and_internal_symlink_escapes() {
     );
     assert!(!outside_missing_dir.exists());
 
-    // 3) Internal symlinks aliasing `.floatsuite/data.db` or `history.flow` must be blocked on write/edit.
+    // 3) Internal symlinks aliasing `.floatsuite/stream.proxy` or `history.flow` must be blocked on write/edit.
     let w3 = execute_tool(
         &ctx,
         "write_file",
-        r#"{"path": "alias-db.txt", "content": "corrupted"}"#,
+        r#"{"path": "alias-proxy.txt", "content": "corrupted"}"#,
     );
-    assert!(!w3.ok, "internal symlink to data.db must fail write");
+    assert!(!w3.ok, "internal symlink to stream.proxy must fail write");
     assert_eq!(
-        fs::read_to_string(ws_dir.path().join(".floatsuite/data.db")).unwrap(),
-        "PROTECTED_DB"
+        fs::read_to_string(ws_dir.path().join(".floatsuite/stream.proxy")).unwrap(),
+        "PROTECTED_PROXY"
     );
 
     let e3 = execute_tool(
@@ -1035,10 +1039,10 @@ fn config_save_validation_open_file_size_cap_history_ops_and_jump_fixes() {
     // 5) `jump_to_sqlite_search_hit` seeds literal matched snippet when regex mode is active.
     app.global_search.query = r"foo\d+bar".to_owned();
     app.global_search.regex = true;
-    let db_path = dir.path().join(".floatsuite/data.db");
+    let db_path = dir.path().join(".floatsuite/data/demo/store.db");
     app.jump_to_sqlite_search_hit(&floatsuite_core::sqlite_viewer::SqliteSearchHit {
         db_path,
-        table: "plugin_kv".to_owned(),
+        table: "findings".to_owned(),
         column: "value".to_owned(),
         row_rowid: Some(1),
         preview: "prefix foo42bar suffix".to_owned(),

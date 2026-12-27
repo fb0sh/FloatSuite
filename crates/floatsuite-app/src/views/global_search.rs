@@ -590,7 +590,7 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         rows.push(FlatSearchRow::ModuleHeader {
                             key: GROUP_SQLITE,
                             icon: IconName::Database,
-                            title: "data.db 数据库",
+                            title: "SQLite 数据库",
                             count: app.global_search.sqlite_hits.len(),
                         });
                         if !app.global_search.collapsed_groups.contains(GROUP_SQLITE) {

@@ -19,10 +19,9 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use floatsuite_core::http_wire::{decompress_body_prefix, split_head_and_body};
-use floatsuite_core::plugin_data::{
-    NewPluginRecord, PluginDataStore, PluginRecordFilter, PluginRecordOrder, PluginSqlExecResult,
-    PluginSqlParams, PluginSqlRow, PluginSqlValue, PluginTableIndexSpec, PluginTableInfo,
-    RegisterTableResult, resolve_plugin_table_name, validate_sql_column_name,
+use floatsuite_core::plugin_storage::{
+    PluginDirEntry, PluginFileStat, PluginSqlExecResult, PluginSqlParams, PluginSqlRow,
+    PluginSqlValue, PluginStorageManager,
 };
 use floatsuite_core::storage::{HistoryFilter, HistoryStore};
 use hmac::{Hmac, Mac};
@@ -46,13 +45,10 @@ pub(crate) const MAX_GZIP_DECOMPRESS_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RANDOM_BYTES: usize = 1024 * 1024;
 /// Maximum size allowed for a single `fs.bundle` read/write file (16 MiB).
 pub const MAX_PLUGIN_BUNDLE_FILE_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum serialized JSON state size per plugin (16 MiB).
-pub const MAX_PLUGIN_STATE_BYTES: usize = 16 * 1024 * 1024;
-/// Default and hard ceiling for `fs.state.push(key, item, maxItems?)`.
-const DEFAULT_STATE_PUSH_MAX_ITEMS: usize = 200;
-const HARD_STATE_PUSH_MAX_ITEMS: usize = 2000;
+/// Relative filename inside each plugin's data dir used for UI `stateKey` persistence.
+const PLUGIN_UI_STATE_FILE: &str = ".ui-state.json";
 
-/// Callback invoked whenever any plugin mutates `fs.state`.
+/// Callback invoked whenever any plugin mutates its `.floatsuite/data/<plugin-id>/` storage.
 pub type StateChangeSink = Arc<dyn Fn(&str, u64) + Send + Sync>;
 
 /// Execution mode for plugin host services (`Live` is unrestricted; `DryRun` is used only by
@@ -173,37 +169,19 @@ pub enum HookKind {
     Task,
 }
 
-/// Persistence scope for `PluginStateStore` (strictly workspace-isolated `<workspace>/.floatsuite/data.db`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StorageScope {
-    /// Current workspace (`<workspace>/.floatsuite/data.db`), cleared on workspace switch/close.
-    Workspace,
-}
-
-#[derive(Default)]
-struct PluginStateBucket {
-    entries: HashMap<String, serde_json::Value>,
-    entry_sizes: HashMap<String, usize>,
-    total_bytes: usize,
-    revision: u64,
-}
-
-#[derive(Default)]
-struct WorkspaceKvState {
-    db: Option<Arc<PluginDataStore>>,
-    buckets: HashMap<String, PluginStateBucket>,
-}
-
 type SandboxBundleOverlay = HashMap<(String, PathBuf), Vec<u8>>;
 type DryRunFileOverlay = HashMap<PathBuf, Option<Vec<u8>>>;
 
-/// Thread-safe per-plugin KV, structured records, and live host services handle shared across
-/// all QuickJS workers, proxy hooks, and background task workers.
+/// Thread-safe per-plugin data storage (`.floatsuite/data/<plugin-id>/`) and live host services
+/// handle shared across all QuickJS workers, proxy hooks, and background task workers.
 #[derive(Clone)]
 pub struct PluginStateStore {
-    workspace_kv: Arc<RwLock<WorkspaceKvState>>,
+    storage: PluginStorageManager,
+    /// Lightweight per-plugin cache for declarative UI `stateKey` bindings (backed by
+    /// `<workspace>/.floatsuite/data/<plugin-id>/.ui-state.json`).
+    ui_state_cache: Arc<RwLock<HashMap<String, HashMap<String, serde_json::Value>>>>,
     /// Lock-free-readable per-plugin revision cache so UI queries (`plugin_state_revision`)
-    /// never block behind SQLite writes holding `workspace_kv`.
+    /// never block behind disk or SQLite writes.
     revisions: Arc<RwLock<HashMap<String, Arc<AtomicU64>>>>,
     on_change: Arc<RwLock<Option<StateChangeSink>>>,
     bundle_roots: Arc<RwLock<HashMap<String, PathBuf>>>,
@@ -226,7 +204,8 @@ pub struct PluginStateStore {
 impl Default for PluginStateStore {
     fn default() -> Self {
         Self {
-            workspace_kv: Arc::new(RwLock::new(WorkspaceKvState::default())),
+            storage: PluginStorageManager::new(),
+            ui_state_cache: Arc::new(RwLock::new(HashMap::new())),
             revisions: Arc::new(RwLock::new(HashMap::new())),
             on_change: Arc::new(RwLock::new(None)),
             bundle_roots: Arc::new(RwLock::new(HashMap::new())),
@@ -420,73 +399,41 @@ impl PluginStateStore {
         *guard = sink;
     }
 
-    fn set_cached_revision(&self, plugin_id: &str, rev: u64) {
-        if let Some(atom) = self
-            .revisions
-            .read()
+    /// Attaches (or detaches) the current workspace plugin data root (`<workspace>/.floatsuite/data`),
+    /// closing cached per-plugin SQLite handles and clearing UI state cache atomically.
+    pub fn attach_workspace_data_dir(&self, data_dir: Option<PathBuf>) {
+        self.storage.set_data_root(data_dir);
+        self.ui_state_cache
+            .write()
             .unwrap_or_else(|e| e.into_inner())
-            .get(plugin_id)
-        {
-            atom.store(rev, Ordering::Release);
-            return;
-        }
-        let mut map = self.revisions.write().unwrap_or_else(|e| e.into_inner());
-        map.entry(plugin_id.to_owned())
-            .and_modify(|a| a.store(rev, Ordering::Release))
-            .or_insert_with(|| Arc::new(AtomicU64::new(rev)));
+            .clear();
+        self.revisions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
-    /// Attaches (or detaches) the current workspace SQLite store (`<workspace>/.floatsuite/data.db`),
-    /// atomically swapping the DB handle and hydrating persisted KV entries under a single lock so
-    /// in-flight hooks/tasks can never write Workspace A's state into Workspace B's `data.db`.
-    pub fn attach_workspace_store(&self, store: Option<Arc<PluginDataStore>>) {
-        let loaded = store
-            .as_ref()
-            .and_then(|db| db.load_all_kv().ok())
-            .unwrap_or_default();
-        let hydrated_pids: Vec<String> = {
-            let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
-            kv.db = store;
-            kv.buckets.clear();
-            let mut pids = Vec::with_capacity(loaded.len());
-            for (pid, entries) in loaded {
-                let mut bucket = PluginStateBucket {
-                    revision: 1,
-                    ..Default::default()
-                };
-                for (k, (v, sz)) in entries {
-                    bucket.total_bytes = bucket.total_bytes.saturating_add(sz);
-                    bucket.entry_sizes.insert(k.clone(), sz);
-                    bucket.entries.insert(k, v);
-                }
-                pids.push(pid.clone());
-                kv.buckets.insert(pid, bucket);
-            }
-            pids
-        };
-        let mut revs = self.revisions.write().unwrap_or_else(|e| e.into_inner());
-        revs.clear();
-        for pid in hydrated_pids {
-            revs.insert(pid, Arc::new(AtomicU64::new(1)));
-        }
-    }
-
-    fn db_for(&self, _scope: StorageScope) -> Option<Arc<PluginDataStore>> {
-        self.workspace_kv
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .clone()
+    pub fn workspace_data_dir(&self) -> Option<PathBuf> {
+        self.storage.data_root()
     }
 
     fn bump_revision_and_notify(&self, plugin_id: &str) {
         let rev = {
-            let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
-            let bucket = kv.buckets.entry(plugin_id.to_owned()).or_default();
-            bucket.revision = bucket.revision.saturating_add(1);
-            bucket.revision
+            if let Some(atom) = self
+                .revisions
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(plugin_id)
+            {
+                atom.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+            } else {
+                let mut map = self.revisions.write().unwrap_or_else(|e| e.into_inner());
+                let atom = map
+                    .entry(plugin_id.to_owned())
+                    .or_insert_with(|| Arc::new(AtomicU64::new(0)));
+                atom.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+            }
         };
-        self.set_cached_revision(plugin_id, rev);
         self.notify_change(plugin_id, rev);
     }
 
@@ -501,230 +448,74 @@ impl PluginStateStore {
         }
     }
 
-    pub fn get(&self, plugin_id: &str, key: &str) -> Option<serde_json::Value> {
-        self.get_scoped(StorageScope::Workspace, plugin_id, key)
-    }
-
-    pub fn get_scoped(
-        &self,
-        _scope: StorageScope,
-        plugin_id: &str,
-        key: &str,
-    ) -> Option<serde_json::Value> {
-        let kv = self.workspace_kv.read().unwrap_or_else(|e| e.into_inner());
-        kv.buckets
+    /// Reads a persisted UI `stateKey` value for `plugin_id` (backed by `.ui-state.json`).
+    pub fn get_ui_state(&self, plugin_id: &str, key: &str) -> Option<serde_json::Value> {
+        if let Some(map) = self
+            .ui_state_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .get(plugin_id)
-            .and_then(|b| b.entries.get(key))
-            .cloned()
+        {
+            return map.get(key).cloned();
+        }
+        let loaded: HashMap<String, serde_json::Value> = self
+            .storage
+            .read_text(plugin_id, PLUGIN_UI_STATE_FILE)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let val = loaded.get(key).cloned();
+        self.ui_state_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(plugin_id.to_owned(), loaded);
+        val
     }
 
-    pub fn set(
+    /// Persists a UI `stateKey` value for `plugin_id` into `<data>/<plugin-id>/.ui-state.json`.
+    pub fn set_ui_state(
         &self,
         plugin_id: &str,
         key: String,
         value: serde_json::Value,
-    ) -> std::result::Result<u64, String> {
-        self.set_scoped(StorageScope::Workspace, plugin_id, key, value)
-    }
-
-    pub fn set_scoped(
-        &self,
-        _scope: StorageScope,
-        plugin_id: &str,
-        key: String,
-        value: serde_json::Value,
-    ) -> std::result::Result<u64, String> {
-        let scope_label = "floatsuite.state";
-        let serialized = serde_json::to_string(&value)
-            .map_err(|e| format!("{scope_label}.set serialize error: {e}"))?;
-        let serialized_len = serialized.len();
-
-        let rev = {
-            let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
-            let WorkspaceKvState { db, buckets } = &mut *kv;
-            let bucket = buckets.entry(plugin_id.to_owned()).or_default();
-            let prev_len = bucket.entry_sizes.get(&key).copied().unwrap_or(0);
-            let next_total = bucket
-                .total_bytes
-                .saturating_sub(prev_len)
-                .saturating_add(serialized_len);
-            if next_total > MAX_PLUGIN_STATE_BYTES {
-                return Err(format!(
-                    "{scope_label} exceeded {} MiB limit for plugin {plugin_id:?}",
-                    MAX_PLUGIN_STATE_BYTES / (1024 * 1024)
-                ));
-            }
-            if let Some(db) = db.as_ref() {
-                db.set_kv(plugin_id, &key, &serialized, serialized_len)
-                    .map_err(|e| format!("{scope_label}.set persistence error: {e}"))?;
-            }
-            bucket.total_bytes = next_total;
-            bucket.entry_sizes.insert(key.clone(), serialized_len);
-            bucket.entries.insert(key, value);
-            bucket.revision = bucket.revision.saturating_add(1);
-            bucket.revision
-        };
-        self.set_cached_revision(plugin_id, rev);
-        self.notify_change(plugin_id, rev);
-        Ok(rev)
-    }
-
-    pub fn delete(&self, plugin_id: &str, key: &str) -> bool {
-        self.delete_scoped(StorageScope::Workspace, plugin_id, key)
-            .unwrap_or(false)
-    }
-
-    pub fn delete_scoped(
-        &self,
-        _scope: StorageScope,
-        plugin_id: &str,
-        key: &str,
-    ) -> std::result::Result<bool, String> {
-        let scope_label = "floatsuite.state";
-        let changed_rev = {
-            let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
-            let WorkspaceKvState { db, buckets } = &mut *kv;
-            let mut existed_in_db = false;
-            if let Some(db) = db.as_ref() {
-                existed_in_db = db
-                    .delete_kv(plugin_id, key)
-                    .map_err(|e| format!("{scope_label}.delete persistence error: {e}"))?;
-            }
-            let Some(bucket) = buckets.get_mut(plugin_id) else {
-                return Ok(existed_in_db);
-            };
-            let existed_in_mem = bucket.entries.remove(key).is_some();
-            if let Some(sz) = bucket.entry_sizes.remove(key) {
-                bucket.total_bytes = bucket.total_bytes.saturating_sub(sz);
-            }
-            if !existed_in_mem && !existed_in_db {
-                return Ok(false);
-            }
-            bucket.revision = bucket.revision.saturating_add(1);
-            bucket.revision
-        };
-        self.set_cached_revision(plugin_id, changed_rev);
-        self.notify_change(plugin_id, changed_rev);
-        Ok(true)
-    }
-
-    pub fn clear_plugin(&self, plugin_id: &str) {
-        let _ = self.clear_plugin_scoped(StorageScope::Workspace, plugin_id);
-    }
-
-    pub fn clear_plugin_scoped(
-        &self,
-        _scope: StorageScope,
-        plugin_id: &str,
     ) -> std::result::Result<(), String> {
-        let scope_label = "floatsuite.state";
-        let rev = {
-            let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
-            let WorkspaceKvState { db, buckets } = &mut *kv;
-            if let Some(db) = db.as_ref() {
-                db.clear_kv(plugin_id)
-                    .map_err(|e| format!("{scope_label}.clear persistence error: {e}"))?;
-            }
-            let bucket = buckets.entry(plugin_id.to_owned()).or_default();
-            bucket.entries.clear();
-            bucket.entry_sizes.clear();
-            bucket.total_bytes = 0;
-            bucket.revision = bucket.revision.saturating_add(1);
-            bucket.revision
+        let snapshot = {
+            let mut cache = self
+                .ui_state_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = cache.entry(plugin_id.to_owned()).or_insert_with(|| {
+                self.storage
+                    .read_text(plugin_id, PLUGIN_UI_STATE_FILE)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default()
+            });
+            entry.insert(key, value);
+            entry.clone()
         };
-        self.set_cached_revision(plugin_id, rev);
-        self.notify_change(plugin_id, rev);
+        if self.storage.data_root().is_some() {
+            let text = serde_json::to_string_pretty(&snapshot)
+                .map_err(|e| format!("serialize ui state error: {e}"))?;
+            self.storage
+                .write_text(plugin_id, PLUGIN_UI_STATE_FILE, &text)
+                .map_err(|e| e.to_string())?;
+        }
+        self.bump_revision_and_notify(plugin_id);
         Ok(())
     }
 
     pub fn clear_all(&self) {
-        let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
-        kv.buckets.clear();
-        drop(kv);
+        self.ui_state_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.revisions
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-    }
-
-    pub fn keys(&self, plugin_id: &str) -> Vec<String> {
-        self.keys_scoped(StorageScope::Workspace, plugin_id)
-    }
-
-    pub fn keys_scoped(&self, _scope: StorageScope, plugin_id: &str) -> Vec<String> {
-        let kv = self.workspace_kv.read().unwrap_or_else(|e| e.into_inner());
-        let Some(bucket) = kv.buckets.get(plugin_id) else {
-            return Vec::new();
-        };
-        let mut keys: Vec<String> = bucket.entries.keys().cloned().collect();
-        keys.sort();
-        keys
-    }
-
-    pub fn push(
-        &self,
-        plugin_id: &str,
-        key: String,
-        item: serde_json::Value,
-        max_items: Option<usize>,
-    ) -> std::result::Result<usize, String> {
-        self.push_scoped(StorageScope::Workspace, plugin_id, key, item, max_items)
-    }
-
-    pub fn push_scoped(
-        &self,
-        _scope: StorageScope,
-        plugin_id: &str,
-        key: String,
-        item: serde_json::Value,
-        max_items: Option<usize>,
-    ) -> std::result::Result<usize, String> {
-        let scope_label = "floatsuite.state";
-        let cap = max_items
-            .unwrap_or(DEFAULT_STATE_PUSH_MAX_ITEMS)
-            .clamp(1, HARD_STATE_PUSH_MAX_ITEMS);
-        let (len, rev) = {
-            let mut kv = self.workspace_kv.write().unwrap_or_else(|e| e.into_inner());
-            let WorkspaceKvState { db, buckets } = &mut *kv;
-            let bucket = buckets.entry(plugin_id.to_owned()).or_default();
-            let mut list = match bucket.entries.get(&key) {
-                Some(serde_json::Value::Array(arr)) => arr.clone(),
-                _ => Vec::new(),
-            };
-            list.push(item);
-            if list.len() > cap {
-                let drop_n = list.len() - cap;
-                list.drain(..drop_n);
-            }
-            let new_val = serde_json::Value::Array(list);
-            let serialized = serde_json::to_string(&new_val)
-                .map_err(|e| format!("{scope_label}.push serialize error: {e}"))?;
-            let serialized_len = serialized.len();
-            let prev_len = bucket.entry_sizes.get(&key).copied().unwrap_or(0);
-            let next_total = bucket
-                .total_bytes
-                .saturating_sub(prev_len)
-                .saturating_add(serialized_len);
-            if next_total > MAX_PLUGIN_STATE_BYTES {
-                return Err(format!(
-                    "{scope_label} exceeded {} MiB limit for plugin {plugin_id:?}",
-                    MAX_PLUGIN_STATE_BYTES / (1024 * 1024)
-                ));
-            }
-            if let Some(db) = db.as_ref() {
-                db.set_kv(plugin_id, &key, &serialized, serialized_len)
-                    .map_err(|e| format!("{scope_label}.push persistence error: {e}"))?;
-            }
-            let len = new_val.as_array().map_or(0, Vec::len);
-            bucket.total_bytes = next_total;
-            bucket.entry_sizes.insert(key.clone(), serialized_len);
-            bucket.entries.insert(key, new_val);
-            bucket.revision = bucket.revision.saturating_add(1);
-            (len, bucket.revision)
-        };
-        self.set_cached_revision(plugin_id, rev);
-        self.notify_change(plugin_id, rev);
-        Ok(len)
     }
 
     pub fn revision(&self, plugin_id: &str) -> u64 {
@@ -735,156 +526,166 @@ impl PluginStateStore {
             .map_or(0, |a| a.load(Ordering::Acquire))
     }
 
-    fn require_records_db(&self, scope: StorageScope) -> std::result::Result<Arc<PluginDataStore>, String> {
-        self.db_for(scope)
-            .ok_or_else(|| "floatsuite.records requires an open workspace".to_owned())
+    // ---- Per-plugin `.floatsuite/data/<plugin-id>/` storage facades ----
+
+    pub fn data_dir_display(&self, plugin_id: &str) -> std::result::Result<String, String> {
+        self.storage
+            .dir_display(plugin_id)
+            .map_err(|e| e.to_string())
     }
 
-    pub fn append_record(
+    pub fn data_exists(&self, plugin_id: &str, rel: &str) -> std::result::Result<bool, String> {
+        self.storage
+            .exists(plugin_id, rel)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn data_stat(
         &self,
-        scope: StorageScope,
         plugin_id: &str,
-        record: NewPluginRecord,
-    ) -> std::result::Result<i64, String> {
-        let db = self.require_records_db(scope)?;
-        let id = db
-            .append_record(plugin_id, record)
+        rel: &str,
+    ) -> std::result::Result<Option<PluginFileStat>, String> {
+        self.storage.stat(plugin_id, rel).map_err(|e| e.to_string())
+    }
+
+    pub fn data_list(
+        &self,
+        plugin_id: &str,
+        rel_dir: &str,
+    ) -> std::result::Result<Vec<PluginDirEntry>, String> {
+        self.storage
+            .list(plugin_id, rel_dir)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn data_mkdir(&self, plugin_id: &str, rel_dir: &str) -> std::result::Result<bool, String> {
+        let created = self
+            .storage
+            .mkdir(plugin_id, rel_dir)
             .map_err(|e| e.to_string())?;
-        self.bump_revision_and_notify(plugin_id);
-        Ok(id)
-    }
-
-    pub fn query_records(
-        &self,
-        scope: StorageScope,
-        plugin_id: &str,
-        filter: &PluginRecordFilter,
-    ) -> std::result::Result<Vec<floatsuite_core::plugin_data::PluginRecord>, String> {
-        let db = self.require_records_db(scope)?;
-        db.query_records(plugin_id, filter).map_err(|e| e.to_string())
-    }
-
-    pub fn count_records(
-        &self,
-        scope: StorageScope,
-        plugin_id: &str,
-        filter: &PluginRecordFilter,
-    ) -> std::result::Result<u64, String> {
-        let db = self.require_records_db(scope)?;
-        db.count_records(plugin_id, filter).map_err(|e| e.to_string())
-    }
-
-    pub fn get_record(
-        &self,
-        scope: StorageScope,
-        plugin_id: &str,
-        id: i64,
-    ) -> std::result::Result<Option<floatsuite_core::plugin_data::PluginRecord>, String> {
-        let db = self.require_records_db(scope)?;
-        db.get_record(plugin_id, id).map_err(|e| e.to_string())
-    }
-
-    pub fn delete_record(
-        &self,
-        scope: StorageScope,
-        plugin_id: &str,
-        id: i64,
-    ) -> std::result::Result<bool, String> {
-        let db = self.require_records_db(scope)?;
-        let deleted = db.delete_record(plugin_id, id).map_err(|e| e.to_string())?;
-        if deleted {
+        if created {
             self.bump_revision_and_notify(plugin_id);
         }
-        Ok(deleted)
+        Ok(created)
     }
 
-    pub fn clear_records(
+    pub fn data_read_text(
         &self,
-        scope: StorageScope,
         plugin_id: &str,
-    ) -> std::result::Result<u64, String> {
-        let db = self.require_records_db(scope)?;
-        let removed = db.clear_records(plugin_id).map_err(|e| e.to_string())?;
-        if removed > 0 {
+        rel: &str,
+    ) -> std::result::Result<Option<String>, String> {
+        self.storage
+            .read_text(plugin_id, rel)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn data_read_bytes(
+        &self,
+        plugin_id: &str,
+        rel: &str,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        self.storage
+            .read_bytes(plugin_id, rel)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn data_write_text(
+        &self,
+        plugin_id: &str,
+        rel: &str,
+        text: &str,
+    ) -> std::result::Result<(), String> {
+        self.storage
+            .write_text(plugin_id, rel, text)
+            .map_err(|e| e.to_string())?;
+        self.bump_revision_and_notify(plugin_id);
+        Ok(())
+    }
+
+    pub fn data_append_text(
+        &self,
+        plugin_id: &str,
+        rel: &str,
+        text: &str,
+    ) -> std::result::Result<(), String> {
+        self.storage
+            .append_text(plugin_id, rel, text)
+            .map_err(|e| e.to_string())?;
+        self.bump_revision_and_notify(plugin_id);
+        Ok(())
+    }
+
+    pub fn data_write_bytes(
+        &self,
+        plugin_id: &str,
+        rel: &str,
+        bytes: &[u8],
+    ) -> std::result::Result<(), String> {
+        self.storage
+            .write_bytes(plugin_id, rel, bytes)
+            .map_err(|e| e.to_string())?;
+        self.bump_revision_and_notify(plugin_id);
+        Ok(())
+    }
+
+    pub fn data_remove(&self, plugin_id: &str, rel: &str) -> std::result::Result<bool, String> {
+        let removed = self
+            .storage
+            .remove(plugin_id, rel)
+            .map_err(|e| e.to_string())?;
+        if removed {
             self.bump_revision_and_notify(plugin_id);
         }
         Ok(removed)
     }
 
-    fn require_custom_db(
-        &self,
-        scope: StorageScope,
-    ) -> std::result::Result<Arc<PluginDataStore>, String> {
-        self.db_for(scope)
-            .ok_or_else(|| "floatsuite.db requires an open workspace".to_owned())
-    }
-
-    pub fn register_plugin_table(
-        &self,
-        scope: StorageScope,
-        plugin_id: &str,
-        table_name: &str,
-        definition: &str,
-        indexes: &[PluginTableIndexSpec],
-    ) -> std::result::Result<RegisterTableResult, String> {
-        let db = self.require_custom_db(scope)?;
-        let res = db
-            .register_plugin_table(plugin_id, table_name, definition, indexes)
-            .map_err(|e| e.to_string())?;
-        if res.created {
+    pub fn data_clear(&self, plugin_id: &str) -> std::result::Result<bool, String> {
+        self.ui_state_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(plugin_id);
+        let cleared = self.storage.clear(plugin_id).map_err(|e| e.to_string())?;
+        if cleared {
             self.bump_revision_and_notify(plugin_id);
         }
-        Ok(res)
+        Ok(cleared)
     }
 
-    pub fn drop_plugin_table(
+    pub fn data_sqlite_exec(
         &self,
-        scope: StorageScope,
         plugin_id: &str,
-        table_name: &str,
-    ) -> std::result::Result<bool, String> {
-        let db = self.require_custom_db(scope)?;
-        let dropped = db
-            .drop_plugin_table(plugin_id, table_name)
-            .map_err(|e| e.to_string())?;
-        if dropped {
-            self.bump_revision_and_notify(plugin_id);
-        }
-        Ok(dropped)
-    }
-
-    pub fn list_plugin_tables(
-        &self,
-        scope: StorageScope,
-        plugin_id: &str,
-    ) -> std::result::Result<Vec<PluginTableInfo>, String> {
-        let db = self.require_custom_db(scope)?;
-        db.list_plugin_tables(plugin_id).map_err(|e| e.to_string())
-    }
-
-    pub fn exec_plugin_sql(
-        &self,
-        scope: StorageScope,
-        plugin_id: &str,
+        db_rel: &str,
         sql: &str,
         params: &PluginSqlParams,
     ) -> std::result::Result<PluginSqlExecResult, String> {
-        let db = self.require_custom_db(scope)?;
-        let res = db
-            .exec_plugin_sql(plugin_id, sql, params)
+        let res = self
+            .storage
+            .sqlite_exec(plugin_id, db_rel, sql, params)
             .map_err(|e| e.to_string())?;
         self.bump_revision_and_notify(plugin_id);
         Ok(res)
     }
 
-    pub fn query_plugin_sql(
+    pub fn data_sqlite_query(
         &self,
-        scope: StorageScope,
+        plugin_id: &str,
+        db_rel: &str,
         sql: &str,
         params: &PluginSqlParams,
     ) -> std::result::Result<Vec<PluginSqlRow>, String> {
-        let db = self.require_custom_db(scope)?;
-        db.query_plugin_sql(sql, params).map_err(|e| e.to_string())
+        self.storage
+            .sqlite_query(plugin_id, db_rel, sql, params)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn data_sqlite_tables(
+        &self,
+        plugin_id: &str,
+        db_rel: &str,
+    ) -> std::result::Result<Vec<String>, String> {
+        self.storage
+            .sqlite_tables(plugin_id, db_rel)
+            .map_err(|e| e.to_string())
     }
 
     /// Replaces the authoritative `plugin_id -> .plugin/ bundle root` map after a plugin reload.
@@ -1395,31 +1196,8 @@ pub(crate) fn install_host_api<'js>(
     api_obj.set("compress", build_compress_obj(ctx)?)?;
     api_obj.set("log", build_log_obj(ctx, active_plugin.clone(), log_sink)?)?;
     api_obj.set(
-        "state",
-        build_kv_obj(
-            ctx,
-            active_plugin.clone(),
-            state_store.clone(),
-            StorageScope::Workspace,
-        )?,
-    )?;
-    api_obj.set(
-        "records",
-        build_records_obj(
-            ctx,
-            active_plugin.clone(),
-            state_store.clone(),
-            StorageScope::Workspace,
-        )?,
-    )?;
-    api_obj.set(
-        "db",
-        build_db_obj(
-            ctx,
-            active_plugin.clone(),
-            state_store.clone(),
-            StorageScope::Workspace,
-        )?,
+        "data",
+        build_data_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
     api_obj.set(
         "bundle",
@@ -3275,415 +3053,6 @@ fn js_val_to_json<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<serde_json::Va
     serde_json::from_str(&text).map_err(|e| throw_err(ctx, format!("invalid JSON value: {e}")))
 }
 
-fn json_to_js_val<'js>(ctx: &Ctx<'js>, val: &serde_json::Value) -> Result<Value<'js>> {
-    let text = serde_json::to_string(val)
-        .map_err(|e| throw_err(ctx, format!("serialize state error: {e}")))?;
-    ctx.json_parse(text)
-}
-
-fn build_kv_obj<'js>(
-    ctx: &Ctx<'js>,
-    active_plugin: ActivePluginTag,
-    store: PluginStateStore,
-    scope: StorageScope,
-) -> Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-
-    let tag_get = active_plugin.clone();
-    let store_get = store.clone();
-    obj.set(
-        "get",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, key: String, default_val: Opt<Value<'js>>| -> Result<Value<'js>> {
-                let pid = tag_get.get();
-                match store_get.get_scoped(scope, &pid, &key) {
-                    Some(v) => json_to_js_val(&ctx, &v),
-                    None => Ok(default_val
-                        .0
-                        .unwrap_or_else(|| Value::new_undefined(ctx.clone()))),
-                }
-            },
-        )?,
-    )?;
-
-    let tag_set = active_plugin.clone();
-    let store_set = store.clone();
-    obj.set(
-        "set",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, key: String, val: Value<'js>| -> Result<()> {
-                tag_set
-                    .ensure_not_render("fs.state.set")
-                    .map_err(|e| throw_err(&ctx, e))?;
-                let pid = tag_set.get();
-                if val.is_undefined() {
-                    store_set
-                        .delete_scoped(scope, &pid, &key)
-                        .map_err(|e| throw_err(&ctx, e))?;
-                    return Ok(());
-                }
-                let json = js_val_to_json(&ctx, val)?;
-                store_set
-                    .set_scoped(scope, &pid, key, json)
-                    .map_err(|e| throw_err(&ctx, e))?;
-                Ok(())
-            },
-        )?,
-    )?;
-
-    let tag_del = active_plugin.clone();
-    let store_del = store.clone();
-    obj.set(
-        "delete",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, key: String| -> Result<bool> {
-                tag_del
-                    .ensure_not_render("fs.state.delete")
-                    .map_err(|e| throw_err(&ctx, e))?;
-                store_del
-                    .delete_scoped(scope, &tag_del.get(), &key)
-                    .map_err(|e| throw_err(&ctx, e))
-            },
-        )?,
-    )?;
-
-    let tag_clear = active_plugin.clone();
-    let store_clear = store.clone();
-    obj.set(
-        "clear",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<()> {
-            tag_clear
-                .ensure_not_render("fs.state.clear")
-                .map_err(|e| throw_err(&ctx, e))?;
-            store_clear
-                .clear_plugin_scoped(scope, &tag_clear.get())
-                .map_err(|e| throw_err(&ctx, e))
-        })?,
-    )?;
-
-    let tag_keys = active_plugin.clone();
-    let store_keys = store.clone();
-    obj.set(
-        "keys",
-        Function::new(ctx.clone(), move || -> Vec<String> {
-            store_keys.keys_scoped(scope, &tag_keys.get())
-        })?,
-    )?;
-
-    let tag_push = active_plugin;
-    let store_push = store;
-    obj.set(
-        "push",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>,
-                  key: String,
-                  item: Value<'js>,
-                  max_items: Opt<usize>|
-                  -> Result<usize> {
-                tag_push
-                    .ensure_not_render("fs.state.push")
-                    .map_err(|e| throw_err(&ctx, e))?;
-                let pid = tag_push.get();
-                let json = js_val_to_json(&ctx, item)?;
-                store_push
-                    .push_scoped(scope, &pid, key, json, max_items.0)
-                    .map_err(|e| throw_err(&ctx, e))
-            },
-        )?,
-    )?;
-
-    Ok(obj)
-}
-
-fn parse_record_filter<'js>(
-    ctx: &Ctx<'js>,
-    opts: Opt<Value<'js>>,
-) -> Result<PluginRecordFilter> {
-    let Some(val) = opts.0 else {
-        return Ok(PluginRecordFilter::default());
-    };
-    if val.is_null() || val.is_undefined() {
-        return Ok(PluginRecordFilter::default());
-    }
-    let json = js_val_to_json(ctx, val)?;
-    let Some(map) = json.as_object() else {
-        return Ok(PluginRecordFilter::default());
-    };
-    let str_opt = |k: &str| {
-        map.get(k)
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_owned())
-    };
-    let order = match map.get("order").and_then(|v| v.as_str()) {
-        Some(s) if s.eq_ignore_ascii_case("asc") => PluginRecordOrder::Asc,
-        _ => PluginRecordOrder::Desc,
-    };
-    Ok(PluginRecordFilter {
-        search: str_opt("search"),
-        kind: str_opt("kind"),
-        host: str_opt("host"),
-        tag: str_opt("tag"),
-        limit: map
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize),
-        offset: map
-            .get("offset")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize),
-        order,
-    })
-}
-
-fn build_records_obj<'js>(
-    ctx: &Ctx<'js>,
-    active_plugin: ActivePluginTag,
-    store: PluginStateStore,
-    scope: StorageScope,
-) -> Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-
-    let tag_app = active_plugin.clone();
-    let store_app = store.clone();
-    obj.set(
-        "append",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, rec: Value<'js>| -> Result<i64> {
-            tag_app
-                .ensure_not_render("fs.records.append")
-                .map_err(|e| throw_err(&ctx, e))?;
-            let json = js_val_to_json(&ctx, rec)?;
-            let Some(map) = json.as_object() else {
-                return Err(throw_err(&ctx, "records.append expects an object"));
-            };
-            let str_field = |k: &str| {
-                map.get(k)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_owned()
-            };
-            let tags = map
-                .get("tags")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let data = map
-                .get("data")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
-            let new_rec = NewPluginRecord {
-                kind: str_field("kind"),
-                host: str_field("host"),
-                path: str_field("path"),
-                title: str_field("title"),
-                summary: str_field("summary"),
-                tags,
-                data,
-            };
-            store_app
-                .append_record(scope, &tag_app.get(), new_rec)
-                .map_err(|e| throw_err(&ctx, e))
-        })?,
-    )?;
-
-    let tag_q = active_plugin.clone();
-    let store_q = store.clone();
-    obj.set(
-        "query",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, opts: Opt<Value<'js>>| -> Result<Value<'js>> {
-                let filter = parse_record_filter(&ctx, opts)?;
-                let rows = store_q
-                    .query_records(scope, &tag_q.get(), &filter)
-                    .map_err(|e| throw_err(&ctx, e))?;
-                let json = serde_json::to_value(&rows)
-                    .map_err(|e| throw_err(&ctx, format!("serialize records error: {e}")))?;
-                json_to_js_val(&ctx, &json)
-            },
-        )?,
-    )?;
-
-    let tag_cnt = active_plugin.clone();
-    let store_cnt = store.clone();
-    obj.set(
-        "count",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, opts: Opt<Value<'js>>| -> Result<f64> {
-                let filter = parse_record_filter(&ctx, opts)?;
-                let n = store_cnt
-                    .count_records(scope, &tag_cnt.get(), &filter)
-                    .map_err(|e| throw_err(&ctx, e))?;
-                Ok(n as f64)
-            },
-        )?,
-    )?;
-
-    let tag_get = active_plugin.clone();
-    let store_get = store.clone();
-    obj.set(
-        "get",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: i64| -> Result<Value<'js>> {
-            match store_get
-                .get_record(scope, &tag_get.get(), id)
-                .map_err(|e| throw_err(&ctx, e))?
-            {
-                Some(rec) => {
-                    let json = serde_json::to_value(&rec)
-                        .map_err(|e| throw_err(&ctx, format!("serialize record error: {e}")))?;
-                    json_to_js_val(&ctx, &json)
-                }
-                None => Ok(Value::new_null(ctx.clone())),
-            }
-        })?,
-    )?;
-
-    let tag_del = active_plugin.clone();
-    let store_del = store.clone();
-    obj.set(
-        "delete",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: i64| -> Result<bool> {
-            tag_del
-                .ensure_not_render("fs.records.delete")
-                .map_err(|e| throw_err(&ctx, e))?;
-            store_del
-                .delete_record(scope, &tag_del.get(), id)
-                .map_err(|e| throw_err(&ctx, e))
-        })?,
-    )?;
-
-    let tag_clr = active_plugin;
-    let store_clr = store;
-    obj.set(
-        "clear",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<f64> {
-            tag_clr
-                .ensure_not_render("fs.records.clear")
-                .map_err(|e| throw_err(&ctx, e))?;
-            let n = store_clr
-                .clear_records(scope, &tag_clr.get())
-                .map_err(|e| throw_err(&ctx, e))?;
-            Ok(n as f64)
-        })?,
-    )?;
-
-    Ok(obj)
-}
-
-fn parse_register_table_def<'js>(
-    ctx: &Ctx<'js>,
-    val: Value<'js>,
-) -> Result<(String, Vec<PluginTableIndexSpec>)> {
-    if let Some(s) = val.as_string() {
-        return Ok((s.to_string()?, Vec::new()));
-    }
-    let Some(obj) = val.as_object() else {
-        return Err(Exception::throw_type(
-            ctx,
-            "registerPluginTable expects a column-definition string, CREATE TABLE DDL, or { columns, indexes? } object",
-        ));
-    };
-
-    let cols_val: Value<'js> = obj.get("columns")?;
-    let Some(cols_obj) = cols_val.as_object() else {
-        return Err(Exception::throw_type(
-            ctx,
-            "registerPluginTable schema object requires a 'columns' map",
-        ));
-    };
-    let mut col_defs = Vec::new();
-    for entry in cols_obj.props::<String, String>() {
-        let (col_name, col_type) = entry?;
-        validate_sql_column_name(&col_name).map_err(|e| throw_err(ctx, e.to_string()))?;
-        let trimmed = col_type.trim();
-        if trimmed.is_empty()
-            || trimmed.contains(';')
-            || trimmed.contains("--")
-            || trimmed.contains("/*")
-        {
-            return Err(throw_err(
-                ctx,
-                format!("invalid SQL definition for column '{col_name}'"),
-            ));
-        }
-        col_defs.push(format!("\"{col_name}\" {trimmed}"));
-    }
-    if col_defs.is_empty() {
-        return Err(throw_err(
-            ctx,
-            "registerPluginTable schema requires at least one column",
-        ));
-    }
-
-    let mut indexes = Vec::new();
-    let idx_val: Value<'js> = obj.get("indexes")?;
-    if !idx_val.is_undefined() && !idx_val.is_null() {
-        let Some(arr) = idx_val.as_array() else {
-            return Err(Exception::throw_type(
-                ctx,
-                "registerPluginTable 'indexes' must be an array",
-            ));
-        };
-        for item in arr.iter::<Value<'js>>() {
-            let item = item?;
-            if let Some(col) = item.as_string() {
-                indexes.push(PluginTableIndexSpec {
-                    name: None,
-                    columns: vec![col.to_string()?],
-                    unique: false,
-                });
-            } else if let Some(col_arr) = item.as_array() {
-                let mut cols = Vec::new();
-                for c in col_arr.iter::<String>() {
-                    cols.push(c?);
-                }
-                indexes.push(PluginTableIndexSpec {
-                    name: None,
-                    columns: cols,
-                    unique: false,
-                });
-            } else if let Some(spec) = item.as_object() {
-                let name: Option<String> = spec.get("name")?;
-                let unique: Option<bool> = spec.get("unique")?;
-                let columns_val: Value<'js> = spec.get("columns")?;
-                let mut cols = Vec::new();
-                if let Some(single) = columns_val.as_string() {
-                    cols.push(single.to_string()?);
-                } else if let Some(col_arr) = columns_val.as_array() {
-                    for c in col_arr.iter::<String>() {
-                        cols.push(c?);
-                    }
-                } else {
-                    return Err(Exception::throw_type(
-                        ctx,
-                        "index object requires 'columns' (string or string[])",
-                    ));
-                }
-                indexes.push(PluginTableIndexSpec {
-                    name,
-                    columns: cols,
-                    unique: unique.unwrap_or(false),
-                });
-            } else {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "each item in 'indexes' must be a column name, string[], or { name?, columns, unique? }",
-                ));
-            }
-        }
-    }
-
-    Ok((col_defs.join(", "), indexes))
-}
-
 fn js_val_to_sql_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<PluginSqlValue> {
     if val.is_undefined() || val.is_null() {
         return Ok(PluginSqlValue::Null);
@@ -3723,10 +3092,10 @@ fn js_val_to_sql_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<PluginSql
 
 fn parse_sql_params<'js>(ctx: &Ctx<'js>, params: Opt<Value<'js>>) -> Result<PluginSqlParams> {
     let Some(val) = params.0 else {
-        return Ok(PluginSqlParams::None);
+        return Ok(PluginSqlParams::default());
     };
     if val.is_undefined() || val.is_null() {
-        return Ok(PluginSqlParams::None);
+        return Ok(PluginSqlParams::default());
     }
     if let Some(arr) = val.as_array() {
         let mut out = Vec::new();
@@ -3770,162 +3139,315 @@ fn sql_row_to_js<'js>(ctx: &Ctx<'js>, row: &PluginSqlRow) -> Result<Object<'js>>
     Ok(obj)
 }
 
-fn build_db_obj<'js>(
+fn build_data_obj<'js>(
     ctx: &Ctx<'js>,
     active_plugin: ActivePluginTag,
     store: PluginStateStore,
-    scope: StorageScope,
 ) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
 
-    let make_register_fn = |active_plugin: ActivePluginTag, store: PluginStateStore| {
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, first: Value<'js>, second: Opt<Value<'js>>| -> Result<Value<'js>> {
-                active_plugin
-                    .ensure_not_render("fs.db.registerTable")
-                    .map_err(|e| throw_err(&ctx, e))?;
-                let (name, def_val) = match second.0 {
-                    Some(v) if !v.is_undefined() => {
-                        let name = if v.is_null() {
-                            return Err(Exception::throw_type(
-                                &ctx,
-                                "registerPluginTable requires a table definition as the second argument",
-                            ));
-                        } else if first.is_null() || first.is_undefined() {
-                            String::new()
-                        } else if let Some(s) = first.as_string() {
-                            s.to_string()?
-                        } else {
-                            return Err(Exception::throw_type(
-                                &ctx,
-                                "registerPluginTable table name must be a string",
-                            ));
-                        };
-                        (name, v)
+    // floatsuite.data.dir()
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "dir",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<String> {
+                st.data_dir_display(&tag.get())
+                    .map_err(|e| throw_err(&ctx, format!("floatsuite.data.dir: {e}")))
+            })?,
+        )?;
+    }
+
+    // floatsuite.data.exists(path)
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "exists",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> Result<bool> {
+                st.data_exists(&tag.get(), &path)
+                    .map_err(|e| throw_err(&ctx, format!("floatsuite.data.exists: {e}")))
+            })?,
+        )?;
+    }
+
+    // floatsuite.data.stat(path)
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "stat",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String| -> Result<Value<'js>> {
+                    match st
+                        .data_stat(&tag.get(), &path)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.data.stat: {e}")))?
+                    {
+                        Some(stat) => {
+                            let o = Object::new(ctx.clone())?;
+                            o.set("exists", true)?;
+                            o.set("isFile", stat.is_file)?;
+                            o.set("isDir", stat.is_dir)?;
+                            o.set("size", stat.size as f64)?;
+                            o.set("modifiedAt", stat.modified_at_ms as f64)?;
+                            Ok(o.into_value())
+                        }
+                        None => Ok(Value::new_null(ctx.clone())),
                     }
-                    _ => (String::new(), first),
-                };
-                let (definition, indexes) = parse_register_table_def(&ctx, def_val)?;
-                let res = store
-                    .register_plugin_table(scope, &active_plugin.get(), &name, &definition, &indexes)
+                },
+            )?,
+        )?;
+    }
+
+    // floatsuite.data.list(dir?)
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "list",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, dir: Opt<String>| -> Result<Value<'js>> {
+                    let rel = dir.0.unwrap_or_default();
+                    let entries = st
+                        .data_list(&tag.get(), &rel)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.data.list: {e}")))?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (idx, item) in entries.into_iter().enumerate() {
+                        let o = Object::new(ctx.clone())?;
+                        o.set("name", item.name)?;
+                        o.set("path", item.path)?;
+                        o.set("isDir", item.is_dir)?;
+                        o.set("size", item.size as f64)?;
+                        o.set("modifiedAt", item.modified_at_ms as f64)?;
+                        arr.set(idx, o)?;
+                    }
+                    Ok(arr.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    // floatsuite.data.mkdir(dir)
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "mkdir",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, dir: String| -> Result<bool> {
+                tag.ensure_not_render("floatsuite.data.mkdir")
                     .map_err(|e| throw_err(&ctx, e))?;
-                let json = serde_json::to_value(&res)
-                    .map_err(|e| throw_err(&ctx, format!("serialize register result error: {e}")))?;
-                json_to_js_val(&ctx, &json)
-            },
-        )
-    };
+                st.data_mkdir(&tag.get(), &dir)
+                    .map_err(|e| throw_err(&ctx, format!("floatsuite.data.mkdir: {e}")))
+            })?,
+        )?;
+    }
 
-    obj.set(
-        "registerPluginTable",
-        make_register_fn(active_plugin.clone(), store.clone())?,
-    )?;
-    obj.set(
-        "registerTable",
-        make_register_fn(active_plugin.clone(), store.clone())?,
-    )?;
+    // floatsuite.data.readText(path) & read(path)
+    {
+        let make_read = |tag: ActivePluginTag, st: PluginStateStore| {
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String| -> Result<Value<'js>> {
+                    match st
+                        .data_read_text(&tag.get(), &path)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.data.readText: {e}")))?
+                    {
+                        Some(text) => Ok(rquickjs::String::from_str(ctx.clone(), &text)?.into_value()),
+                        None => Ok(Value::new_null(ctx.clone())),
+                    }
+                },
+            )
+        };
+        obj.set("readText", make_read(active_plugin.clone(), store.clone())?)?;
+        obj.set("read", make_read(active_plugin.clone(), store.clone())?)?;
+    }
 
-    let tag_tname = active_plugin.clone();
-    obj.set(
-        "tableName",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, short_name: Opt<String>| -> Result<String> {
-                resolve_plugin_table_name(&tag_tname.get(), short_name.0.as_deref())
-                    .map_err(|e| throw_err(&ctx, e.to_string()))
-            },
-        )?,
-    )?;
+    // floatsuite.data.writeText(path, text) & write(path, text)
+    {
+        let make_write = |tag: ActivePluginTag, st: PluginStateStore| {
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String, text: String| -> Result<bool> {
+                    tag.ensure_not_render("floatsuite.data.writeText")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    st.data_write_text(&tag.get(), &path, &text)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.data.writeText: {e}")))?;
+                    Ok(true)
+                },
+            )
+        };
+        obj.set("writeText", make_write(active_plugin.clone(), store.clone())?)?;
+        obj.set("write", make_write(active_plugin.clone(), store.clone())?)?;
+    }
 
-    let tag_exec = active_plugin.clone();
-    let store_exec = store.clone();
-    obj.set(
-        "exec",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, sql: String, params: Opt<Value<'js>>| -> Result<Value<'js>> {
-                tag_exec
-                    .ensure_not_render("fs.db.exec")
+    // floatsuite.data.appendText(path, text) & append(path, text)
+    {
+        let make_append = |tag: ActivePluginTag, st: PluginStateStore| {
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String, text: String| -> Result<bool> {
+                    tag.ensure_not_render("floatsuite.data.appendText")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    st.data_append_text(&tag.get(), &path, &text)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.data.appendText: {e}")))?;
+                    Ok(true)
+                },
+            )
+        };
+        obj.set("appendText", make_append(active_plugin.clone(), store.clone())?)?;
+        obj.set("append", make_append(active_plugin.clone(), store.clone())?)?;
+    }
+
+    // floatsuite.data.readBytes(path)
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "readBytes",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String| -> Result<Value<'js>> {
+                    match st
+                        .data_read_bytes(&tag.get(), &path)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.data.readBytes: {e}")))?
+                    {
+                        Some(bytes) => bytes_to_js(&ctx, &bytes),
+                        None => Ok(Value::new_null(ctx.clone())),
+                    }
+                },
+            )?,
+        )?;
+    }
+
+    // floatsuite.data.writeBytes(path, bytes)
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "writeBytes",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String, val: Value<'js>| -> Result<bool> {
+                    tag.ensure_not_render("floatsuite.data.writeBytes")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let bytes = value_to_bytes(&ctx, val)?;
+                    st.data_write_bytes(&tag.get(), &path, &bytes)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.data.writeBytes: {e}")))?;
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    // floatsuite.data.remove(path) & delete(path)
+    {
+        let make_remove = |tag: ActivePluginTag, st: PluginStateStore| {
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String| -> Result<bool> {
+                    tag.ensure_not_render("floatsuite.data.remove")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    st.data_remove(&tag.get(), &path)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.data.remove: {e}")))
+                },
+            )
+        };
+        obj.set("remove", make_remove(active_plugin.clone(), store.clone())?)?;
+        obj.set("delete", make_remove(active_plugin.clone(), store.clone())?)?;
+    }
+
+    // floatsuite.data.clear()
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "clear",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<bool> {
+                tag.ensure_not_render("floatsuite.data.clear")
                     .map_err(|e| throw_err(&ctx, e))?;
-                let bound = parse_sql_params(&ctx, params)?;
-                let res = store_exec
-                    .exec_plugin_sql(scope, &tag_exec.get(), &sql, &bound)
-                    .map_err(|e| throw_err(&ctx, e))?;
-                let json = serde_json::to_value(&res)
-                    .map_err(|e| throw_err(&ctx, format!("serialize exec result error: {e}")))?;
-                json_to_js_val(&ctx, &json)
-            },
-        )?,
-    )?;
+                st.data_clear(&tag.get())
+                    .map_err(|e| throw_err(&ctx, format!("floatsuite.data.clear: {e}")))
+            })?,
+        )?;
+    }
 
-    let store_q = store.clone();
-    obj.set(
-        "query",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, sql: String, params: Opt<Value<'js>>| -> Result<Value<'js>> {
-                let bound = parse_sql_params(&ctx, params)?;
-                let rows = store_q
-                    .query_plugin_sql(scope, &sql, &bound)
-                    .map_err(|e| throw_err(&ctx, e))?;
-                let arr = Array::new(ctx.clone())?;
-                for (i, row) in rows.iter().enumerate() {
-                    arr.set(i, sql_row_to_js(&ctx, row)?)?;
-                }
-                Ok(arr.into_value())
-            },
-        )?,
-    )?;
+    // Internal per-plugin SQLite bridges wrapped by sdk_v2_js `floatsuite.data.sqlite(relPath)`
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "__sqliteExec",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      db_rel: String,
+                      sql: String,
+                      params: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    tag.ensure_not_render("floatsuite.data.sqlite.exec")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let bound = parse_sql_params(&ctx, params)?;
+                    let res = st
+                        .data_sqlite_exec(&tag.get(), &db_rel, &sql, &bound)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.data.sqlite.exec: {e}")))?;
+                    let o = Object::new(ctx.clone())?;
+                    o.set("changes", res.changes as f64)?;
+                    o.set("lastInsertRowId", res.last_insert_rowid as f64)?;
+                    Ok(o.into_value())
+                },
+            )?,
+        )?;
+    }
 
-    let store_q1 = store.clone();
-    obj.set(
-        "queryOne",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, sql: String, params: Opt<Value<'js>>| -> Result<Value<'js>> {
-                let bound = parse_sql_params(&ctx, params)?;
-                let rows = store_q1
-                    .query_plugin_sql(scope, &sql, &bound)
-                    .map_err(|e| throw_err(&ctx, e))?;
-                match rows.first() {
-                    Some(row) => Ok(sql_row_to_js(&ctx, row)?.into_value()),
-                    None => Ok(Value::new_null(ctx.clone())),
-                }
-            },
-        )?,
-    )?;
+    {
+        let tag = active_plugin.clone();
+        let st = store.clone();
+        obj.set(
+            "__sqliteQuery",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      db_rel: String,
+                      sql: String,
+                      params: Opt<Value<'js>>|
+                      -> Result<Value<'js>> {
+                    let bound = parse_sql_params(&ctx, params)?;
+                    let rows = st
+                        .data_sqlite_query(&tag.get(), &db_rel, &sql, &bound)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.data.sqlite.query: {e}")))?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, row) in rows.iter().enumerate() {
+                        arr.set(i, sql_row_to_js(&ctx, row)?)?;
+                    }
+                    Ok(arr.into_value())
+                },
+            )?,
+        )?;
+    }
 
-    let tag_tables = active_plugin.clone();
-    let store_tables = store.clone();
-    obj.set(
-        "tables",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
-            let list = store_tables
-                .list_plugin_tables(scope, &tag_tables.get())
-                .map_err(|e| throw_err(&ctx, e))?;
-            let json = serde_json::to_value(&list)
-                .map_err(|e| throw_err(&ctx, format!("serialize tables error: {e}")))?;
-            json_to_js_val(&ctx, &json)
-        })?,
-    )?;
-
-    let tag_drop = active_plugin;
-    let store_drop = store;
-    obj.set(
-        "dropTable",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, name: Opt<String>| -> Result<bool> {
-                tag_drop
-                    .ensure_not_render("fs.db.dropTable")
-                    .map_err(|e| throw_err(&ctx, e))?;
-                store_drop
-                    .drop_plugin_table(scope, &tag_drop.get(), name.0.as_deref().unwrap_or(""))
-                    .map_err(|e| throw_err(&ctx, e))
-            },
-        )?,
-    )?;
+    {
+        let tag = active_plugin;
+        let st = store;
+        obj.set(
+            "__sqliteTables",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, db_rel: String| -> Result<Value<'js>> {
+                    let tables = st
+                        .data_sqlite_tables(&tag.get(), &db_rel)
+                        .map_err(|e| throw_err(&ctx, format!("floatsuite.data.sqlite.tables: {e}")))?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, name) in tables.into_iter().enumerate() {
+                        arr.set(i, name)?;
+                    }
+                    Ok(arr.into_value())
+                },
+            )?,
+        )?;
+    }
 
     Ok(obj)
 }
@@ -4488,8 +4010,10 @@ mod tests {
         let tag = ActivePluginTag::default();
         tag.begin("crypto-test", HookKind::Event, 5_000, None);
 
+        let tmp_data = tempfile::tempdir().expect("temp data");
         ctx.with(|ctx| {
             let store = PluginStateStore::new();
+            store.attach_workspace_data_dir(Some(tmp_data.path().to_path_buf()));
             install_host_api(&ctx, tag, sink, store).expect("install host api");
             let ok: bool = ctx
                 .eval(
@@ -4526,16 +4050,16 @@ mod tests {
                         const gz = fs.compress.gzipCompress("hello gzip ".repeat(20));
                         if (fs.encoding.utf8Decode(fs.compress.gzipDecompress(gz)) !== "hello gzip ".repeat(20)) throw new Error("gzip");
 
-                        // fs.state roundtrip + push cap
-                        if (fs.state.get("missing", 42) !== 42) throw new Error("state default");
-                        fs.state.set("cfg", { enabled: true, tag: "shiro" });
-                        if (fs.state.get("cfg").tag !== "shiro") throw new Error("state set/get");
-                        fs.state.push("hits", { n: 1 }, 2);
-                        fs.state.push("hits", { n: 2 }, 2);
-                        fs.state.push("hits", { n: 3 }, 2);
-                        const hits = fs.state.get("hits");
-                        if (hits.length !== 2 || hits[0].n !== 2 || hits[1].n !== 3) throw new Error("state push cap");
-                        if (!fs.state.delete("cfg")) throw new Error("state delete");
+                        // floatsuite.data JSON/JSONL roundtrip
+                        if (floatsuite.data.readJson("missing.json", 42) !== 42) throw new Error("data default");
+                        floatsuite.data.writeJson("cfg.json", { enabled: true, tag: "shiro" });
+                        if (floatsuite.data.readJson("cfg.json").tag !== "shiro") throw new Error("data json");
+                        floatsuite.data.appendJsonl("hits.jsonl", { n: 1 });
+                        floatsuite.data.appendJsonl("hits.jsonl", { n: 2 });
+                        floatsuite.data.appendJsonl("hits.jsonl", { n: 3 });
+                        const hits = floatsuite.data.readJsonl("hits.jsonl", { reverse: true, limit: 2 });
+                        if (hits.length !== 2 || hits[0].n !== 3 || hits[1].n !== 2) throw new Error("data jsonl");
+                        if (!floatsuite.data.remove("cfg.json")) throw new Error("data remove");
 
                         fs.log.info("all-ok");
                         return true;
@@ -4654,16 +4178,13 @@ mod tests {
                 r#"fs.notify("x")"#,
                 r#"fs.clipboard.read()"#,
                 r#"fs.clipboard.write("x")"#,
-                r#"fs.state.set("k", 1)"#,
-                r#"fs.state.delete("k")"#,
-                r#"fs.state.clear()"#,
-                r#"fs.state.push("arr", 1)"#,
-                r#"fs.records.append({ kind: "k", title: "t" })"#,
-                r#"fs.records.delete(1)"#,
-                r#"fs.records.clear()"#,
-                r#"fs.db.exec("SELECT 1")"#,
-                r#"fs.db.registerTable("t", "id INTEGER")"#,
-                r#"fs.db.dropTable("t")"#,
+                r#"floatsuite.data.writeText("a.txt", "1")"#,
+                r#"floatsuite.data.appendText("a.txt", "2")"#,
+                r#"floatsuite.data.writeBytes("a.bin", "1")"#,
+                r#"floatsuite.data.mkdir("sub")"#,
+                r#"floatsuite.data.remove("a.txt")"#,
+                r#"floatsuite.data.clear()"#,
+                r#"floatsuite.data.sqlite("t.db").exec("CREATE TABLE t (id INTEGER)")"#,
                 r#"fs.repeater.open({host:"a"})"#,
                 r#"fs.terminal.run("ls")"#,
             ] {
@@ -4676,7 +4197,10 @@ mod tests {
 
             // Switch to Search phase -> mutations must report onSearch() read-only error
             inv.set_hook_phase(HookKind::Search, 250);
-            assert!(c.eval::<Value, _>(r#"fs.state.set("k", 1)"#).is_err());
+            assert!(
+                c.eval::<Value, _>(r#"floatsuite.data.writeText("a.txt", "1")"#)
+                    .is_err()
+            );
             let search_err = format!("{:?}", c.catch());
             assert!(
                 search_err.contains("onSearch()"),
@@ -4688,11 +4212,14 @@ mod tests {
                 .eval(
                     r#"(function() {
                         if (!Object.isFrozen(globalThis.floatsuite)) return false;
-                        if (!Object.isFrozen(globalThis.floatsuite.state)) return false;
-                        try { globalThis.floatsuite.state.get = () => "hacked"; } catch (_) {}
+                        if (!Object.isFrozen(globalThis.floatsuite.data)) return false;
+                        if (globalThis.floatsuite.state !== undefined) return false;
+                        if (globalThis.floatsuite.records !== undefined) return false;
+                        if (globalThis.floatsuite.db !== undefined) return false;
+                        try { globalThis.floatsuite.data.readText = () => "hacked"; } catch (_) {}
                         try { globalThis.floatsuite = {}; } catch (_) {}
-                        return typeof globalThis.floatsuite.state.get === "function"
-                            && globalThis.floatsuite.state.get("x") !== "hacked";
+                        return typeof globalThis.floatsuite.data.readText === "function"
+                            && globalThis.floatsuite.data.dir() !== "hacked";
                     })()"#,
                 )
                 .expect("eval freeze check");
@@ -4878,46 +4405,63 @@ mod tests {
     }
 
     #[test]
-    fn attach_workspace_store_atomically_swaps_db_and_buckets() {
+    fn floatsuite_data_api_supports_files_json_jsonl_sqlite_and_workspace_isolation() {
         let dir_a = tempfile::tempdir().expect("ws a");
         let dir_b = tempfile::tempdir().expect("ws b");
-        let db_a = Arc::new(PluginDataStore::open(&dir_a.path().join("data.db")).expect("db a"));
-        let db_b = Arc::new(PluginDataStore::open(&dir_b.path().join("data.db")).expect("db b"));
+        let data_a = dir_a.path().join(".floatsuite/data");
+        let data_b = dir_b.path().join(".floatsuite/data");
 
         let store = PluginStateStore::new();
-        store.attach_workspace_store(Some(Arc::clone(&db_a)));
-        store
-            .push("p1", "items".to_owned(), serde_json::json!("from-A"), None)
-            .expect("push a");
-        assert_eq!(store.revision("p1"), 1);
+        store.attach_workspace_data_dir(Some(data_a.clone()));
 
-        // Concurrent writer hammering push while swapping to Workspace B.
-        let writer_store = store.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_w = Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
-            let mut i = 0u32;
-            while !stop_w.load(Ordering::Acquire) && i < 200 {
-                let _ = writer_store.push("p1", "items".to_owned(), serde_json::json!(i), None);
-                i += 1;
-            }
+        let rt = rquickjs::Runtime::new().expect("rt");
+        let ctx = rquickjs::Context::full(&rt).expect("ctx");
+        let inv = ActiveInvocationContext::default();
+        inv.begin("fp-demo", HookKind::Event, 5_000, None);
+        let sink: LogSink = Arc::new(|_, _, _| {});
+
+        ctx.with(|c| {
+            install_host_api(&c, inv.clone(), sink, store.clone()).expect("install");
+            let ok: bool = c
+                .eval(
+                    r#"(function () {
+                        if (floatsuite.data.dir() !== ".floatsuite/data/fp-demo") {
+                            throw new Error("bad dir: " + floatsuite.data.dir());
+                        }
+                        floatsuite.data.writeJson("cfg.json", { active: true, count: 2 });
+                        const cfg = floatsuite.data.readJson("cfg.json");
+                        if (!cfg || !cfg.active || cfg.count !== 2) throw new Error("json mismatch");
+
+                        floatsuite.data.appendJsonl("events.jsonl", { id: 1, host: "a.test" });
+                        floatsuite.data.appendJsonl("events.jsonl", { id: 2, host: "b.test" });
+                        const rev = floatsuite.data.readJsonl("events.jsonl", { reverse: true, limit: 1 });
+                        if (rev.length !== 1 || rev[0].id !== 2) throw new Error("jsonl mismatch");
+
+                        const db = floatsuite.data.sqlite("findings.db");
+                        db.exec("CREATE TABLE findings (id INTEGER PRIMARY KEY, host TEXT, kind TEXT)");
+                        db.transaction((tx) => {
+                            tx.exec("INSERT INTO findings (host, kind) VALUES (?, ?)", ["a.test", "shiro"]);
+                            tx.exec("INSERT INTO findings (host, kind) VALUES (?, ?)", ["b.test", "spring"]);
+                        });
+                        const row = db.queryOne("SELECT host, kind FROM findings WHERE host = ?", ["a.test"]);
+                        if (!row || row.kind !== "shiro") throw new Error("sqlite queryOne mismatch");
+                        if (!db.tables().includes("findings")) throw new Error("tables missing findings");
+                        return true;
+                    })()"#,
+                )
+                .expect("eval floatsuite.data");
+            assert!(ok);
         });
-        std::thread::sleep(Duration::from_millis(2));
-        store.attach_workspace_store(Some(Arc::clone(&db_b)));
-        stop.store(true, Ordering::Release);
-        handle.join().expect("join");
 
-        // Workspace B's DB must NEVER contain Workspace A's `"from-A"` sentinel!
-        let b_kv = db_b.load_all_kv().expect("load b");
-        if let Some(p1_map) = b_kv.get("p1")
-            && let Some((val, _)) = p1_map.get("items")
-        {
-            let text = serde_json::to_string(val).unwrap();
-            assert!(
-                !text.contains("from-A"),
-                "Workspace A data leaked into Workspace B DB: {text}"
-            );
-        }
+        assert!(data_a.join("fp-demo/cfg.json").is_file());
+        assert!(data_a.join("fp-demo/events.jsonl").is_file());
+        assert!(data_a.join("fp-demo/findings.db").is_file());
+
+        // Switching to Workspace B isolates storage completely.
+        store.attach_workspace_data_dir(Some(data_b.clone()));
+        assert_eq!(store.data_read_text("fp-demo", "cfg.json").unwrap(), None);
+        assert!(store.data_sqlite_tables("fp-demo", "findings.db").unwrap().is_empty());
+        assert!(!data_b.join("fp-demo/findings.db").exists());
     }
 
     #[test]

@@ -3608,7 +3608,7 @@ fn dot_plugin_dual_mode_renders_interacts_hot_reloads_and_handles_default_and_er
     let plugins_dir = dir.path().join(".floatsuite/plugins");
     fs::create_dir_all(&plugins_dir).expect("create plugins dir");
 
-    // 1) Interactive `.plugin/` bundle with render(ctx), onEvent, and fs.state
+    // 1) Interactive `.plugin/` bundle with render(ctx), onEvent, and floatsuite.data
     let interactive_path = plugins_dir.join("jwt-tool.plugin");
     fs::create_dir_all(&interactive_path).expect("jwt-tool bundle");
     fs::write(
@@ -3623,8 +3623,9 @@ export const manifest = {
 };
 
 export function render(ctx) {
-  const count = fs.state.get("runs") || 0;
-  const items = fs.state.get("items") || [];
+  const saved = floatsuite.data.readJson("state.json", { runs: 0, items: [] });
+  const count = saved.runs || 0;
+  const items = saved.items || [];
   const note = ctx.values.note || "";
   const out = ctx.values.out || "";
   return {
@@ -3675,8 +3676,10 @@ export function onEvent(eventId, payload, ctx) {
   if (eventId === "encode_now") {
     const raw = ctx.values.note || "empty";
     const b64 = fs.encoding.base64Encode(fs.encoding.utf8Encode(raw));
-    fs.state.set("runs", (fs.state.get("runs") || 0) + 1);
-    fs.state.push("items", { raw, b64 }, 10);
+    const saved = floatsuite.data.readJson("state.json", { runs: 0, items: [] });
+    saved.runs = (saved.runs || 0) + 1;
+    saved.items = [...(saved.items || []), { raw, b64 }].slice(-10);
+    floatsuite.data.writeJson("state.json", saved);
     return {
       setValues: { out: b64 },
       copy: b64,
@@ -4353,7 +4356,7 @@ export function onAction(actionId, ctx) {
 }
 
 #[test]
-fn plugin_sqlite_data_db_persists_isolates_workspaces_and_previews_in_sqlite_viewer() {
+fn plugin_sqlite_data_dir_persists_isolates_workspaces_and_previews_in_sqlite_viewer() {
     let ws_a = tempfile::tempdir().expect("ws_a");
     let ws_b = tempfile::tempdir().expect("ws_b");
 
@@ -4365,14 +4368,18 @@ export const manifest = {
 };
 
 export function render(ctx) {
-  const token = floatsuite.state.get("token") || "";
-  const count = floatsuite.records.count({ kind: "finding" });
-  const rows = floatsuite.records.query({ kind: "finding", limit: 20 });
-  const hostsTable = floatsuite.db.tableName("hosts");
-  const hasCustom = floatsuite.db.tables().some((t) => t.name === hostsTable);
-  const customCount = hasCustom
-    ? (floatsuite.db.queryOne(`SELECT COUNT(*) AS c FROM ${hostsTable}`)?.c || 0)
-    : 0;
+  const meta = floatsuite.data.readJson("meta.json", { token: "" });
+  const token = meta.token || "";
+  const rows = floatsuite.data.readJsonl("findings.jsonl");
+  const count = rows.length;
+  let customCount = 0;
+  if (floatsuite.data.exists("findings.db")) {
+    const db = floatsuite.data.sqlite("findings.db");
+    const hasCustom = db.tables().includes("hosts");
+    customCount = hasCustom
+      ? (db.queryOne("SELECT COUNT(*) AS c FROM hosts")?.c || 0)
+      : 0;
+  }
   return {
     title: "SQLite 持久化测试",
     body: [
@@ -4384,8 +4391,8 @@ export function render(ctx) {
           { key: "host", title: "Host" },
           { key: "summary", title: "摘要" },
         ],
-        rows: rows.map((r) => ({
-          id: String(r.id),
+        rows: rows.map((r, idx) => ({
+          id: String(idx + 1),
           cells: { host: r.host, summary: r.summary },
         })),
       },
@@ -4395,8 +4402,8 @@ export function render(ctx) {
 
 export function onEvent(eventId, payload, ctx) {
   if (eventId === "write_sample") {
-    floatsuite.state.set("token", "ws-a-secret");
-    floatsuite.records.append({
+    floatsuite.data.writeJson("meta.json", { token: "ws-a-secret" });
+    floatsuite.data.appendJsonl("findings.jsonl", {
       kind: "finding",
       host: "shiro.example.test",
       path: "/login",
@@ -4405,17 +4412,13 @@ export function onEvent(eventId, payload, ctx) {
       tags: ["shiro", "high"],
       data: { severity: "high", cookie: "rememberMe=deleteMe" },
     });
-    const { table: hostsTable } = floatsuite.db.registerPluginTable("hosts", {
-      columns: {
-        host: "TEXT PRIMARY KEY",
-        vuln: "INTEGER NOT NULL DEFAULT 0",
-        hits: "INTEGER NOT NULL DEFAULT 0",
-      },
-      indexes: ["hits"],
-    });
-    floatsuite.db.exec(
-      `INSERT OR REPLACE INTO ${hostsTable} (host, vuln, hits) VALUES (?, ?, ?)`,
-      ["custom-shiro.example.test", 1, 9]
+    const db = floatsuite.data.sqlite("findings.db");
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS hosts (host TEXT PRIMARY KEY, vuln INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0, summary TEXT)"
+    );
+    db.exec(
+      "INSERT OR REPLACE INTO hosts (host, vuln, hits, summary) VALUES (?, ?, ?, ?)",
+      ["custom-shiro.example.test", 1, 9, "rememberMe=deleteMe"]
     );
     return { notify: "sqlite-demo-written" };
   }
@@ -4432,20 +4435,19 @@ export function onEvent(eventId, payload, ctx) {
     fs::create_dir_all(&plugin_b_path).expect("plugin_b bundle");
     fs::write(plugin_b_path.join("index.js"), plugin_source).expect("write plugin b");
 
-    // 1) Open workspace A: data.db is created and shown in sidebar, while WAL/SHM are hidden.
+    // 1) Open workspace A: legacy data.db is NOT created; `.floatsuite/data` directory exists and appears in sidebar.
     let mut h = Harness::with(
         Setup::new().size(1360, 860),
         FloatSuiteApp::new_headless_for_test(Some(ws_a.path().to_path_buf())),
     );
-    assert!(ws_a.path().join(".floatsuite/data.db").exists());
+    assert!(!ws_a.path().join(".floatsuite/data.db").exists());
+    assert!(ws_a.path().join(".floatsuite/data").is_dir());
     assert!(
-        !tree_item_centers(&h, "data.db").is_empty(),
-        "sidebar should list .floatsuite/data.db"
+        !tree_item_centers(&h, "data").is_empty(),
+        "sidebar should list .floatsuite/data directory"
     );
-    assert!(h.find(Role::TreeItem, "data.db-wal").is_none());
-    assert!(h.find(Role::TreeItem, "data.db-shm").is_none());
 
-    // 2) Open the plugin page and click "写入测试数据" to write floatsuite.state + floatsuite.records + floatsuite.db.
+    // 2) Open the plugin page and click "写入测试数据" to write JSON + JSONL + per-plugin SQLite DB.
     pump_until(&mut h, Duration::from_secs(3), |h| {
         h.app
             .plugins
@@ -4462,9 +4464,14 @@ export function onEvent(eventId, payload, ctx) {
         h.app.status_message.as_deref() == Some("sqlite-demo-written")
             && h.find(Role::Label, "state=ws-a-secret;count=1;custom=1").is_some()
     });
+    let plugin_db_path = ws_a.path().join(".floatsuite/data/sqlite-demo/findings.db");
+    assert!(plugin_db_path.is_file(), "per-plugin SQLite DB must exist");
+    assert!(ws_a.path().join(".floatsuite/data/sqlite-demo/meta.json").is_file());
+    assert!(ws_a.path().join(".floatsuite/data/sqlite-demo/findings.jsonl").is_file());
+    assert!(!ws_a.path().join(".floatsuite/data.db").exists());
 
-    // 3) Click `data.db` in sidebar -> opens read-only Winc SQLite viewer (`TabKind::Database`).
-    click_first_tree_item(&mut h, "data.db");
+    // 3) Open `.floatsuite/data/sqlite-demo/findings.db` -> opens read-only Winc SQLite viewer (`TabKind::Database`).
+    h.app.open_path(plugin_db_path);
     let db_id = match h
         .app
         .active_tab_id
@@ -4480,22 +4487,15 @@ export function onEvent(eventId, payload, ctx) {
             .get(&db_id)
             .is_some_and(|db| db.schema.is_some() && !db.page_loading && db.page.is_some())
     });
-    // Opening `data.db` auto-selects the plugin's custom table first, displays path provenance,
-    // groups internal system tables below, and omits the empty bottom detail inspector until a row
-    // is selected.
+    // Opening `findings.db` auto-selects the plugin's `hosts` table (no forced prefix!) and
+    // omits the empty bottom detail inspector until a row is selected.
     assert_eq!(
         h.app
             .databases
             .get(&db_id)
             .and_then(|db| db.selected_table.as_deref()),
-        Some("plugin_sqlite_demo_hosts"),
-        "SQLite viewer should auto-select the first user/plugin table instead of an empty system table"
-    );
-    assert!(
-        h.all(Role::Label)
-            .into_iter()
-            .any(|el| el.name() == Some(".floatsuite /")),
-        "SQLite viewer header should display .floatsuite / path provenance"
+        Some("hosts"),
+        "SQLite viewer should auto-select the plugin's hosts table"
     );
     assert!(
         h.find(Role::Button, "复制整行 JSON").is_none(),
@@ -4504,18 +4504,8 @@ export function onEvent(eventId, payload, ctx) {
     assert!(
         h.all(Role::Label)
             .into_iter()
-            .any(|el| el.name() == Some("plugin_kv"))
-    );
-    assert!(
-        h.all(Role::Label)
-            .into_iter()
-            .any(|el| el.name() == Some("plugin_records"))
-    );
-    assert!(
-        h.all(Role::Label)
-            .into_iter()
-            .any(|el| el.name() == Some("plugin_sqlite_demo_hosts")),
-        "auto-prefixed plugin_sqlite_demo_hosts table should appear in SQLite viewer"
+            .any(|el| el.name() == Some("hosts")),
+        "hosts table should appear in SQLite viewer"
     );
     assert!(
         h.all(Role::Label)
@@ -4523,20 +4513,11 @@ export function onEvent(eventId, payload, ctx) {
             .any(|el| el.name() == Some("custom-shiro.example.test"))
     );
 
-    // Switch to `plugin_records` table and verify persisted row renders.
-    h.click(Role::Label, "plugin_records");
-    pump_until(&mut h, Duration::from_secs(3), |h| {
-        h.app.databases.get(&db_id).is_some_and(|db| {
-            db.selected_table.as_deref() == Some("plugin_records")
-                && !db.page_loading
-                && db.page.as_ref().is_some_and(|p| p.total_rows == 1)
-        })
-    });
     let row_center = h
         .all(Role::Label)
         .into_iter()
-        .find(|el| el.name() == Some("shiro.example.test"))
-        .expect("shiro.example.test row label")
+        .find(|el| el.name() == Some("custom-shiro.example.test"))
+        .expect("custom-shiro.example.test row label")
         .center();
 
     // Select row -> lower detail inspector appears -> Copy full row JSON works -> Close dismisses.
@@ -4550,7 +4531,7 @@ export function onEvent(eventId, payload, ctx) {
         .expect("copy row JSON should populate clipboard");
     let parsed_row: serde_json::Value =
         serde_json::from_str(copied).expect("copied row must be valid JSON");
-    assert_eq!(parsed_row["host"], "shiro.example.test");
+    assert_eq!(parsed_row["host"], "custom-shiro.example.test");
     assert_eq!(parsed_row["summary"], "rememberMe=deleteMe");
     h.click(Role::Button, "关闭行详情");
     h.frame();
@@ -4573,7 +4554,7 @@ export function onEvent(eventId, payload, ctx) {
             .databases
             .get(&db_id)
             .and_then(|db| db.schema.as_ref())
-            .and_then(|s| s.tables.iter().find(|t| t.name == "plugin_records"))
+            .and_then(|s| s.tables.iter().find(|t| t.name == "hosts"))
             .is_some_and(|t| t.sql.contains("CREATE TABLE"))
     );
 
@@ -4590,7 +4571,7 @@ export function onEvent(eventId, payload, ctx) {
     assert!(
         !h.all(Role::Label)
             .into_iter()
-            .any(|el| el.name() == Some("shiro.example.test"))
+            .any(|el| el.name() == Some("custom-shiro.example.test"))
     );
 
     // 4) Corrupt `.db` file opens cleanly with an error alert instead of panicking.
@@ -5423,7 +5404,7 @@ export const manifest = {
   scopes: ["*"]
 };
 export function render(ctx) {
-  const picked = fs.state.get("picked") || "none";
+  const picked = floatsuite.data.readJson("state.json", {}).picked || "none";
   return {
     title: "Shiro 工作台",
     layout: "full",
@@ -5509,7 +5490,7 @@ export function render(ctx) {
 }
 export function onEvent(eventId, payload) {
   if (eventId === "select-hit") {
-    fs.state.set("picked", payload.id);
+    floatsuite.data.writeJson("state.json", { picked: payload.id });
     return { notify: "已选中 " + payload.id };
   }
   if (eventId === "handoff-exploit") {
@@ -5552,7 +5533,7 @@ export function onAction(actionId, ctx) {
   }
 }
 export function render() {
-  const target = fs.state.get("target") || "(empty)";
+  const target = floatsuite.data.readJson("state.json", {}).target || "(empty)";
   return {
     title: "利用辅助",
     body: [{ type: "text", text: "接收到的目标: " + target }]
@@ -5560,7 +5541,7 @@ export function render() {
 }
 export function onEvent(eventId, payload) {
   if (eventId === "receive-target") {
-    fs.state.set("target", payload.host);
+    floatsuite.data.writeJson("state.json", { target: payload.host });
     return { notify: "已接收目标 " + payload.host };
   }
 }
@@ -5957,7 +5938,7 @@ export function onTask(name, payload, task) {{
   ], {{ concurrency: 2 }});
   const matched = results.filter(r => r.body === "SHIRO-YES");
   const historyRows = fs.history.query({{ host: "127.0.0.1" }});
-  fs.state.set("findings", matched.map((r, i) => ({{
+  floatsuite.data.writeJson("findings.json", matched.map((r, i) => ({{
     id: String(i + 1),
     url: r.url,
     historyCount: String(historyRows.length)
@@ -5969,7 +5950,7 @@ export function onTask(name, payload, task) {{
 }}
 
 export function render(ctx) {{
-  const rows = fs.state.get("findings") || [];
+  const rows = floatsuite.data.readJson("findings.json", []);
   return {{
     title: "主动探测",
     subtitle: "任务数: " + ctx.tasks.length,
@@ -6127,7 +6108,9 @@ export const manifest = {{
   scopes: ["*"]
 }};
 export function onRequest(req) {{
-  fs.state.set("hook_hits", (fs.state.get("hook_hits") || 0) + 1);
+  const st = floatsuite.data.readJson("state.json", {{ hook_hits: 0, body: "" }});
+  st.hook_hits = (st.hook_hits || 0) + 1;
+  floatsuite.data.writeJson("state.json", st);
   return {{ drop: true }};
 }}
 export function onEvent(id) {{
@@ -6136,16 +6119,19 @@ export function onEvent(id) {{
       proxy: true,
       recordToHistory: true
     }});
-    fs.state.set("body", r.body);
+    const st = floatsuite.data.readJson("state.json", {{ hook_hits: 0, body: "" }});
+    st.body = r.body;
+    floatsuite.data.writeJson("state.json", st);
     return {{ notify: r.body }};
   }}
 }}
 export function render() {{
+  const st = floatsuite.data.readJson("state.json", {{ hook_hits: 0, body: "" }});
   return {{
     title: "Via Proxy",
     body: [
       {{ type: "button", id: "go", label: "走本地代理发包" }},
-      {{ type: "text", text: "resp=" + (fs.state.get("body") || "") + " hooks=" + (fs.state.get("hook_hits") || 0) }}
+      {{ type: "text", text: "resp=" + (st.body || "") + " hooks=" + (st.hook_hits || 0) }}
     ]
   }};
 }}
@@ -7620,16 +7606,15 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
     );
     h.frame();
 
-    // 1) Default sidebar pins (`history.flow`, `stream.proxy`, `data.db`) render via `ui.tree`
+    // 1) Default sidebar pins (`history.flow`, `stream.proxy`) render via `ui.tree`
     //    above `.floatsuite` with identical alignment and chevron gutter.
     let fs_y = h.get(Role::TreeItem, ".floatsuite").center().1;
     let hist_pts = tree_item_centers(&h, "history.flow");
     let stream_pts = tree_item_centers(&h, "stream.proxy");
-    let db_pts = tree_item_centers(&h, "data.db");
     assert_eq!(hist_pts.len(), 2, "history.flow should appear in both pinned and .floatsuite trees");
     assert_eq!(stream_pts.len(), 2, "stream.proxy should appear in both pinned and .floatsuite trees");
-    assert_eq!(db_pts.len(), 2, "data.db should appear in both pinned and .floatsuite trees");
-    assert!(hist_pts[0].1 < fs_y && stream_pts[0].1 < fs_y && db_pts[0].1 < fs_y);
+    assert!(tree_item_centers(&h, "data.db").is_empty(), "data.db must no longer exist");
+    assert!(hist_pts[0].1 < fs_y && stream_pts[0].1 < fs_y);
 
     // Clicking pinned stream.proxy opens the Proxy tab directly.
     h.click_at(stream_pts[0]);
@@ -7860,30 +7845,44 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
             .rect()
     };
 
-    // Default order: [history.flow, stream.proxy, data.db]
+    // Default order: [history.flow, stream.proxy]; pin `notes.md` to test 3-item drag/menu reorder.
+    assert_eq!(pinned_names(&h.app), vec!["history.flow", "stream.proxy"]);
+    fs::write(dir.path().join("notes.md"), "# notes").expect("write notes.md");
+    h.app.refresh_file_tree();
+    h.frame();
+    h.secondary_click(Role::TreeItem, "notes.md");
+    h.frame();
+    h.click(Role::MenuItem, "置顶");
+    h.frame();
     assert_eq!(
         pinned_names(&h.app),
-        vec!["history.flow", "stream.proxy", "data.db"]
+        vec!["history.flow", "stream.proxy", "notes.md"]
     );
 
-    // 1) Drag `data.db` onto the upper half of `history.flow` -> moves `data.db` to index 0.
-    let db_rect = top_pinned_rect(&h, "data.db");
+    // 1) Drag `notes.md` onto the upper half of `history.flow` -> moves `notes.md` to index 0.
+    let notes_rect = top_pinned_rect(&h, "notes.md");
     let hist_rect = top_pinned_rect(&h, "history.flow");
     h.drag_at(
-        (db_rect.x + db_rect.w * 0.5, db_rect.y + db_rect.h * 0.5),
+        (
+            notes_rect.x + notes_rect.w * 0.5,
+            notes_rect.y + notes_rect.h * 0.5,
+        ),
         (hist_rect.x + hist_rect.w * 0.5, hist_rect.y + hist_rect.h * 0.2),
     );
     h.frame();
     assert_eq!(
         pinned_names(&h.app),
-        vec!["data.db", "history.flow", "stream.proxy"]
+        vec!["notes.md", "history.flow", "stream.proxy"]
     );
 
-    // 2) Drag `data.db` onto the lower half of `stream.proxy` -> moves `data.db` to the end.
-    let db_rect2 = top_pinned_rect(&h, "data.db");
+    // 2) Drag `notes.md` onto the lower half of `stream.proxy` -> moves `notes.md` to the end.
+    let notes_rect2 = top_pinned_rect(&h, "notes.md");
     let proxy_rect = top_pinned_rect(&h, "stream.proxy");
     h.drag_at(
-        (db_rect2.x + db_rect2.w * 0.5, db_rect2.y + db_rect2.h * 0.5),
+        (
+            notes_rect2.x + notes_rect2.w * 0.5,
+            notes_rect2.y + notes_rect2.h * 0.5,
+        ),
         (
             proxy_rect.x + proxy_rect.w * 0.5,
             proxy_rect.y + proxy_rect.h * 0.85,
@@ -7892,10 +7891,10 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     h.frame();
     assert_eq!(
         pinned_names(&h.app),
-        vec!["history.flow", "stream.proxy", "data.db"]
+        vec!["history.flow", "stream.proxy", "notes.md"]
     );
 
-    // 3) Right-click `history.flow` -> "下移", then right-click `history.flow` -> "上移".
+    // 3) Right-click `history.flow` -> "下移", then verify persisted order survives reload.
     let hist_rect2 = top_pinned_rect(&h, "history.flow");
     h.secondary_click_at((
         hist_rect2.x + hist_rect2.w * 0.5,
@@ -7906,7 +7905,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     h.frame();
     assert_eq!(
         pinned_names(&h.app),
-        vec!["stream.proxy", "history.flow", "data.db"]
+        vec!["stream.proxy", "history.flow", "notes.md"]
     );
 
     // Order is persisted to disk (`sidebar-pins.json`) and survives workspace reload.
@@ -7915,7 +7914,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     h.frame();
     assert_eq!(
         pinned_names(&h.app),
-        vec!["stream.proxy", "history.flow", "data.db"]
+        vec!["stream.proxy", "history.flow", "notes.md"]
     );
 }
 

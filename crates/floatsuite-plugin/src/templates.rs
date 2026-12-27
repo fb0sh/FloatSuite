@@ -51,9 +51,24 @@ export const manifest = {
   ],
 };
 
+const STATE_FILE = "state.json";
+
+function loadState() {
+  return floatsuite.data.readJson(STATE_FILE, {
+    secret: DEFAULT_SECRET,
+    signedCount: 0,
+    lastSign: "",
+    recent: [],
+  });
+}
+
+function saveState(next) {
+  floatsuite.data.writeJson(STATE_FILE, next);
+}
+
 function currentSecret() {
-  const saved = floatsuite.state.get("secret");
-  if (typeof saved === "string" && saved.length > 0) return saved;
+  const st = loadState();
+  if (typeof st.secret === "string" && st.secret.length > 0) return st.secret;
   return DEFAULT_SECRET;
 }
 
@@ -63,20 +78,19 @@ function computeSign(method, target, body, ts) {
 }
 
 function recordSigned(method, target, sign, source) {
-  const count = (floatsuite.state.get("signedCount") || 0) + 1;
-  floatsuite.state.set("signedCount", count);
-  floatsuite.state.set("lastSign", sign);
-  floatsuite.state.push(
-    "recent",
-    {
-      id: `${Date.now()}-${count}`,
-      method,
-      target,
-      sign,
-      source,
-    },
-    30
-  );
+  const st = loadState();
+  st.signedCount = (st.signedCount || 0) + 1;
+  st.lastSign = sign;
+  const recent = Array.isArray(st.recent) ? st.recent : [];
+  recent.push({
+    id: `${Date.now()}-${st.signedCount}`,
+    method,
+    target,
+    sign,
+    source,
+  });
+  st.recent = recent.slice(-30);
+  saveState(st);
 }
 
 export function onRequest(req) {
@@ -128,10 +142,11 @@ export function onAction(actionId, ctx) {
 }
 
 export function render(ctx) {
-  const secret = currentSecret();
-  const signedCount = floatsuite.state.get("signedCount") || 0;
-  const lastSign = floatsuite.state.get("lastSign") || "";
-  const recent = floatsuite.state.get("recent") || [];
+  const st = loadState();
+  const secret = (typeof st.secret === "string" && st.secret.length > 0) ? st.secret : DEFAULT_SECRET;
+  const signedCount = st.signedCount || 0;
+  const lastSign = st.lastSign || "";
+  const recent = Array.isArray(st.recent) ? st.recent : [];
   const testMethod = ctx.values.method || "POST";
   const testTarget = ctx.values.target || "/api/v1/orders";
   const testBody = ctx.values.body || '{"amount":100}';
@@ -159,7 +174,7 @@ export function render(ctx) {
       {
         type: "card",
         title: "签名密钥与在线调试",
-        subtitle: "密钥持久化至当前工作区 .floatsuite/data.db（floatsuite.state）",
+        subtitle: "数据存储在当前工作区 .floatsuite/data/hmac-auto-signer/state.json",
         children: [
           {
             type: "input",
@@ -259,14 +274,18 @@ export function onEvent(eventId, payload, ctx) {
     if (!next) {
       return { notify: "密钥不能为空" };
     }
-    floatsuite.state.set("secret", next);
+    const st = loadState();
+    st.secret = next;
+    saveState(st);
     floatsuite.log.info("updated workspace HMAC signing secret");
-    return { notify: "已保存工作区 HMAC 密钥（持久化至 data.db）" };
+    return { notify: "已保存工作区 HMAC 密钥（持久化至 data/hmac-auto-signer/state.json）" };
   }
 
   if (eventId === "test_sign") {
     if (ctx.values.secret && ctx.values.secret.trim()) {
-      floatsuite.state.set("secret", ctx.values.secret.trim());
+      const st = loadState();
+      st.secret = ctx.values.secret.trim();
+      saveState(st);
     }
     const method = ctx.values.method || "POST";
     const target = ctx.values.target || "/api/v1/orders";
@@ -281,7 +300,7 @@ export function onEvent(eventId, payload, ctx) {
   }
 
   if (eventId === "copy_last") {
-    const last = floatsuite.state.get("lastSign") || "";
+    const last = loadState().lastSign || "";
     if (!last) return { notify: "尚无签名可复制" };
     return { copy: last, notify: "已复制最新签名" };
   }
@@ -291,9 +310,11 @@ export function onEvent(eventId, payload, ctx) {
   }
 
   if (eventId === "clear_recent") {
-    floatsuite.state.delete("recent");
-    floatsuite.state.set("signedCount", 0);
-    floatsuite.state.delete("lastSign");
+    const st = loadState();
+    st.recent = [];
+    st.signedCount = 0;
+    st.lastSign = "";
+    saveState(st);
     return { setValues: { result: "" }, notify: "已清空签名记录" };
   }
 }
@@ -366,31 +387,15 @@ export function onResponse(req, resp) {
 
   if (tags.length > 0) {
     const note = notes.join("; ");
-    try {
-      floatsuite.records.append({
-        kind: "secret_finding",
-        host: req.host,
-        path: req.path,
-        title: `${req.host}${req.path}`,
-        summary: note,
-        tags,
-        data: { method: req.method, status: resp.status, tags, note },
-      });
-    } catch (_) {
-      const total = (floatsuite.state.get("findingCount") || 0) + 1;
-      floatsuite.state.set("findingCount", total);
-      floatsuite.state.push(
-        "findings",
-        {
-          id: `f-${Date.now()}-${total}`,
-          host: req.host,
-          path: req.path,
-          tags: tags.join(", "),
-          note,
-        },
-        100
-      );
-    }
+    floatsuite.data.appendJsonl("findings.jsonl", {
+      id: `f-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+      host: req.host,
+      path: req.path,
+      method: req.method,
+      status: resp.status,
+      tags,
+      note,
+    });
     floatsuite.log.warn(`${req.host}${req.path} -> ${tags.join(", ")}`);
     return { tags, note };
   }
@@ -465,26 +470,20 @@ export function onAction(actionId, ctx) {
 
 function loadFindings() {
   try {
-    const rows = floatsuite.records.query({ kind: "secret_finding", limit: 100 });
-    const total = floatsuite.records.count({ kind: "secret_finding" });
+    const all = floatsuite.data.readJsonl("findings.jsonl", { reverse: true });
     return {
-      total,
+      total: all.length,
       persisted: true,
-      items: rows.map((r) => ({
-        id: String(r.id),
-        host: r.host,
-        path: r.path,
-        tags: Array.isArray(r.tags) ? r.tags.join(", ") : "",
-        note: r.summary || "",
+      items: all.slice(0, 100).map((r, idx) => ({
+        id: String(r.id || idx),
+        host: r.host || "",
+        path: r.path || "",
+        tags: Array.isArray(r.tags) ? r.tags.join(", ") : String(r.tags || ""),
+        note: r.note || "",
       })),
     };
   } catch (_) {
-    const legacy = (floatsuite.state.get("findings") || []).slice().reverse();
-    return {
-      total: floatsuite.state.get("findingCount") || legacy.length,
-      persisted: false,
-      items: legacy,
-    };
+    return { total: 0, persisted: false, items: [] };
   }
 }
 
@@ -532,7 +531,7 @@ export function render(ctx) {
             type: "card",
             title: "被动扫描命中记录",
             subtitle: persisted
-              ? "命中结果持久化在 .floatsuite/data.db（floatsuite.records），点击侧栏 data.db 可直接浏览"
+              ? "命中结果存储在 .floatsuite/data/secret-scanner-decoder/findings.jsonl"
               : "当响应命中 AWS AK 或 JWT 特征时自动写入此处",
             children: [
               {
@@ -578,7 +577,7 @@ export function render(ctx) {
             type: "stat",
             label: "当前展示",
             value: String(findings.length),
-            hint: persisted ? "data.db 最多保存 50,000 条" : "未打开工作区时仅存内存",
+            hint: persisted ? "存储在 data/secret-scanner-decoder/" : "未打开工作区",
           },
           {
             type: "stat",
@@ -617,10 +616,8 @@ export function render(ctx) {
 export function onEvent(eventId, payload, ctx) {
   if (eventId === "clear_findings") {
     try {
-      floatsuite.records.clear();
+      floatsuite.data.remove("findings.jsonl");
     } catch (_) {}
-    floatsuite.state.delete("findings");
-    floatsuite.state.set("findingCount", 0);
     return { notify: "已清空敏感信息命中记录" };
   }
 

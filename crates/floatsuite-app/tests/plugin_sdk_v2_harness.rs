@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use cpui_test::{Harness, Role, Setup};
 use floatsuite_app::FloatSuiteApp;
-use floatsuite_core::plugin_data::PluginDataStore;
 use floatsuite_core::proxy_rules::{ProxyRuntimeRules, UpstreamProxyKind, UpstreamProxyRule};
 use floatsuite_core::storage::HistoryStore;
 use floatsuite_plugin::{
@@ -231,9 +230,7 @@ fn http_v2_reliability_lenient_idle_proxy_modes_and_async_fetch() {
 
     let ws_dir = tempfile::tempdir().expect("ws");
     let global_dir = tempfile::tempdir().expect("global");
-    let data_db = Arc::new(
-        PluginDataStore::open(&ws_dir.path().join("data.db")).expect("open plugin data db"),
-    );
+    let data_dir = ws_dir.path().join(".floatsuite").join("data");
     let history = Arc::new(HistoryStore::open(&ws_dir.path().join("h.db")).expect("history"));
     let host_events = Arc::new(Mutex::new(Vec::<PluginHostEvent>::new()));
     let ev_ref = Arc::clone(&host_events);
@@ -368,33 +365,36 @@ export async function onEvent(eventId, payload, ctx) {{
       throw new Error("replay failed: " + JSON.stringify(rj));
     }}
 
-    // 11) state.update / inc / getOrSet
-    const v0 = floatsuite.state.getOrSet("cfg", {{ count: 10 }});
-    const v1 = floatsuite.state.update("cfg", (c) => ({{ count: c.count + 5 }}));
-    const n1 = floatsuite.state.inc("hits", 3);
-    const n2 = floatsuite.state.inc("hits");
-    if (v0.count !== 10 || v1.count !== 15 || n1 !== 3 || n2 !== 4) throw new Error("state helpers failed");
+    // 11) floatsuite.data JSON / JSONL / file storage in .floatsuite/data/<plugin-id>/
+    floatsuite.data.writeJson("cfg.json", {{ count: 10 }});
+    const v0 = floatsuite.data.readJson("cfg.json");
+    floatsuite.data.writeJson("cfg.json", {{ count: v0.count + 5 }});
+    const v1 = floatsuite.data.readJson("cfg.json");
+    floatsuite.data.appendJsonl("hits.jsonl", {{ n: 3 }});
+    floatsuite.data.appendJsonl("hits.jsonl", {{ n: 1 }});
+    const hits = floatsuite.data.readJsonl("hits.jsonl");
+    if (v0.count !== 10 || v1.count !== 15 || hits.length !== 2 || hits[0].n + hits[1].n !== 4) {{
+      throw new Error("data json/jsonl helpers failed");
+    }}
 
-    // 12) db.table() typed CRUD
-    const tbl = floatsuite.db.table("findings", {{
-      columns: {{ id: "TEXT PRIMARY KEY", host: "TEXT NOT NULL", score: "INTEGER NOT NULL" }},
-      indexes: ["host"]
-    }});
-    tbl.insert({{ id: "f1", host: "a.test", score: 50 }});
-    tbl.upsert({{ id: "f1", host: "a.test", score: 80 }});
-    tbl.insert({{ id: "f2", host: "b.test", score: 95 }});
-    tbl.update({{ id: "f2" }}, {{ score: 99 }});
-    if (tbl.count() !== 2) throw new Error("db.table count failed");
-    const top = tbl.find({{ orderBy: "score DESC", limit: 1 }});
-    if (top[0].id !== "f2" || top[0].score !== 99) throw new Error("db.table find failed");
-    const one = tbl.findOne({{ host: "a.test" }});
-    if (!one || one.score !== 80) throw new Error("db.table findOne failed");
-    const rawQ = tbl.query("SELECT COUNT(*) AS c FROM $table WHERE score >= ?", [90]);
-    if (rawQ[0].c !== 1) throw new Error("db.table query $table failed");
-    tbl.delete({{ id: "f1" }});
-    if (tbl.count() !== 1) throw new Error("db.table delete failed");
-    tbl.clear();
-    if (tbl.count() !== 0) throw new Error("db.table clear failed");
+    // 12) floatsuite.data.sqlite() per-plugin SQLite with free table names
+    const db = floatsuite.data.sqlite("findings.db");
+    db.exec("CREATE TABLE IF NOT EXISTS findings (id TEXT PRIMARY KEY, host TEXT NOT NULL, score INTEGER NOT NULL)");
+    db.exec("INSERT INTO findings (id, host, score) VALUES (?, ?, ?)", ["f1", "a.test", 50]);
+    db.exec("INSERT OR REPLACE INTO findings (id, host, score) VALUES (?, ?, ?)", ["f1", "a.test", 80]);
+    db.exec("INSERT INTO findings (id, host, score) VALUES (?, ?, ?)", ["f2", "b.test", 95]);
+    db.exec("UPDATE findings SET score = ? WHERE id = ?", [99, "f2"]);
+    if (db.queryOne("SELECT COUNT(*) AS c FROM findings").c !== 2) throw new Error("sqlite count failed");
+    const top = db.query("SELECT * FROM findings ORDER BY score DESC LIMIT 1");
+    if (top[0].id !== "f2" || top[0].score !== 99) throw new Error("sqlite query failed");
+    const one = db.queryOne("SELECT * FROM findings WHERE host = ?", ["a.test"]);
+    if (!one || one.score !== 80) throw new Error("sqlite queryOne failed");
+    const rawQ = db.query("SELECT COUNT(*) AS c FROM findings WHERE score >= ?", [90]);
+    if (rawQ[0].c !== 1) throw new Error("sqlite filter query failed");
+    db.exec("DELETE FROM findings WHERE id = ?", ["f1"]);
+    if (db.queryOne("SELECT COUNT(*) AS c FROM findings").c !== 1) throw new Error("sqlite delete failed");
+    db.exec("DELETE FROM findings");
+    if (db.queryOne("SELECT COUNT(*) AS c FROM findings").c !== 0) throw new Error("sqlite clear failed");
 
     // 13) upgraded repeater.open with url + params + cookies + json + multi-value headers
     floatsuite.repeater.open({{
@@ -419,7 +419,7 @@ export async function onEvent(eventId, payload, ctx) {{
     write_plugin_bundle(ws_dir.path(), "sdk-v2-net.plugin", &plugin_code);
 
     let mgr = PluginManager::new(global_dir.path().to_path_buf());
-    mgr.set_workspace_data_store(Some(data_db));
+    mgr.set_workspace_data_dir(Some(data_dir));
     mgr.set_history_store(Some(history));
     mgr.set_host_event_sink(Some(Arc::new(move |ev| {
         ev_ref.lock().expect("lock").push(ev);
@@ -740,24 +740,37 @@ export function onTask(name, payload, task) {
   return { ok: true };
 }
 
+function loadUiState() {
+  return floatsuite.data.readJson("ui.json", { wiped: 0, lastAction: "none", filter: "" });
+}
+function saveUiState(st) {
+  floatsuite.data.writeJson("ui.json", st);
+}
+
 export function onEvent(eventId, payload, ctx) {
+  const st = loadUiState();
   if (eventId === "wipe_all") {
-    floatsuite.state.inc("wiped", 1);
+    st.wiped = (st.wiped || 0) + 1;
+    saveUiState(st);
   } else if (eventId === "row_inspect") {
-    floatsuite.state.set("lastAction", "inspect:" + payload.id);
+    st.lastAction = "inspect:" + payload.id;
+    saveUiState(st);
   } else if (eventId === "row_remove") {
-    floatsuite.state.set("lastAction", "remove:" + payload.id);
+    st.lastAction = "remove:" + payload.id;
+    saveUiState(st);
   } else if (eventId === "live_filter") {
-    floatsuite.state.set("filter", payload.value || "");
+    st.filter = payload.value || "";
+    saveUiState(st);
   } else if (eventId === "spawn_job") {
     floatsuite.task.spawn("demo_job", {}, { title: "Demo Job" });
   }
 }
 
 export function render(ctx) {
-  const wiped = floatsuite.state.get("wiped", 0);
-  const lastAction = floatsuite.state.get("lastAction", "none");
-  const filter = String(floatsuite.state.get("filter", "")).toLowerCase();
+  const st = loadUiState();
+  const wiped = st.wiped || 0;
+  const lastAction = st.lastAction || "none";
+  const filter = String(st.filter || "").toLowerCase();
   const allRows = [
     {
       id: 101, // numeric id must auto-stringify!
@@ -957,9 +970,7 @@ fn sdk_v25_http_tasks_db_table_and_declarative_ui_ergonomics() {
 
     let ws_dir = tempfile::tempdir().expect("ws");
     let global_dir = tempfile::tempdir().expect("global");
-    let data_db = Arc::new(
-        PluginDataStore::open(&ws_dir.path().join("data.db")).expect("open plugin data db"),
-    );
+    let data_dir = ws_dir.path().join(".floatsuite").join("data");
 
     let net_and_db_plugin = format!(
         r#"
@@ -969,12 +980,8 @@ export const manifest = {{
   scopes: ["*"]
 }};
 
-function logTable() {{
-  return floatsuite.db.table("events", {{
-    columns: {{ id: "TEXT PRIMARY KEY", host: "TEXT NOT NULL", score: "INTEGER NOT NULL" }},
-    indexes: ["host"],
-    maxRows: 3
-  }});
+function eventsDb() {{
+  return floatsuite.data.sqlite("events.db");
 }}
 
 export function onTask(name, payload, task) {{
@@ -1048,19 +1055,23 @@ export function onEvent(eventId, payload, ctx) {{
       throw new Error("unexpected scheme:auto attempts: " + JSON.stringify(rAutoScheme.attempts));
     }}
 
-    // 4) db.table maxRows retention (3) + columns projection (array & comma-string)
-    const tbl = logTable();
-    for (let i = 1; i <= 5; i++) {{
-      tbl.insert({{ id: "e" + i, host: "h" + i + ".test", score: i * 10 }});
-    }}
-    if (tbl.count() !== 3) throw new Error("maxRows failed, count=" + tbl.count());
-    const projArr = tbl.find({{ columns: ["id", "host"], orderBy: "score ASC" }});
+    // 4) floatsuite.data.sqlite per-plugin DB with transaction & query
+    const db = eventsDb();
+    db.exec("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, host TEXT NOT NULL, score INTEGER NOT NULL)");
+    db.transaction(() => {{
+      for (let i = 1; i <= 5; i++) {{
+        db.exec("INSERT OR REPLACE INTO events (id, host, score) VALUES (?, ?, ?)", ["e" + i, "h" + i + ".test", i * 10]);
+      }}
+    }});
+    db.exec("DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY score ASC LIMIT 2)");
+    if (db.queryOne("SELECT COUNT(*) AS c FROM events").c !== 3) throw new Error("sqlite count failed");
+    const projArr = db.query("SELECT id, host FROM events ORDER BY score ASC");
     if (projArr.length !== 3 || projArr[0].id !== "e3" || projArr[0].score !== undefined) {{
-      throw new Error("columns projection array failed: " + JSON.stringify(projArr));
+      throw new Error("sqlite projection failed: " + JSON.stringify(projArr));
     }}
-    const projStr = tbl.find({{ columns: "id, score", orderBy: "score DESC", limit: 1 }});
-    if (projStr.length !== 1 || projStr[0].id !== "e5" || projStr[0].host !== undefined) {{
-      throw new Error("columns projection string failed: " + JSON.stringify(projStr));
+    const projOne = db.queryOne("SELECT id, score FROM events ORDER BY score DESC LIMIT 1");
+    if (!projOne || projOne.id !== "e5" || projOne.host !== undefined) {{
+      throw new Error("sqlite queryOne failed: " + JSON.stringify(projOne));
     }}
 
     // 5) task.spawn with ref + payload + logs ring buffer
@@ -1073,8 +1084,10 @@ export function onEvent(eventId, payload, ctx) {{
 }}
 
 export function render(ctx) {{
-  // Calling db.table(name, schema) inside render() works cleanly without throwing!
-  const rows = logTable().find({{ columns: ["id", "host"], orderBy: "score DESC" }});
+  // Calling floatsuite.data.sqlite(...).query inside render() works cleanly without throwing!
+  const rows = floatsuite.data.exists("events.db")
+    ? eventsDb().query("SELECT id, host FROM events ORDER BY score DESC")
+    : [];
   return {{
     title: "SDK v2.5 Core",
     subtitle: "rows=" + rows.length + " tasks=" + ctx.tasks.length,
@@ -1086,7 +1099,7 @@ export function render(ctx) {{
     write_plugin_bundle(ws_dir.path(), "sdk-v25-core.plugin", &net_and_db_plugin);
 
     let mgr = PluginManager::new(global_dir.path().to_path_buf());
-    mgr.set_workspace_data_store(Some(data_db));
+    mgr.set_workspace_data_dir(Some(data_dir));
     mgr.set_workspace_root(Some(ws_dir.path().to_path_buf()));
     // Configure broken upstream proxy to verify `proxy: "auto"` fallback!
     let mut rules = ProxyRuntimeRules::default();
@@ -1139,7 +1152,7 @@ export function render(ctx) {{
 
     // 2) Declarative UI ergonomics via cpui-test::Harness:
     //    - unified event aliases (onClick / onChange / onSubmit / fallback to id)
-    //    - stateKey auto-hydration from floatsuite.state + auto-persistence back to floatsuite.state
+    //    - stateKey auto-hydration & auto-persistence to .floatsuite/data/<plugin-id>/.ui-state.json
     //    - trailing "操作" header auto-rendered when no manual "actions" column, suppressed when declared!
     let ui_dir = tempfile::tempdir().expect("ui_ws");
     let ui_plugin = r#"
@@ -1150,17 +1163,18 @@ export const manifest = {
 };
 
 export function onEvent(eventId, payload, ctx) {
-  floatsuite.state.set("last_ev", eventId + ":" + JSON.stringify(payload?.value ?? payload ?? null));
+  floatsuite.data.writeJson("last-ev.json", {
+    last_ev: eventId + ":" + JSON.stringify(payload?.value ?? payload ?? null)
+  });
 }
 
 export function render(ctx) {
-  if (floatsuite.state.get("seeded") === undefined) {
-    // initial defaults when state not yet populated
-  }
-  const lastEv = String(floatsuite.state.get("last_ev", "none"));
-  const savedFilter = String(floatsuite.state.get("persisted_filter", "unset"));
-  const savedEnabled = String(floatsuite.state.get("persisted_toggle", false));
-  const savedTab = String(floatsuite.state.get("persisted_tab", "t1"));
+  const evDoc = floatsuite.data.readJson("last-ev.json", {});
+  const uiState = floatsuite.data.readJson(".ui-state.json", {});
+  const lastEv = String(evDoc.last_ev ?? "none");
+  const savedFilter = String(uiState.persisted_filter ?? "unset");
+  const savedEnabled = String(uiState.persisted_toggle ?? false);
+  const savedTab = String(uiState.persisted_tab ?? "t1");
 
   return {
     title: "UI v2.5",

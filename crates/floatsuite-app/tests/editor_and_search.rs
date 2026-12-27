@@ -765,7 +765,7 @@ fn unified_multi_source_search_hits_files_history_proxy_sqlite_plugins_and_quick
         ChatFileDocument, ChatFileMessage, ChatFileMeta, write_chat_file,
     };
     use floatsuite_core::http_wire::{RequestBody, TargetEndpoint};
-    use floatsuite_core::plugin_data::{NewPluginRecord, PluginDataStore};
+    use floatsuite_core::plugin_storage::{PluginSqlParams, PluginSqlValue, PluginStorageManager};
     use floatsuite_proxy::{InterceptDirection, InterceptedRequest};
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -838,23 +838,30 @@ fn unified_multi_source_search_hits_files_history_proxy_sqlite_plugins_and_quick
         })
         .expect("insert history");
 
-    // 3. Seed `data.db` SQLite plugin_records
+    // 3. Seed per-plugin SQLite DB inside `.floatsuite/data/shiro-probe/findings.db`
     {
-        let pstore = PluginDataStore::open(&ws.data_db_path()).expect("open data.db");
-        pstore
-            .append_record(
+        let storage = PluginStorageManager::for_root(ws.data_dir());
+        storage
+            .sqlite_exec(
                 "shiro-probe",
-                NewPluginRecord {
-                    kind: "finding".to_owned(),
-                    host: "10.66.66.2".to_owned(),
-                    path: "/login".to_owned(),
-                    title: "Shiro Hit".to_owned(),
-                    summary: "cookie has shiro_multi_needle_db".to_owned(),
-                    tags: vec!["shiro".to_owned()],
-                    data: serde_json::json!({"hit": true}),
-                },
+                "findings.db",
+                "CREATE TABLE findings (id INTEGER PRIMARY KEY, host TEXT, path TEXT, title TEXT, summary TEXT)",
+                &PluginSqlParams::Positional(Vec::new()),
             )
-            .expect("append record");
+            .expect("create findings table");
+        storage
+            .sqlite_exec(
+                "shiro-probe",
+                "findings.db",
+                "INSERT INTO findings (host, path, title, summary) VALUES (?, ?, ?, ?)",
+                &PluginSqlParams::Positional(vec![
+                    PluginSqlValue::Text("10.66.66.2".to_owned()),
+                    PluginSqlValue::Text("/login".to_owned()),
+                    PluginSqlValue::Text("Shiro Hit".to_owned()),
+                    PluginSqlValue::Text("cookie has shiro_multi_needle_db".to_owned()),
+                ]),
+            )
+            .expect("insert finding");
     }
 
     // 4. Seed live Proxy intercept queue item
@@ -952,7 +959,7 @@ export function render() {
     assert_eq!(h.app.global_search.proxy_hits[0].id, 77);
     assert!(
         !h.app.global_search.sqlite_hits.is_empty(),
-        "data.db SQLite hit expected"
+        "per-plugin SQLite hit expected"
     );
     assert!(
         h.app

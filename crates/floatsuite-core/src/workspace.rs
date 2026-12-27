@@ -437,7 +437,7 @@ default = "https://models.dev/api.json"
 "#;
 const HISTORY_DB_FILENAME: &str = "history.flow";
 const LEGACY_HISTORY_DB_FILENAME: &str = "history.db";
-const DATA_DB_FILENAME: &str = "data.db";
+const DATA_DIR: &str = "data";
 const STREAM_PROXY_FILENAME: &str = "stream.proxy";
 const LEGACY_STREAM_PROXY_CONTENT: &str = "# FloatSuite Proxy Intercept Stream\n";
 /// Placeholder in `.floatsuite/stream.proxy` substituted with the live
@@ -1476,6 +1476,7 @@ impl Workspace {
         fs::create_dir_all(meta_dir.join(REPEATER_DIR))?;
         fs::create_dir_all(meta_dir.join(CHAT_DIR))?;
         fs::create_dir_all(meta_dir.join(PLUGINS_DIR))?;
+        fs::create_dir_all(meta_dir.join(DATA_DIR))?;
         migrate_legacy_history_db(&meta_dir)?;
 
         let config = WorkspaceConfig::default();
@@ -1549,9 +1550,9 @@ impl Workspace {
         self.floatsuite_dir().join(HISTORY_DB_FILENAME)
     }
 
-    /// Returns the path to `<root>/.floatsuite/data.db` (workspace plugin SQLite store).
-    pub fn data_db_path(&self) -> PathBuf {
-        self.floatsuite_dir().join(DATA_DB_FILENAME)
+    /// Returns the path to `<root>/.floatsuite/data` (per-plugin isolated storage folders).
+    pub fn data_dir(&self) -> PathBuf {
+        self.floatsuite_dir().join(DATA_DIR)
     }
 
     /// Returns the path to `<root>/.floatsuite/stream.proxy`.
@@ -1972,8 +1973,8 @@ impl Workspace {
             self.root.clone(),
             self.floatsuite_dir(),
             self.config_dir(),
+            self.data_dir(),
             self.history_db_path(),
-            self.data_db_path(),
             self.stream_proxy_path(),
         ]
         .into_iter()
@@ -2153,7 +2154,7 @@ impl Workspace {
     }
 
     /// Returns whether `path` is a protected workspace metadata item (`.floatsuite`, built-in
-    /// metadata directories `config`/`plugins`/`repeater`, `history.flow`, `data.db`, or `stream.proxy`).
+    /// metadata directories `config`/`plugins`/`repeater`/`chat`/`data`, `history.flow`, or `stream.proxy`).
     pub fn is_protected_path(&self, path: &Path) -> bool {
         let resolved = canonicalize_for_containment(path, false);
         [
@@ -2163,8 +2164,8 @@ impl Workspace {
             self.plugins_dir(),
             self.repeater_dir(),
             self.chat_dir(),
+            self.data_dir(),
             self.history_db_path(),
-            self.data_db_path(),
             self.stream_proxy_path(),
         ]
         .into_iter()
@@ -2702,6 +2703,7 @@ fn is_transient_meta_file(name: &str) -> bool {
         || name.ends_with("-shm")
         || name.ends_with("-journal")
         || name.contains(".tmp.")
+        || name.contains(".floatsuite-tmp-")
 }
 
 fn scan_floatsuite_dir_recursive(
@@ -2928,13 +2930,9 @@ impl TrustedWorkspaces {
 }
 
 impl SidebarPins {
-    /// Returns the default pinned entries for a workspace (`history.flow`, `stream.proxy`, `data.db`).
+    /// Returns the default pinned entries for a workspace (`history.flow`, `stream.proxy`).
     pub fn default_paths_for(ws: &Workspace) -> Vec<PathBuf> {
-        vec![
-            ws.history_db_path(),
-            ws.stream_proxy_path(),
-            ws.data_db_path(),
-        ]
+        vec![ws.history_db_path(), ws.stream_proxy_path()]
     }
 
     /// Loads `<config_dir>/sidebar-pins.json`, returning empty on missing or unreadable file.
@@ -3339,8 +3337,11 @@ mod tests {
             .iter()
             .map(|n| n.name.as_str())
             .collect();
-        assert_eq!(meta_names, vec!["chat", "plugins", "repeater", "stream.proxy"]);
-        assert_eq!(fs_tree[0].children[2].children.len(), 2);
+        assert_eq!(
+            meta_names,
+            vec!["chat", "data", "plugins", "repeater", "stream.proxy"]
+        );
+        assert_eq!(fs_tree[0].children[3].children.len(), 2);
 
         // RecentWorkspaces round-trip and deduplication.
         let cfg_dir = tempfile::tempdir().expect("cfg tempdir");
@@ -3392,6 +3393,7 @@ mod tests {
             meta_entries,
             vec![
                 CHAT_DIR.to_string(),
+                DATA_DIR.to_string(),
                 PLUGINS_DIR.to_string(),
                 REPEATER_DIR.to_string(),
                 STREAM_PROXY_FILENAME.to_string(),
@@ -3501,8 +3503,8 @@ mod tests {
             ws.floatsuite_dir(),
             ws.plugins_dir(),
             ws.repeater_dir(),
+            ws.data_dir(),
             ws.history_db_path(),
-            ws.data_db_path(),
             ws.stream_proxy_path(),
         ] {
             assert!(
@@ -3913,7 +3915,8 @@ items = ["base_url", "api_key"]
         assert!(global.plugin_sdk_doc_path().is_file());
         let sdk_doc = fs::read_to_string(global.plugin_sdk_doc_path()).expect("read PLUGIN_SDK.md");
         assert!(sdk_doc.contains("globalThis.floatsuite"));
-        assert!(sdk_doc.contains("registerPluginTable"));
+        assert!(sdk_doc.contains("floatsuite.data.sqlite"));
+        assert!(sdk_doc.contains("appendJsonl"));
         assert!(global.ai_config_path().is_file());
         assert!(global.proxy_config_path().is_file());
         assert!(global.workbench_config_path().is_file());
@@ -4110,7 +4113,7 @@ items = ["base_url", "api_key"]
     }
 
     #[test]
-    fn sidebar_pins_default_to_history_stream_and_data_db_and_persist_edits() {
+    fn sidebar_pins_default_to_history_and_stream_and_persist_edits() {
         let cfg = tempfile::tempdir().expect("cfg");
         let ws_tmp = tempfile::tempdir().expect("ws");
         let ws = Workspace::open(ws_tmp.path().to_path_buf()).expect("open ws");
@@ -4118,14 +4121,7 @@ items = ["base_url", "api_key"]
         fs::write(&custom, "# notes").expect("write notes");
 
         let defaults = SidebarPins::load_for_workspace(cfg.path(), &ws);
-        assert_eq!(
-            defaults,
-            vec![
-                ws.history_db_path(),
-                ws.stream_proxy_path(),
-                ws.data_db_path()
-            ]
-        );
+        assert_eq!(defaults, vec![ws.history_db_path(), ws.stream_proxy_path()]);
 
         let updated = vec![ws.history_db_path(), custom.clone()];
         SidebarPins::save_for_workspace(cfg.path(), &ws, &updated).expect("save pins");
@@ -4188,7 +4184,7 @@ items = ["base_url", "api_key"]
         assert!(ws.is_protected_path(&ws.config_dir()));
         assert!(ws.is_protected_path(&ws.floatsuite_dir().join("./history.flow")));
         assert!(ws.is_protected_path(&ws.root.join("sub/../.floatsuite/plugins")));
-        assert!(ws.is_protected_path(&ws.repeater_dir().join("../data.db")));
+        assert!(ws.is_protected_path(&ws.repeater_dir().join("../data")));
         assert!(matches!(
             ws.delete_entry(&ws.root.join("sub/../.floatsuite/plugins")),
             Err(WorkspaceError::ProtectedPath(_))

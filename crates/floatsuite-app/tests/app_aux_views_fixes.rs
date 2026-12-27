@@ -7,7 +7,7 @@ use cpui_test::{Harness, Role, Setup};
 use floatsuite_app::FloatSuiteApp;
 use floatsuite_app::state::{NoticeAction, NoticeActionTarget, NoticeTone};
 use floatsuite_app::views::plugin_menu::{PluginMenuNode, build_plugin_menu_tree};
-use floatsuite_core::plugin_data::{NewPluginRecord, PluginDataStore};
+use floatsuite_core::plugin_storage::{PluginSqlParams, PluginSqlValue, PluginStorageManager};
 use floatsuite_core::sqlite_viewer::{SqliteCellValue, SqlitePageResult};
 use floatsuite_plugin::{
     ActionPlacement, ActionTarget, PluginOrigin, PluginUiButtonVariant, PluginUiHttpMode,
@@ -28,25 +28,51 @@ fn wait_until(h: &mut Harness<FloatSuiteApp>, max_iters: usize, mut pred: impl F
     h.frame();
 }
 
+fn seed_demo_sqlite_db(
+    root: &std::path::Path,
+    db_name: &str,
+    rows: usize,
+    payload_pad: Option<&str>,
+) -> std::path::PathBuf {
+    let storage = PluginStorageManager::for_root(root.to_path_buf());
+    storage
+        .sqlite_exec(
+            "demo",
+            db_name,
+            "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, plugin_id TEXT, kind TEXT, host TEXT, path TEXT, title TEXT, data TEXT)",
+            &PluginSqlParams::Positional(Vec::new()),
+        )
+        .expect("create events table");
+    for i in 1..=rows {
+        let data = match payload_pad {
+            Some(pad) => serde_json::json!({ "id": i, "payload": pad }).to_string(),
+            None => serde_json::json!({ "id": i, "status": "ok", "host": "api.example.com" })
+                .to_string(),
+        };
+        storage
+            .sqlite_exec(
+                "demo",
+                db_name,
+                "INSERT INTO events (id, plugin_id, kind, host, path, title, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                &PluginSqlParams::Positional(vec![
+                    PluginSqlValue::Integer(i as i64),
+                    PluginSqlValue::Text("demo".to_owned()),
+                    PluginSqlValue::Text("events".to_owned()),
+                    PluginSqlValue::Text("api.example.com".to_owned()),
+                    PluginSqlValue::Text(format!("/v1/item/{i}")),
+                    PluginSqlValue::Text(format!("Item #{i}")),
+                    PluginSqlValue::Text(data),
+                ]),
+            )
+            .expect("insert event row");
+    }
+    root.join("demo").join(db_name)
+}
+
 #[test]
 fn sqlite_viewer_pagination_uses_page_offset_disables_while_loading_and_clamps_shrunk_page() {
     let dir = tempfile::tempdir().expect("create temp workspace");
-    let db_path = dir.path().join("sample.db");
-    let store = PluginDataStore::open(&db_path).expect("open sqlite db");
-    for i in 1..=5 {
-        store
-            .append_record(
-                "demo",
-                NewPluginRecord {
-                    kind: "events".to_owned(),
-                    title: format!("row-{i}"),
-                    data: serde_json::json!({ "seq": i, "label": format!("row-{i}") }),
-                    ..NewPluginRecord::default()
-                },
-            )
-            .expect("insert record");
-    }
-    drop(store);
+    let db_path = seed_demo_sqlite_db(dir.path(), "sample.db", 5, None);
 
     let mut h = Harness::with(
         Setup::new().size(1280, 820),
@@ -100,7 +126,7 @@ fn sqlite_viewer_pagination_uses_page_offset_disables_while_loading_and_clamps_s
         let table = db
             .selected_table
             .clone()
-            .unwrap_or_else(|| "plugin_records".to_owned());
+            .unwrap_or_else(|| "events".to_owned());
         db.page = Some(SqlitePageResult {
             table,
             columns: vec!["id".to_owned(), "payload".to_owned()],
@@ -868,24 +894,7 @@ fn capture_aux_views_screenshots() {
     );
 
     let dir = tempfile::tempdir().expect("temp ws");
-    let db_path = dir.path().join("sample.db");
-    let store = PluginDataStore::open(&db_path).expect("open sqlite db");
-    for i in 1..=5 {
-        store
-            .append_record(
-                "demo",
-                NewPluginRecord {
-                    kind: "events".to_owned(),
-                    host: "api.example.com".to_owned(),
-                    path: format!("/v1/item/{i}"),
-                    title: format!("Item #{i}"),
-                    data: serde_json::json!({ "id": i, "status": "ok", "host": "api.example.com" }),
-                    ..NewPluginRecord::default()
-                },
-            )
-            .expect("insert record");
-    }
-    drop(store);
+    let db_path = seed_demo_sqlite_db(dir.path(), "sample.db", 5, None);
 
     let mut h = Harness::with(
         Setup::new().size(1280, 800),
@@ -908,25 +917,8 @@ fn capture_aux_views_screenshots() {
 #[test]
 fn sqlite_viewer_wide_table_preserves_column_widths_and_empty_search_differs_from_empty_table() {
     let dir = tempfile::tempdir().expect("temp ws");
-    let db_path = dir.path().join("wide.db");
-    let store = PluginDataStore::open(&db_path).expect("open sqlite db");
     let big_blob = "x".repeat(4096);
-    for i in 1..=40 {
-        store
-            .append_record(
-                "demo",
-                NewPluginRecord {
-                    kind: "events".to_owned(),
-                    host: "api.example.com".to_owned(),
-                    path: format!("/v1/item/{i}"),
-                    title: format!("Item #{i}"),
-                    data: serde_json::json!({ "id": i, "payload": &big_blob }),
-                    ..NewPluginRecord::default()
-                },
-            )
-            .expect("insert wide record");
-    }
-    drop(store);
+    let db_path = seed_demo_sqlite_db(dir.path(), "wide.db", 40, Some(&big_blob));
 
     let mut h = Harness::with(
         Setup::new().size(960, 720),
@@ -939,19 +931,19 @@ fn sqlite_viewer_wide_table_preserves_column_widths_and_empty_search_differs_fro
             .get(&db_id)
             .is_some_and(|db| !db.schema_loading && !db.page_loading && db.page.is_some())
     });
-    h.app.select_database_table(db_id, "plugin_records".to_owned());
+    h.app.select_database_table(db_id, "events".to_owned());
     wait_until(&mut h, 60, |app| {
         app.databases.get(&db_id).is_some_and(|db| {
             !db.page_loading
                 && db
                     .page
                     .as_ref()
-                    .is_some_and(|p| p.table == "plugin_records" && !p.rows.is_empty())
+                    .is_some_and(|p| p.table == "events" && !p.rows.is_empty())
         })
     });
     h.frame();
 
-    // Adjacent column headers in wide `plugin_records` table must keep >= 100px spacing (never crushed).
+    // Adjacent column headers in wide `events` table must keep >= 100px spacing (never crushed).
     let col0_rect = h.get(Role::Label, "id").rect();
     let col1_rect = h.get(Role::Label, "plugin_id").rect();
     assert!(

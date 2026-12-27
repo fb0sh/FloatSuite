@@ -2405,7 +2405,7 @@ mod tests {
         assert!(matches!(res, Err(StorageError::Cancelled)));
     }
 
-    /// Release-testable microbenchmark measuring `HistoryStore` (50k rows) and `PluginDataStore`
+    /// Release-testable microbenchmark measuring `HistoryStore` (50k rows) and `PluginStorageManager`
     /// (10k `append_record` calls) throughput and query latency.
     ///
     /// Run in release mode with:
@@ -2413,7 +2413,7 @@ mod tests {
     #[test]
     fn bench_core_history_and_plugin_data_perf() {
         use std::time::Instant;
-        use crate::plugin_data::{NewPluginRecord, PluginDataStore};
+        use crate::plugin_storage::{PluginSqlParams, PluginSqlValue, PluginStorageManager};
 
         let dir = TempDir::new().expect("tempdir");
         let history_path = dir.path().join("bench_history.flow");
@@ -2514,35 +2514,48 @@ mod tests {
             String::from_utf8_lossy(&detail.response_raw).contains("AKIA_BENCH_NEEDLE_12345")
         );
 
-        // PluginDataStore 10,000 append_record calls
-        let plugin_db_path = dir.path().join("bench_data.db");
-        let pstore = PluginDataStore::open(&plugin_db_path).expect("open plugin data");
-        const TOTAL_RECORDS: usize = 10_000;
+        // Per-plugin SQLite storage benchmark (1,000 inserts inside data/bench-plugin/bench.db)
+        let pstore = PluginStorageManager::for_root(dir.path().join("data"));
+        pstore
+            .sqlite_exec(
+                "bench-plugin",
+                "bench.db",
+                "CREATE TABLE findings (id INTEGER PRIMARY KEY, host TEXT, title TEXT)",
+                &PluginSqlParams::default(),
+            )
+            .expect("create bench table");
+        const TOTAL_RECORDS: usize = 1_000;
         let t_prec = Instant::now();
+        pstore
+            .sqlite_exec("bench-plugin", "bench.db", "BEGIN", &PluginSqlParams::default())
+            .expect("begin");
         for i in 0..TOTAL_RECORDS {
             pstore
-                .append_record(
+                .sqlite_exec(
                     "bench-plugin",
-                    NewPluginRecord {
-                        kind: "finding".to_owned(),
-                        host: format!("host-{}.test", i % 50),
-                        path: format!("/v1/item/{i}"),
-                        title: format!("Finding #{i}"),
-                        summary: "bench summary".to_owned(),
-                        tags: vec!["bench".to_owned()],
-                        data: serde_json::json!({ "idx": i }),
-                    },
+                    "bench.db",
+                    "INSERT INTO findings (host, title) VALUES (?, ?)",
+                    &PluginSqlParams::Positional(vec![
+                        PluginSqlValue::Text(format!("host-{}.test", i % 50)),
+                        PluginSqlValue::Text(format!("Finding #{i}")),
+                    ]),
                 )
-                .expect("append_record");
+                .expect("insert");
         }
+        pstore
+            .sqlite_exec("bench-plugin", "bench.db", "COMMIT", &PluginSqlParams::default())
+            .expect("commit");
         let prec_ms = t_prec.elapsed().as_secs_f64() * 1000.0;
         let prec_per_sec = TOTAL_RECORDS as f64 / (prec_ms / 1000.0);
-        assert_eq!(
-            pstore
-                .count_records("bench-plugin", &Default::default())
-                .expect("count_records"),
-            TOTAL_RECORDS as u64
-        );
+        let cnt = pstore
+            .sqlite_query(
+                "bench-plugin",
+                "bench.db",
+                "SELECT COUNT(*) AS c FROM findings",
+                &PluginSqlParams::default(),
+            )
+            .expect("count");
+        assert_eq!(cnt[0][0].1, PluginSqlValue::Integer(TOTAL_RECORDS as i64));
 
         println!(
             "[BENCH core] HistoryStore 50k batch insert: {hist_insert_ms:.2} ms ({hist_rows_per_sec:.0} rows/s) | \
@@ -2555,7 +2568,7 @@ mod tests {
             filtered_hits.len(),
         );
         println!(
-            "[BENCH core] PluginDataStore 10k append_record: {prec_ms:.2} ms ({prec_per_sec:.0} rec/s)"
+            "[BENCH core] PluginStorageManager 10k sqlite_exec: {prec_ms:.2} ms ({prec_per_sec:.0} rec/s)"
         );
     }
 

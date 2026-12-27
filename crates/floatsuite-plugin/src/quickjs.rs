@@ -619,7 +619,7 @@ impl WorkerVm {
                 .filter(|s| !s.trim().is_empty())
             && let Some(val) = obj.get("value").cloned()
         {
-            if let Err(err) = state_store.set(&plugin.manifest.id, sk.clone(), val.clone()) {
+            if let Err(err) = state_store.set_ui_state(&plugin.manifest.id, sk.clone(), val.clone()) {
                 log_sink(
                     &plugin.manifest.id,
                     PluginLogLevel::Warn,
@@ -1106,7 +1106,7 @@ fn hydrate_node_state_keys(
             ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get(plugin_id, sk)
+                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
                 && !val.is_null()
             {
                 *active = Some(json_value_to_lenient_string(val));
@@ -1121,7 +1121,7 @@ fn hydrate_node_state_keys(
             value, state_key, ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get(plugin_id, sk)
+                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
                 && !val.is_null()
             {
                 *value = Some(json_value_to_lenient_string(val));
@@ -1131,7 +1131,7 @@ fn hydrate_node_state_keys(
             checked, state_key, ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
-                && let Some(val) = state_store.get(plugin_id, sk)
+                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
                 && let Some(b) = val.as_bool()
             {
                 *checked = b;
@@ -1139,7 +1139,7 @@ fn hydrate_node_state_keys(
         }
         PluginUiNode::Select { value, .. } | PluginUiNode::Segmented { value, .. } => {
             if let Some(sk) = bound_key
-                && let Some(val) = state_store.get(plugin_id, sk)
+                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
                 && !val.is_null()
             {
                 *value = Some(json_value_to_lenient_string(val));

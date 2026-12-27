@@ -2,7 +2,7 @@ pub mod ca;
 pub mod chat_store;
 pub mod http_file;
 pub mod http_wire;
-pub mod plugin_data;
+pub mod plugin_storage;
 pub mod proxy_rules;
 pub mod repeater;
 pub mod search;

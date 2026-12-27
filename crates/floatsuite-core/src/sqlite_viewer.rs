@@ -730,45 +730,43 @@ pub fn search_sqlite_database_detailed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin_data::{NewPluginRecord, PluginDataStore};
+    use crate::plugin_storage::{PluginSqlParams, PluginSqlValue, PluginStorageManager};
 
     #[test]
-    fn inspects_plugin_data_db_handles_pagination_search_blobs_and_rejects_corrupt_files() {
+    fn inspects_plugin_sqlite_db_handles_pagination_search_blobs_and_rejects_corrupt_files() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("data.db");
-
-        let store = PluginDataStore::open(&db_path).expect("open plugin data");
-        store
-            .set_kv("shiro", "enabled", "true", 4)
-            .expect("set_kv");
-        store
-            .append_record(
-                "shiro",
-                NewPluginRecord {
-                    kind: "fingerprint".to_owned(),
-                    host: "target.internal".to_owned(),
-                    path: "/login".to_owned(),
-                    title: "Shiro Detected".to_owned(),
-                    summary: "rememberMe=deleteMe".to_owned(),
-                    tags: vec!["shiro".to_owned()],
-                    data: serde_json::json!({"header": "Set-Cookie"}),
-                },
-            )
-            .expect("append");
+        let mgr = PluginStorageManager::for_root(dir.path().join("data"));
+        mgr.sqlite_exec(
+            "shiro",
+            "findings.db",
+            "CREATE TABLE findings (id INTEGER PRIMARY KEY, host TEXT, summary TEXT)",
+            &PluginSqlParams::default(),
+        )
+        .expect("create table");
+        mgr.sqlite_exec(
+            "shiro",
+            "findings.db",
+            "INSERT INTO findings (host, summary) VALUES (?, ?)",
+            &PluginSqlParams::Positional(vec![
+                PluginSqlValue::Text("target.internal".to_owned()),
+                PluginSqlValue::Text("rememberMe=deleteMe".to_owned()),
+            ]),
+        )
+        .expect("insert");
+        let db_path = dir.path().join("data/shiro/findings.db");
 
         let schema = load_sqlite_schema(&db_path).expect("load schema");
-        assert!(schema.tables.iter().any(|t| t.name == "plugin_kv" && t.row_count == Some(1)));
         assert!(
             schema
                 .tables
                 .iter()
-                .any(|t| t.name == "plugin_records" && t.row_count == Some(1))
+                .any(|t| t.name == "findings" && t.row_count == Some(1))
         );
 
         let page = query_sqlite_page(
             &db_path,
             &SqlitePageQuery {
-                table: "plugin_records".to_owned(),
+                table: "findings".to_owned(),
                 search: "rememberMe".to_owned(),
                 limit: 50,
                 offset: 0,
@@ -788,7 +786,7 @@ mod tests {
             query_sqlite_page(
                 &db_path,
                 &SqlitePageQuery {
-                    table: "nonexistent; DROP TABLE plugin_kv;--".to_owned(),
+                    table: "nonexistent; DROP TABLE findings;--".to_owned(),
                     search: String::new(),
                     limit: 10,
                     offset: 0,

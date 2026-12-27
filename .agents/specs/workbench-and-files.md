@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | `.floatsuite/stream.proxy` | 代理拦截流入口（文件内容保存空闲态使用说明模板，`{{HTTPS_PROXY_CMD}}` / `{{ROOT_CA_PATH}}` 由 Proxy 视图替换为实时值；旧占位注释自动升级） | `TabKind::Proxy`（Burp 风格拦截队列） | 是 |
 | `.floatsuite/history.flow` | SQLite WAL 流量历史库（自动迁移旧版 `history.db`） | `TabKind::History` | 是 |
-| `.floatsuite/data.db` | SQLite WAL 项目级插件数据与历史记录库（`plugin_kv`、`plugin_records`、`plugin_tables` 及插件注册的自定义 `plugin_*` 业务表，对应 `floatsuite.state` / `floatsuite.records` / `floatsuite.db`） | `TabKind::Database`（只读 Winc SQLite 预览器） | 是 |
+| `.floatsuite/data/<plugin-id>/` | 各插件专属的项目级数据目录（对应 `floatsuite.data.*` 文件/JSON/JSONL/二进制读写与按需自建 `floatsuite.data.sqlite("xxx.db")` 独立 SQLite 库） | 普通目录（内部 `.db`/`.sqlite`/`.sqlite3` 单击打开 `TabKind::Database` 只读 Winc SQLite 预览器） | `data` 目录受保护，内部文件可浏览 |
 | `.floatsuite/config` | 工作区配置目录（内含 `proxy.toml` / `plugins.toml` / `workbench.toml` / `ai.toml`） | 可渲染目录：单击直接打开 `TabKind::Settings` 统一可视化设置页（支持分组一键「恢复默认配置」），仅点击左侧小箭头展开查看源码 | 是 |
 | `.floatsuite/config/*.toml` | 代理、插件禁用、工作台键位与 AI 助手配置文件（默认自带 `[meta]` + `[layout]`，含中文文案、`locked = true` 与字段 `default`） | `[meta]` + `[layout]` 驱动的所见即所得 `可视化 \| 源码` 编辑器（带「恢复默认」与保存热加载） | 是（受保护，禁止删除/重命名） |
 | `.floatsuite/plugins` | 工作区插件目录（内含 `*.plugin/` 目录包） | 可渲染目录：单击直接打开 `TabKind::Plugins` 插件管理页，仅点击左侧小箭头展开 | 是（目录受保护） |
@@ -35,16 +35,16 @@
   - 不再提供底部 `Proxy` 摘要区：代理启停、监听地址与 Intercept 开关统一收敛在 `stream.proxy` 顶部控制条与底部状态栏（`Proxy {addr}` 胶囊点击打开 Proxy 标签）。
   - **侧栏分隔条**（[mod.rs](../../crates/floatsuite-app/src/views/mod.rs)）：`6px` 隐形命中区（仅悬浮显示 `ResizeHorizontal` 光标），双击重置为 `240pt`，向左拖过最小宽度一半自动折叠并记忆折叠前宽度，同一次按住向右拖回可无缝展开。
 - **实时文件同步**（[backend.rs](../../crates/floatsuite-app/src/backend.rs) `start_workspace_watch` + [state.rs](../../crates/floatsuite-app/src/state.rs) `sync_workspace_files_changed`）：
-  - 工作区打开后后台每 250ms 轻量扫描 `(mtime, len)` 快照（跳过 `.git`、`target`、`node_modules`、符号链接、`history.flow*` 与 `data.db*`），发现新增/修改/删除时发送 `BackendEvent::WorkspaceFilesChanged`。
+  - 工作区打开后后台每 250ms 轻量扫描 `(mtime, len)` 快照（跳过 `.git`、`target`、`node_modules`、符号链接、`history.flow*` 与 `*-wal`/`*-shm`/`*-journal` 临时文件），发现新增/修改/删除时发送 `BackendEvent::WorkspaceFilesChanged`。
   - 未修改（clean）的已打开文件 / `.http` Repeater 标签自动从磁盘重载对应内容；脏缓冲区（本地未保存编辑）不会被覆盖；`stream.proxy` 模板、`.floatsuite/config/*.toml` 热重载、工作区 `.plugin` / `.js` 插件重载与文件树刷新同步生效。
 - **右侧标签栏**：
-  - 统一承载 `history.flow`、`stream.proxy`、`Plugins`、`data.db`/SQLite 预览（`TabKind::Database`）、`.http`、普通文件与 `Terminal`；**所有标签页均支持右键重命名、固定与关闭**（固定标签移至左侧且禁止 `Mod+W` 关闭）。
+  - 统一承载 `history.flow`、`stream.proxy`、`Plugins`、SQLite 预览（`TabKind::Database`）、`.http`、`.chat`、普通文件与 `Terminal`；**所有标签页均支持右键重命名、固定与关闭**（固定标签移至左侧且禁止 `Mod+W` 关闭）。
   - Winc 风格扁平标签条：当前标签为实心圆角胶囊，非当前标签透明，相邻两个非当前标签之间绘制 `1×14pt` 细竖线；仅当前或悬停标签显示 `18×18` 圆形关闭按钮（`radius = 9.0`），非当前未悬停的脏标签显示 6px 修饰圆点，固定标签显示图钉按钮；文件标签按扩展名复用侧栏 `icon_for_file` 图标。
   - 标签溢出时不显示滚动条（`Scrollbar::Never`），切换当前标签时自动滚入视口；溢出时右侧 `+` 旁出现 `⌄`「全部标签页」下拉菜单，可列出并切换全部标签。
 - **右侧 AI 助手面板**（[ai_sidebar.rs](../../crates/floatsuite-app/src/views/ai_sidebar.rs)、[markdown.rs](../../crates/floatsuite-app/src/views/markdown.rs)）：
   - 底部状态栏右侧 `切换 AI 面板` 按钮（位于底部终端与设置图标之间）、快捷键 `Mod+R`（macOS `⌘R` / Win·Linux `Ctrl+R`，终端聚焦时仅 macOS 生效以避免劫持 `Ctrl+R` 历史反查）或面板右上角 `收起 AI 面板` 控制显隐；打开时自动聚焦输入框；默认隐藏，默认宽度 `DEFAULT_AI_PANEL_WIDTH = 340pt`，最小 `280pt`，保底右侧主卡片 `320pt`。
   - 与左侧栏同款 Winc 浮岛卡片、`6px` 隐形分隔条（`ResizeHorizontal` 光标、拖拽改宽、越界自动折叠并保留宽度、同一次按住拖回可重现、双击重置默认宽度）与 `200ms ease-out` 横向滑入/滑出 + 淡入动画（`ai_panel_slide`）。
-  - 极简单行顶栏（标题 + 新建会话 / 历史会话弹窗 / 清空 / AI 设置 / 收起；会话持久化在 `<workspace>/.floatsuite/data.db` 的 `ai_sessions` / `ai_messages` 表，重启工作区自动恢复上一个会话）+ 居中空态快捷指令 + 开放式对话流（用户紧凑右对齐气泡含圆角图片缩略图，AI 回复无外框排版）：支持 **SSE 流式输出**（兼容自动降级普通 JSON）与随时 `[停止]` 取消、**OpenAI Function Calling 工作区文件 Agent 工具**（`get_active_context`/`list_files`/`read_file`/`search_files`/`edit_file`/`write_file`，最多 12 轮，修改 `.floatsuite/plugins/*.plugin` 后自动刷新文件树与热重载插件，并在对话流内联展示工具调用卡片）、可折叠思考过程（`reasoning_content` / `reasoning` + 耗时）、轻量 Markdown 渲染（可划选复制）与复用 `syntax.rs` 的 Winc 语法高亮代码块卡片（顶栏展示文件名与行数，底栏内置 `[复制]` 与 FloatSuite JS 插件 `[保存插件]`）。
+  - 极简单行顶栏（标题 + 新建会话 / 历史会话弹窗 / 清空 / AI 设置 / 收起；会话持久化在 `<workspace>/.floatsuite/chat/*.chat` JSONL 文件，重启工作区自动恢复上一个会话）+ 居中空态快捷指令 + 开放式对话流（用户紧凑右对齐气泡含圆角图片缩略图，AI 回复无外框排版）：支持 **SSE 流式输出**（兼容自动降级普通 JSON）与随时 `[停止]` 取消、**OpenAI Function Calling 工作区文件 Agent 工具**（`get_active_context`/`list_files`/`read_file`/`search_files`/`edit_file`/`write_file`，最多 12 轮，修改 `.floatsuite/plugins/*.plugin` 后自动刷新文件树与热重载插件，并在对话流内联展示工具调用卡片）、可折叠思考过程（`reasoning_content` / `reasoning` + 耗时）、轻量 Markdown 渲染（可划选复制）与复用 `syntax.rs` 的 Winc 语法高亮代码块卡片（顶栏展示文件名与行数，底栏内置 `[复制]` 与 FloatSuite JS 插件 `[保存插件]`）。
   - 一体化底部浮动 Composer 卡片：支持 `[引用当前流量]` 附带当前 History / Proxy / Repeater 请求上下文、剪贴板 `Mod+V` 贴图与 `[添加图片]` 选图（最多 4 张、单张上限 4 MiB，缩略图预览并以 OpenAI 多模态 `image_url` 发送）、流式生成期间支持 `Enter` 排队待发（输入框上方队列胶囊，本轮结束后自动续发，支持单条「立即插队」与撤销）与 `Mod+Enter` / `[打断发送]` 立即打断当前输出并保留「已打断」半截内容后发送纠偏、内置紧凑模型选择弹窗（含 `GET {base_url}/models` 筛选与 `models.dev` 参数摘要）、推理强度弹出选择器，以及 `[发送 / 停止]` 按钮。
 - **统一设置标签页与键位方案**（[settings.rs](../../crates/floatsuite-app/src/views/settings.rs)、[actions.rs](../../crates/floatsuite-app/src/actions.rs)）：
   - 底部状态栏齿轮按钮、AI 面板设置按钮或快捷键 `Mod+,` 打开单例两栏 Winc 设置页（`TabKind::Settings`），左侧分组导航涵盖 `AI 助手` / `代理与 TLS` / `工作台与快捷键` / `插件控制` 与源码直达，底层实时同步到 `.floatsuite/config/*.toml` 并在存在未保存 `.toml` 源码标签时提示防覆盖。
@@ -69,5 +69,5 @@
     - 字段控件 `[layout.fields.<key>]` / `[layout.fields."sec.key"]` / `[layout.fields.<sec>.<key>]`：`label`、`description`、`placeholder`、`presets`（`["标签 | 值", ...]`）/`presets_label`/`presets_custom`、`widget`（`text`/`password`/`textarea`/`select`/`segmented`/`switch`/`ai_model`）、`options`（支持 `"标签 | 值"` 简写或 `{ value, label }`）、`unit`、`min`/`max`、`rows`、`mono`、`span`/`full_width`、`locked`/`required`、`default`（支持单字段与整页「恢复默认」）、`readonly`、`hidden`、`allow_delete`。
     - 防撞名：仅当 `[meta]`/`[layout]` 内所有键均属于 FloatSuite 规范键时才作为页面元数据隐藏并驱动渲染，否则保留为普通可编辑数据表；保存时原样保留 `[meta]` 与 `[layout]`。
 - **只读 Winc SQLite 预览器**（[sqlite_viewer.rs](../../crates/floatsuite-app/src/views/sqlite_viewer.rs)、[sqlite_viewer.rs (core)](../../crates/floatsuite-core/src/sqlite_viewer.rs)）：
-  - 单击 `.floatsuite/data.db` 或工作区任意 `.db` / `.sqlite` / `.sqlite3` 文件打开 `TabKind::Database` 只读预览标签；所有查询在后台 blocking 线程池执行，强制 `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` 并按单格 `256 KiB` 截断大字段。
+  - 单击工作区任意 `.db` / `.sqlite` / `.sqlite3` 文件（含 `.floatsuite/data/<plugin-id>/*.db`）打开 `TabKind::Database` 只读预览标签；所有查询在后台 blocking 线程池执行，强制 `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` 并按单格 `256 KiB` 截断大字段。
   - 左侧展示表与视图清单（含精确行数），右侧顶部提供文件大小/只读标签、`数据 | 结构` 切换、搜索筛选与刷新按钮，数据视图支持分页浏览、选中行查看底部字段详情（自动 Pretty-Print JSON 单元格）以及一键复制单字段值或整行 JSON；结构视图展示列定义与原始 `CREATE TABLE` DDL。
