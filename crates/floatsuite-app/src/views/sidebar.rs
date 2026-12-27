@@ -2020,7 +2020,7 @@ fn render_trailing_badge_in_card(
 ) {
     let rect = badge.row_rect;
     if let Some(clip) = clip_rect
-        && (rect.y + 4.0 < clip.y || rect.y + rect.h - 4.0 > clip.y + clip.h)
+        && (rect.y < clip.y || rect.y + rect.h > clip.y + clip.h)
     {
         return;
     }
@@ -2063,10 +2063,16 @@ fn render_trailing_badge_in_card(
     let pill_h = 17.0_f32;
     let pill_w = estimate_badge_pill_width(&badge.text);
     let fade_w = 10.0_f32;
-    let right_pad = 6.0_f32;
+    let right_pad = 2.0_f32;
     let shield_w = fade_w + pill_w + right_pad;
     let shield_h = (rect.h - 2.0).max(pill_h).round();
-    let win_x = (rect.x + rect.w - shield_w).max(rect.x + 24.0);
+    // Stay strictly left of any scroll container's vertical scrollbar gutter (~12pt) so the
+    // badge's opaque backdrop never paints a rectangular notch over the scrollbar thumb.
+    let max_right = match clip_rect {
+        Some(clip) => (rect.x + rect.w).min(clip.x + clip.w - 14.0),
+        None => rect.x + rect.w - 4.0,
+    };
+    let win_x = (max_right - shield_w).max(rect.x + 24.0);
     let win_y = (rect.y + (rect.h - shield_h) * 0.5).round();
     let local_x = (win_x - card_origin.x) / scale;
     let local_y = (win_y - card_origin.y) / scale;
@@ -2096,7 +2102,7 @@ fn render_trailing_badge_in_card(
                     .aria_label(format_args!("角标 {item_name}: {aria_text}"))
                     .paint(move |p| {
                         // Reserve a clean right-edge inset behind the badge so long filenames
-                        // fade cleanly into the badge slot and never collide visually.
+                        // fade cleanly into the badge slot without extending past the pill.
                         let step = fade_w / 4.0;
                         for s in 0..4 {
                             let alpha = (s + 1) as f32 * 0.25;
@@ -2106,7 +2112,7 @@ fn render_trailing_badge_in_card(
                             );
                         }
                         p.rect(
-                            Rect::new(fade_w, 0.0, pill_w + right_pad, shield_h),
+                            Rect::new(fade_w, 0.0, pill_w, shield_h),
                             row_bg,
                         );
                         let py = ((shield_h - pill_h) * 0.5).round();

@@ -1144,6 +1144,10 @@ const DEFAULT_AI_AUTO_MAX_TOKENS: u64 = 32_768;
 const AI_CHAT_STREAM_TIMEOUT_SECS: u64 = 300;
 /// Maximum automatic recovery retries per round for transient gateway/empty-reasoning errors.
 const MAX_AI_ROUND_RETRIES: usize = 3;
+/// Pi-aligned reserve token headroom for auto-compaction trigger (`contextWindow - reserveTokens`).
+const PI_COMPACT_RESERVE_TOKENS: u64 = 16_384;
+/// Pi-aligned verbatim tail token budget preserved untouched during in-loop compaction.
+const PI_COMPACT_KEEP_RECENT_TOKENS: u64 = 20_000;
 
 #[derive(Debug, Clone)]
 struct AiRoundPayloadOpts {
@@ -1273,6 +1277,125 @@ fn looks_like_empty_reasoning_exhaustion(detail: &str) -> bool {
         || lower.contains("empty reply")
         || lower.contains("answered nothing")
         || lower.contains("未返回有效内容")
+}
+
+fn looks_like_context_overflow_400(status: u16, detail: &str) -> bool {
+    if status != 400 && status != 413 {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("too many tokens")
+        || lower.contains("context window")
+        || lower.contains("exceeds the context")
+}
+
+/// Computes the Pi-aligned cut index `keep_start` inside `wire_messages` (keeping index `0` as the
+/// system prompt and walking backward from the tail until accumulating `keep_recent_tokens`).
+/// Never splits an `assistant(tool_calls)` message from its following `role: "tool"` results.
+fn compute_pi_compaction_cut_index(
+    wire_messages: &[serde_json::Value],
+    keep_recent_tokens: u64,
+    force: bool,
+) -> Option<usize> {
+    if wire_messages.len() <= 4 {
+        return None;
+    }
+    let min_keep_tail = 2usize;
+    let max_cut = wire_messages.len().saturating_sub(min_keep_tail);
+    let mut keep_start = wire_messages.len();
+    let mut acc_tokens = 0u64;
+    for idx in (2..wire_messages.len()).rev() {
+        let msg_tok = estimate_json_values_tokens(&wire_messages[idx..idx + 1]);
+        if keep_start <= max_cut && acc_tokens.saturating_add(msg_tok) > keep_recent_tokens {
+            break;
+        }
+        acc_tokens = acc_tokens.saturating_add(msg_tok);
+        keep_start = idx;
+    }
+    keep_start = keep_start.min(max_cut);
+    // On reactive HTTP 400/413 context overflow (`force == true`), our local token estimate may
+    // undercount the provider's tokenizer, images, or tool schemas so the budget walk can reach
+    // index 2 without exceeding `keep_recent_tokens`. Fall back to `max_cut` so compaction still
+    // shrinks the earlier history instead of aborting.
+    if force && keep_start <= 2 && max_cut > 2 {
+        keep_start = max_cut;
+    }
+    // Never start the kept tail on a `role: "tool"` message — pull back to its owning assistant turn.
+    while keep_start > 2
+        && wire_messages
+            .get(keep_start)
+            .and_then(|v| v.get("role"))
+            .and_then(|r| r.as_str())
+            == Some("tool")
+    {
+        keep_start -= 1;
+    }
+    (keep_start > 2).then_some(keep_start)
+}
+
+/// Performs Pi-aligned in-loop context compaction over `wire_messages[1..keep_start]`, returning
+/// `Some(freed_tokens)` if compaction succeeded.
+async fn compact_wire_messages_in_loop(
+    wire_messages: &mut Vec<serde_json::Value>,
+    cfg: &AiChatConfig,
+    keep_recent_tokens: u64,
+    force: bool,
+    upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Option<u64> {
+    let keep_start = compute_pi_compaction_cut_index(wire_messages, keep_recent_tokens, force)?;
+    let middle = &wire_messages[1..keep_start];
+    let before_tok = estimate_json_values_tokens(middle);
+    let fallback = build_local_wire_summary(middle);
+    let compact_prompt = vec![
+        serde_json::json!({
+            "role": "system",
+            "content": "你是上下文压缩助手。请将下方较早的对话与工具执行记录压缩为简洁、结构化的中文工作记忆摘要，严格保留：1) 用户目标与约束；2) 已阅读/修改的文件与插件路径；3) 关键技术决策与发现；4) 遇到的错误及当前进展；5) 下一步计划。不要编造内容。",
+        }),
+        serde_json::json!({
+            "role": "user",
+            "content": format!("请压缩以下较早的对话与工具记录：\n\n{}", fallback),
+        }),
+    ];
+    let mut compact_cfg = cfg.clone();
+    compact_cfg.reasoning_effort.clear();
+    if compact_cfg.max_tokens == 0 || compact_cfg.max_tokens > 2048 {
+        compact_cfg.max_tokens = 2048;
+    }
+    let mut noop_delta = |_: String, _: String| {};
+    let mut noop_usage = |_: u64| {};
+    let compact_opts = AiRoundPayloadOpts::for_compaction();
+    let summary = match send_ai_chat_round_async(
+        &compact_cfg,
+        &compact_prompt,
+        &compact_opts,
+        0,
+        upstream_rules,
+        cancel_rx,
+        &mut noop_delta,
+        &mut noop_usage,
+    )
+    .await
+    {
+        Ok(o) if !o.content.trim().is_empty() => o.content.trim().to_owned(),
+        _ => fallback,
+    };
+    let summary_msg = serde_json::json!({
+        "role": "system",
+        "content": format!("[自动压缩的较早对话与工具执行摘要]\n\n{summary}"),
+    });
+    let after_tok = estimate_json_values_tokens(std::slice::from_ref(&summary_msg));
+    let freed = before_tok.saturating_sub(after_tok);
+    let mut next_wire = Vec::with_capacity(wire_messages.len() - middle.len() + 1);
+    next_wire.push(wire_messages[0].clone());
+    next_wire.push(summary_msg);
+    next_wire.extend_from_slice(&wire_messages[keep_start..]);
+    *wire_messages = next_wire;
+    Some(freed)
 }
 
 fn looks_like_transient_retryable_error(status: Option<u16>, detail: &str) -> bool {
@@ -1623,17 +1746,16 @@ where
         if *cancel_rx.borrow() {
             return Err((true, String::new()));
         }
-        let prompt_tokens_hint = last_reported_tokens
-            .unwrap_or_else(|| estimate_json_values_tokens(&wire_messages));
-        // Per-round overrides reset cleanly each round while preserving provider compat flags
-        // (`use_max_completion_tokens`, `include_stream_usage`, `send_reasoning_effort`, `include_tools`).
         payload_opts.reasoning_effort_override = None;
         let mut round_opts = payload_opts.clone();
         let mut transient_retries = 0usize;
         let mut compat_negotiations = 0usize;
+        let mut overflow_compactions = 0usize;
         let mut cancel_watch = cancel_rx.clone();
 
         let outcome = loop {
+            let prompt_tokens_hint = last_reported_tokens
+                .unwrap_or_else(|| estimate_json_values_tokens(&wire_messages));
             let mut need_separator = emitted_content_before;
             let mut emitted_content_this_attempt = false;
             let mut wrapped_delta = |content: String, reasoning: String| {
@@ -1703,6 +1825,32 @@ where
                     break o;
                 }
                 Err((true, _, _)) => return Err((true, String::new())),
+                Err((false, Some(status), msg))
+                    if overflow_compactions < 2 && looks_like_context_overflow_400(status, &msg) =>
+                {
+                    // Pi-style overflow auto-compaction: shrink middle turns and retry immediately!
+                    overflow_compactions += 1;
+                    let keep_budget = if overflow_compactions == 1 {
+                        PI_COMPACT_KEEP_RECENT_TOKENS
+                    } else {
+                        6_000
+                    };
+                    if let Some(freed) = compact_wire_messages_in_loop(
+                        &mut wire_messages,
+                        cfg,
+                        keep_budget,
+                        true,
+                        upstream_rules.clone(),
+                        cancel_rx.clone(),
+                    )
+                    .await
+                    {
+                        last_reported_tokens = None;
+                        on_in_loop_compact(freed);
+                        continue;
+                    }
+                    return Err((false, msg));
+                }
                 Err((false, Some(status), msg)) if compat_negotiations < 4 => {
                     // Pi-style automatic provider compatibility negotiation on HTTP 400.
                     let mut adapted = false;
@@ -1867,145 +2015,216 @@ where
         }
         wire_messages.push(assistant_turn);
 
-        for call in outcome.tool_calls {
-            if *cancel_rx.borrow() {
-                return Err((true, String::new()));
+        // Pi-aligned truncated tool-call safety guard: when `finish_reason == "length"` cut off
+        // tool call generation mid-JSON, NEVER execute partial writes/edits — return synthetic
+        // error tool results so the model immediately retries cleanly with smaller chunks.
+        if outcome.finish_reason.as_deref() == Some("length") {
+            for call in outcome.tool_calls {
+                let summary = ai_tools::summarize_tool_call(&call.name, &call.arguments);
+                let err_msg = "Error: tool call arguments were truncated because the response hit max_tokens (finish_reason=length). This tool was NOT executed. Please retry with valid JSON or split large edits into smaller calls.";
+                on_tool(
+                    call.id.clone(),
+                    call.name.clone(),
+                    summary,
+                    "输出达上限，参数被截断（未执行，将自动重试）".to_owned(),
+                    false,
+                    true,
+                );
+                wire_messages.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": err_msg,
+                }));
             }
-            let summary = ai_tools::summarize_tool_call(&call.name, &call.arguments);
-            on_tool(
-                call.id.clone(),
-                call.name.clone(),
-                summary.clone(),
-                String::new(),
-                true,
-                false,
-            );
-            let ctx_clone = ws_ctx.clone();
-            let name_clone = call.name.clone();
-            let args_clone = call.arguments.clone();
-            let mut tool_handle = tokio::task::spawn_blocking(move || {
-                ai_tools::execute_tool(&ctx_clone, &name_clone, &args_clone)
-            });
-            let mut cancel_watch = cancel_rx.clone();
-            let tool_join = tokio::select! {
-                res = &mut tool_handle => Some(res),
-                _ = async {
-                    while !*cancel_watch.borrow() {
-                        if cancel_watch.changed().await.is_err() {
-                            std::future::pending::<()>().await;
-                        }
+        } else {
+            // Pi-aligned tool execution policy: execute contiguous read-only tool batches in
+            // parallel (preserving deterministic output order), while running mutating/check
+            // tools sequentially to keep edits and approval prompts ordered.
+            let mut idx = 0usize;
+            let total_calls = outcome.tool_calls.len();
+            while idx < total_calls {
+                if *cancel_rx.borrow() {
+                    return Err((true, String::new()));
+                }
+                let batch_end = if ai_tools::is_read_only_tool(&outcome.tool_calls[idx].name) {
+                    let mut end = idx + 1;
+                    while end < total_calls
+                        && ai_tools::is_read_only_tool(&outcome.tool_calls[end].name)
+                    {
+                        end += 1;
                     }
-                } => None,
-            };
-            let Some(join_res) = tool_join else {
-                tool_handle.abort();
-                return Err((true, String::new()));
-            };
-            if *cancel_rx.borrow() {
-                return Err((true, String::new()));
+                    end
+                } else {
+                    idx + 1
+                };
+                let batch = &outcome.tool_calls[idx..batch_end];
+                if batch.len() > 1 {
+                    let mut handles = Vec::with_capacity(batch.len());
+                    for call in batch {
+                        let summary = ai_tools::summarize_tool_call(&call.name, &call.arguments);
+                        on_tool(
+                            call.id.clone(),
+                            call.name.clone(),
+                            summary.clone(),
+                            String::new(),
+                            true,
+                            false,
+                        );
+                        let ctx_clone = ws_ctx.clone();
+                        let name_clone = call.name.clone();
+                        let args_clone = call.arguments.clone();
+                        let handle = tokio::task::spawn_blocking(move || {
+                            ai_tools::execute_tool(&ctx_clone, &name_clone, &args_clone)
+                        });
+                        handles.push((call, summary, handle));
+                    }
+                    let mut outcomes = Vec::with_capacity(handles.len());
+                    let mut cancelled = false;
+                    for (call, summary, mut handle) in handles {
+                        if cancelled || *cancel_rx.borrow() {
+                            handle.abort();
+                            cancelled = true;
+                            continue;
+                        }
+                        let mut c_watch = cancel_rx.clone();
+                        let joined = tokio::select! {
+                            res = &mut handle => Some(res),
+                            _ = async {
+                                while !*c_watch.borrow() {
+                                    if c_watch.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            } => None,
+                        };
+                        let Some(join_res) = joined else {
+                            handle.abort();
+                            cancelled = true;
+                            continue;
+                        };
+                        let tool_out = join_res.unwrap_or_else(|e| ai_tools::AiToolOutcome {
+                            ok: false,
+                            summary: summary.clone(),
+                            output_preview: format!("工具执行异常: {e}"),
+                            tool_result: format!("Error: tool execution panicked: {e}"),
+                            mutated_path: None,
+                        });
+                        outcomes.push((call, tool_out));
+                    }
+                    if cancelled || *cancel_rx.borrow() {
+                        return Err((true, String::new()));
+                    }
+                    for (call, tool_out) in outcomes {
+                        if let Some(mutated) = tool_out.mutated_path {
+                            on_mutated(mutated);
+                        }
+                        on_tool(
+                            call.id.clone(),
+                            call.name.clone(),
+                            tool_out.summary,
+                            tool_out.output_preview,
+                            tool_out.ok,
+                            true,
+                        );
+                        wire_messages.push(serde_json::json!({
+                            "role": "tool",
+                            "tool_call_id": call.id,
+                            "content": tool_out.tool_result,
+                        }));
+                    }
+                } else {
+                    let call = &batch[0];
+                    let summary = ai_tools::summarize_tool_call(&call.name, &call.arguments);
+                    on_tool(
+                        call.id.clone(),
+                        call.name.clone(),
+                        summary.clone(),
+                        String::new(),
+                        true,
+                        false,
+                    );
+                    let ctx_clone = ws_ctx.clone();
+                    let name_clone = call.name.clone();
+                    let args_clone = call.arguments.clone();
+                    let mut tool_handle = tokio::task::spawn_blocking(move || {
+                        ai_tools::execute_tool(&ctx_clone, &name_clone, &args_clone)
+                    });
+                    let mut c_watch = cancel_rx.clone();
+                    let tool_join = tokio::select! {
+                        res = &mut tool_handle => Some(res),
+                        _ = async {
+                            while !*c_watch.borrow() {
+                                if c_watch.changed().await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        } => None,
+                    };
+                    let Some(join_res) = tool_join else {
+                        tool_handle.abort();
+                        return Err((true, String::new()));
+                    };
+                    if *cancel_rx.borrow() {
+                        return Err((true, String::new()));
+                    }
+                    let tool_out = join_res.unwrap_or_else(|e| ai_tools::AiToolOutcome {
+                        ok: false,
+                        summary: summary.clone(),
+                        output_preview: format!("工具执行异常: {e}"),
+                        tool_result: format!("Error: tool execution panicked: {e}"),
+                        mutated_path: None,
+                    });
+                    if let Some(mutated) = tool_out.mutated_path {
+                        on_mutated(mutated);
+                    }
+                    on_tool(
+                        call.id.clone(),
+                        call.name.clone(),
+                        tool_out.summary,
+                        tool_out.output_preview,
+                        tool_out.ok,
+                        true,
+                    );
+                    wire_messages.push(serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": tool_out.tool_result,
+                    }));
+                }
+                idx = batch_end;
             }
-            let tool_out = join_res.unwrap_or_else(|e| ai_tools::AiToolOutcome {
-                ok: false,
-                summary: summary.clone(),
-                output_preview: format!("工具执行异常: {e}"),
-                tool_result: format!("Error: tool execution panicked: {e}"),
-                mutated_path: None,
-            });
-            if let Some(mutated) = tool_out.mutated_path {
-                on_mutated(mutated);
-            }
-            on_tool(
-                call.id.clone(),
-                call.name.clone(),
-                tool_out.summary,
-                tool_out.output_preview,
-                tool_out.ok,
-                true,
-            );
-            wire_messages.push(serde_json::json!({
-                "role": "tool",
-                "tool_call_id": call.id,
-                "content": tool_out.tool_result,
-            }));
         }
 
-        // Mid-loop auto-compaction: if tool outputs push context above auto_compact_percent,
-        // summarize older middle entries while keeping system prompt + latest tool exchange intact.
+        // Mid-loop Pi-aligned auto-compaction: triggers when context exceeds
+        // `min(auto_compact_percent, context_limit - 16384)` and preserves the latest 20K tokens
+        // verbatim so recent file reads and edits are never lost to amnesia.
         if round + 1 < max_rounds
             && cfg.auto_compact_percent > 0
-            && wire_messages.len() > 6
+            && wire_messages.len() > 4
         {
             let limit = cfg.context_limit_tokens.unwrap_or(128_000).max(1);
-            let threshold =
+            let pct_threshold =
                 limit.saturating_mul(u64::from(cfg.auto_compact_percent.min(95))) / 100;
+            let reserve_threshold = limit.saturating_sub(PI_COMPACT_RESERVE_TOKENS).max(4_096);
+            let threshold = pct_threshold.min(reserve_threshold);
             let added_this_round = estimate_json_values_tokens(&wire_messages[pre_round_wire_len..]);
             let current_tokens = match last_reported_tokens {
                 Some(api_tok) => api_tok.saturating_add(added_this_round),
                 None => estimate_json_values_tokens(&wire_messages),
             };
-            if current_tokens >= threshold {
-                // Keep index 0 (system) and a safe tail (never start tail on a `role: "tool"` row).
-                let mut keep_start = wire_messages.len().saturating_sub(4).max(2);
-                while keep_start > 2
-                    && wire_messages
-                        .get(keep_start)
-                        .and_then(|v| v.get("role"))
-                        .and_then(|r| r.as_str())
-                        == Some("tool")
-                {
-                    keep_start -= 1;
-                }
-                if keep_start > 2 {
-                    let middle = &wire_messages[1..keep_start];
-                    let before_tok = estimate_json_values_tokens(middle);
-                    let fallback = build_local_wire_summary(middle);
-                    let compact_prompt = vec![
-                        serde_json::json!({
-                            "role": "system",
-                            "content": "你是上下文压缩助手。请将下方较早的对话与工具执行记录压缩为简洁、结构化的中文工作记忆摘要，保留：目标、已修改文件/插件路径、关键决策、遇到的错误与下一步。不要编造内容。",
-                        }),
-                        serde_json::json!({
-                            "role": "user",
-                            "content": format!("请压缩以下较早的对话与工具记录：\n\n{}", fallback),
-                        }),
-                    ];
-                    let mut compact_cfg = cfg.clone();
-                    compact_cfg.reasoning_effort.clear();
-                    if compact_cfg.max_tokens == 0 || compact_cfg.max_tokens > 2048 {
-                        compact_cfg.max_tokens = 2048;
-                    }
-                    let mut noop_delta = |_: String, _: String| {};
-                    let mut noop_usage = |_: u64| {};
-                    let compact_opts = AiRoundPayloadOpts::for_compaction();
-                    let summary = match send_ai_chat_round_async(
-                        &compact_cfg,
-                        &compact_prompt,
-                        &compact_opts,
-                        0,
-                        upstream_rules.clone(),
-                        cancel_rx.clone(),
-                        &mut noop_delta,
-                        &mut noop_usage,
-                    )
-                    .await
-                    {
-                        Ok(o) if !o.content.trim().is_empty() => o.content.trim().to_owned(),
-                        _ => fallback,
-                    };
-                    let summary_msg = serde_json::json!({
-                        "role": "system",
-                        "content": format!("[自动压缩的较早对话与工具执行摘要]\n\n{summary}"),
-                    });
-                    let after_tok = estimate_json_values_tokens(std::slice::from_ref(&summary_msg));
-                    let freed = before_tok.saturating_sub(after_tok);
-                    let mut next_wire = Vec::with_capacity(wire_messages.len() - middle.len() + 1);
-                    next_wire.push(wire_messages[0].clone());
-                    next_wire.push(summary_msg);
-                    next_wire.extend_from_slice(&wire_messages[keep_start..]);
-                    wire_messages = next_wire;
-                    last_reported_tokens = None;
-                    on_in_loop_compact(freed);
-                }
+            if current_tokens >= threshold
+                && let Some(freed) = compact_wire_messages_in_loop(
+                    &mut wire_messages,
+                    cfg,
+                    PI_COMPACT_KEEP_RECENT_TOKENS,
+                    false,
+                    upstream_rules.clone(),
+                    cancel_rx.clone(),
+                )
+                .await
+            {
+                last_reported_tokens = None;
+                on_in_loop_compact(freed);
             }
         }
     }
@@ -5711,5 +5930,230 @@ mod tests {
             .find(|m| m["role"] == "assistant" && m.get("tool_calls").is_some())
             .expect("assistant tool call message");
         assert_eq!(assistant_tool_msg["reasoning_content"], "think step 1");
+    }
+
+    #[test]
+    fn pi_agent_loop_runs_parallel_reads_guards_truncated_tool_calls_and_recovers_context_overflow() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // 1) Token-budget compaction keeps recent messages verbatim and never splits tool pairs.
+        let mut sample_wire = vec![serde_json::json!({"role": "system", "content": "sys"})];
+        for i in 0..8 {
+            sample_wire.push(serde_json::json!({"role": "user", "content": format!("u{i}: {}", "x".repeat(3000))}));
+            sample_wire.push(serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": format!("c{i}"), "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]
+            }));
+            sample_wire.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": format!("c{i}"),
+                "content": format!("t{i}: {}", "y".repeat(3000))
+            }));
+        }
+        let cut = compute_pi_compaction_cut_index(&sample_wire, 6_000, false).expect("cut index");
+        assert!(cut > 2 && cut < sample_wire.len());
+        assert_ne!(
+            sample_wire[cut]["role"], "tool",
+            "compaction cut must never orphan a role:tool message"
+        );
+
+        // 2) Live agent loop:
+        //    - Step 0: returns 3 parallel read_file tool calls -> all 3 execute & return in exact order
+        //    - Step 1: returns write_file with finish_reason="length" -> MUST NOT write file; feeds synthetic error back
+        //    - Step 2: returns HTTP 400 context_length_exceeded -> triggers overflow compaction & retry
+        //    - Step 3: compaction summary call -> returns short summary
+        //    - Step 4: retried main call -> returns final answer "RECOVERED"
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock loop");
+        let port = listener.local_addr().expect("addr").port();
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_ref = Arc::clone(&captured);
+
+        let srv = std::thread::spawn(move || {
+            for step in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end
+                        && buf.len() >= he + content_len
+                    {
+                        break;
+                    }
+                }
+                let body_bytes = header_end
+                    .map(|he| &buf[he..(he + content_len).min(buf.len())])
+                    .unwrap_or(&[]);
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(body_bytes).expect("valid json");
+                cap_ref.lock().expect("lock").push(parsed);
+
+                let resp = match step {
+                    0 => concat!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                        "{\"index\":0,\"id\":\"r1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}},",
+                        "{\"index\":1,\"id\":\"r2\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}},",
+                        "{\"index\":2,\"id\":\"r3\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"c.txt\\\"}\"}}",
+                        "]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    1 => concat!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                        "{\"index\":0,\"id\":\"w1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"should_not_exist.txt\\\",\\\"content\\\":\\\"partial\\\"}\"}}",
+                        "]},\"finish_reason\":\"length\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    2 => concat!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                        "{\"error\":{\"message\":\"This model's maximum context length is 128000 tokens (context_length_exceeded)\"}}"
+                    ),
+                    3 => concat!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"精简摘要\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    _ => concat!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"RECOVERED\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let ws_dir = tempfile::tempdir().expect("ws");
+        std::fs::write(ws_dir.path().join("a.txt"), "ALPHA").expect("a");
+        std::fs::write(ws_dir.path().join("b.txt"), "BETA").expect("b");
+        std::fs::write(ws_dir.path().join("c.txt"), "GAMMA").expect("c");
+
+        let cfg = AiChatConfig {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key: String::new(),
+            model: "test-model".to_owned(),
+            max_tokens: 0,
+            reasoning_effort: String::new(),
+            max_tool_rounds: 10,
+            auto_compact_percent: 80,
+            context_limit_tokens: Some(128_000),
+        };
+        let ws_ctx = ai_tools::AiWorkspaceContext {
+            workspace_root: ws_dir.path().to_path_buf(),
+            global_root: None,
+            active_tab_summary: String::new(),
+            plugin_manager: None,
+            plugin_render_errors: HashMap::new(),
+            global_write_approver: None,
+            allow_workspace_writes: true,
+        };
+        let messages = vec![
+            AiWireMessage {
+                role: "system".to_owned(),
+                text: "sys".to_owned(),
+                images: Vec::new(),
+            },
+            AiWireMessage {
+                role: "user".to_owned(),
+                text: "先读文件".to_owned(),
+                images: Vec::new(),
+            },
+            AiWireMessage {
+                role: "assistant".to_owned(),
+                text: "好的".to_owned(),
+                images: Vec::new(),
+            },
+            AiWireMessage {
+                role: "user".to_owned(),
+                text: "请读取 a/b/c".to_owned(),
+                images: Vec::new(),
+            },
+        ];
+        let (_tx, cancel_rx) = watch::channel(false);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let mut final_text = String::new();
+        let mut compact_events = 0usize;
+        let out = rt
+            .block_on(send_ai_chat_agent_loop_async(
+                &cfg,
+                &messages,
+                Some(ws_ctx),
+                None,
+                cancel_rx,
+                |c, _| final_text.push_str(&c),
+                |_| {},
+                |_, _, _, _, _, _| {},
+                |_| {},
+                |_| compact_events += 1,
+            ))
+            .expect("loop must recover from truncated tool call and context overflow");
+        let _ = srv.join();
+
+        assert_eq!(final_text.trim(), "RECOVERED");
+        assert_eq!(out.rounds_used, 3);
+        assert!(compact_events >= 1, "context overflow must trigger in-loop compaction");
+        assert!(
+            !ws_dir.path().join("should_not_exist.txt").exists(),
+            "truncated write_file (finish_reason=length) MUST NOT execute on disk"
+        );
+
+        let reqs = captured.lock().expect("lock");
+        // Request 1 must contain all 3 parallel read_file tool results in exact order (r1, r2, r3).
+        let r1_tools: Vec<&serde_json::Value> = reqs[1]["messages"]
+            .as_array()
+            .expect("msgs")
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .collect();
+        assert_eq!(r1_tools.len(), 3);
+        assert_eq!(r1_tools[0]["tool_call_id"], "r1");
+        assert!(r1_tools[0]["content"].as_str().unwrap().contains("ALPHA"));
+        assert_eq!(r1_tools[1]["tool_call_id"], "r2");
+        assert!(r1_tools[1]["content"].as_str().unwrap().contains("BETA"));
+        assert_eq!(r1_tools[2]["tool_call_id"], "r3");
+        assert!(r1_tools[2]["content"].as_str().unwrap().contains("GAMMA"));
+
+        // Request 2 must carry the synthetic truncation error for `w1`
+        let w1_tool = reqs[2]["messages"]
+            .as_array()
+            .expect("msgs")
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == "w1")
+            .expect("synthetic w1 error");
+        assert!(
+            w1_tool["content"]
+                .as_str()
+                .unwrap()
+                .contains("NOT executed")
+        );
     }
 }

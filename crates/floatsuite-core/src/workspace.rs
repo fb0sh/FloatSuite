@@ -413,12 +413,12 @@ default = 0
 
 [layout.fields.max_tool_rounds]
 label = "最大工具调用轮数"
-description = "单次回复最多连续执行的 Agent 工具轮数（1–200），达到上限后可一键继续执行"
+description = "单次回复最多连续执行的 Agent 工具轮数（1–200，默认 100），达到上限后可一键继续执行"
 unit = "轮"
 min = 1
 max = 200
 locked = true
-default = 40
+default = 100
 
 [layout.fields.auto_compact_percent]
 label = "自动压缩上下文阈值"
@@ -483,7 +483,7 @@ fn default_models_dev_url() -> String {
 }
 
 fn default_ai_max_tool_rounds() -> usize {
-    40
+    100
 }
 
 fn default_ai_auto_compact_percent() -> u8 {
@@ -3696,7 +3696,7 @@ mod tests {
         assert_eq!(global.config.ai_max_tokens, 0);
         assert!(global.config.ai_reasoning_effort.is_empty());
         assert_eq!(global.config.ai_models_dev_url, "https://models.dev/api.json");
-        assert_eq!(global.config.ai_max_tool_rounds, 40);
+        assert_eq!(global.config.ai_max_tool_rounds, 100);
         assert_eq!(global.config.ai_auto_compact_percent, 80);
 
         global.config.ai_base_url = "http://127.0.0.1:9000/v1".to_string();
@@ -3763,7 +3763,7 @@ items = ["base_url", "api_key"]
         assert_eq!(upgraded.config.ai_api_key, "sk-keep-me");
         assert_eq!(upgraded.config.ai_model, "custom-model-v2");
         assert_eq!(upgraded.config.ai_max_tokens, 4096);
-        assert_eq!(upgraded.config.ai_max_tool_rounds, 40);
+        assert_eq!(upgraded.config.ai_max_tool_rounds, 100);
         assert_eq!(upgraded.config.ai_auto_compact_percent, 80);
 
         let disk_raw = fs::read_to_string(&legacy_ai_path).expect("read upgraded ai.toml");
@@ -3782,7 +3782,7 @@ items = ["base_url", "api_key"]
         );
         assert_eq!(
             disk_tbl.get("max_tool_rounds").and_then(toml::Value::as_integer),
-            Some(40)
+            Some(100)
         );
         assert_eq!(
             disk_tbl

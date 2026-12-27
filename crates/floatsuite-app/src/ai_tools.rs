@@ -91,6 +91,7 @@ pub struct AiToolOutcome {
 const MAX_LIST_ENTRIES: usize = 200;
 const MAX_READ_LINES: usize = 2_000;
 const MAX_READ_BYTES: usize = 50 * 1024;
+const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
 const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_HITS: usize = 60;
 const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
@@ -368,6 +369,34 @@ pub fn summarize_tool_call(name: &str, args_json: &str) -> String {
     }
 }
 
+/// Returns `true` when tool `name` is purely read-only and safe to execute concurrently in a
+/// parallel batch (aligned with Pi `pi-agent-core` tool execution policy).
+pub fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "get_active_context"
+            | "list_files"
+            | "read_file"
+            | "search_files"
+            | "get_plugin_diagnostics"
+    )
+}
+
+fn cap_tool_result(mut out: AiToolOutcome) -> AiToolOutcome {
+    if out.tool_result.len() > MAX_TOOL_RESULT_BYTES {
+        let mut end = MAX_TOOL_RESULT_BYTES;
+        while end > 0 && !out.tool_result.is_char_boundary(end) {
+            end -= 1;
+        }
+        let omitted = out.tool_result.len().saturating_sub(end);
+        out.tool_result.truncate(end);
+        out.tool_result.push_str(&format!(
+            "\n... (tool output truncated at 64 KiB; {omitted} bytes omitted)"
+        ));
+    }
+    out
+}
+
 /// Executes one workspace-jailed AI tool call synchronously (run on a blocking thread pool).
 pub fn execute_tool(
     ctx: &AiWorkspaceContext,
@@ -389,7 +418,7 @@ pub fn execute_tool(
         }
     };
 
-    match name {
+    let outcome = match name {
         "get_active_context" => {
             let ws_name = ctx
                 .workspace_root
@@ -452,7 +481,8 @@ pub fn execute_tool(
             tool_result: format!("Error: unknown tool '{other}'"),
             mutated_path: None,
         },
-    }
+    };
+    cap_tool_result(outcome)
 }
 
 fn should_skip_dir(name: &str) -> bool {

@@ -8430,4 +8430,51 @@ export function render() {
     });
 }
 
+#[test]
+fn sidebar_trailing_badge_stays_left_of_scrollbar_gutter() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Create enough files in the workspace so the main sidebar tree scrolls vertically and renders a scrollbar.
+    for i in 0..35 {
+        fs::write(dir.path().join(format!("item-{i:02}.txt")), "hello").expect("write item");
+    }
+    let mut h = Harness::with(
+        Setup::new().size(1280, 620),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.history.total_count = 7;
+    h.frame();
+    h.frame();
+
+    let badges: Vec<_> = h
+        .all(Role::Canvas)
+        .into_iter()
+        .chain(h.all(Role::Image))
+        .chain(h.all(Role::GenericContainer))
+        .filter(|el| el.name() == Some("角标 history.flow: 7"))
+        .collect();
+    assert!(
+        badges.len() >= 2,
+        "expected history.flow badge in both pinned and main .floatsuite tree"
+    );
+    let lower_badge = badges
+        .into_iter()
+        .max_by(|a, b| a.rect().y.total_cmp(&b.rect().y))
+        .expect("lower history badge")
+        .rect();
+    // Main tree row sits inside the scroll container (px=6); its right edge is 6pt inside the
+    // scroll viewport. The badge must stay at least 8pt left of that row right edge (i.e. >= 14pt
+    // left of the scroll viewport right edge) so its opaque shield never covers the scrollbar.
+    let lower_row = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .filter(|el| el.name() == Some("history.flow"))
+        .max_by(|a, b| a.rect().y.total_cmp(&b.rect().y))
+        .expect("lower history.flow tree row")
+        .rect();
+    assert!(
+        lower_badge.x + lower_badge.w <= lower_row.x + lower_row.w - 6.0,
+        "trailing badge ({lower_badge:?}) must stay strictly left of the scrollbar gutter (lower_row={lower_row:?})"
+    );
+}
+
 
