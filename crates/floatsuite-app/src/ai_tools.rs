@@ -89,8 +89,8 @@ pub struct AiToolOutcome {
 }
 
 const MAX_LIST_ENTRIES: usize = 200;
-const MAX_READ_LINES: usize = 500;
-const MAX_READ_BYTES: usize = 32 * 1024;
+const MAX_READ_LINES: usize = 2_000;
+const MAX_READ_BYTES: usize = 50 * 1024;
 const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_HITS: usize = 60;
 const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
@@ -1099,7 +1099,7 @@ fn tool_read_file(
         .and_then(|v| v.as_u64())
         .unwrap_or(1)
         .max(1) as usize;
-    let default_end = start_line.saturating_add(299);
+    let default_end = start_line.saturating_add(MAX_READ_LINES - 1);
     let requested_end = args
         .get("end_line")
         .and_then(|v| v.as_u64())
@@ -1123,7 +1123,7 @@ fn tool_read_file(
             let line_no = start_line + idx;
             let formatted = format!("{line_no}: {line}\n");
             if out.len() + formatted.len() > MAX_READ_BYTES {
-                out.push_str("... (truncated at 32 KiB; pass start_line/end_line to read more)\n");
+                out.push_str("... (truncated at 50 KiB; pass start_line/end_line to read more)\n");
                 break;
             }
             out.push_str(&formatted);

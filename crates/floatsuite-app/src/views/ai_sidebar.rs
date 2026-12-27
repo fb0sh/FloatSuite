@@ -82,6 +82,7 @@ pub(crate) fn reasoning_label(level: &str) -> &str {
         "low" => "低",
         "medium" => "中",
         "high" => "高",
+        "xhigh" => "极高",
         "max" => "最高",
         other => other,
     }
@@ -1500,9 +1501,11 @@ fn show_ai_surface(
                                             vec![
                                                 (String::new(), "默认".to_owned()),
                                                 ("none".to_owned(), "关闭".to_owned()),
+                                                ("minimal".to_owned(), "极低".to_owned()),
                                                 ("low".to_owned(), "低".to_owned()),
                                                 ("medium".to_owned(), "中".to_owned()),
                                                 ("high".to_owned(), "高".to_owned()),
+                                                ("xhigh".to_owned(), "极高".to_owned()),
                                                 ("max".to_owned(), "最高".to_owned()),
                                             ]
                                         });

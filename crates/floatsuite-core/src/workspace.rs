@@ -390,20 +390,22 @@ default = "gpt-4.1-mini"
 
 [layout.fields.reasoning_effort]
 label = "推理强度"
-description = "推理模型启用思考深度；不传则由服务端默认决定"
+description = "推理模型思考深度（对齐 Pi ThinkingLevel）；不传由服务端默认决定，遇到仅输出思考被截断时会自动降档重试"
 widget = "segmented"
 options = [
   "不传 | ",
+  "极低 | minimal",
   "低 | low",
   "中 | medium",
   "高 | high",
+  "极高 | xhigh",
 ]
 locked = true
 default = ""
 
 [layout.fields.max_tokens]
 label = "最大输出 Tokens"
-description = "0 表示不传；支持 models.dev 的模型会自动按输出上限填充"
+description = "0 表示自动（默认 32768 并按上下文窗口安全钳位，支持 models.dev 的模型会自动按输出上限填充）"
 placeholder = "0"
 min = 0
 locked = true

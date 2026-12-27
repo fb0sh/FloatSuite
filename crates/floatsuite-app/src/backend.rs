@@ -851,6 +851,7 @@ fn finalize_tool_calls(acc: BTreeMap<usize, AiToolCallRequest>) -> Vec<AiToolCal
 #[derive(Debug, Default)]
 struct AiSingleRoundOutcome {
     content: String,
+    reasoning: String,
     tool_calls: Vec<AiToolCallRequest>,
     finish_reason: Option<String>,
 }
@@ -1136,6 +1137,88 @@ fn build_local_wire_summary(slice: &[serde_json::Value]) -> String {
     lines.join("\n")
 }
 
+/// Pi-aligned default output token cap when `max_tokens == 0` (prevents OpenAI-compatible
+/// gateways from falling back to a tiny `4096` limit that gets exhausted by reasoning tokens).
+const DEFAULT_AI_AUTO_MAX_TOKENS: u64 = 32_768;
+/// Generous streaming timeout per LLM round (aligned with Pi so deep reasoning never aborts at 90s).
+const AI_CHAT_STREAM_TIMEOUT_SECS: u64 = 300;
+/// Maximum automatic recovery retries per round for transient gateway/empty-reasoning errors.
+const MAX_AI_ROUND_RETRIES: usize = 3;
+
+#[derive(Debug, Clone)]
+struct AiRoundPayloadOpts {
+    include_tools: bool,
+    include_stream_usage: bool,
+    use_max_completion_tokens: bool,
+    send_reasoning_effort: bool,
+    reasoning_effort_override: Option<String>,
+    max_tokens_override: Option<u64>,
+}
+
+impl AiRoundPayloadOpts {
+    fn for_agent_loop(include_tools: bool) -> Self {
+        Self {
+            include_tools,
+            include_stream_usage: true,
+            use_max_completion_tokens: false,
+            send_reasoning_effort: true,
+            reasoning_effort_override: None,
+            max_tokens_override: None,
+        }
+    }
+
+    fn for_compaction() -> Self {
+        Self {
+            include_tools: false,
+            include_stream_usage: false,
+            use_max_completion_tokens: false,
+            send_reasoning_effort: false,
+            reasoning_effort_override: None,
+            max_tokens_override: None,
+        }
+    }
+}
+
+/// Computes the Pi-aligned output token budget for a single completion round:
+/// - When `override` or `cfg.max_tokens > 0`: respects it while clamping to remaining context
+///   window (`context_limit - prompt_tokens - 1024`) when `context_limit_tokens` is known.
+/// - When `cfg.max_tokens == 0` (Auto): picks `DEFAULT_AI_AUTO_MAX_TOKENS` (32,768), clamped to
+///   `min(context_limit / 3, remaining_context)` so gateways never default to 4,096.
+fn compute_effective_max_tokens(
+    cfg: &AiChatConfig,
+    prompt_tokens: u64,
+    override_tokens: Option<u64>,
+) -> u64 {
+    let base = override_tokens.unwrap_or(cfg.max_tokens);
+    let desired = if base > 0 {
+        base
+    } else if let Some(ctx) = cfg.context_limit_tokens {
+        DEFAULT_AI_AUTO_MAX_TOKENS.min((ctx / 3).max(4_096))
+    } else {
+        DEFAULT_AI_AUTO_MAX_TOKENS
+    };
+    if let Some(ctx) = cfg.context_limit_tokens {
+        let safety_margin = 1_024u64;
+        if prompt_tokens.saturating_add(desired) > ctx {
+            let remaining = ctx.saturating_sub(prompt_tokens.saturating_add(safety_margin));
+            return remaining.max(256);
+        }
+    }
+    desired
+}
+
+/// Steps down `reasoning_effort` by one Pi thinking level when a round exhausts its entire output
+/// budget on reasoning without producing visible content or tool calls.
+fn step_down_reasoning_effort(current: &str) -> Option<&'static str> {
+    match current.trim().to_ascii_lowercase().as_str() {
+        "max" | "xhigh" => Some("high"),
+        "high" => Some("medium"),
+        "medium" => Some("low"),
+        "low" => Some("minimal"),
+        _ => None,
+    }
+}
+
 fn looks_like_tools_unsupported_400(status: u16, detail: &str) -> bool {
     if status != 400 {
         return false;
@@ -1144,11 +1227,95 @@ fn looks_like_tools_unsupported_400(status: u16, detail: &str) -> bool {
     lower.contains("tool") || lower.contains("function")
 }
 
+fn looks_like_max_completion_tokens_required_400(status: u16, detail: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("max_completion_tokens")
+        && (lower.contains("max_tokens") || lower.contains("unsupported"))
+}
+
+fn looks_like_stream_options_unsupported_400(status: u16, detail: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("stream_options") || lower.contains("include_usage")
+}
+
+fn looks_like_reasoning_effort_unsupported_400(status: u16, detail: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("reasoning_effort")
+}
+
+fn looks_like_max_tokens_too_large_400(status: u16, detail: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    (lower.contains("max_tokens") || lower.contains("max_completion_tokens"))
+        && (lower.contains("maximum")
+            || lower.contains("exceed")
+            || lower.contains("too large")
+            || lower.contains("at most")
+            || lower.contains("range")
+            || lower.contains("less than")
+            || lower.contains("<="))
+}
+
+fn looks_like_empty_reasoning_exhaustion(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("spent on reasoning")
+        || lower.contains("empty reply")
+        || lower.contains("answered nothing")
+        || lower.contains("未返回有效内容")
+}
+
+fn looks_like_transient_retryable_error(status: Option<u16>, detail: &str) -> bool {
+    if let Some(code) = status {
+        return matches!(code, 429 | 500 | 502 | 503 | 504 | 529);
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("early eof")
+        || lower.contains("connection closed")
+        || lower.contains("overloaded")
+        || lower.contains("rate limit")
+}
+
+async fn cancellable_retry_sleep(
+    delay: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if *cancel_rx.borrow() {
+        return false;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => !*cancel_rx.borrow(),
+        _ = async {
+            while !*cancel_rx.borrow() {
+                if cancel_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_ai_chat_round_async<F, U>(
     cfg: &AiChatConfig,
     message_values: &[serde_json::Value],
-    include_tools: bool,
+    opts: &AiRoundPayloadOpts,
+    prompt_tokens_hint: u64,
     upstream_rules: Option<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
     cancel_rx: watch::Receiver<bool>,
     on_delta: &mut F,
@@ -1165,16 +1332,32 @@ where
         "messages": message_values,
         "stream": true,
     });
-    if include_tools {
+    if opts.include_stream_usage {
+        payload["stream_options"] = serde_json::json!({ "include_usage": true });
+    }
+    if opts.include_tools {
         payload["tools"] = ai_tools::tool_definitions_json();
         payload["tool_choice"] = serde_json::json!("auto");
     }
-    if cfg.max_tokens > 0 {
-        payload["max_tokens"] = serde_json::json!(cfg.max_tokens);
+    let eff_max_tokens =
+        compute_effective_max_tokens(cfg, prompt_tokens_hint, opts.max_tokens_override);
+    if eff_max_tokens > 0 {
+        let key = if opts.use_max_completion_tokens {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        payload[key] = serde_json::json!(eff_max_tokens);
     }
-    let effort = cfg.reasoning_effort.trim();
-    if !effort.is_empty() {
-        payload["reasoning_effort"] = serde_json::json!(effort);
+    if opts.send_reasoning_effort {
+        let effort = opts
+            .reasoning_effort_override
+            .as_deref()
+            .unwrap_or(cfg.reasoning_effort.as_str())
+            .trim();
+        if !effort.is_empty() && effort != "none" {
+            payload["reasoning_effort"] = serde_json::json!(effort);
+        }
     }
     let body = serde_json::to_string(&payload)
         .map_err(|err| (false, None, format!("序列化 AI 请求失败: {err}")))?;
@@ -1198,6 +1381,7 @@ where
     let mut stream_err: Option<String> = None;
     let mut non_sse_overflow = false;
     let mut round_content = String::new();
+    let mut round_reasoning = String::new();
     let mut tool_acc: BTreeMap<usize, AiToolCallRequest> = BTreeMap::new();
     let mut finish_reason: Option<String> = None;
 
@@ -1221,7 +1405,7 @@ where
         &target,
         raw.as_bytes(),
         SendOptions {
-            timeout: Duration::from_secs(90),
+            timeout: Duration::from_secs(AI_CHAT_STREAM_TIMEOUT_SECS),
             strict_tls: true,
             upstream_rules,
         },
@@ -1249,6 +1433,7 @@ where
                             if !frame.content.is_empty() || !frame.reasoning.is_empty() {
                                 saw_any_delta = true;
                                 round_content.push_str(&frame.content);
+                                round_reasoning.push_str(&frame.reasoning);
                                 on_delta(frame.content, frame.reasoning);
                             }
                         }
@@ -1327,6 +1512,7 @@ where
                     if !frame.content.is_empty() || !frame.reasoning.is_empty() {
                         saw_any_delta = true;
                         round_content.push_str(&frame.content);
+                        round_reasoning.push_str(&frame.reasoning);
                         on_delta(frame.content, frame.reasoning);
                     }
                 }
@@ -1340,6 +1526,7 @@ where
         }
         return Ok(AiSingleRoundOutcome {
             content: round_content,
+            reasoning: round_reasoning,
             tool_calls,
             finish_reason,
         });
@@ -1371,6 +1558,7 @@ where
                     if !frame.content.is_empty() || !frame.reasoning.is_empty() {
                         any = true;
                         round_content.push_str(&frame.content);
+                        round_reasoning.push_str(&frame.reasoning);
                         on_delta(frame.content, frame.reasoning);
                     }
                 }
@@ -1382,6 +1570,7 @@ where
         if any || !tool_calls.is_empty() {
             return Ok(AiSingleRoundOutcome {
                 content: round_content,
+                reasoning: round_reasoning,
                 tool_calls,
                 finish_reason,
             });
@@ -1393,10 +1582,11 @@ where
         on_usage(total);
     }
     if !content.is_empty() || !reasoning.is_empty() {
-        on_delta(content.clone(), reasoning);
+        on_delta(content.clone(), reasoning.clone());
     }
     Ok(AiSingleRoundOutcome {
         content,
+        reasoning,
         tool_calls,
         finish_reason: non_sse_finish.or(finish_reason),
     })
@@ -1424,7 +1614,7 @@ where
 {
     let mut wire_messages: Vec<serde_json::Value> =
         messages.iter().map(AiWireMessage::to_json).collect();
-    let mut tools_enabled = workspace_ctx.is_some();
+    let mut payload_opts = AiRoundPayloadOpts::for_agent_loop(workspace_ctx.is_some());
     let mut emitted_content_before = false;
     let max_rounds = cfg.max_tool_rounds.clamp(1, 200);
     let mut last_reported_tokens: Option<u64> = None;
@@ -1433,55 +1623,202 @@ where
         if *cancel_rx.borrow() {
             return Err((true, String::new()));
         }
-        let mut need_separator = emitted_content_before;
-        let mut wrapped_delta = |content: String, reasoning: String| {
-            let out_content = if !content.is_empty() && need_separator {
-                need_separator = false;
-                format!("\n\n{content}")
-            } else {
-                content
+        let prompt_tokens_hint = last_reported_tokens
+            .unwrap_or_else(|| estimate_json_values_tokens(&wire_messages));
+        // Per-round overrides reset cleanly each round while preserving provider compat flags
+        // (`use_max_completion_tokens`, `include_stream_usage`, `send_reasoning_effort`, `include_tools`).
+        payload_opts.reasoning_effort_override = None;
+        let mut round_opts = payload_opts.clone();
+        let mut transient_retries = 0usize;
+        let mut compat_negotiations = 0usize;
+        let mut cancel_watch = cancel_rx.clone();
+
+        let outcome = loop {
+            let mut need_separator = emitted_content_before;
+            let mut emitted_content_this_attempt = false;
+            let mut wrapped_delta = |content: String, reasoning: String| {
+                let out_content = if !content.is_empty() && need_separator {
+                    need_separator = false;
+                    format!("\n\n{content}")
+                } else {
+                    content
+                };
+                if !out_content.is_empty() {
+                    emitted_content_this_attempt = true;
+                    emitted_content_before = true;
+                }
+                on_delta(out_content, reasoning);
             };
-            if !out_content.is_empty() {
-                emitted_content_before = true;
-            }
-            on_delta(out_content, reasoning);
-        };
-        let mut wrapped_usage = |tokens: u64| {
-            last_reported_tokens = Some(tokens);
-            on_usage(tokens);
-        };
+            let mut wrapped_usage = |tokens: u64| {
+                last_reported_tokens = Some(tokens);
+                on_usage(tokens);
+            };
 
-        let round_res = send_ai_chat_round_async(
-            cfg,
-            &wire_messages,
-            tools_enabled,
-            upstream_rules.clone(),
-            cancel_rx.clone(),
-            &mut wrapped_delta,
-            &mut wrapped_usage,
-        )
-        .await;
+            let round_res = send_ai_chat_round_async(
+                cfg,
+                &wire_messages,
+                &round_opts,
+                prompt_tokens_hint,
+                upstream_rules.clone(),
+                cancel_rx.clone(),
+                &mut wrapped_delta,
+                &mut wrapped_usage,
+            )
+            .await;
 
-        let outcome = match round_res {
-            Ok(o) => o,
-            Err((true, _, _)) => return Err((true, String::new())),
-            Err((false, Some(status), msg))
-                if round == 0 && tools_enabled && looks_like_tools_unsupported_400(status, &msg) =>
-            {
-                tools_enabled = false;
-                send_ai_chat_round_async(
-                    cfg,
-                    &wire_messages,
-                    false,
-                    upstream_rules.clone(),
-                    cancel_rx.clone(),
-                    &mut wrapped_delta,
-                    &mut wrapped_usage,
-                )
-                .await
-                .map_err(|(c, _, e)| (c, e))?
+            match round_res {
+                Ok(o) => {
+                    // Pi-style recovery: if the model spent the entire output budget on reasoning
+                    // and emitted neither content nor tool calls, bump output budget + step down
+                    // reasoning effort one notch and retry automatically.
+                    if o.content.trim().is_empty()
+                        && o.tool_calls.is_empty()
+                        && transient_retries < MAX_AI_ROUND_RETRIES
+                    {
+                        transient_retries += 1;
+                        let cur_max = compute_effective_max_tokens(
+                            cfg,
+                            prompt_tokens_hint,
+                            round_opts.max_tokens_override,
+                        );
+                        round_opts.max_tokens_override =
+                            Some(cur_max.saturating_mul(2).clamp(32_768, 65_536));
+                        let cur_eff = round_opts
+                            .reasoning_effort_override
+                            .as_deref()
+                            .unwrap_or(cfg.reasoning_effort.as_str());
+                        if let Some(lower) = step_down_reasoning_effort(cur_eff) {
+                            round_opts.reasoning_effort_override = Some(lower.to_owned());
+                        }
+                        if !cancellable_retry_sleep(
+                            Duration::from_millis(500 * (1u64 << (transient_retries - 1))),
+                            &mut cancel_watch,
+                        )
+                        .await
+                        {
+                            return Err((true, String::new()));
+                        }
+                        continue;
+                    }
+                    break o;
+                }
+                Err((true, _, _)) => return Err((true, String::new())),
+                Err((false, Some(status), msg)) if compat_negotiations < 4 => {
+                    // Pi-style automatic provider compatibility negotiation on HTTP 400.
+                    let mut adapted = false;
+                    if !round_opts.use_max_completion_tokens
+                        && looks_like_max_completion_tokens_required_400(status, &msg)
+                    {
+                        round_opts.use_max_completion_tokens = true;
+                        payload_opts.use_max_completion_tokens = true;
+                        adapted = true;
+                    } else if round_opts.include_stream_usage
+                        && looks_like_stream_options_unsupported_400(status, &msg)
+                    {
+                        round_opts.include_stream_usage = false;
+                        payload_opts.include_stream_usage = false;
+                        adapted = true;
+                    } else if round_opts.send_reasoning_effort
+                        && looks_like_reasoning_effort_unsupported_400(status, &msg)
+                    {
+                        round_opts.send_reasoning_effort = false;
+                        payload_opts.send_reasoning_effort = false;
+                        adapted = true;
+                    } else if round == 0
+                        && round_opts.include_tools
+                        && looks_like_tools_unsupported_400(status, &msg)
+                    {
+                        round_opts.include_tools = false;
+                        payload_opts.include_tools = false;
+                        adapted = true;
+                    } else if looks_like_max_tokens_too_large_400(status, &msg) {
+                        let cur = compute_effective_max_tokens(
+                            cfg,
+                            prompt_tokens_hint,
+                            round_opts.max_tokens_override,
+                        );
+                        if cur > 4_096 {
+                            let halved = (cur / 2).max(4_096);
+                            round_opts.max_tokens_override = Some(halved);
+                            payload_opts.max_tokens_override = Some(halved);
+                            adapted = true;
+                        }
+                    }
+                    if adapted {
+                        compat_negotiations += 1;
+                        continue;
+                    }
+                    // Transient HTTP 429/5xx or empty-reasoning gateway error -> retry with backoff.
+                    if !emitted_content_this_attempt
+                        && transient_retries < MAX_AI_ROUND_RETRIES
+                        && (looks_like_empty_reasoning_exhaustion(&msg)
+                            || looks_like_transient_retryable_error(Some(status), &msg))
+                    {
+                        transient_retries += 1;
+                        if looks_like_empty_reasoning_exhaustion(&msg) {
+                            let cur_max = compute_effective_max_tokens(
+                                cfg,
+                                prompt_tokens_hint,
+                                round_opts.max_tokens_override,
+                            );
+                            round_opts.max_tokens_override =
+                                Some(cur_max.saturating_mul(2).clamp(32_768, 65_536));
+                            let cur_eff = round_opts
+                                .reasoning_effort_override
+                                .as_deref()
+                                .unwrap_or(cfg.reasoning_effort.as_str());
+                            if let Some(lower) = step_down_reasoning_effort(cur_eff) {
+                                round_opts.reasoning_effort_override = Some(lower.to_owned());
+                            }
+                        }
+                        if !cancellable_retry_sleep(
+                            Duration::from_secs(1u64 << (transient_retries - 1)),
+                            &mut cancel_watch,
+                        )
+                        .await
+                        {
+                            return Err((true, String::new()));
+                        }
+                        continue;
+                    }
+                    return Err((false, msg));
+                }
+                Err((false, status, msg)) => {
+                    if !emitted_content_this_attempt
+                        && transient_retries < MAX_AI_ROUND_RETRIES
+                        && (looks_like_empty_reasoning_exhaustion(&msg)
+                            || looks_like_transient_retryable_error(status, &msg))
+                    {
+                        transient_retries += 1;
+                        if looks_like_empty_reasoning_exhaustion(&msg) {
+                            let cur_max = compute_effective_max_tokens(
+                                cfg,
+                                prompt_tokens_hint,
+                                round_opts.max_tokens_override,
+                            );
+                            round_opts.max_tokens_override =
+                                Some(cur_max.saturating_mul(2).clamp(32_768, 65_536));
+                            let cur_eff = round_opts
+                                .reasoning_effort_override
+                                .as_deref()
+                                .unwrap_or(cfg.reasoning_effort.as_str());
+                            if let Some(lower) = step_down_reasoning_effort(cur_eff) {
+                                round_opts.reasoning_effort_override = Some(lower.to_owned());
+                            }
+                        }
+                        if !cancellable_retry_sleep(
+                            Duration::from_secs(1u64 << (transient_retries - 1)),
+                            &mut cancel_watch,
+                        )
+                        .await
+                        {
+                            return Err((true, String::new()));
+                        }
+                        continue;
+                    }
+                    return Err((false, msg));
+                }
             }
-            Err((false, _, msg)) => return Err((false, msg)),
         };
 
         if outcome.tool_calls.is_empty() {
@@ -1500,7 +1837,8 @@ where
         };
 
         let pre_round_wire_len = wire_messages.len();
-        // Append assistant tool-call turn to conversation history for the next round.
+        // Append assistant tool-call turn to conversation history for the next round,
+        // preserving `reasoning_content` for DeepSeek / thinking models (aligned with Pi).
         let tc_json: Vec<serde_json::Value> = outcome
             .tool_calls
             .iter()
@@ -1515,7 +1853,7 @@ where
                 })
             })
             .collect();
-        wire_messages.push(serde_json::json!({
+        let mut assistant_turn = serde_json::json!({
             "role": "assistant",
             "content": if outcome.content.is_empty() {
                 serde_json::Value::Null
@@ -1523,7 +1861,11 @@ where
                 serde_json::Value::String(outcome.content.clone())
             },
             "tool_calls": tc_json,
-        }));
+        });
+        if !outcome.reasoning.is_empty() {
+            assistant_turn["reasoning_content"] = serde_json::Value::String(outcome.reasoning);
+        }
+        wire_messages.push(assistant_turn);
 
         for call in outcome.tool_calls {
             if *cancel_rx.borrow() {
@@ -1634,10 +1976,12 @@ where
                     }
                     let mut noop_delta = |_: String, _: String| {};
                     let mut noop_usage = |_: u64| {};
+                    let compact_opts = AiRoundPayloadOpts::for_compaction();
                     let summary = match send_ai_chat_round_async(
                         &compact_cfg,
                         &compact_prompt,
-                        false,
+                        &compact_opts,
+                        0,
                         upstream_rules.clone(),
                         cancel_rx.clone(),
                         &mut noop_delta,
@@ -3092,10 +3436,12 @@ impl BackendBridge {
                 .collect();
             let mut noop_delta = |_: String, _: String| {};
             let mut noop_usage = |_: u64| {};
+            let compact_opts = AiRoundPayloadOpts::for_compaction();
             let res = send_ai_chat_round_async(
                 &compact_cfg,
                 &wire_values,
-                false,
+                &compact_opts,
+                0,
                 upstream_rules,
                 cancel_rx,
                 &mut noop_delta,
@@ -5151,5 +5497,219 @@ mod tests {
         let summary = build_local_wire_summary(&wire);
         assert!(summary.contains("请看看这张截图"));
         assert!(summary.contains("[附 1 张图片]"));
+    }
+
+    #[test]
+    fn pi_aligned_max_tokens_and_reasoning_step_down_and_400_detectors() {
+        let mut cfg = AiChatConfig {
+            base_url: "http://127.0.0.1:8000/v1".to_owned(),
+            api_key: String::new(),
+            model: "deepseek-v4.1-flash".to_owned(),
+            max_tokens: 0,
+            reasoning_effort: "high".to_owned(),
+            max_tool_rounds: 40,
+            auto_compact_percent: 80,
+            context_limit_tokens: None,
+        };
+        // Auto mode (0) defaults to 32,768 instead of omitting and hitting a gateway 4096 cap.
+        assert_eq!(
+            compute_effective_max_tokens(&cfg, 2_000, None),
+            DEFAULT_AI_AUTO_MAX_TOKENS
+        );
+        // Clamps safely to remaining context window when prompt approaches limit.
+        cfg.context_limit_tokens = Some(128_000);
+        assert_eq!(compute_effective_max_tokens(&cfg, 120_000, None), 6_976);
+        // Preserves explicit user/models.dev max_tokens when it fits.
+        cfg.max_tokens = 16_384;
+        assert_eq!(compute_effective_max_tokens(&cfg, 10_000, None), 16_384);
+
+        assert_eq!(step_down_reasoning_effort("xhigh"), Some("high"));
+        assert_eq!(step_down_reasoning_effort("high"), Some("medium"));
+        assert_eq!(step_down_reasoning_effort("medium"), Some("low"));
+        assert_eq!(step_down_reasoning_effort("low"), Some("minimal"));
+        assert_eq!(step_down_reasoning_effort("minimal"), None);
+
+        assert!(looks_like_max_completion_tokens_required_400(
+            400,
+            "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."
+        ));
+        assert!(looks_like_stream_options_unsupported_400(
+            400,
+            "Unknown field: stream_options.include_usage"
+        ));
+        assert!(looks_like_reasoning_effort_unsupported_400(
+            400,
+            "Invalid parameter: reasoning_effort"
+        ));
+        assert!(looks_like_empty_reasoning_exhaustion(
+            "Command Code: an empty reply (the model answered nothing; try again) — cut at its length, the whole output spent on reasoning"
+        ));
+        assert!(looks_like_transient_retryable_error(Some(429), "rate limit"));
+        assert!(looks_like_transient_retryable_error(Some(503), "unavailable"));
+    }
+
+    #[test]
+    fn pi_aligned_agent_loop_negotiates_max_completion_tokens_recovers_empty_reasoning_and_preserves_reasoning_content() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ai");
+        let port = listener.local_addr().expect("addr").port();
+        let captured_bodies: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_ref = Arc::clone(&captured_bodies);
+
+        let srv = std::thread::spawn(move || {
+            for step in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end
+                        && buf.len() >= he + content_len
+                    {
+                        break;
+                    }
+                }
+                let body_bytes = header_end
+                    .map(|he| &buf[he..(he + content_len).min(buf.len())])
+                    .unwrap_or(&[]);
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(body_bytes).expect("valid request json");
+                cap_ref.lock().expect("lock").push(parsed);
+
+                let resp = match step {
+                    // 1) Require `max_completion_tokens`
+                    0 => concat!(
+                        "HTTP/1.1 400 Bad Request\r\n",
+                        "Content-Type: application/json\r\n",
+                        "Connection: close\r\n\r\n",
+                        "{\"error\":{\"message\":\"Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead.\"}}"
+                    ),
+                    // 2) Simulate gateway empty-reply spent on reasoning -> triggers step-down + retry
+                    1 => concat!(
+                        "HTTP/1.1 502 Bad Gateway\r\n",
+                        "Content-Type: application/json\r\n",
+                        "Connection: close\r\n\r\n",
+                        "{\"error\":{\"message\":\"Command Code: an empty reply — cut at its length, the whole output spent on reasoning\"}}"
+                    ),
+                    // 3) Return reasoning + tool call `list_files`
+                    2 => concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/event-stream\r\n",
+                        "Connection: close\r\n\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think step 1\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                    // 4) Final assistant answer
+                    _ => concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: text/event-stream\r\n",
+                        "Connection: close\r\n\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ALL_GOOD\"},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":1234}}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let ws_dir = tempfile::tempdir().expect("ws");
+        std::fs::write(ws_dir.path().join("demo.txt"), "hi").expect("demo");
+        let cfg = AiChatConfig {
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key: "sk-test".to_owned(),
+            model: "deepseek-v4.1-flash".to_owned(),
+            max_tokens: 0,
+            reasoning_effort: "high".to_owned(),
+            max_tool_rounds: 8,
+            auto_compact_percent: 80,
+            context_limit_tokens: Some(128_000),
+        };
+        let ws_ctx = ai_tools::AiWorkspaceContext {
+            workspace_root: ws_dir.path().to_path_buf(),
+            global_root: None,
+            active_tab_summary: String::new(),
+            plugin_manager: None,
+            plugin_render_errors: HashMap::new(),
+            global_write_approver: None,
+            allow_workspace_writes: true,
+        };
+        let messages = vec![AiWireMessage {
+            role: "user".to_owned(),
+            text: "列出文件".to_owned(),
+            images: Vec::new(),
+        }];
+        let (_tx, cancel_rx) = watch::channel(false);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let mut final_content = String::new();
+        let mut last_usage = 0u64;
+        let out = rt
+            .block_on(send_ai_chat_agent_loop_async(
+                &cfg,
+                &messages,
+                Some(ws_ctx),
+                None,
+                cancel_rx,
+                |c, _| final_content.push_str(&c),
+                |u| last_usage = u,
+                |_, _, _, _, _, _| {},
+                |_| {},
+                |_| {},
+            ))
+            .expect("agent loop must recover and succeed");
+        let _ = srv.join();
+
+        assert_eq!(final_content.trim(), "ALL_GOOD");
+        assert_eq!(last_usage, 1234);
+        assert_eq!(out.rounds_used, 2);
+
+        let bodies = captured_bodies.lock().expect("lock");
+        assert_eq!(bodies.len(), 4);
+        // Attempt 0: sent default auto max_tokens (32768), stream_options.include_usage, high effort
+        assert_eq!(bodies[0]["max_tokens"], 32_768);
+        assert_eq!(bodies[0]["stream_options"]["include_usage"], true);
+        assert_eq!(bodies[0]["reasoning_effort"], "high");
+        // Attempt 1: switched to max_completion_tokens after 400
+        assert!(bodies[1].get("max_tokens").is_none());
+        assert_eq!(bodies[1]["max_completion_tokens"], 32_768);
+        // Attempt 2: after "spent on reasoning", stepped reasoning_effort down to "medium" & boosted budget!
+        assert_eq!(bodies[2]["reasoning_effort"], "medium");
+        assert_eq!(bodies[2]["max_completion_tokens"], 65_536);
+        // Round 2 (Attempt 3): preserved `reasoning_content: "think step 1"` on intermediate assistant tool-call turn!
+        let msgs = bodies[3]["messages"].as_array().expect("messages array");
+        let assistant_tool_msg = msgs
+            .iter()
+            .find(|m| m["role"] == "assistant" && m.get("tool_calls").is_some())
+            .expect("assistant tool call message");
+        assert_eq!(assistant_tool_msg["reasoning_content"], "think step 1");
     }
 }
