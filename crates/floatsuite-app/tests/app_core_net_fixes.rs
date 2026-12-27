@@ -121,6 +121,7 @@ fn ai_tools_blocks_dangling_and_internal_symlink_escapes() {
         active_tab_summary: String::new(),
         plugin_manager: None,
         plugin_render_errors: HashMap::new(),
+        global_write_approver: None,
     };
 
     // 1) Dangling file symlink outside workspace must be blocked for write/edit/read.

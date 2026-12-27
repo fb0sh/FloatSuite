@@ -1262,3 +1262,74 @@ items = ["disabled"]
         12
     );
 }
+
+#[test]
+fn ai_global_plugin_write_approval_modal_handles_deny_allow_once_and_allow_session() {
+    use floatsuite_app::ai_tools::{AiWriteApprovalDecision, AiWriteApprovalRequest};
+    use floatsuite_app::state::PendingAiWriteApproval;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(&root).expect("mkdir ws");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 860),
+        FloatSuiteApp::new_headless_for_test(Some(root)),
+    );
+    h.frame();
+
+    // 1) Open approval modal -> click "拒绝" -> sends Deny and closes dialog
+    let (tx1, rx1) = crossbeam_channel::bounded(1);
+    h.app.ai.sending = true;
+    h.app.ai.pending_write_approval = Some(PendingAiWriteApproval {
+        request_id: h.app.ai.request_id,
+        request: AiWriteApprovalRequest {
+            tool_name: "edit_file".to_owned(),
+            display_path: "~/.floatsuite/plugins/demo.plugin/index.js".to_owned(),
+            via_workspace_symlink: true,
+            action_summary: "替换 1 处内容（结果 120 B）".to_owned(),
+            preview: "--- 替换前 ---\nold\n+++ 替换后 +++\nnew".to_owned(),
+        },
+        reply_tx: tx1,
+    });
+    h.app.ai.write_approval_dialog_open_pending = true;
+    h.frame();
+
+    assert!(h.find(Role::Button, "拒绝写入全局插件").is_some());
+    assert!(h.find(Role::Button, "仅允许本次写入全局插件").is_some());
+    assert!(h.find(Role::Button, "本会话允许写入全局插件").is_some());
+
+    h.click(Role::Button, "拒绝写入全局插件");
+    h.frame();
+    assert_eq!(rx1.try_recv().ok(), Some(AiWriteApprovalDecision::Deny));
+    assert!(h.app.ai.pending_write_approval.is_none());
+    assert!(!h.app.ai.global_write_approved_for_session);
+
+    // 2) Open approval modal -> click "本会话允许" -> sends AllowSession and enables session-wide approval
+    let (tx2, rx2) = crossbeam_channel::bounded(1);
+    h.app.ai.pending_write_approval = Some(PendingAiWriteApproval {
+        request_id: h.app.ai.request_id,
+        request: AiWriteApprovalRequest {
+            tool_name: "write_file".to_owned(),
+            display_path: "~/.floatsuite/plugins/demo.plugin/index.js".to_owned(),
+            via_workspace_symlink: false,
+            action_summary: "覆写文件（10 行，200 B）".to_owned(),
+            preview: "export const manifest = ...".to_owned(),
+        },
+        reply_tx: tx2,
+    });
+    h.app.ai.write_approval_dialog_open_pending = true;
+    h.frame();
+
+    h.click(Role::Button, "本会话允许写入全局插件");
+    h.frame();
+    assert_eq!(
+        rx2.try_recv().ok(),
+        Some(AiWriteApprovalDecision::AllowSession)
+    );
+    assert!(h.app.ai.global_write_approved_for_session);
+
+    // Starting a new AI session resets session-wide global write approval back to read-only default.
+    h.app.new_ai_session();
+    assert!(!h.app.ai.global_write_approved_for_session);
+}

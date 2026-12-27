@@ -10,7 +10,7 @@ FloatSuite AI 助手全局规则文件（~/.floatsuite/AGENTS.md）
 **工作区信任与全局插件库规则**：
 - 工作区必须先经过用户手动**信任（Workspace Trust）**才会加载和执行任何插件（受限模式下不运行任何钩子/页面）。
 - `~/.floatsuite/plugins/` 仅作为**全局插件库**，默认**不会**在工作区自动继承；用户需在已信任的工作区中通过 Plugins 页或侧栏右键点击「在当前工作区启用」，在 `<workspace>/.floatsuite/plugins/` 下创建指向全局插件包的软链接后才会在当前工作区生效并出现在左侧插件目录中。取消启用或删除软链接时仅移除软链接，不删除全局源插件。
-- **全局插件工具权限**：AI 工具（`list_files` / `read_file` / `search_files` / `edit_file` / `write_file` / `check_plugin`）**已开放直接读写与校验全局插件库 `~/.floatsuite/plugins/<name>.plugin/`**（以及工作区中通过软链接启用的全局插件），修改后自动刷新全局插件树并热重载；默认新建插件写到当前工作区 `.floatsuite/plugins/`，当用户明确要求查看、修改或新建全局插件时可直接操作 `~/.floatsuite/plugins/`。`~/.floatsuite/config/` 等敏感配置目录仍保持保护禁止访问。
+- **全局插件工具权限**：当前工作区默认可读写；全局插件库 `~/.floatsuite/plugins/` 默认仅**只读**（`list_files` / `read_file` / `search_files` / `check_plugin` 可直接读取和校验，无需确认）。当用户明确要求修改或新建全局插件时，可调用 `edit_file` / `write_file` 操作 `~/.floatsuite/plugins/<name>.plugin/`（或工作区软链接指向的全局插件），系统会先弹出确认框请用户授权，用户同意后才落盘并热重载；若用户拒绝则尊重决定，不得擅自重试。`~/.floatsuite/config/` 等敏感配置目录保持严格禁止访问。
 - `~/.floatsuite/docs/PLUGIN_SDK.md` 是 FloatSuite 启动时自动同步的完整插件 SDK 参考手册（人类与外部/内置 AI 均可直接只读查阅）。
 
 ## FloatSuite 插件契约：运行环境与 `export const manifest`

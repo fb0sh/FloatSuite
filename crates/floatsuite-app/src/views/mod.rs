@@ -544,6 +544,7 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     });
 
     show_workspace_trust_modal(app, ui);
+    show_ai_write_approval_modal(app, ui);
 
     let webview_obscured = app.preview_webview_obscured
         || app.quick_open.open
@@ -551,6 +552,8 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         || app.notices.panel_open
         || app.trust_prompt_pending
         || ui.is_dialog_open("workspace_trust_modal")
+        || app.ai.pending_write_approval.is_some()
+        || ui.is_dialog_open("ai_global_write_approval_modal")
         || app.rename_tab_id.is_some()
         || app.sidebar_modal.is_some()
         || !app.pending_delete_paths.is_empty()
@@ -927,6 +930,129 @@ fn show_workspace_trust_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.trust_current_workspace();
     } else if stay_restricted {
         ui.close_dialog("workspace_trust_modal");
+    }
+}
+
+fn show_ai_write_approval_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    use crate::ai_tools::AiWriteApprovalDecision;
+
+    if app.ai.pending_write_approval.is_none() {
+        app.ai.write_approval_dialog_open_pending = false;
+        if ui.is_dialog_open("ai_global_write_approval_modal") {
+            ui.close_dialog("ai_global_write_approval_modal");
+        }
+        return;
+    }
+
+    if app.ai.write_approval_dialog_open_pending {
+        app.ai.write_approval_dialog_open_pending = false;
+        ui.open_dialog("ai_global_write_approval_modal");
+    }
+
+    let req = app
+        .ai
+        .pending_write_approval
+        .as_ref()
+        .expect("checked pending_write_approval")
+        .request
+        .clone();
+    let t = ui.theme();
+    let mut chosen: Option<AiWriteApprovalDecision> = None;
+
+    ui.dialog("ai_global_write_approval_modal")
+        .title("确认修改全局插件？")
+        .children(|ui| {
+            ui.column().w(480).gap(12).children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .p(10)
+                    .gap(8)
+                    .rounded(7)
+                    .bg(t.surface)
+                    .border(1.0, t.border)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Shield)
+                            .size(18)
+                            .text_color(t.warning);
+                        ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+                            ui.text(format_args!(
+                                "AI 请求执行 {} · {}",
+                                req.tool_name, req.action_summary
+                            ))
+                            .text_sm();
+                            ui.text(format_args!("{}", req.display_path))
+                                .text_size(11.0)
+                                .mono()
+                                .muted()
+                                .truncate();
+                            if req.via_workspace_symlink {
+                                ui.text("该路径通过工作区软链接指向全局插件库 ~/.floatsuite/plugins/")
+                                    .text_size(11.0)
+                                    .text_color(t.warning);
+                            }
+                        });
+                    });
+
+                ui.text("默认仅当前工作区允许 AI 直接读写，全局插件库默认只读。修改全局插件会影响所有启用它的工作区。")
+                    .text_size(12.0)
+                    .muted();
+
+                if !req.preview.trim().is_empty() {
+                    ui.scroll()
+                        .w_fill()
+                        .h(140)
+                        .p(8)
+                        .rounded(7)
+                        .bg(t.surface)
+                        .border(1.0, t.border)
+                        .children(|ui| {
+                            ui.text(format_args!("{}", req.preview))
+                                .text_size(11.0)
+                                .mono()
+                                .muted();
+                        });
+                }
+
+                ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                    if ui
+                        .button("拒绝")
+                        .small()
+                        .outline()
+                        .aria_label("拒绝写入全局插件")
+                        .clicked()
+                    {
+                        chosen = Some(AiWriteApprovalDecision::Deny);
+                    }
+                    if ui
+                        .button("仅允许本次")
+                        .small()
+                        .outline()
+                        .aria_label("仅允许本次写入全局插件")
+                        .clicked()
+                    {
+                        chosen = Some(AiWriteApprovalDecision::AllowOnce);
+                    }
+                    if ui
+                        .button("本会话允许")
+                        .icon(IconName::Shield)
+                        .small()
+                        .primary()
+                        .aria_label("本会话允许写入全局插件")
+                        .clicked()
+                    {
+                        chosen = Some(AiWriteApprovalDecision::AllowSession);
+                    }
+                });
+            });
+        });
+
+    if let Some(decision) = chosen {
+        ui.close_dialog("ai_global_write_approval_modal");
+        app.resolve_ai_write_approval(decision);
+    } else if !ui.is_dialog_open("ai_global_write_approval_modal") {
+        // User dismissed the dialog via Esc or backdrop click -> treat as Deny so worker unblocks.
+        app.resolve_ai_write_approval(AiWriteApprovalDecision::Deny);
     }
 }
 

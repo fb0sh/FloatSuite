@@ -14,16 +14,44 @@ use floatsuite_plugin::{
     is_plugin_bundle_dir, resolve_plugin_bundle_entry,
 };
 
+/// User decision returned by the global-plugin write confirmation dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiWriteApprovalDecision {
+    /// Approve this single global-plugin write operation.
+    AllowOnce,
+    /// Approve all global-plugin write operations for the rest of the active chat session.
+    AllowSession,
+    /// Reject writing to global `~/.floatsuite/plugins/`.
+    Deny,
+}
+
+/// Request metadata shown in the user confirmation modal before writing to `~/.floatsuite/plugins/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiWriteApprovalRequest {
+    pub tool_name: String,
+    pub display_path: String,
+    pub via_workspace_symlink: bool,
+    pub action_summary: String,
+    pub preview: String,
+}
+
+/// Blocking callback invoked on the tool worker thread when AI tries to mutate `~/.floatsuite/plugins/`.
+pub type AiWriteApprover =
+    Arc<dyn Fn(AiWriteApprovalRequest) -> AiWriteApprovalDecision + Send + Sync>;
+
 /// Workspace context snapshot passed into an AI agent turn.
 #[derive(Clone, Default)]
 pub struct AiWorkspaceContext {
     pub workspace_root: PathBuf,
-    /// Optional global `~/.floatsuite` root so `read_file` can read `~/.floatsuite/docs/*` read-only.
+    /// Optional global `~/.floatsuite` root so read-only tools can inspect `~/.floatsuite/docs/*`
+    /// and `~/.floatsuite/plugins/*`, while writes to `~/.floatsuite/plugins/*` require approval.
     pub global_root: Option<PathBuf>,
     pub active_tab_summary: String,
     pub plugin_manager: Option<Arc<PluginManager>>,
     /// Latest `render(ctx)` error per plugin ID observed on open plugin pages.
     pub plugin_render_errors: HashMap<String, String>,
+    /// Confirmation gate for writes targeting `~/.floatsuite/plugins/` (default `None` = deny).
+    pub global_write_approver: Option<AiWriteApprover>,
 }
 
 impl fmt::Debug for AiWorkspaceContext {
@@ -34,6 +62,7 @@ impl fmt::Debug for AiWorkspaceContext {
             .field("active_tab_summary", &self.active_tab_summary)
             .field("has_plugin_manager", &self.plugin_manager.is_some())
             .field("plugin_render_errors", &self.plugin_render_errors)
+            .field("has_global_write_approver", &self.global_write_approver.is_some())
             .finish()
     }
 }
@@ -147,13 +176,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "edit_file",
-                "description": "对工作区文件或全局插件 `~/.floatsuite/plugins/<name>.plugin/...` 执行精确查找替换（修改插件文件后会自动热重载生效）。target 必须与现有文本完全一致。",
+                "description": "对工作区文件执行精确查找替换（工作区默认可读写，修改插件后自动热重载）；也可对全局插件 `~/.floatsuite/plugins/<name>.plugin/...`（含工作区软链接指向的全局插件）发起修改，但全局目录默认只读，写入前会弹窗请求用户确认。target 必须与现有文本完全一致。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的文件路径，或全局插件路径 `~/.floatsuite/plugins/<name>.plugin/...`"
+                            "description": "相对工作区根目录的文件路径，或全局插件路径 `~/.floatsuite/plugins/<name>.plugin/...`（修改全局插件会触发用户确认弹窗）"
                         },
                         "target": {
                             "type": "string",
@@ -177,13 +206,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "在当前工作区或全局插件库 `~/.floatsuite/plugins/` 新建/覆写文本文件（插件必须使用目录包入口 `<plugins>/<name>.plugin/index.js` 及包内资源，禁止单文件插件），会自动创建父目录并在修改插件时触发热重载。默认新建到工作区 `.floatsuite/plugins/`，当用户明确要求写入/修改全局插件时可直接写入 `~/.floatsuite/plugins/<name>.plugin/...`。",
+                "description": "在当前工作区新建或覆写文本文件（默认新建插件到工作区 `.floatsuite/plugins/<name>.plugin/index.js`，工作区默认可读写）；当用户明确要求写入/修改全局插件时，可传入 `~/.floatsuite/plugins/<name>.plugin/...`，全局目录默认只读，写入前会自动弹窗请求用户确认。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的文件路径，或全局插件路径 `~/.floatsuite/plugins/<name>.plugin/...`"
+                            "description": "相对工作区根目录的文件路径，或全局插件路径 `~/.floatsuite/plugins/<name>.plugin/...`（写入全局插件会触发用户确认弹窗）"
                         },
                         "content": {
                             "type": "string",
@@ -383,12 +412,14 @@ pub fn execute_tool(
         "edit_file" => tool_edit_file(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
+            ctx.global_write_approver.as_ref(),
             &args,
             summary,
         ),
         "write_file" => tool_write_file(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
+            ctx.global_write_approver.as_ref(),
             &args,
             summary,
         ),
@@ -444,7 +475,7 @@ fn resolve_workspace_path(
     raw_rel: &str,
     allow_empty: bool,
     for_write: bool,
-) -> Result<(PathBuf, PathBuf), String> {
+) -> Result<(PathBuf, PathBuf, bool), String> {
     let trimmed = raw_rel.trim();
     if trimmed.contains('\0') {
         return Err("path cannot contain NUL bytes".to_owned());
@@ -571,7 +602,7 @@ fn resolve_workspace_path(
         }
     }
 
-    Ok((resolved, clean_rel))
+    Ok((resolved, clean_rel, in_global_plugins))
 }
 
 /// Resolves `~/.floatsuite/plugins` and `~/.floatsuite/plugins/<sub...>` strictly jailed inside
@@ -602,7 +633,7 @@ fn resolve_global_plugins_path(
     }
     Some(
         resolve_workspace_path(&plugins_root, None, sub, allow_empty, for_write).map(
-            |(full, clean_sub)| {
+            |(full, clean_sub, _)| {
                 let display = if clean_sub.as_os_str().is_empty() {
                     PathBuf::from("~/.floatsuite/plugins")
                 } else {
@@ -629,7 +660,9 @@ fn tool_list_files(
 
     let resolved = global_root
         .and_then(|gr| resolve_global_plugins_path(gr, rel, true, false))
-        .unwrap_or_else(|| resolve_workspace_path(root, global_root, rel, true, false));
+        .unwrap_or_else(|| {
+            resolve_workspace_path(root, global_root, rel, true, false).map(|(p, c, _)| (p, c))
+        });
     let (target, clean_rel) = match resolved {
         Ok(v) => v,
         Err(err) => {
@@ -778,14 +811,15 @@ fn resolve_global_docs_read_path(
     if trimmed == "~/.floatsuite/AGENTS.md" {
         return Some(
             resolve_workspace_path(global_root, None, "AGENTS.md", false, false)
-                .map(|(full, _)| (full, PathBuf::from("~/.floatsuite/AGENTS.md"))),
+                .map(|(full, _, _)| (full, PathBuf::from("~/.floatsuite/AGENTS.md"))),
         );
     }
     let sub = trimmed.strip_prefix("~/.floatsuite/docs/")?;
     let docs_root = global_root.join("docs");
     Some(
-        resolve_workspace_path(&docs_root, None, sub, false, false)
-            .map(|(full, clean_sub)| (full, PathBuf::from("~/.floatsuite/docs").join(clean_sub))),
+        resolve_workspace_path(&docs_root, None, sub, false, false).map(|(full, clean_sub, _)| {
+            (full, PathBuf::from("~/.floatsuite/docs").join(clean_sub))
+        }),
     )
 }
 
@@ -801,7 +835,9 @@ fn tool_read_file(
             resolve_global_plugins_path(gr, rel, false, false)
                 .or_else(|| resolve_global_docs_read_path(gr, rel))
         })
-        .unwrap_or_else(|| resolve_workspace_path(root, global_root, rel, false, false));
+        .unwrap_or_else(|| {
+            resolve_workspace_path(root, global_root, rel, false, false).map(|(p, c, _)| (p, c))
+        });
     let (target, clean_rel) = match resolved {
         Ok(v) => v,
         Err(err) => {
@@ -945,7 +981,9 @@ fn tool_search_files(
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let resolved = global_root
         .and_then(|gr| resolve_global_plugins_path(gr, rel, true, false))
-        .unwrap_or_else(|| resolve_workspace_path(root, global_root, rel, true, false));
+        .unwrap_or_else(|| {
+            resolve_workspace_path(root, global_root, rel, true, false).map(|(p, c, _)| (p, c))
+        });
     let (target, clean_rel) = match resolved {
         Ok(v) => v,
         Err(err) => {
@@ -1093,9 +1131,48 @@ fn search_one_file(path: &Path, rel: &Path, needle: &str, hits: &mut Vec<String>
     }
 }
 
+fn format_approval_snippet(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for (idx, line) in text.lines().enumerate() {
+        if idx >= max_lines || count >= max_chars {
+            out.push_str("\n…");
+            break;
+        }
+        if idx > 0 {
+            out.push('\n');
+        }
+        let budget = max_chars.saturating_sub(count);
+        let chunk: String = line.chars().take(budget).collect();
+        count += chunk.chars().count();
+        out.push_str(&chunk);
+    }
+    out
+}
+
+fn request_global_write_approval(
+    approver: Option<&AiWriteApprover>,
+    req: AiWriteApprovalRequest,
+) -> Result<(), String> {
+    let Some(approver) = approver else {
+        return Err(format!(
+            "writing to global plugin '{}' is denied: global ~/.floatsuite/plugins/ is read-only by default and requires interactive user confirmation",
+            req.display_path
+        ));
+    };
+    match approver(req.clone()) {
+        AiWriteApprovalDecision::AllowOnce | AiWriteApprovalDecision::AllowSession => Ok(()),
+        AiWriteApprovalDecision::Deny => Err(format!(
+            "user denied writing to global plugin '{}'; global ~/.floatsuite/plugins/ remains read-only unless approved by the user",
+            req.display_path
+        )),
+    }
+}
+
 fn tool_edit_file(
     root: &Path,
     global_root: Option<&Path>,
+    global_write_approver: Option<&AiWriteApprover>,
     args: &serde_json::Value,
     summary: String,
 ) -> AiToolOutcome {
@@ -1117,10 +1194,15 @@ fn tool_edit_file(
         };
     }
 
-    let resolved = global_root
-        .and_then(|gr| resolve_global_plugins_path(gr, rel, false, true))
-        .unwrap_or_else(|| resolve_workspace_path(root, global_root, rel, false, true));
-    let (full_path, clean_rel) = match resolved {
+    let resolved = if let Some(res) =
+        global_root.and_then(|gr| resolve_global_plugins_path(gr, rel, false, true))
+    {
+        res.map(|(p, c)| (p, c, true, false))
+    } else {
+        resolve_workspace_path(root, global_root, rel, false, true)
+            .map(|(p, c, via_sym)| (p, c, via_sym, via_sym))
+    };
+    let (full_path, clean_rel, is_global_target, via_workspace_symlink) = match resolved {
         Ok(v) => v,
         Err(err) => {
             return AiToolOutcome {
@@ -1199,6 +1281,32 @@ fn tool_edit_file(
             mutated_path: None,
         };
     }
+    if is_global_target {
+        let display_path = clean_rel.to_string_lossy().replace('\\', "/");
+        let preview = format!(
+            "--- 替换前 ---\n{}\n+++ 替换后 +++\n{}",
+            format_approval_snippet(target_str, 6, 360),
+            format_approval_snippet(replacement, 6, 360),
+        );
+        if let Err(err) = request_global_write_approval(
+            global_write_approver,
+            AiWriteApprovalRequest {
+                tool_name: "edit_file".to_owned(),
+                display_path,
+                via_workspace_symlink,
+                action_summary: format!("替换 {matches} 处内容（结果 {} B）", updated.len()),
+                preview,
+            },
+        ) {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: "已拒绝写入全局插件".to_owned(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            };
+        }
+    }
     if let Err(e) = fs::write(&full_path, updated.as_bytes()) {
         let err = format!("failed to write edited file: {e}");
         return AiToolOutcome {
@@ -1232,6 +1340,7 @@ fn tool_edit_file(
 fn tool_write_file(
     root: &Path,
     global_root: Option<&Path>,
+    global_write_approver: Option<&AiWriteApprover>,
     args: &serde_json::Value,
     summary: String,
 ) -> AiToolOutcome {
@@ -1256,10 +1365,15 @@ fn tool_write_file(
         };
     }
 
-    let resolved = global_root
-        .and_then(|gr| resolve_global_plugins_path(gr, rel, false, true))
-        .unwrap_or_else(|| resolve_workspace_path(root, global_root, rel, false, true));
-    let (full_path, clean_rel) = match resolved {
+    let resolved = if let Some(res) =
+        global_root.and_then(|gr| resolve_global_plugins_path(gr, rel, false, true))
+    {
+        res.map(|(p, c)| (p, c, true, false))
+    } else {
+        resolve_workspace_path(root, global_root, rel, false, true)
+            .map(|(p, c, via_sym)| (p, c, via_sym, via_sym))
+    };
+    let (full_path, clean_rel, is_global_target, via_workspace_symlink) = match resolved {
         Ok(v) => v,
         Err(err) => {
             return AiToolOutcome {
@@ -1280,6 +1394,29 @@ fn tool_write_file(
             tool_result: format!("Error: {err}"),
             mutated_path: None,
         };
+    }
+    if is_global_target {
+        let display_path = clean_rel.to_string_lossy().replace('\\', "/");
+        let lines = content.lines().count();
+        let verb = if full_path.exists() { "覆写" } else { "新建" };
+        if let Err(err) = request_global_write_approval(
+            global_write_approver,
+            AiWriteApprovalRequest {
+                tool_name: "write_file".to_owned(),
+                display_path,
+                via_workspace_symlink,
+                action_summary: format!("{verb}文件（{lines} 行，{} B）", content.len()),
+                preview: format_approval_snippet(content, 10, 600),
+            },
+        ) {
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: "已拒绝写入全局插件".to_owned(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            };
+        }
     }
     if let Some(parent) = full_path.parent()
         && let Err(e) = fs::create_dir_all(parent)
@@ -1352,6 +1489,7 @@ fn tool_check_plugin(
                 false,
                 false,
             )
+            .map(|(p, c, _)| (p, c))
         });
     let (resolved_path, clean_rel) = match resolved {
         Ok(v) => v,
@@ -1680,6 +1818,7 @@ mod tests {
             active_tab_summary: "active_file: .floatsuite/plugins/demo.plugin".to_owned(),
             plugin_manager: None,
             plugin_render_errors: HashMap::new(),
+            global_write_approver: None,
         };
 
         // 1) list_files & read_file & search_files & get_active_context
@@ -1790,6 +1929,7 @@ export function render() {
                 .to_owned(),
             plugin_manager: Some(pm),
             plugin_render_errors: render_errors,
+            global_write_approver: None,
         };
 
         // 0) Legacy single-file .plugin is explicitly rejected
@@ -1850,6 +1990,7 @@ export function render() {
             active_tab_summary: String::new(),
             plugin_manager: None,
             plugin_render_errors: HashMap::new(),
+            global_write_approver: None,
         };
 
         let doc = execute_tool(
@@ -1887,15 +2028,58 @@ export function render() {
         )
         .expect("open global");
 
-        let ctx = AiWorkspaceContext {
+        let ctx_ro = AiWorkspaceContext {
             workspace_root: ws.path().to_path_buf(),
             global_root: Some(global.root.clone()),
             active_tab_summary: String::new(),
             plugin_manager: None,
             plugin_render_errors: HashMap::new(),
+            global_write_approver: None,
         };
 
-        // 1) write_file directly into `~/.floatsuite/plugins/<name>.plugin/index.js`
+        // 0) Default (no approver) MUST deny writes to `~/.floatsuite/plugins/`!
+        let denied_default = execute_tool(
+            &ctx_ro,
+            "write_file",
+            r#"{
+                "path": "~/.floatsuite/plugins/global-probe.plugin/index.js",
+                "content": "export const manifest = { id: 'global-probe', name: 'Global Probe', version: '1.0.0', scopes: [] };"
+            }"#,
+        );
+        assert!(
+            !denied_default.ok,
+            "global plugin write without approval must be denied by default"
+        );
+        assert!(!global.plugins_dir().join("global-probe.plugin/index.js").exists());
+
+        // Explicit user denial must also leave disk untouched
+        let ctx_deny = AiWorkspaceContext {
+            global_write_approver: Some(Arc::new(|_| AiWriteApprovalDecision::Deny)),
+            ..ctx_ro.clone()
+        };
+        let denied_user = execute_tool(
+            &ctx_deny,
+            "write_file",
+            r#"{
+                "path": "~/.floatsuite/plugins/global-probe.plugin/index.js",
+                "content": "blocked"
+            }"#,
+        );
+        assert!(!denied_user.ok);
+        assert!(!global.plugins_dir().join("global-probe.plugin/index.js").exists());
+
+        // Approved context records every write approval request
+        let seen_requests = Arc::new(std::sync::Mutex::new(Vec::<AiWriteApprovalRequest>::new()));
+        let seen_ref = Arc::clone(&seen_requests);
+        let ctx = AiWorkspaceContext {
+            global_write_approver: Some(Arc::new(move |req| {
+                seen_ref.lock().unwrap().push(req);
+                AiWriteApprovalDecision::AllowOnce
+            })),
+            ..ctx_ro.clone()
+        };
+
+        // 1) Approved write_file into `~/.floatsuite/plugins/<name>.plugin/index.js`
         let written = execute_tool(
             &ctx,
             "write_file",
@@ -1906,27 +2090,29 @@ export function render() {
         );
         assert!(written.ok, "write global plugin failed: {}", written.tool_result);
         assert!(written.mutated_path.is_some());
+        assert_eq!(seen_requests.lock().unwrap().len(), 1);
+        assert!(!seen_requests.lock().unwrap()[0].via_workspace_symlink);
 
-        // 2) list_files, read_file, search_files on `~/.floatsuite/plugins`
-        let listed = execute_tool(&ctx, "list_files", r#"{"path": "~/.floatsuite/plugins"}"#);
+        // 2) Read-only list_files, read_file, search_files, check_plugin work WITHOUT approver!
+        let listed = execute_tool(&ctx_ro, "list_files", r#"{"path": "~/.floatsuite/plugins"}"#);
         assert!(listed.ok, "list global plugins failed: {}", listed.tool_result);
         assert!(listed.tool_result.contains("global-probe.plugin/index.js"));
 
         let read = execute_tool(
-            &ctx,
+            &ctx_ro,
             "read_file",
             r#"{"path": "~/.floatsuite/plugins/global-probe.plugin/index.js"}"#,
         );
         assert!(read.ok && read.tool_result.contains("'v1'"));
 
         let searched = execute_tool(
-            &ctx,
+            &ctx_ro,
             "search_files",
             r#"{"query": "global-probe", "path": "~/.floatsuite/plugins"}"#,
         );
         assert!(searched.ok && searched.tool_result.contains("global-probe.plugin/index.js"));
 
-        // 3) edit_file + check_plugin directly on `~/.floatsuite/plugins/global-probe.plugin`
+        // 3) edit_file requires approval, check_plugin works read-only without approval
         let edited = execute_tool(
             &ctx,
             "edit_file",
@@ -1935,13 +2121,14 @@ export function render() {
         assert!(edited.ok, "edit global plugin failed: {}", edited.tool_result);
 
         let checked = execute_tool(
-            &ctx,
+            &ctx_ro,
             "check_plugin",
             r#"{"path": "~/.floatsuite/plugins/global-probe.plugin"}"#,
         );
         assert!(checked.ok, "check global plugin failed: {}", checked.tool_result);
 
         // 4) Enabled workspace symlink `.floatsuite/plugins/global-probe.plugin -> ~/.floatsuite/plugins/global-probe.plugin`
+        //    is read-only by default and triggers approval with `via_workspace_symlink == true` on edit!
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(
@@ -1949,11 +2136,20 @@ export function render() {
                 ws.path().join(".floatsuite/plugins/global-probe.plugin"),
             )
             .expect("create plugin symlink");
-            let ws_list = execute_tool(&ctx, "list_files", r#"{"path": ".floatsuite/plugins"}"#);
+            let ws_list = execute_tool(&ctx_ro, "list_files", r#"{"path": ".floatsuite/plugins"}"#);
             assert!(
                 ws_list.ok && ws_list.tool_result.contains("global-probe.plugin/index.js"),
                 "workspace list_files should traverse enabled global plugin symlink: {}",
                 ws_list.tool_result
+            );
+            let ws_edit_denied = execute_tool(
+                &ctx_ro,
+                "edit_file",
+                r#"{"path": ".floatsuite/plugins/global-probe.plugin/index.js", "target": "'v2'", "replacement": "'v3'"}"#,
+            );
+            assert!(
+                !ws_edit_denied.ok,
+                "editing global plugin through workspace symlink must require user approval"
             );
             let ws_edit = execute_tool(
                 &ctx,
@@ -1961,8 +2157,16 @@ export function render() {
                 r#"{"path": ".floatsuite/plugins/global-probe.plugin/index.js", "target": "'v2'", "replacement": "'v3'"}"#,
             );
             assert!(ws_edit.ok, "editing via workspace plugin symlink failed: {}", ws_edit.tool_result);
+            assert!(
+                seen_requests
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|r| r.via_workspace_symlink),
+                "symlinked global edit must flag via_workspace_symlink = true"
+            );
             let ws_check = execute_tool(
-                &ctx,
+                &ctx_ro,
                 "check_plugin",
                 r#"{"path": ".floatsuite/plugins/global-probe.plugin"}"#,
             );

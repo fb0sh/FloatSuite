@@ -2233,7 +2233,21 @@ pub struct AiState {
     pub last_usage_msg_count: usize,
     /// Uncommitted AI Settings form draft state.
     pub settings_draft: AiSettingsDraft,
+    /// Pending confirmation dialog when AI tries to mutate `~/.floatsuite/plugins/`.
+    pub pending_write_approval: Option<PendingAiWriteApproval>,
+    /// One-shot trigger telling `views/mod.rs` to open the global-write confirmation modal.
+    pub write_approval_dialog_open_pending: bool,
+    /// Whether the user approved global plugin writes for the rest of the current chat session.
+    pub global_write_approved_for_session: bool,
     token_cache: RefCell<AiTokenCache>,
+}
+
+/// Pending interactive confirmation modal when AI attempts to write to `~/.floatsuite/plugins/`.
+#[derive(Debug, Clone)]
+pub struct PendingAiWriteApproval {
+    pub request_id: u64,
+    pub request: crate::ai_tools::AiWriteApprovalRequest,
+    pub reply_tx: crossbeam_channel::Sender<crate::ai_tools::AiWriteApprovalDecision>,
 }
 
 /// Breakdown of current AI conversation context token consumption.
@@ -4185,6 +4199,8 @@ impl FloatSuiteApp {
             return;
         }
         self.backend.cancel_ai_chat();
+        self.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::Deny);
+        self.ai.global_write_approved_for_session = false;
         self.ai.active_session_id = Some(sid);
         self.ai.active_chat_path = Some(path.clone());
         self.ai.session_paths.insert(sid, path.clone());
@@ -6078,6 +6094,7 @@ impl FloatSuiteApp {
             active_tab_summary: lines.join("\n"),
             plugin_manager: Some(Arc::clone(self.backend.plugin_manager())),
             plugin_render_errors,
+            global_write_approver: None,
         })
     }
 
@@ -6136,6 +6153,8 @@ impl FloatSuiteApp {
     /// Starts a fresh empty AI conversation session while preserving all previous sessions.
     pub fn new_ai_session(&mut self) {
         self.backend.cancel_ai_chat();
+        self.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::Deny);
+        self.ai.global_write_approved_for_session = false;
         self.ai.active_session_id = None;
         self.ai.active_chat_path = None;
         self.bump_ai_session_gen();
@@ -6498,8 +6517,23 @@ impl FloatSuiteApp {
             .send_ai_chat(request_id, cfg, api_messages, workspace_ctx);
     }
 
+    /// Resolves any pending global-plugin write confirmation dialog, waking the waiting AI tool.
+    pub fn resolve_ai_write_approval(
+        &mut self,
+        decision: crate::ai_tools::AiWriteApprovalDecision,
+    ) {
+        self.ai.write_approval_dialog_open_pending = false;
+        if decision == crate::ai_tools::AiWriteApprovalDecision::AllowSession {
+            self.ai.global_write_approved_for_session = true;
+        }
+        if let Some(pending) = self.ai.pending_write_approval.take() {
+            let _ = pending.reply_tx.send(decision);
+        }
+    }
+
     /// Stops an in-flight AI streaming response immediately, keeping any partial output received.
     pub fn stop_ai_chat(&mut self) {
+        self.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::Deny);
         if !self.ai.sending {
             return;
         }
@@ -11122,6 +11156,28 @@ impl FloatSuiteApp {
                 }
                 BackendEvent::AiWorkspaceMutated { paths } => {
                     self.sync_workspace_files_changed(&paths);
+                }
+                BackendEvent::AiWriteApprovalRequested {
+                    request_id,
+                    request,
+                    reply_tx,
+                } => {
+                    if request_id != self.ai.request_id || !self.ai.sending {
+                        let _ = reply_tx.send(crate::ai_tools::AiWriteApprovalDecision::Deny);
+                    } else if self.ai.global_write_approved_for_session {
+                        let _ =
+                            reply_tx.send(crate::ai_tools::AiWriteApprovalDecision::AllowSession);
+                    } else {
+                        self.resolve_ai_write_approval(
+                            crate::ai_tools::AiWriteApprovalDecision::Deny,
+                        );
+                        self.ai.pending_write_approval = Some(PendingAiWriteApproval {
+                            request_id,
+                            request,
+                            reply_tx,
+                        });
+                        self.ai.write_approval_dialog_open_pending = true;
+                    }
                 }
                 BackendEvent::AiSessionsLoaded {
                     sessions,

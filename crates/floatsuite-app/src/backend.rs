@@ -137,6 +137,13 @@ pub enum BackendEvent {
     AiWorkspaceMutated {
         paths: Vec<PathBuf>,
     },
+    /// Emitted when an AI tool attempts to write to global `~/.floatsuite/plugins/` and needs
+    /// explicit user confirmation via modal dialog before touching disk.
+    AiWriteApprovalRequested {
+        request_id: u64,
+        request: ai_tools::AiWriteApprovalRequest,
+        reply_tx: Sender<ai_tools::AiWriteApprovalDecision>,
+    },
     /// Persisted AI session list loaded from `.floatsuite/chat/*.chat` (with optional newest
     /// session messages for auto-resume).
     AiSessionsLoaded {
@@ -2333,6 +2340,40 @@ impl BackendBridge {
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         let upstream_rules = Some(self.desired_proxy_rules.clone());
+        let workspace_ctx = workspace_ctx.map(|mut ctx| {
+            let approve_tx = event_tx.clone();
+            let approve_wake = Arc::clone(&wake);
+            let approve_cancel = cancel_rx.clone();
+            ctx.global_write_approver = Some(Arc::new(move |request| {
+                let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+                if approve_tx
+                    .send(RawBackendEvent::Other(
+                        BackendEvent::AiWriteApprovalRequested {
+                            request_id,
+                            request,
+                            reply_tx,
+                        },
+                    ))
+                    .is_err()
+                {
+                    return ai_tools::AiWriteApprovalDecision::Deny;
+                }
+                approve_wake();
+                loop {
+                    if *approve_cancel.borrow() {
+                        return ai_tools::AiWriteApprovalDecision::Deny;
+                    }
+                    match reply_rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(decision) => return decision,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                            return ai_tools::AiWriteApprovalDecision::Deny;
+                        }
+                    }
+                }
+            }));
+            ctx
+        });
         self.runtime.spawn(async move {
             let delta_tx = event_tx.clone();
             let delta_wake = Arc::clone(&wake);
