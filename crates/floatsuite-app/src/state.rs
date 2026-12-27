@@ -4791,6 +4791,7 @@ impl FloatSuiteApp {
         }
         self.ai_chat_tab_gens.insert(id, self.ai.session_gen);
         self.ai.focus_input_requested = true;
+        self.on_ai_panel_opened();
     }
 
     /// Promotes the active right-sidebar AI conversation into a full-width main-area tab
@@ -4838,6 +4839,7 @@ impl FloatSuiteApp {
         self.ai_panel_visible = false;
         self.ai.scroll_to_bottom_requested = true;
         self.ai.focus_input_requested = true;
+        self.on_ai_panel_opened();
     }
 
     /// Returns a main-area AI Chat tab back to the right-side AI panel.
@@ -7449,6 +7451,7 @@ impl FloatSuiteApp {
         if self.ai.sending || self.ai.compacting {
             return;
         }
+        self.ai.compact_notice = None;
         let eff = self.effective_config();
         let auto_pct = eff.ai_auto_compact_percent.min(95);
         if auto_pct > 0 && self.ai_uncompacted_message_count() >= 6 {

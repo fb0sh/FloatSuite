@@ -1006,15 +1006,100 @@ struct AiAgentLoopOutcome {
     rounds_used: usize,
 }
 
+const ESTIMATED_WIRE_IMAGE_TOKENS: u64 = 1_000;
+
+fn estimate_wire_text_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut ascii_bytes = 0u64;
+    let mut non_ascii_chars = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_bytes += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    let ascii_tok = ascii_bytes.div_ceil(4);
+    let non_ascii_tok = (non_ascii_chars * 2).div_ceil(3);
+    (ascii_tok + non_ascii_tok).max(1)
+}
+
 fn estimate_json_values_tokens(values: &[serde_json::Value]) -> u64 {
     values
         .iter()
         .map(|v| {
-            let s = v.to_string();
-            let bytes = s.len() as u64;
-            (bytes / 3).max(4)
+            let mut tok = 4u64;
+            if let Some(content) = v.get("content") {
+                if let Some(s) = content.as_str() {
+                    tok += estimate_wire_text_tokens(s);
+                } else if let Some(parts) = content.as_array() {
+                    for part in parts {
+                        match part.get("type").and_then(|t| t.as_str()) {
+                            Some("image_url") => tok += ESTIMATED_WIRE_IMAGE_TOKENS,
+                            Some("text") => {
+                                if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
+                                    tok += estimate_wire_text_tokens(t);
+                                }
+                            }
+                            _ => {
+                                if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
+                                    tok += estimate_wire_text_tokens(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(tcs) = v.get("tool_calls").and_then(|t| t.as_array()) {
+                for tc in tcs {
+                    tok += 8;
+                    if let Some(func) = tc.get("function") {
+                        if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
+                            tok += estimate_wire_text_tokens(name);
+                        }
+                        if let Some(args) = func.get("arguments").and_then(|a| a.as_str()) {
+                            tok += estimate_wire_text_tokens(args);
+                        }
+                    }
+                }
+            }
+            tok
         })
         .sum()
+}
+
+fn extract_wire_message_summary_text(item: &serde_json::Value) -> String {
+    match item.get("content") {
+        Some(serde_json::Value::String(s)) => s.trim().to_owned(),
+        Some(serde_json::Value::Array(parts)) => {
+            let mut texts = Vec::new();
+            let mut img_count = 0usize;
+            for part in parts {
+                match part.get("type").and_then(|t| t.as_str()) {
+                    Some("image_url") => img_count += 1,
+                    _ => {
+                        if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                            let trimmed = t.trim();
+                            if !trimmed.is_empty() {
+                                texts.push(trimmed);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut out = texts.join(" ");
+            if img_count > 0 {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&format!("[附 {img_count} 张图片]"));
+            }
+            out
+        }
+        _ => String::new(),
+    }
 }
 
 fn build_local_wire_summary(slice: &[serde_json::Value]) -> String {
@@ -1031,11 +1116,7 @@ fn build_local_wire_summary(slice: &[serde_json::Value]) -> String {
             .get("role")
             .and_then(|v| v.as_str())
             .unwrap_or("message");
-        let text = item
-            .get("content")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
+        let text = extract_wire_message_summary_text(item);
         if text.is_empty() {
             if let Some(tcs) = item.get("tool_calls").and_then(|v| v.as_array()) {
                 let names: Vec<&str> = tcs
@@ -1049,7 +1130,7 @@ fn build_local_wire_summary(slice: &[serde_json::Value]) -> String {
             }
             continue;
         }
-        let first_line = text.lines().next().unwrap_or(text).trim();
+        let first_line = text.lines().next().unwrap_or(&text).trim();
         let snippet: String = first_line.chars().take(160).collect();
         lines.push(format!("- [{role}] {snippet}"));
         kept += 1;
@@ -1420,6 +1501,7 @@ where
             });
         };
 
+        let pre_round_wire_len = wire_messages.len();
         // Append assistant tool-call turn to conversation history for the next round.
         let tc_json: Vec<serde_json::Value> = outcome
             .tool_calls
@@ -1516,8 +1598,11 @@ where
             let limit = cfg.context_limit_tokens.unwrap_or(128_000).max(1);
             let threshold =
                 limit.saturating_mul(u64::from(cfg.auto_compact_percent.min(95))) / 100;
-            let est_tokens = estimate_json_values_tokens(&wire_messages);
-            let current_tokens = last_reported_tokens.unwrap_or(0).max(est_tokens);
+            let added_this_round = estimate_json_values_tokens(&wire_messages[pre_round_wire_len..]);
+            let current_tokens = match last_reported_tokens {
+                Some(api_tok) => api_tok.saturating_add(added_this_round),
+                None => estimate_json_values_tokens(&wire_messages),
+            };
             if current_tokens >= threshold {
                 // Keep index 0 (system) and a safe tail (never start tail on a `role: "tool"` row).
                 let mut keep_start = wire_messages.len().saturating_sub(4).max(2);
@@ -4992,5 +5077,26 @@ mod tests {
             original,
             "original corrupt .chat file must remain intact on disk"
         );
+    }
+
+    #[test]
+    fn estimate_json_values_tokens_counts_multimodal_images_without_base64_inflation() {
+        let huge_base64 = "A".repeat(750_000);
+        let msg = AiWireMessage {
+            role: "user".to_owned(),
+            text: "请看看这张截图".to_owned(),
+            images: vec![AiWireImage {
+                data_url: format!("data:image/png;base64,{huge_base64}"),
+            }],
+        };
+        let wire = vec![msg.to_json()];
+        let est = estimate_json_values_tokens(&wire);
+        assert!(
+            (ESTIMATED_WIRE_IMAGE_TOKENS..1_500).contains(&est),
+            "single screenshot must estimate ~1K tokens, not base64 bytes/3 (got {est})"
+        );
+        let summary = build_local_wire_summary(&wire);
+        assert!(summary.contains("请看看这张截图"));
+        assert!(summary.contains("[附 1 张图片]"));
     }
 }
