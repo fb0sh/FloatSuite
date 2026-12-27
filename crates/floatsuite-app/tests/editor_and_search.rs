@@ -1333,3 +1333,222 @@ fn ai_global_plugin_write_approval_modal_handles_deny_allow_once_and_allow_sessi
     h.app.new_ai_session();
     assert!(!h.app.ai.global_write_approved_for_session);
 }
+
+#[test]
+fn editor_crlf_move_undo_coalescing_hscroll_and_narrow_find_bar() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("crlf_demo.rs");
+    let long_line = format!("let x = \"{}\";", "a".repeat(240));
+    let crlf_content = format!("first\r\nsecond\r\n{long_line}\r\n");
+    fs::write(&path, &crlf_content).expect("write crlf_demo.rs");
+
+    let mut h = Harness::with(
+        Setup::new().size(900, 700),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.open_path(path);
+    h.frame();
+    let fid = active_file_id(&h.app);
+
+    // 1) Alt+Down on CRLF file preserves `\r\n` on every line.
+    h.click(Role::MultilineTextInput, "文件内容 crlf_demo.rs");
+    {
+        let f = h.app.files.get_mut(&fid).unwrap();
+        f.anchor = 0;
+        f.cursor = 0;
+    }
+    h.frame();
+    h.shortcut(Shortcut::parse("alt-down").expect("alt-down"));
+    h.frame();
+    let moved = h.app.files.get(&fid).unwrap().content.clone();
+    assert_eq!(moved, format!("second\r\nfirst\r\n{long_line}\r\n"));
+
+    // 2) Rapid typing burst coalesces undo snapshots (<300ms) so single Mod+Z undoes the whole word.
+    {
+        let f = h.app.files.get_mut(&fid).unwrap();
+        f.undo_stack.clear();
+        f.content = "hello".to_owned();
+        f.anchor = 5;
+        f.cursor = 5;
+    }
+    h.frame();
+    for ch in ["_", "w", "o", "r", "l", "d"] {
+        h.type_text(ch);
+        h.advance(Duration::from_millis(30));
+    }
+    h.frame();
+    {
+        let f = h.app.files.get(&fid).unwrap();
+        assert_eq!(f.content, "hello_world");
+        assert_eq!(
+            f.undo_stack.len(),
+            1,
+            "rapid single-char typing within 300ms should coalesce into 1 undo snapshot"
+        );
+    }
+    h.shortcut(Shortcut::parse("mod-z").expect("mod-z"));
+    h.frame();
+    assert_eq!(h.app.files.get(&fid).unwrap().content, "hello");
+
+    // 3) Interactive horizontal scrollbar drag scrolls wide lines smoothly.
+    {
+        let f = h.app.files.get_mut(&fid).unwrap();
+        f.content = format!("{long_line}\n");
+        f.scroll_x = 0.0;
+        f.anchor = 0;
+        f.cursor = 0;
+    }
+    h.frame();
+    let editor_rect = h
+        .find(Role::MultilineTextInput, "文件内容 crlf_demo.rs")
+        .expect("editor canvas")
+        .rect();
+    let hbar_y = editor_rect.y + editor_rect.h - 5.0;
+    let hbar_x_start = editor_rect.x + 80.0;
+    let hbar_x_end = editor_rect.x + editor_rect.w - 60.0;
+    h.drag_at((hbar_x_start, hbar_y), (hbar_x_end, hbar_y));
+    h.frame();
+    assert!(
+        h.app.files.get(&fid).unwrap().scroll_x > 50.0,
+        "dragging horizontal scrollbar must advance scroll_x, got {}",
+        h.app.files.get(&fid).unwrap().scroll_x
+    );
+
+    // 4) Narrow Find bar wraps option pills and displays invalid regex indicator cleanly.
+    let mut h_narrow = Harness::with(
+        Setup::new().size(350, 500),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h_narrow.app.sidebar_visible = false;
+    h_narrow.app.open_path(dir.path().join("crlf_demo.rs"));
+    h_narrow.frame();
+    let nfid = active_file_id(&h_narrow.app);
+    {
+        let f = h_narrow.app.files.get_mut(&nfid).unwrap();
+        f.find.open = true;
+        f.find.regex = true;
+        f.find.query = "[unclosed".to_owned();
+        f.find.cache_valid = false;
+    }
+    h_narrow.frame();
+    h_narrow.frame();
+    let find_input = h_narrow
+        .find(Role::TextInput, "文件内查找")
+        .expect("narrow find input visible");
+    assert!(
+        find_input.rect().w >= 120.0,
+        "narrow find bar must wrap pills onto row 2 so query input stays usable: {:?}",
+        find_input.rect()
+    );
+    assert!(
+        h_narrow.find(Role::Button, "无效正则").is_some(),
+        "invalid regex badge button with error tooltip must render"
+    );
+    h_narrow.key(Key::Escape);
+    h_narrow.frame();
+    assert!(!h_narrow.app.files.get(&nfid).unwrap().find.open);
+}
+
+#[test]
+fn quick_open_backdrop_nav_and_global_search_empty_utf8_replace_enter() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    for i in 0..18 {
+        fs::write(
+            root.join(format!("item_{i:02}.txt")),
+            format!("前导很长的一段中文说明文本用于测试截断显示 needle_{i:02} 尾部内容\n"),
+        )
+        .expect("write item");
+    }
+
+    // 1) Global Search with no workspace shows clean empty-workspace prompt.
+    {
+        let mut h_empty = Harness::with(
+            Setup::new().size(1000, 700),
+            FloatSuiteApp::new_headless_for_test(None),
+        );
+        h_empty.app.sidebar_visible = true;
+        h_empty.app.sidebar_mode = SidebarMode::Search;
+        h_empty.frame();
+        assert!(
+            h_empty
+                .find(Role::Label, "打开工作区后即可使用全局搜索")
+                .is_some(),
+            "empty workspace global search must show clean prompt"
+        );
+    }
+
+    // 2) Quick Open: Down arrow navigates past visible rows + clicking outside backdrop dismisses.
+    let mut h = Harness::with(
+        Setup::new().size(1200, 720),
+        FloatSuiteApp::new_headless_for_test(Some(root.to_path_buf())),
+    );
+    h.frame();
+    h.shortcut(Shortcut::parse("mod-p").expect("mod-p"));
+    h.frame();
+    assert!(h.app.quick_open.open);
+    for _ in 0..12 {
+        h.key(Key::Down);
+        h.frame();
+    }
+    assert_eq!(h.app.quick_open.selected, 12);
+    // Click outside overlay card (bottom-left corner) -> dismisses Quick Open.
+    h.click_at((20.0, 680.0));
+    h.frame();
+    assert!(
+        !h.app.quick_open.open,
+        "clicking outside Quick Open card must dismiss overlay via backdrop"
+    );
+
+    // 3) Go to Line outside-click dismisses cleanly.
+    h.app.open_path(root.join("item_00.txt"));
+    h.frame();
+    h.shortcut(Shortcut::parse("ctrl-g").expect("ctrl-g"));
+    h.frame();
+    assert!(h.app.goto_line.open);
+    h.click_at((20.0, 680.0));
+    h.frame();
+    assert!(
+        !h.app.goto_line.open,
+        "clicking outside Go to Line card must dismiss overlay via backdrop"
+    );
+
+    // 4) Global Search: non-UTF-8-boundary highlight range never panics, and Replace input Enter
+    //    opens Replace All confirmation showing `query → replacement`.
+    h.app.sidebar_visible = true;
+    h.app.sidebar_mode = SidebarMode::Search;
+    h.app.global_search.query = "needle_00".to_owned();
+    h.app.global_search.replace_open = true;
+    h.app.global_search.replace = "beacon_00".to_owned();
+    h.app.start_global_search();
+    wait_for_global_search(&mut h);
+    assert!(!h.app.global_search.results.is_empty());
+
+    // Deliberately inject a mid-UTF-8-char highlight range on a Chinese preview to verify safety.
+    if let Some(m) = h
+        .app
+        .global_search
+        .results
+        .first_mut()
+        .and_then(|r| r.matches.first_mut())
+    {
+        m.highlight = 1..5;
+    }
+    h.frame();
+
+    // Press Enter in Replace input -> opens Replace All confirmation dialog with `query → replace`.
+    h.click(Role::TextInput, "全局替换");
+    h.key(Key::Enter);
+    h.frame();
+    assert!(
+        h.find(Role::Button, "确认替换").is_some(),
+        "Enter in Global Replace input must open confirmation dialog"
+    );
+    assert!(
+        h.all(Role::Label).into_iter().any(|el| {
+            el.name()
+                .is_some_and(|n| n.contains("「needle_00」 → 「beacon_00」"))
+        }),
+        "Global Replace confirmation dialog must show query → replacement preview"
+    );
+}

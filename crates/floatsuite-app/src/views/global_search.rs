@@ -10,7 +10,9 @@
 //! Renders framelessly directly on `sb_bg` (zero grey bars) with a virtualized collapsible
 //! result list (`ui.list`) and file-only `ui.alert_dialog` Replace All safety.
 
+use std::hash::Hasher as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use cpui::accesskit::Role;
 use cpui::{Color, IconName, Sizing, Ui};
@@ -19,13 +21,17 @@ use floatsuite_core::storage::HistorySearchSection;
 use crate::state::{FloatSuiteApp, GlobalSearchScope};
 use crate::views::find_bar::show_search_toggle_pill;
 use crate::views::sidebar::icon_for_file;
-use crate::views::{chrome_icon, path_name_cow, with_chrome_icons, with_toolbar_controls};
+use crate::views::{
+    chrome_icon, path_name_cow, show_quiet_empty, with_chrome_icons, with_toolbar_controls,
+};
 
 const GROUP_HISTORY: &str = "mod:history";
 const GROUP_PROXY: &str = "mod:proxy";
 const GROUP_SQLITE: &str = "mod:sqlite";
 const GROUP_PLUGINS: &str = "mod:plugins";
+const MAX_PREVIEW_BEFORE_CHARS: usize = 16;
 
+#[derive(Clone, Copy)]
 enum FlatSearchRow {
     ModuleHeader {
         key: &'static str,
@@ -39,6 +45,87 @@ enum FlatSearchRow {
     PluginHit(usize),
     FileHeader(usize),
     MatchLine(usize, usize),
+}
+
+type FlatRowsCacheKey = (
+    u64,
+    GlobalSearchScope,
+    (usize, usize, usize, usize, usize, usize),
+    u64,
+    u64,
+);
+
+#[derive(Default)]
+struct FlatRowsCache {
+    key: Option<FlatRowsCacheKey>,
+    collapsed_rev: u64,
+    rows: Arc<Vec<FlatSearchRow>>,
+}
+
+#[inline]
+fn hash_val<T: std::hash::Hash>(val: &T) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    val.hash(&mut h);
+    h.finish()
+}
+
+fn collapsed_signature(app: &FloatSuiteApp) -> u64 {
+    let mut acc: u64 = ((app.global_search.collapsed_files.len() as u64) << 16)
+        ^ (app.global_search.collapsed_groups.len() as u64);
+    for g in &app.global_search.collapsed_groups {
+        acc ^= hash_val(g).rotate_left(7);
+    }
+    for f in &app.global_search.collapsed_files {
+        acc ^= hash_val(f).rotate_left(19);
+    }
+    acc
+}
+
+/// Safely slices `preview` around `range` on UTF-8 char boundaries and truncates overly long
+/// leading context so the highlighted match is always visible inside narrow sidebar rows.
+fn slice_highlight_window(
+    preview: &str,
+    range: std::ops::Range<usize>,
+) -> (bool, &str, &str, &str) {
+    let len = preview.len();
+    let mut hl_s = range.start.min(len);
+    while hl_s > 0 && !preview.is_char_boundary(hl_s) {
+        hl_s -= 1;
+    }
+    let mut hl_e = range.end.clamp(hl_s, len);
+    while hl_e < len && !preview.is_char_boundary(hl_e) {
+        hl_e += 1;
+    }
+    let raw_before = &preview[..hl_s];
+    let matched = &preview[hl_s..hl_e];
+    let after = &preview[hl_e..];
+
+    let (truncated_before, before) =
+        if let Some((cut, _)) = raw_before.char_indices().rev().nth(MAX_PREVIEW_BEFORE_CHARS) {
+            // `nth(MAX_PREVIEW_BEFORE_CHARS)` exists => strictly more than MAX_PREVIEW_BEFORE_CHARS chars.
+            let next_start = raw_before[cut..]
+                .char_indices()
+                .nth(1)
+                .map_or(raw_before.len(), |(off, _)| cut + off);
+            (true, &raw_before[next_start..])
+        } else {
+            (false, raw_before)
+        };
+
+    (truncated_before, before, matched, after)
+}
+
+fn format_replace_preview_token(s: &str, max_chars: usize) -> String {
+    if s.is_empty() {
+        return "(空)".to_owned();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        format!("「{s}」")
+    } else {
+        let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("「{head}…」")
+    }
 }
 
 enum GlobalSearchAction {
@@ -66,6 +153,20 @@ enum GlobalSearchAction {
 pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
     let is_dark = t.is_dark();
+
+    if app.workspace.is_none() {
+        ui.column().fill().px(10).pt(2).pb(8).gap(6).children(|ui| {
+            ui.row().w_fill().h(26).gap(2).items_center().children(|ui| {
+                ui.text("搜索").text_size(12.0).muted();
+            });
+            ui.separator();
+            ui.column().fill().center().children(|ui| {
+                show_quiet_empty(ui, IconName::Search, "打开工作区后即可使用全局搜索");
+            });
+        });
+        return;
+    }
+
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
     let mut action: Option<GlobalSearchAction> = None;
 
@@ -305,6 +406,9 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 }
                 let can_replace =
                     !app.global_search.running && !app.global_search.results.is_empty();
+                if rep_resp.submitted() && can_replace {
+                    action = Some(GlobalSearchAction::OpenReplaceConfirm);
+                }
                 if ui
                     .button("全部替换")
                     .small()
@@ -428,73 +532,100 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
         ui.separator();
 
-        // Flatten grouped module + file results into one virtualized list
-        let mut flat_rows: Vec<FlatSearchRow> = Vec::with_capacity(
-            app.global_search.results.len()
-                + app.global_search.total_all_matches().min(4096)
-                + 8,
+        // Cache flattened grouped module + file rows in `ui.local_mut` so scroll/hover frames
+        // never rebuild thousands of rows.
+        let counts = (
+            app.global_search.results.len(),
+            app.global_search.total_matches,
+            app.global_search.history_hits.len(),
+            app.global_search.proxy_hits.len(),
+            app.global_search.sqlite_hits.len(),
+            app.global_search.plugin_hits.len(),
         );
-
-        if !app.global_search.proxy_hits.is_empty() {
-            flat_rows.push(FlatSearchRow::ModuleHeader {
-                key: GROUP_PROXY,
-                icon: IconName::Zap,
-                title: "Proxy 拦截队列",
-                count: app.global_search.proxy_hits.len(),
-            });
-            if !app.global_search.collapsed_groups.contains(GROUP_PROXY) {
-                for i in 0..app.global_search.proxy_hits.len() {
-                    flat_rows.push(FlatSearchRow::ProxyHit(i));
+        let collapsed_sig = collapsed_signature(app);
+        let flat_rows: Arc<Vec<FlatSearchRow>> = ui.local_mut(
+            ("global_search_flat_rows", 0u8),
+            FlatRowsCache::default,
+            |cache| {
+                let cache_key: FlatRowsCacheKey = (
+                    app.global_search.active_search_id,
+                    app.global_search.scope,
+                    counts,
+                    cache.collapsed_rev,
+                    collapsed_sig,
+                );
+                if cache.key != Some(cache_key) {
+                    let mut rows: Vec<FlatSearchRow> = Vec::with_capacity(
+                        app.global_search.results.len()
+                            + app.global_search.total_all_matches().min(4096)
+                            + 8,
+                    );
+                    if !app.global_search.proxy_hits.is_empty() {
+                        rows.push(FlatSearchRow::ModuleHeader {
+                            key: GROUP_PROXY,
+                            icon: IconName::Zap,
+                            title: "Proxy 拦截队列",
+                            count: app.global_search.proxy_hits.len(),
+                        });
+                        if !app.global_search.collapsed_groups.contains(GROUP_PROXY) {
+                            for i in 0..app.global_search.proxy_hits.len() {
+                                rows.push(FlatSearchRow::ProxyHit(i));
+                            }
+                        }
+                    }
+                    if !app.global_search.history_hits.is_empty() {
+                        rows.push(FlatSearchRow::ModuleHeader {
+                            key: GROUP_HISTORY,
+                            icon: IconName::History,
+                            title: "History 抓包历史",
+                            count: app.global_search.history_hits.len(),
+                        });
+                        if !app.global_search.collapsed_groups.contains(GROUP_HISTORY) {
+                            for i in 0..app.global_search.history_hits.len() {
+                                rows.push(FlatSearchRow::HistoryHit(i));
+                            }
+                        }
+                    }
+                    if !app.global_search.sqlite_hits.is_empty() {
+                        rows.push(FlatSearchRow::ModuleHeader {
+                            key: GROUP_SQLITE,
+                            icon: IconName::Database,
+                            title: "data.db 数据库",
+                            count: app.global_search.sqlite_hits.len(),
+                        });
+                        if !app.global_search.collapsed_groups.contains(GROUP_SQLITE) {
+                            for i in 0..app.global_search.sqlite_hits.len() {
+                                rows.push(FlatSearchRow::SqliteHit(i));
+                            }
+                        }
+                    }
+                    if !app.global_search.plugin_hits.is_empty() {
+                        rows.push(FlatSearchRow::ModuleHeader {
+                            key: GROUP_PLUGINS,
+                            icon: IconName::Plug,
+                            title: "插件与扩展结果",
+                            count: app.global_search.plugin_hits.len(),
+                        });
+                        if !app.global_search.collapsed_groups.contains(GROUP_PLUGINS) {
+                            for i in 0..app.global_search.plugin_hits.len() {
+                                rows.push(FlatSearchRow::PluginHit(i));
+                            }
+                        }
+                    }
+                    for (fi, file_res) in app.global_search.results.iter().enumerate() {
+                        rows.push(FlatSearchRow::FileHeader(fi));
+                        if !app.global_search.collapsed_files.contains(&file_res.path) {
+                            for mi in 0..file_res.matches.len() {
+                                rows.push(FlatSearchRow::MatchLine(fi, mi));
+                            }
+                        }
+                    }
+                    cache.key = Some(cache_key);
+                    cache.rows = Arc::new(rows);
                 }
-            }
-        }
-        if !app.global_search.history_hits.is_empty() {
-            flat_rows.push(FlatSearchRow::ModuleHeader {
-                key: GROUP_HISTORY,
-                icon: IconName::History,
-                title: "History 抓包历史",
-                count: app.global_search.history_hits.len(),
-            });
-            if !app.global_search.collapsed_groups.contains(GROUP_HISTORY) {
-                for i in 0..app.global_search.history_hits.len() {
-                    flat_rows.push(FlatSearchRow::HistoryHit(i));
-                }
-            }
-        }
-        if !app.global_search.sqlite_hits.is_empty() {
-            flat_rows.push(FlatSearchRow::ModuleHeader {
-                key: GROUP_SQLITE,
-                icon: IconName::Database,
-                title: "data.db 数据库",
-                count: app.global_search.sqlite_hits.len(),
-            });
-            if !app.global_search.collapsed_groups.contains(GROUP_SQLITE) {
-                for i in 0..app.global_search.sqlite_hits.len() {
-                    flat_rows.push(FlatSearchRow::SqliteHit(i));
-                }
-            }
-        }
-        if !app.global_search.plugin_hits.is_empty() {
-            flat_rows.push(FlatSearchRow::ModuleHeader {
-                key: GROUP_PLUGINS,
-                icon: IconName::Plug,
-                title: "插件与扩展结果",
-                count: app.global_search.plugin_hits.len(),
-            });
-            if !app.global_search.collapsed_groups.contains(GROUP_PLUGINS) {
-                for i in 0..app.global_search.plugin_hits.len() {
-                    flat_rows.push(FlatSearchRow::PluginHit(i));
-                }
-            }
-        }
-        for (fi, file_res) in app.global_search.results.iter().enumerate() {
-            flat_rows.push(FlatSearchRow::FileHeader(fi));
-            if !app.global_search.collapsed_files.contains(&file_res.path) {
-                for mi in 0..file_res.matches.len() {
-                    flat_rows.push(FlatSearchRow::MatchLine(fi, mi));
-                }
-            }
-        }
+                Arc::clone(&cache.rows)
+            },
+        );
 
         let match_hl_bg = if is_dark {
             Color::hex(0xe8b34a).alpha(0.28)
@@ -611,9 +742,18 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         let label_prefix = format!("{}.{}", hit.table, hit.column);
                         let aria =
                             format!("数据 {}.{} {}", hit.table, hit.column, hit.preview);
+                        let stable_key = (
+                            "gs_sql",
+                            &hit.db_path,
+                            hit.table.as_str(),
+                            hit.column.as_str(),
+                            hit.row_rowid,
+                            hit.highlight.start,
+                            hash_val(&hit.preview),
+                        );
                         if show_snippet_hit_row(
                             ui,
-                            ("gs_sql", si),
+                            stable_key,
                             &label_prefix,
                             &hit.preview,
                             hit.highlight.clone(),
@@ -627,9 +767,19 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     FlatSearchRow::PluginHit(pi) => {
                         let hit = &app.global_search.plugin_hits[pi];
                         let aria = format!("插件 {} {}", hit.title, hit.snippet);
+                        let stable_key = (
+                            "gs_plug",
+                            hit.plugin_id.as_str(),
+                            hit.event_id.as_deref(),
+                            hit.history_id,
+                            hit.file_path.as_deref(),
+                            hit.title.as_str(),
+                            hit.highlight.start,
+                            hash_val(&hit.snippet),
+                        );
                         if show_snippet_hit_row(
                             ui,
-                            ("gs_plug", pi),
+                            stable_key,
                             &hit.title,
                             &hit.snippet,
                             hit.highlight.clone(),
@@ -707,11 +857,8 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         let m = &file_res.matches[mi];
                         let line_1 = m.line + 1;
                         let preview = m.preview.as_str();
-                        let hl_s = m.highlight.start.min(preview.len());
-                        let hl_e = m.highlight.end.clamp(hl_s, preview.len());
-                        let before = &preview[..hl_s];
-                        let matched = &preview[hl_s..hl_e];
-                        let after = &preview[hl_e..];
+                        let (trunc_before, before, matched, after) =
+                            slice_highlight_window(preview, m.highlight.clone());
 
                         ui.key(("gs_match", &file_res.path, m.byte_range.start), |ui| {
                             let mut hit_clicked = false;
@@ -742,7 +889,12 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 .overflow_hidden()
                                                 .items_center()
                                                 .children(|ui| {
-                                                    if !before.is_empty() {
+                                                    if trunc_before {
+                                                        ui.text(format_args!("…{before}"))
+                                                            .text_size(11.5)
+                                                            .mono()
+                                                            .muted();
+                                                    } else if !before.is_empty() {
                                                         ui.text(format_args!("{before}"))
                                                             .text_size(11.5)
                                                             .mono()
@@ -796,10 +948,12 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     // Global Replace confirmation dialog (strictly scoped to editable files)
     let file_cnt = app.global_search.results.len();
     let match_cnt = app.global_search.total_matches;
+    let query_disp = format_replace_preview_token(&app.global_search.query, 40);
+    let replace_disp = format_replace_preview_token(&app.global_search.replace, 40);
     if ui
         .alert_dialog("global_replace_confirm", "确认全局替换")
         .description(format_args!(
-            "仅在 {file_cnt} 个可编辑文件中替换 {match_cnt} 处匹配（不影响 History / Proxy / 数据库）。已打开标签页将保留撤销历史，未打开文件将直接写入磁盘。"
+            "将 {query_disp} → {replace_disp}，仅在 {file_cnt} 个可编辑文件中替换 {match_cnt} 处匹配（不影响 History / Proxy / 数据库）。已打开标签页将保留撤销历史，未打开文件将直接写入磁盘。"
         ))
         .confirm("确认替换")
         .danger()
@@ -809,16 +963,19 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 
     if let Some(act) = action {
+        let mut bump_collapsed_rev = false;
         match act {
             GlobalSearchAction::ToggleFile(path) => {
                 if !app.global_search.collapsed_files.remove(&path) {
                     app.global_search.collapsed_files.insert(path);
                 }
+                bump_collapsed_rev = true;
             }
             GlobalSearchAction::ToggleGroup(key) => {
                 if !app.global_search.collapsed_groups.remove(key) {
                     app.global_search.collapsed_groups.insert(key.to_owned());
                 }
+                bump_collapsed_rev = true;
             }
             GlobalSearchAction::JumpToFile {
                 path,
@@ -853,10 +1010,17 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     if !app.global_search.query.is_empty() {
                         app.start_global_search();
                     }
+                    bump_collapsed_rev = true;
                 }
             }
-            GlobalSearchAction::Refresh => app.start_global_search(),
-            GlobalSearchAction::Clear => app.clear_global_search(),
+            GlobalSearchAction::Refresh => {
+                app.start_global_search();
+                bump_collapsed_rev = true;
+            }
+            GlobalSearchAction::Clear => {
+                app.clear_global_search();
+                bump_collapsed_rev = true;
+            }
             GlobalSearchAction::ToggleCollapseAll => {
                 if all_collapsed {
                     app.global_search.collapsed_files.clear();
@@ -869,6 +1033,7 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         app.global_search.collapsed_groups.insert(g.to_owned());
                     }
                 }
+                bump_collapsed_rev = true;
             }
             GlobalSearchAction::ScheduleSearch { immediate } => {
                 app.schedule_global_search(immediate);
@@ -878,7 +1043,17 @@ pub fn show_global_search(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             }
             GlobalSearchAction::ConfirmReplaceAll => {
                 app.execute_global_replace();
+                bump_collapsed_rev = true;
             }
+        }
+        if bump_collapsed_rev {
+            ui.local_mut(
+                ("global_search_flat_rows", 0u8),
+                FlatRowsCache::default,
+                |cache| {
+                    cache.collapsed_rev = cache.collapsed_rev.wrapping_add(1);
+                },
+            );
         }
     }
 }
@@ -894,11 +1069,7 @@ fn show_snippet_hit_row<K: std::hash::Hash>(
     match_hl_bg: Color,
     row_hover_bg: Color,
 ) -> bool {
-    let hl_s = highlight.start.min(preview.len());
-    let hl_e = highlight.end.clamp(hl_s, preview.len());
-    let before = &preview[..hl_s];
-    let matched = &preview[hl_s..hl_e];
-    let after = &preview[hl_e..];
+    let (trunc_before, before, matched, after) = slice_highlight_window(preview, highlight);
     let mut clicked = false;
 
     ui.key(key, |ui| {
@@ -927,7 +1098,12 @@ fn show_snippet_hit_row<K: std::hash::Hash>(
                             .overflow_hidden()
                             .items_center()
                             .children(|ui| {
-                                if !before.is_empty() {
+                                if trunc_before {
+                                    ui.text(format_args!("…{before}"))
+                                        .text_size(11.5)
+                                        .mono()
+                                        .muted();
+                                } else if !before.is_empty() {
                                     ui.text(format_args!("{before}"))
                                         .text_size(11.5)
                                         .mono()

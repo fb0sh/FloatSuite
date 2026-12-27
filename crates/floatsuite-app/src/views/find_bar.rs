@@ -364,10 +364,13 @@ pub fn show_find_bar(
     } else {
         Color::hex(0xe2e6ee)
     };
-    let bar_w = FIND_BAR_WIDTH.min((avail_w - 28.0).max(280.0));
+    let bar_w = FIND_BAR_WIDTH
+        .min((avail_w - 28.0).max(200.0))
+        .min((avail_w - 16.0).max(160.0));
+    let narrow = avail_w < 360.0;
 
     let mut out = FindBarOutcome::default();
-    let esc_pressed = ui.key_pressed(Key::Escape);
+    let esc_pressed = ui.take_key(Key::Escape);
     let mut want_next = false;
     let mut want_prev = false;
     let mut want_close = esc_pressed;
@@ -378,7 +381,8 @@ pub fn show_find_bar(
 
     let match_total = file.find.matches.len();
     let match_current = file.find.current;
-    let has_error = file.find.error.is_some();
+    let regex_err = file.find.error.clone();
+    let has_error = regex_err.is_some();
     let query_empty = file.find.query.is_empty();
     let replace_open = file.find.replace_open && !read_only;
 
@@ -395,7 +399,7 @@ pub fn show_find_bar(
         .border(1.0, border_col)
         .shadow_md()
         .children(|ui| {
-            // Row 1: [▸/▾] [Find Input ... (count)] [Aa] [ab] [.*] | [↑] [↓] [×]
+            // Row 1: [▸/▾] [Find Input ...] (plus inline controls when wide, or close button when narrow)
             ui.row().w_fill().gap(4).items_center().children(|ui| {
                 if !read_only {
                     let expand_icon = if replace_open {
@@ -449,105 +453,222 @@ pub fn show_find_bar(
                     }
                 }
 
-                // Inline right-aligned match count ("1/12" / "无结果" / "无效正则")
-                if has_error {
-                    ui.text("无效正则")
-                        .text_size(11.0)
-                        .text_color(t.danger);
-                } else if !query_empty && match_total == 0 {
-                    ui.text("无结果")
-                        .text_size(11.0)
-                        .text_color(t.danger);
-                } else if match_total > 0 {
-                    let cur_1 = match_current.map_or(1, |i| i + 1);
-                    ui.text(format_args!("{cur_1}/{match_total}"))
-                        .text_size(11.0)
-                        .muted()
-                        .tabular_nums(true);
-                }
-
-                if show_search_toggle_pill(
-                    ui,
-                    &mut file.find.case_sensitive,
-                    "Aa",
-                    "区分大小写",
-                    "区分大小写",
-                ) {
-                    flags_changed = true;
-                }
-                if show_search_toggle_pill(
-                    ui,
-                    &mut file.find.whole_word,
-                    "ab",
-                    "全字匹配",
-                    "全字匹配",
-                ) {
-                    flags_changed = true;
-                }
-                if show_search_toggle_pill(
-                    ui,
-                    &mut file.find.regex,
-                    ".*",
-                    "正则表达式",
-                    "使用正则表达式",
-                ) {
-                    flags_changed = true;
-                }
-
-                // Subtle 1px vertical hairline divider
-                ui.canvas(1, 16).pointer_events_none().paint(|p| {
-                    p.rect(Rect::new(0.0, 0.0, 1.0, 16.0), divider_col);
-                });
-
-                let can_step = match_total > 0;
-                let mut nav_t = t;
-                nav_t.control_height_sm = 22.0;
-                nav_t.foreground = chrome_icon(is_dark);
-                ui.with_theme(nav_t, |ui| {
-                    if ui
-                        .button("上一个匹配")
-                        .icon(IconName::ArrowUp)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .disabled(!can_step)
-                        .aria_label("上一个匹配")
-                        .tooltip("上一个匹配 (Shift+Enter / Shift+F3)")
-                        .clicked()
-                    {
-                        want_prev = true;
+                if !narrow {
+                    // Inline right-aligned match count ("1/12" / "无结果" / "无效正则")
+                    if let Some(err) = regex_err.as_deref() {
+                        let mut err_t = t;
+                        err_t.control_height_sm = 20.0;
+                        err_t.font_size_sm = 11.0;
+                        err_t.foreground = t.danger;
+                        ui.with_theme(err_t, |ui| {
+                            let _ = ui.button("无效正则").small().ghost().tooltip(err);
+                        });
+                    } else if !query_empty && match_total == 0 {
+                        ui.text("无结果")
+                            .text_size(11.0)
+                            .text_color(t.danger);
+                    } else if match_total > 0 {
+                        let cur_1 = match_current.map_or(1, |i| i + 1);
+                        ui.text(format_args!("{cur_1}/{match_total}"))
+                            .text_size(11.0)
+                            .muted()
+                            .tabular_nums(true);
                     }
-                    if ui
-                        .button("下一个匹配")
-                        .icon(IconName::ArrowDown)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .disabled(!can_step)
-                        .aria_label("下一个匹配")
-                        .tooltip("下一个匹配 (Enter / F3)")
-                        .clicked()
-                    {
-                        want_next = true;
+
+                    if show_search_toggle_pill(
+                        ui,
+                        &mut file.find.case_sensitive,
+                        "Aa",
+                        "区分大小写",
+                        "区分大小写",
+                    ) {
+                        flags_changed = true;
                     }
-                    if ui
-                        .button("关闭查找")
-                        .icon(IconName::Close)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .aria_label("关闭查找")
-                        .tooltip("关闭查找 (Esc)")
-                        .clicked()
-                    {
-                        want_close = true;
+                    if show_search_toggle_pill(
+                        ui,
+                        &mut file.find.whole_word,
+                        "ab",
+                        "全字匹配",
+                        "全字匹配",
+                    ) {
+                        flags_changed = true;
                     }
-                });
+                    if show_search_toggle_pill(
+                        ui,
+                        &mut file.find.regex,
+                        ".*",
+                        "正则表达式",
+                        "使用正则表达式",
+                    ) {
+                        flags_changed = true;
+                    }
+
+                    // Subtle 1px vertical hairline divider
+                    ui.canvas(1, 16).pointer_events_none().paint(|p| {
+                        p.rect(Rect::new(0.0, 0.0, 1.0, 16.0), divider_col);
+                    });
+
+                    let can_step = match_total > 0;
+                    let mut nav_t = t;
+                    nav_t.control_height_sm = 22.0;
+                    nav_t.foreground = chrome_icon(is_dark);
+                    ui.with_theme(nav_t, |ui| {
+                        if ui
+                            .button("上一个匹配")
+                            .icon(IconName::ArrowUp)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .disabled(!can_step)
+                            .aria_label("上一个匹配")
+                            .tooltip("上一个匹配 (Shift+Enter / Shift+F3)")
+                            .clicked()
+                        {
+                            want_prev = true;
+                        }
+                        if ui
+                            .button("下一个匹配")
+                            .icon(IconName::ArrowDown)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .disabled(!can_step)
+                            .aria_label("下一个匹配")
+                            .tooltip("下一个匹配 (Enter / F3)")
+                            .clicked()
+                        {
+                            want_next = true;
+                        }
+                        if ui
+                            .button("关闭查找")
+                            .icon(IconName::Close)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .aria_label("关闭查找")
+                            .tooltip("关闭查找 (Esc)")
+                            .clicked()
+                        {
+                            want_close = true;
+                        }
+                    });
+                } else {
+                    let mut close_t = t;
+                    close_t.control_height_sm = 22.0;
+                    close_t.foreground = chrome_icon(is_dark);
+                    ui.with_theme(close_t, |ui| {
+                        if ui
+                            .button("关闭查找")
+                            .icon(IconName::Close)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .aria_label("关闭查找")
+                            .tooltip("关闭查找 (Esc)")
+                            .clicked()
+                        {
+                            want_close = true;
+                        }
+                    });
+                }
             });
 
-            // Row 2 (collapsible, editable panes only): [Replace Input] [替换] [全部替换]
+            // Narrow split row 2: wrapped option pills + match count + prev/next navigation
+            if narrow {
+                ui.row().w_fill().gap(4).items_center().children(|ui| {
+                    if show_search_toggle_pill(
+                        ui,
+                        &mut file.find.case_sensitive,
+                        "Aa",
+                        "区分大小写",
+                        "区分大小写",
+                    ) {
+                        flags_changed = true;
+                    }
+                    if show_search_toggle_pill(
+                        ui,
+                        &mut file.find.whole_word,
+                        "ab",
+                        "全字匹配",
+                        "全字匹配",
+                    ) {
+                        flags_changed = true;
+                    }
+                    if show_search_toggle_pill(
+                        ui,
+                        &mut file.find.regex,
+                        ".*",
+                        "正则表达式",
+                        "使用正则表达式",
+                    ) {
+                        flags_changed = true;
+                    }
+
+                    ui.spacer();
+
+                    if let Some(err) = regex_err.as_deref() {
+                        let mut err_t = t;
+                        err_t.control_height_sm = 20.0;
+                        err_t.font_size_sm = 11.0;
+                        err_t.foreground = t.danger;
+                        ui.with_theme(err_t, |ui| {
+                            let _ = ui.button("无效正则").small().ghost().tooltip(err);
+                        });
+                    } else if !query_empty && match_total == 0 {
+                        ui.text("无结果")
+                            .text_size(11.0)
+                            .text_color(t.danger);
+                    } else if match_total > 0 {
+                        let cur_1 = match_current.map_or(1, |i| i + 1);
+                        ui.text(format_args!("{cur_1}/{match_total}"))
+                            .text_size(11.0)
+                            .muted()
+                            .tabular_nums(true);
+                    }
+
+                    let can_step = match_total > 0;
+                    let mut nav_t = t;
+                    nav_t.control_height_sm = 22.0;
+                    nav_t.foreground = chrome_icon(is_dark);
+                    ui.with_theme(nav_t, |ui| {
+                        if ui
+                            .button("上一个匹配")
+                            .icon(IconName::ArrowUp)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .disabled(!can_step)
+                            .aria_label("上一个匹配")
+                            .tooltip("上一个匹配 (Shift+Enter / Shift+F3)")
+                            .clicked()
+                        {
+                            want_prev = true;
+                        }
+                        if ui
+                            .button("下一个匹配")
+                            .icon(IconName::ArrowDown)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .disabled(!can_step)
+                            .aria_label("下一个匹配")
+                            .tooltip("下一个匹配 (Enter / F3)")
+                            .clicked()
+                        {
+                            want_next = true;
+                        }
+                    });
+                });
+            }
+
+            // Replace row (collapsible, editable panes only): [Replace Input] [替换] [全部替换]
             if replace_open {
-                ui.row().w_fill().pl(26).gap(4).items_center().children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .pl(if narrow { 0 } else { 26 })
+                    .gap(4)
+                    .items_center()
+                    .children(|ui| {
                     let rep_resp = ui
                         .text_input(&mut file.find.replacement)
                         .placeholder("替换为")

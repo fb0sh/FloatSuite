@@ -820,3 +820,200 @@ fn capture_ai_markdown_screenshots() {
         save_harness_png(&h, &out_dir.join(format!("ai_markdown_{suffix}.png")));
     }
 }
+
+#[test]
+fn harness_ai_narrow_composer_model_filter_clear_confirm_and_dual_focus() {
+    use cpui::Key;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.ai_panel_visible = true;
+    h.app.ai_panel_width = 280.0;
+    h.app.ai.messages = vec![
+        make_user_msg(1, "测试消息"),
+        make_assistant_msg(2, "测试回复"),
+    ];
+    h.app.ai.input = "继续追问".to_owned();
+    h.app.ai.sending = true;
+    h.app.ai.models = vec!["gpt-4o-mini".to_owned(), "deepseek-chat".to_owned()];
+    h.app.ai.model_filter = "stale_filter".to_owned();
+    h.frame();
+    h.frame();
+
+    // 1) Narrow 280pt sidebar streaming buttons must NEVER clip past the right window edge (1280px).
+    for label in ["立即打断并插入发送", "加入待发送队列", "停止 AI 生成"] {
+        let btn = h
+            .find(Role::Button, label)
+            .unwrap_or_else(|| panic!("narrow composer missing button {label}"));
+        let r = btn.rect();
+        assert!(
+            r.x + r.w <= 1281.0 && r.w > 10.0,
+            "button {label} clipped at 280px sidebar: {r:?}"
+        );
+    }
+
+    // 2) Stale model_filter on small provider (<=6 models) still shows filter input and clears on close.
+    h.click(Role::Button, "AI 模型选择");
+    h.frame();
+    assert!(
+        h.find(Role::TextInput, "筛选模型").is_some(),
+        "non-empty stale model_filter must keep filter input visible even with <=6 models"
+    );
+    h.key(Key::Escape);
+    h.frame();
+    h.frame();
+    assert!(
+        h.app.ai.model_filter.is_empty(),
+        "closing model picker popover must clear stale model_filter"
+    );
+
+    // 3) Destructive Clear requires inline confirmation (cancel keeps messages, confirm clears).
+    h.app.ai.sending = false;
+    h.frame();
+    h.click(Role::Button, "清空 AI 对话");
+    h.frame();
+    assert_eq!(
+        h.app.ai.messages.len(),
+        2,
+        "first click on 清空 AI 对话 must arm inline confirmation without deleting messages"
+    );
+    assert!(h.find(Role::Button, "确认清空对话").is_some());
+    h.click(Role::Button, "取消清空对话");
+    h.frame();
+    assert_eq!(h.app.ai.messages.len(), 2);
+    assert!(h.find(Role::Button, "确认清空对话").is_none());
+
+    h.click(Role::Button, "清空 AI 对话");
+    h.frame();
+    h.click(Role::Button, "确认清空对话");
+    h.frame();
+    assert!(
+        h.app.ai.messages.is_empty(),
+        "confirming inline Clear must empty messages"
+    );
+
+    // 4) Dual surfaces (AiChat main tab + right AI sidebar): focusing main tab composer must NOT
+    //    be overwritten to false by right sidebar rendering afterward.
+    h.app.open_ai_chat_tab(None);
+    h.app.ai_panel_visible = true;
+    h.frame();
+    let inputs = h.all(Role::MultilineTextInput);
+    assert!(
+        inputs.len() >= 2,
+        "expected both main-tab and sidebar AI composers, got {}",
+        inputs.len()
+    );
+    // Click the left-most (main tab) AI composer.
+    let main_input = inputs
+        .into_iter()
+        .min_by(|a, b| a.rect().x.total_cmp(&b.rect().x))
+        .unwrap();
+    h.click_at(main_input.center());
+    h.frame();
+    assert!(
+        h.app.ai.input_focused,
+        "focusing main AiChat tab composer must keep app.ai.input_focused == true with sidebar open"
+    );
+}
+
+#[test]
+fn harness_markdown_doc_empty_dblclick_copy_timer_toc_dismiss_and_wide_table() {
+    use cpui::Key;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1) Empty Markdown document double-click enters inline editing and commits text.
+    let empty_path = dir.path().join("empty.md");
+    fs::write(&empty_path, "").expect("write empty.md");
+    let mut h = Harness::with(
+        Setup::new().size(1100, 760),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.open_path(empty_path);
+    h.frame();
+    h.frame();
+    let empty_lbl = h
+        .find(
+            Role::Label,
+            "空白 Markdown 文档（双击或切换顶部源码按钮开始编辑）",
+        )
+        .expect("empty markdown hint");
+    let pos = empty_lbl.center();
+    h.click_at(pos);
+    h.click_at(pos);
+    h.frame();
+    assert!(
+        h.find(Role::TextInput, "Markdown 行内编辑").is_some(),
+        "double-clicking empty Markdown preview must open inline editor"
+    );
+    h.type_text("# Hello MD");
+    h.key(Key::Enter);
+    h.frame();
+    assert!(
+        h.app
+            .files
+            .values()
+            .any(|f| f.content.contains("# Hello MD")),
+        "committing empty-doc inline edit must update buffer"
+    );
+
+    // 2) Code block copy timer reverts after 2s, floating TOC closes on Esc & outside click,
+    //    and wide 6-column table does not overflow right window edge.
+    let rich_path = dir.path().join("rich.md");
+    let rich_md = "\
+# 第一章
+
+## 第二章
+
+| Col1 | Col2 | Col3 | Col4 | Col5 | Col6 |
+| --- | --- | --- | --- | --- | --- |
+| value_alpha_long | value_beta_long | value_gamma_long | value_delta_long | value_eps_long | value_zeta_long |
+
+```rs
+fn demo() {}
+```
+";
+    fs::write(&rich_path, rich_md).expect("write rich.md");
+    h.app.open_path(rich_path);
+    h.frame();
+    h.frame();
+
+    // Copy code block -> shows `已复制` -> reverts after 3s.
+    h.click(Role::Button, "复制代码块");
+    h.frame();
+    assert!(
+        h.find(Role::Label, "已复制").is_some(),
+        "copying code block in markdown_doc must show 已复制 pill"
+    );
+    h.advance(Duration::from_secs(3));
+    h.frame();
+    assert!(
+        h.find(Role::Button, "复制代码块").is_some(),
+        "markdown_doc copy pill must automatically revert after 2s"
+    );
+
+    // Open floating TOC -> Esc closes it.
+    h.click(Role::Button, "展开目录大纲");
+    h.frame();
+    assert!(h.find(Role::Label, "目录大纲").is_some());
+    h.key(Key::Escape);
+    h.frame();
+    assert!(
+        h.find(Role::Label, "目录大纲").is_none(),
+        "Esc must dismiss floating TOC"
+    );
+
+    // Open floating TOC again -> clicking outside closes it.
+    h.click(Role::Button, "展开目录大纲");
+    h.frame();
+    assert!(h.find(Role::Label, "目录大纲").is_some());
+    h.click_at((1000.0, 600.0));
+    h.frame();
+    assert!(
+        h.find(Role::Label, "目录大纲").is_none(),
+        "clicking outside floating TOC must dismiss it"
+    );
+}

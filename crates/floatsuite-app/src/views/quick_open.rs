@@ -5,15 +5,161 @@
 //! enabled plugin pages, and loaded SQLite tables with zero disk IO per frame.
 
 use std::collections::HashSet;
+use std::hash::Hasher as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use cpui::accesskit::Role;
 use cpui::{Color, IconName, Key, Sizing, Tone, Ui};
 use floatsuite_core::search::{fuzzy_match_path, parse_quick_open_input};
 
-use crate::state::{FloatSuiteApp, QuickOpenModule, QuickOpenTarget};
+use crate::state::{FloatSuiteApp, QuickOpenEntry, QuickOpenModule, QuickOpenTarget};
 use crate::views::sidebar::icon_for_file;
 use crate::views::{active_tab_bg, card_border, chrome_icon};
+
+#[derive(Default)]
+struct QuickOpenRankCache {
+    query: String,
+    entries_len: usize,
+    entries_sig: u64,
+    open_paths_hash: u64,
+    valid: bool,
+    ranked: Arc<Vec<(i32, usize)>>,
+}
+
+fn hash_u64<T: std::hash::Hash>(val: &T) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    val.hash(&mut h);
+    h.finish()
+}
+
+fn entries_signature(entries: &[QuickOpenEntry]) -> u64 {
+    let mut sig = hash_u64(&(entries.as_ptr() as usize, entries.len()));
+    if let Some(first) = entries.first() {
+        sig ^= hash_u64(&first.match_key).rotate_left(7);
+    }
+    if entries.len() > 2 {
+        sig ^= hash_u64(&entries[entries.len() / 2].match_key).rotate_left(17);
+    }
+    if entries.len() > 1
+        && let Some(last) = entries.last()
+    {
+        sig ^= hash_u64(&last.match_key).rotate_left(29);
+    }
+    sig
+}
+
+fn open_paths_signature(app: &FloatSuiteApp) -> u64 {
+    let mut acc: u64 = (app.files.len() as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    for f in app.files.values() {
+        acc ^= hash_u64(&f.path).rotate_left(11);
+    }
+    acc
+}
+
+/// Zero-allocation ASCII subsequence scorer matching `fuzzy_match_path` semantics, falling back
+/// to `fuzzy_match_path` only when either query or path contains non-ASCII characters.
+fn fuzzy_score_path_fast(
+    q_ascii: Option<&[u8]>,
+    raw_query: &str,
+    relative_path: &str,
+) -> Option<i32> {
+    if let Some(qb) = q_ascii {
+        if qb.is_empty() {
+            return Some(0);
+        }
+        if relative_path.is_ascii() {
+            return score_ascii_subsequence(qb, relative_path.as_bytes());
+        }
+    }
+    fuzzy_match_path(raw_query, relative_path).map(|(score, _)| score)
+}
+
+fn score_ascii_subsequence(q_lower: &[u8], path: &[u8]) -> Option<i32> {
+    let basename_start = path
+        .iter()
+        .rposition(|&b| b == b'/' || b == b'\\')
+        .map_or(0, |i| i + 1);
+
+    // Check if subsequence matches inside basename first, else from index 0.
+    let start_pos = if has_ascii_subseq(q_lower, path, basename_start) {
+        basename_start
+    } else if basename_start > 0 && has_ascii_subseq(q_lower, path, 0) {
+        0
+    } else {
+        return None;
+    };
+
+    let mut score: i32 = 0;
+    let mut prev_idx: Option<usize> = None;
+    let mut qi = 0usize;
+    for (idx, &raw_b) in path.iter().enumerate().skip(start_pos) {
+        if raw_b.to_ascii_lowercase() == q_lower[qi] {
+            score += 10;
+            if idx >= basename_start {
+                score += 18;
+            }
+            if idx == basename_start {
+                score += 30;
+            }
+            if let Some(prev) = prev_idx {
+                if idx == prev + 1 {
+                    score += 22;
+                } else {
+                    score -= ((idx - prev) as i32).min(12);
+                }
+            }
+            if idx == 0 {
+                score += 18;
+            } else {
+                let prev_b = path[idx - 1];
+                if matches!(prev_b, b'/' | b'\\' | b'_' | b'-' | b'.' | b' ') {
+                    score += 24;
+                } else if prev_b.is_ascii_lowercase() && raw_b.is_ascii_uppercase() {
+                    score += 16;
+                }
+            }
+            prev_idx = Some(idx);
+            qi += 1;
+            if qi == q_lower.len() {
+                break;
+            }
+        }
+    }
+
+    let basename = &path[basename_start..];
+    if basename.len() == q_lower.len()
+        && basename
+            .iter()
+            .zip(q_lower.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    {
+        score += 200;
+    } else if basename.len() >= q_lower.len()
+        && basename[..q_lower.len()]
+            .iter()
+            .zip(q_lower.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    {
+        score += 80;
+    }
+    score -= (path.len() as i32).min(120) / 3;
+    Some(score)
+}
+
+#[inline]
+fn has_ascii_subseq(q_lower: &[u8], path: &[u8], start: usize) -> bool {
+    let mut qi = 0usize;
+    for &b in &path[start..] {
+        if b.to_ascii_lowercase() == q_lower[qi] {
+            qi += 1;
+            if qi == q_lower.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Renders any active top-center navigation overlay (Quick Open or Go to Line) inside the root
 /// workbench `ui.stack()`.
@@ -51,33 +197,72 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     };
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
 
-    // Open files receive a small priority boost so active workspace files rank near the top.
-    let open_paths: HashSet<&PathBuf> = app.files.values().map(|f| &f.path).collect();
+    // Cache ranked results in `ui.local_mut` so idle/arrow/hover frames do zero O(N log N) work.
     let (path_query, jump_line_1, jump_col_1) = parse_quick_open_input(&app.quick_open.query);
+    let entries_len = app.quick_open.entries.len();
+    let entries_sig = entries_signature(&app.quick_open.entries);
+    let open_hash = open_paths_signature(app);
 
-    let mut ranked: Vec<(i32, usize)> = app
-        .quick_open
-        .entries
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, entry)| {
-            let (mut score, _) = fuzzy_match_path(path_query, &entry.match_key)?;
-            score += entry.priority_boost;
-            if let QuickOpenTarget::File(p) = &entry.target
-                && open_paths.contains(p)
-            {
-                score += 40;
+    let ranked: Arc<Vec<(i32, usize)>> = ui.local_mut(
+        ("quick_open_rank_cache", 0u8),
+        QuickOpenRankCache::default,
+        |cache| {
+            let hit = cache.valid
+                && cache.entries_len == entries_len
+                && cache.entries_sig == entries_sig
+                && cache.open_paths_hash == open_hash
+                && cache.query == path_query;
+            if !hit {
+                let open_paths: HashSet<&PathBuf> = app.files.values().map(|f| &f.path).collect();
+                let q_ascii: Option<Vec<u8>> = if path_query.is_ascii() {
+                    Some(
+                        path_query
+                            .bytes()
+                            .filter(|b| !b.is_ascii_whitespace())
+                            .map(|b| b.to_ascii_lowercase())
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                let mut rows: Vec<(i32, usize)> = app
+                    .quick_open
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, entry)| {
+                        let mut score = fuzzy_score_path_fast(
+                            q_ascii.as_deref(),
+                            path_query,
+                            &entry.match_key,
+                        )?;
+                        score += entry.priority_boost;
+                        if let QuickOpenTarget::File(p) = &entry.target
+                            && open_paths.contains(p)
+                        {
+                            score += 40;
+                        }
+                        Some((score, idx))
+                    })
+                    .collect();
+                rows.sort_by(|a, b| {
+                    b.0.cmp(&a.0).then_with(|| {
+                        app.quick_open.entries[a.1]
+                            .match_key
+                            .cmp(&app.quick_open.entries[b.1].match_key)
+                    })
+                });
+                cache.query.clear();
+                cache.query.push_str(path_query);
+                cache.entries_len = entries_len;
+                cache.entries_sig = entries_sig;
+                cache.open_paths_hash = open_hash;
+                cache.valid = true;
+                cache.ranked = Arc::new(rows);
             }
-            Some((score, idx))
-        })
-        .collect();
-    ranked.sort_by(|a, b| {
-        b.0.cmp(&a.0).then_with(|| {
-            app.quick_open.entries[a.1]
-                .match_key
-                .cmp(&app.quick_open.entries[b.1].match_key)
-        })
-    });
+            Arc::clone(&cache.ranked)
+        },
+    );
 
     if ranked.is_empty() {
         app.quick_open.selected = 0;
@@ -88,16 +273,31 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut chosen: Option<QuickOpenTarget> = None;
     let mut want_close = false;
     let mut want_commit = false;
+    let mut nav_moved = false;
 
-    if ui.key_pressed(Key::Escape) {
+    if ui.take_key(Key::Escape) {
         want_close = true;
     }
-    if ui.key_pressed(Key::Down) && !ranked.is_empty() {
+    if !ranked.is_empty() && ui.take_key(Key::Down) {
         app.quick_open.selected = (app.quick_open.selected + 1) % ranked.len();
+        nav_moved = true;
     }
-    if ui.key_pressed(Key::Up) && !ranked.is_empty() {
+    if !ranked.is_empty() && ui.take_key(Key::Up) {
         app.quick_open.selected = (app.quick_open.selected + ranked.len() - 1) % ranked.len();
+        nav_moved = true;
     }
+
+    // Full-window transparent backdrop catcher so clicking outside dismisses Quick Open cleanly
+    // without interacting with the workbench underneath.
+    ui.row().absolute().inset(0).children(|ui| {
+        let backdrop = ui
+            .canvas(Sizing::FILL, Sizing::FILL)
+            .aria_label("关闭快速打开")
+            .paint(|_| {});
+        if backdrop.pressed() || backdrop.clicked() {
+            want_close = true;
+        }
+    });
 
     let visible_rows = ranked.len().min(10);
     let list_h = (visible_rows as f32) * 28.0;
@@ -150,7 +350,8 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     ui.text("没有匹配的文件或模块").text_sm().muted();
                 });
             } else {
-                ui.list(ranked.len())
+                let list_resp = ui
+                    .list(ranked.len())
                     .row_height(28.0)
                     .h(list_h)
                     .show(|ui, row_idx| {
@@ -229,6 +430,9 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             }
                         });
                     });
+                if nav_moved {
+                    ui.scroll_to_row(&list_resp, app.quick_open.selected);
+                }
             }
         });
 
@@ -263,9 +467,20 @@ fn show_goto_line(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let mut want_commit = false;
     let mut want_cancel = false;
 
-    if ui.key_pressed(Key::Escape) {
+    if ui.take_key(Key::Escape) {
         want_cancel = true;
     }
+
+    // Transparent full-window backdrop catcher so clicking outside dismisses Go to Line.
+    ui.row().absolute().inset(0).children(|ui| {
+        let backdrop = ui
+            .canvas(Sizing::FILL, Sizing::FILL)
+            .aria_label("关闭跳转到行")
+            .paint(|_| {});
+        if backdrop.pressed() || backdrop.clicked() {
+            want_cancel = true;
+        }
+    });
 
     ui.row()
         .absolute()

@@ -10,7 +10,7 @@ use cpui::{Align, Color, IconName, LineCap, Path, Side, StrokeStyle, Ui};
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{
     AiImageAttachment, AiQueuedPrompt, AiRole, AiToolCallStep, FloatSuiteApp,
-    MAX_AI_MESSAGE_IMAGES, SettingsSection,
+    MAX_AI_MESSAGE_IMAGES, SettingsSection, TabKind,
 };
 use crate::views::markdown::{MarkdownAction, show_markdown_streaming};
 use crate::views::{
@@ -181,6 +181,11 @@ fn show_ai_surface(
     let mut open_link: Option<String> = None;
 
     let has_workspace = app.workspace.is_some();
+    let active_tab_is_ai_chat = app
+        .active_tab_id
+        .and_then(|id| app.tabs.iter().find(|t| t.id == id))
+        .is_some_and(|t| matches!(t.kind, TabKind::AiChat(_)));
+    let dual_ai_surfaces = app.ai_panel_visible && active_tab_is_ai_chat;
     let has_active_ctx = has_workspace && app.ai.messages.is_empty() && app.has_active_ai_context();
     let ctx_usage = app.ai_context_usage();
     let cfg = &app.global_dir.config;
@@ -190,6 +195,34 @@ fn show_ai_surface(
     let reasoning_effort = cfg.ai_reasoning_effort.as_str();
     let clipboard = &app.clipboard;
     let ai = &mut app.ai;
+
+    // Clear stale `ai.model_filter` whenever the configured provider endpoint changes.
+    let provider_changed = ui.local_mut(
+        ("ai_model_provider_key", is_main_tab),
+        || Option::<String>::None,
+        |last| match last.as_deref() {
+            Some(prev) if prev == base_url => false,
+            Some(_) => {
+                *last = Some(base_url.to_owned());
+                true
+            }
+            None => {
+                *last = Some(base_url.to_owned());
+                false
+            }
+        },
+    );
+    if provider_changed {
+        ai.model_filter.clear();
+    }
+
+    let confirm_clear_key = ("ai_confirm_clear", is_main_tab);
+    let mut confirm_clear = ui.local(confirm_clear_key, || false);
+    if ai.messages.is_empty() && !ai.sending {
+        confirm_clear = false;
+    }
+    let mut hist_popover_rendered = false;
+    let mut model_popover_rendered = false;
 
     let sending = ai.sending;
     let active_session_id = ai.active_session_id;
@@ -264,15 +297,22 @@ fn show_ai_surface(
                 .items_center()
                 .children(|ui| {
                     ui.icon(IconName::MessageSquare).size(14).text_color(t.accent);
-                    ui.text(header_title)
-                        .text_size(if is_main_tab { 13.0 } else { 12.5 })
-                        .truncate();
-                    if is_main_tab && !messages.is_empty() {
-                        ui.text(format_args!("{} 条消息", messages.len()))
-                            .text_size(11.0)
-                            .muted();
-                    }
-                    ui.spacer();
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .overflow_hidden()
+                        .gap(6)
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(header_title)
+                                .text_size(if is_main_tab { 13.0 } else { 12.5 })
+                                .truncate();
+                            if is_main_tab && !messages.is_empty() {
+                                ui.text(format_args!("{} 条消息", messages.len()))
+                                    .text_size(11.0)
+                                    .muted();
+                            }
+                        });
                     with_chrome_icons(ui, |ui| {
                         if has_workspace
                             && ui
@@ -301,6 +341,7 @@ fn show_ai_surface(
                                 .side(Side::Bottom)
                                 .align(Align::End)
                                 .children(|ui| {
+                                    hist_popover_rendered = true;
                                     ui.with_theme(t, |ui| {
                                         show_sessions_popover(
                                             ui,
@@ -335,7 +376,7 @@ fn show_ai_surface(
                             .tooltip("清空当前对话")
                             .clicked()
                         {
-                            action = Some(AiSidebarAction::Clear);
+                            confirm_clear = true;
                         }
                         if ui
                             .button("AI 设置")
@@ -394,6 +435,55 @@ fn show_ai_surface(
                     });
                 });
             ui.separator();
+
+            // 1.5) Inline destructive Clear confirmation banner (zero grey bar; subtle danger tint).
+            if confirm_clear && (!messages.is_empty() || sending) {
+                if ui.take_key(cpui::Key::Escape) {
+                    confirm_clear = false;
+                } else {
+                    ui.row()
+                        .w_fill()
+                        .px(12)
+                        .py(6)
+                        .gap(6)
+                        .items_center()
+                        .bg(t.danger.alpha(if is_dark { 0.16 } else { 0.09 }))
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .min_w(0)
+                                .overflow_hidden()
+                                .children(|ui| {
+                                    ui.text(format_args!(
+                                        "清空当前对话（{} 条）？",
+                                        messages.len()
+                                    ))
+                                    .text_size(11.5)
+                                    .text_color(t.danger)
+                                    .truncate();
+                                });
+                            if ui
+                                .button("取消")
+                                .small()
+                                .ghost()
+                                .aria_label("取消清空对话")
+                                .clicked()
+                            {
+                                confirm_clear = false;
+                            }
+                            if ui
+                                .button("确认清空")
+                                .small()
+                                .danger()
+                                .aria_label("确认清空对话")
+                                .clicked()
+                            {
+                                confirm_clear = false;
+                                action = Some(AiSidebarAction::Clear);
+                            }
+                        });
+                }
+            }
 
             // 2) Actionable banner ONLY when a cloud endpoint is missing its API key.
             if has_workspace && looks_like_cloud_without_key(base_url, api_key) {
@@ -887,7 +977,13 @@ fn show_ai_surface(
             }
 
             // 5) Unified seamless floating Composer dock (unframed multiline input + sleek bottom bar)
-            let was_focused = *ai_input_focused;
+            let surface_focus_key = ("ai_surface_input_focused", is_main_tab);
+            let prev_surface_focused = ui.local(surface_focus_key, || false);
+            let was_focused = if dual_ai_surfaces {
+                prev_surface_focused
+            } else {
+                prev_surface_focused || *ai_input_focused
+            };
             let composer_border = if was_focused {
                 t.accent.alpha(if is_dark { 0.70 } else { 0.55 })
             } else {
@@ -1041,80 +1137,84 @@ fn show_ai_surface(
                             ui.focus(&input_resp);
                             *ai_focus_input = false;
                         }
-                        *ai_input_focused = input_resp.focused();
+                        let this_focused = input_resp.focused();
+                        ui.local_mut(surface_focus_key, || false, |slot| *slot = this_focused);
+                        // MainTab renders before Sidebar in `views/mod.rs`; OR across surfaces so
+                        // dual open surfaces never clobber each other's focus state.
+                        if !dual_ai_surfaces || is_main_tab {
+                            *ai_input_focused = this_focused;
+                        } else {
+                            *ai_input_focused |= this_focused;
+                        }
 
-                        // Sleek composer bottom bar: [model ▾] [中 ▾]   [◔ 1.2K] [🔗] [🖼] [➤]
+                        // Sleek composer bottom bar: adapts cleanly down to 280pt min sidebar width.
                         let bar_avail_w = ui.available_width();
+                        let show_token_text = is_main_tab || bar_avail_w >= 340.0;
+                        let split_toolbar_rows = !is_main_tab && bar_avail_w < 290.0;
                         let model_max_chars = if is_main_tab || bar_avail_w >= 520.0 {
                             48
                         } else if bar_avail_w >= 380.0 {
                             24
                         } else if bar_avail_w >= 300.0 {
-                            16
+                            14
                         } else {
                             11
                         };
-                        ui.row().w_fill().min_w(0).gap(4).items_center().children(|ui| {
-                            if has_workspace {
-                                // Model picker trigger (width-adaptive so wide surfaces show full name)
-                                let display_name = compact_model_label(model, model_max_chars);
-                                let model_trig = ui
-                                    .button(format_args!("{display_name} ▾"))
-                                    .small()
-                                    .ghost()
-                                    .aria_label("AI 模型选择")
-                                    .tooltip(format_args!(
-                                        "切换模型 · 当前: {}",
-                                        if model.is_empty() { "未设置" } else { model }
-                                    ))
-                                    .response();
-                                ui.popover(&model_trig)
-                                    .side(Side::Top)
-                                    .align(Align::Start)
-                                    .children(|ui| {
-                                        ui.with_theme(t, |ui| {
-                                            show_model_picker_popover(
-                                                ui,
-                                                ai_model_filter,
-                                                model,
-                                                models,
-                                                models_loading,
-                                                models_error,
-                                                model_info,
-                                                model_info_loading,
-                                                model_info_error,
-                                                model_info_not_found,
-                                                &mut action,
-                                            );
-                                        });
-                                    });
 
-                                // Direct reasoning tier trigger (shows current tier directly; opens
-                                // a compact 96pt left-aligned popover instead of a wide menu).
-                                let tier_text = reasoning_label(reasoning_effort);
-                                let eff_active =
-                                    !reasoning_effort.is_empty() && reasoning_effort != "none";
-                                let eff_trig = ui
-                                    .row()
-                                    .rounded(6)
-                                    .when(eff_active, |r| {
-                                        r.bg(t.accent.alpha(if is_dark { 0.20 } else { 0.10 }))
-                                    })
-                                    .children(|ui| {
-                                        if eff_active {
-                                            let mut active_t = ui.theme();
-                                            active_t.foreground = t.accent;
-                                            ui.with_theme(active_t, |ui| {
-                                                ui.button(format_args!("{tier_text} ▾"))
-                                                    .small()
-                                                    .ghost()
-                                                    .aria_label("AI 推理档位")
-                                                    .tooltip(format_args!(
-                                                        "推理档位: {tier_text}（点击切换）"
-                                                    ))
-                                                    .response()
-                                            })
-                                        } else {
+                        let render_left_pickers = |ui: &mut Ui<'_>,
+                                                       ai_model_filter: &mut String,
+                                                       action: &mut Option<AiSidebarAction>,
+                                                       model_popover_rendered: &mut bool| {
+                            if !has_workspace {
+                                return;
+                            }
+                            let display_name = compact_model_label(model, model_max_chars);
+                            let model_trig = ui
+                                .button(format_args!("{display_name} ▾"))
+                                .small()
+                                .ghost()
+                                .aria_label("AI 模型选择")
+                                .tooltip(format_args!(
+                                    "切换模型 · 当前: {}",
+                                    if model.is_empty() { "未设置" } else { model }
+                                ))
+                                .response();
+                            ui.popover(&model_trig)
+                                .side(Side::Top)
+                                .align(Align::Start)
+                                .children(|ui| {
+                                    *model_popover_rendered = true;
+                                    ui.with_theme(t, |ui| {
+                                        show_model_picker_popover(
+                                            ui,
+                                            ai_model_filter,
+                                            model,
+                                            models,
+                                            models_loading,
+                                            models_error,
+                                            model_info,
+                                            model_info_loading,
+                                            model_info_error,
+                                            model_info_not_found,
+                                            action,
+                                        );
+                                    });
+                                });
+
+                            let tier_text = reasoning_label(reasoning_effort);
+                            let eff_active =
+                                !reasoning_effort.is_empty() && reasoning_effort != "none";
+                            let eff_trig = ui
+                                .row()
+                                .rounded(6)
+                                .when(eff_active, |r| {
+                                    r.bg(t.accent.alpha(if is_dark { 0.20 } else { 0.10 }))
+                                })
+                                .children(|ui| {
+                                    if eff_active {
+                                        let mut active_t = ui.theme();
+                                        active_t.foreground = t.accent;
+                                        ui.with_theme(active_t, |ui| {
                                             ui.button(format_args!("{tier_text} ▾"))
                                                 .small()
                                                 .ghost()
@@ -1123,310 +1223,407 @@ fn show_ai_surface(
                                                     "推理档位: {tier_text}（点击切换）"
                                                 ))
                                                 .response()
-                                        }
-                                    });
-                                ui.popover(&eff_trig)
-                                    .side(Side::Top)
-                                    .align(Align::Start)
-                                    .children(|ui| {
-                                        let levels: Vec<(String, String)> = model_info
-                                            .filter(|i| !i.reasoning_options.is_empty())
-                                            .map(|i| {
-                                                let mut opts =
-                                                    vec![(String::new(), "默认".to_owned())];
-                                                for lvl in &i.reasoning_options {
-                                                    if !lvl.is_empty() {
-                                                        opts.push((
-                                                            lvl.clone(),
-                                                            reasoning_label(lvl).to_owned(),
-                                                        ));
-                                                    }
+                                        })
+                                    } else {
+                                        ui.button(format_args!("{tier_text} ▾"))
+                                            .small()
+                                            .ghost()
+                                            .aria_label("AI 推理档位")
+                                            .tooltip(format_args!(
+                                                "推理档位: {tier_text}（点击切换）"
+                                            ))
+                                            .response()
+                                    }
+                                });
+                            ui.popover(&eff_trig)
+                                .side(Side::Top)
+                                .align(Align::Start)
+                                .children(|ui| {
+                                    let levels: Vec<(String, String)> = model_info
+                                        .filter(|i| !i.reasoning_options.is_empty())
+                                        .map(|i| {
+                                            let mut opts =
+                                                vec![(String::new(), "默认".to_owned())];
+                                            for lvl in &i.reasoning_options {
+                                                if !lvl.is_empty() {
+                                                    opts.push((
+                                                        lvl.clone(),
+                                                        reasoning_label(lvl).to_owned(),
+                                                    ));
                                                 }
-                                                opts
-                                            })
-                                            .unwrap_or_else(|| {
-                                                vec![
-                                                    (String::new(), "默认".to_owned()),
-                                                    ("none".to_owned(), "关闭".to_owned()),
-                                                    ("low".to_owned(), "低".to_owned()),
-                                                    ("medium".to_owned(), "中".to_owned()),
-                                                    ("high".to_owned(), "高".to_owned()),
-                                                    ("max".to_owned(), "最高".to_owned()),
-                                                ]
-                                            });
-                                        ui.with_theme(t, |ui| {
-                                            ui.column().w(96).p(4).gap(1).children(|ui| {
-                                                ui.text("推理档位")
-                                                    .text_size(10.5)
-                                                    .muted()
-                                                    .mx(7)
-                                                    .my(3);
-                                                for (val, label) in &levels {
-                                                    let active = reasoning_effort == val.as_str();
-                                                    let active_bg = t.accent.alpha(if is_dark {
-                                                        0.20
-                                                    } else {
-                                                        0.10
-                                                    });
-                                                    let row_resp = ui
-                                                        .row()
-                                                        .w_fill()
-                                                        .h(26)
-                                                        .px(7)
-                                                        .gap(5)
-                                                        .items_center()
-                                                        .rounded(6)
-                                                        .when(active, |r| r.bg(active_bg))
-                                                        .when(!active, |r| {
-                                                            r.hover(|s| s.bg(t.muted))
-                                                        })
-                                                        .children_with_response(|ui| {
-                                                            ui.row().w(12).items_center().children(
-                                                                |ui| {
-                                                                    if active {
-                                                                        ui.text("✓")
-                                                                            .text_size(11.0)
-                                                                            .text_color(t.accent);
-                                                                    }
-                                                                },
-                                                            );
-                                                            ui.text(label.as_str())
-                                                                .text_size(12.0)
-                                                                .when(active, |txt| {
-                                                                    txt.text_color(t.accent)
-                                                                });
-                                                        })
-                                                        .1;
-                                                    if row_resp.clicked() {
-                                                        action =
-                                                            Some(AiSidebarAction::SetReasoning(
-                                                                val.clone(),
-                                                            ));
-                                                        ui.close_popover();
-                                                    }
+                                            }
+                                            opts
+                                        })
+                                        .unwrap_or_else(|| {
+                                            vec![
+                                                (String::new(), "默认".to_owned()),
+                                                ("none".to_owned(), "关闭".to_owned()),
+                                                ("low".to_owned(), "低".to_owned()),
+                                                ("medium".to_owned(), "中".to_owned()),
+                                                ("high".to_owned(), "高".to_owned()),
+                                                ("max".to_owned(), "最高".to_owned()),
+                                            ]
+                                        });
+                                    ui.with_theme(t, |ui| {
+                                        ui.column().w(96).p(4).gap(1).children(|ui| {
+                                            ui.text("推理档位")
+                                                .text_size(10.5)
+                                                .muted()
+                                                .mx(7)
+                                                .my(3);
+                                            for (val, label) in &levels {
+                                                let active = reasoning_effort == val.as_str();
+                                                let active_bg = t.accent.alpha(if is_dark {
+                                                    0.20
+                                                } else {
+                                                    0.10
+                                                });
+                                                let row_resp = ui
+                                                    .row()
+                                                    .w_fill()
+                                                    .h(26)
+                                                    .px(7)
+                                                    .gap(5)
+                                                    .items_center()
+                                                    .rounded(6)
+                                                    .when(active, |r| r.bg(active_bg))
+                                                    .when(!active, |r| {
+                                                        r.hover(|s| s.bg(t.muted))
+                                                    })
+                                                    .children_with_response(|ui| {
+                                                        ui.row().w(12).items_center().children(
+                                                            |ui| {
+                                                                if active {
+                                                                    ui.text("✓")
+                                                                        .text_size(11.0)
+                                                                        .text_color(t.accent);
+                                                                }
+                                                            },
+                                                        );
+                                                        ui.text(label.as_str())
+                                                            .text_size(12.0)
+                                                            .when(active, |txt| {
+                                                                txt.text_color(t.accent)
+                                                            });
+                                                    })
+                                                    .1;
+                                                if row_resp.clicked() {
+                                                    *action = Some(AiSidebarAction::SetReasoning(
+                                                        val.clone(),
+                                                    ));
+                                                    ui.close_popover();
                                                 }
-                                            });
+                                            }
                                         });
                                     });
-                            }
+                                });
+                        };
 
-                            ui.spacer();
-
-                            if has_workspace {
-                                // Modern circular context usage ring + compact percentage / token badge
-                                let denom = ctx_usage.limit_tokens.unwrap_or(128_000).max(1);
-                                let ratio =
-                                    (ctx_usage.total_tokens as f32 / denom as f32).clamp(0.0, 1.0);
-                                let ring_color = if ctx_usage.limit_tokens.is_some() && ratio >= 0.90
-                                {
-                                    t.danger
-                                } else if ctx_usage.limit_tokens.is_some() && ratio >= 0.75 {
-                                    t.warning
-                                } else {
-                                    t.accent
-                                };
-                                let track_color = t.border_strong;
-                                let stat_text = if let Some(limit) = ctx_usage.limit_tokens {
-                                    format!(
-                                        "{}/{}",
-                                        format_compact_tokens(ctx_usage.total_tokens),
-                                        format_token_count(limit)
-                                    )
-                                } else {
-                                    format_compact_tokens(ctx_usage.total_tokens)
-                                };
-                                let ctx_tip = if let Some(limit) = ctx_usage.limit_tokens {
-                                    let pct = (ctx_usage.total_tokens as f64 / limit.max(1) as f64)
-                                        * 100.0;
-                                    format!(
-                                        "上下文占用: {} / {} ({pct:.1}%)",
-                                        format_compact_tokens(ctx_usage.total_tokens),
-                                        format_token_count(limit)
-                                    )
-                                } else {
-                                    format!(
-                                        "当前上下文约 {} tokens（模型上限未知）",
+                        let render_right_controls =
+                            |ui: &mut Ui<'_>,
+                             action: &mut Option<AiSidebarAction>,
+                             confirm_clear: &mut bool| {
+                                if has_workspace {
+                                    // Modern circular context usage ring + optional compact token badge
+                                    let denom = ctx_usage.limit_tokens.unwrap_or(128_000).max(1);
+                                    let ratio = (ctx_usage.total_tokens as f32 / denom as f32)
+                                        .clamp(0.0, 1.0);
+                                    let ring_color =
+                                        if ctx_usage.limit_tokens.is_some() && ratio >= 0.90 {
+                                            t.danger
+                                        } else if ctx_usage.limit_tokens.is_some() && ratio >= 0.75
+                                        {
+                                            t.warning
+                                        } else {
+                                            t.accent
+                                        };
+                                    let track_color = t.border_strong;
+                                    let stat_text = if let Some(limit) = ctx_usage.limit_tokens {
+                                        format!(
+                                            "{}/{}",
+                                            format_compact_tokens(ctx_usage.total_tokens),
+                                            format_token_count(limit)
+                                        )
+                                    } else {
                                         format_compact_tokens(ctx_usage.total_tokens)
-                                    )
-                                };
+                                    };
+                                    let ctx_tip = if let Some(limit) = ctx_usage.limit_tokens {
+                                        let pct = (ctx_usage.total_tokens as f64
+                                            / limit.max(1) as f64)
+                                            * 100.0;
+                                        format!(
+                                            "上下文占用: {} / {} ({pct:.1}%)",
+                                            format_compact_tokens(ctx_usage.total_tokens),
+                                            format_token_count(limit)
+                                        )
+                                    } else {
+                                        format!(
+                                            "当前上下文约 {} tokens（模型上限未知）",
+                                            format_compact_tokens(ctx_usage.total_tokens)
+                                        )
+                                    };
 
-                                let ctx_trig = ui
-                                    .row()
-                                    .px(5)
-                                    .py(3)
-                                    .gap(4)
-                                    .rounded(6)
-                                    .items_center()
-                                    .hover(|s| s.bg(t.muted))
-                                    .children_with_response(|ui| {
-                                        ui.canvas(14, 14).pointer_events_none().paint(|p| {
-                                            p.circle((7.0, 7.0), 5.0, 1.6, track_color);
-                                            if ratio > 0.002 {
-                                                let sweep = (ratio * TAU).max(0.22);
-                                                let mut arc = Path::new();
-                                                arc.arc(
-                                                    (7.0, 7.0),
-                                                    5.0,
-                                                    -FRAC_PI_2,
-                                                    -FRAC_PI_2 + sweep,
-                                                );
-                                                p.stroke_path(
-                                                    &arc,
-                                                    StrokeStyle::new(1.6).cap(LineCap::Round),
+                                    let ctx_trig = ui
+                                        .row()
+                                        .px(5)
+                                        .py(3)
+                                        .gap(4)
+                                        .rounded(6)
+                                        .items_center()
+                                        .hover(|s| s.bg(t.muted))
+                                        .children_with_response(|ui| {
+                                            ui.canvas(14, 14)
+                                                .pointer_events_none()
+                                                .aria_label(ctx_tip.as_str())
+                                                .paint(|p| {
+                                                    p.circle((7.0, 7.0), 5.0, 1.6, track_color);
+                                                    if ratio > 0.002 {
+                                                        let sweep = (ratio * TAU).max(0.22);
+                                                        let mut arc = Path::new();
+                                                        arc.arc(
+                                                            (7.0, 7.0),
+                                                            5.0,
+                                                            -FRAC_PI_2,
+                                                            -FRAC_PI_2 + sweep,
+                                                        );
+                                                        p.stroke_path(
+                                                            &arc,
+                                                            StrokeStyle::new(1.6)
+                                                                .cap(LineCap::Round),
+                                                            ring_color,
+                                                        );
+                                                    }
+                                                });
+                                            if show_token_text {
+                                                ui.text(format_args!("{stat_text}"))
+                                                    .text_size(11.0)
+                                                    .tabular_nums(true)
+                                                    .muted();
+                                            }
+                                        })
+                                        .1;
+                                    ui.popover(&ctx_trig)
+                                        .side(Side::Top)
+                                        .align(Align::End)
+                                        .children(|ui| {
+                                            ui.with_theme(t, |ui| {
+                                                show_context_usage_popover(
+                                                    ui,
+                                                    ctx_usage,
+                                                    &ctx_tip,
+                                                    messages.len(),
+                                                    ratio,
                                                     ring_color,
+                                                    confirm_clear,
                                                 );
+                                            });
+                                        });
+
+                                    // Attach active HTTP flow / Repeater context toggle
+                                    let ctx_active = attached_label.is_some();
+                                    ui.row()
+                                        .rounded(6)
+                                        .when(ctx_active, |r| {
+                                            r.bg(t.accent.alpha(if is_dark { 0.22 } else { 0.12 }))
+                                        })
+                                        .children(|ui| {
+                                            let show_btn = |ui: &mut Ui<'_>| {
+                                                if ui
+                                                    .button("引用当前流量")
+                                                    .icon(IconName::Link)
+                                                    .icon_only()
+                                                    .small()
+                                                    .ghost()
+                                                    .aria_label("引用当前流量")
+                                                    .tooltip("附带当前 History / Proxy / Repeater 请求上下文")
+                                                    .clicked()
+                                                {
+                                                    *action = Some(AiSidebarAction::ToggleContext);
+                                                }
+                                            };
+                                            if ctx_active {
+                                                let mut active_t = ui.theme();
+                                                active_t.foreground = t.accent;
+                                                ui.with_theme(active_t, show_btn);
+                                            } else {
+                                                with_chrome_icons(ui, show_btn);
                                             }
                                         });
-                                        ui.text(format_args!("{stat_text}"))
-                                            .text_size(11.0)
-                                            .tabular_nums(true)
-                                            .muted();
-                                    })
-                                    .1;
-                                // Invisible accessible tooltip/popover anchor for context breakdown
-                                ui.popover(&ctx_trig)
-                                    .side(Side::Top)
-                                    .align(Align::End)
-                                    .children(|ui| {
-                                        ui.with_theme(t, |ui| {
-                                            show_context_usage_popover(
-                                                ui,
-                                                ctx_usage,
-                                                &ctx_tip,
-                                                messages.len(),
-                                                ratio,
-                                                ring_color,
-                                                &mut action,
-                                            );
+
+                                    // Pick local image file (also supports direct Cmd/Ctrl+V paste)
+                                    let img_active = !pending_images.is_empty();
+                                    ui.row()
+                                        .rounded(6)
+                                        .when(img_active, |r| {
+                                            r.bg(t.accent.alpha(if is_dark { 0.22 } else { 0.12 }))
+                                        })
+                                        .children(|ui| {
+                                            let show_btn = |ui: &mut Ui<'_>| {
+                                                if ui
+                                                    .button("添加图片")
+                                                    .icon(IconName::FileImage)
+                                                    .icon_only()
+                                                    .small()
+                                                    .ghost()
+                                                    .disabled(
+                                                        pending_images.len()
+                                                            >= MAX_AI_MESSAGE_IMAGES,
+                                                    )
+                                                    .aria_label("添加图片")
+                                                    .tooltip(format_args!(
+                                                        "附带图片（最多 {MAX_AI_MESSAGE_IMAGES} 张，也可直接 {mod_key}V 粘贴截图）"
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    *action = Some(AiSidebarAction::PickImage);
+                                                }
+                                            };
+                                            if img_active {
+                                                let mut active_t = ui.theme();
+                                                active_t.foreground = t.accent;
+                                                ui.with_theme(active_t, show_btn);
+                                            } else {
+                                                with_chrome_icons(ui, show_btn);
+                                            }
                                         });
-                                    });
-
-                                // Attach active HTTP flow / Repeater context toggle
-                                let ctx_active = attached_label.is_some();
-                                ui.row()
-                                    .rounded(6)
-                                    .when(ctx_active, |r| {
-                                        r.bg(t.accent.alpha(if is_dark { 0.22 } else { 0.12 }))
-                                    })
-                                    .children(|ui| {
-                                        let show_btn = |ui: &mut Ui<'_>| {
-                                            if ui
-                                                .button("引用当前流量")
-                                                .icon(IconName::Link)
-                                                .icon_only()
-                                                .small()
-                                                .ghost()
-                                                .aria_label("引用当前流量")
-                                                .tooltip("附带当前 History / Proxy / Repeater 请求上下文")
-                                                .clicked()
-                                            {
-                                                action = Some(AiSidebarAction::ToggleContext);
-                                            }
-                                        };
-                                        if ctx_active {
-                                            let mut active_t = ui.theme();
-                                            active_t.foreground = t.accent;
-                                            ui.with_theme(active_t, show_btn);
-                                        } else {
-                                            with_chrome_icons(ui, show_btn);
-                                        }
-                                    });
-
-                                // Pick local image file (also supports direct Cmd/Ctrl+V paste)
-                                let img_active = !pending_images.is_empty();
-                                ui.row()
-                                    .rounded(6)
-                                    .when(img_active, |r| {
-                                        r.bg(t.accent.alpha(if is_dark { 0.22 } else { 0.12 }))
-                                    })
-                                    .children(|ui| {
-                                        let show_btn = |ui: &mut Ui<'_>| {
-                                            if ui
-                                                .button("添加图片")
-                                                .icon(IconName::FileImage)
-                                                .icon_only()
-                                                .small()
-                                                .ghost()
-                                                .disabled(
-                                                    pending_images.len() >= MAX_AI_MESSAGE_IMAGES,
-                                                )
-                                                .aria_label("添加图片")
-                                                .tooltip(format_args!(
-                                                    "附带图片（最多 {MAX_AI_MESSAGE_IMAGES} 张，也可直接 {mod_key}V 粘贴截图）"
-                                                ))
-                                                .clicked()
-                                            {
-                                                action = Some(AiSidebarAction::PickImage);
-                                            }
-                                        };
-                                        if img_active {
-                                            let mut active_t = ui.theme();
-                                            active_t.foreground = t.accent;
-                                            ui.with_theme(active_t, show_btn);
-                                        } else {
-                                            with_chrome_icons(ui, show_btn);
-                                        }
-                                    });
-                            }
-
-                            if sending {
-                                if input_ready && has_workspace {
-                                    if ui
-                                        .button("打断发送")
-                                        .icon(IconName::Zap)
-                                        .icon_only()
-                                        .small()
-                                        .primary()
-                                        .aria_label("立即打断并插入发送")
-                                        .tooltip(format_args!(
-                                            "打断当前输出并立即发送（{mod_key}Enter）"
-                                        ))
-                                        .clicked()
-                                    {
-                                        action = Some(AiSidebarAction::Steer);
-                                    }
-                                    if ui
-                                        .button("排队")
-                                        .icon(IconName::Send)
-                                        .icon_only()
-                                        .small()
-                                        .outline()
-                                        .aria_label("加入待发送队列")
-                                        .tooltip("加入待发送队列，等本轮回答结束后自动发送（Enter）")
-                                        .clicked()
-                                    {
-                                        action = Some(AiSidebarAction::Queue);
-                                    }
                                 }
-                                if ui
-                                    .button("停止")
-                                    .icon(IconName::Pause)
+
+                                if split_toolbar_rows {
+                                    ui.spacer();
+                                }
+
+                                if sending {
+                                    if input_ready && has_workspace {
+                                        if ui
+                                            .button("打断发送")
+                                            .icon(IconName::Zap)
+                                            .icon_only()
+                                            .small()
+                                            .primary()
+                                            .aria_label("立即打断并插入发送")
+                                            .tooltip(format_args!(
+                                                "打断当前输出并立即发送（{mod_key}Enter）"
+                                            ))
+                                            .clicked()
+                                        {
+                                            *action = Some(AiSidebarAction::Steer);
+                                        }
+                                        if ui
+                                            .button("排队")
+                                            .icon(IconName::Send)
+                                            .icon_only()
+                                            .small()
+                                            .outline()
+                                            .aria_label("加入待发送队列")
+                                            .tooltip("加入待发送队列，等本轮回答结束后自动发送（Enter）")
+                                            .clicked()
+                                        {
+                                            *action = Some(AiSidebarAction::Queue);
+                                        }
+                                    }
+                                    if ui
+                                        .button("停止")
+                                        .icon(IconName::Pause)
+                                        .icon_only()
+                                        .small()
+                                        .danger()
+                                        .aria_label("停止 AI 生成")
+                                        .tooltip("停止当前流式输出（Esc）")
+                                        .clicked()
+                                    {
+                                        *action = Some(AiSidebarAction::Stop);
+                                    }
+                                } else if ui
+                                    .button("发送")
+                                    .icon(IconName::Send)
                                     .icon_only()
                                     .small()
-                                    .danger()
-                                    .aria_label("停止 AI 生成")
-                                    .tooltip("停止当前流式输出（Esc）")
+                                    .primary()
+                                    .disabled(!input_ready || !has_workspace)
+                                    .aria_label("发送 AI 消息")
+                                    .tooltip("发送 (Enter 发送，Shift+Enter 换行)")
                                     .clicked()
                                 {
-                                    action = Some(AiSidebarAction::Stop);
+                                    *action = Some(AiSidebarAction::Send);
                                 }
-                            } else if ui
-                                .button("发送")
-                                .icon(IconName::Send)
-                                .icon_only()
-                                .small()
-                                .primary()
-                                .disabled(!input_ready || !has_workspace)
-                                .aria_label("发送 AI 消息")
-                                .tooltip("发送 (Enter 发送，Shift+Enter 换行)")
-                                .clicked()
-                            {
-                                action = Some(AiSidebarAction::Send);
-                            }
-                        });
+                            };
+
+                        if split_toolbar_rows {
+                            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                                if has_workspace {
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .overflow_hidden()
+                                        .gap(4)
+                                        .items_center()
+                                        .children(|ui| {
+                                            render_left_pickers(
+                                                ui,
+                                                ai_model_filter,
+                                                &mut action,
+                                                &mut model_popover_rendered,
+                                            );
+                                        });
+                                }
+                                ui.row()
+                                    .w_fill()
+                                    .min_w(0)
+                                    .gap(4)
+                                    .items_center()
+                                    .children(|ui| {
+                                        render_right_controls(
+                                            ui,
+                                            &mut action,
+                                            &mut confirm_clear,
+                                        );
+                                    });
+                            });
+                        } else {
+                            ui.row().w_fill().min_w(0).gap(4).items_center().children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .min_w(0)
+                                    .overflow_hidden()
+                                    .gap(4)
+                                    .items_center()
+                                    .children(|ui| {
+                                        render_left_pickers(
+                                            ui,
+                                            ai_model_filter,
+                                            &mut action,
+                                            &mut model_popover_rendered,
+                                        );
+                                    });
+                                render_right_controls(ui, &mut action, &mut confirm_clear);
+                            });
+                        }
                     });
             });
         });
+
+    // Clear stale `model_filter` when model picker popover closes, and reset session delete confirm
+    // when history popover closes.
+    let model_popover_closed = ui.local_mut(
+        ("ai_model_popover_open", is_main_tab),
+        || false,
+        |was_open| {
+            let closed = *was_open && !model_popover_rendered;
+            *was_open = model_popover_rendered;
+            closed
+        },
+    );
+    if model_popover_closed {
+        app.ai.model_filter.clear();
+    }
+    if !hist_popover_rendered {
+        ui.local_mut(
+            ("ai_confirm_del_sess", 0u8),
+            || Option::<i64>::None,
+            |slot| *slot = None,
+        );
+    }
+    ui.local_mut(confirm_clear_key, || false, |slot| *slot = confirm_clear);
 
     if let Some(href) = open_link {
         let base = app
@@ -1485,7 +1682,7 @@ fn show_model_picker_popover(
             }
         });
 
-        if models.len() > 6 {
+        if models.len() > 6 || !filter.is_empty() {
             ui.text_input(filter)
                 .placeholder("筛选模型…")
                 .small()
@@ -1558,6 +1755,7 @@ fn show_model_picker_popover(
                                 .1;
                             if row_resp.clicked() {
                                 *action = Some(AiSidebarAction::SelectModel(id.clone()));
+                                filter.clear();
                                 ui.close_popover();
                             }
                         });
@@ -1646,7 +1844,7 @@ fn show_context_usage_popover(
     msg_count: usize,
     ratio: f32,
     bar_color: Color,
-    action: &mut Option<AiSidebarAction>,
+    confirm_clear: &mut bool,
 ) {
     let t = ui.theme();
     let track_bg = t.muted;
@@ -1709,7 +1907,7 @@ fn show_context_usage_popover(
                 .aria_label("从上下文弹窗清空对话")
                 .clicked()
             {
-                *action = Some(AiSidebarAction::Clear);
+                *confirm_clear = true;
                 ui.close_popover();
             }
         }
@@ -2009,6 +2207,8 @@ fn show_sessions_popover(
     action: &mut Option<AiSidebarAction>,
 ) {
     let t = ui.theme();
+    let confirm_key = ("ai_confirm_del_sess", 0u8);
+    let mut confirm_delete_sid = ui.local(confirm_key, || Option::<i64>::None);
     ui.column().w(268).p(8).gap(6).children(|ui| {
         ui.row().w_fill().gap(4).items_center().children(|ui| {
             ui.text(format_args!("历史会话 ({})", sessions.len()))
@@ -2023,6 +2223,7 @@ fn show_sessions_popover(
                 .clicked()
             {
                 *action = Some(AiSidebarAction::NewSession);
+                confirm_delete_sid = None;
                 ui.close_popover();
             }
         });
@@ -2044,6 +2245,7 @@ fn show_sessions_popover(
                         for sess in sessions {
                             let is_active = active_session_id == Some(sess.id);
                             let sid = sess.id;
+                            let confirming_this = confirm_delete_sid == Some(sid);
                             ui.key(("ai-sess-item", sid), |ui| {
                                 ui.row()
                                     .w_fill()
@@ -2078,39 +2280,79 @@ fn show_sessions_popover(
                                                             })
                                                             .truncate();
                                                     });
-                                                ui.text(format_args!("{} 条", sess.message_count))
+                                                if !confirming_this {
+                                                    ui.text(format_args!(
+                                                        "{} 条",
+                                                        sess.message_count
+                                                    ))
                                                     .text_size(10.0)
                                                     .tabular_nums(true)
                                                     .muted();
+                                                }
                                             })
                                             .1;
-                                        if pick.clicked() {
+                                        if pick.clicked() && !confirming_this {
                                             *action = Some(AiSidebarAction::SelectSession(sid));
+                                            confirm_delete_sid = None;
                                             ui.close_popover();
                                         }
-                                        with_chrome_icons(ui, |ui| {
+                                        if confirming_this {
                                             if ui
-                                                .button("删除会话")
-                                                .icon(IconName::Close)
-                                                .icon_only()
+                                                .button("确认删除")
                                                 .small()
-                                                .ghost()
+                                                .danger()
                                                 .aria_label(format_args!(
-                                                    "删除历史会话 {}",
+                                                    "确认删除历史会话 {}",
                                                     sess.title
                                                 ))
-                                                .tooltip("删除此历史会话")
                                                 .clicked()
                                             {
-                                                *action = Some(AiSidebarAction::DeleteSession(sid));
+                                                confirm_delete_sid = None;
+                                                *action =
+                                                    Some(AiSidebarAction::DeleteSession(sid));
                                             }
-                                        });
+                                            with_chrome_icons(ui, |ui| {
+                                                if ui
+                                                    .button("取消删除")
+                                                    .icon(IconName::Close)
+                                                    .icon_only()
+                                                    .small()
+                                                    .ghost()
+                                                    .aria_label("取消删除历史会话")
+                                                    .tooltip("取消")
+                                                    .clicked()
+                                                {
+                                                    confirm_delete_sid = None;
+                                                }
+                                            });
+                                        } else {
+                                            with_chrome_icons(ui, |ui| {
+                                                if ui
+                                                    .button("删除会话")
+                                                    .icon(IconName::Close)
+                                                    .icon_only()
+                                                    .small()
+                                                    .ghost()
+                                                    .aria_label(format_args!(
+                                                        "删除历史会话 {}",
+                                                        sess.title
+                                                    ))
+                                                    .tooltip("删除此历史会话")
+                                                    .clicked()
+                                                {
+                                                    confirm_delete_sid = Some(sid);
+                                                }
+                                            });
+                                        }
                                     });
                             });
                         }
                     });
                 });
         }
+    });
+    ui.local_mut(confirm_key, || Option::<i64>::None, |slot| {
+        *slot = confirm_delete_sid;
     });
 }
 

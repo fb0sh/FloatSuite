@@ -11,6 +11,7 @@ use std::hash::Hasher as _;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, IconName, Key, KeyCode, Rect, Sizing, Ui};
@@ -23,7 +24,7 @@ use crate::views::find_bar::{
 };
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::syntax::{
-    HighlightSpan, SyntaxLang, detect_http_body_section, highlight_http_document_line,
+    HighlightSpan, SyntaxLang, TokenKind, detect_http_body_section, highlight_http_document_line,
     highlight_line, token_style,
 };
 
@@ -61,12 +62,16 @@ const SCROLLBAR_TRACK_W: f32 = 12.0;
 const FALLBACK_CHAR_W: f32 = 7.8;
 const MAX_UNDO_HISTORY: usize = 200;
 const MAX_CACHED_HIGHLIGHT_LINES: usize = 512;
+const MAX_SYNTAX_LEX_LINE_BYTES: usize = 16_384;
+const PLAIN_LONG_LINE_CHUNK_BYTES: usize = 256;
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(300);
 
 /// O(1) content fingerprint for large editor/document buffers:
 /// - Exact full-buffer 64-bit word hash for buffers `<= 16 KiB` (< 0.8 µs).
-/// - Head/tail + cursor/anchor window + 32 strided 32-byte samples + `(len, ptr)` for larger
-///   buffers (< 0.5 µs even on multi-megabyte documents), combined with explicit invalidation on
-///   every in-editor mutation.
+/// - Head/tail + 32 strided 32-byte samples + `(len, ptr)` for larger buffers (< 0.5 µs even on
+///   multi-megabyte documents), combined with explicit invalidation on every in-editor mutation.
+/// - NEVER hashes cursor/anchor positions so cursor & selection moves never invalidate snapshots
+///   or syntax caches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct ContentFingerprint {
     len: usize,
@@ -75,7 +80,7 @@ pub(crate) struct ContentFingerprint {
 }
 
 impl ContentFingerprint {
-    pub(crate) fn compute(content: &str, cursor: usize, anchor: usize) -> Self {
+    pub(crate) fn compute(content: &str, _cursor: usize, _anchor: usize) -> Self {
         let bytes = content.as_bytes();
         let len = bytes.len();
         let ptr = bytes.as_ptr() as usize;
@@ -107,16 +112,6 @@ impl ContentFingerprint {
                 let e = (s + 32).min(len);
                 mix_slice(&mut h, &bytes[s..e]);
             }
-            // Mix a small window around cursor & anchor so any in-place same-len edit near caret
-            // immediately invalidates even without a buffer reallocation.
-            for pos in [cursor, anchor] {
-                let p = pos.min(len);
-                let s = p.saturating_sub(64);
-                let e = (p + 64).min(len);
-                if s < e {
-                    mix_slice(&mut h, &bytes[s..e]);
-                }
-            }
             Self { len, ptr, hash: h }
         }
     }
@@ -138,7 +133,47 @@ struct EditorDocCacheSlot {
     path_hash: u64,
     is_http_message: bool,
     valid: bool,
+    rev: u64,
     snapshot: Option<Arc<EditorDocSnapshot>>,
+}
+
+type EditorAuxCacheKey = (ContentFingerprint, u64, usize, usize, bool);
+
+#[derive(Default)]
+struct EditorAuxCacheSlot {
+    key: Option<EditorAuxCacheKey>,
+    matching_brackets: Option<(usize, usize)>,
+    occurrences: Arc<Vec<Range<usize>>>,
+    active_indent_block: Option<(usize, usize, usize)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UndoBurstKind {
+    InsertChar,
+    Backspace,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct UndoCoalesceSlot {
+    active: Option<(UndoBurstKind, Instant, usize, usize)>,
+}
+
+/// Splits an oversized line (`> 16 KiB`, e.g. minified JSON/JS) into char-boundary plain chunks
+/// so the paint loop can measure only the visible viewport slice and `break` at `pen_x >= w`.
+fn chunk_plain_long_line(line: &str, out: &mut Vec<HighlightSpan>) {
+    let mut start = 0usize;
+    while start < line.len() {
+        let mut end = (start + PLAIN_LONG_LINE_CHUNK_BYTES).min(line.len());
+        while end < line.len() && !line.is_char_boundary(end) {
+            end += 1;
+        }
+        out.push(HighlightSpan {
+            range: start..end,
+            kind: TokenKind::Normal,
+        });
+        start = end;
+    }
 }
 
 fn hash_u64<T: std::hash::Hash>(val: &T) -> u64 {
@@ -359,13 +394,13 @@ fn show_code_canvas_core(
     }
 
     let path_hash = hash_u64(&file.path);
-    let cache_key = (
-        "editor_doc_cache",
-        path_hash,
-        hash_u64(&(aria_prefix, aria_title, is_http_message)),
-    );
-    let fp = ContentFingerprint::compute(&file.content, file.cursor, file.anchor);
-    let doc_snap: Arc<EditorDocSnapshot> = ui.local_mut(
+    let sub_hash = hash_u64(&(aria_prefix, aria_title, is_http_message));
+    let cache_key = ("editor_doc_cache", path_hash, sub_hash);
+    let aux_cache_key = ("editor_aux_cache", path_hash, sub_hash);
+    let hscroll_drag_key = ("editor_hscroll_drag", path_hash, sub_hash);
+    let undo_coalesce_key = ("editor_undo_coalesce", path_hash, sub_hash);
+    let fp = ContentFingerprint::compute(&file.content, 0, 0);
+    let (doc_snap, doc_rev): (Arc<EditorDocSnapshot>, u64) = ui.local_mut(
         cache_key,
         EditorDocCacheSlot::default,
         |slot| {
@@ -390,6 +425,7 @@ fn show_code_canvas_core(
                 slot.path_hash = path_hash;
                 slot.is_http_message = is_http_message;
                 slot.valid = true;
+                slot.rev = slot.rev.wrapping_add(1);
                 slot.snapshot = Some(Arc::new(EditorDocSnapshot {
                     line_starts,
                     max_line_units,
@@ -399,7 +435,10 @@ fn show_code_canvas_core(
                     line_spans: Mutex::new(HashMap::with_capacity(64)),
                 }));
             }
-            Arc::clone(slot.snapshot.as_ref().expect("editor snapshot initialized"))
+            (
+                Arc::clone(slot.snapshot.as_ref().expect("editor snapshot initialized")),
+                slot.rev,
+            )
         },
     );
     let lang = doc_snap.lang;
@@ -484,14 +523,34 @@ fn show_code_canvas_core(
 
     let (cursor_line_idx, _) = byte_to_line_col(&file.content, line_starts, file.cursor);
     let sel_range = ordered_selection(file.anchor, file.cursor);
-    let matching_brackets = find_matching_bracket(&file.content, file.cursor);
-    let occurrences: Vec<Range<usize>> = if !file.find.open {
-        compute_word_occurrences(&file.content, file.anchor, file.cursor, sel_range.as_ref())
-    } else {
-        Vec::new()
-    };
-    let active_indent_block =
-        compute_active_indent_block(&file.content, line_starts, cursor_line_idx);
+    let aux_key: EditorAuxCacheKey = (fp, doc_rev, file.cursor, file.anchor, file.find.open);
+    let (matching_brackets, occurrences, active_indent_block) = ui.local_mut(
+        aux_cache_key,
+        EditorAuxCacheSlot::default,
+        |slot| {
+            if slot.key != Some(aux_key) {
+                slot.matching_brackets = find_matching_bracket(&file.content, file.cursor);
+                slot.occurrences = if !file.find.open {
+                    Arc::new(compute_word_occurrences(
+                        &file.content,
+                        file.anchor,
+                        file.cursor,
+                        sel_range.as_ref(),
+                    ))
+                } else {
+                    Arc::new(Vec::new())
+                };
+                slot.active_indent_block =
+                    compute_active_indent_block(&file.content, line_starts, cursor_line_idx);
+                slot.key = Some(aux_key);
+            }
+            (
+                slot.matching_brackets,
+                Arc::clone(&slot.occurrences),
+                slot.active_indent_block,
+            )
+        },
+    );
     let mut measured_metrics: Option<(f32, f32)> = None;
     let mut measured_viewport: (f32, f32) = (0.0, 0.0);
     let mut canvas_res: Option<cpui::Response> = None;
@@ -500,6 +559,8 @@ fn show_code_canvas_core(
     let scroll_x = file.scroll_x;
     let scroll_y = file.scroll_y;
     let scrollbar_drag = file.scrollbar_drag_y;
+    let mut scrollbar_drag_x = ui.local(hscroll_drag_key, || false);
+    let hscroll_drag_paint = scrollbar_drag_x;
     let find_open = file.find.open;
     let avail_w = ui.available_width();
 
@@ -739,13 +800,15 @@ fn show_code_canvas_core(
                         }
                     }
 
-                    // 2f) Cached syntax-highlighted spans (O(1) hit on unchanged lines)
+                    // 2f) Cached syntax-highlighted spans (O(1) hit on unchanged lines; cap lexing >16 KiB)
                     if !span_cache.contains_key(&line_idx) {
                         if span_cache.len() >= MAX_CACHED_HIGHLIGHT_LINES {
                             span_cache.clear();
                         }
                         let mut spans = Vec::with_capacity(16);
-                        if is_http_message {
+                        if line_str.len() > MAX_SYNTAX_LEX_LINE_BYTES {
+                            chunk_plain_long_line(line_str, &mut spans);
+                        } else if is_http_message {
                             highlight_http_document_line(
                                 line_idx,
                                 line_str,
@@ -761,11 +824,14 @@ fn show_code_canvas_core(
                     if let Some(spans) = span_cache.get(&line_idx) {
                         let mut pen_x = text_origin_x - scroll_x;
                         for span in spans {
+                            if pen_x >= w {
+                                break;
+                            }
                             let Some(slice) = line_str.get(span.range.clone()) else {
                                 continue;
                             };
                             let adv = measure_prefix(p, base_font, slice);
-                            if pen_x + adv > gutter_w && pen_x < w {
+                            if pen_x + adv > gutter_w {
                                 let (color, italic) = token_style(span.kind, is_dark);
                                 let mut font = base_font;
                                 font.italic = italic;
@@ -854,7 +920,7 @@ fn show_code_canvas_core(
                     // 4b) Occurrence ticks (when Find bar is closed)
                     if !find_open && !occurrences.is_empty() {
                         let mut last_px: i32 = -10;
-                        for occ in &occurrences {
+                        for occ in occurrences.iter() {
                             let li = match line_starts.binary_search(&occ.start) {
                                 Ok(i) => i,
                                 Err(i) => i.saturating_sub(1),
@@ -923,6 +989,14 @@ fn show_code_canvas_core(
                 let visible_text_w = (w - text_origin_x - SCROLLBAR_TRACK_W).max(0.0);
                 let max_line_w = max_line_units * char_w;
                 if max_line_w > visible_text_w + 1.0 && visible_text_w > 32.0 {
+                    let canvas_rect = p.response().rect();
+                    let over_hsb = pointer_now.is_some_and(|(px, py)| {
+                        px >= canvas_rect.x + text_origin_x
+                            && px <= canvas_rect.x + w - SCROLLBAR_TRACK_W
+                            && py >= canvas_rect.y + h - SCROLLBAR_TRACK_W
+                            && py <= canvas_rect.y + h
+                    });
+                    let active_hsb = hscroll_drag_paint || over_hsb;
                     let total_w = max_line_w + char_w * 3.0;
                     let max_sx = (total_w - visible_text_w).max(1.0);
                     let track_left = text_origin_x;
@@ -932,9 +1006,13 @@ fn show_code_canvas_core(
                         .min(track_w);
                     let ratio = (scroll_x / max_sx).clamp(0.0, 1.0);
                     let thumb_x = track_left + ratio * (track_w - thumb_w);
-                    let thumb_h = 4.0;
+                    let thumb_h = if active_hsb { 6.0 } else { 4.0 };
                     let thumb_y = h - thumb_h - 3.0;
-                    let thumb_color = t.muted_foreground.alpha(if is_dark { 0.25 } else { 0.20 });
+                    let thumb_color = if active_hsb {
+                        t.muted_foreground.alpha(if is_dark { 0.55 } else { 0.45 })
+                    } else {
+                        t.muted_foreground.alpha(if is_dark { 0.25 } else { 0.20 })
+                    };
                     p.rounded(
                         Rect::new(thumb_x, thumb_y, thumb_w, thumb_h),
                         thumb_h * 0.5,
@@ -988,12 +1066,21 @@ fn show_code_canvas_core(
     file.scroll_y = file.scroll_y.clamp(0.0, max_scroll_y);
     file.scroll_x = file.scroll_x.clamp(0.0, max_scroll_x);
 
-    // Pointer cursor, scrollbar drag, and mouse selection
+    // Pointer cursor, vertical & horizontal scrollbar drag, and mouse selection
     let in_scrollbar = |px: f32| {
         max_scroll_y > 0.0
             && vw > SCROLLBAR_TRACK_W
             && px >= rect.x + vw - SCROLLBAR_TRACK_W
             && px <= rect.x + vw
+    };
+    let h_track_w = (vw - text_origin_x - SCROLLBAR_TRACK_W).max(24.0);
+    let in_h_scrollbar = |px: f32, py: f32| {
+        max_scroll_x > 0.0
+            && vh > SCROLLBAR_TRACK_W
+            && px >= rect.x + text_origin_x
+            && px <= rect.x + vw - SCROLLBAR_TRACK_W
+            && py >= rect.y + vh - SCROLLBAR_TRACK_W
+            && py <= rect.y + vh
     };
 
     if file.scrollbar_drag_y {
@@ -1006,10 +1093,20 @@ fn show_code_canvas_core(
             let frac = ((py - rect.y - 6.0) / (vh - 12.0)).clamp(0.0, 1.0);
             file.scroll_y = (frac * max_scroll_y).round();
         }
+    } else if scrollbar_drag_x {
+        let input = ui.input();
+        if !input.down || input.released || input.cancel {
+            scrollbar_drag_x = false;
+        } else if let Some((px, _)) = ui.pointer()
+            && h_track_w > 1.0
+        {
+            let frac = ((px - rect.x - text_origin_x) / h_track_w).clamp(0.0, 1.0);
+            file.scroll_x = (frac * max_scroll_x).round();
+        }
     } else if res.hovered()
-        && let Some((px, _)) = ui.pointer()
+        && let Some((px, py)) = ui.pointer()
     {
-        if in_scrollbar(px) || px < rect.x + gutter_w {
+        if in_scrollbar(px) || in_h_scrollbar(px, py) || px < rect.x + gutter_w {
             ui.set_cursor(CursorIcon::Default);
         } else {
             ui.set_cursor(CursorIcon::Text);
@@ -1032,7 +1129,7 @@ fn show_code_canvas_core(
             ls + byte_offset_for_x(line_str, rel_x, char_w)
         };
 
-    // Press handling (scrollbar, gutter line select, Shift extend, or start caret/drag)
+    // Press handling (vertical/horizontal scrollbar, gutter line select, Shift extend, or caret/drag)
     if res.pressed()
         && ui.input().pressed
         && let Some((px, py)) = ui.pointer()
@@ -1042,6 +1139,12 @@ fn show_code_canvas_core(
             if vh > 12.0 {
                 let frac = ((py - rect.y - 6.0) / (vh - 12.0)).clamp(0.0, 1.0);
                 file.scroll_y = (frac * max_scroll_y).round();
+            }
+        } else if in_h_scrollbar(px, py) {
+            scrollbar_drag_x = true;
+            if h_track_w > 1.0 {
+                let frac = ((px - rect.x - text_origin_x) / h_track_w).clamp(0.0, 1.0);
+                file.scroll_x = (frac * max_scroll_x).round();
             }
         } else if px < rect.x + gutter_w {
             let rel_y = (py - rect.y + file.scroll_y - TOP_PAD).max(0.0);
@@ -1094,10 +1197,14 @@ fn show_code_canvas_core(
         }
     }
 
+    // Persist horizontal scrollbar drag state in `ui.local_mut`.
+    ui.local_mut(hscroll_drag_key, || false, |slot| *slot = scrollbar_drag_x);
+
     // Double-click selects word; triple-click selects entire line (preserving CRLF boundary).
     if res.clicks() >= 2
         && let Some((px, py)) = ui.pointer()
         && !in_scrollbar(px)
+        && !in_h_scrollbar(px, py)
         && px >= rect.x + gutter_w
     {
         let byte_pos = point_to_byte(
@@ -1138,6 +1245,8 @@ fn show_code_canvas_core(
     }
 
     // Keyboard / IME / Context Menu actions
+    let now = ui.input().time.unwrap_or_else(Instant::now);
+    let mut undo_coalesce = ui.local(undo_coalesce_key, UndoCoalesceSlot::default);
     let mut edited = find_out.edited;
     let mut moved = false;
     let mut want_copy = false;
@@ -1151,8 +1260,12 @@ fn show_code_canvas_core(
     let mut want_delete_lines = false;
     let mut want_dup_or_next = false;
 
+    if find_out.edited {
+        undo_coalesce.active = None;
+    }
+
     if res.focused() {
-        if file.find.open && ui.key_pressed(Key::Escape) {
+        if file.find.open && ui.take_key(Key::Escape) {
             file.find.open = false;
         }
 
@@ -1163,20 +1276,63 @@ fn show_code_canvas_core(
             ime_pasted = ime.pasted();
             if !ime.text().is_empty() {
                 let normalized = ime.text().replace("\r\n", "\n").replace('\r', "\n");
+                let single_char_typing = !ime_pasted
+                    && ordered_selection(file.anchor, file.cursor).is_none()
+                    && normalized.chars().count() == 1
+                    && !normalized.chars().next().is_some_and(char::is_whitespace);
                 if !ime_pasted && normalized.len() == 1 {
                     let ch = normalized.as_bytes()[0] as char;
                     if try_auto_pair_input(file, ch) {
+                        undo_coalesce.active = None;
                         edited = true;
                         moved = true;
                     } else {
-                        push_undo(file);
+                        if single_char_typing {
+                            push_undo_coalesced(
+                                file,
+                                &mut undo_coalesce,
+                                UndoBurstKind::InsertChar,
+                                now,
+                            );
+                        } else {
+                            undo_coalesce.active = None;
+                            push_undo(file);
+                        }
                         replace_selection(file, &normalized);
+                        if single_char_typing {
+                            record_undo_burst(
+                                &mut undo_coalesce,
+                                UndoBurstKind::InsertChar,
+                                now,
+                                file.cursor,
+                                file.content.len(),
+                            );
+                        }
                         edited = true;
                         moved = true;
                     }
                 } else {
-                    push_undo(file);
+                    if single_char_typing {
+                        push_undo_coalesced(
+                            file,
+                            &mut undo_coalesce,
+                            UndoBurstKind::InsertChar,
+                            now,
+                        );
+                    } else {
+                        undo_coalesce.active = None;
+                        push_undo(file);
+                    }
                     replace_selection(file, &normalized);
+                    if single_char_typing {
+                        record_undo_burst(
+                            &mut undo_coalesce,
+                            UndoBurstKind::InsertChar,
+                            now,
+                            file.cursor,
+                            file.content.len(),
+                        );
+                    }
                     edited = true;
                     moved = true;
                 }
@@ -1220,6 +1376,7 @@ fn show_code_canvas_core(
 
         let shift = ui.input().shift;
         if !read_only && ui.take_key(Key::Tab) {
+            undo_coalesce.active = None;
             if shift {
                 if unindent_selected_lines(file) {
                     edited = true;
@@ -1241,6 +1398,7 @@ fn show_code_canvas_core(
         }
 
         if !read_only && ui.key_pressed_on(&res, Key::Enter) {
+            undo_coalesce.active = None;
             push_undo(file);
             let indent = current_line_indent(&file.content, file.cursor.min(file.anchor));
             let mut insertion = String::with_capacity(1 + indent.len());
@@ -1260,6 +1418,7 @@ fn show_code_canvas_core(
                 let (li, _) = byte_to_line_col(&file.content, line_starts, file.cursor);
                 let ls = line_starts[li];
                 if file.cursor > ls || file.anchor != file.cursor {
+                    undo_coalesce.active = None;
                     push_undo(file);
                     if file.anchor == file.cursor {
                         file.anchor = ls;
@@ -1269,15 +1428,22 @@ fn show_code_canvas_core(
                     moved = true;
                 }
             } else if ordered_selection(file.anchor, file.cursor).is_some() {
+                undo_coalesce.active = None;
                 push_undo(file);
                 replace_selection(file, "");
                 edited = true;
                 moved = true;
             } else if !word_del && try_backspace_pair(file) {
+                undo_coalesce.active = None;
                 edited = true;
                 moved = true;
             } else if file.cursor > 0 {
-                push_undo(file);
+                if word_del {
+                    undo_coalesce.active = None;
+                    push_undo(file);
+                } else {
+                    push_undo_coalesced(file, &mut undo_coalesce, UndoBurstKind::Backspace, now);
+                }
                 let prev = if word_del {
                     prev_word_boundary(&file.content, file.cursor)
                 } else {
@@ -1285,6 +1451,15 @@ fn show_code_canvas_core(
                 };
                 file.anchor = prev;
                 replace_selection(file, "");
+                if !word_del {
+                    record_undo_burst(
+                        &mut undo_coalesce,
+                        UndoBurstKind::Backspace,
+                        now,
+                        file.cursor,
+                        file.content.len(),
+                    );
+                }
                 edited = true;
                 moved = true;
             }
@@ -1292,15 +1467,23 @@ fn show_code_canvas_core(
 
         if !read_only && ui.key_pressed_on(&res, Key::Delete) {
             if ordered_selection(file.anchor, file.cursor).is_some() {
+                undo_coalesce.active = None;
                 push_undo(file);
                 replace_selection(file, "");
                 edited = true;
                 moved = true;
             } else if file.cursor < file.content.len() {
-                push_undo(file);
+                push_undo_coalesced(file, &mut undo_coalesce, UndoBurstKind::Delete, now);
                 let next = next_char_boundary(&file.content, file.cursor);
                 file.anchor = next;
                 replace_selection(file, "");
+                record_undo_burst(
+                    &mut undo_coalesce,
+                    UndoBurstKind::Delete,
+                    now,
+                    file.cursor,
+                    file.content.len(),
+                );
                 edited = true;
                 moved = true;
             }
@@ -1492,6 +1675,7 @@ fn show_code_canvas_core(
     }
     if want_cut && let Some(sel) = ordered_selection(file.anchor, file.cursor) {
         clipboard.write_text(ui, &file.content[sel]);
+        undo_coalesce.active = None;
         push_undo(file);
         replace_selection(file, "");
         edited = true;
@@ -1502,12 +1686,14 @@ fn show_code_canvas_core(
         && !text.is_empty()
     {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        undo_coalesce.active = None;
         push_undo(file);
         replace_selection(file, &normalized);
         edited = true;
         moved = true;
     }
     if want_undo && let Some(prev) = file.undo_stack.pop() {
+        undo_coalesce.active = None;
         file.redo_stack.push(EditorSnapshot {
             content: file.content.clone(),
             cursor: file.cursor,
@@ -1522,6 +1708,7 @@ fn show_code_canvas_core(
         moved = true;
     }
     if want_redo && let Some(next) = file.redo_stack.pop() {
+        undo_coalesce.active = None;
         file.undo_stack.push(EditorSnapshot {
             content: file.content.clone(),
             cursor: file.cursor,
@@ -1537,26 +1724,38 @@ fn show_code_canvas_core(
     }
 
     if want_toggle_comment && toggle_line_comment(file, lang) {
+        undo_coalesce.active = None;
         edited = true;
         moved = true;
     }
     if want_move_lines != 0 && move_selected_lines(file, want_move_lines) {
+        undo_coalesce.active = None;
         edited = true;
         moved = true;
     }
     if want_delete_lines && delete_selected_lines(file) {
+        undo_coalesce.active = None;
         edited = true;
         moved = true;
     }
     if want_dup_or_next {
         let (did_edit, did_move) = duplicate_or_select_next(file);
         if did_edit {
+            undo_coalesce.active = None;
             edited = true;
         }
         if did_move {
             moved = true;
         }
     }
+
+    if !edited && moved {
+        // Explicit caret navigation breaks typing-burst coalescing.
+        undo_coalesce.active = None;
+    }
+    ui.local_mut(undo_coalesce_key, UndoCoalesceSlot::default, |slot| {
+        *slot = undo_coalesce;
+    });
 
     if edited {
         file.find.cache_valid = false;
@@ -1650,19 +1849,48 @@ fn ordered_selection(anchor: usize, cursor: usize) -> Option<Range<usize>> {
     }
 }
 
+/// Returns `true` for East Asian Wide / Fullwidth / Emoji characters that occupy 2 monospace cells
+/// (whereas Latin accented letters `é`, box drawing `─`, arrows `→`, and punctuation `—` are 1 cell).
+#[inline]
+fn is_wide_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFF
+    )
+}
+
+#[inline]
+fn char_visual_units(ch: char) -> f32 {
+    if ch == '\t' {
+        2.0
+    } else if ch.is_ascii() || !is_wide_char(ch) {
+        1.0
+    } else {
+        2.0
+    }
+}
+
 fn line_visual_units(line: &str) -> f32 {
     if line.is_ascii() && !line.contains('\t') {
         return line.len() as f32;
     }
     let mut acc = 0.0f32;
     for ch in line.chars() {
-        acc += if ch == '\t' {
-            2.0
-        } else if ch.is_ascii() {
-            1.0
-        } else {
-            1.9
-        };
+        acc += char_visual_units(ch);
     }
     acc
 }
@@ -1674,13 +1902,7 @@ fn line_visual_width(line: &str, char_w: f32) -> f32 {
 fn byte_offset_for_x(line: &str, rel_x: f32, char_w: f32) -> usize {
     let mut acc = 0.0f32;
     for (idx, ch) in line.char_indices() {
-        let w = if ch == '\t' {
-            char_w * 2.0
-        } else if ch.is_ascii() {
-            char_w
-        } else {
-            char_w * 1.9
-        };
+        let w = char_visual_units(ch) * char_w;
         if rel_x < acc + w * 0.5 {
             return idx;
         }
@@ -1809,6 +2031,39 @@ fn push_undo(file: &mut FileTabState) {
         anchor: file.anchor,
     });
     file.redo_stack.clear();
+}
+
+/// Pushes an undo snapshot unless we are continuing a rapid (`< 300ms`) single-character typing
+/// or deletion burst at the exact adjacent cursor position, avoiding repeated full-file clones
+/// per keystroke while preserving exact `EditorSnapshot` compatibility.
+fn push_undo_coalesced(
+    file: &mut FileTabState,
+    slot: &mut UndoCoalesceSlot,
+    kind: UndoBurstKind,
+    now: Instant,
+) {
+    if let Some((prev_kind, prev_at, exp_cursor, exp_len)) = slot.active
+        && prev_kind == kind
+        && now.saturating_duration_since(prev_at) <= UNDO_COALESCE_WINDOW
+        && file.cursor == exp_cursor
+        && file.content.len() == exp_len
+        && !file.undo_stack.is_empty()
+    {
+        file.redo_stack.clear();
+        return;
+    }
+    push_undo(file);
+}
+
+#[inline]
+fn record_undo_burst(
+    slot: &mut UndoCoalesceSlot,
+    kind: UndoBurstKind,
+    now: Instant,
+    cursor_after: usize,
+    len_after: usize,
+) {
+    slot.active = Some((kind, now, cursor_after, len_after));
 }
 
 fn replace_selection(file: &mut FileTabState, replacement: &str) {
@@ -2510,11 +2765,12 @@ fn toggle_line_comment(file: &mut FileTabState, lang: SyntaxLang) -> bool {
 
 /// Moves the current line (or selected lines) up (`dir < 0`) or down (`dir > 0`) via `Alt+Up/Down`.
 fn move_selected_lines(file: &mut FileTabState, dir: isize) -> bool {
-    let (starts, _, _) = scan_document_layout(&file.content);
+    let (starts, _, has_crlf) = scan_document_layout(&file.content);
     let line_count = starts.len();
     if line_count <= 1 {
         return false;
     }
+    let eol = if has_crlf { "\r\n" } else { "\n" };
     let reversed = file.anchor > file.cursor;
     let (sel_start, sel_end) = if reversed {
         (file.cursor, file.anchor)
@@ -2536,31 +2792,26 @@ fn move_selected_lines(file: &mut FileTabState, dir: isize) -> bool {
         return false;
     }
 
-    let line_raw = |idx: usize| -> &str {
-        let s = starts[idx];
-        let e = if idx + 1 < line_count {
-            starts[idx + 1] - 1
-        } else {
-            file.content.len()
-        };
+    let line_clean = |idx: usize| -> &str {
+        let (s, e) = line_byte_bounds(&file.content, &starts, idx);
         &file.content[s..e]
     };
 
-    let mut lines: Vec<&str> = (0..line_count).map(line_raw).collect();
+    let mut lines: Vec<&str> = (0..line_count).map(line_clean).collect();
     let delta_bytes: isize;
     if dir < 0 {
         let swap_idx = first_line - 1;
         let swapped = lines.remove(swap_idx);
-        delta_bytes = -(swapped.len() as isize + 1);
+        delta_bytes = -(swapped.len() as isize + eol.len() as isize);
         lines.insert(last_line, swapped);
     } else {
         let swap_idx = last_line + 1;
         let swapped = lines.remove(swap_idx);
-        delta_bytes = swapped.len() as isize + 1;
+        delta_bytes = swapped.len() as isize + eol.len() as isize;
         lines.insert(first_line, swapped);
     }
 
-    let updated = lines.join("\n");
+    let updated = lines.join(eol);
     push_undo(file);
     file.content = updated;
     let new_start =

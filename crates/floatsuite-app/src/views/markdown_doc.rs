@@ -31,6 +31,9 @@ pub use crate::views::markdown::parse::{MdAlert, TableAlign, heading_slug};
 use crate::views::markdown::parse::{
     MdInline, MdListKind, ParsedBlock, parse_gfm_blocks, parse_inlines, plain_inline_text,
 };
+use crate::views::markdown::{
+    OwnedMdInline, compute_table_column_widths, estimate_table_col_bounds, parse_owned_inlines,
+};
 use crate::views::syntax::{HighlightSpan, SyntaxLang, highlight_line, token_style};
 use crate::views::with_chrome_icons;
 
@@ -569,11 +572,24 @@ pub fn unfold_ancestors_for_line(
     }
 }
 
+enum CachedBlockInlines {
+    None,
+    Single(Vec<OwnedMdInline>),
+    Table {
+        header: Vec<Vec<OwnedMdInline>>,
+        rows: Vec<Vec<Vec<OwnedMdInline>>>,
+    },
+    List(Vec<Vec<OwnedMdInline>>),
+}
+
+type TableColBounds = (Vec<f32>, Vec<f32>);
+
 struct CachedMdDoc {
     blocks: Arc<Vec<MdDocBlock>>,
     headings: Arc<Vec<(u8, String, String, usize)>>,
-    table_weights: Arc<HashMap<usize, Vec<f32>>>,
+    table_bounds: Arc<HashMap<usize, TableColBounds>>,
     code_spans: Arc<HashMap<usize, Vec<Vec<HighlightSpan>>>>,
+    block_inlines: Arc<Vec<CachedBlockInlines>>,
 }
 
 #[derive(Default)]
@@ -606,11 +622,12 @@ fn hash_folded_set(folded: &HashSet<usize>) -> u64 {
 fn build_cached_md_doc(content: &str) -> CachedMdDoc {
     let blocks = parse_markdown_doc(content);
     let mut headings = Vec::new();
-    let mut table_weights = HashMap::new();
+    let mut table_bounds = HashMap::new();
     let mut code_spans = HashMap::new();
+    let mut block_inlines = Vec::with_capacity(blocks.len());
 
     for (idx, b) in blocks.iter().enumerate() {
-        match b {
+        let inlines = match b {
             MdDocBlock::Heading {
                 level,
                 text,
@@ -619,9 +636,38 @@ fn build_cached_md_doc(content: &str) -> CachedMdDoc {
                 ..
             } => {
                 headings.push((*level, plain_heading_text(text), slug.clone(), *start_line));
+                CachedBlockInlines::Single(parse_owned_inlines(text))
+            }
+            MdDocBlock::Paragraph { text, .. } => {
+                CachedBlockInlines::Single(parse_owned_inlines(text))
             }
             MdDocBlock::Table { header, rows, .. } => {
-                table_weights.insert(idx, table_column_weights(header, rows));
+                let row_cells: Vec<Vec<String>> = rows.iter().map(|(_, c)| c.clone()).collect();
+                let (mins, maxs) = estimate_table_col_bounds(header, &row_cells);
+                // Scale slightly up from sidebar 11.5px to document 13px table font size.
+                let scale = 1.15_f32;
+                let mins = mins.into_iter().map(|v| (v * scale).round()).collect();
+                let maxs = maxs.into_iter().map(|v| (v * scale).round()).collect();
+                table_bounds.insert(idx, (mins, maxs));
+                let header_inlines = header.iter().map(|c| parse_owned_inlines(c)).collect();
+                let rows_inlines = rows
+                    .iter()
+                    .map(|(_, cells)| cells.iter().map(|c| parse_owned_inlines(c)).collect())
+                    .collect();
+                CachedBlockInlines::Table {
+                    header: header_inlines,
+                    rows: rows_inlines,
+                }
+            }
+            MdDocBlock::BulletList { items, .. } => {
+                CachedBlockInlines::List(items.iter().map(|i| parse_owned_inlines(&i.text)).collect())
+            }
+            MdDocBlock::OrderedList { items, .. } => {
+                CachedBlockInlines::List(items.iter().map(|i| parse_owned_inlines(&i.text)).collect())
+            }
+            MdDocBlock::Blockquote { lines, .. } => {
+                let joined = lines.join("\n");
+                CachedBlockInlines::Single(parse_owned_inlines(&joined))
             }
             MdDocBlock::CodeBlock { lang, code, .. } => {
                 let syntax_lang = lang_from_fence(lang);
@@ -636,41 +682,20 @@ fn build_cached_md_doc(content: &str) -> CachedMdDoc {
                     })
                     .collect();
                 code_spans.insert(idx, lines);
+                CachedBlockInlines::None
             }
-            _ => {}
-        }
+            MdDocBlock::Rule { .. } => CachedBlockInlines::None,
+        };
+        block_inlines.push(inlines);
     }
 
     CachedMdDoc {
         blocks: Arc::new(blocks),
         headings: Arc::new(headings),
-        table_weights: Arc::new(table_weights),
+        table_bounds: Arc::new(table_bounds),
         code_spans: Arc::new(code_spans),
+        block_inlines: Arc::new(block_inlines),
     }
-}
-
-/// Computes proportional column weights for a GFM table, matching Winc's column sizing so narrow
-/// columns stay compact and long paths/descriptions get generous width without overlapping.
-fn table_column_weights(header: &[String], rows: &[(usize, Vec<String>)]) -> Vec<f32> {
-    fn visual_len(s: &str) -> f32 {
-        plain_heading_text(s)
-            .chars()
-            .map(|c| if c.is_ascii() { 1.0 } else { 1.8 })
-            .sum()
-    }
-    let cols = header.len().max(1);
-    let mut max_w = vec![6.0_f32; cols];
-    for (c, cell) in header.iter().enumerate() {
-        max_w[c] = max_w[c].max(visual_len(cell));
-    }
-    for (_, row) in rows {
-        for (c, cell) in row.iter().enumerate() {
-            if c < cols {
-                max_w[c] = max_w[c].max(visual_len(cell).min(56.0));
-            }
-        }
-    }
-    max_w.into_iter().map(|n| n.clamp(8.0, 56.0)).collect()
 }
 
 /// Entry point called by `show_file_editor` for `.md` / `.markdown` tabs.
@@ -743,24 +768,21 @@ fn show_markdown_split(
                     }
                 });
 
-            // 6px invisible hit target with hairline divider and resize cursor
+            // 6px hit target with hairline divider, pointer tracking, and grab for smooth drag
             let divider_color = if is_dark {
                 Color::hex(0x272e3a)
             } else {
                 Color::hex(0xe5e7eb)
             };
-            let (_, drag_resp) = ui
-                .row()
-                .w(6)
-                .h_fill()
-                .justify_center()
-                .children_with_response(|ui| {
-                    ui.column()
-                        .w(1)
-                        .h_fill()
-                        .bg(divider_color)
-                        .children(|_| {});
+            let drag_resp = ui
+                .canvas(6, cpui::Sizing::FILL)
+                .track_pointer()
+                .aria_label("调整 Markdown 分栏宽度")
+                .paint(move |p| {
+                    let (_, h) = p.size();
+                    p.rect(Rect::new(2.5, 0.0, 1.0, h), divider_color);
                 });
+            ui.grab(&drag_resp);
             if drag_resp.hovered() || dragging.is_some() {
                 ui.set_cursor(CursorIcon::ResizeHorizontal);
             }
@@ -769,7 +791,7 @@ fn show_markdown_split(
             if drag_resp.double_clicked() {
                 file.md_split_ratio = 0.48;
                 dragging = None;
-            } else if drag_resp.pressed() && dragging.is_none() {
+            } else if drag_resp.pressed() && ui.input().pressed && dragging.is_none() {
                 dragging = Some((ptr_x, file.md_split_ratio));
             }
             if let Some((start_x, start_ratio)) = dragging {
@@ -845,9 +867,10 @@ fn show_markdown_preview(
     // Guard against stale inline-edit ranges after external disk reloads or source edits.
     if let Some((es, ee)) = file.md_editing_block {
         let origin_fp = ui.local(("md_edit_origin", path_hash), || Option::<ContentFingerprint>::None);
-        let range_exists = blocks
-            .iter()
-            .any(|b| b.start_line() == es && b.end_line() == ee);
+        let range_exists = (blocks.is_empty() && es == 1 && ee == 1)
+            || blocks
+                .iter()
+                .any(|b| b.start_line() == es && b.end_line() == ee);
         if !range_exists || origin_fp.is_some_and(|ofp| ofp != content_fp) {
             file.md_editing_block = None;
             file.md_editing_draft.clear();
@@ -885,11 +908,12 @@ fn show_markdown_preview(
     let mut commit_edit = false;
     let mut cancel_edit = false;
     let mut copied_code: Option<(usize, String)> = None;
+    let now = ui.input().time.unwrap_or_else(Instant::now);
     let copied_badge = ui.local(("md_copied_block", path_hash), || {
         Option::<(usize, Instant)>::None
     });
     let active_copied = copied_badge.and_then(|(line, at)| {
-        (at.elapsed() < Duration::from_secs(2)).then_some(line)
+        (now.saturating_duration_since(at) < Duration::from_secs(2)).then_some(line)
     });
 
     // Only intercept Cmd/Ctrl+S when an inline block editor is actively open (so its draft gets
@@ -1031,9 +1055,30 @@ fn show_markdown_preview(
                                         }
 
                                         if blocks.is_empty() {
-                                            ui.text("空白 Markdown 文档（双击或切换顶部源码按钮开始编辑）")
-                                                .text_size(14)
-                                                .muted();
+                                            if file.md_editing_block == Some((1, 1)) {
+                                                render_inline_block_editor(
+                                                    file,
+                                                    1,
+                                                    show_gutter,
+                                                    &colors,
+                                                    &mut commit_edit,
+                                                    &mut cancel_edit,
+                                                    ui,
+                                                );
+                                            } else {
+                                                let (_, empty_resp) = ui
+                                                    .row()
+                                                    .w_fill()
+                                                    .py(12)
+                                                    .children_with_response(|ui| {
+                                                        ui.text("空白 Markdown 文档（双击或切换顶部源码按钮开始编辑）")
+                                                            .text_size(14)
+                                                            .muted();
+                                                    });
+                                                if empty_resp.double_clicked() {
+                                                    start_edit = Some((1, 1));
+                                                }
+                                            }
                                         }
                                     });
                             });
@@ -1080,8 +1125,9 @@ fn show_markdown_preview(
         ui.local_mut(
             ("md_copied_block", path_hash),
             || Option::<(usize, Instant)>::None,
-            |slot| *slot = Some((line, Instant::now())),
+            |slot| *slot = Some((line, now)),
         );
+        ui.request_repaint_after(Duration::from_secs(2));
     }
 
     if cancel_edit {
@@ -1171,17 +1217,21 @@ fn render_preview_block(
         return None;
     }
 
+    let cached_inlines = cached_doc.block_inlines.get(idx);
     match block {
         MdDocBlock::Heading {
             level,
-            text,
             start_line,
             ..
         } => {
             let folded = file.md_folded_headings.contains(start_line);
+            let nodes = match cached_inlines {
+                Some(CachedBlockInlines::Single(v)) => v.as_slice(),
+                _ => &[],
+            };
             let resp = render_heading_block(
                 *level,
-                text,
+                nodes,
                 *start_line,
                 folded,
                 show_gutter,
@@ -1195,10 +1245,12 @@ fn render_preview_block(
             }
             Some((*start_line, resp))
         }
-        MdDocBlock::Paragraph {
-            text, start_line, ..
-        } => {
-            let resp = render_paragraph_block(text, *start_line, show_gutter, colors, clicked_link, ui);
+        MdDocBlock::Paragraph { start_line, .. } => {
+            let nodes = match cached_inlines {
+                Some(CachedBlockInlines::Single(v)) => v.as_slice(),
+                _ => &[],
+            };
+            let resp = render_paragraph_block(nodes, *start_line, show_gutter, colors, clicked_link, ui);
             if resp.double_clicked() {
                 *start_edit = Some((b_start, b_end));
             }
@@ -1207,27 +1259,40 @@ fn render_preview_block(
         MdDocBlock::Table {
             aligns,
             header_line,
-            header,
             rows,
             ..
         } => {
-            render_table_block(
-                aligns,
-                *header_line,
-                header,
-                rows,
-                cached_doc.table_weights.get(&idx).map(Vec::as_slice),
-                avail_table_w,
-                show_gutter,
-                colors,
-                clicked_link,
-                ui,
-            );
+            if let Some(CachedBlockInlines::Table {
+                header: header_inlines,
+                rows: rows_inlines,
+            }) = cached_inlines
+            {
+                let row_lines: Vec<usize> = rows.iter().map(|(l, _)| *l).collect();
+                render_table_block(
+                    idx,
+                    aligns,
+                    *header_line,
+                    header_inlines,
+                    &row_lines,
+                    rows_inlines,
+                    cached_doc.table_bounds.get(&idx),
+                    avail_table_w,
+                    show_gutter,
+                    colors,
+                    clicked_link,
+                    ui,
+                );
+            }
             None
         }
         MdDocBlock::BulletList { items, .. } => {
+            let item_inlines = match cached_inlines {
+                Some(CachedBlockInlines::List(v)) => v.as_slice(),
+                _ => &[],
+            };
             let resp = render_bullet_list_block(
                 items,
+                item_inlines,
                 show_gutter,
                 colors,
                 toggle_checkbox,
@@ -1240,7 +1305,18 @@ fn render_preview_block(
             None
         }
         MdDocBlock::OrderedList { items, .. } => {
-            let resp = render_ordered_list_block(items, show_gutter, colors, clicked_link, ui);
+            let item_inlines = match cached_inlines {
+                Some(CachedBlockInlines::List(v)) => v.as_slice(),
+                _ => &[],
+            };
+            let resp = render_ordered_list_block(
+                items,
+                item_inlines,
+                show_gutter,
+                colors,
+                clicked_link,
+                ui,
+            );
             if resp.double_clicked() {
                 *start_edit = Some((b_start, b_end));
             }
@@ -1248,13 +1324,16 @@ fn render_preview_block(
         }
         MdDocBlock::Blockquote {
             alert,
-            lines,
             start_line,
             ..
         } => {
+            let nodes = match cached_inlines {
+                Some(CachedBlockInlines::Single(v)) => v.as_slice(),
+                _ => &[],
+            };
             let resp = render_blockquote_block(
                 *alert,
-                lines,
+                nodes,
                 *start_line,
                 show_gutter,
                 colors,
@@ -1353,7 +1432,7 @@ fn gutter_row<R>(
 #[allow(clippy::too_many_arguments)]
 fn render_heading_block(
     level: u8,
-    text: &str,
+    nodes: &[OwnedMdInline],
     start_line: usize,
     folded: bool,
     show_gutter: bool,
@@ -1426,7 +1505,7 @@ fn render_heading_block(
                 .gap(if level == 1 { 7 } else { 5 })
                 .children(|ui| {
                 render_rich_inline(
-                    text,
+                    nodes,
                     size,
                     1.25,
                     true,
@@ -1449,7 +1528,7 @@ fn render_heading_block(
 }
 
 fn render_paragraph_block(
-    text: &str,
+    nodes: &[OwnedMdInline],
     start_line: usize,
     show_gutter: bool,
     colors: &WincMdColors,
@@ -1458,7 +1537,7 @@ fn render_paragraph_block(
 ) -> cpui::Response {
     let (_, resp) = gutter_row(Some(start_line), 3.0, show_gutter, colors, ui, |ui| {
         render_rich_inline(
-            text,
+            nodes,
             BODY_SIZE,
             1.55,
             false,
@@ -1473,11 +1552,13 @@ fn render_paragraph_block(
 
 #[allow(clippy::too_many_arguments)]
 fn render_table_block(
+    block_idx: usize,
     aligns: &[TableAlign],
     header_line: usize,
-    header: &[String],
-    rows: &[(usize, Vec<String>)],
-    cached_weights: Option<&[f32]>,
+    header: &[Vec<OwnedMdInline>],
+    row_lines: &[usize],
+    rows: &[Vec<Vec<OwnedMdInline>>],
+    cached_bounds: Option<&(Vec<f32>, Vec<f32>)>,
     avail_table_w: f32,
     show_gutter: bool,
     colors: &WincMdColors,
@@ -1485,21 +1566,130 @@ fn render_table_block(
     ui: &mut Ui<'_>,
 ) {
     let table_size = (BODY_SIZE * 0.88).round();
-    let owned_weights;
-    let weights: &[f32] = match cached_weights {
-        Some(w) => w,
+    let col_count = header.len().max(1);
+    let fallback_mins;
+    let fallback_maxs;
+    let (col_mins, col_maxs): (&[f32], &[f32]) = match cached_bounds {
+        Some((mins, maxs)) => (mins.as_slice(), maxs.as_slice()),
         None => {
-            owned_weights = table_column_weights(header, rows);
-            &owned_weights
+            fallback_mins = vec![64.0; col_count];
+            fallback_maxs = vec![200.0; col_count];
+            (&fallback_mins, &fallback_maxs)
         }
     };
-    let total_weight: f32 = weights.iter().sum::<f32>().max(1.0);
-    let table_w = avail_table_w.max(200.0);
-    let inner_w = (table_w - 24.0 - 12.0 * (header.len().saturating_sub(1) as f32)).max(120.0);
+    let (col_widths, needs_hscroll) =
+        compute_table_column_widths(col_mins, col_maxs, avail_table_w.max(200.0));
+    let total_w: f32 = col_widths.iter().sum::<f32>() + 2.0;
     let to_align = |c: usize| match aligns.get(c).copied().unwrap_or(TableAlign::None) {
         TableAlign::None | TableAlign::Left => Align::Start,
         TableAlign::Center => Align::Center,
         TableAlign::Right => Align::End,
+    };
+
+    let render_card = |ui: &mut Ui<'_>, fixed_total_w: Option<f32>, inline_row_gutter: bool, clicked_link: &mut Option<String>| {
+        let stretch_last = fixed_total_w.is_none();
+        let card = match fixed_total_w {
+            Some(w) => ui.column().w(w),
+            None => ui.column().w_fill().min_w(0),
+        };
+        card.rounded(6)
+            .border(1.0, colors.table_frame)
+            .bg(colors.bg)
+            .children(|ui| {
+                // Header row (shaded top-rounded surface, bold text, NO vertical column lines)
+                ui.row()
+                    .w_fill()
+                    .rounded_t(5.5)
+                    .bg(colors.table_head)
+                    .items_start()
+                    .children(|ui| {
+                        if inline_row_gutter {
+                            ui.row()
+                                .absolute()
+                                .left(-(GUTTER_W + GUTTER_GAP + 1.0))
+                                .top(9)
+                                .w(GUTTER_W)
+                                .justify_end()
+                                .children(|ui| {
+                                    ui.text(format_args!("{header_line}"))
+                                        .mono()
+                                        .text_size(12)
+                                        .text_color(colors.dim);
+                                });
+                        }
+                        for (c, cell) in header.iter().enumerate() {
+                            let cw = col_widths.get(c).copied().unwrap_or(80.0);
+                            let last_col = c + 1 == header.len();
+                            let col = if stretch_last && last_col {
+                                ui.column().w_fill().min_w(0)
+                            } else {
+                                ui.column().w(cw).min_w(0)
+                            };
+                            col.px(10).py(8).children(|ui| {
+                                render_rich_inline_aligned(
+                                    cell,
+                                    table_size,
+                                    1.45,
+                                    true,
+                                    colors.text,
+                                    Some(to_align(c)),
+                                    colors,
+                                    clicked_link,
+                                    ui,
+                                );
+                            });
+                        }
+                    });
+
+                // Body rows separated by subtle 1px horizontal rules ONLY
+                for (r_idx, cells) in rows.iter().enumerate() {
+                    let row_line = row_lines.get(r_idx).copied().unwrap_or(header_line + r_idx + 2);
+                    ui.row()
+                        .w_fill()
+                        .h(1)
+                        .bg(colors.table_line)
+                        .children(|_| {});
+
+                    ui.row().w_fill().items_start().children(|ui| {
+                        if inline_row_gutter {
+                            ui.row()
+                                .absolute()
+                                .left(-(GUTTER_W + GUTTER_GAP + 1.0))
+                                .top(9)
+                                .w(GUTTER_W)
+                                .justify_end()
+                                .children(|ui| {
+                                    ui.text(format_args!("{row_line}"))
+                                        .mono()
+                                        .text_size(12)
+                                        .text_color(colors.dim);
+                                });
+                        }
+                        for (c, cell) in cells.iter().enumerate() {
+                            let cw = col_widths.get(c).copied().unwrap_or(80.0);
+                            let last_col = c + 1 == cells.len();
+                            let col = if stretch_last && last_col {
+                                ui.column().w_fill().min_w(0)
+                            } else {
+                                ui.column().w(cw).min_w(0)
+                            };
+                            col.px(10).py(8).children(|ui| {
+                                render_rich_inline_aligned(
+                                    cell,
+                                    table_size,
+                                    1.45,
+                                    false,
+                                    colors.text,
+                                    Some(to_align(c)),
+                                    colors,
+                                    clicked_link,
+                                    ui,
+                                );
+                            });
+                        }
+                    });
+                }
+            });
     };
 
     let (_, outer_resp) = ui
@@ -1509,126 +1699,44 @@ fn render_table_block(
         .gap(if show_gutter { GUTTER_GAP } else { 0.0 })
         .children_with_response(|ui| {
             if show_gutter {
-                ui.row().w(GUTTER_W).h(1).children(|_| {});
+                if needs_hscroll {
+                    ui.row()
+                        .w(GUTTER_W)
+                        .pt(9)
+                        .justify_end()
+                        .children(|ui| {
+                            ui.text(format_args!("{header_line}"))
+                                .mono()
+                                .text_size(12)
+                                .text_color(colors.dim);
+                        });
+                } else {
+                    ui.row().w(GUTTER_W).h(1).children(|_| {});
+                }
             }
 
-            ui.column()
-                .w_fill()
-                .min_w(0)
-                .rounded(6)
-                .border(1.0, colors.table_frame)
-                .bg(colors.bg)
-                .children(|ui| {
-                    // Header row (shaded top-rounded surface, bold text, NO vertical column lines)
-                    ui.row()
+            if needs_hscroll {
+                ui.key(("md_doc_tbl_hscroll", block_idx, header_line), |ui| {
+                    ui.scroll()
+                        .flex_row()
                         .w_fill()
-                        .rounded_t(5.5)
-                        .bg(colors.table_head)
-                        .px(12)
-                        .py(8)
-                        .gap(12)
-                        .items_start()
+                        .min_w(0)
+                        .scrollbar(Scrollbar::Auto)
+                        .scrollbar_gutter()
                         .children(|ui| {
-                            if show_gutter {
-                                ui.row()
-                                    .absolute()
-                                    .left(-(GUTTER_W + GUTTER_GAP + 1.0))
-                                    .top(9)
-                                    .w(GUTTER_W)
-                                    .justify_end()
-                                    .children(|ui| {
-                                        ui.text(format_args!("{header_line}"))
-                                            .mono()
-                                            .text_size(12)
-                                            .text_color(colors.dim);
-                                    });
-                            }
-                            for (c, cell) in header.iter().enumerate() {
-                                let col_w = (inner_w * (weights[c] / total_weight)).max(44.0);
-                                let last_col = c + 1 == header.len();
-                                let col = if last_col {
-                                    ui.column().w_fill().min_w(0)
-                                } else {
-                                    ui.column().w(col_w).min_w(0)
-                                };
-                                col.children(|ui| {
-                                    render_rich_inline_aligned(
-                                        cell,
-                                        table_size,
-                                        1.45,
-                                        true,
-                                        colors.text,
-                                        Some(to_align(c)),
-                                        colors,
-                                        clicked_link,
-                                        ui,
-                                    );
-                                });
-                            }
+                            render_card(ui, Some(total_w), false, clicked_link);
                         });
-
-                    // Body rows separated by subtle 1px horizontal rules ONLY
-                    for (row_line, cells) in rows {
-                        ui.row()
-                            .w_fill()
-                            .h(1)
-                            .bg(colors.table_line)
-                            .children(|_| {});
-
-                        ui.row()
-                            .w_fill()
-                            .px(12)
-                            .py(8)
-                            .gap(12)
-                            .items_start()
-                            .children(|ui| {
-                                if show_gutter {
-                                    ui.row()
-                                        .absolute()
-                                        .left(-(GUTTER_W + GUTTER_GAP + 1.0))
-                                        .top(9)
-                                        .w(GUTTER_W)
-                                        .justify_end()
-                                        .children(|ui| {
-                                            ui.text(format_args!("{row_line}"))
-                                                .mono()
-                                                .text_size(12)
-                                                .text_color(colors.dim);
-                                        });
-                                }
-                                for (c, cell) in cells.iter().enumerate() {
-                                    let col_w = (inner_w
-                                        * (weights.get(c).copied().unwrap_or(10.0) / total_weight))
-                                        .max(44.0);
-                                    let last_col = c + 1 == cells.len();
-                                    let col = if last_col {
-                                        ui.column().w_fill().min_w(0)
-                                    } else {
-                                        ui.column().w(col_w).min_w(0)
-                                    };
-                                    col.children(|ui| {
-                                        render_rich_inline_aligned(
-                                            cell,
-                                            table_size,
-                                            1.45,
-                                            false,
-                                            colors.text,
-                                            Some(to_align(c)),
-                                            colors,
-                                            clicked_link,
-                                            ui,
-                                        );
-                                    });
-                                }
-                            });
-                    }
                 });
+            } else {
+                render_card(ui, None, show_gutter, clicked_link);
+            }
         });
     let _ = outer_resp;
 }
 
 fn render_bullet_list_block(
     items: &[MdBulletItem],
+    item_inlines: &[Vec<OwnedMdInline>],
     show_gutter: bool,
     colors: &WincMdColors,
     toggle_checkbox: &mut Option<usize>,
@@ -1640,7 +1748,11 @@ fn render_bullet_list_block(
         .w_fill()
         .gap(5)
         .children_with_response(|ui| {
-            for item in items {
+            for (item_idx, item) in items.iter().enumerate() {
+                let nodes = item_inlines
+                    .get(item_idx)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 let indent_px = f32::from(item.indent_level) * 20.0;
                 let depth = item.indent_level;
                 let bullet_color = colors.text;
@@ -1716,7 +1828,7 @@ fn render_bullet_list_block(
                                         colors.text
                                     };
                                     render_rich_inline(
-                                        &item.text,
+                                        nodes,
                                         BODY_SIZE,
                                         1.55,
                                         false,
@@ -1736,6 +1848,7 @@ fn render_bullet_list_block(
 
 fn render_ordered_list_block(
     items: &[MdOrderedItem],
+    item_inlines: &[Vec<OwnedMdInline>],
     show_gutter: bool,
     colors: &WincMdColors,
     clicked_link: &mut Option<String>,
@@ -1746,7 +1859,11 @@ fn render_ordered_list_block(
         .w_fill()
         .gap(5)
         .children_with_response(|ui| {
-            for item in items {
+            for (item_idx, item) in items.iter().enumerate() {
+                let nodes = item_inlines
+                    .get(item_idx)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 let indent_px = f32::from(item.indent_level) * 20.0;
                 let _ = gutter_row(
                     Some(item.start_line),
@@ -1767,7 +1884,7 @@ fn render_ordered_list_block(
                                     .w(24);
                                 ui.column().fill().min_w(0).children(|ui| {
                                     render_rich_inline(
-                                        &item.text,
+                                        nodes,
                                         BODY_SIZE,
                                         1.55,
                                         false,
@@ -1787,7 +1904,7 @@ fn render_ordered_list_block(
 
 fn render_blockquote_block(
     alert: Option<MdAlert>,
-    lines: &[String],
+    nodes: &[OwnedMdInline],
     start_line: usize,
     show_gutter: bool,
     colors: &WincMdColors,
@@ -1815,10 +1932,9 @@ fn render_blockquote_block(
                         .font_bold()
                         .text_color(bar_color);
                 }
-                let joined = lines.join("\n");
-                if !joined.is_empty() {
+                if !nodes.is_empty() {
                     render_rich_inline(
-                        &joined,
+                        nodes,
                         BODY_SIZE,
                         1.5,
                         false,
@@ -2039,6 +2155,20 @@ fn render_floating_toc(
     let active_idx = active_line.and_then(|l| headings.iter().position(|h| h.3 == l));
 
     if *toc_open {
+        if ui.take_key(Key::Escape) {
+            *toc_open = false;
+            return;
+        }
+        // Full-pane transparent backdrop so clicking outside dismisses the floating TOC.
+        ui.row().absolute().inset(0).children(|ui| {
+            let backdrop = ui
+                .canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+                .aria_label("关闭目录大纲")
+                .paint(|_| {});
+            if backdrop.pressed() || backdrop.clicked() {
+                *toc_open = false;
+            }
+        });
         let card_bg = if colors.is_dark {
             Color::hex(0x1e232d)
         } else {
@@ -2150,6 +2280,7 @@ fn render_floating_toc(
             .children(|ui| {
                 let canvas_resp = ui
                     .canvas(24, height)
+                    .aria_role(cpui::accesskit::Role::Button)
                     .aria_label("展开目录大纲")
                     .paint(move |p| {
                         for (i, &(w, color, thick)) in bars.iter().enumerate() {
@@ -2180,51 +2311,51 @@ struct DocInlineStyle<'a> {
 
 fn emit_doc_inline_nodes<'a>(
     rt: &mut cpui::RichTextUi<'_, '_, String>,
-    nodes: &[MdInline<'a>],
+    nodes: &'a [OwnedMdInline],
     style: DocInlineStyle<'a>,
     base_color: Color,
     colors: &WincMdColors,
 ) {
     for node in nodes {
         match node {
-            MdInline::Text(s) => {
+            OwnedMdInline::Text(s) => {
                 if !s.is_empty() {
-                    emit_doc_styled_leaf(rt, s.as_ref(), style, base_color, colors);
+                    emit_doc_styled_leaf(rt, s.as_str(), style, base_color, colors);
                 }
             }
-            MdInline::Bold(children) => {
+            OwnedMdInline::Bold(children) => {
                 let mut next = style;
                 next.bold = true;
                 emit_doc_inline_nodes(rt, children, next, base_color, colors);
             }
-            MdInline::Italic(children) => {
+            OwnedMdInline::Italic(children) => {
                 let mut next = style;
                 next.italic = true;
                 emit_doc_inline_nodes(rt, children, next, base_color, colors);
             }
-            MdInline::Strike(children) => {
+            OwnedMdInline::Strike(children) => {
                 let mut next = style;
                 next.strike = true;
                 emit_doc_inline_nodes(rt, children, next, base_color, colors);
             }
-            MdInline::Code(code) => {
+            OwnedMdInline::Code(code) => {
                 let mut next = style;
                 next.code = true;
-                emit_doc_styled_leaf(rt, code, next, base_color, colors);
+                emit_doc_styled_leaf(rt, code.as_str(), next, base_color, colors);
             }
-            MdInline::Link { children, url } => {
+            OwnedMdInline::Link { children, url } => {
                 let mut next = style;
-                next.link_url = Some(url);
+                next.link_url = Some(url.as_str());
                 if children.is_empty() {
-                    emit_doc_styled_leaf(rt, url, next, base_color, colors);
+                    emit_doc_styled_leaf(rt, url.as_str(), next, base_color, colors);
                 } else {
                     emit_doc_inline_nodes(rt, children, next, base_color, colors);
                 }
             }
-            MdInline::Image { alt, url } => {
-                let label = if alt.is_empty() { "[图片]" } else { alt };
+            OwnedMdInline::Image { alt, url } => {
+                let label = if alt.is_empty() { "[图片]" } else { alt.as_str() };
                 if !url.is_empty() {
-                    let _ = rt.link(label, (*url).to_owned()).text_color(colors.accent);
+                    let _ = rt.link(label, url.clone()).text_color(colors.accent);
                 } else {
                     let _ = rt.text(label).text_color(colors.muted);
                 }
@@ -2292,7 +2423,7 @@ fn emit_doc_styled_leaf(
 /// and clickable blue monospaced link pills (`` [`path`](url) ``).
 #[allow(clippy::too_many_arguments)]
 fn render_rich_inline(
-    text: &str,
+    nodes: &[OwnedMdInline],
     size: f32,
     line_height: f32,
     bold_all: bool,
@@ -2302,7 +2433,7 @@ fn render_rich_inline(
     ui: &mut Ui<'_>,
 ) {
     render_rich_inline_aligned(
-        text,
+        nodes,
         size,
         line_height,
         bold_all,
@@ -2316,7 +2447,7 @@ fn render_rich_inline(
 
 #[allow(clippy::too_many_arguments)]
 fn render_rich_inline_aligned(
-    text: &str,
+    nodes: &[OwnedMdInline],
     size: f32,
     line_height: f32,
     bold_all: bool,
@@ -2326,7 +2457,6 @@ fn render_rich_inline_aligned(
     clicked_link: &mut Option<String>,
     ui: &mut Ui<'_>,
 ) {
-    let nodes = parse_inlines(text);
     let mut rt_theme = ui.theme();
     rt_theme.muted = colors.code_inline;
     rt_theme.accent = colors.accent;
@@ -2336,7 +2466,7 @@ fn render_rich_inline_aligned(
             .rich_text::<String>(|rt| {
                 emit_doc_inline_nodes(
                     rt,
-                    &nodes,
+                    nodes,
                     DocInlineStyle {
                         bold: bold_all,
                         italic: false,

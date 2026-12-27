@@ -143,6 +143,52 @@ pub fn parse_markdown(src: &str) -> Vec<MdBlock> {
 }
 
 // ---------------------------------------------------------------------------
+// Owned Inline AST (cached once per parse — zero per-frame `parse_inlines`!)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnedMdInline {
+    Text(String),
+    Bold(Vec<OwnedMdInline>),
+    Italic(Vec<OwnedMdInline>),
+    Strike(Vec<OwnedMdInline>),
+    Code(String),
+    Link {
+        children: Vec<OwnedMdInline>,
+        url: String,
+    },
+    Image {
+        alt: String,
+        url: String,
+    },
+}
+
+fn owned_from_borrowed(nodes: Vec<MdInline<'_>>) -> Vec<OwnedMdInline> {
+    nodes
+        .into_iter()
+        .map(|node| match node {
+            MdInline::Text(s) => OwnedMdInline::Text(s.into_owned()),
+            MdInline::Bold(c) => OwnedMdInline::Bold(owned_from_borrowed(c)),
+            MdInline::Italic(c) => OwnedMdInline::Italic(owned_from_borrowed(c)),
+            MdInline::Strike(c) => OwnedMdInline::Strike(owned_from_borrowed(c)),
+            MdInline::Code(s) => OwnedMdInline::Code(s.to_owned()),
+            MdInline::Link { children, url } => OwnedMdInline::Link {
+                children: owned_from_borrowed(children),
+                url: url.to_owned(),
+            },
+            MdInline::Image { alt, url } => OwnedMdInline::Image {
+                alt: alt.to_owned(),
+                url: url.to_owned(),
+            },
+        })
+        .collect()
+}
+
+pub(crate) fn parse_owned_inlines(text: &str) -> Vec<OwnedMdInline> {
+    owned_from_borrowed(parse_inlines(text))
+}
+
+// ---------------------------------------------------------------------------
 // Winc Inline Style-Stack Rich Text Renderer
 // ---------------------------------------------------------------------------
 
@@ -157,7 +203,7 @@ struct InlineStyle<'a> {
 
 fn emit_inline_nodes<'a>(
     rt: &mut cpui::RichTextUi<'_, '_, String>,
-    nodes: &[MdInline<'a>],
+    nodes: &'a [OwnedMdInline],
     style: InlineStyle<'a>,
     base_color: Color,
     muted_color: Color,
@@ -166,13 +212,13 @@ fn emit_inline_nodes<'a>(
 ) {
     for node in nodes {
         match node {
-            MdInline::Text(s) => {
+            OwnedMdInline::Text(s) => {
                 if s.is_empty() {
                     continue;
                 }
                 emit_styled_leaf(
                     rt,
-                    s.as_ref(),
+                    s.as_str(),
                     style,
                     base_color,
                     muted_color,
@@ -180,7 +226,7 @@ fn emit_inline_nodes<'a>(
                     code_inline_bg,
                 );
             }
-            MdInline::Bold(children) => {
+            OwnedMdInline::Bold(children) => {
                 let mut next = style;
                 next.bold = true;
                 emit_inline_nodes(
@@ -193,7 +239,7 @@ fn emit_inline_nodes<'a>(
                     code_inline_bg,
                 );
             }
-            MdInline::Italic(children) => {
+            OwnedMdInline::Italic(children) => {
                 let mut next = style;
                 next.italic = true;
                 emit_inline_nodes(
@@ -206,7 +252,7 @@ fn emit_inline_nodes<'a>(
                     code_inline_bg,
                 );
             }
-            MdInline::Strike(children) => {
+            OwnedMdInline::Strike(children) => {
                 let mut next = style;
                 next.strike = true;
                 emit_inline_nodes(
@@ -219,12 +265,12 @@ fn emit_inline_nodes<'a>(
                     code_inline_bg,
                 );
             }
-            MdInline::Code(code) => {
+            OwnedMdInline::Code(code) => {
                 let mut next = style;
                 next.code = true;
                 emit_styled_leaf(
                     rt,
-                    code,
+                    code.as_str(),
                     next,
                     base_color,
                     muted_color,
@@ -232,13 +278,13 @@ fn emit_inline_nodes<'a>(
                     code_inline_bg,
                 );
             }
-            MdInline::Link { children, url } => {
+            OwnedMdInline::Link { children, url } => {
                 let mut next = style;
-                next.link_url = Some(url);
+                next.link_url = Some(url.as_str());
                 if children.is_empty() {
                     emit_styled_leaf(
                         rt,
-                        url,
+                        url.as_str(),
                         next,
                         base_color,
                         muted_color,
@@ -257,14 +303,14 @@ fn emit_inline_nodes<'a>(
                     );
                 }
             }
-            MdInline::Image { alt, url } => {
+            OwnedMdInline::Image { alt, url } => {
                 let label = if alt.is_empty() {
                     "[图片]".to_owned()
                 } else {
                     format!("[图片: {alt}]")
                 };
                 if !url.is_empty() {
-                    let mut r = rt.link(label, (*url).to_owned()).text_color(accent);
+                    let mut r = rt.link(label, url.clone()).text_color(accent);
                     if style.bold {
                         r = r.font_weight(FontWeight::BOLD);
                     }
@@ -336,7 +382,7 @@ fn emit_styled_leaf(
 #[allow(clippy::too_many_arguments)]
 fn render_inline_rich_text(
     ui: &mut Ui<'_>,
-    text: &str,
+    nodes: &[OwnedMdInline],
     size: f32,
     line_height: f32,
     bold_default: bool,
@@ -355,7 +401,6 @@ fn render_inline_rich_text(
     let muted_color = t.muted_foreground;
     let accent = t.accent;
 
-    let nodes = parse_inlines(text);
     let mut rt_theme = t;
     rt_theme.muted = code_inline_bg;
     rt_theme.accent = accent;
@@ -365,7 +410,7 @@ fn render_inline_rich_text(
             .rich_text::<String>(|rt| {
                 emit_inline_nodes(
                     rt,
-                    &nodes,
+                    nodes,
                     InlineStyle {
                         bold: bold_default,
                         italic: false,
@@ -423,7 +468,7 @@ fn estimate_cell_visual_width(cell: &str, is_header: bool) -> f32 {
     w + TABLE_CELL_H_PAD * 2.0
 }
 
-fn estimate_table_col_bounds(header: &[String], rows: &[Vec<String>]) -> (Vec<f32>, Vec<f32>) {
+pub(crate) fn estimate_table_col_bounds(header: &[String], rows: &[Vec<String>]) -> (Vec<f32>, Vec<f32>) {
     let cols = header.len().max(1);
     let mut natural = vec![TABLE_MIN_COL_FLOOR; cols];
     for (c, cell) in header.iter().enumerate() {
@@ -525,10 +570,17 @@ pub fn compute_table_column_widths(
 
 struct CachedMdTable {
     aligns: Vec<TableAlign>,
-    header: Vec<String>,
-    rows: Vec<Vec<String>>,
+    header: Vec<Vec<OwnedMdInline>>,
+    rows: Vec<Vec<Vec<OwnedMdInline>>>,
     col_mins: Vec<f32>,
     col_maxs: Vec<f32>,
+}
+
+struct CachedMdListItem {
+    indent_level: u8,
+    kind: MdListKind,
+    checked: Option<bool>,
+    inlines: Vec<OwnedMdInline>,
 }
 
 struct CachedMdCodeBlock {
@@ -544,11 +596,11 @@ struct CachedMdCodeBlock {
 enum CachedMdBlock {
     Heading {
         level: u8,
-        text: String,
+        inlines: Vec<OwnedMdInline>,
     },
-    Paragraph(String),
+    Paragraph(Vec<OwnedMdInline>),
     Table(CachedMdTable),
-    List(Vec<MdListItem>),
+    List(Vec<CachedMdListItem>),
     Blockquote {
         alert: Option<MdAlert>,
         blocks: Vec<CachedMdBlock>,
@@ -598,8 +650,13 @@ fn convert_parsed_blocks(parsed: Vec<ParsedBlock>) -> Vec<CachedMdBlock> {
     parsed
         .into_iter()
         .map(|blk| match blk {
-            ParsedBlock::Heading { level, text, .. } => CachedMdBlock::Heading { level, text },
-            ParsedBlock::Paragraph { text, .. } => CachedMdBlock::Paragraph(text),
+            ParsedBlock::Heading { level, text, .. } => CachedMdBlock::Heading {
+                level,
+                inlines: parse_owned_inlines(&text),
+            },
+            ParsedBlock::Paragraph { text, .. } => {
+                CachedMdBlock::Paragraph(parse_owned_inlines(&text))
+            }
             ParsedBlock::Table {
                 aligns,
                 header,
@@ -608,15 +665,33 @@ fn convert_parsed_blocks(parsed: Vec<ParsedBlock>) -> Vec<CachedMdBlock> {
             } => {
                 let row_cells: Vec<Vec<String>> = rows.into_iter().map(|(_, c)| c).collect();
                 let (col_mins, col_maxs) = estimate_table_col_bounds(&header, &row_cells);
+                let header_inlines = header
+                    .iter()
+                    .map(|c| parse_owned_inlines(c))
+                    .collect();
+                let row_inlines = row_cells
+                    .iter()
+                    .map(|r| r.iter().map(|c| parse_owned_inlines(c)).collect())
+                    .collect();
                 CachedMdBlock::Table(CachedMdTable {
                     aligns,
-                    header,
-                    rows: row_cells,
+                    header: header_inlines,
+                    rows: row_inlines,
                     col_mins,
                     col_maxs,
                 })
             }
-            ParsedBlock::List { items, .. } => CachedMdBlock::List(items),
+            ParsedBlock::List { items, .. } => CachedMdBlock::List(
+                items
+                    .into_iter()
+                    .map(|item| CachedMdListItem {
+                        indent_level: item.indent_level,
+                        kind: item.kind,
+                        checked: item.checked,
+                        inlines: parse_owned_inlines(&item.text),
+                    })
+                    .collect(),
+            ),
             ParsedBlock::Blockquote { alert, blocks, .. } => CachedMdBlock::Blockquote {
                 alert,
                 blocks: convert_parsed_blocks(blocks),
@@ -772,7 +847,7 @@ fn render_blocks(
                 .wrapping_mul(31)
                 .wrapping_add(idx as u64 + 1);
             ui.key(("md_blk", msg_id, block_key), |ui| match block {
-                CachedMdBlock::Heading { level, text } => {
+                CachedMdBlock::Heading { level, inlines } => {
                     let (sz, lh, muted) = match level {
                         1 => (15.5, 22.0, false),
                         2 => (14.0, 20.5, false),
@@ -789,7 +864,7 @@ fn render_blocks(
                         .children(|ui| {
                             render_inline_rich_text(
                                 ui,
-                                text,
+                                inlines,
                                 sz,
                                 lh,
                                 true,
@@ -806,7 +881,7 @@ fn render_blocks(
                             }
                         });
                 }
-                CachedMdBlock::Paragraph(text) => {
+                CachedMdBlock::Paragraph(inlines) => {
                     let (sz, lh) = if in_muted_quote {
                         (12.0, 18.0)
                     } else {
@@ -814,7 +889,7 @@ fn render_blocks(
                     };
                     render_inline_rich_text(
                         ui,
-                        text,
+                        inlines,
                         sz,
                         lh,
                         false,
@@ -998,7 +1073,7 @@ fn show_list_block(
     ui: &mut Ui<'_>,
     msg_id: u64,
     block_key: u64,
-    items: &[MdListItem],
+    items: &[CachedMdListItem],
     is_dark: bool,
     in_muted_quote: bool,
     out_action: &mut Option<MarkdownAction>,
@@ -1112,7 +1187,7 @@ fn show_list_block(
                             let item_muted = in_muted_quote || item.checked == Some(true);
                             render_inline_rich_text(
                                 ui,
-                                &item.text,
+                                &item.inlines,
                                 12.5,
                                 19.0,
                                 false,
