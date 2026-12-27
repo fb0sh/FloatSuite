@@ -2992,6 +2992,7 @@ fn build_task_obj<'js>(
                     let mut title = None;
                     let mut timeout_ms = None;
                     let mut dedupe_key = None;
+                    let mut task_ref = None;
                     if let Some(ov) = opts_val.0
                         && let Some(obj) = ov.as_object()
                     {
@@ -3017,9 +3018,20 @@ fn build_task_obj<'js>(
                         {
                             dedupe_key = Some(s.to_string()?);
                         }
+                        if let Ok(v) = obj.get::<_, Value>("ref") {
+                            if let Some(s) = v.as_string() {
+                                task_ref = Some(s.to_string()?);
+                            } else if let Some(i) = v.as_int() {
+                                task_ref = Some(i.to_string());
+                            } else if let Some(f) = v.as_float()
+                                && f.is_finite()
+                            {
+                                task_ref = Some(f.to_string());
+                            }
+                        }
                     }
                     let summary = mgr
-                        .spawn(&inv.get(), name, payload, title, timeout_ms, dedupe_key)
+                        .spawn(&inv.get(), name, payload, title, timeout_ms, dedupe_key, task_ref)
                         .map_err(|e| throw_err(&ctx, e))?;
                     task_summary_to_js(&ctx, &summary)
                 },

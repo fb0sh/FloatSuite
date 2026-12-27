@@ -103,6 +103,16 @@ impl ActionTarget {
                 | Self::Editor
         )
     }
+
+    /// Canonical `req.origin` value (`"proxy"` / `"repeater"` / `"history"`) for requests
+    /// handed to `onAction(actionId, ctx)`.
+    pub const fn request_origin(self) -> &'static str {
+        match self {
+            Self::Repeater | Self::RepeaterResponse => "repeater",
+            Self::History | Self::HistoryRequest | Self::HistoryResponse => "history",
+            Self::Proxy | Self::ProxyRequest | Self::File | Self::Folder | Self::Editor => "proxy",
+        }
+    }
 }
 
 /// How a plugin action should be nested inside a host context menu.
@@ -263,6 +273,14 @@ pub struct PluginManifest {
     pub max_body_bytes: usize,
     #[serde(default)]
     pub actions: Vec<PluginActionSpec>,
+    /// When `true` (default), traffic targeting FloatSuite's own local proxy listen address is
+    /// skipped automatically to prevent self-loop noise.
+    #[serde(default = "default_true", rename = "ignoreSelfProxy")]
+    pub ignore_self_proxy: bool,
+    /// When `true`, `onRequest`/`onResponse` run in observation-only mode without applying wire
+    /// mutations or copying modified request/response bodies.
+    #[serde(default, rename = "observeOnly")]
+    pub observe_only: bool,
 }
 
 fn default_priority() -> i32 {
@@ -281,7 +299,8 @@ pub enum PluginStatus {
 }
 
 /// Severity level for plugin logs emitted via `fs.log.*` or runtime errors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PluginLogLevel {
     Info,
     Warn,
@@ -289,7 +308,8 @@ pub enum PluginLogLevel {
 }
 
 /// Single log line recorded for a plugin.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PluginLogEntry {
     pub timestamp_ms: i64,
     pub level: PluginLogLevel,
@@ -946,7 +966,7 @@ pub struct PluginUiOption {
     pub label: String,
 }
 
-fn json_value_to_lenient_string(v: serde_json::Value) -> String {
+pub(crate) fn json_value_to_lenient_string(v: serde_json::Value) -> String {
     match v {
         serde_json::Value::Null => String::new(),
         serde_json::Value::String(s) => s,
@@ -1124,7 +1144,7 @@ impl<'de> Deserialize<'de> for PluginUiTableRow {
 }
 
 /// Declarative Winc UI component node returned from a plugin's `render(ctx)` hook.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum PluginUiNode {
     Column {
@@ -1185,6 +1205,8 @@ pub enum PluginUiNode {
         event: Option<String>,
         #[serde(default)]
         items: Vec<PluginUiTabItem>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
     },
     Scroll {
         #[serde(default)]
@@ -1251,7 +1273,6 @@ pub enum PluginUiNode {
     },
     Stat {
         label: String,
-        #[serde(deserialize_with = "deserialize_string_lenient")]
         value: String,
         #[serde(default)]
         hint: Option<String>,
@@ -1357,6 +1378,8 @@ pub enum PluginUiNode {
         disabled: bool,
         #[serde(default)]
         confirm: Option<String>,
+        #[serde(default)]
+        event: Option<String>,
     },
     Input {
         id: String,
@@ -1374,6 +1397,8 @@ pub enum PluginUiNode {
         submit_event: Option<String>,
         #[serde(default, rename = "changeEvent")]
         change_event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
     },
     #[serde(rename = "taskList")]
     TaskList {
@@ -1393,6 +1418,8 @@ pub enum PluginUiNode {
         checked: bool,
         #[serde(default)]
         event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
     },
     Select {
         id: String,
@@ -1414,6 +1441,681 @@ pub enum PluginUiNode {
         #[serde(default)]
         event: Option<String>,
     },
+    /// Internal wrapper binding `stateKey` to `Select`/`Segmented` without breaking external
+    /// struct-literal compatibility on those variants.
+    #[serde(rename = "stateBound")]
+    StateBound {
+        #[serde(rename = "stateKey")]
+        state_key: String,
+        node: Box<PluginUiNode>,
+    },
+}
+
+impl<'de> Deserialize<'de> for PluginUiNode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "lowercase")]
+        enum RawNode {
+            Column {
+                #[serde(default)]
+                gap: Option<f32>,
+                #[serde(default)]
+                children: Vec<PluginUiNode>,
+            },
+            Row {
+                #[serde(default)]
+                gap: Option<f32>,
+                #[serde(default)]
+                justify: PluginUiJustify,
+                #[serde(default)]
+                children: Vec<PluginUiNode>,
+            },
+            Grid {
+                #[serde(default = "default_grid_cols")]
+                cols: usize,
+                #[serde(default)]
+                gap: Option<f32>,
+                #[serde(default)]
+                children: Vec<PluginUiNode>,
+            },
+            Card {
+                #[serde(default)]
+                title: Option<String>,
+                #[serde(default)]
+                subtitle: Option<String>,
+                #[serde(default)]
+                children: Vec<PluginUiNode>,
+                #[serde(default, rename = "contextMenu")]
+                context_menu: Vec<PluginUiMenuItem>,
+                #[serde(default)]
+                context: Option<PluginUiItemContext>,
+            },
+            Split {
+                #[serde(default)]
+                id: Option<String>,
+                #[serde(default)]
+                direction: PluginUiSplitDirection,
+                #[serde(default)]
+                size: Option<f32>,
+                #[serde(default)]
+                min: Option<f32>,
+                #[serde(default)]
+                max: Option<f32>,
+                #[serde(default)]
+                first: Vec<PluginUiNode>,
+                #[serde(default)]
+                second: Vec<PluginUiNode>,
+            },
+            Tabs {
+                id: String,
+                #[serde(default)]
+                active: Option<String>,
+                #[serde(
+                    default,
+                    alias = "changeEvent",
+                    alias = "onChange",
+                    alias = "onClick",
+                    alias = "submitEvent",
+                    alias = "onSubmit"
+                )]
+                event: Option<String>,
+                #[serde(default)]
+                items: Vec<PluginUiTabItem>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            Scroll {
+                #[serde(default)]
+                height: Option<f32>,
+                #[serde(default)]
+                children: Vec<PluginUiNode>,
+            },
+            #[serde(rename = "box")]
+            Container {
+                #[serde(default)]
+                id: Option<String>,
+                #[serde(default)]
+                direction: PluginUiBoxDirection,
+                #[serde(default)]
+                gap: Option<f32>,
+                #[serde(default)]
+                padding: Option<f32>,
+                #[serde(default)]
+                bordered: bool,
+                #[serde(default)]
+                surface: bool,
+                #[serde(default)]
+                fill: bool,
+                #[serde(default, rename = "minHeight")]
+                min_height: Option<f32>,
+                #[serde(default, rename = "maxHeight")]
+                max_height: Option<f32>,
+                #[serde(default)]
+                children: Vec<PluginUiNode>,
+                #[serde(default, rename = "contextMenu")]
+                context_menu: Vec<PluginUiMenuItem>,
+                #[serde(default)]
+                context: Option<PluginUiItemContext>,
+            },
+            Collapse {
+                id: String,
+                title: String,
+                #[serde(default)]
+                subtitle: Option<String>,
+                #[serde(default, rename = "defaultOpen")]
+                default_open: bool,
+                #[serde(default)]
+                children: Vec<PluginUiNode>,
+            },
+            Divider,
+            Heading {
+                text: String,
+                #[serde(default = "default_heading_level")]
+                level: u8,
+            },
+            Text {
+                text: String,
+                #[serde(default)]
+                muted: bool,
+                #[serde(default)]
+                mono: bool,
+                #[serde(default)]
+                tone: PluginUiTone,
+            },
+            Badge {
+                text: String,
+                #[serde(default)]
+                tone: PluginUiTone,
+            },
+            Stat {
+                label: String,
+                #[serde(deserialize_with = "deserialize_string_lenient")]
+                value: String,
+                #[serde(default)]
+                hint: Option<String>,
+                #[serde(default)]
+                tone: PluginUiTone,
+            },
+            Alert {
+                #[serde(default)]
+                title: Option<String>,
+                text: String,
+                #[serde(default)]
+                tone: PluginUiTone,
+            },
+            Code {
+                code: String,
+                #[serde(default)]
+                lang: Option<String>,
+                #[serde(default)]
+                title: Option<String>,
+                #[serde(default = "default_true")]
+                copyable: bool,
+                #[serde(default, rename = "contextMenu")]
+                context_menu: Vec<PluginUiMenuItem>,
+                #[serde(default)]
+                context: Option<PluginUiItemContext>,
+            },
+            #[serde(rename = "httpView")]
+            HttpView {
+                #[serde(default)]
+                id: Option<String>,
+                #[serde(default)]
+                title: Option<String>,
+                #[serde(default)]
+                raw: Option<String>,
+                #[serde(default)]
+                method: Option<String>,
+                #[serde(default)]
+                path: Option<String>,
+                #[serde(default)]
+                status: Option<u16>,
+                #[serde(default)]
+                headers: std::collections::HashMap<String, serde_json::Value>,
+                #[serde(default)]
+                body: Option<String>,
+                #[serde(default)]
+                mode: PluginUiHttpMode,
+                #[serde(default, rename = "maxHeight")]
+                max_height: Option<f32>,
+                #[serde(default, rename = "contextMenu")]
+                context_menu: Vec<PluginUiMenuItem>,
+                #[serde(default)]
+                context: Option<PluginUiItemContext>,
+            },
+            Progress {
+                value: f32,
+                #[serde(default)]
+                label: Option<String>,
+                #[serde(default)]
+                hint: Option<String>,
+                #[serde(default)]
+                tone: PluginUiTone,
+            },
+            Tags {
+                #[serde(default)]
+                items: Vec<PluginUiTagItem>,
+            },
+            Markdown {
+                content: String,
+            },
+            Kv {
+                #[serde(default)]
+                items: Vec<PluginUiKvItem>,
+            },
+            Table {
+                #[serde(default)]
+                id: Option<String>,
+                #[serde(default)]
+                columns: Vec<PluginUiTableColumn>,
+                #[serde(default)]
+                rows: Vec<PluginUiTableRow>,
+                #[serde(default, rename = "emptyText")]
+                empty_text: Option<String>,
+                #[serde(default, rename = "selectedId")]
+                selected_id: Option<String>,
+                #[serde(default, rename = "selectEvent", alias = "onSelect", alias = "onClick")]
+                select_event: Option<String>,
+                #[serde(default, rename = "maxHeight")]
+                max_height: Option<f32>,
+            },
+            Empty {
+                title: String,
+                #[serde(default)]
+                subtitle: Option<String>,
+            },
+            Button {
+                id: String,
+                label: String,
+                #[serde(default)]
+                variant: PluginUiButtonVariant,
+                #[serde(default)]
+                payload: serde_json::Value,
+                #[serde(default)]
+                disabled: bool,
+                #[serde(default)]
+                confirm: Option<String>,
+                #[serde(
+                    default,
+                    alias = "onClick",
+                    alias = "submitEvent",
+                    alias = "onSubmit",
+                    alias = "changeEvent",
+                    alias = "onChange"
+                )]
+                event: Option<String>,
+            },
+            Input {
+                id: String,
+                #[serde(default)]
+                label: Option<String>,
+                #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+                value: Option<String>,
+                #[serde(default)]
+                placeholder: Option<String>,
+                #[serde(default)]
+                multiline: Option<u32>,
+                #[serde(default)]
+                mono: bool,
+                #[serde(default, rename = "submitEvent", alias = "onSubmit")]
+                submit_event: Option<String>,
+                #[serde(
+                    default,
+                    rename = "changeEvent",
+                    alias = "onChange",
+                    alias = "event",
+                    alias = "onClick"
+                )]
+                change_event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            #[serde(rename = "taskList")]
+            TaskList {
+                #[serde(default)]
+                title: Option<String>,
+                #[serde(default, rename = "emptyText")]
+                empty_text: Option<String>,
+                #[serde(default, rename = "showFinished")]
+                show_finished: Option<bool>,
+                #[serde(default, rename = "maxItems")]
+                max_items: Option<usize>,
+            },
+            Switch {
+                id: String,
+                label: String,
+                #[serde(default)]
+                checked: bool,
+                #[serde(
+                    default,
+                    alias = "changeEvent",
+                    alias = "onChange",
+                    alias = "onClick",
+                    alias = "submitEvent",
+                    alias = "onSubmit"
+                )]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            Select {
+                id: String,
+                #[serde(default)]
+                label: Option<String>,
+                #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+                value: Option<String>,
+                #[serde(default)]
+                options: Vec<PluginUiOption>,
+                #[serde(
+                    default,
+                    alias = "changeEvent",
+                    alias = "onChange",
+                    alias = "onClick",
+                    alias = "submitEvent",
+                    alias = "onSubmit"
+                )]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            Segmented {
+                id: String,
+                #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+                value: Option<String>,
+                #[serde(default)]
+                options: Vec<PluginUiOption>,
+                #[serde(
+                    default,
+                    alias = "changeEvent",
+                    alias = "onChange",
+                    alias = "onClick",
+                    alias = "submitEvent",
+                    alias = "onSubmit"
+                )]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+        }
+
+        let raw = RawNode::deserialize(deserializer)?;
+        Ok(match raw {
+            RawNode::Column { gap, children } => Self::Column { gap, children },
+            RawNode::Row {
+                gap,
+                justify,
+                children,
+            } => Self::Row {
+                gap,
+                justify,
+                children,
+            },
+            RawNode::Grid {
+                cols,
+                gap,
+                children,
+            } => Self::Grid {
+                cols,
+                gap,
+                children,
+            },
+            RawNode::Card {
+                title,
+                subtitle,
+                children,
+                context_menu,
+                context,
+            } => Self::Card {
+                title,
+                subtitle,
+                children,
+                context_menu,
+                context,
+            },
+            RawNode::Split {
+                id,
+                direction,
+                size,
+                min,
+                max,
+                first,
+                second,
+            } => Self::Split {
+                id,
+                direction,
+                size,
+                min,
+                max,
+                first,
+                second,
+            },
+            RawNode::Tabs {
+                id,
+                active,
+                event,
+                items,
+                state_key,
+            } => Self::Tabs {
+                id,
+                active,
+                event,
+                items,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::Scroll { height, children } => Self::Scroll { height, children },
+            RawNode::Container {
+                id,
+                direction,
+                gap,
+                padding,
+                bordered,
+                surface,
+                fill,
+                min_height,
+                max_height,
+                children,
+                context_menu,
+                context,
+            } => Self::Container {
+                id,
+                direction,
+                gap,
+                padding,
+                bordered,
+                surface,
+                fill,
+                min_height,
+                max_height,
+                children,
+                context_menu,
+                context,
+            },
+            RawNode::Collapse {
+                id,
+                title,
+                subtitle,
+                default_open,
+                children,
+            } => Self::Collapse {
+                id,
+                title,
+                subtitle,
+                default_open,
+                children,
+            },
+            RawNode::Divider => Self::Divider,
+            RawNode::Heading { text, level } => Self::Heading { text, level },
+            RawNode::Text {
+                text,
+                muted,
+                mono,
+                tone,
+            } => Self::Text {
+                text,
+                muted,
+                mono,
+                tone,
+            },
+            RawNode::Badge { text, tone } => Self::Badge { text, tone },
+            RawNode::Stat {
+                label,
+                value,
+                hint,
+                tone,
+            } => Self::Stat {
+                label,
+                value,
+                hint,
+                tone,
+            },
+            RawNode::Alert { title, text, tone } => Self::Alert { title, text, tone },
+            RawNode::Code {
+                code,
+                lang,
+                title,
+                copyable,
+                context_menu,
+                context,
+            } => Self::Code {
+                code,
+                lang,
+                title,
+                copyable,
+                context_menu,
+                context,
+            },
+            RawNode::HttpView {
+                id,
+                title,
+                raw,
+                method,
+                path,
+                status,
+                headers,
+                body,
+                mode,
+                max_height,
+                context_menu,
+                context,
+            } => Self::HttpView {
+                id,
+                title,
+                raw,
+                method,
+                path,
+                status,
+                headers,
+                body,
+                mode,
+                max_height,
+                context_menu,
+                context,
+            },
+            RawNode::Progress {
+                value,
+                label,
+                hint,
+                tone,
+            } => Self::Progress {
+                value,
+                label,
+                hint,
+                tone,
+            },
+            RawNode::Tags { items } => Self::Tags { items },
+            RawNode::Markdown { content } => Self::Markdown { content },
+            RawNode::Kv { items } => Self::Kv { items },
+            RawNode::Table {
+                id,
+                columns,
+                rows,
+                empty_text,
+                selected_id,
+                select_event,
+                max_height,
+            } => Self::Table {
+                id,
+                columns,
+                rows,
+                empty_text,
+                selected_id,
+                select_event,
+                max_height,
+            },
+            RawNode::Empty { title, subtitle } => Self::Empty { title, subtitle },
+            RawNode::Button {
+                id,
+                label,
+                variant,
+                payload,
+                disabled,
+                confirm,
+                event,
+            } => Self::Button {
+                id,
+                label,
+                variant,
+                payload,
+                disabled,
+                confirm,
+                event,
+            },
+            RawNode::Input {
+                id,
+                label,
+                value,
+                placeholder,
+                multiline,
+                mono,
+                submit_event,
+                change_event,
+                state_key,
+            } => Self::Input {
+                id,
+                label,
+                value,
+                placeholder,
+                multiline,
+                mono,
+                submit_event,
+                change_event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::TaskList {
+                title,
+                empty_text,
+                show_finished,
+                max_items,
+            } => Self::TaskList {
+                title,
+                empty_text,
+                show_finished,
+                max_items,
+            },
+            RawNode::Switch {
+                id,
+                label,
+                checked,
+                event,
+                state_key,
+            } => Self::Switch {
+                id,
+                label,
+                checked,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::Select {
+                id,
+                label,
+                value,
+                options,
+                event,
+                state_key,
+            } => {
+                let inner = Self::Select {
+                    id,
+                    label,
+                    value,
+                    options,
+                    event,
+                };
+                if let Some(sk) = state_key.filter(|s| !s.trim().is_empty()) {
+                    Self::StateBound {
+                        state_key: sk,
+                        node: Box::new(inner),
+                    }
+                } else {
+                    inner
+                }
+            }
+            RawNode::Segmented {
+                id,
+                value,
+                options,
+                event,
+                state_key,
+            } => {
+                let inner = Self::Segmented {
+                    id,
+                    value,
+                    options,
+                    event,
+                };
+                if let Some(sk) = state_key.filter(|s| !s.trim().is_empty()) {
+                    Self::StateBound {
+                        state_key: sk,
+                        node: Box::new(inner),
+                    }
+                } else {
+                    inner
+                }
+            }
+        })
+    }
 }
 
 fn default_grid_cols() -> usize {
@@ -1538,6 +2240,10 @@ fn validate_node(node: &PluginUiNode, depth: usize, count: &mut usize) -> Result
         PluginUiNode::Code { context_menu, .. } | PluginUiNode::HttpView { context_menu, .. } => {
             validate_menu_items(context_menu, 1)?;
         }
+        PluginUiNode::StateBound { node, .. } => {
+            *count -= 1;
+            validate_node(node, depth, count)?;
+        }
         _ => {}
     }
     Ok(())
@@ -1562,10 +2268,16 @@ pub struct PluginTaskSummary {
     pub plugin_id: String,
     pub name: String,
     pub title: String,
+    #[serde(default, rename = "ref")]
+    pub task_ref: Option<String>,
+    #[serde(default)]
+    pub payload: serde_json::Value,
     pub status: PluginTaskStatus,
     pub progress: u64,
     pub total: u64,
     pub message: String,
+    #[serde(default)]
+    pub logs: Vec<String>,
     pub created_at_ms: i64,
     pub started_at_ms: Option<i64>,
     pub finished_at_ms: Option<i64>,

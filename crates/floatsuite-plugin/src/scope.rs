@@ -328,6 +328,8 @@ mod tests {
             content_types: content_types.iter().map(|s| (*s).to_string()).collect(),
             max_body_bytes,
             actions: Vec::new(),
+            ignore_self_proxy: true,
+            observe_only: false,
         }
     }
 

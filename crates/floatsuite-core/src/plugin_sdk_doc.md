@@ -1,6 +1,6 @@
 <!-- FloatSuite 内置维护文档：每次启动时自动与当前版本同步至 ~/.floatsuite/docs/PLUGIN_SDK.md -->
 
-# FloatSuite 插件开发手册（Plugin SDK v2）
+# FloatSuite 插件开发手册（Plugin SDK v2.5）
 
 > 适用对象：人类开发者与 AI 编程助手（内置 AI / Claude Code / Cursor / Codex / Antigravity 等）。  
 > 命名空间：`globalThis.floatsuite`（以及全局 `fetch()` 与完整 `async`/`await` 支持；兼容别名 `globalThis.fs` 指向同一对象，新插件请统一使用 `floatsuite.*`）。
@@ -75,16 +75,26 @@ export async function onTask(name, payload, task) {
 | `proxy` 取值 | 行为 |
 | --- | --- |
 | `undefined` / `"upstream"`（默认） | 遵循全局 `~/.floatsuite/config/proxy.toml` 的 `upstream_proxies` 与 `host_overrides` 规则 |
+| `"auto"`（SDK v2.5） | **先试上游代理，代理/连接失败自动降级直连**，并将两次尝试记录在 `res.attempts` 与 `res.errorDetail.attempts` 中 |
 | `"direct"` / `false` | **强制直连**，绕过全局 `upstream_proxies`（仍默认保留 `host_overrides`，除非传 `bypassHostOverrides: true`） |
 | `"self"` / `true` | 走 FloatSuite 本机代理（自动归一化 `0.0.0.0`→`127.0.0.1`、`[::]`→`[::1]`，附加内部标头防拦截死锁） |
 | `"http://[user:pass@]host:port"` | 走指定外部 HTTP 代理（支持 Basic 认证；明文 HTTP 走绝对 URI 转发，HTTPS 走 `CONNECT`） |
 | `"socks5://[user:pass@]host:port"` | 走指定外部 SOCKS5 代理（支持 RFC 1929 用户名/密码认证） |
 
-### 1.3 错误处理与时间预算
+- **协议自动降级（SDK v2.5）**：传入 `scheme: "auto"`（或 `url: "auto://host:port/path"` / `fallbackPlainHttp: true`）时优先尝试 HTTPS，当服务端在 TLS 端口实际响应明文 HTTP（触发 `tls_plain_http` / `InvalidContentType`）时自动降级为明文 HTTP 并记录全部 `attempts`。
 
+### 1.3 错误处理、可达性与时间预算
+
+- **`reached` 与 `statusClass`（SDK v2.5）**：
+  - `res.ok` 仅在 `200..=299` 时为 `true`；
+  - `res.reached` 在**收到任意 HTTP 状态码（`100..=599`，含 `302`/`401`/`403`/`404`/`500`）时均为 `true`**，网络/超时/DNS 失败时为 `false`，用于准确区分「目标可达但非 2xx」与「连接失败」；
+  - `res.statusClass` 为 `"1xx" | "2xx" | "3xx" | "4xx" | "5xx" | "error"`。
+- **结构化错误 `errorDetail` 与尝试记录 `attempts`（SDK v2.5）**：
+  - 保留原有 `res.error: string | null`，同时新增 `res.errorDetail: { kind, message, attempts? } | null`，其中 `kind` 为规范枚举：`"timeout" | "dns" | "connect_refused" | "tls_handshake" | "tls_plain_http" | "proxy_error" | "http_parse" | "cancelled" | "body_limit" | "other"`。
+  - `res.attempts` 记录每次路由/协议尝试：`[{ scheme, proxy, ok, status, durationMs, errorKind, error }]`。
 - **抛错 vs 不抛错**：
   - `http.request` / `get` / `post` / `put` / `patch` / `delete` / `head` / `options` / `raw` 默认 `throwOnError: true`（保持向后兼容，传输/超时错误抛异常）。
-  - 传入 `{ throwOnError: false }` 或直接使用 `http.tryRequest` / `tryGet` / `tryPost` / `tryPut` / `tryPatch` / `tryDelete` / `tryHead` / `tryOptions` / `tryRaw`（以及 `batch`）永远返回 `{ ok: false, status: 0, error: "...", ... }` 而**不抛异常**。
+  - 传入 `{ throwOnError: false }` 或直接使用 `http.tryRequest` / `tryGet` / `tryPost` / `tryPut` / `tryPatch` / `tryDelete` / `tryHead` / `tryOptions` / `tryRaw`（以及 `batch`）永远返回 `{ ok: false, reached: false, status: 0, statusClass: "error", error: "...", errorDetail: { kind, message, attempts? }, ... }` 而**不抛异常**。
 - **钩子时间预算**：
   - `onRequest` / `onResponse` 仅有 **`200 ms`** 预算——请勿在代理热路径直接发慢网络包，改用 `floatsuite.task.spawn(...)`。
   - `onAction` / `onEvent` 有 **`30 s`** 预算；`onTask` 默认 **`10 min`**（上限 `30 min`）。超时错误信息会明确区分「钩子预算耗尽」与「网络超时」。
@@ -264,11 +274,11 @@ export function onSearch(query, ctx) {
 ## 5. `manifest` 与导出钩子
 
 ### 5.1 `export const manifest`
-字段：`id`（必填）、`name`、`version`、`description`、`priority`（默认 `100`）、`scopes`（`[]` 不拦截，`"*"` 全部，`"*.example.com"`，`"host:8443/v1/*"`）、`methods`、`contentTypes`、`maxBodyBytes`（默认 `1 MiB`，上限 `10 MiB`）、`actions`（10 处右键目标：`"history"`, `"history.request"`, `"history.response"`, `"proxy"`, `"proxy.request"`, `"repeater"`, `"repeater.response"`, `"file"`, `"folder"`, `"editor"`）。
+字段：`id`（必填）、`name`、`version`、`description`、`priority`（默认 `100`）、`scopes`（`[]` 不拦截，`"*"` 全部，`"*.example.com"`，`"host:8443/v1/*"`）、`methods`、`contentTypes`、`maxBodyBytes`（默认 `1 MiB`，上限 `10 MiB`）、`actions`（10 处右键目标：`"history"`, `"history.request"`, `"history.response"`, `"proxy"`, `"proxy.request"`, `"repeater"`, `"repeater.response"`, `"file"`, `"folder"`, `"editor"`）、**`ignoreSelfProxy`**（SDK v2.5，默认 `true`，自动跳过指向 FloatSuite 本机代理监听地址的回环流量）、**`observeOnly`**（SDK v2.5，默认 `false`；设为 `true` 时只读观察流量，不应用任何线缆改写、不拷贝修改后的 Body，响应钩子仍允许附加 History `tags`/`note`）。
 
-### 5.2 Hook 对象便捷方法（SDK v2）
+### 5.2 Hook 对象便捷方法（SDK v2 / v2.5）
 - **`req`**（`onRequest` / `onResponse` / `onAction`）：
-  - 原有属性：`scheme`, `host`, `port`, `method`, `path`, `query`, `target`, `url`, `bodyLen`, `headers`, `getHeader(name)`, 懒加载 `body` / `bodyBytes`
+  - 原有属性：`scheme`, `host`, `port`, `method`, `path`, `query`, **`origin`**（SDK v2.5：`"proxy" | "repeater" | "history"`）, `target`, `url`, `bodyLen`, `headers`, `getHeader(name)`, 懒加载 `body` / `bodyBytes`
   - **v2 便捷方法**：`req.header(name)`（大小写不敏感，返回 `string | null`）、`req.headersAll(name)`、`req.json(fallback?)`、`req.params`（解析后的 query 对象）、`req.cookies`（解析后的 Cookie 对象）、`req.replay(overrides?)`、`req.openInRepeater(overrides?)`、`req.toCurl()`
 - **`res`**（`onResponse` / `onAction`）：
   - 原有属性：`status`, `reason`, `bodyLen`, `headers`, `getHeader(name)`, 自动解压懒加载 `body` / `bodyBytes`
@@ -281,7 +291,11 @@ export function onSearch(query, ctx) {
 
 `render(ctx)` 返回 `{ title?, subtitle?, layout?: "centered"|"full", padding?, body: [Node...] }`（上限 `1000` 节点 / `12` 层深度 / 单表 `200` 行）。
 
-- **宽容类型解析**：`table.rows[].id`、`table.rows[].cells[col]`、`stat.value`、`kv[].value` 均自动将数字/布尔/`null` 转为字符串，传 `{ id: 1, cells: { status: 200 } }` 不再崩溃！
+- **宽容类型解析**：`table.rows[].id`、`table.rows[].cells[col]`、`stat.value`、`kv[].value` 均自动将数字/布尔/`null` 转为字符串，传 `{ id: 1, cells: { status: 200, tls: true, note: null } }` 不再崩溃！
+- **SDK v2.5 声明式控件人体工学**：
+  - **统一事件别名与默认回落**：`button` / `input` / `select` / `segmented` / `switch` / `tabs` 均统一兼容 `event` / `changeEvent` / `submitEvent` / `onChange` / `onClick` / `onSubmit`（缺省自动回落到控件 `id`）。
+  - **自动 `stateKey` 双向持久化**：`input` / `select` / `segmented` / `switch` / `tabs` 支持可选 `stateKey: "my_key"`——渲染时自动从 `floatsuite.state.get("my_key")` 读取初值，用户交互变更时自动持久化回 `floatsuite.state`，无需手写样板 `onEvent`！
+  - **表格操作列自动表头**：只要任意行声明了 `action` / `actions` 且未手动在 `columns` 中声明 `key: "actions"` 列，框架自动在右侧追加 `"操作"` 表头；若手动声明了 `key: "actions"` 列则直接在该列内渲染操作按钮，不再重复表头。
 - **v2 新增交互节点与属性**：
   - `type: "taskList"`：`{ type: "taskList", title?, emptyText?, showFinished?: true, maxItems?: 20 }`——零样板代码自动渲染当前插件的后台任务进度条、状态角标、取消按钮与「清理已完成」按钮。
   - `table.rows[].actions?: RowAction[]`：单行支持多个紧凑内联操作按钮，每项支持 `{ id, label, variant?, payload?, confirm? }`（向后兼容旧的单个 `action` 字段）。
@@ -314,17 +328,27 @@ export function onSearch(query, ctx) {
 
 ### 6.2 存储与数据库：`floatsuite.state` / `records` / `db`
 
+> **跨池强一致性契约（SDK v2.5）**：`floatsuite.state`、`floatsuite.records` 与 `floatsuite.db` 均由同一工作区 SQLite WAL + 进程内 `RwLock` 支撑，写入完成后**在全部 4 个执行池（`onRequest`/`onResponse`、`render`/`onSearch`、`onEvent`/`onAction`、`onTask`）之间立即可见**，**无需手写模块级 TTL 缓存或轮询同步**！注意 QuickJS 各线程池拥有独立 VM 实例，模块顶层 `let cache = {}` **不会**跨池共享，共享状态请直接读写 `floatsuite.state` / `records` / `db`。
+
 - **`floatsuite.state`**（项目级持久化 KV）：
   - 基础：`get(key, def?)`, `set(key, val)`, `delete(key)`, `clear()`, `keys()`, `push(key, item, maxLen?)`
   - **v2 便捷方法**：`update(key, fn, defaultVal?)`, `inc(key, delta = 1)`, `getOrSet(key, defaultVal)`
 - **`floatsuite.db.table(name, schema)`**（推荐！类型化参数化 CRUD，零 SQL 拼接）：
-  - 自动调用 `registerPluginTable(name, schema)` 并校验全部列名，所有值均走 `?` 参数绑定防注入。
+  - **O(1) 零 SQL 校验缓存（SDK v2.5）**：`PluginDataStore` 按 `(plugin_id, table_name)` 缓存已注册表的 Schema 校验结果，每次钩子内重复调用 `floatsuite.db.table(name, schema)` 为 O(1) 零 SQL 查表，在 `render()`/`onSearch()` 中也可安全调用。
+  - **自动淘汰上限 `maxRows?: number`（SDK v2.5）**：在 `schema` 中传 `{ columns: {...}, indexes?: [...], maxRows: 5000 }` 时，`insert`/`upsert` 自动按 `rowid` 保留最新 `maxRows` 条记录并清理最旧行。
+  - **列投影 `find({ columns })`**：支持数组 `["host", "status"]` 或逗号字符串 `"host, status"`，全部列名经标识符校验，所有值走 `?` 参数绑定防注入。
   - 返回句柄：`{ name, insert(obj), upsert(obj), update(where, patch), delete(where), find({ where?, orderBy?, limit?, offset?, columns? }?), findOne(where), count(where?), clear(), query(sql, params?) }`（`query` 内支持 `$table` 自动替换为带前缀表名）。
 - **底层 SQL 与记录流**：`floatsuite.db.{registerPluginTable, tableName, exec, query, queryOne, tables, dropTable}` 与 `floatsuite.records.{append, query, count, get, delete, clear}`。
 
 ### 6.3 工作台联动、后台任务与渗透工具库
 
-- **后台任务**：`floatsuite.task.{spawn, list, get, cancel, cancelAll, clearFinished}`、`floatsuite.sleep(ms)`
+- **后台任务（SDK v2.5 增强）**：
+  - `floatsuite.task.spawn(name, payload?, { title?, timeoutMs?, dedupeKey?, ref? })` → 返回任务摘要（`ref` 与 `dedupeKey` 相互独立，互不覆盖）；
+  - `floatsuite.task.{list, get}` 与 `render(ctx).tasks[i]` 均暴露 `{ id, pluginId, name, title, ref, payload, status, progress, total, message, logs, createdAtMs, startedAtMs, finishedAtMs, error, result }`：
+    - `status` 为规范小写枚举：`"queued" | "running" | "done" | "error" | "cancelled"`；
+    - `logs` 为有界环形缓冲（保留最近 50 条 `task.log()` 输出）；
+  - `onTask(name, payload, task)` 中：`task.ref` 可读；`task.progress(done, total, msg?, { force?: true })` 传 `{ force: true }` 立即刷新 UI 不受 120ms 节流；终态（`done`/`error`/`cancelled`）保证永不被节流丢弃。
+  - `floatsuite.task.{cancel, cancelAll, clearFinished}`、`floatsuite.sleep(ms)`
 - **工作台联动**：
   - `floatsuite.repeater.open(spec)`：支持传 URL 字符串、`{ url, params?, cookies?, json?, form?, headers?, method? }`、`{ raw, scheme?, host?, port? }`、或 `req` / `history.get(id)` 对象（完整支持多值数组 Header）。
   - `floatsuite.history.{query, get, count, addTag, setTags, setNote}`

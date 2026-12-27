@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -312,12 +312,22 @@ struct PluginDataInner {
     record_counts: HashMap<String, usize>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedTableRegistration {
+    table_name: String,
+    definition: String,
+    indexes: Vec<PluginTableIndexSpec>,
+}
+
 /// Thread-safe SQLite WAL store holding `plugin_kv` and `plugin_records`, with a dedicated
 /// read-only WAL connection for file-backed stores so slow plugin SQL reads never starve
 /// concurrent proxy hook writes on the write `Mutex`.
 pub struct PluginDataStore {
     inner: Mutex<PluginDataInner>,
     read_conn: Option<Mutex<Connection>>,
+    /// Per `(plugin_id, resolved_table_lower)` validation cache so repeated `floatsuite.db.table`
+    /// calls with unchanged schema are O(1) zero-SQL lookups without acquiring the write `Mutex`.
+    registered_tables: RwLock<HashMap<(String, String), CachedTableRegistration>>,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -430,6 +440,7 @@ impl PluginDataStore {
                 record_counts: HashMap::new(),
             }),
             read_conn: Some(Mutex::new(read_conn)),
+            registered_tables: RwLock::new(HashMap::new()),
         })
     }
 
@@ -446,6 +457,7 @@ impl PluginDataStore {
                 record_counts: HashMap::new(),
             }),
             read_conn: None,
+            registered_tables: RwLock::new(HashMap::new()),
         })
     }
 
@@ -778,10 +790,8 @@ impl PluginDataStore {
             ));
         }
 
-        let mut inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let tx = inner.conn.transaction()?;
-
-        let mut owners = load_table_owners(&tx)?;
+        // Fast O(1) zero-SQL cache hit when this (plugin_id, table_name) was already validated
+        // and committed with the exact same DDL + index list.
         if !raw_name.is_empty() {
             let raw_lower = raw_name.to_ascii_lowercase();
             if RESERVED_SYSTEM_TABLES.iter().any(|r| *r == raw_lower) {
@@ -789,6 +799,27 @@ impl PluginDataStore {
                     "table name '{raw_name}' is reserved by FloatSuite"
                 )));
             }
+        }
+        let resolved_candidate = resolve_plugin_table_name(plugin_id, Some(raw_name))?;
+        let resolved_lower = resolved_candidate.to_ascii_lowercase();
+        if let Ok(cache) = self.registered_tables.read()
+            && let Some(cached) = cache.get(&(plugin_id.to_owned(), resolved_lower.clone()))
+            && cached.definition == def_trimmed
+            && cached.indexes == indexes
+        {
+            return Ok(RegisterTableResult {
+                table: cached.table_name.clone(),
+                plugin_id: plugin_id.to_owned(),
+                created: false,
+            });
+        }
+
+        let mut inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+        let tx = inner.conn.transaction()?;
+
+        let mut owners = load_table_owners(&tx)?;
+        if !raw_name.is_empty() {
+            let raw_lower = raw_name.to_ascii_lowercase();
             if let Some(owner) = owners.get(&raw_lower)
                 && owner != plugin_id
             {
@@ -798,8 +829,8 @@ impl PluginDataStore {
             }
         }
 
-        let table_name = resolve_plugin_table_name(plugin_id, Some(raw_name))?;
-        let table_lower = table_name.to_ascii_lowercase();
+        let table_name = resolved_candidate;
+        let table_lower = resolved_lower;
 
         let create_sql = if starts_with_create_table(def_trimmed) {
             def_trimmed.to_owned()
@@ -918,11 +949,33 @@ impl PluginDataStore {
         }
 
         tx.commit()?;
+        if let Ok(mut cache) = self.registered_tables.write() {
+            cache.insert(
+                (plugin_id.to_owned(), table_lower),
+                CachedTableRegistration {
+                    table_name: table_name.clone(),
+                    definition: def_trimmed.to_owned(),
+                    indexes: indexes.to_vec(),
+                },
+            );
+        }
         Ok(RegisterTableResult {
             table: table_name,
             plugin_id: plugin_id.to_owned(),
             created: !already_owned,
         })
+    }
+
+    /// Returns whether `(plugin_id, table_name)` currently has a warm table registration cache
+    /// entry (useful for diagnostics and verifying O(1) zero-SQL repeated lookups).
+    pub fn is_plugin_table_cached(&self, plugin_id: &str, table_name: &str) -> bool {
+        let Ok(resolved) = resolve_plugin_table_name(plugin_id, Some(table_name.trim())) else {
+            return false;
+        };
+        self.registered_tables
+            .read()
+            .ok()
+            .is_some_and(|cache| cache.contains_key(&(plugin_id.to_owned(), resolved.to_ascii_lowercase())))
     }
 
     /// Drops a custom `plugin_*` table owned by `plugin_id` and removes its registry entry.
@@ -980,6 +1033,9 @@ impl PluginDataStore {
             params![resolved, plugin_id],
         )?;
         tx.commit()?;
+        if let Ok(mut cache) = self.registered_tables.write() {
+            cache.remove(&(plugin_id.to_owned(), table_lower));
+        }
         Ok(deleted > 0)
     }
 
@@ -1101,6 +1157,11 @@ impl PluginDataStore {
         }
 
         tx.commit()?;
+        if ddl_mode != DdlCatalogMode::None
+            && let Ok(mut cache) = self.registered_tables.write()
+        {
+            cache.retain(|(pid, _), _| pid != plugin_id);
+        }
         Ok(PluginSqlExecResult {
             changes: changes as u64,
             last_insert_rowid,
@@ -2594,5 +2655,59 @@ mod tests {
                 .expect("count"),
             1
         );
+    }
+
+    #[test]
+    fn register_plugin_table_caches_validation_and_invalidates_on_drop() {
+        let store = PluginDataStore::open_in_memory().expect("mem store");
+        assert!(!store.is_plugin_table_cached("p-cache", "hits"));
+
+        let first = store
+            .register_plugin_table(
+                "p-cache",
+                "hits",
+                "id INTEGER PRIMARY KEY, host TEXT NOT NULL",
+                &[PluginTableIndexSpec {
+                    name: None,
+                    columns: vec!["host".to_owned()],
+                    unique: false,
+                }],
+            )
+            .expect("first register");
+        assert!(first.created);
+        assert_eq!(first.table, "plugin_p_cache_hits");
+        assert!(store.is_plugin_table_cached("p-cache", "hits"));
+
+        // Second identical call hits the O(1) zero-SQL cache and returns created=false.
+        let second = store
+            .register_plugin_table(
+                "p-cache",
+                "hits",
+                "id INTEGER PRIMARY KEY, host TEXT NOT NULL",
+                &[PluginTableIndexSpec {
+                    name: None,
+                    columns: vec!["host".to_owned()],
+                    unique: false,
+                }],
+            )
+            .expect("second register");
+        assert!(!second.created);
+        assert_eq!(second.table, first.table);
+
+        // Dropping the table invalidates the cache entry.
+        assert!(store.drop_plugin_table("p-cache", "hits").expect("drop"));
+        assert!(!store.is_plugin_table_cached("p-cache", "hits"));
+
+        // Re-registering recreates the table cleanly.
+        let third = store
+            .register_plugin_table(
+                "p-cache",
+                "hits",
+                "id INTEGER PRIMARY KEY, host TEXT NOT NULL",
+                &[],
+            )
+            .expect("third register");
+        assert!(third.created);
+        assert!(store.is_plugin_table_cached("p-cache", "hits"));
     }
 }

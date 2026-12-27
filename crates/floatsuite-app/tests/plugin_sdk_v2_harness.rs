@@ -887,3 +887,384 @@ export function render(ctx) {
             && h.find(Role::Label, "暂无后台任务").is_some()
     });
 }
+
+#[test]
+fn sdk_v25_http_tasks_db_table_and_declarative_ui_ergonomics() {
+    // 1) Local plain-HTTP server returning 200 / 302 / 404 / 500 AND serving plain HTTP
+    //    when a client tries HTTPS first (triggers rustls InvalidContentType -> tls_plain_http fallback!).
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+    let port = listener.local_addr().expect("addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+
+    let srv = thread::spawn(move || {
+        while !stop_c.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    thread::spawn(move || {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(400)));
+                        let mut peek = [0u8; 4];
+                        let n = s.read(&mut peek).unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        // TLS ClientHello starts with 0x16 0x03 — reply with plain HTTP 400 so rustls
+                        // immediately receives ASCII 'H' (0x48) -> InvalidContentType!
+                        if peek[0] == 0x16 {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 10\r\nConnection: close\r\n\r\nPLAIN-HTTP",
+                            );
+                            let _ = s.flush();
+                            return;
+                        }
+                        let rest = read_http_req(&mut s);
+                        let req = format!("{}{rest}", String::from_utf8_lossy(&peek[..n]));
+                        let first = req.lines().next().unwrap_or("");
+                        if first.contains("/s302") {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else if first.contains("/s404") {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+                            );
+                        } else if first.contains("/s500") {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr",
+                            );
+                        } else {
+                            let _ = s.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nV25-OK!",
+                            );
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Reserve a dead port (bind & drop) so proxy/connect_refused fails fast deterministically.
+    let dead_port = {
+        let tmp = TcpListener::bind("127.0.0.1:0").expect("bind dead");
+        tmp.local_addr().expect("addr").port()
+    };
+
+    let ws_dir = tempfile::tempdir().expect("ws");
+    let global_dir = tempfile::tempdir().expect("global");
+    let data_db = Arc::new(
+        PluginDataStore::open(&ws_dir.path().join("data.db")).expect("open plugin data db"),
+    );
+
+    let net_and_db_plugin = format!(
+        r#"
+export const manifest = {{
+  id: "sdk-v25-core",
+  name: "SDK v2.5 Core",
+  scopes: ["*"]
+}};
+
+function logTable() {{
+  return floatsuite.db.table("events", {{
+    columns: {{ id: "TEXT PRIMARY KEY", host: "TEXT NOT NULL", score: "INTEGER NOT NULL" }},
+    indexes: ["host"],
+    maxRows: 3
+  }});
+}}
+
+export function onTask(name, payload, task) {{
+  if (task.ref !== "ref-job-1") throw new Error("unexpected task.ref: " + task.ref);
+  for (let i = 0; i < 60; i++) {{
+    task.log("line-" + i);
+  }}
+  task.progress(1, 2, "half", {{ force: true }});
+  task.progress(2, 2, "done", {{ force: true }});
+  return {{ got: payload.target, ref: task.ref }};
+}}
+
+export function onEvent(eventId, payload, ctx) {{
+  if (eventId === "run_v25_checks") {{
+    // 1) reached & statusClass across 200/302/404/500 & error
+    const r200 = floatsuite.http.get("http://127.0.0.1:{port}/ok", {{ proxy: "direct" }});
+    if (!r200.ok || !r200.reached || r200.statusClass !== "2xx") throw new Error("r200 failed");
+
+    const r302 = floatsuite.http.tryGet("http://127.0.0.1:{port}/s302", {{ proxy: "direct" }});
+    if (r302.ok || !r302.reached || r302.status !== 302 || r302.statusClass !== "3xx") {{
+      throw new Error("r302 failed: " + JSON.stringify({{ ok: r302.ok, reached: r302.reached, sc: r302.statusClass }}));
+    }}
+
+    const r404 = floatsuite.http.tryGet("http://127.0.0.1:{port}/s404", {{ proxy: "direct" }});
+    if (r404.ok || !r404.reached || r404.statusClass !== "4xx") throw new Error("r404 failed");
+
+    const r500 = floatsuite.http.tryGet("http://127.0.0.1:{port}/s500", {{ proxy: "direct" }});
+    if (r500.ok || !r500.reached || r500.statusClass !== "5xx") throw new Error("r500 failed");
+
+    const rErr = floatsuite.http.tryGet("http://127.0.0.1:{dead_port}/x", {{ proxy: "direct", timeoutMs: 500 }});
+    if (rErr.ok || rErr.reached || rErr.statusClass !== "error" || !rErr.error || !rErr.errorDetail) {{
+      throw new Error("rErr failed");
+    }}
+    if (rErr.errorDetail.kind !== "connect_refused") {{
+      throw new Error("expected connect_refused, got: " + JSON.stringify(rErr.errorDetail));
+    }}
+
+    // 2) proxy: "auto" tries broken upstream proxy first, then automatically falls back to direct!
+    const rAutoProxy = floatsuite.http.tryGet("http://127.0.0.1:{port}/ok", {{
+      proxy: "auto",
+      timeoutMs: 2000
+    }});
+    if (!rAutoProxy.ok || !rAutoProxy.reached || rAutoProxy.body !== "V25-OK!") {{
+      throw new Error("proxy:auto failed: " + JSON.stringify(rAutoProxy.errorDetail));
+    }}
+    if (!Array.isArray(rAutoProxy.attempts) || rAutoProxy.attempts.length !== 2) {{
+      throw new Error("expected 2 attempts for proxy:auto, got: " + JSON.stringify(rAutoProxy.attempts));
+    }}
+    if (rAutoProxy.attempts[0].proxy !== "upstream" || rAutoProxy.attempts[0].ok !== false ||
+        rAutoProxy.attempts[0].errorKind !== "proxy_error" ||
+        rAutoProxy.attempts[1].proxy !== "direct" || rAutoProxy.attempts[1].ok !== true) {{
+      throw new Error("unexpected proxy:auto attempts: " + JSON.stringify(rAutoProxy.attempts));
+    }}
+
+    // 3) scheme: "auto" / fallbackPlainHttp: true detects tls_plain_http and falls back to http://!
+    const rTlsErr = floatsuite.http.tryGet("https://127.0.0.1:{port}/ok", {{ proxy: "direct", timeoutMs: 1000 }});
+    if (rTlsErr.reached || rTlsErr.errorDetail?.kind !== "tls_plain_http") {{
+      throw new Error("expected tls_plain_http, got: " + JSON.stringify(rTlsErr.errorDetail));
+    }}
+    const rAutoScheme = floatsuite.http.tryGet("https://127.0.0.1:{port}/ok", {{
+      proxy: "direct",
+      scheme: "auto",
+      timeoutMs: 2000
+    }});
+    if (!rAutoScheme.ok || !rAutoScheme.reached || rAutoScheme.body !== "V25-OK!" || !rAutoScheme.url.startsWith("http://")) {{
+      throw new Error("scheme:auto failed: " + JSON.stringify({{ url: rAutoScheme.url, err: rAutoScheme.errorDetail }}));
+    }}
+    if (rAutoScheme.attempts.length !== 2 ||
+        rAutoScheme.attempts[0].scheme !== "https" || rAutoScheme.attempts[0].errorKind !== "tls_plain_http" ||
+        rAutoScheme.attempts[1].scheme !== "http" || !rAutoScheme.attempts[1].ok) {{
+      throw new Error("unexpected scheme:auto attempts: " + JSON.stringify(rAutoScheme.attempts));
+    }}
+
+    // 4) db.table maxRows retention (3) + columns projection (array & comma-string)
+    const tbl = logTable();
+    for (let i = 1; i <= 5; i++) {{
+      tbl.insert({{ id: "e" + i, host: "h" + i + ".test", score: i * 10 }});
+    }}
+    if (tbl.count() !== 3) throw new Error("maxRows failed, count=" + tbl.count());
+    const projArr = tbl.find({{ columns: ["id", "host"], orderBy: "score ASC" }});
+    if (projArr.length !== 3 || projArr[0].id !== "e3" || projArr[0].score !== undefined) {{
+      throw new Error("columns projection array failed: " + JSON.stringify(projArr));
+    }}
+    const projStr = tbl.find({{ columns: "id, score", orderBy: "score DESC", limit: 1 }});
+    if (projStr.length !== 1 || projStr[0].id !== "e5" || projStr[0].host !== undefined) {{
+      throw new Error("columns projection string failed: " + JSON.stringify(projStr));
+    }}
+
+    // 5) task.spawn with ref + payload + logs ring buffer
+    const spawned = floatsuite.task.spawn("v25_job", {{ target: "demo-host" }}, {{
+      title: "V25 Job",
+      ref: "ref-job-1"
+    }});
+    return {{ notify: "v25-core-ok:" + spawned.id }};
+  }}
+}}
+
+export function render(ctx) {{
+  // Calling db.table(name, schema) inside render() works cleanly without throwing!
+  const rows = logTable().find({{ columns: ["id", "host"], orderBy: "score DESC" }});
+  return {{
+    title: "SDK v2.5 Core",
+    subtitle: "rows=" + rows.length + " tasks=" + ctx.tasks.length,
+    body: [{{ type: "text", text: "ok" }}]
+  }};
+}}
+"#
+    );
+    write_plugin_bundle(ws_dir.path(), "sdk-v25-core.plugin", &net_and_db_plugin);
+
+    let mgr = PluginManager::new(global_dir.path().to_path_buf());
+    mgr.set_workspace_data_store(Some(data_db));
+    mgr.set_workspace_root(Some(ws_dir.path().to_path_buf()));
+    // Configure broken upstream proxy to verify `proxy: "auto"` fallback!
+    let mut rules = ProxyRuntimeRules::default();
+    rules.upstream_proxies.push(UpstreamProxyRule {
+        destination_host: "*".to_owned(),
+        kind: UpstreamProxyKind::Http,
+        proxy_host: "127.0.0.1".to_owned(),
+        proxy_port: dead_port,
+        username: String::new(),
+        password: String::new(),
+        enabled: true,
+    });
+    mgr.set_network_rules(rules);
+    let rep = mgr.reload(Some(&ws_dir.path().join(".floatsuite/plugins")), &[]);
+    assert_eq!(rep.loaded, 1);
+    assert_eq!(rep.errors, 0);
+
+    let outcome = mgr
+        .dispatch_plugin_event(
+            "sdk-v25-core",
+            "run_v25_checks",
+            serde_json::Value::Null,
+            PluginUiContext::default(),
+        )
+        .expect("v25 core checks");
+    let notify = outcome.effects.notify.expect("notify");
+    assert!(notify.starts_with("v25-core-ok:task-"), "got: {notify}");
+    let task_id = notify.strip_prefix("v25-core-ok:").unwrap().to_owned();
+
+    // Wait for background task to complete and check ref, payload, and 50-line ring buffer logs!
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tasks = mgr.tasks_for_plugin("sdk-v25-core");
+        if let Some(t) = tasks.iter().find(|t| t.id == task_id)
+            && t.status == floatsuite_plugin::PluginTaskStatus::Done
+        {
+            assert_eq!(t.task_ref.as_deref(), Some("ref-job-1"));
+            assert_eq!(t.payload, serde_json::json!({ "target": "demo-host" }));
+            assert_eq!(t.logs.len(), 50);
+            assert_eq!(t.logs.first().map(String::as_str), Some("line-10"));
+            assert_eq!(t.logs.last().map(String::as_str), Some("line-59"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for v25_job");
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+
+    // 2) Declarative UI ergonomics via cpui-test::Harness:
+    //    - unified event aliases (onClick / onChange / onSubmit / fallback to id)
+    //    - stateKey auto-hydration from floatsuite.state + auto-persistence back to floatsuite.state
+    //    - trailing "操作" header auto-rendered when no manual "actions" column, suppressed when declared!
+    let ui_dir = tempfile::tempdir().expect("ui_ws");
+    let ui_plugin = r#"
+export const manifest = {
+  id: "ui-v25-demo",
+  name: "UI v2.5 Demo",
+  scopes: []
+};
+
+export function onEvent(eventId, payload, ctx) {
+  floatsuite.state.set("last_ev", eventId + ":" + JSON.stringify(payload?.value ?? payload ?? null));
+}
+
+export function render(ctx) {
+  if (floatsuite.state.get("seeded") === undefined) {
+    // initial defaults when state not yet populated
+  }
+  const lastEv = String(floatsuite.state.get("last_ev", "none"));
+  const savedFilter = String(floatsuite.state.get("persisted_filter", "unset"));
+  const savedEnabled = String(floatsuite.state.get("persisted_toggle", false));
+  const savedTab = String(floatsuite.state.get("persisted_tab", "t1"));
+
+  return {
+    title: "UI v2.5",
+    body: [
+      { type: "text", text: "ev=" + lastEv },
+      { type: "text", text: "st_filter=" + savedFilter },
+      { type: "text", text: "st_toggle=" + savedEnabled },
+      { type: "text", text: "st_tab=" + savedTab },
+      { type: "button", id: "btn1", label: "别名按钮", onClick: "aliased_click" },
+      { type: "input", id: "inp_sk", label: "持久输入", stateKey: "persisted_filter" },
+      { type: "switch", id: "sw_sk", label: "持久开关", stateKey: "persisted_toggle", onChange: "toggle_changed" },
+      {
+        type: "tabs",
+        id: "tabs_sk",
+        stateKey: "persisted_tab",
+        items: [
+          { id: "t1", label: "页签一", children: [{ type: "text", text: "panel-1" }] },
+          { id: "t2", label: "页签二", children: [{ type: "text", text: "panel-2" }] }
+        ]
+      },
+      {
+        type: "table",
+        id: "tbl_auto_hdr",
+        columns: [{ key: "host", title: "Host" }, { key: "flag", title: "Flag" }],
+        rows: [
+          {
+            id: null,
+            cells: { host: "auto.test", flag: null },
+            actions: [{ id: "act_auto", label: "自动动作" }]
+          }
+        ]
+      },
+      {
+        type: "table",
+        id: "tbl_manual_hdr",
+        columns: [{ key: "host", title: "Host2" }, { key: "actions", title: "自定义列" }],
+        rows: [
+          {
+            id: true,
+            cells: { host: "manual.test" },
+            actions: [{ id: "act_man", label: "手动动作" }]
+          }
+        ]
+      }
+    ]
+  };
+}
+"#;
+    write_plugin_bundle(ui_dir.path(), "ui-v25-demo.plugin", ui_plugin);
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 960),
+        FloatSuiteApp::new_headless_for_test(Some(ui_dir.path().to_path_buf())),
+    );
+    h.app.trust_current_workspace();
+    let bundle_path = ui_dir
+        .path()
+        .join(".floatsuite")
+        .join("plugins")
+        .join("ui-v25-demo.plugin");
+    h.app.open_plugin_bundle_tab(bundle_path);
+
+    // Wait for initial render and verify trailing "操作" header appears ONCE (only for tbl_auto_hdr,
+    // NOT duplicated on tbl_manual_hdr which declared its own "actions" column "自定义列").
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.find(Role::Label, "auto.test").is_some()
+            && h.find(Role::Label, "manual.test").is_some()
+            && h.find(Role::Label, "操作").is_some()
+            && h.find(Role::Label, "自定义列").is_some()
+    });
+    assert_eq!(
+        h.all(Role::Label)
+            .iter()
+            .filter(|el| el.name() == Some("操作"))
+            .count(),
+        1,
+        "only the table without manual 'actions' column should auto-render '操作' header"
+    );
+
+    // 1) Button onClick alias fires "aliased_click"
+    h.click(Role::Button, "别名按钮");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.find(Role::Label, "ev=aliased_click:null").is_some()
+    });
+
+    // 2) Switch stateKey + onChange persists to floatsuite.state AND fires "toggle_changed"
+    h.click(Role::Switch, "持久开关");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.find(Role::Label, "st_toggle=true").is_some()
+            && h.find(Role::Label, "ev=toggle_changed:true").is_some()
+    });
+
+    // 3) Tabs stateKey persists active tab to floatsuite.state AND falls back event to id ("tabs_sk")
+    h.click(Role::Button, "页签二");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.find(Role::Label, "panel-2").is_some()
+            && h.find(Role::Label, "st_tab=t2").is_some()
+            && h.find(Role::Label, "ev=tabs_sk:\"t2\"").is_some()
+    });
+
+    // 4) Input stateKey persists automatically to floatsuite.state even without changeEvent!
+    h.click(Role::TextInput, "持久输入");
+    h.type_text("hello-v25");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.find(Role::Label, "st_filter=hello-v25").is_some()
+    });
+}

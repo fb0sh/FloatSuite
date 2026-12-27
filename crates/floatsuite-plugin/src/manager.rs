@@ -536,6 +536,8 @@ impl PluginManager {
                         content_types: Vec::new(),
                         max_body_bytes: DEFAULT_MAX_BODY_BYTES,
                         actions: Vec::new(),
+                        ignore_self_proxy: true,
+                        observe_only: false,
                     };
                     let enabled = !disabled.contains(manifest.id.as_str());
                     let metrics = Arc::new(PluginMetrics::default());
@@ -562,6 +564,8 @@ impl PluginManager {
                             content_types: Vec::new(),
                             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
                             actions: Vec::new(),
+                            ignore_self_proxy: true,
+                            observe_only: false,
                         }),
                         metrics,
                     }
@@ -708,9 +712,12 @@ impl PluginManager {
         if !self.has_request_hooks() {
             return false;
         }
+        let proxy_addr = self.state_store.proxy_addr();
+        let is_self_proxy = is_self_proxy_target(proxy_addr.as_deref(), &meta.host, meta.port);
         let reg = self.snapshot();
         reg.plugins.iter().any(|p| {
             p.enabled
+                && !(is_self_proxy && p.manifest.ignore_self_proxy)
                 && p.compiled.as_ref().is_some_and(|c| c.has_request_hook)
                 && p.matcher.matches_request(meta)
         })
@@ -721,9 +728,12 @@ impl PluginManager {
         if !self.has_response_hooks() {
             return false;
         }
+        let proxy_addr = self.state_store.proxy_addr();
+        let is_self_proxy = is_self_proxy_target(proxy_addr.as_deref(), &meta.host, meta.port);
         let reg = self.snapshot();
         reg.plugins.iter().any(|p| {
             p.enabled
+                && !(is_self_proxy && p.manifest.ignore_self_proxy)
                 && p.compiled.as_ref().is_some_and(|c| c.has_response_hook)
                 && p.matcher.matches_response(meta)
         })
@@ -734,6 +744,9 @@ impl PluginManager {
         if !self.has_request_hooks() {
             return RequestPatch::Pass;
         }
+        let proxy_addr = self.state_store.proxy_addr();
+        let is_self_proxy =
+            is_self_proxy_target(proxy_addr.as_deref(), &input.meta.host, input.meta.port);
         let reg = self.snapshot();
         let mut modified = false;
         let mut body_modified = false;
@@ -743,7 +756,11 @@ impl PluginManager {
             let Some(compiled) = &p.compiled else {
                 continue;
             };
-            if !p.enabled || !compiled.has_request_hook || !p.matcher.matches_request(&input.meta) {
+            if !p.enabled
+                || (is_self_proxy && p.manifest.ignore_self_proxy)
+                || !compiled.has_request_hook
+                || !p.matcher.matches_request(&input.meta)
+            {
                 continue;
             }
             let started = Instant::now();
@@ -756,8 +773,15 @@ impl PluginManager {
 
             match res {
                 Ok(RequestPatch::Pass) => {}
-                Ok(RequestPatch::Drop) => return RequestPatch::Drop,
+                Ok(RequestPatch::Drop) => {
+                    if !p.manifest.observe_only {
+                        return RequestPatch::Drop;
+                    }
+                }
                 Ok(RequestPatch::Modify(m)) => {
+                    if p.manifest.observe_only {
+                        continue;
+                    }
                     modified = true;
                     final_auto_cl &= m.auto_content_length;
                     if let Some(method) = m.method {
@@ -811,6 +835,12 @@ impl PluginManager {
         if !self.has_response_hooks() {
             return ResponsePatch::default();
         }
+        let proxy_addr = self.state_store.proxy_addr();
+        let is_self_proxy = is_self_proxy_target(
+            proxy_addr.as_deref(),
+            &input.req_meta.host,
+            input.req_meta.port,
+        );
         let reg = self.snapshot();
         let mut wire_modified = false;
         let mut body_modified = false;
@@ -834,7 +864,11 @@ impl PluginManager {
             let Some(compiled) = &p.compiled else {
                 continue;
             };
-            if !p.enabled || !compiled.has_response_hook || !p.matcher.matches_response(&meta) {
+            if !p.enabled
+                || (is_self_proxy && p.manifest.ignore_self_proxy)
+                || !compiled.has_response_hook
+                || !p.matcher.matches_response(&meta)
+            {
                 continue;
             }
             let started = Instant::now();
@@ -847,7 +881,7 @@ impl PluginManager {
 
             match res {
                 Ok(patch) => {
-                    let modifies_wire = patch.modifies_wire();
+                    let modifies_wire = !p.manifest.observe_only && patch.modifies_wire();
                     for tag in patch.tags {
                         let trimmed = tag.trim();
                         if !trimmed.is_empty() && !merged_tags.iter().any(|t| t == trimmed) {
@@ -1309,6 +1343,79 @@ impl PluginManager {
 
         out
     }
+}
+
+fn parse_host_port_addr(addr: &str) -> Option<(String, u16)> {
+    let trimmed = addr.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme)
+        .rsplit('@')
+        .next()
+        .unwrap_or(without_scheme)
+        .trim();
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        let host = &after_bracket[..end];
+        let port_str = after_bracket[end + 1..].strip_prefix(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        Some((host.to_ascii_lowercase(), port))
+    } else {
+        let (host, port_str) = authority.rsplit_once(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        Some((host.to_ascii_lowercase(), port))
+    }
+}
+
+fn is_loopback_host(host_lower: &str) -> bool {
+    if matches!(host_lower, "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    host_lower
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_wildcard_host(host_lower: &str) -> bool {
+    matches!(host_lower, "0.0.0.0" | "::" | "0:0:0:0:0:0:0:0")
+}
+
+/// Returns `true` when `(target_host, target_port)` points to FloatSuite's own local proxy listen
+/// address (`proxy_addr`).
+pub(crate) fn is_self_proxy_target(
+    proxy_addr: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+) -> bool {
+    let Some(addr) = proxy_addr.filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let Some((listen_host, listen_port)) = parse_host_port_addr(addr) else {
+        return false;
+    };
+    if target_port != listen_port {
+        return false;
+    }
+    let clean_target = target_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if clean_target == listen_host {
+        return true;
+    }
+    if is_wildcard_host(&listen_host) {
+        return is_loopback_host(&clean_target) || is_wildcard_host(&clean_target);
+    }
+    if is_loopback_host(&listen_host) {
+        return is_loopback_host(&clean_target);
+    }
+    false
 }
 
 /// Applies a [`HeaderEdit`] to a mutable header list, preserving original header order and casing
@@ -2938,5 +3045,168 @@ export function onSearch(q) {
         // Pre-set cancel skips search cleanly.
         let cancelled = AtomicBool::new(true);
         assert!(mgr.search_plugins(&q, &matcher, 20, &cancelled).is_empty());
+    }
+
+    #[test]
+    fn ignore_self_proxy_observe_only_and_request_origin() {
+        let global = tempfile::tempdir().expect("global");
+        let ws = tempfile::tempdir().expect("ws");
+
+        write_bundle(
+            ws.path(),
+            "obs-default.plugin",
+            r#"
+export const manifest = {
+  id: "obs-default",
+  name: "Observe Default",
+  scopes: ["*"],
+  observeOnly: true,
+  actions: [{ id: "check_origin", title: "Origin", targets: ["proxy", "repeater", "history"] }]
+};
+export function onRequest(req) {
+  floatsuite.state.set("last_req_origin", req.origin);
+  floatsuite.state.inc("req_hits", 1);
+  // Attempt to drop or mutate wire — must be ignored because observeOnly is true!
+  return { drop: true, headers: { "X-Should-Not-Apply": "1" }, body: "mutated" };
+}
+export function onResponse(req, res) {
+  floatsuite.state.inc("resp_hits", 1);
+  // Wire mutations must be ignored, while tags & note metadata are still preserved!
+  return { status: 418, body: "hacked", tags: ["observed"], note: "passive-note" };
+}
+export function onAction(actionId, ctx) {
+  return { notify: "origin=" + ctx.request.origin };
+}
+"#,
+        );
+
+        write_bundle(
+            ws.path(),
+            "allow-self.plugin",
+            r#"
+export const manifest = {
+  id: "allow-self",
+  name: "Allow Self Proxy",
+  scopes: ["*"],
+  ignoreSelfProxy: false
+};
+export function onRequest(req) {
+  floatsuite.state.inc("self_hits", 1);
+  return { headers: { "X-Self-Seen": "1" } };
+}
+"#,
+        );
+
+        let mgr = PluginManager::new(global.path().to_path_buf());
+        mgr.set_proxy_addr(Some("0.0.0.0:8080".to_owned()));
+        let rep = mgr.reload(Some(ws.path()), &[]);
+        assert_eq!(rep.loaded, 2);
+        assert_eq!(rep.errors, 0);
+
+        // 1) Traffic targeting FloatSuite's own local proxy listen address (127.0.0.1:8080 or localhost:8080)
+        //    is skipped by `obs-default` (ignoreSelfProxy defaults to true), but seen by `allow-self` (false).
+        let self_meta = RequestHookMeta {
+            scheme: "http".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 8080,
+            method: "GET".to_owned(),
+            path: "/".to_owned(),
+            query: String::new(),
+            content_type: None,
+            body_len: 0,
+        };
+        let self_patch = mgr.run_request_hooks(RequestHookInput {
+            meta: self_meta,
+            headers: vec![],
+            body: Arc::from(b"".as_slice()),
+        });
+        assert!(matches!(self_patch, RequestPatch::Modify(_)));
+        assert_eq!(mgr.state_store.get("obs-default", "req_hits"), None);
+        assert_eq!(
+            mgr.state_store.get("allow-self", "self_hits"),
+            Some(serde_json::json!(1))
+        );
+
+        // 2) Normal traffic hits `obs-default` with req.origin == "proxy", but observeOnly blocks drop & wire mutation!
+        let normal_meta = RequestHookMeta {
+            scheme: "https".to_owned(),
+            host: "target.test".to_owned(),
+            port: 443,
+            method: "POST".to_owned(),
+            path: "/api".to_owned(),
+            query: String::new(),
+            content_type: Some("application/json".to_owned()),
+            body_len: 4,
+        };
+        let req_patch = mgr.run_request_hooks(RequestHookInput {
+            meta: normal_meta.clone(),
+            headers: vec![],
+            body: Arc::from(b"orig".as_slice()),
+        });
+        // obs-default returned drop+modify (ignored due to observeOnly); allow-self only added X-Self-Seen
+        match req_patch {
+            RequestPatch::Modify(m) => {
+                assert!(m.body.is_none(), "observeOnly must not copy/modify body");
+                if let Some(HeaderEdit::FullReplace(hdrs)) = m.headers {
+                    assert!(hdrs.iter().any(|(k, _)| k == "X-Self-Seen"));
+                    assert!(!hdrs.iter().any(|(k, _)| k == "X-Should-Not-Apply"));
+                }
+            }
+            other => panic!("expected Modify from allow-self only, got {other:?}"),
+        }
+        assert_eq!(
+            mgr.state_store.get("obs-default", "last_req_origin"),
+            Some(serde_json::json!("proxy"))
+        );
+        assert_eq!(
+            mgr.state_store.get("obs-default", "req_hits"),
+            Some(serde_json::json!(1))
+        );
+
+        let resp_patch = mgr.run_response_hooks(ResponseHookInput {
+            req_meta: normal_meta,
+            req_headers: vec![],
+            req_body: Arc::from(b"".as_slice()),
+            status: 200,
+            reason: "OK".to_owned(),
+            resp_headers: vec![],
+            resp_body: Arc::from(b"real-body".as_slice()),
+            content_encoding: None,
+        });
+        assert!(!resp_patch.modifies_wire(), "observeOnly must not mutate response wire");
+        assert_eq!(resp_patch.tags, vec!["observed".to_owned()]);
+        assert_eq!(resp_patch.note.as_deref(), Some("passive-note"));
+
+        // 3) onAction exposes req.origin as "repeater" / "history" / "proxy".
+        for (target, expected) in [
+            (ActionTarget::Repeater, "origin=repeater"),
+            (ActionTarget::History, "origin=history"),
+            (ActionTarget::Proxy, "origin=proxy"),
+        ] {
+            let eff = mgr
+                .run_action(
+                    "obs-default",
+                    "check_origin",
+                    ActionContext {
+                        target,
+                        request: Some(crate::types::ActionRequestData {
+                            scheme: "https".to_owned(),
+                            host: "target.test".to_owned(),
+                            port: 443,
+                            method: "GET".to_owned(),
+                            path: "/".to_owned(),
+                            query: String::new(),
+                            headers: vec![],
+                            body: Arc::from(b"".as_slice()),
+                        }),
+                        response: None,
+                        file: None,
+                        folder: None,
+                        selection: None,
+                    },
+                )
+                .expect("run_action");
+            assert_eq!(eff.notify.as_deref(), Some(expected));
+        }
     }
 }

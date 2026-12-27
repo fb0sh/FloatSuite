@@ -281,6 +281,7 @@ impl WorkerVm {
                 &input.meta.method,
                 &input.meta.path,
                 &input.meta.query,
+                "proxy",
                 &input.headers,
                 Arc::clone(&input.body),
                 None,
@@ -294,6 +295,9 @@ impl WorkerVm {
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
             let ret = resolve_value_and_drain_jobs(&ctx, ret)?;
+            if plugin.manifest.observe_only {
+                return Ok(RequestPatch::Pass);
+            }
             parse_request_patch(
                 &ctx,
                 ret,
@@ -358,6 +362,7 @@ impl WorkerVm {
                 &input.req_meta.method,
                 &input.req_meta.path,
                 &input.req_meta.query,
+                "proxy",
                 &input.req_headers,
                 Arc::clone(&input.req_body),
                 None,
@@ -383,6 +388,11 @@ impl WorkerVm {
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
             let ret = resolve_value_and_drain_jobs(&ctx, ret)?;
+            if plugin.manifest.observe_only {
+                return parse_observe_only_response_patch(&ctx, ret, &orig_resp_obj)
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&e));
+            }
             parse_response_patch(
                 &ctx,
                 ret,
@@ -498,7 +508,7 @@ impl WorkerVm {
                 .clone()
                 .restore(&ctx)
                 .map_err(|e| e.to_string())?;
-            call_render_on_ns(&ctx, &ns, info, logs, ui_ctx)
+            call_render_on_ns(&ctx, &ns, info, logs, ui_ctx, state_store)
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
@@ -600,6 +610,28 @@ impl WorkerVm {
         );
         self.arm_timeout(event_timeout_ms);
         let mut active_timeout_ms = event_timeout_ms;
+        let mut next_ui_ctx_seed = ui_ctx.clone();
+        let mut js_event_payload = payload.clone();
+        if let Some(obj) = js_event_payload.as_object_mut()
+            && let Some(sk) = obj
+                .remove("__stateKey")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .filter(|s| !s.trim().is_empty())
+            && let Some(val) = obj.get("value").cloned()
+        {
+            if let Err(err) = state_store.set(&plugin.manifest.id, sk.clone(), val.clone()) {
+                log_sink(
+                    &plugin.manifest.id,
+                    PluginLogLevel::Warn,
+                    format!("stateKey '{sk}' persist failed: {err}"),
+                );
+            }
+            if let Some(ctrl_id) = obj.get("id").and_then(|v| v.as_str()) {
+                next_ui_ctx_seed.values.insert(ctrl_id.to_owned(), val);
+            }
+        }
+        let is_internal_state_sync = event_id == "__floatsuite_state_sync";
+
         let event_res = self.context().with(|ctx| {
             let ns = ns_handle
                 .clone()
@@ -607,14 +639,14 @@ impl WorkerVm {
                 .map_err(|e| e.to_string())?;
             let mut effects = ActionEffects::default();
             let mut set_values = HashMap::<String, serde_json::Value>::new();
-            let mut next_ui_ctx = ui_ctx.clone();
+            let mut next_ui_ctx = next_ui_ctx_seed;
 
-            if plugin.has_event_hook {
+            if !is_internal_state_sync && plugin.has_event_hook {
                 let func: Function = ns
                     .get("onEvent")
                     .catch(&ctx)
                     .map_err(|e| format_caught(&e))?;
-                let js_payload = serde_json::to_string(payload)
+                let js_payload = serde_json::to_string(&js_event_payload)
                     .map_err(|e| e.to_string())
                     .and_then(|s| {
                         ctx.json_parse(s)
@@ -676,7 +708,7 @@ impl WorkerVm {
                                 .clone()
                                 .restore(&ctx)
                                 .map_err(|e| e.to_string())?;
-                            call_render_on_ns(&ctx, &ns, info, logs, &next_ui_ctx)
+                            call_render_on_ns(&ctx, &ns, info, logs, &next_ui_ctx, state_store)
                         })
                         .map(|page| PluginEventOutcome {
                             effects,
@@ -713,10 +745,12 @@ impl WorkerVm {
         task_id: &str,
         name: &str,
         title: &str,
+        task_ref: Option<&str>,
         payload: &serde_json::Value,
         timeout_ms: u64,
         cancel: Arc<AtomicBool>,
-        progress_cb: Arc<dyn Fn(u64, u64, String) + Send + Sync>,
+        progress_cb: Arc<dyn Fn(u64, u64, String, bool) + Send + Sync>,
+        task_log_cb: Arc<dyn Fn(String) + Send + Sync>,
         log_sink: &LogSink,
         state_store: &PluginStateStore,
     ) -> Result<Option<serde_json::Value>, PluginError> {
@@ -757,6 +791,12 @@ impl WorkerVm {
             task_obj.set("id", task_id).map_err(|e| e.to_string())?;
             task_obj.set("name", name).map_err(|e| e.to_string())?;
             task_obj.set("title", title).map_err(|e| e.to_string())?;
+            match task_ref {
+                Some(r) => task_obj.set("ref", r).map_err(|e| e.to_string())?,
+                None => task_obj
+                    .set("ref", Value::new_null(ctx.clone()))
+                    .map_err(|e| e.to_string())?,
+            }
             {
                 let prog = Arc::clone(&progress_cb);
                 task_obj
@@ -764,7 +804,10 @@ impl WorkerVm {
                         "progress",
                         Function::new(
                             ctx.clone(),
-                            move |done: f64, total: f64, msg: rquickjs::function::Opt<String>| {
+                            move |done: f64,
+                                  total: f64,
+                                  third: rquickjs::function::Opt<Value<'_>>,
+                                  fourth: rquickjs::function::Opt<Value<'_>>| {
                                 let d = if done.is_finite() && done >= 0.0 {
                                     done as u64
                                 } else {
@@ -775,7 +818,35 @@ impl WorkerVm {
                                 } else {
                                     0
                                 };
-                                prog(d, t, msg.0.unwrap_or_default());
+                                let mut message = String::new();
+                                let mut force = false;
+                                if let Some(v) = third.0 {
+                                    if let Some(s) = v.as_string() {
+                                        if let Ok(ms) = s.to_string() {
+                                            message = ms;
+                                        }
+                                    } else if let Some(obj) = v.as_object() {
+                                        if let Ok(mv) = obj.get::<_, Value>("message")
+                                            && let Some(ms) = mv.as_string()
+                                            && let Ok(s) = ms.to_string()
+                                        {
+                                            message = s;
+                                        }
+                                        if let Ok(fv) = obj.get::<_, Value>("force")
+                                            && let Some(fb) = fv.as_bool()
+                                        {
+                                            force = fb;
+                                        }
+                                    }
+                                }
+                                if let Some(v) = fourth.0
+                                    && let Some(obj) = v.as_object()
+                                    && let Ok(fv) = obj.get::<_, Value>("force")
+                                    && let Some(fb) = fv.as_bool()
+                                {
+                                    force = fb;
+                                }
+                                prog(d, t, message, force);
                             },
                         )
                         .map_err(|e| e.to_string())?,
@@ -795,11 +866,13 @@ impl WorkerVm {
             {
                 let sink = Arc::clone(&log_sink_c);
                 let pid = pid_for_log.clone();
+                let tlog = Arc::clone(&task_log_cb);
                 task_obj
                     .set(
                         "log",
                         Function::new(ctx.clone(), move |msg: String| {
-                            sink(&pid, PluginLogLevel::Info, msg);
+                            sink(&pid, PluginLogLevel::Info, msg.clone());
+                            tlog(msg);
                         })
                         .map_err(|e| e.to_string())?,
                     )
@@ -954,6 +1027,7 @@ fn call_render_on_ns<'js>(
     info: &PluginInfo,
     logs: &[PluginLogEntry],
     ui_ctx: &PluginUiContext,
+    state_store: &PluginStateStore,
 ) -> Result<PluginUiPage, String> {
     let func: Function = ns
         .get("render")
@@ -978,10 +1052,101 @@ fn call_render_on_ns<'js>(
         return Err("render(ctx) 返回值无法序列化为 JSON".to_owned());
     };
     let text = json_str.to_string().map_err(|e| e.to_string())?;
-    let page: PluginUiPage = serde_json::from_str(&text)
+    let mut page: PluginUiPage = serde_json::from_str(&text)
         .map_err(|e| format_render_json_error(&text, &e))?;
     page.validate()?;
+    hydrate_page_state_keys(&mut page, &info.manifest.id, state_store);
     Ok(page)
+}
+
+fn hydrate_page_state_keys(
+    page: &mut PluginUiPage,
+    plugin_id: &str,
+    state_store: &PluginStateStore,
+) {
+    for node in &mut page.body {
+        hydrate_node_state_keys(node, plugin_id, state_store, None);
+    }
+}
+
+fn hydrate_node_state_keys(
+    node: &mut crate::types::PluginUiNode,
+    plugin_id: &str,
+    state_store: &PluginStateStore,
+    bound_key: Option<&str>,
+) {
+    use crate::types::{PluginUiNode, json_value_to_lenient_string};
+    match node {
+        PluginUiNode::StateBound { state_key, node } => {
+            hydrate_node_state_keys(node, plugin_id, state_store, Some(state_key.as_str()));
+        }
+        PluginUiNode::Column { children, .. }
+        | PluginUiNode::Row { children, .. }
+        | PluginUiNode::Grid { children, .. }
+        | PluginUiNode::Card { children, .. }
+        | PluginUiNode::Scroll { children, .. }
+        | PluginUiNode::Container { children, .. }
+        | PluginUiNode::Collapse { children, .. } => {
+            for child in children {
+                hydrate_node_state_keys(child, plugin_id, state_store, None);
+            }
+        }
+        PluginUiNode::Split { first, second, .. } => {
+            for child in first {
+                hydrate_node_state_keys(child, plugin_id, state_store, None);
+            }
+            for child in second {
+                hydrate_node_state_keys(child, plugin_id, state_store, None);
+            }
+        }
+        PluginUiNode::Tabs {
+            active,
+            items,
+            state_key,
+            ..
+        } => {
+            if let Some(sk) = bound_key.or(state_key.as_deref())
+                && let Some(val) = state_store.get(plugin_id, sk)
+                && !val.is_null()
+            {
+                *active = Some(json_value_to_lenient_string(val));
+            }
+            for tab in items {
+                for child in &mut tab.children {
+                    hydrate_node_state_keys(child, plugin_id, state_store, None);
+                }
+            }
+        }
+        PluginUiNode::Input {
+            value, state_key, ..
+        } => {
+            if let Some(sk) = bound_key.or(state_key.as_deref())
+                && let Some(val) = state_store.get(plugin_id, sk)
+                && !val.is_null()
+            {
+                *value = Some(json_value_to_lenient_string(val));
+            }
+        }
+        PluginUiNode::Switch {
+            checked, state_key, ..
+        } => {
+            if let Some(sk) = bound_key.or(state_key.as_deref())
+                && let Some(val) = state_store.get(plugin_id, sk)
+                && let Some(b) = val.as_bool()
+            {
+                *checked = b;
+            }
+        }
+        PluginUiNode::Select { value, .. } | PluginUiNode::Segmented { value, .. } => {
+            if let Some(sk) = bound_key
+                && let Some(val) = state_store.get(plugin_id, sk)
+                && !val.is_null()
+            {
+                *value = Some(json_value_to_lenient_string(val));
+            }
+        }
+        _ => {}
+    }
 }
 
 fn call_search_on_ns<'js>(
@@ -1205,6 +1370,8 @@ fn parse_manifest<'js>(
     let max_body_bytes = get_opt_usize(obj, "maxBodyBytes")?
         .unwrap_or(DEFAULT_MAX_BODY_BYTES)
         .min(HARD_MAX_BODY_BYTES);
+    let ignore_self_proxy = get_opt_bool(obj, "ignoreSelfProxy")?.unwrap_or(true);
+    let observe_only = get_opt_bool(obj, "observeOnly")?.unwrap_or(false);
 
     let mut actions = Vec::new();
     if let Ok(act_val) = obj.get::<_, Value>("actions")
@@ -1307,6 +1474,8 @@ fn parse_manifest<'js>(
         content_types,
         max_body_bytes,
         actions,
+        ignore_self_proxy,
+        observe_only,
     })
 }
 
@@ -1319,6 +1488,7 @@ fn build_js_request<'js>(
     method: &str,
     path: &str,
     query: &str,
+    origin: &str,
     headers: &[(String, String)],
     body: Arc<[u8]>,
     body_accessed_flag: Option<Arc<AtomicBool>>,
@@ -1331,6 +1501,7 @@ fn build_js_request<'js>(
     obj.set("method", method)?;
     obj.set("path", path)?;
     obj.set("query", query)?;
+    obj.set("origin", origin)?;
     obj.set("target", combine_path_and_query(path, query))?;
     obj.set("url", format_request_url(scheme, host, port, path, query))?;
     obj.set("bodyLen", body.len())?;
@@ -1537,7 +1708,12 @@ fn build_js_action_context<'js>(
 
     let mut req_handle = None;
     if let Some(req) = &action_ctx.request {
-        let (req_obj, slot) = build_js_action_request(ctx, req, cached_get_header)?;
+        let (req_obj, slot) = build_js_action_request(
+            ctx,
+            req,
+            action_ctx.target.request_origin(),
+            cached_get_header,
+        )?;
         obj.set("request", req_obj.clone())?;
         req_handle = Some((req_obj, slot));
     }
@@ -1573,6 +1749,7 @@ fn build_js_action_folder<'js>(
 fn build_js_action_request<'js>(
     ctx: &Ctx<'js>,
     req: &ActionRequestData,
+    origin: &str,
     cached_get_header: Option<&Persistent<Function<'static>>>,
 ) -> rquickjs::Result<(Object<'js>, BodyOverrideSlot)> {
     build_js_request(
@@ -1583,6 +1760,7 @@ fn build_js_action_request<'js>(
         &req.method,
         &req.path,
         &req.query,
+        origin,
         &req.headers,
         Arc::clone(&req.body),
         None,
@@ -1711,6 +1889,34 @@ fn parse_request_patch<'js>(
         body,
         auto_content_length,
     }))
+}
+
+fn parse_observe_only_response_patch<'js>(
+    _ctx: &Ctx<'js>,
+    ret: Value<'js>,
+    orig_resp_obj: &Object<'js>,
+) -> rquickjs::Result<ResponsePatch> {
+    if ret.is_null() || ret.is_undefined() {
+        return Ok(ResponsePatch::default());
+    }
+    let Some(obj) = ret.as_object() else {
+        return Ok(ResponsePatch::default());
+    };
+    if obj == orig_resp_obj {
+        return Ok(ResponsePatch::default());
+    }
+    let mut tags = get_opt_string_vec(obj, "tags")?;
+    if let Some(single_tag) = get_opt_string(obj, "tag")?
+        && !single_tag.trim().is_empty()
+    {
+        tags.push(single_tag);
+    }
+    let note = get_opt_string(obj, "note")?;
+    Ok(ResponsePatch {
+        tags,
+        note,
+        ..ResponsePatch::default()
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2379,6 +2585,7 @@ mod tests {
                 &input.meta.method,
                 &input.meta.path,
                 &input.meta.query,
+                "proxy",
                 &input.headers,
                 Arc::clone(&input.body),
                 Some(accessed_ref),

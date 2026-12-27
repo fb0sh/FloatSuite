@@ -1129,6 +1129,23 @@ fn render_plugin_page_context_menu(
     });
 }
 
+fn build_control_event_payload(
+    id: &str,
+    value: serde_json::Value,
+    state_key: Option<&str>,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("id".to_owned(), serde_json::Value::String(id.to_owned()));
+    map.insert("value".to_owned(), value);
+    if let Some(sk) = state_key.filter(|s| !s.trim().is_empty()) {
+        map.insert(
+            "__stateKey".to_owned(),
+            serde_json::Value::String(sk.to_owned()),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_node(
     plugin_id: &str,
@@ -1141,10 +1158,51 @@ fn render_node(
     ui: &mut Ui<'_>,
     out_action: &mut Option<PluginPageAction>,
 ) {
+    render_node_with_state_key(
+        plugin_id,
+        path_hash,
+        in_centered_scroll,
+        node,
+        None,
+        page_state,
+        other_plugin_actions,
+        tasks,
+        ui,
+        out_action,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_node_with_state_key(
+    plugin_id: &str,
+    path_hash: u64,
+    in_centered_scroll: bool,
+    node: &PluginUiNode,
+    bound_state_key: Option<&str>,
+    page_state: &mut PluginPageState,
+    other_plugin_actions: &[ResolvedPluginMenuAction],
+    tasks: &[PluginTaskSummary],
+    ui: &mut Ui<'_>,
+    out_action: &mut Option<PluginPageAction>,
+) {
     let t = ui.theme();
     let is_dark = t.is_dark();
 
     match node {
+        PluginUiNode::StateBound { state_key, node } => {
+            render_node_with_state_key(
+                plugin_id,
+                path_hash,
+                in_centered_scroll,
+                node,
+                Some(state_key.as_str()),
+                page_state,
+                other_plugin_actions,
+                tasks,
+                ui,
+                out_action,
+            );
+        }
         PluginUiNode::Column { gap, children } => {
             ui.column()
                 .w_fill()
@@ -1379,7 +1437,9 @@ fn render_node(
             active,
             event,
             items,
+            state_key,
         } => {
+            let eff_state_key = bound_state_key.or(state_key.as_deref());
             if items.is_empty() {
                 return;
             }
@@ -1470,13 +1530,17 @@ fn render_node(
                 page_state
                     .values
                     .insert(id.clone(), serde_json::Value::String(new_id.clone()));
-                if let Some(ev) = event.as_deref().filter(|s| !s.trim().is_empty()) {
-                    *out_action = Some(PluginPageAction::DispatchEvent {
-                        plugin_id: plugin_id.to_owned(),
-                        event_id: ev.to_owned(),
-                        payload: serde_json::json!({ "id": id, "value": new_id }),
-                    });
-                }
+                let explicit_ev = event.as_deref().filter(|s| !s.trim().is_empty());
+                let event_id = explicit_ev.unwrap_or(id.as_str()).to_owned();
+                *out_action = Some(PluginPageAction::DispatchEvent {
+                    plugin_id: plugin_id.to_owned(),
+                    event_id,
+                    payload: build_control_event_payload(
+                        id,
+                        serde_json::Value::String(new_id),
+                        eff_state_key,
+                    ),
+                });
             }
         }
         PluginUiNode::Scroll { height, children } => {
@@ -1981,6 +2045,10 @@ fn render_node(
             };
             let max_row_actions = rows.iter().map(|r| r.all_actions().len()).max().unwrap_or(0);
             let has_actions = max_row_actions > 0;
+            let has_manual_actions_col = columns
+                .iter()
+                .any(|c| c.key.eq_ignore_ascii_case("actions"));
+            let auto_trailing_actions_col = has_actions && !has_manual_actions_col;
             let actions_col_w = ((max_row_actions as f32) * 76.0).clamp(96.0, 260.0);
             let fixed_sum: f32 = columns.iter().filter_map(|c| c.width).sum();
             let compress_widths = fixed_sum > 420.0 || columns.len() >= 5;
@@ -2021,7 +2089,7 @@ fn render_node(
                                         .truncate();
                                 });
                             }
-                            if has_actions {
+                            if auto_trailing_actions_col {
                                 ui.row().w(actions_col_w).justify_end().children(|ui| {
                                     ui.text("操作").text_size(11.5).muted();
                                 });
@@ -2101,6 +2169,56 @@ fn render_node(
                                         .when_some(row_tint, |r, c| r.bg(c))
                                         .children_with_response(|ui| {
                                         for col in columns {
+                                            let is_manual_actions = has_actions
+                                                && col.key.eq_ignore_ascii_case("actions");
+                                            if is_manual_actions {
+                                                let row_actions = row.all_actions();
+                                                let cell = if let Some(w) = col.width {
+                                                    if compress_widths {
+                                                        ui.row()
+                                                            .w_fill()
+                                                            .min_w(0)
+                                                            .max_w(w)
+                                                            .gap(4)
+                                                            .items_center()
+                                                    } else {
+                                                        ui.row()
+                                                            .w(w)
+                                                            .min_w(0)
+                                                            .gap(4)
+                                                            .items_center()
+                                                    }
+                                                } else {
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .min_w(0)
+                                                        .gap(4)
+                                                        .items_center()
+                                                };
+                                                cell.children(|ui| {
+                                                    for (a_idx, act) in
+                                                        row_actions.iter().enumerate()
+                                                    {
+                                                        ui.key(
+                                                            ("ptbl_act", tbl_key, row_id, a_idx),
+                                                            |ui| {
+                                                                render_plugin_button_with_confirm(
+                                                                    ui,
+                                                                    plugin_id,
+                                                                    &act.label,
+                                                                    act.variant,
+                                                                    false,
+                                                                    act.confirm.as_deref(),
+                                                                    &act.id,
+                                                                    &act.payload,
+                                                                    out_action,
+                                                                );
+                                                            },
+                                                        );
+                                                    }
+                                                });
+                                                continue;
+                                            }
                                             let val = row
                                                 .cells
                                                 .get(&col.key)
@@ -2128,7 +2246,7 @@ fn render_node(
                                                 let _ = txt;
                                             });
                                         }
-                                        if has_actions {
+                                        if auto_trailing_actions_col {
                                             let row_actions = row.all_actions();
                                             ui.row()
                                                 .w(actions_col_w)
@@ -2236,7 +2354,12 @@ fn render_node(
             payload,
             disabled,
             confirm,
+            event,
         } => {
+            let eff_event_id = event
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(id.as_str());
             render_plugin_button_with_confirm(
                 ui,
                 plugin_id,
@@ -2244,7 +2367,7 @@ fn render_node(
                 *variant,
                 *disabled,
                 confirm.as_deref(),
-                id,
+                eff_event_id,
                 payload,
                 out_action,
             );
@@ -2258,7 +2381,9 @@ fn render_node(
             mono,
             submit_event,
             change_event,
+            state_key,
         } => {
+            let eff_state_key = bound_state_key.or(state_key.as_deref());
             let mut text = page_state
                 .values
                 .get(id)
@@ -2292,21 +2417,41 @@ fn render_node(
                         *out_action = Some(PluginPageAction::DispatchEvent {
                             plugin_id: plugin_id.to_owned(),
                             event_id: ev.to_owned(),
-                            payload: serde_json::json!({ "id": id, "value": text }),
+                            payload: build_control_event_payload(
+                                id,
+                                serde_json::Value::String(text.clone()),
+                                eff_state_key,
+                            ),
+                        });
+                    } else if eff_state_key.is_some() {
+                        *out_action = Some(PluginPageAction::DispatchEvent {
+                            plugin_id: plugin_id.to_owned(),
+                            event_id: "__floatsuite_state_sync".to_owned(),
+                            payload: build_control_event_payload(
+                                id,
+                                serde_json::Value::String(text.clone()),
+                                eff_state_key,
+                            ),
                         });
                     }
                 }
-                if multiline.is_none()
-                    && resp.submitted()
-                    && let Some(ev) = submit_event.as_deref()
-                {
+                if multiline.is_none() && resp.submitted() {
                     page_state
                         .values
                         .insert(id.clone(), serde_json::Value::String(text.clone()));
+                    let ev = submit_event
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| change_event.as_deref().filter(|s| !s.trim().is_empty()))
+                        .unwrap_or(id.as_str());
                     *out_action = Some(PluginPageAction::DispatchEvent {
                         plugin_id: plugin_id.to_owned(),
                         event_id: ev.to_owned(),
-                        payload: serde_json::json!({ "id": id, "value": text }),
+                        payload: build_control_event_payload(
+                            id,
+                            serde_json::Value::String(text.clone()),
+                            eff_state_key,
+                        ),
                     });
                 }
             });
@@ -2334,7 +2479,9 @@ fn render_node(
             label,
             checked,
             event,
+            state_key,
         } => {
+            let eff_state_key = bound_state_key.or(state_key.as_deref());
             let mut val = page_state
                 .values
                 .get(id)
@@ -2348,10 +2495,18 @@ fn render_node(
                 page_state
                     .values
                     .insert(id.clone(), serde_json::Value::Bool(val));
+                let ev = event
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id.as_str());
                 *out_action = Some(PluginPageAction::DispatchEvent {
                     plugin_id: plugin_id.to_owned(),
-                    event_id: event.clone().unwrap_or_else(|| id.clone()),
-                    payload: serde_json::json!({ "id": id, "value": val }),
+                    event_id: ev.to_owned(),
+                    payload: build_control_event_payload(
+                        id,
+                        serde_json::Value::Bool(val),
+                        eff_state_key,
+                    ),
                 });
             }
         }
@@ -2398,10 +2553,18 @@ fn render_node(
                 page_state
                     .values
                     .insert(id.clone(), serde_json::Value::String(next_val.clone()));
+                let ev = event
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id.as_str());
                 *out_action = Some(PluginPageAction::DispatchEvent {
                     plugin_id: plugin_id.to_owned(),
-                    event_id: event.clone().unwrap_or_else(|| id.clone()),
-                    payload: serde_json::json!({ "id": id, "value": next_val }),
+                    event_id: ev.to_owned(),
+                    payload: build_control_event_payload(
+                        id,
+                        serde_json::Value::String(next_val),
+                        bound_state_key,
+                    ),
                 });
             }
         }
@@ -2439,10 +2602,18 @@ fn render_node(
                 page_state
                     .values
                     .insert(id.clone(), serde_json::Value::String(next_val.clone()));
+                let ev = event
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id.as_str());
                 *out_action = Some(PluginPageAction::DispatchEvent {
                     plugin_id: plugin_id.to_owned(),
-                    event_id: event.clone().unwrap_or_else(|| id.clone()),
-                    payload: serde_json::json!({ "id": id, "value": next_val }),
+                    event_id: ev.to_owned(),
+                    payload: build_control_event_payload(
+                        id,
+                        serde_json::Value::String(next_val),
+                        bound_state_key,
+                    ),
                 });
             }
         }

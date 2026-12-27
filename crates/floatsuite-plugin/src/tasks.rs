@@ -26,6 +26,7 @@ use crate::types::{PluginLogLevel, PluginTaskStatus, PluginTaskSummary};
 pub const MAX_INFLIGHT_TASKS_PER_PLUGIN: usize = 8;
 pub const MAX_GLOBAL_INFLIGHT_TASKS: usize = 64;
 const MAX_FINISHED_TASKS_PER_PLUGIN: usize = 50;
+pub const MAX_TASK_LOG_LINES: usize = 50;
 pub const DEFAULT_TASK_TIMEOUT_MS: u64 = 600_000;
 pub const MAX_TASK_TIMEOUT_MS: u64 = 1_800_000;
 const PROGRESS_NOTIFY_MIN_INTERVAL: Duration = Duration::from_millis(120);
@@ -40,6 +41,7 @@ pub struct DryRunTaskRequest {
     pub plugin_id: String,
     pub name: String,
     pub title: String,
+    pub task_ref: Option<String>,
     pub payload: serde_json::Value,
     pub cancel: Arc<AtomicBool>,
 }
@@ -56,6 +58,7 @@ struct QueuedTask {
     plugin_id: String,
     name: String,
     title: String,
+    task_ref: Option<String>,
     payload: serde_json::Value,
     timeout_ms: u64,
     cancel: Arc<AtomicBool>,
@@ -195,6 +198,7 @@ impl PluginTaskManager {
     }
 
     /// Spawns (or deduplicates) a background task for `plugin_id`.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         &self,
         plugin_id: &str,
@@ -203,6 +207,7 @@ impl PluginTaskManager {
         title: Option<String>,
         timeout_ms: Option<u64>,
         dedupe_key: Option<String>,
+        task_ref: Option<String>,
     ) -> Result<PluginTaskSummary, String> {
         if name.trim().is_empty() {
             return Err("fs.task.spawn requires non-empty task name".to_owned());
@@ -233,6 +238,7 @@ impl PluginTaskManager {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| name.clone());
         let dedupe_clean = dedupe_key.filter(|k| !k.trim().is_empty());
+        let ref_clean = task_ref.filter(|r| !r.trim().is_empty());
 
         let (summary, cancel) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -286,10 +292,13 @@ impl PluginTaskManager {
                 plugin_id: plugin_id.to_owned(),
                 name: name.clone(),
                 title: display_title.clone(),
+                task_ref: ref_clean.clone(),
+                payload: payload.clone(),
                 status: PluginTaskStatus::Queued,
                 progress: 0,
                 total: 0,
                 message: String::new(),
+                logs: Vec::new(),
                 created_at_ms: now_ms(),
                 started_at_ms: None,
                 finished_at_ms: None,
@@ -317,6 +326,7 @@ impl PluginTaskManager {
                     plugin_id: plugin_id.to_owned(),
                     name: name.clone(),
                     title: display_title.clone(),
+                    task_ref: ref_clean.clone(),
                     payload: payload.clone(),
                     cancel: Arc::clone(&cancel),
                 });
@@ -335,6 +345,7 @@ impl PluginTaskManager {
                             plugin_id: plugin_id.to_owned(),
                             name,
                             title: display_title,
+                            task_ref: ref_clean,
                             payload,
                             timeout_ms: eff_timeout,
                             cancel,
@@ -367,8 +378,16 @@ impl PluginTaskManager {
             .pop_front()
     }
 
-    /// Updates progress for a running task (throttled UI change notification).
-    pub fn update_progress(&self, task_id: &str, progress: u64, total: u64, message: String) {
+    /// Updates progress for a running task (throttled UI change notification unless `force` is
+    /// `true`, which always flushes immediately).
+    pub fn update_progress(
+        &self,
+        task_id: &str,
+        progress: u64,
+        total: u64,
+        message: String,
+        force: bool,
+    ) {
         let notify_pid = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rec) = st.tasks.get_mut(task_id) else {
@@ -377,6 +396,31 @@ impl PluginTaskManager {
             rec.summary.progress = progress;
             rec.summary.total = total;
             rec.summary.message = message;
+            if force || rec.last_progress_notify.elapsed() >= PROGRESS_NOTIFY_MIN_INTERVAL {
+                rec.last_progress_notify = Instant::now();
+                Some(rec.summary.plugin_id.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(pid) = notify_pid {
+            self.state_store.notify_plugin_changed(&pid);
+        }
+    }
+
+    /// Appends a log line emitted via `task.log(msg)` to the task's bounded ring buffer (retaining
+    /// the last [`MAX_TASK_LOG_LINES`] lines).
+    pub fn append_log(&self, task_id: &str, message: String) {
+        let notify_pid = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rec) = st.tasks.get_mut(task_id) else {
+                return;
+            };
+            rec.summary.logs.push(message);
+            if rec.summary.logs.len() > MAX_TASK_LOG_LINES {
+                let excess = rec.summary.logs.len() - MAX_TASK_LOG_LINES;
+                rec.summary.logs.drain(0..excess);
+            }
             if rec.last_progress_notify.elapsed() >= PROGRESS_NOTIFY_MIN_INTERVAL {
                 rec.last_progress_notify = Instant::now();
                 Some(rec.summary.plugin_id.clone())
@@ -802,9 +846,16 @@ fn task_worker_loop(
 
         let mgr_prog = Weak::clone(&mgr_weak);
         let tid_prog = task.id.clone();
-        let progress_cb = Arc::new(move |done: u64, total: u64, msg: String| {
+        let progress_cb = Arc::new(move |done: u64, total: u64, msg: String, force: bool| {
             if let Some(m) = mgr_prog.upgrade() {
-                m.update_progress(&tid_prog, done, total, msg);
+                m.update_progress(&tid_prog, done, total, msg, force);
+            }
+        });
+        let mgr_log = Weak::clone(&mgr_weak);
+        let tid_log = task.id.clone();
+        let task_log_cb = Arc::new(move |msg: String| {
+            if let Some(m) = mgr_log.upgrade() {
+                m.append_log(&tid_log, msg);
             }
         });
 
@@ -815,10 +866,12 @@ fn task_worker_loop(
             &task.id,
             &task.name,
             &task.title,
+            task.task_ref.as_deref(),
             &task.payload,
             task.timeout_ms,
             Arc::clone(&task.cancel),
             progress_cb,
+            task_log_cb,
             &log_sink,
             &state_store,
         );
@@ -886,13 +939,13 @@ mod tests {
         let dry = PluginTaskManager::new_dry_run(store);
 
         let t1 = dry
-            .spawn("p1", "job1".to_owned(), serde_json::Value::Null, None, None, None)
+            .spawn("p1", "job1".to_owned(), serde_json::Value::Null, None, None, None, None)
             .expect("t1");
         let t2 = dry
-            .spawn("p1", "job2".to_owned(), serde_json::Value::Null, None, None, None)
+            .spawn("p1", "job2".to_owned(), serde_json::Value::Null, None, None, None, None)
             .expect("t2");
         let _t3 = dry
-            .spawn("p1", "job3".to_owned(), serde_json::Value::Null, None, None, None)
+            .spawn("p1", "job3".to_owned(), serde_json::Value::Null, None, None, None, None)
             .expect("t3");
 
         // Cancelling t1 before mark_running must cause mark_running to return false.
@@ -945,15 +998,15 @@ mod tests {
         // Dynamic per-plugin in-flight quota enforcement (set to 2 above)
         let dry = PluginTaskManager::new_dry_run(store.clone());
         assert!(
-            dry.spawn("p1", "j1".to_owned(), serde_json::Value::Null, None, None, None)
+            dry.spawn("p1", "j1".to_owned(), serde_json::Value::Null, None, None, None, None)
                 .is_ok()
         );
         assert!(
-            dry.spawn("p1", "j2".to_owned(), serde_json::Value::Null, None, None, None)
+            dry.spawn("p1", "j2".to_owned(), serde_json::Value::Null, None, None, None, None)
                 .is_ok()
         );
         let err = dry
-            .spawn("p1", "j3".to_owned(), serde_json::Value::Null, None, None, None)
+            .spawn("p1", "j3".to_owned(), serde_json::Value::Null, None, None, None, None)
             .expect_err("3rd task must hit dynamic limit 2");
         assert!(err.contains("max 2"), "unexpected error: {err}");
 
@@ -961,8 +1014,98 @@ mod tests {
         cfg.max_inflight_tasks_per_plugin = 5;
         store.set_runtime_config(cfg);
         assert!(
-            dry.spawn("p1", "j3".to_owned(), serde_json::Value::Null, None, None, None)
+            dry.spawn("p1", "j3".to_owned(), serde_json::Value::Null, None, None, None, None)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn task_ref_payload_log_ring_buffer_and_forced_progress_and_terminal_notify() {
+        let notify_count = Arc::new(AtomicUsize::new(0));
+        let notify_c = Arc::clone(&notify_count);
+        let store = PluginStateStore::new();
+        store.set_change_sink(Some(Arc::new(move |_pid, _rev| {
+            notify_c.fetch_add(1, Ordering::SeqCst);
+        })));
+        let dry = PluginTaskManager::new_dry_run(store);
+
+        // `ref` is independent of `dedupeKey`: two tasks with same `ref` but no `dedupeKey` do NOT dedupe.
+        let t1 = dry
+            .spawn(
+                "p1",
+                "scan".to_owned(),
+                serde_json::json!({ "host": "a.test" }),
+                Some("Scan A".to_owned()),
+                None,
+                None,
+                Some("host:a.test".to_owned()),
+            )
+            .expect("t1");
+        let t2 = dry
+            .spawn(
+                "p1",
+                "scan".to_owned(),
+                serde_json::json!({ "host": "a.test" }),
+                Some("Scan A2".to_owned()),
+                None,
+                None,
+                Some("host:a.test".to_owned()),
+            )
+            .expect("t2");
+        assert_ne!(t1.id, t2.id, "ref must not implicitly dedupe without dedupeKey");
+        assert_eq!(t1.task_ref.as_deref(), Some("host:a.test"));
+        assert_eq!(t1.payload, serde_json::json!({ "host": "a.test" }));
+
+        assert!(dry.mark_running(&t1.id));
+
+        // Rapid unforced progress calls throttle UI notifications, while force=true always flushes.
+        let before_prog = notify_count.load(Ordering::SeqCst);
+        dry.update_progress(&t1.id, 1, 10, "step 1".to_owned(), false);
+        let after_first = notify_count.load(Ordering::SeqCst);
+        assert_eq!(after_first, before_prog + 1);
+        dry.update_progress(&t1.id, 2, 10, "step 2".to_owned(), false);
+        assert_eq!(
+            notify_count.load(Ordering::SeqCst),
+            after_first,
+            "rapid unforced update should be throttled"
+        );
+        dry.update_progress(&t1.id, 3, 10, "step 3 forced".to_owned(), true);
+        assert_eq!(
+            notify_count.load(Ordering::SeqCst),
+            after_first + 1,
+            "force=true progress update must never be dropped by throttle"
+        );
+
+        // Bounded ring buffer keeps only the last MAX_TASK_LOG_LINES (50) log entries.
+        for i in 0..65 {
+            dry.append_log(&t1.id, format!("line-{i}"));
+        }
+
+        // Terminal mark_finished immediately notifies even right after a forced progress update.
+        let before_finish = notify_count.load(Ordering::SeqCst);
+        dry.mark_finished(
+            &t1.id,
+            PluginTaskStatus::Done,
+            Some(serde_json::json!({ "hits": 3 })),
+            None,
+        );
+        assert_eq!(
+            notify_count.load(Ordering::SeqCst),
+            before_finish + 1,
+            "mark_finished must always notify immediately"
+        );
+
+        let snap = dry.get("p1", &t1.id).expect("summary");
+        assert_eq!(snap.status, PluginTaskStatus::Done);
+        assert_eq!(snap.logs.len(), MAX_TASK_LOG_LINES);
+        assert_eq!(snap.logs.first().map(String::as_str), Some("line-15"));
+        assert_eq!(snap.logs.last().map(String::as_str), Some("line-64"));
+
+        // Verify JSON serialization uses canonical lowercase status and `ref` field name.
+        let val = serde_json::to_value(&snap).expect("json");
+        assert_eq!(val["status"], "done");
+        assert_eq!(val["ref"], "host:a.test");
+        assert_eq!(val["payload"]["host"], "a.test");
+        assert_eq!(val["logs"].as_array().map(Vec::len), Some(50));
     }
 }

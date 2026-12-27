@@ -544,6 +544,8 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
       "recordHistory",
       "historyTags",
       "proxy",
+      "scheme",
+      "fallbackPlainHttp",
       "decompress",
       "maxResponseBytes",
       "retries",
@@ -673,6 +675,8 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
         "recordHistory",
         "historyTags",
         "proxy",
+        "scheme",
+        "fallbackPlainHttp",
         "decompress",
         "maxResponseBytes",
         "retries",
@@ -1013,13 +1017,39 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
 
     fs.db.table = function openTable(name, schema) {
       let tableName;
+      let readOnlyFallback = false;
+      const maxRows =
+        schema &&
+        typeof schema === "object" &&
+        schema.maxRows !== undefined &&
+        schema.maxRows !== null &&
+        Number.isFinite(Number(schema.maxRows)) &&
+        Number(schema.maxRows) > 0
+          ? Math.floor(Number(schema.maxRows))
+          : 0;
+
       if (schema !== undefined && schema !== null) {
-        const reg = fs.db.registerPluginTable(name, schema);
-        tableName = reg.table;
+        try {
+          const reg = fs.db.registerPluginTable(name, schema);
+          tableName = reg.table;
+        } catch (err) {
+          const msg = String((err && err.message) || err || "");
+          if (msg.includes("render()") || msg.includes("onSearch()")) {
+            tableName = fs.db.tableName(name);
+            readOnlyFallback = true;
+          } else {
+            throw err;
+          }
+        }
       } else {
         tableName = fs.db.tableName(name);
       }
       const quotedTable = checkIdent(tableName, "table");
+
+      function isNoSuchTableErr(err) {
+        const msg = String((err && err.message) || err || "");
+        return msg.toLowerCase().includes("no such table");
+      }
 
       function insertLike(verb, obj) {
         if (!obj || typeof obj !== "object") {
@@ -1032,10 +1062,17 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
         const cols = keys.map((k) => checkIdent(k, "column")).join(", ");
         const placeholders = keys.map(() => "?").join(", ");
         const params = keys.map((k) => obj[k]);
-        return fs.db.exec(
+        const res = fs.db.exec(
           `${verb} INTO ${quotedTable} (${cols}) VALUES (${placeholders})`,
           params
         );
+        if (maxRows > 0) {
+          fs.db.exec(
+            `DELETE FROM ${quotedTable} WHERE rowid NOT IN (SELECT rowid FROM ${quotedTable} ORDER BY rowid DESC LIMIT ?)`,
+            [maxRows]
+          );
+        }
+        return res;
       }
 
       const handle = {
@@ -1074,8 +1111,22 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
         find(opts) {
           const o = opts && typeof opts === "object" ? opts : {};
           let colsSql = "*";
-          if (Array.isArray(o.columns) && o.columns.length > 0) {
-            colsSql = o.columns.map((c) => checkIdent(c, "column")).join(", ");
+          if (typeof o.columns === "string") {
+            const list = o.columns
+              .split(",")
+              .map((c) => c.trim())
+              .filter(Boolean);
+            if (list.length > 0) {
+              colsSql = list.map((c) => checkIdent(c, "column")).join(", ");
+            }
+          } else if (Array.isArray(o.columns) && o.columns.length > 0) {
+            const list = o.columns
+              .filter((c) => c !== null && c !== undefined)
+              .map((c) => String(c).trim())
+              .filter(Boolean);
+            if (list.length > 0) {
+              colsSql = list.map((c) => checkIdent(c, "column")).join(", ");
+            }
           }
           const w = buildWhereClause(o.where);
           const orderSql = buildOrderBy(o.orderBy);
@@ -1091,10 +1142,15 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
             offsetSql = " OFFSET ?";
             params.push(Math.max(0, Math.floor(Number(o.offset) || 0)));
           }
-          return fs.db.query(
-            `SELECT ${colsSql} FROM ${quotedTable}${w.sql}${orderSql}${limitSql}${offsetSql}`,
-            params
-          );
+          try {
+            return fs.db.query(
+              `SELECT ${colsSql} FROM ${quotedTable}${w.sql}${orderSql}${limitSql}${offsetSql}`,
+              params
+            );
+          } catch (err) {
+            if (readOnlyFallback && isNoSuchTableErr(err)) return [];
+            throw err;
+          }
         },
         findOne(where) {
           const rows = handle.find({ where, limit: 1 });
@@ -1102,18 +1158,28 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
         },
         count(where) {
           const w = buildWhereClause(where);
-          const row = fs.db.queryOne(
-            `SELECT COUNT(*) AS cnt FROM ${quotedTable}${w.sql}`,
-            w.params
-          );
-          return row ? Number(row.cnt) || 0 : 0;
+          try {
+            const row = fs.db.queryOne(
+              `SELECT COUNT(*) AS cnt FROM ${quotedTable}${w.sql}`,
+              w.params
+            );
+            return row ? Number(row.cnt) || 0 : 0;
+          } catch (err) {
+            if (readOnlyFallback && isNoSuchTableErr(err)) return 0;
+            throw err;
+          }
         },
         clear() {
           return fs.db.exec(`DELETE FROM ${quotedTable}`);
         },
         query(sql, params) {
           const resolved = String(sql).replace(/\$table\b/g, tableName);
-          return fs.db.query(resolved, params);
+          try {
+            return fs.db.query(resolved, params);
+          } catch (err) {
+            if (readOnlyFallback && isNoSuchTableErr(err)) return [];
+            throw err;
+          }
         },
       };
       return handle;

@@ -69,6 +69,18 @@ pub struct PluginCheckEvent {
     pub values: HashMap<String, serde_json::Value>,
 }
 
+/// Optional synthetic background task used to dry-run `onTask(name, payload, task)`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCheckTask {
+    pub name: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default, rename = "ref")]
+    pub task_ref: Option<String>,
+}
+
 /// Options controlling one isolated [`check_plugin_source`] verification run.
 #[derive(Debug, Clone, Default)]
 pub struct PluginCheckOptions {
@@ -76,6 +88,7 @@ pub struct PluginCheckOptions {
     pub test_request: Option<PluginCheckHttpRequest>,
     pub test_response: Option<PluginCheckHttpResponse>,
     pub test_event: Option<PluginCheckEvent>,
+    pub test_task: Option<PluginCheckTask>,
     pub initial_values: HashMap<String, serde_json::Value>,
 }
 
@@ -161,12 +174,8 @@ pub struct EventCheckSummary {
     pub error: Option<String>,
 }
 
-/// Serializable log entry captured from `fs.log.*` during verification.
-#[derive(Debug, Clone, Serialize)]
-pub struct PluginCheckLogEntry {
-    pub level: String,
-    pub message: String,
-}
+/// Backwards-compatible alias for captured verification log entries.
+pub type PluginCheckLogEntry = PluginLogEntry;
 
 /// Structured verification result returned by [`check_plugin_source`].
 #[derive(Debug, Clone, Serialize)]
@@ -177,6 +186,7 @@ pub struct PluginCheckReport {
     pub warnings: Vec<String>,
     pub manifest: Option<PluginManifestSummary>,
     pub hooks: PluginHooksSummary,
+    pub unreached_hooks: Vec<String>,
     pub render_check: Option<RenderCheckSummary>,
     pub post_hook_render_check: Option<RenderCheckSummary>,
     pub request_check: Option<HookCheckSummary>,
@@ -184,7 +194,7 @@ pub struct PluginCheckReport {
     pub event_check: Option<EventCheckSummary>,
     pub search_check: Option<SearchCheckSummary>,
     pub task_checks: Vec<TaskCheckSummary>,
-    pub logs: Vec<PluginCheckLogEntry>,
+    pub logs: Vec<PluginLogEntry>,
 }
 
 /// Compiles and dry-runs a plugin source file inside a completely isolated QuickJS VM + in-memory
@@ -229,6 +239,7 @@ pub fn check_plugin_source(
         warnings: Vec::new(),
         manifest: None,
         hooks: PluginHooksSummary::default(),
+        unreached_hooks: Vec::new(),
         render_check: None,
         post_hook_render_check: None,
         request_check: None,
@@ -593,7 +604,27 @@ pub fn check_plugin_source(
         }
     }
 
-    // 7. Synchronously dry-run any background tasks spawned via `fs.task.spawn` (capped at 8).
+    // 7. Optional explicit `test_task` + any background tasks spawned via `fs.task.spawn` (capped at 8).
+    if let Some(tt) = opts.test_task {
+        if !compiled.has_task_hook {
+            report.warnings.push(
+                "提供了 test_task，但插件未导出 onTask(name, payload, task)".to_owned(),
+            );
+        } else if let Err(err) = dry_tasks.spawn(
+            &compiled.manifest.id,
+            tt.name,
+            tt.payload,
+            tt.title,
+            None,
+            None,
+            tt.task_ref,
+        ) {
+            report.ok = false;
+            report.stage_failed.get_or_insert_with(|| "onTask".to_owned());
+            report.errors.push(format!("test_task 派发失败: {err}"));
+        }
+    }
+
     let mut ran_any_task = false;
     let mut task_runs = 0usize;
     while task_runs < 8
@@ -622,8 +653,13 @@ pub fn check_plugin_source(
         }
         let dt_prog = Arc::clone(&dry_tasks);
         let tid_prog = req.id.clone();
-        let prog_cb = Arc::new(move |done: u64, total: u64, msg: String| {
-            dt_prog.update_progress(&tid_prog, done, total, msg);
+        let prog_cb = Arc::new(move |done: u64, total: u64, msg: String, force: bool| {
+            dt_prog.update_progress(&tid_prog, done, total, msg, force);
+        });
+        let dt_log = Arc::clone(&dry_tasks);
+        let tid_log = req.id.clone();
+        let task_log_cb = Arc::new(move |msg: String| {
+            dt_log.append_log(&tid_log, msg);
         });
         match vm.invoke_task(
             1,
@@ -631,10 +667,12 @@ pub fn check_plugin_source(
             &req.id,
             &req.name,
             &req.title,
+            req.task_ref.as_deref(),
             &req.payload,
             500,
             Arc::clone(&req.cancel),
             prog_cb,
+            task_log_cb,
             &log_sink,
             &state_store,
         ) {
@@ -734,7 +772,37 @@ pub fn check_plugin_source(
         }
     }
 
+    // 9. Compute unreached exported hooks and warn if error logs were captured (e.g. inside catch).
+    if compiled.has_request_hook && report.request_check.is_none() {
+        report.unreached_hooks.push("onRequest".to_owned());
+    }
+    if compiled.has_response_hook && report.response_check.is_none() {
+        report.unreached_hooks.push("onResponse".to_owned());
+    }
+    if compiled.has_action_hook {
+        report.unreached_hooks.push("onAction".to_owned());
+    }
+    if compiled.has_event_hook && report.event_check.is_none() {
+        report.unreached_hooks.push("onEvent".to_owned());
+    }
+    if compiled.has_task_hook && report.task_checks.is_empty() {
+        report.unreached_hooks.push("onTask".to_owned());
+    }
+    if compiled.has_search_hook && report.search_check.is_none() {
+        report.unreached_hooks.push("onSearch".to_owned());
+    }
+
     report.logs = collect_logs(&captured_logs);
+    let error_log_count = report
+        .logs
+        .iter()
+        .filter(|l| l.level == PluginLogLevel::Error)
+        .count();
+    if error_log_count > 0 {
+        report.warnings.push(format!(
+            "dry-run 期间捕获到 {error_log_count} 条 floatsuite.log.error 日志（请检查 logs，可能存在被 try/catch 吞掉的运行时异常）"
+        ));
+    }
     report
 }
 
@@ -959,6 +1027,10 @@ fn walk_page_node(
         PluginUiNode::Table { rows, .. } => {
             table_row_counts.push(rows.len());
         }
+        PluginUiNode::StateBound { node, .. } => {
+            *node_count -= 1;
+            walk_page_node(node, node_count, table_row_counts);
+        }
         _ => {}
     }
 }
@@ -966,11 +1038,18 @@ fn walk_page_node(
 fn has_interactive_controls(page: &PluginUiPage) -> bool {
     fn check(node: &PluginUiNode) -> bool {
         match node {
-            PluginUiNode::Button { .. }
-            | PluginUiNode::Input { .. }
-            | PluginUiNode::Switch { .. }
-            | PluginUiNode::Select { .. }
-            | PluginUiNode::Segmented { .. } => true,
+            PluginUiNode::StateBound { node, .. } => check(node),
+            PluginUiNode::Button { .. } => true,
+            PluginUiNode::Input {
+                state_key,
+                submit_event,
+                change_event,
+                ..
+            } => state_key.is_none() || submit_event.is_some() || change_event.is_some(),
+            PluginUiNode::Switch {
+                state_key, event, ..
+            } => state_key.is_none() || event.is_some(),
+            PluginUiNode::Select { .. } | PluginUiNode::Segmented { .. } => true,
             PluginUiNode::Table {
                 rows, select_event, ..
             } => {
@@ -999,8 +1078,14 @@ fn has_interactive_controls(page: &PluginUiPage) -> bool {
             PluginUiNode::Split { first, second, .. } => {
                 first.iter().any(check) || second.iter().any(check)
             }
-            PluginUiNode::Tabs { items, event, .. } => {
-                event.is_some() || items.iter().any(|t| t.children.iter().any(check))
+            PluginUiNode::Tabs {
+                items,
+                event,
+                state_key,
+                ..
+            } => {
+                (event.is_some() || state_key.is_none())
+                    && (event.is_some() || items.iter().any(|t| t.children.iter().any(check)))
             }
             _ => false,
         }
@@ -1012,19 +1097,8 @@ fn snapshot_logs(logs: &Arc<Mutex<Vec<PluginLogEntry>>>) -> Vec<PluginLogEntry> 
     logs.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
-fn collect_logs(logs: &Arc<Mutex<Vec<PluginLogEntry>>>) -> Vec<PluginCheckLogEntry> {
+fn collect_logs(logs: &Arc<Mutex<Vec<PluginLogEntry>>>) -> Vec<PluginLogEntry> {
     snapshot_logs(logs)
-        .into_iter()
-        .map(|entry| PluginCheckLogEntry {
-            level: match entry.level {
-                PluginLogLevel::Info => "info",
-                PluginLogLevel::Warn => "warn",
-                PluginLogLevel::Error => "error",
-            }
-            .to_owned(),
-            message: entry.message,
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1516,6 +1590,91 @@ export function onSearch(q) {
                 .is_some_and(|e| e.contains("onSearch()")),
             "expected onSearch() error, got: {:?}",
             bad_sc.error
+        );
+    }
+
+    #[test]
+    fn check_plugin_supports_test_task_reports_unreached_hooks_and_error_logs() {
+        let src = r#"
+export const manifest = {
+  id: "v25-check",
+  name: "v25 Check",
+  version: "1.0.0",
+  scopes: ["*"]
+};
+export function onResponse(req, res) {
+  try {
+    throw new Error("swallowed-inside-catch");
+  } catch (e) {
+    floatsuite.log.error("caught: " + e.message);
+  }
+}
+export function onTask(name, payload, task) {
+  task.log("running " + name + " ref=" + task.ref);
+  task.progress(1, 1, "done", { force: true });
+  floatsuite.state.set("task_ran", name + ":" + payload.target);
+  return { ok: true };
+}
+export function render(ctx) {
+  return {
+    title: "v25",
+    subtitle: String(floatsuite.state.get("task_ran", "none")),
+    body: [{ type: "text", text: "ok" }]
+  };
+}
+"#;
+        // 1) Without test_task or test_response, both onResponse and onTask are reported in unreached_hooks.
+        let partial = check_plugin_source(
+            PathBuf::from("v25-check.plugin/index.js"),
+            src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(partial.ok);
+        assert!(partial.unreached_hooks.contains(&"onResponse".to_owned()));
+        assert!(partial.unreached_hooks.contains(&"onTask".to_owned()));
+
+        // 2) With test_response + test_task, both hooks are reached and error logs inside catch are captured + warned!
+        let full = check_plugin_source(
+            PathBuf::from("v25-check.plugin/index.js"),
+            src.to_owned(),
+            PluginCheckOptions {
+                test_response: Some(PluginCheckHttpResponse {
+                    status: Some(200),
+                    ..Default::default()
+                }),
+                test_task: Some(PluginCheckTask {
+                    name: "probe".to_owned(),
+                    payload: serde_json::json!({ "target": "10.0.0.1" }),
+                    title: Some("Probe 10.0.0.1".to_owned()),
+                    task_ref: Some("ref-10".to_owned()),
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(full.ok, "expected ok: {full:?}");
+        assert!(
+            full.unreached_hooks.is_empty(),
+            "all exported hooks should be reached: {:?}",
+            full.unreached_hooks
+        );
+        assert_eq!(full.task_checks.len(), 1);
+        assert!(full.task_checks[0].ok);
+        assert_eq!(
+            full.post_hook_render_check
+                .as_ref()
+                .and_then(|r| r.subtitle.as_deref()),
+            Some("probe:10.0.0.1")
+        );
+        assert!(full.logs.iter().any(|l| {
+            l.level == PluginLogLevel::Error && l.message.contains("swallowed-inside-catch")
+        }));
+        assert!(full.logs.iter().any(|l| l.message.contains("ref=ref-10")));
+        assert!(
+            full.warnings
+                .iter()
+                .any(|w| w.contains("floatsuite.log.error")),
+            "expected warning for captured error logs: {:?}",
+            full.warnings
         );
     }
 }

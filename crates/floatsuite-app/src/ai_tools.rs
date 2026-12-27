@@ -14,8 +14,8 @@ static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 use floatsuite_plugin::{
     PluginCheckEvent, PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckOptions,
-    PluginLogLevel, PluginManager, PluginStatus, bundle_dir_for_entry, check_plugin_source,
-    is_plugin_bundle_dir, resolve_plugin_bundle_entry,
+    PluginCheckTask, PluginLogLevel, PluginManager, PluginStatus, bundle_dir_for_entry,
+    check_plugin_source, is_plugin_bundle_dir, resolve_plugin_bundle_entry,
 };
 
 /// User decision returned by the global-plugin write confirmation dialog.
@@ -239,7 +239,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "check_plugin",
-                "description": "在独立隔离的 QuickJS + 内存 SQLite 沙箱中全面校验指定的 .plugin/ 目录包（支持工作区 `.floatsuite/plugins/<name>.plugin` 或全局 `~/.floatsuite/plugins/<name>.plugin` 目录及其 `index.js`，拒绝旧单文件格式）：编译语法、manifest 与 actions 契约、floatsuite.bundle 资源读取、render(ctx) 页面结构 Schema（含出错位置 JSON 片段），并支持传入模拟 test_request / test_response / test_event 进行无副作用 dry-run 及写入数据后的 render(ctx) 复测。每次新建或修改插件后必须调用此工具确认通过。",
+                "description": "在独立隔离的 QuickJS + 内存 SQLite 沙箱中全面校验指定的 .plugin/ 目录包（支持工作区 `.floatsuite/plugins/<name>.plugin` 或全局 `~/.floatsuite/plugins/<name>.plugin` 目录及其 `index.js`，拒绝旧单文件格式）：编译语法、manifest 与 actions 契约、floatsuite.bundle 资源读取、render(ctx) 页面结构 Schema（含出错位置 JSON 片段），并支持传入模拟 test_request / test_response / test_event / test_task 进行无副作用 dry-run（自动同步执行派发的 onTask，汇报未覆盖的 unreached_hooks 与捕获的 logs）。每次新建或修改插件后必须调用此工具确认通过。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -280,6 +280,17 @@ pub fn tool_definitions_json() -> serde_json::Value {
                                 "values": { "type": "object" }
                             },
                             "required": ["event_id"]
+                        },
+                        "test_task": {
+                            "type": "object",
+                            "description": "可选，直接触发一次 onTask(name, payload, task) dry-run 并复测 render(ctx)",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "payload": {},
+                                "title": { "type": "string" },
+                                "ref": { "type": "string" }
+                            },
+                            "required": ["name"]
                         }
                     },
                     "required": ["path"],
@@ -1903,6 +1914,22 @@ fn tool_check_plugin(
         },
         _ => None,
     };
+    let test_task: Option<PluginCheckTask> = match args.get("test_task") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                let err = format!("invalid test_task parameter: {e}");
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        },
+        _ => None,
+    };
 
     let workspace_name = ctx
         .workspace_root
@@ -1917,9 +1944,16 @@ fn tool_check_plugin(
             test_request,
             test_response,
             test_event,
+            test_task,
             initial_values: HashMap::new(),
         },
     );
+
+    let err_log_count = report
+        .logs
+        .iter()
+        .filter(|l| l.level == PluginLogLevel::Error)
+        .count();
 
     let output_preview = if report.ok {
         let mut parts = vec!["校验通过".to_owned()];
@@ -1929,6 +1963,15 @@ fn tool_check_plugin(
                 let rows_sum: usize = rc.table_row_counts.iter().sum();
                 parts.push(format!("表格 {rows_sum} 行"));
             }
+        }
+        if !report.task_checks.is_empty() {
+            parts.push(format!("onTask {} 次", report.task_checks.len()));
+        }
+        if !report.unreached_hooks.is_empty() {
+            parts.push(format!("未覆盖: {}", report.unreached_hooks.join(", ")));
+        }
+        if err_log_count > 0 {
+            parts.push(format!("捕获 {err_log_count} 条 error 日志"));
         }
         if !report.warnings.is_empty() {
             parts.push(format!("{} 条警告", report.warnings.len()));
@@ -1944,8 +1987,24 @@ fn tool_check_plugin(
         format!("校验失败 ({stage}): {first_err}")
     };
 
-    let tool_result = serde_json::to_string_pretty(&report)
+    let mut tool_result = serde_json::to_string_pretty(&report)
         .unwrap_or_else(|e| format!("Error serializing check report: {e}"));
+    if !report.unreached_hooks.is_empty() || err_log_count > 0 {
+        let mut notes = Vec::new();
+        if !report.unreached_hooks.is_empty() {
+            notes.push(format!(
+                "Unreached exported hooks: {} (supply test_request / test_response / test_event / test_task to exercise them).",
+                report.unreached_hooks.join(", ")
+            ));
+        }
+        if err_log_count > 0 {
+            notes.push(format!(
+                "Captured {err_log_count} error log(s) in report.logs — inspect them to ensure no exceptions were silently swallowed."
+            ));
+        }
+        tool_result.push_str("\n\n");
+        tool_result.push_str(&notes.join("\n"));
+    }
     AiToolOutcome {
         ok: report.ok,
         summary,
@@ -2655,5 +2714,63 @@ export function render() {
             .ok
         );
         assert!(!untrusted_ws.path().join("pwn.txt").exists());
+    }
+
+    #[test]
+    fn check_plugin_tool_supports_test_task_unreached_hooks_and_error_log_surfacing() {
+        let dir = tempfile::tempdir().expect("ws");
+        let bundle = dir.path().join(".floatsuite/plugins/task-check.plugin");
+        fs::create_dir_all(&bundle).expect("mkdir");
+        fs::write(
+            bundle.join("index.js"),
+            r#"
+export const manifest = { id: "task-check", name: "TaskCheck", scopes: ["*"] };
+export function onTask(name, payload, task) {
+  task.log("task-log:" + name);
+  try { throw new Error("hidden-boom"); } catch (e) { floatsuite.log.error(e.message); }
+  return { target: payload.target };
+}
+export function onEvent(id) { return { notify: id }; }
+export function render(ctx) {
+  return { title: "TaskCheck", body: [{ type: "text", text: "ok" }] };
+}
+"#,
+        )
+        .expect("write");
+
+        let ctx = AiWorkspaceContext {
+            workspace_root: dir.path().to_path_buf(),
+            global_root: None,
+            active_tab_summary: String::new(),
+            plugin_manager: None,
+            plugin_render_errors: HashMap::new(),
+            global_write_approver: None,
+            allow_workspace_writes: true,
+        };
+
+        // 1) Without test_task: unreached_hooks includes onTask & onEvent and preview warns!
+        let r1 = execute_tool(
+            &ctx,
+            "check_plugin",
+            r#"{"path": ".floatsuite/plugins/task-check.plugin"}"#,
+        );
+        assert!(r1.ok);
+        assert!(r1.output_preview.contains("未覆盖"));
+        assert!(r1.output_preview.contains("onTask"));
+        assert!(r1.tool_result.contains("\"unreached_hooks\""));
+        assert!(r1.tool_result.contains("Unreached exported hooks"));
+
+        // 2) With test_task: onTask runs, hidden-boom error log is surfaced in preview & tool_result!
+        let r2 = execute_tool(
+            &ctx,
+            "check_plugin",
+            r#"{"path": ".floatsuite/plugins/task-check.plugin", "test_task": {"name": "scan", "payload": {"target": "demo"}}}"#,
+        );
+        assert!(r2.ok);
+        assert!(r2.output_preview.contains("onTask 1 次"));
+        assert!(r2.output_preview.contains("捕获 1 条 error 日志"));
+        assert!(r2.tool_result.contains("hidden-boom"));
+        assert!(r2.tool_result.contains("Captured 1 error log(s)"));
+        assert!(r2.tool_result.contains("\"onEvent\""));
     }
 }
