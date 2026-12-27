@@ -2322,7 +2322,30 @@ impl WorkspaceWatchState {
                 continue;
             }
             if file_type.is_dir() {
-                if matches!(name_str.as_ref(), ".git" | "target" | "node_modules") {
+                if name_str == "node_modules" {
+                    // Never recurse into `node_modules/` (can hold thousands of files), but record
+                    // a single O(1) directory mtime stamp when inside a `.plugin/` bundle so
+                    // `npm install` / `npm uninstall` triggers instant plugin hot-reload.
+                    if self
+                        .path_buf
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("plugin"))
+                        && let Ok(meta) = entry.metadata()
+                    {
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        self.path_buf.push(&name);
+                        self.record_stamp(mtime, 1, cur_tick, changed, record_changes);
+                        self.path_buf.pop();
+                    }
+                    continue;
+                }
+                if matches!(name_str.as_ref(), ".git" | "target") {
                     continue;
                 }
                 self.path_buf.push(&name);

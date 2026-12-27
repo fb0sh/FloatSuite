@@ -4,8 +4,8 @@
 
 ## 发现、优先级与生命周期
 
-- **目录包格式**：仅支持 `<name>.plugin/` 目录包（入口为 `index.js`，标准 JavaScript ESM；同目录可放置字典、规则 JSON、模板等内置资源，通过 `floatsuite.bundle` 读取）。扫描全局用户插件目录与 `<workspace>/.floatsuite/plugins/`；同 `manifest.id` 时工作区插件覆盖全局插件。启动时自动同步完整人机可读 SDK 手册至 `~/.floatsuite/docs/PLUGIN_SDK.md`。
-- **独立渲染 Tab 与源码编辑**：点击侧栏 `.plugin/` 目录包打开纯渲染 Tab（`TabKind::Plugin`）；点击左侧展开箭头打开 `index.js` 或资源文件进入普通代码编辑器 Tab，保存 `.floatsuite/plugins/` 下任意文件自动热重载。
+- **目录包格式、分模块与第三方库**：仅支持 `<name>.plugin/` 目录包（入口按 `package.json` 的 `"module"`/`"main"` 优先，回退 `index.js`/`plugin.js`/`index.mjs`；标准 JavaScript ESM）。内置沙箱化模块加载器（[module_loader.rs](../../crates/floatsuite-plugin/src/module_loader.rs)）：支持相对路径子模块（`.js`/`.mjs`/`.cjs`/`.json`/`/index.js`）、`package.json` 入口与 `node_modules/` 纯 JS 第三方库（ESM `exports`/`module`/`main`、Scoped 包与轻量 CommonJS `require()` 桥接，严格沙箱在当前 `.plugin/` 内、单文件上限 `4 MiB`、每上下文上限 `512` 模块，并补齐 `TextEncoder`/`TextDecoder`/`URL`/`URLSearchParams`/`atob`/`btoa`/`crypto`/`console`/`structuredClone` 等 Web 标准全局对象；对 `node:*` 内建模块给出明确报错）。扫描全局用户插件目录与 `<workspace>/.floatsuite/plugins/`；同 `manifest.id` 时工作区插件覆盖全局插件。启动时自动同步完整人机可读 SDK 手册至 `~/.floatsuite/docs/PLUGIN_SDK.md`。
+- **独立渲染 Tab、源码编辑与实时热重载**：点击侧栏 `.plugin/` 目录包打开纯渲染 Tab（`TabKind::Plugin`）；点击左侧展开箭头打开入口或子模块进入普通代码编辑器 Tab（侧栏与全局搜索自动忽略 `node_modules/`），保存或外部修改 `.floatsuite/plugins/` 下任意子模块/`package.json` 或 `npm install` 更新 `node_modules` 均自动重建 QuickJS 上下文并热重载生效。
 - **三池隔离与生命周期**：
   - **Fast 池（2..6 线程）**：运行 `onRequest` / `onResponse`（200ms）与 `render(ctx)`（500ms，纯视图计算，禁止网络/命令/副作用调用）。
   - **Interactive 池（2 线程）**：运行 `onEvent` / `onAction`（30s，支持直接同步发包或调轻量外部命令）。

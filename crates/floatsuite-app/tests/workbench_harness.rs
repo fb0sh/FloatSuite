@@ -8309,3 +8309,120 @@ export function render() {
     }
 }
 
+#[test]
+fn plugin_bundle_package_json_submodules_node_modules_and_instant_hot_reload() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle = dir.path().join(".floatsuite/plugins/modular-ui.plugin");
+    fs::create_dir_all(bundle.join("src")).expect("mkdir src");
+    fs::create_dir_all(bundle.join("lib")).expect("mkdir lib");
+    fs::create_dir_all(bundle.join("node_modules/tiny-cjs")).expect("mkdir tiny-cjs");
+
+    fs::write(
+        bundle.join("package.json"),
+        r#"{ "name": "modular-ui", "type": "module", "main": "./src/entry.js" }"#,
+    )
+    .expect("package.json");
+    fs::write(bundle.join("rules.json"), r#"{ "name": "Shiro" }"#).expect("rules.json");
+    let helper_path = bundle.join("lib/format.js");
+    fs::write(
+        &helper_path,
+        r#"export function banner(n) { return "HOT_V1:" + n; }"#,
+    )
+    .expect("format.js");
+    fs::write(
+        bundle.join("node_modules/tiny-cjs/package.json"),
+        r#"{ "name": "tiny-cjs", "main": "index.js" }"#,
+    )
+    .expect("tiny-cjs pkg");
+    fs::write(
+        bundle.join("node_modules/tiny-cjs/index.js"),
+        r#"exports.shout = function(s) { return String(s).toUpperCase(); };"#,
+    )
+    .expect("tiny-cjs index");
+    fs::write(
+        bundle.join("src/entry.js"),
+        r#"
+import { banner } from "../lib/format";
+import rules from "../rules.json";
+import { shout } from "tiny-cjs";
+
+export const manifest = {
+  id: "modular-ui",
+  name: "模块化热重载测试",
+  version: "1.0.0",
+  scopes: []
+};
+
+export function render() {
+  return {
+    title: "模块化热重载测试",
+    body: [{ type: "text", text: shout(banner(rules.name)) }]
+  };
+}
+"#,
+    )
+    .expect("entry.js");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(4), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "modular-ui")
+    });
+
+    // 1) Sidebar hides `node_modules` inside `.plugin/` so `npm install` never bloats the tree.
+    let mut stack: Vec<&floatsuite_core::workspace::FileTreeNode> =
+        h.app.floatsuite_tree.iter().collect();
+    while let Some(node) = stack.pop() {
+        assert_ne!(
+            node.name, "node_modules",
+            "node_modules inside .plugin/ must be excluded from sidebar tree"
+        );
+        stack.extend(node.children.iter());
+    }
+
+    // 2) Open `.plugin/` bundle -> renders result composed from submodule + rules.json + CJS package.
+    h.app.open_plugin_bundle_tab(bundle.clone());
+    pump_until(&mut h, Duration::from_secs(4), |h| {
+        h.find(Role::Label, "HOT_V1:SHIRO").is_some()
+    });
+
+    // 3) Edit submodule `lib/format.js` in FloatSuite's editor and save (`save_active_tab`) ->
+    //    triggers instant hot reload; switching back to the plugin tab displays the new output!
+    h.app.open_file_tab(helper_path.clone());
+    h.frame();
+    let file_tab_id = match h
+        .app
+        .active_tab_id
+        .and_then(|tid| h.app.tabs.iter().find(|t| t.id == tid))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::File(fid)) => fid,
+        other => panic!("expected File tab for lib/format.js, got {other:?}"),
+    };
+    if let Some(f) = h.app.files.get_mut(&file_tab_id) {
+        f.content = r#"export function banner(n) { return "HOT_V2:" + n; }"#.to_owned();
+        f.dirty = true;
+    }
+    h.app.save_active_tab();
+    assert!(
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("已保存并热重载插件")),
+        "saving a submodule inside .plugin/ must immediately trigger plugin hot-reload"
+    );
+
+    // Switch back to the plugin render tab and verify fresh HOT_V2 output renders automatically!
+    h.app.open_plugin_bundle_tab(bundle);
+    pump_until(&mut h, Duration::from_secs(4), |h| {
+        h.find(Role::Label, "HOT_V2:SHIRO").is_some()
+    });
+}
+
+

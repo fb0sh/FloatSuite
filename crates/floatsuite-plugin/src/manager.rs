@@ -1599,11 +1599,16 @@ fn collect_bundle_fingerprint_files(dir: &Path, depth: usize, out: &mut Vec<Path
     let mut children: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
     children.sort();
     for p in children {
-        if p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with('.'))
-        {
-            continue;
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with('.') {
+                continue;
+            }
+            if name == "node_modules" {
+                // Record a single O(1) mtime entry for `node_modules` without recursing into
+                // thousands of dependency files.
+                out.push(p);
+                continue;
+            }
         }
         let Ok(sym_meta) = fs::symlink_metadata(&p) else {
             continue;
@@ -3187,5 +3192,120 @@ export function onRequest(req) {
                 .expect("run_action");
             assert_eq!(eff.notify.as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn plugin_bundle_supports_package_json_entry_submodules_node_modules_web_globals_and_hot_reload() {
+        let global = tempfile::tempdir().expect("global");
+        let ws = tempfile::tempdir().expect("ws");
+        let bundle = ws.path().join("modular.plugin");
+        fs::create_dir_all(bundle.join("src")).expect("mkdir src");
+        fs::create_dir_all(bundle.join("lib")).expect("mkdir lib");
+        fs::create_dir_all(bundle.join("node_modules/pure-esm/dist")).expect("mkdir pure-esm");
+        fs::create_dir_all(bundle.join("node_modules/pure-cjs")).expect("mkdir pure-cjs");
+
+        fs::write(
+            bundle.join("package.json"),
+            r#"{ "name": "modular-demo", "type": "module", "main": "./src/entry.js" }"#,
+        )
+        .expect("package.json");
+        fs::write(
+            bundle.join("rules.json"),
+            r#"{ "prefix": "MOD", "limit": 7 }"#,
+        )
+        .expect("rules.json");
+        fs::write(
+            bundle.join("lib/helper.js"),
+            r#"export function tag(s) { return "v1:" + s; }"#,
+        )
+        .expect("helper.js");
+        fs::write(
+            bundle.join("node_modules/pure-esm/package.json"),
+            r#"{ "name": "pure-esm", "type": "module", "exports": { ".": { "import": "./dist/index.mjs" } } }"#,
+        )
+        .expect("pure-esm pkg");
+        fs::write(
+            bundle.join("node_modules/pure-esm/dist/index.mjs"),
+            r#"export const wrap = (v) => "[" + v + "]";"#,
+        )
+        .expect("pure-esm index");
+        fs::write(
+            bundle.join("node_modules/pure-cjs/package.json"),
+            r#"{ "name": "pure-cjs", "main": "index.js" }"#,
+        )
+        .expect("pure-cjs pkg");
+        fs::write(
+            bundle.join("node_modules/pure-cjs/index.js"),
+            r#"exports.twice = function(n) { return n * 2; };"#,
+        )
+        .expect("pure-cjs index");
+
+        fs::write(
+            bundle.join("src/entry.js"),
+            r#"
+import { tag } from "../lib/helper";
+import rules from "../rules.json";
+import { wrap } from "pure-esm";
+import { twice } from "pure-cjs";
+
+export const manifest = {
+  id: "modular-demo",
+  name: "Modular Demo",
+  version: "1.0.0",
+  scopes: []
+};
+
+export function render() {
+  const enc = new TextEncoder().encode("ok");
+  const dec = new TextDecoder().decode(enc);
+  const u = new URL("/api?a=1", "https://example.test");
+  const rnd = crypto.getRandomValues(new Uint8Array(4));
+  const b64 = atob(btoa("hi"));
+  const summary = [
+    wrap(tag(rules.prefix)),
+    String(twice(rules.limit)),
+    dec,
+    u.searchParams.get("a"),
+    b64,
+    String(rnd.length),
+  ].join("|");
+  return {
+    title: summary,
+    body: [{ type: "text", text: summary }]
+  };
+}
+"#,
+        )
+        .expect("entry.js");
+
+        let mgr = PluginManager::new(global.path().to_path_buf());
+        let report = mgr.reload(Some(ws.path()), &[]);
+        assert_eq!(report.errors, 0, "modular plugin should load cleanly");
+        assert_eq!(report.loaded, 1);
+
+        let page1 = mgr
+            .render_plugin("modular-demo", PluginUiContext::default())
+            .expect("render 1")
+            .expect("page 1");
+        assert_eq!(page1.title.as_deref(), Some("[v1:MOD]|14|ok|1|hi|4"));
+
+        // Edit submodule `lib/helper.js` -> fingerprint detects change and reload updates immediately!
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(
+            bundle.join("lib/helper.js"),
+            r#"export function tag(s) { return "v2:" + s; }"#,
+        )
+        .expect("update helper.js");
+        assert!(
+            mgr.check_mtime_changed(Some(ws.path())),
+            "submodule edit must change bundle fingerprint"
+        );
+        let report2 = mgr.reload(Some(ws.path()), &[]);
+        assert_eq!(report2.errors, 0);
+        let page2 = mgr
+            .render_plugin("modular-demo", PluginUiContext::default())
+            .expect("render 2")
+            .expect("page 2");
+        assert_eq!(page2.title.as_deref(), Some("[v2:MOD]|14|ok|1|hi|4"));
     }
 }

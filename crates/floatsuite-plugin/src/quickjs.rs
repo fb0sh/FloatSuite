@@ -16,6 +16,9 @@ use rquickjs::{
 use crate::host_api::{
     ActivePluginTag, HookKind, PluginHostMode, PluginStateStore, install_host_api, value_to_bytes,
 };
+use crate::module_loader::{
+    BundleModuleState, attach_bundle_loader, entry_module_name, install_cjs_bridge,
+};
 use crate::runtime::{CompiledPlugin, LogSink, PluginError};
 use crate::types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionPlacement,
@@ -45,6 +48,7 @@ pub(crate) struct WorkerVm {
     get_header_fn: Option<Persistent<Function<'static>>>,
     context: Option<Context>,
     runtime: Runtime,
+    module_state: BundleModuleState,
     active_plugin: ActivePluginTag,
     pool_cancel: Option<Arc<AtomicBool>>,
     deadline_ms: Arc<AtomicU64>,
@@ -80,6 +84,8 @@ impl WorkerVm {
         let memory_limit_bytes = state_store.runtime_config().vm_memory_limit_bytes();
         runtime.set_memory_limit(memory_limit_bytes);
         runtime.set_max_stack_size(VM_STACK_LIMIT_BYTES);
+        let module_state = BundleModuleState::new();
+        attach_bundle_loader(&runtime, module_state.clone());
 
         let epoch = Instant::now();
         let deadline_ms = Arc::new(AtomicU64::new(0));
@@ -113,9 +119,11 @@ impl WorkerVm {
 
         let context = Context::full(&runtime).map_err(|e| PluginError::Runtime(e.to_string()))?;
         let tag_clone = active_plugin.clone();
+        let mod_state_clone = module_state.clone();
         let get_header_fn = context
             .with(|ctx| {
                 install_host_api(&ctx, tag_clone, log_sink, state_store)?;
+                install_cjs_bridge(&ctx, mod_state_clone)?;
                 let helper = compile_get_header_fn(&ctx)?;
                 Ok::<Persistent<Function<'static>>, Error>(Persistent::save(&ctx, helper))
             })
@@ -123,6 +131,7 @@ impl WorkerVm {
 
         Ok(Self {
             runtime,
+            module_state,
             context: Some(context),
             get_header_fn: Some(get_header_fn),
             active_plugin,
@@ -166,15 +175,18 @@ impl WorkerVm {
         self.modules.clear();
         self.get_header_fn = None;
         self.context = None;
+        self.module_state.reset_loaded_count();
         self.runtime.run_gc();
         let new_ctx =
             Context::full(&self.runtime).map_err(|e| PluginError::Runtime(e.to_string()))?;
         let tag_clone = self.active_plugin.clone();
         let sink_clone = Arc::clone(log_sink);
         let state_clone = state_store.clone();
+        let mod_state_clone = self.module_state.clone();
         let get_header_fn = new_ctx
             .with(|ctx| {
                 install_host_api(&ctx, tag_clone, sink_clone, state_clone)?;
+                install_cjs_bridge(&ctx, mod_state_clone)?;
                 let helper = compile_get_header_fn(&ctx)?;
                 Ok::<Persistent<Function<'static>>, Error>(Persistent::save(&ctx, helper))
             })
@@ -210,8 +222,15 @@ impl WorkerVm {
             LOAD_TIMEOUT_MS,
             self.pool_cancel.clone(),
         );
+        self.module_state
+            .set_active_bundle(plugin.bundle_dir.as_deref());
         self.arm_timeout(LOAD_TIMEOUT_MS);
-        let module_name = format!("floatsuite:{}:{}", self.generation, plugin.manifest.id);
+        let fallback_name = format!("floatsuite:{}:{}", self.generation, plugin.manifest.id);
+        let module_name = entry_module_name(
+            &plugin.path,
+            plugin.bundle_dir.as_deref(),
+            &fallback_name,
+        );
         let eval_res = self.context().with(|ctx| {
             let declared = Module::declare(ctx.clone(), module_name, plugin.source.clone())
                 .catch(&ctx)
@@ -229,6 +248,7 @@ impl WorkerVm {
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
+        self.module_state.clear_active_bundle();
         self.active_plugin.end();
 
         match eval_res {
@@ -1215,6 +1235,8 @@ pub(crate) fn inspect_esm_plugin(
     let runtime = Runtime::new().map_err(|e| PluginError::Compile(e.to_string()))?;
     runtime.set_memory_limit(state_store.runtime_config().vm_memory_limit_bytes());
     runtime.set_max_stack_size(VM_STACK_LIMIT_BYTES);
+    let module_state = BundleModuleState::new();
+    attach_bundle_loader(&runtime, module_state.clone());
     let start = Instant::now();
     let timed_out = Arc::new(AtomicBool::new(false));
     let to_ref = Arc::clone(&timed_out);
@@ -1251,12 +1273,17 @@ pub(crate) fn inspect_esm_plugin(
     if let Some(dir) = bundle_dir.as_ref() {
         inspect_store.set_bundle_root(&default_id, Some(dir.clone()));
     }
+    module_state.set_active_bundle(bundle_dir.as_deref());
 
+    let fallback_name = path.display().to_string();
+    let module_name = entry_module_name(&path, bundle_dir.as_deref(), &fallback_name);
     let inspect_res = context.with(|ctx| {
         install_host_api(&ctx, active_tag.clone(), log_sink, inspect_store)
             .catch(&ctx)
             .map_err(|e| PluginError::Compile(format_caught(&e)))?;
-        let module_name = path.display().to_string();
+        install_cjs_bridge(&ctx, module_state.clone())
+            .catch(&ctx)
+            .map_err(|e| PluginError::Compile(format_caught(&e)))?;
         let declared = Module::declare(ctx.clone(), module_name, source.clone())
             .catch(&ctx)
             .map_err(|e| PluginError::Compile(format_caught(&e)))?;

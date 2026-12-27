@@ -2736,6 +2736,9 @@ fn scan_floatsuite_dir_recursive(
         } else {
             file_type.is_dir()
         };
+        if is_dir && matches!(name.as_str(), ".git" | "node_modules") {
+            continue;
+        }
         let is_http_file = !is_dir
             && path
                 .extension()

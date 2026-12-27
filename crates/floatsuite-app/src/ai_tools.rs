@@ -15,7 +15,7 @@ static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 use floatsuite_plugin::{
     PluginCheckEvent, PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckOptions,
     PluginCheckTask, PluginLogLevel, PluginManager, PluginStatus, bundle_dir_for_entry,
-    check_plugin_source, is_plugin_bundle_dir, resolve_plugin_bundle_entry,
+    bundle_dir_for_path, check_plugin_source, is_plugin_bundle_dir, resolve_plugin_bundle_entry,
 };
 
 /// User decision returned by the global-plugin write confirmation dialog.
@@ -1765,7 +1765,7 @@ fn tool_write_file(
 }
 
 fn is_plugin_source_rel(rel: &Path) -> bool {
-    bundle_dir_for_entry(rel).is_some()
+    bundle_dir_for_entry(rel).is_some() || bundle_dir_for_path(rel).is_some()
 }
 
 fn truncate_preview(s: &str, max_chars: usize) -> String {
@@ -1814,7 +1814,7 @@ fn tool_check_plugin(
             Some(entry) => entry,
             None => {
                 let err = format!(
-                    "plugin bundle '{}' is missing entry file index.js",
+                    "plugin bundle '{}' is missing entry file (index.js or package.json main/module)",
                     clean_rel.display()
                 );
                 return AiToolOutcome {
@@ -1828,6 +1828,25 @@ fn tool_check_plugin(
         }
     } else if resolved_path.is_file() && bundle_dir_for_entry(&resolved_path).is_some() {
         resolved_path
+    } else if resolved_path.is_file()
+        && let Some(bundle_dir) = bundle_dir_for_path(&resolved_path)
+    {
+        match resolve_plugin_bundle_entry(&bundle_dir) {
+            Some(entry) => entry,
+            None => {
+                let err = format!(
+                    "plugin bundle '{}' is missing entry file (index.js or package.json main/module)",
+                    bundle_dir.display()
+                );
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        }
     } else if resolved_path.is_file() {
         let err = format!(
             "'{}' is a standalone file; FloatSuite only supports .plugin/ directory bundles (e.g. .floatsuite/plugins/my-tool.plugin/index.js)",

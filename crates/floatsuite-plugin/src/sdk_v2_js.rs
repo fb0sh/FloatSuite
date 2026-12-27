@@ -1280,6 +1280,355 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
     }
     return out;
   };
+
+  // ---------------------------------------------------------------------------
+  // 8. Lightweight WinterCG / Web-standard globals for pure-JS third-party libs
+  // ---------------------------------------------------------------------------
+  if (typeof globalThis.queueMicrotask !== "function") {
+    globalThis.queueMicrotask = function queueMicrotask(fn) {
+      Promise.resolve().then(fn);
+    };
+  }
+
+  if (typeof globalThis.atob !== "function") {
+    globalThis.atob = function atob(input) {
+      const bytes = fs.encoding.base64Decode(String(input).replace(/[\t\n\f\r ]+/g, ""));
+      let out = "";
+      for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+      return out;
+    };
+  }
+
+  if (typeof globalThis.btoa !== "function") {
+    globalThis.btoa = function btoa(input) {
+      const s = String(input);
+      const bytes = new Uint8Array(s.length);
+      for (let i = 0; i < s.length; i++) {
+        const code = s.charCodeAt(i);
+        if (code > 0xff) {
+          throw new RangeError("btoa: string contains characters outside Latin1 range");
+        }
+        bytes[i] = code;
+      }
+      return fs.encoding.base64Encode(bytes);
+    };
+  }
+
+  if (typeof globalThis.TextEncoder !== "function") {
+    class TextEncoder {
+      constructor() {
+        this.encoding = "utf-8";
+      }
+      encode(input = "") {
+        return new Uint8Array(fs.encoding.utf8Encode(String(input)));
+      }
+      encodeInto(source, destination) {
+        const encoded = this.encode(source);
+        const written = Math.min(encoded.length, destination.length);
+        destination.set(encoded.subarray(0, written));
+        return { read: String(source).length, written };
+      }
+    }
+    globalThis.TextEncoder = TextEncoder;
+  }
+
+  if (typeof globalThis.TextDecoder !== "function") {
+    class TextDecoder {
+      constructor(label = "utf-8", options = {}) {
+        this.encoding = String(label || "utf-8").toLowerCase();
+        this.fatal = Boolean(options && options.fatal);
+        this.ignoreBOM = Boolean(options && options.ignoreBOM);
+      }
+      decode(input) {
+        if (input === undefined || input === null) return "";
+        let bytes;
+        if (input instanceof Uint8Array) {
+          bytes = input;
+        } else if (ArrayBuffer.isView(input)) {
+          bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+        } else if (input instanceof ArrayBuffer) {
+          bytes = new Uint8Array(input);
+        } else {
+          bytes = new Uint8Array(input);
+        }
+        let text = fs.encoding.utf8Decode(bytes);
+        if (!this.ignoreBOM && text.charCodeAt(0) === 0xfeff) {
+          text = text.slice(1);
+        }
+        return text;
+      }
+    }
+    globalThis.TextDecoder = TextDecoder;
+  }
+
+  if (typeof globalThis.URLSearchParams !== "function") {
+    class URLSearchParams {
+      constructor(init) {
+        this._pairs = [];
+        if (!init) return;
+        if (typeof init === "string") {
+          const clean = init.startsWith("?") ? init.slice(1) : init;
+          if (!clean) return;
+          for (const part of clean.split("&")) {
+            if (!part) continue;
+            const eq = part.indexOf("=");
+            const rawK = eq >= 0 ? part.slice(0, eq) : part;
+            const rawV = eq >= 0 ? part.slice(eq + 1) : "";
+            const dec = (s) => {
+              try {
+                return decodeURIComponent(s.replace(/\+/g, " "));
+              } catch (_) {
+                return s;
+              }
+            };
+            this._pairs.push([dec(rawK), dec(rawV)]);
+          }
+        } else if (init instanceof URLSearchParams) {
+          for (const [k, v] of init._pairs) this._pairs.push([k, v]);
+        } else if (Array.isArray(init)) {
+          for (const pair of init) {
+            if (Array.isArray(pair) && pair.length >= 2) {
+              this._pairs.push([String(pair[0]), String(pair[1])]);
+            }
+          }
+        } else if (typeof init === "object") {
+          for (const k of Object.keys(init)) {
+            this._pairs.push([String(k), String(init[k])]);
+          }
+        }
+      }
+      append(name, value) {
+        this._pairs.push([String(name), String(value)]);
+      }
+      delete(name) {
+        const key = String(name);
+        this._pairs = this._pairs.filter(([k]) => k !== key);
+      }
+      get(name) {
+        const key = String(name);
+        const found = this._pairs.find(([k]) => k === key);
+        return found ? found[1] : null;
+      }
+      getAll(name) {
+        const key = String(name);
+        return this._pairs.filter(([k]) => k === key).map(([, v]) => v);
+      }
+      has(name) {
+        const key = String(name);
+        return this._pairs.some(([k]) => k === key);
+      }
+      set(name, value) {
+        const key = String(name);
+        const val = String(value);
+        let replaced = false;
+        const next = [];
+        for (const [k, v] of this._pairs) {
+          if (k === key) {
+            if (!replaced) {
+              next.push([key, val]);
+              replaced = true;
+            }
+          } else {
+            next.push([k, v]);
+          }
+        }
+        if (!replaced) next.push([key, val]);
+        this._pairs = next;
+      }
+      sort() {
+        this._pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      }
+      entries() {
+        return this._pairs[Symbol.iterator]();
+      }
+      keys() {
+        return this._pairs.map(([k]) => k)[Symbol.iterator]();
+      }
+      values() {
+        return this._pairs.map(([, v]) => v)[Symbol.iterator]();
+      }
+      forEach(cb, thisArg) {
+        for (const [k, v] of this._pairs) cb.call(thisArg, v, k, this);
+      }
+      [Symbol.iterator]() {
+        return this.entries();
+      }
+      get size() {
+        return this._pairs.length;
+      }
+      toString() {
+        return this._pairs
+          .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+          .join("&");
+      }
+    }
+    globalThis.URLSearchParams = URLSearchParams;
+  }
+
+  if (typeof globalThis.URL !== "function") {
+    const parseRawUrl = (raw) => {
+      const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(?:([^:@/?#]*)(?::([^@/?#]*))?@)?(\[[^\]]+\]|[^/?#:]+)(?::(\d+))?([^?#]*)(\?[^#]*)?(#.*)?$/.exec(
+        raw
+      );
+      if (!m) throw new TypeError("Invalid URL: " + raw);
+      const protocol = m[1].toLowerCase() + ":";
+      const username = m[2] || "";
+      const password = m[3] || "";
+      const hostname = m[4];
+      const defaultPort = protocol === "https:" ? "443" : protocol === "http:" ? "80" : "";
+      const port = m[5] && m[5] !== defaultPort ? m[5] : "";
+      const pathname = m[6] || "/";
+      const search = m[7] || "";
+      const hash = m[8] || "";
+      return { protocol, username, password, hostname, port, pathname, search, hash };
+    };
+    const normalizePath = (p) => {
+      const segs = [];
+      for (const s of p.split("/")) {
+        if (!s || s === ".") continue;
+        if (s === "..") segs.pop();
+        else segs.push(s);
+      }
+      return "/" + segs.join("/") + (p.endsWith("/") && segs.length > 0 ? "/" : "");
+    };
+    class URL {
+      constructor(input, base) {
+        let raw = String(input);
+        if (base !== undefined && base !== null && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw)) {
+          const b = base instanceof URL ? base : new URL(String(base));
+          if (raw.startsWith("//")) {
+            raw = b.protocol + raw;
+          } else if (raw.startsWith("/")) {
+            raw = b.origin + raw;
+          } else if (raw.startsWith("?")) {
+            raw = b.origin + b.pathname + raw;
+          } else if (raw.startsWith('#')) {
+            raw = b.origin + b.pathname + b.search + raw;
+          } else {
+            const dir = b.pathname.slice(0, b.pathname.lastIndexOf("/") + 1);
+            const qIdx = raw.search(/[?#]/);
+            const relPath = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+            const tail = qIdx >= 0 ? raw.slice(qIdx) : "";
+            raw = b.origin + normalizePath(dir + relPath) + tail;
+          }
+        }
+        const parts = parseRawUrl(raw);
+        this.protocol = parts.protocol;
+        this.username = parts.username;
+        this.password = parts.password;
+        this.hostname = parts.hostname;
+        this.port = parts.port;
+        this.pathname = parts.pathname;
+        this.hash = parts.hash;
+        this._searchParams = new globalThis.URLSearchParams(parts.search);
+      }
+      get host() {
+        return this.port ? `${this.hostname}:${this.port}` : this.hostname;
+      }
+      get origin() {
+        return `${this.protocol}//${this.host}`;
+      }
+      get search() {
+        const s = this._searchParams.toString();
+        return s ? `?${s}` : "";
+      }
+      set search(v) {
+        this._searchParams = new globalThis.URLSearchParams(String(v || ""));
+      }
+      get searchParams() {
+        return this._searchParams;
+      }
+      get href() {
+        const auth = this.username
+          ? `${this.username}${this.password ? ":" + this.password : ""}@`
+          : "";
+        return `${this.protocol}//${auth}${this.host}${this.pathname}${this.search}${this.hash}`;
+      }
+      toString() {
+        return this.href;
+      }
+      toJSON() {
+        return this.href;
+      }
+    }
+    globalThis.URL = URL;
+  }
+
+  if (typeof globalThis.crypto !== "object" || globalThis.crypto === null) {
+    globalThis.crypto = {
+      getRandomValues(typedArray) {
+        if (!ArrayBuffer.isView(typedArray)) {
+          throw new TypeError("crypto.getRandomValues expects a TypedArray");
+        }
+        const raw = fs.crypto.randomBytes(typedArray.byteLength);
+        const dst = new Uint8Array(
+          typedArray.buffer,
+          typedArray.byteOffset,
+          typedArray.byteLength
+        );
+        dst.set(raw);
+        return typedArray;
+      },
+      randomUUID() {
+        return fs.crypto.uuid();
+      },
+    };
+  }
+
+  if (typeof globalThis.structuredClone !== "function") {
+    globalThis.structuredClone = function structuredClone(value) {
+      if (value === null || typeof value !== "object") return value;
+      if (value instanceof Date) return new Date(value.getTime());
+      if (value instanceof RegExp) return new RegExp(value.source, value.flags);
+      if (value instanceof Uint8Array) return new Uint8Array(value);
+      if (value instanceof ArrayBuffer) return value.slice(0);
+      if (Array.isArray(value)) return value.map((v) => structuredClone(v));
+      if (value instanceof Map) {
+        const m = new Map();
+        for (const [k, v] of value.entries()) m.set(structuredClone(k), structuredClone(v));
+        return m;
+      }
+      if (value instanceof Set) {
+        const s = new Set();
+        for (const v of value.values()) s.add(structuredClone(v));
+        return s;
+      }
+      const out = {};
+      for (const k of Object.keys(value)) out[k] = structuredClone(value[k]);
+      return out;
+    };
+  }
+
+  if (typeof globalThis.console !== "object" || globalThis.console === null) {
+    const fmtArgs = (args) =>
+      args
+        .map((a) => {
+          if (typeof a === "string") return a;
+          try {
+            return JSON.stringify(a);
+          } catch (_) {
+            return String(a);
+          }
+        })
+        .join(" ");
+    globalThis.console = {
+      log(...args) {
+        fs.log.info(fmtArgs(args));
+      },
+      info(...args) {
+        fs.log.info(fmtArgs(args));
+      },
+      debug(...args) {
+        fs.log.info(fmtArgs(args));
+      },
+      warn(...args) {
+        fs.log.warn(fmtArgs(args));
+      },
+      error(...args) {
+        fs.log.error(fmtArgs(args));
+      },
+    };
+  }
 })();
 "#;
 

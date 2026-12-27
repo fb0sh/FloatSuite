@@ -8,6 +8,7 @@
 
 pub mod host_api;
 pub mod manager;
+pub(crate) mod module_loader;
 pub mod net_api;
 pub mod pool;
 pub mod quickjs;
@@ -55,6 +56,6 @@ pub use types::{
     PluginUiTableRow, PluginUiTagItem, PluginUiTone, ReloadReport, RepeaterMutation,
     RequestHookInput, RequestHookMeta, RequestMutation, RequestPatch, ResolvedPluginMenuAction,
     ResponseHookInput, ResponseHookMeta, ResponsePatch, SaveFileSpec, SendToAiSpec,
-    SendToTerminalSpec, bundle_dir_for_entry, combine_path_and_query, format_request_url,
-    is_plugin_bundle_dir, resolve_plugin_bundle_entry, resolve_updated_target,
+    SendToTerminalSpec, bundle_dir_for_entry, bundle_dir_for_path, combine_path_and_query,
+    format_request_url, is_plugin_bundle_dir, resolve_plugin_bundle_entry, resolve_updated_target,
 };

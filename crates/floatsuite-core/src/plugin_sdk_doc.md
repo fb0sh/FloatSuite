@@ -102,20 +102,29 @@ export async function onTask(name, payload, task) {
 
 ---
 
-## 2. 目录包结构与启用规则
+## 2. 目录包结构、分模块、`package.json` 与第三方库
 
-FloatSuite **仅支持 `.plugin/` 目录包格式**：
+FloatSuite **仅支持 `.plugin/` 目录包格式**，支持多文件分模块、自定义 `package.json` 入口以及安装纯 JS 第三方库：
 
 ```text
 <workspace>/.floatsuite/plugins/
 └── my-scanner.plugin/
-    ├── index.js          # 入口文件（标准 JavaScript ESM，禁止 import / require）
-    ├── rules.json        # 可选：内置资源，通过 floatsuite.bundle.readJson("rules.json") 读取
-    └── dicts/
-        └── keys.txt      # 可选：子目录字典，通过 floatsuite.bundle.readText("dicts/keys.txt") 读取
+    ├── package.json      # 可选：自定义入口 ("module" / "main") 及依赖声明
+    ├── index.js          # 默认入口（无 package.json 入口时回退 index.js / plugin.js / index.mjs）
+    ├── lib/
+    │   └── shiro.js      # 可选：包内子模块，通过 import { probe } from "./lib/shiro.js" 引入
+    ├── rules.json        # 可选：可直接 import rules from "./rules.json"，也可用 floatsuite.bundle.readJson("rules.json")
+    ├── dicts/
+    │   └── keys.txt      # 可选：大字典资源，通过 floatsuite.bundle.readText("dicts/keys.txt") 读取
+    └── node_modules/     # 可选：在 .plugin/ 内 npm install 安装的纯 JS 第三方库（支持 ESM exports/module/main 与 CommonJS require）
 ```
 
-- **热重载与渲染**：单击侧栏 `.plugin/` 目录直接打开插件渲染页；展开后编辑 `index.js` 或资源文件，保存自动热重载。
+- **模块与第三方库边界**：
+  - 所有 `import` / `require` 均严格沙箱在当前 `.plugin/` 目录内（禁止 `..` 与外部符号链接逃逸，单模块上限 `4 MiB`）。
+  - 支持相对路径（自动补 `.js`/`.mjs`/`.cjs`/`.json`/`/index.js`）、`.json` 模块、`package.json` `exports`/`module`/`main`、Scoped 包（`@scope/pkg`）与轻量 CommonJS `require()` 桥接。
+  - 已内置轻量 Web 标准全局对象：`TextEncoder`、`TextDecoder`、`URL`、`URLSearchParams`、`atob`、`btoa`、`crypto.getRandomValues`、`crypto.randomUUID`、`structuredClone`、`queueMicrotask`、`console`（输出到插件日志），方便现代纯 JS npm 库开箱即用。
+  - **不支持 Node.js 原生内建模块（`node:fs`/`node:net`/`node:http` 等）与 C++ `.node` 扩展**；网络、文件、SQLite、命令、加解密请直接使用 `floatsuite.*`。
+- **实时热重载与渲染**：单击侧栏 `.plugin/` 目录直接打开插件渲染页；修改包内任意入口、子模块、JSON、`package.json` 或在终端 `npm install` 后均自动重建 QuickJS 上下文并即时生效（侧栏与全局搜索自动忽略 `node_modules/` 防止卡顿）。
 - **工作区信任**：工作区须由用户手动信任才会加载和执行插件。
 - **全局插件库（`~/.floatsuite/plugins/`）**：不会自动继承，需在已信任工作区中手动「在当前工作区启用」（软链接到 `<workspace>/.floatsuite/plugins/`）。
 - **项目级独立存储目录**：每个插件拥有专属隔离目录 `<workspace>/.floatsuite/data/<plugin-id>/`，通过 `floatsuite.data.*` 自由存取 JSON / JSONL / 文本 / 二进制文件，或按需在自己目录下创建独立 SQLite 数据库 `floatsuite.data.sqlite("xxx.db")`（无共享 `data.db`，无强制表名前缀；点击任意 `.db` 文件仍可直接在内置 SQLite 预览器查看）。

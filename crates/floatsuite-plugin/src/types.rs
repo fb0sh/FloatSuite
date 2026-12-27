@@ -2333,7 +2333,7 @@ pub fn resolve_updated_target(
 }
 
 /// Default entry file names recognized inside a `.plugin/` directory bundle.
-pub const PLUGIN_BUNDLE_ENTRY_FILES: &[&str] = &["index.js", "plugin.js"];
+pub const PLUGIN_BUNDLE_ENTRY_FILES: &[&str] = &["index.js", "plugin.js", "index.mjs"];
 
 /// Returns `true` when `path` is a `.plugin/` directory bundle on disk.
 pub fn is_plugin_bundle_dir(path: &std::path::Path) -> bool {
@@ -2344,10 +2344,58 @@ pub fn is_plugin_bundle_dir(path: &std::path::Path) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case("plugin"))
 }
 
-/// Resolves the entry script (`index.js`, falling back to `plugin.js`) inside a `.plugin/` bundle.
+/// Resolves a candidate relative entry path (e.g. from `package.json` `"module"` / `"main"`)
+/// strictly inside `bundle_dir`, preventing `..` or symlink escapes.
+fn resolve_package_json_entry(bundle_dir: &std::path::Path) -> Option<PathBuf> {
+    let pkg_path = bundle_dir.join("package.json");
+    let raw = std::fs::read_to_string(&pkg_path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let obj = json.as_object()?;
+    let canon_root = std::fs::canonicalize(bundle_dir).ok()?;
+
+    // Prefer ESM `"module"`, then `"main"`.
+    for field in ["module", "main"] {
+        let Some(rel) = obj.get(field).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let trimmed = rel.trim().trim_start_matches("./");
+        if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\0') {
+            continue;
+        }
+        let base = bundle_dir.join(trimmed);
+        let candidates = [
+            base.clone(),
+            base.with_extension("js"),
+            base.with_extension("mjs"),
+            base.with_extension("cjs"),
+            base.join("index.js"),
+            base.join("index.mjs"),
+        ];
+        for cand in candidates {
+            if !cand.is_file() {
+                continue;
+            }
+            if let Ok(canon) = std::fs::canonicalize(&cand)
+                && canon.starts_with(&canon_root)
+            {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the entry script inside a `.plugin/` bundle.
+///
+/// Resolution order:
+/// 1. `package.json` `"module"` / `"main"` (strictly inside `bundle_dir`)
+/// 2. `index.js`, `plugin.js`, `index.mjs`
 pub fn resolve_plugin_bundle_entry(bundle_dir: &std::path::Path) -> Option<PathBuf> {
     if !is_plugin_bundle_dir(bundle_dir) {
         return None;
+    }
+    if let Some(pkg_entry) = resolve_package_json_entry(bundle_dir) {
+        return Some(pkg_entry);
     }
     for name in PLUGIN_BUNDLE_ENTRY_FILES {
         let candidate = bundle_dir.join(name);
@@ -2358,22 +2406,50 @@ pub fn resolve_plugin_bundle_entry(bundle_dir: &std::path::Path) -> Option<PathB
     None
 }
 
-/// Returns the enclosing `.plugin/` bundle root when `entry_path` is a bundle entry script
-/// (`<dir>.plugin/index.js` or `<dir>.plugin/plugin.js`).
-pub fn bundle_dir_for_entry(entry_path: &std::path::Path) -> Option<PathBuf> {
-    let fname = entry_path.file_name().and_then(|n| n.to_str())?;
-    if !PLUGIN_BUNDLE_ENTRY_FILES
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(fname))
-    {
-        return None;
+/// Returns the nearest enclosing `<dir>.plugin` bundle root for any path inside a `.plugin/` bundle.
+pub fn bundle_dir_for_path(path: &std::path::Path) -> Option<PathBuf> {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        let is_dot_plugin_dir = dir
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("plugin"));
+        if is_dot_plugin_dir {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
     }
-    let parent = entry_path.parent()?;
-    let is_dot_plugin_dir = parent
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("plugin"));
-    is_dot_plugin_dir.then(|| parent.to_path_buf())
+    None
+}
+
+/// Returns the enclosing `.plugin/` bundle root when `entry_path` is a bundle entry script
+/// (`<dir>.plugin/index.js`, `plugin.js`, `index.mjs`, or the target of `package.json` `"module"`/`"main"`).
+pub fn bundle_dir_for_entry(entry_path: &std::path::Path) -> Option<PathBuf> {
+    if let Some(fname) = entry_path.file_name().and_then(|n| n.to_str())
+        && PLUGIN_BUNDLE_ENTRY_FILES
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(fname))
+        && let Some(parent) = entry_path.parent()
+        && parent
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("plugin"))
+    {
+        return Some(parent.to_path_buf());
+    }
+    let bundle = bundle_dir_for_path(entry_path)?;
+    let resolved = resolve_plugin_bundle_entry(&bundle)?;
+    if resolved == entry_path {
+        return Some(bundle);
+    }
+    if let (Ok(a), Ok(b)) = (
+        std::fs::canonicalize(&resolved),
+        std::fs::canonicalize(entry_path),
+    ) && a == b
+    {
+        return Some(bundle);
+    }
+    None
 }
 
 /// Builds a full URL string (`scheme://host[:port]/path[?query]`) for JS `req.url`.

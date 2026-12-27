@@ -99,9 +99,9 @@ FloatSuite AI 助手全局规则文件（~/.floatsuite/AGENTS.md）
   - 目录/文件：`dir()`、`exists(path)`、`stat(path)`、`list(dir?)`、`mkdir(dir)`、`readText(path)`（`read`）、`writeText(path, text)`（`write`）、`appendText(path, text)`（`append`）、`readBytes(path)`、`writeBytes(path, bytes)`、`remove(path)`（`delete`）、`clear()`。
   - JSON/JSONL：`readJson(path, defaultValue?)`、`writeJson(path, value, { pretty?, space? }?)`、`appendJsonl(path, value)`、`readJsonl(path, { limit?, offset?, reverse? }?)`。
   - 独立 SQLite：`const db = floatsuite.data.sqlite("findings.db")`（默认 `"store.db"`）→ `{ path, exec(sql, params?), query(sql, params?), queryOne(sql, params?), tables(), transaction(fn) }`（WAL 模式，禁用 `ATTACH`/`DETACH`/`LOAD_EXTENSION`，单次查询上限 20,000 行 / 5s）。
-- `floatsuite.bundle`（`.plugin/` 目录包内置资源访问 API，严格沙箱在当前 `.plugin/` 目录内，禁止 `..`/符号链接逃逸，单文件上限 16 MiB，禁止覆写入口 `index.js`；**大字典、密钥表、Payload 列表、静态模板优先放包内资源文件并用 `floatsuite.bundle` 读取**，顶层模块加载与各钩子均可调用）：
-  - `readText(rel)` → `string`；`readBytes(rel)` → `Uint8Array`；`readJson(rel)` → JS 对象；`exists(rel)` → `boolean`；`list(subDir?)` → `string[]`（目录以 `/` 结尾）。
-  - `writeText(rel, text)` / `writeBytes(rel, bytes)` → 写入字节数（`check_plugin` 沙箱中自动写入内存覆盖层，不污染磁盘）。
+- `floatsuite.bundle`（`.plugin/` 目录包内置资源与模块化支持）：
+  - **支持包内分模块、`package.json` 与纯 JS `node_modules`**：可在 `.plugin/` 中拆分 `./lib/*.js` / `./rules.json` 用标准 `import` 引入，可通过 `package.json` 的 `"module"`/`"main"` 指定入口，也支持在 `.plugin/` 内 `npm install` 纯 JS 第三方库（支持 ESM `exports`/`module`/`main` 与轻量 CommonJS `require()`，并内置 `TextEncoder`/`TextDecoder`/`URL`/`URLSearchParams`/`atob`/`btoa`/`crypto`/`console`/`structuredClone`；不支持 `node:fs`/`node:net` 等 Node 原生模块与 `.node` 扩展）。修改任意子模块保存即自动热重载。
+  - 静态大字典、规则表、模板也可用 `floatsuite.bundle` 读取（严格沙箱在当前 `.plugin/` 内，单文件上限 16 MiB，禁止覆写入口 `index.js`）：`readText(rel)` / `readBytes(rel)` / `readJson(rel)` / `exists(rel)` / `list(subDir?)` / `writeText(rel, text)` / `writeBytes(rel, bytes)`。
 
 ### 2. 加解密、编解码、压缩、HTTP 工具与日志
 以下加解密/编码/压缩的输入参数均同时接受 `string | Uint8Array | ArrayBuffer`：

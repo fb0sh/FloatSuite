@@ -37,7 +37,7 @@ portable-pty = "0.9"
 rand = "0.9"
 rcgen = { version = "0.14", features = ["x509-parser"] }
 regex = "1"
-rquickjs = "0.15"
+rquickjs = { version = "0.15", features = ["loader"] }
 rusqlite = { version = "0.37", features = ["bundled", "hooks"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1.0", features = ["derive"] }
