@@ -66,6 +66,15 @@ use crate::clipboard::Clipboard;
 use crate::file_dialog::{DialogPurpose, FileDialogChannel};
 use crate::views;
 
+/// Maximum size (16 MiB) allowed for synchronous `open_file_tab` text loading.
+pub const MAX_OPEN_FILE_TAB_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum number of live History rows retained in memory for O(N) streaming ingest.
+const MAX_LIVE_HISTORY_ROWS: usize = 50_000;
+/// Auto-clear timeout for transient bottom status-bar messages.
+const STATUS_MESSAGE_AUTO_CLEAR: Duration = Duration::from_secs(4);
+/// Minimum interval between live-ingest filtered history requeries / plugin stats refreshes.
+const LIVE_HISTORY_THROTTLE: Duration = Duration::from_millis(100);
+
 /// Default sidebar width in logical pixels (also restored by double-clicking the splitter).
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 240.0;
 /// Default width of the right-side AI assistant panel in logical pixels.
@@ -645,6 +654,8 @@ pub struct FileTabState {
     pub pending_center_caret: bool,
     pub pending_focus_editor: bool,
     pub last_focus_tick: u64,
+    /// Monotonic revision bumped whenever `content` changes (used by editor views for O(1) cache invalidation).
+    pub content_rev: u64,
     text_meta_cache: Cell<FileTextMetaCache>,
 }
 
@@ -699,8 +710,15 @@ impl FileTabState {
             pending_center_caret: false,
             pending_focus_editor: false,
             last_focus_tick: 0,
+            content_rev: 0,
             text_meta_cache: Cell::new(FileTextMetaCache::default()),
         }
+    }
+
+    /// Bumps the monotonic `content_rev` counter after mutating `self.content`.
+    #[inline]
+    pub fn bump_content_rev(&mut self) {
+        self.content_rev = self.content_rev.wrapping_add(1);
     }
 
     /// Returns whether this file has the `.plugin` extension.
@@ -749,7 +767,7 @@ impl FileTabState {
             bytes.len(),
             self.undo_stack.len(),
             self.redo_stack.len(),
-            fast_content_sample_hash(bytes),
+            fast_content_sample_hash(bytes) ^ self.content_rev.rotate_left(17),
         )
     }
 
@@ -2506,7 +2524,14 @@ pub struct FloatSuiteApp {
     pub ai: AiState,
     ai_request_seq: u64,
     ai_session_gen_seq: u64,
+    ai_sessions_load_seq: u64,
     workspace_gen: u64,
+    failed_config_files: HashSet<PathBuf>,
+    pending_replace_clean_tabs: Vec<(u64, PathBuf, u64)>,
+    last_live_history_requery_at: Option<Instant>,
+    pending_live_history_requery: bool,
+    last_live_plugin_refresh_at: Option<Instant>,
+    pending_live_plugin_refresh: bool,
     waker_installed: bool,
     pub active_history_req_id: u64,
     pub theme_mode: ThemeMode,
@@ -2514,6 +2539,9 @@ pub struct FloatSuiteApp {
     keymap_needs_sync: bool,
     pub terminal_focused: bool,
     pub status_message: Option<String>,
+    /// Timestamp when `status_message` was last set (used for 4s auto-clear).
+    pub status_message_set_at: Option<Instant>,
+    last_observed_status_message: Option<String>,
     pub pending_toasts: VecDeque<(String, cpui::Tone)>,
     pub notices: NoticeCenterState,
     pub pending_ca_export_format: Option<CaExportFormat>,
@@ -2606,12 +2634,66 @@ impl FloatSuiteApp {
         clipboard: Clipboard,
         temp_config_dir: Option<PathBuf>,
     ) -> Self {
-        let global_dir = GlobalConfigDir::open(global_root.clone()).unwrap_or_else(|_| {
-            GlobalConfigDir {
-                root: global_root.clone(),
-                config: WorkspaceConfig::default(),
+        let mut failed_config_files = HashSet::new();
+        let mut startup_config_warning: Option<String> = None;
+        let global_dir = match GlobalConfigDir::open(global_root.clone()) {
+            Ok(dir) => dir,
+            Err(open_err) => {
+                // Parse the 4 config files independently so one broken TOML file does not
+                // silently discard the other 3 or get overwritten with defaults on next edit.
+                let mut dir = GlobalConfigDir {
+                    root: global_root.clone(),
+                    config: WorkspaceConfig::default(),
+                };
+                let mut broken_names = Vec::new();
+                for path in [
+                    dir.proxy_config_path(),
+                    dir.plugins_config_path(),
+                    dir.workbench_config_path(),
+                    dir.ai_config_path(),
+                ] {
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let valid = fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok())
+                        .is_some();
+                    if !valid {
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            broken_names.push(name.to_owned());
+                        }
+                        failed_config_files.insert(path);
+                    }
+                }
+                // If none of the 4 files had syntax errors (e.g. a schema type mismatch in one
+                // file), protect all 4 existing files until reload succeeds.
+                if failed_config_files.is_empty() {
+                    for path in [
+                        dir.proxy_config_path(),
+                        dir.plugins_config_path(),
+                        dir.workbench_config_path(),
+                        dir.ai_config_path(),
+                    ] {
+                        if path.is_file() {
+                            failed_config_files.insert(path);
+                        }
+                    }
+                }
+                // Best-effort load of valid scalar fields from healthy files so user settings
+                // in the other config files still apply.
+                Self::load_healthy_global_config_fallback(&mut dir, &failed_config_files);
+                startup_config_warning = Some(if broken_names.is_empty() {
+                    format!("全局配置加载失败（已阻止自动覆写损坏文件）: {open_err}")
+                } else {
+                    format!(
+                        "配置文件解析失败（已阻止自动覆写）: {} — {open_err}",
+                        broken_names.join(", ")
+                    )
+                });
+                dir
             }
-        });
+        };
         let mut backend = BackendBridge::new_with_global_dir(config_dir, global_root);
         if temp_config_dir.is_some() {
             backend
@@ -2707,14 +2789,23 @@ impl FloatSuiteApp {
             ai: AiState::default(),
             ai_request_seq: 0,
             ai_session_gen_seq: 0,
+            ai_sessions_load_seq: 0,
             workspace_gen: 0,
+            failed_config_files,
+            pending_replace_clean_tabs: Vec::new(),
+            last_live_history_requery_at: None,
+            pending_live_history_requery: false,
+            last_live_plugin_refresh_at: None,
+            pending_live_plugin_refresh: false,
             waker_installed: false,
             active_history_req_id: 0,
             theme_mode: ThemeMode::Light,
             keymap_preset: initial_preset,
             keymap_needs_sync: true,
             terminal_focused: false,
-            status_message: None,
+            status_message: startup_config_warning.clone(),
+            status_message_set_at: startup_config_warning.as_ref().map(|_| Instant::now()),
+            last_observed_status_message: startup_config_warning,
             pending_toasts: VecDeque::new(),
             notices: NoticeCenterState::default(),
             pending_ca_export_format: None,
@@ -2730,6 +2821,127 @@ impl FloatSuiteApp {
         };
         app.refresh_config_meta();
         app
+    }
+
+    /// Best-effort fallback loader when one of the 4 global TOML files has a parse error on startup:
+    /// reads valid scalar settings from the healthy files without touching or overwriting the broken file.
+    fn load_healthy_global_config_fallback(
+        dir: &mut GlobalConfigDir,
+        failed: &HashSet<PathBuf>,
+    ) {
+        let proxy_path = dir.proxy_config_path();
+        if !failed.contains(&proxy_path)
+            && let Ok(raw) = fs::read_to_string(&proxy_path)
+            && let Ok(tbl) = toml::from_str::<toml::Table>(&raw)
+        {
+            if let Some(addr) = tbl.get("listen_addr").and_then(toml::Value::as_str) {
+                dir.config.listen_addr = addr.to_owned();
+            }
+            if let Some(b) = tbl.get("strict_upstream_tls").and_then(toml::Value::as_bool) {
+                dir.config.strict_upstream_tls = b;
+            }
+            if let Some(b) = tbl.get("intercept_on_start").and_then(toml::Value::as_bool) {
+                dir.config.intercept_on_start = b;
+            }
+        }
+        let plugins_path = dir.plugins_config_path();
+        if !failed.contains(&plugins_path)
+            && let Ok(raw) = fs::read_to_string(&plugins_path)
+            && let Ok(tbl) = toml::from_str::<toml::Table>(&raw)
+            && let Some(arr) = tbl.get("disabled").and_then(toml::Value::as_array)
+        {
+            dir.config.disabled_plugins = arr
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        let wb_path = dir.workbench_config_path();
+        if !failed.contains(&wb_path)
+            && let Ok(raw) = fs::read_to_string(&wb_path)
+            && let Ok(tbl) = toml::from_str::<toml::Table>(&raw)
+            && let Some(preset) = tbl.get("keymap_preset").and_then(toml::Value::as_str)
+        {
+            dir.config.keymap_preset = preset.to_owned();
+        }
+        let ai_path = dir.ai_config_path();
+        if !failed.contains(&ai_path)
+            && let Ok(raw) = fs::read_to_string(&ai_path)
+            && let Ok(tbl) = toml::from_str::<toml::Table>(&raw)
+        {
+            if let Some(v) = tbl.get("base_url").and_then(toml::Value::as_str) {
+                dir.config.ai_base_url = v.to_owned();
+            }
+            if let Some(v) = tbl.get("api_key").and_then(toml::Value::as_str) {
+                dir.config.ai_api_key = v.to_owned();
+            }
+            if let Some(v) = tbl.get("model").and_then(toml::Value::as_str) {
+                dir.config.ai_model = v.to_owned();
+            }
+            if let Some(v) = tbl.get("models_dev_url").and_then(toml::Value::as_str) {
+                dir.config.ai_models_dev_url = v.to_owned();
+            }
+            if let Some(v) = tbl.get("max_tokens").and_then(toml::Value::as_integer)
+                && v >= 0
+            {
+                dir.config.ai_max_tokens = v as u64;
+            }
+            if let Some(v) = tbl.get("reasoning_effort").and_then(toml::Value::as_str) {
+                dir.config.ai_reasoning_effort = v.to_owned();
+            }
+        }
+    }
+
+    /// Blocks programmatic config overwrites when the target TOML file failed to parse on startup
+    /// or currently contains broken TOML syntax on disk.
+    fn guard_programmatic_config_save(&self, path: &Path) -> Result<(), String> {
+        let label = file_label(path);
+        if self.failed_config_files.contains(path) {
+            return Err(format!(
+                "配置文件 {label} 存在解析错误，已阻止自动覆写，请先修复或手动重置"
+            ));
+        }
+        if path.is_file()
+            && let Ok(raw) = fs::read_to_string(path)
+            && toml::from_str::<toml::Table>(&raw).is_err()
+        {
+            return Err(format!(
+                "配置文件 {label} 存在 TOML 语法错误，已阻止自动覆写，请先修复或手动重置"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sets the bottom status-bar message and records its timestamp for 4-second auto-clear.
+    pub fn set_status_message(&mut self, msg: impl Into<String>) {
+        let s = msg.into();
+        self.status_message = Some(s.clone());
+        self.last_observed_status_message = Some(s);
+        self.status_message_set_at = Some(Instant::now());
+        self.backend.schedule_wake_after(STATUS_MESSAGE_AUTO_CLEAR);
+    }
+
+    /// Synchronizes `status_message_set_at` (including direct writes from view code) and clears
+    /// stale transient status messages after 4 seconds.
+    fn tick_status_message_timeout(&mut self) {
+        if self.status_message != self.last_observed_status_message {
+            self.last_observed_status_message = self.status_message.clone();
+            if self.status_message.is_some() {
+                self.status_message_set_at = Some(Instant::now());
+                self.backend.schedule_wake_after(STATUS_MESSAGE_AUTO_CLEAR);
+            } else {
+                self.status_message_set_at = None;
+            }
+            return;
+        }
+        if self.status_message.is_some()
+            && let Some(set_at) = self.status_message_set_at
+            && set_at.elapsed() >= STATUS_MESSAGE_AUTO_CLEAR
+        {
+            self.status_message = None;
+            self.last_observed_status_message = None;
+            self.status_message_set_at = None;
+        }
     }
 
     /// Returns the active runtime configuration loaded from `~/.floatsuite/config/*.toml`.
@@ -2755,7 +2967,10 @@ impl FloatSuiteApp {
         let tree = ws
             .scan_tree()
             .map_err(|err| format!("扫描文件树失败: {err}"))?;
-        let (_, plugin_db_warning) = self.backend.open_workspace_store(&ws)?;
+        let next_workspace_gen = self.workspace_gen.saturating_add(1);
+        let (_, plugin_db_warning) = self
+            .backend
+            .open_workspace_store_with_gen(&ws, next_workspace_gen)?;
         let fs_tree = ws
             .scan_floatsuite_tree()
             .map_err(|err| format!("扫描 .floatsuite 目录失败: {err}"))?;
@@ -2792,7 +3007,13 @@ impl FloatSuiteApp {
         self.proxy.clear_editor();
         self.proxy.last_error = None;
         self.proxy.stream_proxy_template = stream_proxy_template;
-        self.workspace_gen = self.workspace_gen.saturating_add(1);
+        self.workspace_gen = next_workspace_gen;
+        self.ai_sessions_load_seq = 0;
+        self.pending_replace_clean_tabs.clear();
+        self.last_live_history_requery_at = None;
+        self.pending_live_history_requery = false;
+        self.last_live_plugin_refresh_at = None;
+        self.pending_live_plugin_refresh = false;
         self.ai_request_seq = self.ai_request_seq.max(self.ai.request_id).saturating_add(1);
         self.ai_session_gen_seq = self.ai_session_gen_seq.saturating_add(1);
         self.ai = AiState {
@@ -3028,6 +3249,15 @@ impl FloatSuiteApp {
         }
         self.refresh_stream_proxy_template();
         self.refresh_sidebar_pins_meta();
+    }
+
+    /// Dispatches a non-blocking background tree scan (`BackendEvent::FileTreeScanned`) so
+    /// filesystem watcher events and async `.chat` saves never stall the UI thread.
+    pub fn refresh_file_tree_async(&self) {
+        let global_root = self.global_dir.root.clone();
+        let workspace_root = self.workspace.as_ref().map(|ws| ws.root.clone());
+        self.backend
+            .scan_file_trees_async(global_root, workspace_root);
     }
 
     /// Returns `true` if `path` is currently pinned at the top of the sidebar tree.
@@ -3590,6 +3820,46 @@ impl FloatSuiteApp {
                     .map_err(|err| format!("删除失败: {err}"))?;
             }
             self.close_tabs_under(target);
+            // Keep right-sidebar / shared `self.ai` in sync if the deleted path covers the
+            // active `.chat` session (prevents resurrecting the deleted file on next send).
+            if self
+                .ai
+                .active_chat_path
+                .as_deref()
+                .is_some_and(|p| p == target || p.starts_with(target))
+            {
+                self.backend.cancel_ai_chat();
+                self.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::Deny);
+                self.ai.global_write_approved_for_session = false;
+                self.ai.active_chat_path = None;
+                self.ai.active_session_id = None;
+                self.bump_ai_session_gen();
+                self.ai.messages.clear();
+                self.ai.attached_context = None;
+                self.ai.pending_images.clear();
+                self.ai.queued_prompts.clear();
+                self.ai.last_error = None;
+                self.ai.plugin_draft = None;
+                self.ai.sending = false;
+                self.ai.thinking_started_at = None;
+                self.ai.last_usage_tokens = None;
+                self.ai.last_usage_msg_count = 0;
+                self.next_ai_request_id();
+            }
+            let removed_sids: Vec<i64> = self
+                .ai
+                .session_paths
+                .iter()
+                .filter(|(_, p)| p.as_path() == target || p.starts_with(target))
+                .map(|(&sid, _)| sid)
+                .collect();
+            for sid in removed_sids {
+                self.ai.session_paths.remove(&sid);
+                self.ai.sessions.retain(|s| s.id != sid);
+            }
+            self.ai
+                .chat_files
+                .retain(|cf| cf.path.as_path() != target && !cf.path.starts_with(target));
             if let Some(clip) = &mut self.file_clipboard {
                 clip.paths
                     .retain(|p| p != target && !p.starts_with(target));
@@ -3805,6 +4075,45 @@ impl FloatSuiteApp {
                 if let Some(name) = next.file_name().map(|n| n.to_string_lossy().into_owned()) {
                     updated_titles.insert(TabKind::Database(id), name);
                 }
+            }
+        }
+        for (&id, slot) in &mut self.ai_chat_tabs {
+            if let Some(old_p) = slot.as_deref()
+                && let Some(next) = remap(old_p)
+            {
+                *slot = Some(next.clone());
+                updated_titles.insert(TabKind::AiChat(id), title_from_chat_path(&next));
+            }
+        }
+        if let Some(active_chat) = self.ai.active_chat_path.as_deref()
+            && let Some(next) = remap(active_chat)
+        {
+            self.ai.active_session_id = Some(chat_path_session_id(&next));
+            self.ai.active_chat_path = Some(next);
+        }
+        let mut next_session_paths = HashMap::with_capacity(self.ai.session_paths.len());
+        let mut remapped_sids: HashMap<i64, (i64, String)> = HashMap::new();
+        for (old_sid, old_p) in self.ai.session_paths.drain() {
+            if let Some(next) = remap(&old_p) {
+                let new_sid = chat_path_session_id(&next);
+                let new_title = title_from_chat_path(&next);
+                remapped_sids.insert(old_sid, (new_sid, new_title));
+                next_session_paths.insert(new_sid, next);
+            } else {
+                next_session_paths.insert(old_sid, old_p);
+            }
+        }
+        self.ai.session_paths = next_session_paths;
+        for cf in &mut self.ai.chat_files {
+            if let Some(next) = remap(&cf.path) {
+                cf.title = title_from_chat_path(&next);
+                cf.path = next;
+            }
+        }
+        for sess in &mut self.ai.sessions {
+            if let Some((new_sid, new_title)) = remapped_sids.get(&sess.id) {
+                sess.id = *new_sid;
+                sess.title = new_title.clone();
             }
         }
         for tab in &mut self.tabs {
@@ -4047,10 +4356,13 @@ impl FloatSuiteApp {
     }
 
     /// Reads the live system prompt from `~/.floatsuite/AGENTS.md` (plus optional project
-    /// `.floatsuite/AGENTS.md` supplement) and caches its estimated token count.
+    /// `.floatsuite/AGENTS.md` supplement ONLY when the workspace is trusted) and caches its
+    /// estimated token count.
     pub fn active_ai_system_prompt(&mut self) -> String {
         let mut prompt = self.global_dir.read_agents_md();
-        if let Some(ws) = &self.workspace {
+        if self.workspace_trusted
+            && let Some(ws) = &self.workspace
+        {
             let ws_agents = ws.floatsuite_dir().join("AGENTS.md");
             if let Ok(extra) = fs::read_to_string(&ws_agents)
                 && !extra.trim().is_empty()
@@ -4216,7 +4528,8 @@ impl FloatSuiteApp {
         self.ai.last_usage_tokens = None;
         self.ai.last_usage_msg_count = 0;
         self.next_ai_request_id();
-        self.backend.load_ai_session_messages(sid, path);
+        self.backend
+            .load_ai_session_messages(self.ai.session_gen, sid, path);
     }
 
     /// Opens or focuses a read-only SQLite preview tab for `path` (e.g. `.floatsuite/data.db`
@@ -4327,8 +4640,20 @@ impl FloatSuiteApp {
         let is_config_toml = self.is_config_toml_path(&path);
         let builtin_section = self.settings_section_for_path(&path);
         let title = file_label(&path);
-        let (content, error, load_failed) = match fs::read_to_string(&path) {
-            Ok(text) => (text, None, false),
+        let (content, error, load_failed) = match fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_OPEN_FILE_TAB_BYTES => (
+                String::new(),
+                Some(format!(
+                    "文件过大（{:.1} MiB，超过 {} MiB 编辑器直接读取上限），已阻止加载",
+                    meta.len() as f64 / (1024.0 * 1024.0),
+                    MAX_OPEN_FILE_TAB_BYTES / (1024 * 1024)
+                )),
+                true,
+            ),
+            Ok(_) => match fs::read_to_string(&path) {
+                Ok(text) => (text, None, false),
+                Err(err) => (String::new(), Some(format!("读取文件失败: {err}")), true),
+            },
             Err(err) => (String::new(), Some(format!("读取文件失败: {err}")), true),
         };
         let id = self.alloc_tab_id();
@@ -4679,11 +5004,17 @@ impl FloatSuiteApp {
             if keep_dirty {
                 continue;
             }
-            if let Ok(raw) = fs::read_to_string(path) {
-                let mut doc = FileTabState::new(path.clone(), raw, None, false);
-                doc.is_config_toml = true;
-                self.config_docs.insert(path.clone(), doc);
-            }
+            let mut doc = match fs::read_to_string(path) {
+                Ok(raw) => FileTabState::new(path.clone(), raw, None, false),
+                Err(err) => FileTabState::new(
+                    path.clone(),
+                    String::new(),
+                    Some(format!("无法读取配置文件: {err}")),
+                    true,
+                ),
+            };
+            doc.is_config_toml = true;
+            self.config_docs.insert(path.clone(), doc);
         }
 
         let sel_valid = self
@@ -4726,6 +5057,7 @@ impl FloatSuiteApp {
             .map_err(|err| format!("TOML 语法错误，未保存: {err}"))?;
 
         fs::write(path, &content).map_err(|err| format!("保存配置失败: {err}"))?;
+        self.failed_config_files.remove(path);
 
         if let Some(fid) = open_file_id {
             if let Some(f) = self.files.get_mut(&fid) {
@@ -4761,6 +5093,7 @@ impl FloatSuiteApp {
         for (&fid, file) in &mut self.files {
             if file.path == path {
                 file.content = file.saved_content.clone();
+                file.bump_content_rev();
                 file.dirty = false;
                 file.clamp_offsets();
                 clean_tab_ids.push(fid);
@@ -4777,6 +5110,7 @@ impl FloatSuiteApp {
         }
         if let Some(doc) = self.config_docs.get_mut(path) {
             doc.content = doc.saved_content.clone();
+            doc.bump_content_rev();
             doc.dirty = false;
             doc.clamp_offsets();
         }
@@ -4869,6 +5203,7 @@ impl FloatSuiteApp {
         self.global_dir
             .load_config()
             .map_err(|err| format!("配置文件解析失败: {err}"))?;
+        self.failed_config_files.clear();
         self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
         self.refresh_config_meta();
         self.apply_effective_config_diff(prev)
@@ -4978,6 +5313,7 @@ impl FloatSuiteApp {
             ),
         };
 
+        self.failed_config_files.remove(&path);
         self.reload_global_config()?;
 
         if section == SettingsSection::Ai {
@@ -4998,6 +5334,7 @@ impl FloatSuiteApp {
                 if file.path == path {
                     file.content = fresh.clone();
                     file.saved_content = fresh.clone();
+                    file.bump_content_rev();
                     file.dirty = false;
                     file.error = None;
                     file.load_failed = false;
@@ -5019,6 +5356,7 @@ impl FloatSuiteApp {
             if let Some(doc) = self.config_docs.get_mut(&path) {
                 doc.content = fresh.clone();
                 doc.saved_content = fresh;
+                doc.bump_content_rev();
                 doc.dirty = false;
                 doc.error = None;
                 doc.load_failed = false;
@@ -5116,6 +5454,7 @@ impl FloatSuiteApp {
                     if disk != file.content || file.load_failed || file.error.is_some() {
                         file.content = disk.clone();
                         file.saved_content = disk;
+                        file.bump_content_rev();
                         file.error = None;
                         file.load_failed = false;
                         file.undo_stack.clear();
@@ -5161,21 +5500,20 @@ impl FloatSuiteApp {
             }
         }
 
-        if global_plugins_changed
-            && let Ok(g_tree) = self.global_dir.scan_tree()
-        {
-            self.global_tree = g_tree;
+        if global_plugins_changed {
+            self.refresh_file_tree_async();
         }
         if plugins_changed {
             self.reload_plugins_with_workspace_config();
         }
 
-        self.refresh_file_tree();
+        self.refresh_file_tree_async();
     }
 
     /// Applies external changes inside global `~/.floatsuite` in real time: refreshes clean open
-    /// File tabs under `~/.floatsuite`, hot-reloads global config and plugins, and rescans the
-    /// virtual global tree. Dirty buffers are preserved.
+    /// File tabs under `~/.floatsuite` (including workspace symlinks targeting global plugins),
+    /// hot-reloads global config and plugins, and refreshes the virtual global tree asynchronously.
+    /// Dirty buffers are preserved.
     pub fn sync_global_files_changed(&mut self, changed_paths: &[PathBuf]) {
         if changed_paths.is_empty() {
             return;
@@ -5187,8 +5525,16 @@ impl FloatSuiteApp {
             .iter()
             .any(|p| p.starts_with(self.global_dir.plugins_dir()));
 
+        let changed_canon: Vec<PathBuf> = changed_paths
+            .iter()
+            .filter_map(|p| fs::canonicalize(p).ok())
+            .collect();
         for file in self.files.values_mut() {
-            if !changed_paths.iter().any(|p| p == &file.path) || file.dirty {
+            let file_matched = changed_paths.iter().any(|p| p == &file.path)
+                || fs::canonicalize(&file.path)
+                    .ok()
+                    .is_some_and(|fp| changed_canon.iter().any(|cp| cp == &fp));
+            if !file_matched || file.dirty {
                 continue;
             }
             match fs::read_to_string(&file.path) {
@@ -5196,6 +5542,7 @@ impl FloatSuiteApp {
                     if disk != file.content || file.load_failed || file.error.is_some() {
                         file.content = disk.clone();
                         file.saved_content = disk;
+                        file.bump_content_rev();
                         file.error = None;
                         file.load_failed = false;
                         file.undo_stack.clear();
@@ -5234,14 +5581,17 @@ impl FloatSuiteApp {
             }
         }
 
-        if let Ok(g_tree) = self.global_dir.scan_tree() {
-            self.global_tree = g_tree;
-        }
+        self.refresh_file_tree_async();
     }
 
     /// Toggles a plugin's enabled state, persists `disabled` to `~/.floatsuite/config/plugins.toml`,
     /// and updates the live proxy registry immediately.
     pub fn toggle_plugin_enabled(&mut self, plugin_id: &str) {
+        let plugins_cfg = self.global_dir.plugins_config_path();
+        if let Err(err) = self.guard_programmatic_config_save(&plugins_cfg) {
+            self.status_message = Some(err);
+            return;
+        }
         if let Some(pos) = self
             .global_dir
             .config
@@ -5256,14 +5606,19 @@ impl FloatSuiteApp {
                 .disabled_plugins
                 .push(plugin_id.to_owned());
         }
-        let _ = self.global_dir.save_plugins_config();
-        self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
+        if let Err(err) = self.global_dir.save_plugins_config() {
+            self.status_message = Some(format!("保存 plugins.toml 失败: {err}"));
+        } else {
+            self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
+        }
         let disabled = self.global_dir.config.disabled_plugins.clone();
         self.plugins.list = self.backend.set_disabled_plugins(&disabled);
     }
 
     /// Persists the mutated `ai_*` fields into `~/.floatsuite/config/ai.toml`.
     pub(crate) fn persist_ai_config(&mut self) -> Result<(), String> {
+        let ai_cfg = self.global_dir.ai_config_path();
+        self.guard_programmatic_config_save(&ai_cfg)?;
         self.global_dir
             .save_ai_config()
             .map_err(|err| format!("保存 ai.toml 失败: {err}"))?;
@@ -6095,6 +6450,7 @@ impl FloatSuiteApp {
             plugin_manager: Some(Arc::clone(self.backend.plugin_manager())),
             plugin_render_errors,
             global_write_approver: None,
+            allow_workspace_writes: self.workspace_trusted,
         })
     }
 
@@ -8387,13 +8743,17 @@ impl FloatSuiteApp {
                 }
             }
             Some(TabKind::AiChat(id)) => {
-                if let Some(Some(chat_path)) = self.ai_chat_tabs.get(&id).cloned() {
-                    self.tree_selected = Some(chat_path.clone());
-                    if self.ai.active_chat_path.as_deref() != Some(chat_path.as_path())
-                        && !self.ai.sending
-                    {
-                        self.select_ai_chat_file(chat_path);
+                match self.ai_chat_tabs.get(&id).cloned() {
+                    Some(Some(chat_path)) => {
+                        self.tree_selected = Some(chat_path.clone());
+                        if self.ai.active_chat_path.as_deref() != Some(chat_path.as_path()) {
+                            self.select_ai_chat_file(chat_path);
+                        }
                     }
+                    Some(None) if self.ai.active_chat_path.is_some() || self.ai.sending => {
+                        self.new_ai_session();
+                    }
+                    Some(None) | None => {}
                 }
             }
             _ => {}
@@ -8410,6 +8770,27 @@ impl FloatSuiteApp {
         };
         match kind {
             TabKind::File(id) => {
+                let config_toml_path = self
+                    .files
+                    .get(&id)
+                    .filter(|f| f.is_config_toml || self.is_config_toml_path(&f.path))
+                    .map(|f| f.path.clone());
+                if let Some(cfg_path) = config_toml_path {
+                    let label = file_label(&cfg_path);
+                    match self.save_config_doc_path(&cfg_path) {
+                        Ok(()) => {
+                            self.set_tab_dirty(active_id, false);
+                            self.status_message = Some(format!("已保存并热重载配置 {label}"));
+                        }
+                        Err(err) => {
+                            if let Some(file) = self.files.get_mut(&id) {
+                                file.error = Some(err.clone());
+                            }
+                            self.status_message = Some(err);
+                        }
+                    }
+                    return;
+                }
                 let mut saved_label = None;
                 let mut saved_path: Option<PathBuf> = None;
                 let mut blocked_msg = None;
@@ -8436,6 +8817,7 @@ impl FloatSuiteApp {
                                 });
                                 file.redo_stack.clear();
                                 file.content = updated;
+                                file.bump_content_rev();
                                 file.clamp_offsets();
                             }
                         }
@@ -8468,19 +8850,6 @@ impl FloatSuiteApp {
                     if in_plugins {
                         self.reload_plugins();
                         self.status_message = Some(format!("已保存并热重载插件 {label}"));
-                    } else if saved_path
-                        .as_deref()
-                        .is_some_and(|p| self.is_config_toml_path(p))
-                    {
-                        match self.reload_global_config() {
-                            Ok(()) => {
-                                self.status_message =
-                                    Some(format!("已保存并热重载配置 {label}"));
-                            }
-                            Err(err) => {
-                                self.status_message = Some(format!("已保存 {label}，但{err}"));
-                            }
-                        }
                     } else {
                         self.status_message = Some(format!("已保存 {label}"));
                     }
@@ -8577,13 +8946,13 @@ impl FloatSuiteApp {
             self.rename_tab_id = None;
             self.rename_tab_input.clear();
         }
-        let mut closed_config_toml = false;
+        let mut closed_config_path: Option<PathBuf> = None;
         match removed.kind {
             TabKind::File(id) => {
                 if let Some(removed_file) = self.files.remove(&id)
                     && (removed_file.is_config_toml || self.is_config_toml_path(&removed_file.path))
                 {
-                    closed_config_toml = true;
+                    closed_config_path = Some(removed_file.path);
                 }
             }
             TabKind::Plugin(id) => {
@@ -8604,15 +8973,34 @@ impl FloatSuiteApp {
             }
             TabKind::History | TabKind::Proxy | TabKind::Plugins | TabKind::Settings => {}
         }
-        if closed_config_toml {
+        if let Some(cfg_path) = closed_config_path {
+            // Reload the closed config doc immediately into `self.config_docs` so Settings
+            // never needs synchronous `fs::read_to_string` inside `App::ui`.
+            self.config_docs.remove(&cfg_path);
+            let mut doc = match fs::read_to_string(&cfg_path) {
+                Ok(raw) => FileTabState::new(cfg_path.clone(), raw, None, false),
+                Err(err) => FileTabState::new(
+                    cfg_path.clone(),
+                    String::new(),
+                    Some(format!("无法读取配置文件: {err}")),
+                    true,
+                ),
+            };
+            doc.is_config_toml = true;
+            self.config_docs.insert(cfg_path, doc);
             self.refresh_config_meta();
         }
         if self.active_tab_id == Some(tab_id) {
-            self.active_tab_id = self
+            let next_active = self
                 .tabs
                 .get(pos)
                 .or_else(|| pos.checked_sub(1).and_then(|i| self.tabs.get(i)))
                 .map(|t| t.id);
+            if let Some(next_id) = next_active {
+                self.activate_tab(next_id);
+            } else {
+                self.active_tab_id = None;
+            }
         }
     }
 
@@ -8831,11 +9219,13 @@ impl FloatSuiteApp {
     /// the running proxy without restarting the listener.
     pub fn sync_and_persist_proxy_rules(&mut self) {
         self.global_dir.config.proxy_rules = self.proxy.rules.clone();
-        if let Err(err) = self.global_dir.save_proxy_config() {
+        let proxy_cfg_path = self.global_dir.proxy_config_path();
+        if let Err(err) = self.guard_programmatic_config_save(&proxy_cfg_path) {
+            self.status_message = Some(err);
+        } else if let Err(err) = self.global_dir.save_proxy_config() {
             self.status_message = Some(format!("保存代理规则失败: {err}"));
         } else {
             self.global_config_fingerprint = self.global_dir.config_mtime_fingerprint();
-            let proxy_cfg_path = self.global_dir.proxy_config_path();
             self.sync_open_config_file_tab(&proxy_cfg_path);
         }
         self.backend.update_proxy_rules(self.proxy.rules.clone());
@@ -9524,10 +9914,8 @@ impl FloatSuiteApp {
             self.history.evict_preview_cache(id);
             self.history.selected_ids.remove(&id);
         }
-        let before = self.history.rows.len();
         self.history.rows.retain(|r| !id_set.contains(&r.id));
-        let removed = before.saturating_sub(self.history.rows.len());
-        self.history.total_count = self.history.total_count.saturating_sub(removed.max(1));
+        self.history.total_count = self.history.total_count.saturating_sub(id_set.len());
         if self
             .history
             .selected_id
@@ -9554,6 +9942,7 @@ impl FloatSuiteApp {
         self.backend.clear_history();
         self.history.rows.clear();
         self.history.selected_id = None;
+        self.history.selected_ids.clear();
         self.history.selected_detail = None;
         self.history.total_count = 0;
         self.history.clear_preview_cache();
@@ -9721,6 +10110,11 @@ impl FloatSuiteApp {
             return;
         }
         if proxy_changed {
+            let proxy_cfg = self.global_dir.proxy_config_path();
+            if let Err(err) = self.guard_programmatic_config_save(&proxy_cfg) {
+                self.status_message = Some(err);
+                return;
+            }
             self.global_dir.config.listen_addr = trimmed.to_owned();
             self.global_dir.config.strict_upstream_tls = self.proxy.strict_upstream_tls;
             if let Err(err) = self.global_dir.save_proxy_config() {
@@ -9729,6 +10123,11 @@ impl FloatSuiteApp {
             }
         }
         if workbench_changed {
+            let wb_cfg = self.global_dir.workbench_config_path();
+            if let Err(err) = self.guard_programmatic_config_save(&wb_cfg) {
+                self.status_message = Some(err);
+                return;
+            }
             self.global_dir.config.keymap_preset = preset_key.to_owned();
             if let Err(err) = self.global_dir.save_workbench_config() {
                 self.status_message = Some(format!("保存工作台配置失败: {err}"));
@@ -10130,10 +10529,20 @@ impl FloatSuiteApp {
         self.global_search.cancel_flag = Some(cancel);
     }
 
-    /// Jumps from a History global search hit straight to `history.flow`, selects the row,
-    /// and seeds the Request/Response Find bar so the matched span highlights immediately.
+    /// Jumps from a History global search hit straight to `history.flow`, selects the row
+    /// (clearing conflicting active History filters if the row is hidden), and seeds the
+    /// Request/Response Find bar so the matched span highlights immediately.
     pub fn jump_to_history_search_hit(&mut self, hit: &HistorySearchHit) {
         self.open_history_tab();
+        if self.history.filter != HistoryFilter::default()
+            && self.history.row_index_for_id(hit.id).is_none()
+        {
+            self.history.filter = HistoryFilter::default();
+            self.history.method_filter = "ALL".to_owned();
+            self.history.status_filter = "ALL".to_owned();
+            self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
+            self.status_message = Some("已清除冲突的 History 过滤条件以定位匹配记录".to_owned());
+        }
         self.select_history_row(hit.id);
         let q = self.global_search.query.clone();
         if !q.is_empty() {
@@ -10172,7 +10581,8 @@ impl FloatSuiteApp {
     }
 
     /// Jumps from a `data.db` global search hit straight to the SQLite viewer tab, selects
-    /// the matched table, and filters it by the search query.
+    /// the matched table, and filters it by the search query (using the matched literal snippet
+    /// when regex mode is active because SQLite table filtering uses literal `LIKE`).
     pub fn jump_to_sqlite_search_hit(&mut self, hit: &SqliteSearchHit) {
         self.open_database_tab(hit.db_path.clone());
         let Some(TabKind::Database(db_id)) = self
@@ -10182,9 +10592,21 @@ impl FloatSuiteApp {
         else {
             return;
         };
+        let literal_seed = if self.global_search.regex {
+            let s = snap_char_boundary(&hit.preview, hit.highlight.start);
+            let e = snap_char_boundary(&hit.preview, hit.highlight.end);
+            if e > s {
+                hit.preview[s..e].to_owned()
+            } else {
+                let fallback: String = hit.preview.trim().chars().take(64).collect();
+                fallback
+            }
+        } else {
+            self.global_search.query.clone()
+        };
         if let Some(db) = self.databases.get_mut(&db_id) {
             db.selected_table = Some(hit.table.clone());
-            db.search_input = self.global_search.query.clone();
+            db.search_input = literal_seed;
             db.page_offset = 0;
             db.selected_row = None;
         }
@@ -10217,9 +10639,74 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Executes Global Replace across all currently matched files: updates open file tabs in-memory
-    /// (with atomic undo snapshots pushed!) and dispatches non-open files to the background pool
-    /// for atomic disk replacement.
+    /// Returns whether `path` is eligible for Global Replace (blocks global `~/.floatsuite/*`,
+    /// workspace protected paths, `.git`, `.floatsuite/{config,chat,AGENTS.md,stream.proxy,ca,*.db,history.flow*}`,
+    /// symlinks, and symlink-escaping ancestors).
+    fn is_global_replace_allowed_path(&self, path: &Path) -> bool {
+        let Some(ws) = &self.workspace else {
+            return false;
+        };
+        if self.is_global_path(path) || is_path_symlink(path) || ws.is_protected_path(path) {
+            return false;
+        }
+        let Ok(canon_ws) = fs::canonicalize(&ws.root) else {
+            return false;
+        };
+        let canon_global = fs::canonicalize(self.global_dir.root()).ok();
+        let rel = match path.strip_prefix(&ws.root) {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+        // Reject any symlink along the path from workspace root down to `path`.
+        let mut walk = ws.root.clone();
+        for comp in rel.components() {
+            walk.push(comp);
+            if is_path_symlink(&walk) {
+                return false;
+            }
+        }
+        if let Ok(canon_target) = fs::canonicalize(path) {
+            if !canon_target.starts_with(&canon_ws) {
+                return false;
+            }
+            if canon_global
+                .as_deref()
+                .is_some_and(|g| canon_target.starts_with(g))
+            {
+                return false;
+            }
+        }
+        let mut comps = rel.components();
+        if let Some(std::path::Component::Normal(first)) = comps.next() {
+            let f = first.to_string_lossy().to_ascii_lowercase();
+            if f == ".git" {
+                return false;
+            }
+            if f == ".floatsuite" {
+                let Some(std::path::Component::Normal(second)) = comps.next() else {
+                    return false;
+                };
+                let s = second.to_string_lossy().to_ascii_lowercase();
+                if s.starts_with("history.flow")
+                    || s.starts_with("history.db")
+                    || s.starts_with("data.db")
+                    || s == "agents.md"
+                    || s == "stream.proxy"
+                    || s == "config"
+                    || s == "chat"
+                    || s == "ca"
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Executes Global Replace across all currently matched workspace files: skips global,
+    /// protected, and symlink files; updates open File and Repeater tabs in-memory (preserving
+    /// dirty state until per-file disk write confirms success); and dispatches non-open files to
+    /// the background pool for atomic disk replacement.
     pub fn execute_global_replace(&mut self) {
         if self.global_search.query.is_empty() || self.global_search.results.is_empty() {
             return;
@@ -10241,12 +10728,23 @@ impl FloatSuiteApp {
             }
         };
         let replacement = self.global_search.replace.clone();
-        let matched_paths: Vec<PathBuf> = self
-            .global_search
-            .results
-            .iter()
-            .map(|r| r.path.clone())
-            .collect();
+        let mut matched_paths: Vec<PathBuf> = Vec::new();
+        let mut skipped_protected = 0usize;
+        for r in &self.global_search.results {
+            if self.is_global_replace_allowed_path(&r.path) {
+                matched_paths.push(r.path.clone());
+            } else {
+                skipped_protected += 1;
+            }
+        }
+        if matched_paths.is_empty() {
+            if skipped_protected > 0 {
+                self.status_message = Some(format!(
+                    "已跳过 {skipped_protected} 个全局/受保护/符号链接文件，无可执行替换的目标"
+                ));
+            }
+            return;
+        }
 
         let mut open_paths_handled: HashSet<PathBuf> = HashSet::new();
         let mut open_files_changed = 0usize;
@@ -10274,21 +10772,58 @@ impl FloatSuiteApp {
             file.redo_stack.clear();
             let was_dirty = file.dirty;
             file.content = updated;
+            file.bump_content_rev();
             file.clamp_offsets();
             file.find.cache_valid = false;
             open_files_changed += 1;
             open_replacements += count;
-            if was_dirty {
-                file.dirty = file.content != file.saved_content;
-                dirty_tabs_to_mark.push((tab_id, file.dirty));
-            } else {
-                // Keep clean open tabs synced with disk as well while preserving Undo!
+            file.dirty = file.content != file.saved_content;
+            dirty_tabs_to_mark.push((tab_id, file.dirty));
+            if !was_dirty {
+                // Dispatch disk write, keeping the tab dirty until `WorkspaceReplaceDone`
+                // confirms per-file success (prevents silent data loss on write failure).
                 clean_open_to_disk.push(file.path.clone());
-                file.saved_content = file.content.clone();
-                file.dirty = false;
-                dirty_tabs_to_mark.push((tab_id, false));
+                self.pending_replace_clean_tabs
+                    .push((tab_id, file.path.clone(), file.content_rev));
             }
         }
+
+        // Also handle open Repeater `.http` tabs in-memory so disk replacement never races or
+        // clobbers open/dirty Repeater edits.
+        for (&tab_id, rep) in &mut self.repeaters {
+            let Some(path) = rep.path.clone() else {
+                continue;
+            };
+            if !matched_paths.contains(&path) || rep.parse_failed {
+                continue;
+            }
+            open_paths_handled.insert(path);
+            let count = if rep.is_inline_editable() {
+                let (updated, n) = matcher.replace_all(&rep.raw_editor, &replacement);
+                if n > 0 {
+                    rep.raw_editor = updated;
+                    let (h, b) = split_head_and_body_str(&rep.raw_editor);
+                    rep.head_text = h;
+                    rep.body = RequestBody::Utf8(b);
+                }
+                n
+            } else {
+                let (updated, n) = matcher.replace_all(&rep.head_text, &replacement);
+                if n > 0 {
+                    rep.head_text = updated;
+                    rep.raw_editor = rep.head_text.clone();
+                }
+                n
+            };
+            if count > 0 {
+                rep.req_canvas.find.cache_valid = false;
+                rep.dirty = rep.compute_dirty();
+                dirty_tabs_to_mark.push((tab_id, rep.dirty));
+                open_files_changed += 1;
+                open_replacements += count;
+            }
+        }
+
         for (tab_id, dirty) in dirty_tabs_to_mark {
             self.set_tab_dirty(tab_id, dirty);
         }
@@ -10299,10 +10834,21 @@ impl FloatSuiteApp {
             .collect();
         disk_paths.extend(clean_open_to_disk);
 
-        if open_replacements > 0 {
-            self.status_message = Some(format!(
-                "已在 {open_files_changed} 个已打开标签页中替换 {open_replacements} 处"
-            ));
+        if open_replacements > 0 || skipped_protected > 0 {
+            let skip_note = if skipped_protected > 0 {
+                format!("（已跳过 {skipped_protected} 个受保护/全局/软链文件）")
+            } else {
+                String::new()
+            };
+            if open_replacements > 0 {
+                self.status_message = Some(format!(
+                    "已在 {open_files_changed} 个已打开标签页中替换 {open_replacements} 处{skip_note}"
+                ));
+            } else if disk_paths.is_empty() {
+                self.status_message = Some(format!(
+                    "已跳过 {skipped_protected} 个受保护/全局/软链文件"
+                ));
+            }
         }
 
         if disk_paths.is_empty() {
@@ -10920,20 +11466,116 @@ impl FloatSuiteApp {
         }
     }
 
+    fn flush_pending_history_added(
+        &mut self,
+        pending: &mut Vec<HistorySummary>,
+        needs_filtered_requery: &mut bool,
+        needs_plugin_refresh: &mut bool,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let batch_len = pending.len();
+        self.history.total_count = self.history.total_count.saturating_add(batch_len);
+        if self.history.filter == HistoryFilter::default() {
+            let mut batch = std::mem::take(pending);
+            batch.reverse();
+            if batch.len() > MAX_LIVE_HISTORY_ROWS {
+                batch.truncate(MAX_LIVE_HISTORY_ROWS);
+            }
+            let keep_existing = MAX_LIVE_HISTORY_ROWS.saturating_sub(batch.len());
+            if self.history.rows.len() > keep_existing {
+                self.history.rows.truncate(keep_existing);
+            }
+            let old = std::mem::take(&mut self.history.rows);
+            batch.reserve(old.len());
+            batch.extend(old);
+            self.history.rows = batch;
+        } else {
+            pending.clear();
+            *needs_filtered_requery = true;
+        }
+        if !self.plugins.list.is_empty() {
+            *needs_plugin_refresh = true;
+        }
+    }
+
     fn process_backend_events(&mut self) {
+        self.tick_status_message_timeout();
+
+        // Flush any previously throttled live History requery / plugin stats refresh once the
+        // throttle window has elapsed.
+        if self.pending_live_history_requery
+            && self
+                .last_live_history_requery_at
+                .is_none_or(|t| t.elapsed() >= LIVE_HISTORY_THROTTLE)
+        {
+            self.pending_live_history_requery = false;
+            self.last_live_history_requery_at = Some(Instant::now());
+            if self.history.filter != HistoryFilter::default() {
+                self.active_history_req_id =
+                    self.backend.query_history(self.history.filter.clone());
+            }
+        }
+        if self.pending_live_plugin_refresh
+            && self
+                .last_live_plugin_refresh_at
+                .is_none_or(|t| t.elapsed() >= LIVE_HISTORY_THROTTLE)
+        {
+            self.pending_live_plugin_refresh = false;
+            self.last_live_plugin_refresh_at = Some(Instant::now());
+            if !self.plugins.list.is_empty() {
+                self.plugins.list = self.backend.plugin_manager().list_plugins();
+                self.refresh_selected_plugin_logs();
+            }
+        }
+
         let events = self.backend.drain_events();
+        let mut pending_history_added: Vec<HistorySummary> = Vec::new();
+        let mut needs_filtered_requery = false;
+        let mut needs_plugin_refresh = false;
+
         for ev in events {
+            if let BackendEvent::Proxy(ProxyEvent::HistoryAdded(summary)) = ev {
+                pending_history_added.push(summary);
+                continue;
+            }
+            if !pending_history_added.is_empty() {
+                self.flush_pending_history_added(
+                    &mut pending_history_added,
+                    &mut needs_filtered_requery,
+                    &mut needs_plugin_refresh,
+                );
+            }
             match ev {
                 BackendEvent::Proxy(proxy_ev) => self.apply_proxy_event(proxy_ev),
-                BackendEvent::HistorySummaries { request_id, rows } => {
-                    if request_id == self.active_history_req_id {
+                BackendEvent::HistorySummaries {
+                    workspace_gen,
+                    request_id,
+                    rows,
+                } => {
+                    if workspace_gen == self.workspace_gen
+                        && request_id == self.active_history_req_id
+                    {
                         self.history.rows = rows;
                     }
                 }
-                BackendEvent::HistoryCount(count) => {
-                    self.history.total_count = count;
+                BackendEvent::HistoryCount {
+                    workspace_gen,
+                    count,
+                } => {
+                    if workspace_gen == self.workspace_gen {
+                        self.history.total_count = count;
+                    }
                 }
-                BackendEvent::HistoryDetailLoaded { id, detail } => {
+                BackendEvent::HistoryDetailLoaded {
+                    workspace_gen,
+                    id,
+                    detail,
+                } => {
+                    if workspace_gen != self.workspace_gen {
+                        continue;
+                    }
                     if self.history.selected_id == Some(id) {
                         self.history.selected_url_display = detail
                             .as_ref()
@@ -10971,7 +11613,10 @@ impl FloatSuiteApp {
                         }
                     }
                 }
-                BackendEvent::HistoryCleared => {
+                BackendEvent::HistoryCleared { workspace_gen } => {
+                    if workspace_gen != self.workspace_gen {
+                        continue;
+                    }
                     self.history.rows.clear();
                     self.history.selected_id = None;
                     self.history.selected_ids.clear();
@@ -10980,8 +11625,13 @@ impl FloatSuiteApp {
                     self.history.clear_preview_cache();
                     self.sync_history_inspector();
                 }
-                BackendEvent::HistoryError(err) => {
-                    self.history.last_error = Some(err);
+                BackendEvent::HistoryError {
+                    workspace_gen,
+                    error,
+                } => {
+                    if workspace_gen == self.workspace_gen {
+                        self.history.last_error = Some(error);
+                    }
                 }
                 BackendEvent::RepeaterFinished {
                     tab_id,
@@ -11154,8 +11804,13 @@ impl FloatSuiteApp {
                         }
                     }
                 }
-                BackendEvent::AiWorkspaceMutated { paths } => {
-                    self.sync_workspace_files_changed(&paths);
+                BackendEvent::AiWorkspaceMutated {
+                    workspace_gen,
+                    paths,
+                } => {
+                    if workspace_gen == self.workspace_gen {
+                        self.sync_workspace_files_changed(&paths);
+                    }
                 }
                 BackendEvent::AiWriteApprovalRequested {
                     request_id,
@@ -11180,10 +11835,18 @@ impl FloatSuiteApp {
                     }
                 }
                 BackendEvent::AiSessionsLoaded {
+                    workspace_gen,
+                    load_seq,
                     sessions,
                     chat_files,
                     auto_select,
                 } => {
+                    if workspace_gen != self.workspace_gen
+                        || load_seq < self.ai_sessions_load_seq
+                    {
+                        continue;
+                    }
+                    self.ai_sessions_load_seq = load_seq;
                     self.ai.sessions = sessions;
                     self.ai.session_paths.clear();
                     for cf in &chat_files {
@@ -11202,13 +11865,21 @@ impl FloatSuiteApp {
                         self.ai.active_chat_path = Some(path);
                         self.hydrate_persisted_ai_messages(rows);
                     }
-                    self.refresh_file_tree();
+                    self.refresh_file_tree_async();
                 }
                 BackendEvent::AiSessionMessagesLoaded {
+                    workspace_gen,
+                    session_gen,
                     session_id,
                     chat_path,
                     messages,
                 } => {
+                    if workspace_gen != self.workspace_gen
+                        || session_gen != self.ai.session_gen
+                        || self.ai.sending
+                    {
+                        continue;
+                    }
                     if self.ai.active_session_id == Some(session_id)
                         || self.ai.active_chat_path.as_deref() == Some(chat_path.as_path())
                     {
@@ -11218,6 +11889,7 @@ impl FloatSuiteApp {
                     }
                 }
                 BackendEvent::AiSessionSaved {
+                    workspace_gen,
                     session_gen,
                     session_id,
                     saved_path,
@@ -11225,6 +11897,9 @@ impl FloatSuiteApp {
                     sessions,
                     chat_files,
                 } => {
+                    if workspace_gen != self.workspace_gen {
+                        continue;
+                    }
                     if let Some(files) = chat_files {
                         self.ai.session_paths.clear();
                         for cf in &files {
@@ -11234,19 +11909,17 @@ impl FloatSuiteApp {
                         }
                         self.ai.chat_files = files;
                     }
-                    if let Some(new_p) = &saved_path {
+                    // Always remap any open `AiChat` tab whose existing path matches `old_path`.
+                    if let Some(new_p) = &saved_path
+                        && let Some(op) = old_path.as_deref()
+                    {
                         let new_title = title_from_chat_path(new_p);
-                        // Keep open `TabKind::AiChat` tab path & title synchronized when a fresh
-                        // or placeholder `.chat` file is saved/renamed to its derived title.
                         for (tid, slot) in &mut self.ai_chat_tabs {
-                            let matches_old = old_path
-                                .as_deref()
-                                .is_some_and(|op| slot.as_deref() == Some(op));
-                            let matches_unsaved_active =
-                                slot.is_none() && self.active_tab_id == Some(*tid);
-                            if matches_old || matches_unsaved_active {
+                            if slot.as_deref() == Some(op) {
                                 *slot = Some(new_p.clone());
-                                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == *tid) {
+                                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == *tid)
+                                    && !tab.custom_title
+                                {
                                     tab.title = new_title.clone();
                                 }
                             }
@@ -11265,6 +11938,22 @@ impl FloatSuiteApp {
                         if let Some(p) = saved_path
                             && !self.ai.messages.is_empty()
                         {
+                            // Bind an unsaved active `AiChat` tab STRICTLY inside
+                            // `session_gen == self.ai.session_gen` so an older save never
+                            // hijacks a freshly created session tab.
+                            let new_title = title_from_chat_path(&p);
+                            if let Some(active_tid) = self.active_tab_id
+                                && let Some(slot) = self.ai_chat_tabs.get_mut(&active_tid)
+                                && slot.is_none()
+                            {
+                                *slot = Some(p.clone());
+                                if let Some(tab) =
+                                    self.tabs.iter_mut().find(|t| t.id == active_tid)
+                                    && !tab.custom_title
+                                {
+                                    tab.title = new_title;
+                                }
+                            }
                             self.ai.active_chat_path = Some(p);
                         }
                         if self.ai.save_pending {
@@ -11281,7 +11970,7 @@ impl FloatSuiteApp {
                     {
                         self.ai.sessions = list;
                     }
-                    self.refresh_file_tree();
+                    self.refresh_file_tree_async();
                 }
                 BackendEvent::AiChatUsage {
                     request_id,
@@ -11441,19 +12130,52 @@ impl FloatSuiteApp {
                         }
                     }
                 }
-                BackendEvent::WorkspaceFilesChanged { paths } => {
-                    self.sync_workspace_files_changed(&paths);
+                BackendEvent::WorkspaceFilesChanged {
+                    workspace_gen,
+                    paths,
+                } => {
+                    if workspace_gen == self.workspace_gen {
+                        self.sync_workspace_files_changed(&paths);
+                    }
                 }
                 BackendEvent::GlobalFilesChanged { paths } => {
                     self.sync_global_files_changed(&paths);
                 }
+                BackendEvent::FileTreeScanned {
+                    workspace_gen,
+                    global_tree,
+                    floatsuite_tree,
+                    file_tree,
+                    stream_proxy_template,
+                } => {
+                    if let Some(gt) = global_tree {
+                        self.global_tree = gt;
+                    }
+                    if workspace_gen == self.workspace_gen && self.workspace.is_some() {
+                        if let Some(ft) = floatsuite_tree {
+                            self.floatsuite_tree = ft;
+                        }
+                        if let Some(tree) = file_tree {
+                            self.file_tree = tree;
+                            self.rebuild_http_files_cache();
+                        }
+                        if let Some(tpl) = stream_proxy_template {
+                            self.proxy.stream_proxy_template = tpl;
+                        }
+                        self.refresh_sidebar_pins_meta();
+                    }
+                }
                 BackendEvent::PluginActionFinished {
+                    workspace_gen,
                     plugin_name,
                     action_title,
                     repeater_tab_id,
                     proxy_req_id,
                     result,
                 } => {
+                    if workspace_gen != self.workspace_gen {
+                        continue;
+                    }
                     self.plugins.list = self.backend.plugin_manager().list_plugins();
                     self.refresh_selected_plugin_logs();
                     match result {
@@ -11495,11 +12217,15 @@ impl FloatSuiteApp {
                     }
                 }
                 BackendEvent::PluginPageRendered {
+                    workspace_gen,
                     render_id,
                     plugin_id,
                     state_rev,
                     result,
                 } => {
+                    if workspace_gen != self.workspace_gen {
+                        continue;
+                    }
                     self.plugins.list = self.backend.plugin_manager().list_plugins();
                     self.refresh_selected_plugin_logs();
                     let reload_gen = self.plugins.last_reload_id;
@@ -11521,11 +12247,15 @@ impl FloatSuiteApp {
                     self.ensure_active_plugin_page_fresh();
                 }
                 BackendEvent::PluginPageEventFinished {
+                    workspace_gen,
                     render_id,
                     plugin_id,
                     state_rev,
                     result,
                 } => {
+                    if workspace_gen != self.workspace_gen {
+                        continue;
+                    }
                     self.plugins.list = self.backend.plugin_manager().list_plugins();
                     self.refresh_selected_plugin_logs();
                     let plugin_name = self
@@ -11577,15 +12307,24 @@ impl FloatSuiteApp {
                     self.ensure_active_plugin_page_fresh();
                 }
                 BackendEvent::PluginStateChanged {
+                    workspace_gen,
                     plugin_id,
                     revision,
                 } => {
+                    if workspace_gen != self.workspace_gen {
+                        continue;
+                    }
                     let entry = self.plugin_pages.entry(plugin_id).or_default();
                     entry.latest_state_rev = entry.latest_state_rev.max(revision);
                     self.ensure_active_plugin_page_fresh();
                 }
-                BackendEvent::PluginHost(ev) => {
-                    self.apply_plugin_host_event(ev);
+                BackendEvent::PluginHost {
+                    workspace_gen,
+                    event,
+                } => {
+                    if workspace_gen == self.workspace_gen {
+                        self.apply_plugin_host_event(event);
+                    }
                 }
                 BackendEvent::SqliteSchemaLoaded {
                     tab_id,
@@ -11714,10 +12453,32 @@ impl FloatSuiteApp {
                     }
                 }
                 BackendEvent::WorkspaceReplaceDone {
+                    workspace_gen,
                     files_changed,
                     replacements,
+                    succeeded_paths,
                     errors,
                 } => {
+                    if workspace_gen != self.workspace_gen {
+                        continue;
+                    }
+                    let ok_set: HashSet<PathBuf> = succeeded_paths.into_iter().collect();
+                    let pending_tabs = std::mem::take(&mut self.pending_replace_clean_tabs);
+                    let mut tabs_to_mark_clean = Vec::new();
+                    for (tab_id, path, expected_rev) in pending_tabs {
+                        if ok_set.contains(&path)
+                            && let Some(file) = self.files.get_mut(&tab_id)
+                            && file.path == path
+                            && file.content_rev == expected_rev
+                        {
+                            file.saved_content = file.content.clone();
+                            file.dirty = false;
+                            tabs_to_mark_clean.push(tab_id);
+                        }
+                    }
+                    for tab_id in tabs_to_mark_clean {
+                        self.set_tab_dirty(tab_id, false);
+                    }
                     if !errors.is_empty() {
                         self.status_message = Some(format!(
                             "全局替换完成（{files_changed} 个文件，{replacements} 处），{} 个错误: {}",
@@ -11742,6 +12503,47 @@ impl FloatSuiteApp {
                 }
             }
         }
+
+        if !pending_history_added.is_empty() {
+            self.flush_pending_history_added(
+                &mut pending_history_added,
+                &mut needs_filtered_requery,
+                &mut needs_plugin_refresh,
+            );
+        }
+
+        // Throttle filtered History requery & plugin stats refresh to at most once per batch
+        // (and at most once per 100ms under high-rate live capture).
+        if needs_filtered_requery {
+            if self
+                .last_live_history_requery_at
+                .is_none_or(|t| t.elapsed() >= LIVE_HISTORY_THROTTLE)
+            {
+                self.pending_live_history_requery = false;
+                self.last_live_history_requery_at = Some(Instant::now());
+                self.active_history_req_id =
+                    self.backend.query_history(self.history.filter.clone());
+            } else {
+                self.pending_live_history_requery = true;
+                self.backend.schedule_wake_after(LIVE_HISTORY_THROTTLE);
+            }
+        }
+        if needs_plugin_refresh {
+            if self
+                .last_live_plugin_refresh_at
+                .is_none_or(|t| t.elapsed() >= LIVE_HISTORY_THROTTLE)
+            {
+                self.pending_live_plugin_refresh = false;
+                self.last_live_plugin_refresh_at = Some(Instant::now());
+                self.plugins.list = self.backend.plugin_manager().list_plugins();
+                self.refresh_selected_plugin_logs();
+            } else {
+                self.pending_live_plugin_refresh = true;
+                self.backend.schedule_wake_after(LIVE_HISTORY_THROTTLE);
+            }
+        }
+
+        self.tick_status_message_timeout();
     }
 
     fn apply_proxy_event(&mut self, ev: ProxyEvent) {
@@ -11853,6 +12655,7 @@ impl App for FloatSuiteApp {
             self.backend.set_waker(ui.waker());
             self.waker_installed = true;
         }
+        self.tick_status_message_timeout();
         if self.keymap_needs_sync || ui.keymap().keys(Cmd::ToggleSidebar).next().is_none() {
             ui.set_keymap(build_keymap_for(self.keymap_preset));
             self.keymap_needs_sync = false;
@@ -12777,8 +13580,10 @@ mod tests {
     fn stale_history_summaries_request_id_is_ignored() {
         let mut app = FloatSuiteApp::new_headless_for_test(None);
         app.active_history_req_id = 5;
+        let ws_gen = app.workspace_gen;
         app.backend
             .inject_event_for_test(BackendEvent::HistorySummaries {
+                workspace_gen: ws_gen,
                 request_id: 4,
                 rows: vec![sample_summary(1, "stale.example")],
             });
@@ -12787,6 +13592,7 @@ mod tests {
 
         app.backend
             .inject_event_for_test(BackendEvent::HistorySummaries {
+                workspace_gen: ws_gen,
                 request_id: 5,
                 rows: vec![sample_summary(2, "fresh.example")],
             });
@@ -13478,5 +14284,179 @@ mod tests {
             new_tab: false,
         }));
         assert!(app.bottom_terminal_open);
+    }
+
+    #[test]
+    fn workspace_gen_drops_stale_events_and_chat_session_guards_prevent_desync() {
+        let ws1 = tempfile::tempdir().expect("ws1");
+        let ws2 = tempfile::tempdir().expect("ws2");
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(ws1.path().to_path_buf()));
+        let gen1 = app.workspace_gen;
+
+        app.open_workspace(ws2.path().to_path_buf()).expect("open ws2");
+        let gen2 = app.workspace_gen;
+        assert!(gen2 > gen1);
+
+        // Stale workspace_gen events from ws1 MUST be ignored in ws2.
+        app.history.total_count = 42;
+        app.backend
+            .inject_event_for_test(BackendEvent::HistoryCount {
+                workspace_gen: gen1,
+                count: 999,
+            });
+        app.backend
+            .inject_event_for_test(BackendEvent::HistoryCleared {
+                workspace_gen: gen1,
+            });
+        app.backend
+            .inject_event_for_test(BackendEvent::PluginStateChanged {
+                workspace_gen: gen1,
+                plugin_id: "stale-plugin".to_owned(),
+                revision: 5,
+            });
+        app.backend
+            .inject_event_for_test(BackendEvent::AiSessionsLoaded {
+                workspace_gen: gen1,
+                load_seq: 99,
+                sessions: vec![AiSessionSummary {
+                    id: 123,
+                    title: "stale".to_owned(),
+                    created_at: 1,
+                    updated_at: 1,
+                    message_count: 1,
+                }],
+                chat_files: Vec::new(),
+                auto_select: None,
+            });
+        app.poll_backend();
+        assert_eq!(app.history.total_count, 42);
+        assert!(!app.plugin_pages.contains_key("stale-plugin"));
+        assert!(app.ai.sessions.is_empty());
+
+        // Stale `AiSessionSaved` (old `session_gen`) MUST NOT hijack a fresh unsaved `AiChat` tab!
+        app.open_ai_chat_tab(None);
+        let new_tab_id = app.active_tab_id.unwrap();
+        let current_sgen = app.ai.session_gen;
+        let stale_path = ws2.path().join(".floatsuite/chat/old-session.chat");
+        app.backend
+            .inject_event_for_test(BackendEvent::AiSessionSaved {
+                workspace_gen: gen2,
+                session_gen: current_sgen - 1,
+                session_id: Some(77),
+                saved_path: Some(stale_path.clone()),
+                old_path: None,
+                sessions: None,
+                chat_files: None,
+            });
+        app.poll_backend();
+        assert_eq!(
+            app.ai_chat_tabs.get(&new_tab_id).and_then(|v| v.as_ref()),
+            None,
+            "stale AiSessionSaved must not bind to an unsaved active AiChat tab"
+        );
+
+        // Stale `AiSessionMessagesLoaded` (wrong `session_gen` or while `sending`) is dropped.
+        app.ai.active_chat_path = Some(stale_path.clone());
+        app.ai.active_session_id = Some(77);
+        app.backend
+            .inject_event_for_test(BackendEvent::AiSessionMessagesLoaded {
+                workspace_gen: gen2,
+                session_gen: current_sgen - 1,
+                session_id: 77,
+                chat_path: stale_path.clone(),
+                messages: vec![PersistedAiMessage {
+                    role: "user".to_owned(),
+                    content: "stale msg".to_owned(),
+                    reasoning: String::new(),
+                    thinking_secs: None,
+                    context_label: None,
+                    wire_content: String::new(),
+                    images: Vec::new(),
+                    tool_calls: Vec::new(),
+                    interrupted: false,
+                }],
+            });
+        app.poll_backend();
+        assert!(app.ai.messages.is_empty());
+
+        // `remap_open_paths` and `sidebar_delete_many` keep `.chat` tabs and `self.ai` synced.
+        let chat_a = ws2.path().join(".floatsuite/chat/alpha.chat");
+        let chat_b = ws2.path().join(".floatsuite/chat/beta.chat");
+        fs::create_dir_all(chat_a.parent().unwrap()).expect("mkdir chat");
+        fs::write(&chat_a, "").expect("write alpha.chat");
+        app.open_ai_chat_tab(Some(chat_a.clone()));
+        let chat_tid = app.active_tab_id.unwrap();
+        assert_eq!(app.ai.active_chat_path.as_deref(), Some(chat_a.as_path()));
+
+        app.remap_open_paths(&chat_a, &chat_b);
+        assert_eq!(
+            app.ai_chat_tabs.get(&chat_tid).and_then(|o| o.as_deref()),
+            Some(chat_b.as_path())
+        );
+        assert_eq!(app.ai.active_chat_path.as_deref(), Some(chat_b.as_path()));
+        assert_eq!(
+            app.tabs.iter().find(|t| t.id == chat_tid).unwrap().title,
+            "beta"
+        );
+
+        fs::rename(&chat_a, &chat_b).expect("rename alpha->beta");
+        app.sidebar_delete_many(std::slice::from_ref(&chat_b))
+            .expect("delete beta.chat");
+        assert!(
+            app.ai.active_chat_path.is_none(),
+            "deleting active .chat file must clear self.ai.active_chat_path"
+        );
+    }
+
+    #[test]
+    fn history_live_ingest_coalesces_batch_and_status_message_auto_clears_after_4s() {
+        let mut app = FloatSuiteApp::new_headless_for_test(None);
+        for id in 1..=200i64 {
+            app.backend
+                .inject_event_for_test(BackendEvent::Proxy(ProxyEvent::HistoryAdded(
+                    sample_summary(id, "live.example"),
+                )));
+        }
+        app.poll_backend();
+        assert_eq!(app.history.total_count, 200);
+        assert_eq!(app.history.rows.len(), 200);
+        assert_eq!(app.history.rows[0].id, 200);
+        assert_eq!(app.history.rows[199].id, 1);
+
+        // Status message sets `status_message_set_at` and auto-clears after 4 seconds.
+        app.set_status_message("临时提示");
+        assert_eq!(app.status_message.as_deref(), Some("临时提示"));
+        assert!(app.status_message_set_at.is_some());
+        app.status_message_set_at = Some(Instant::now() - Duration::from_secs(5));
+        app.poll_backend();
+        assert!(app.status_message.is_none());
+        assert!(app.status_message_set_at.is_none());
+    }
+
+    #[test]
+    fn broken_startup_config_blocks_programmatic_overwrite() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let global_root = cfg_dir.path().join("global_floatsuite");
+        let cfg_subdir = global_root.join("config");
+        fs::create_dir_all(&cfg_subdir).expect("mkdir config");
+        let broken_proxy = "listen_addr = [broken syntax";
+        fs::write(cfg_subdir.join("proxy.toml"), broken_proxy).expect("write broken proxy.toml");
+
+        let mut app = FloatSuiteApp::with_config_dir(
+            cfg_dir.path().to_path_buf(),
+            global_root.clone(),
+            Clipboard::new_headless(),
+            None,
+        );
+        assert!(app.failed_config_files.contains(&cfg_subdir.join("proxy.toml")));
+        assert!(app.status_message.is_some());
+
+        // Attempting programmatic save must NOT overwrite the user's broken proxy.toml!
+        app.proxy.listen_addr_input = "127.0.0.1:9999".to_owned();
+        app.persist_workspace_config();
+        assert_eq!(
+            fs::read_to_string(cfg_subdir.join("proxy.toml")).unwrap(),
+            broken_proxy
+        );
     }
 }

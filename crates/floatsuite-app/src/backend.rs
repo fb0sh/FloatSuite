@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ use floatsuite_core::sqlite_viewer::{
 use floatsuite_core::storage::{
     HistoryDetail, HistoryFilter, HistorySearchHit, HistoryStore, HistorySummary,
 };
-use floatsuite_core::workspace::Workspace;
+use floatsuite_core::workspace::{FileTreeNode, GlobalConfigDir, Workspace};
 use floatsuite_plugin::{
     ActionContext, ActionEffects, ActionFileData, ActionTarget, HARD_MAX_BODY_BYTES, HeaderEdit,
     PluginEventOutcome, PluginHostEvent, PluginInfo, PluginLogEntry, PluginManager,
@@ -45,7 +45,7 @@ use floatsuite_proxy::{
 };
 use floatsuite_terminal::{TerminalConfig, TerminalSession};
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::ai_tools::{self, AiWorkspaceContext};
 
@@ -86,16 +86,26 @@ pub struct AiModelInfo {
 pub enum BackendEvent {
     Proxy(ProxyEvent),
     HistorySummaries {
+        workspace_gen: u64,
         request_id: u64,
         rows: Vec<HistorySummary>,
     },
-    HistoryCount(usize),
+    HistoryCount {
+        workspace_gen: u64,
+        count: usize,
+    },
     HistoryDetailLoaded {
+        workspace_gen: u64,
         id: i64,
         detail: Option<HistoryDetail>,
     },
-    HistoryCleared,
-    HistoryError(String),
+    HistoryCleared {
+        workspace_gen: u64,
+    },
+    HistoryError {
+        workspace_gen: u64,
+        error: String,
+    },
     RepeaterFinished {
         tab_id: u64,
         send_id: u64,
@@ -111,11 +121,20 @@ pub enum BackendEvent {
     },
     /// One or more workspace files were added, modified, or removed on disk (background watcher).
     WorkspaceFilesChanged {
+        workspace_gen: u64,
         paths: Vec<PathBuf>,
     },
     /// One or more files inside global `~/.floatsuite` were added, modified, or removed on disk.
     GlobalFilesChanged {
         paths: Vec<PathBuf>,
+    },
+    /// Asynchronous background file-tree scan completed without blocking the UI thread.
+    FileTreeScanned {
+        workspace_gen: u64,
+        global_tree: Option<Vec<FileTreeNode>>,
+        floatsuite_tree: Option<Vec<FileTreeNode>>,
+        file_tree: Option<Vec<FileTreeNode>>,
+        stream_proxy_template: Option<String>,
     },
     /// Incremental streamed token/reasoning delta from an active AI chat completion.
     AiChatDelta {
@@ -135,6 +154,7 @@ pub enum BackendEvent {
     },
     /// Emitted when an AI tool (`edit_file` / `write_file`) mutates workspace files on disk.
     AiWorkspaceMutated {
+        workspace_gen: u64,
         paths: Vec<PathBuf>,
     },
     /// Emitted when an AI tool attempts to write to global `~/.floatsuite/plugins/` and needs
@@ -147,18 +167,23 @@ pub enum BackendEvent {
     /// Persisted AI session list loaded from `.floatsuite/chat/*.chat` (with optional newest
     /// session messages for auto-resume).
     AiSessionsLoaded {
+        workspace_gen: u64,
+        load_seq: u64,
         sessions: Vec<AiSessionSummary>,
         chat_files: Vec<ChatFileSummary>,
         auto_select: Option<(i64, PathBuf, Vec<PersistedAiMessage>)>,
     },
     /// Messages loaded for one selected historical `.chat` AI session.
     AiSessionMessagesLoaded {
+        workspace_gen: u64,
+        session_gen: u64,
         session_id: i64,
         chat_path: PathBuf,
         messages: Vec<PersistedAiMessage>,
     },
     /// Persisted `.chat` JSONL session save completed on the background pool.
     AiSessionSaved {
+        workspace_gen: u64,
         session_gen: u64,
         session_id: Option<i64>,
         saved_path: Option<PathBuf>,
@@ -194,6 +219,7 @@ pub enum BackendEvent {
         result: Result<Option<AiModelInfo>, String>,
     },
     PluginActionFinished {
+        workspace_gen: u64,
         plugin_name: String,
         action_title: String,
         repeater_tab_id: Option<u64>,
@@ -202,6 +228,7 @@ pub enum BackendEvent {
     },
     /// Async `render(ctx)` result for a `.plugin` declarative UI page.
     PluginPageRendered {
+        workspace_gen: u64,
         render_id: u64,
         plugin_id: String,
         state_rev: u64,
@@ -209,6 +236,7 @@ pub enum BackendEvent {
     },
     /// Async `onEvent(eventId, payload, ctx)` + re-render result for a `.plugin` UI page.
     PluginPageEventFinished {
+        workspace_gen: u64,
         render_id: u64,
         plugin_id: String,
         state_rev: u64,
@@ -216,11 +244,15 @@ pub enum BackendEvent {
     },
     /// Emitted when a plugin mutates `fs.state` (e.g. from `onRequest`/`onResponse`).
     PluginStateChanged {
+        workspace_gen: u64,
         plugin_id: String,
         revision: u64,
     },
     /// Live host action emitted by a plugin (`fs.notify`, `fs.clipboard`, `fs.repeater`, `fs.terminal`, `fs.history`).
-    PluginHost(PluginHostEvent),
+    PluginHost {
+        workspace_gen: u64,
+        event: PluginHostEvent,
+    },
     /// Read-only SQLite viewer finished loading table list & DDL schema.
     SqliteSchemaLoaded {
         tab_id: u64,
@@ -255,8 +287,10 @@ pub enum BackendEvent {
     },
     /// Background workspace disk-replace batch completed.
     WorkspaceReplaceDone {
+        workspace_gen: u64,
         files_changed: usize,
         replacements: usize,
+        succeeded_paths: Vec<PathBuf>,
         errors: Vec<String>,
     },
     TerminalOutput,
@@ -285,6 +319,7 @@ impl ProxyPluginHook for ProxyPluginAdapter {
     }
 
     fn on_request(&self, input: ProxyRequestHookInput) -> ProxyRequestDecision {
+        let orig_body = input.body.clone();
         let plugin_input = RequestHookInput {
             meta: to_plugin_req_meta(&input.meta),
             headers: input.headers,
@@ -303,7 +338,7 @@ impl ProxyPluginHook for ProxyPluginAdapter {
                     path: m.path.unwrap_or(input.meta.path),
                     query: m.query.unwrap_or(input.meta.query),
                     headers,
-                    body: m.body.unwrap_or_default(),
+                    body: m.body.unwrap_or_else(|| orig_body.to_vec()),
                     auto_content_length: m.auto_content_length,
                 })
             }
@@ -906,6 +941,7 @@ impl AiWireMessage {
 }
 
 const MAX_AI_TOOL_ROUNDS: usize = 12;
+const MAX_AI_NON_SSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 fn looks_like_tools_unsupported_400(status: u16, detail: &str) -> bool {
     if status != 400 {
@@ -967,10 +1003,27 @@ where
     let mut is_sse_mode = false;
     let mut saw_any_delta = false;
     let mut stream_err: Option<String> = None;
+    let mut non_sse_overflow = false;
     let mut round_content = String::new();
     let mut tool_acc: BTreeMap<usize, AiToolCallRequest> = BTreeMap::new();
 
-    let header = send_raw_request_streaming(
+    // Bridge external `cancel_rx` with a local abort signal so an oversized non-SSE payload
+    // (> 16 MiB) aborts immediately without buffering unbounded memory.
+    let (local_cancel_tx, local_cancel_rx) = watch::channel(*cancel_rx.borrow());
+    let mut ext_cancel_watch = cancel_rx.clone();
+    let fwd_tx = local_cancel_tx.clone();
+    let cancel_bridge = tokio::spawn(async move {
+        while !*ext_cancel_watch.borrow() {
+            if ext_cancel_watch.changed().await.is_err() {
+                break;
+            }
+        }
+        if *ext_cancel_watch.borrow() {
+            let _ = fwd_tx.send(true);
+        }
+    });
+
+    let stream_result = send_raw_request_streaming(
         &target,
         raw.as_bytes(),
         SendOptions {
@@ -978,7 +1031,7 @@ where
             strict_tls: true,
             upstream_rules,
         },
-        cancel_rx,
+        local_cancel_rx,
         |hdr, chunk| {
             let ct_is_sse = hdr
                 .content_type
@@ -1010,13 +1063,32 @@ where
                         }
                     }
                 }
-            } else {
-                buffered_non_sse.extend_from_slice(chunk);
+            } else if !non_sse_overflow {
+                if buffered_non_sse.len().saturating_add(chunk.len()) > MAX_AI_NON_SSE_BODY_BYTES {
+                    non_sse_overflow = true;
+                    buffered_non_sse.clear();
+                    let _ = local_cancel_tx.send(true);
+                } else {
+                    buffered_non_sse.extend_from_slice(chunk);
+                }
             }
         },
     )
-    .await
-    .map_err(|err| match err {
+    .await;
+    cancel_bridge.abort();
+
+    if non_sse_overflow {
+        return Err((
+            false,
+            None,
+            format!(
+                "AI 非流式响应体超过 {} MiB 上限，已中止接收",
+                MAX_AI_NON_SSE_BODY_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+
+    let header = stream_result.map_err(|err| match err {
         RepeaterError::Cancelled => (true, None, String::new()),
         other => (false, None, format!("AI 请求失败: {other}")),
     })?;
@@ -1760,12 +1832,108 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 enum ProxyControlMsg {
     Started {
         generation: u64,
-        handle: ProxyHandle,
+        listen_addr: std::net::SocketAddr,
+        intercept: InterceptController,
     },
     StartFailed {
         generation: u64,
         error: String,
     },
+}
+
+enum ProxyActorCmd {
+    Start {
+        generation: u64,
+        cfg: Box<ProxyConfig>,
+        ca: Arc<CaAuthority>,
+        store: Arc<HistoryStore>,
+        proxy_ev_tx: Sender<ProxyEvent>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        desired_intercept: bool,
+        desired_rules: Box<floatsuite_core::proxy_rules::ProxyRuntimeRules>,
+    },
+    Stop {
+        done: Option<oneshot::Sender<()>>,
+    },
+    SetIntercept(bool),
+    UpdateRules(Box<floatsuite_core::proxy_rules::ProxyRuntimeRules>),
+}
+
+async fn run_proxy_actor(
+    mut rx: mpsc::UnboundedReceiver<ProxyActorCmd>,
+    latest_gen: Arc<AtomicU64>,
+    ctl_tx: Sender<ProxyControlMsg>,
+    wake_ctl: Arc<dyn Fn() + Send + Sync>,
+) {
+    let mut active: Option<ProxyHandle> = None;
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            ProxyActorCmd::Stop { done } => {
+                if let Some(handle) = active.take() {
+                    handle.stop().await;
+                }
+                if let Some(tx) = done {
+                    let _ = tx.send(());
+                }
+            }
+            ProxyActorCmd::Start {
+                generation,
+                cfg,
+                ca,
+                store,
+                proxy_ev_tx,
+                wake,
+                desired_intercept,
+                desired_rules,
+            } => {
+                if let Some(prev) = active.take() {
+                    prev.stop().await;
+                }
+                if generation != latest_gen.load(Ordering::Acquire) {
+                    continue;
+                }
+                match start_proxy(*cfg, ca, store, proxy_ev_tx, wake).await {
+                    Ok(handle) => {
+                        if generation != latest_gen.load(Ordering::Acquire) {
+                            handle.stop().await;
+                            continue;
+                        }
+                        handle.intercept.set_enabled(desired_intercept);
+                        handle.update_rules(*desired_rules);
+                        let listen_addr = handle.listen_addr;
+                        let intercept = handle.intercept.clone();
+                        active = Some(handle);
+                        let _ = ctl_tx.send(ProxyControlMsg::Started {
+                            generation,
+                            listen_addr,
+                            intercept,
+                        });
+                        wake_ctl();
+                    }
+                    Err(err) => {
+                        let _ = ctl_tx.send(ProxyControlMsg::StartFailed {
+                            generation,
+                            error: err.to_string(),
+                        });
+                        wake_ctl();
+                    }
+                }
+            }
+            ProxyActorCmd::SetIntercept(enabled) => {
+                if let Some(handle) = active.as_ref() {
+                    handle.intercept.set_enabled(enabled);
+                }
+            }
+            ProxyActorCmd::UpdateRules(rules) => {
+                if let Some(handle) = active.as_ref() {
+                    handle.update_rules(*rules);
+                }
+            }
+        }
+    }
+    if let Some(handle) = active.take() {
+        handle.stop().await;
+    }
 }
 
 /// Process-wide cached models.dev catalog keyed by its source URL.
@@ -1828,8 +1996,9 @@ impl WorkspaceWatchState {
             if file_type.is_symlink() {
                 // Track `.plugin` directory symlinks inside `.floatsuite/plugins` so external
                 // symlink creation/removal triggers tree refresh and plugin hot-reload.
-                let is_plugin_link = name_str.len() >= 7
-                    && name_str[name_str.len() - 7..].eq_ignore_ascii_case(".plugin");
+                let is_plugin_link = Path::new(&name)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("plugin"));
                 if is_plugin_link {
                     self.path_buf.push(&name);
                     let target_stamp = std::fs::canonicalize(&self.path_buf)
@@ -1914,7 +2083,6 @@ pub struct BackendBridge {
     config_dir: PathBuf,
     event_tx: Sender<RawBackendEvent>,
     event_rx: Receiver<RawBackendEvent>,
-    proxy_ctl_tx: Sender<ProxyControlMsg>,
     proxy_ctl_rx: Receiver<ProxyControlMsg>,
     waker: Arc<Mutex<Option<Waker>>>,
     ca: Option<Arc<CaAuthority>>,
@@ -1922,12 +2090,16 @@ pub struct BackendBridge {
     workspace_data_store: Option<Arc<PluginDataStore>>,
     workspace_chat_dir: Option<PathBuf>,
     workspace_data_db_path: Option<PathBuf>,
-    proxy_handle: Option<ProxyHandle>,
+    proxy_actor_tx: mpsc::UnboundedSender<ProxyActorCmd>,
+    proxy_latest_gen: Arc<AtomicU64>,
+    proxy_running: bool,
     proxy_intercept: Option<InterceptController>,
     desired_intercept: bool,
     desired_proxy_rules: floatsuite_core::proxy_rules::ProxyRuntimeRules,
     proxy_gen: u64,
     proxy_starting: bool,
+    workspace_gen: Arc<AtomicU64>,
+    ai_sessions_load_seq: AtomicU64,
     history_cancel: Arc<AtomicBool>,
     history_req_id: u64,
     repeater_cancels: HashMap<u64, (u64, watch::Sender<bool>)>,
@@ -1962,11 +2134,35 @@ impl BackendBridge {
         let plugin_manager = Arc::new(PluginManager::new(global_plugins_dir));
         let _ = std::fs::create_dir_all(&global_root);
         let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let workspace_gen = Arc::new(AtomicU64::new(0));
+        let proxy_latest_gen = Arc::new(AtomicU64::new(0));
+        let (proxy_actor_tx, proxy_actor_rx) = mpsc::unbounded_channel();
+        {
+            let latest_gen = Arc::clone(&proxy_latest_gen);
+            let ctl_tx = proxy_ctl_tx.clone();
+            let actor_waker = Arc::clone(&waker);
+            let wake_ctl: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let guard = actor_waker
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(w) = guard.as_ref() {
+                    w.wake();
+                }
+            });
+            runtime.spawn(run_proxy_actor(
+                proxy_actor_rx,
+                latest_gen,
+                ctl_tx,
+                wake_ctl,
+            ));
+        }
         {
             let state_tx = event_tx.clone();
             let state_waker = Arc::clone(&waker);
+            let state_ws_gen = Arc::clone(&workspace_gen);
             plugin_manager.set_state_change_sink(Some(Arc::new(move |plugin_id, revision| {
                 let _ = state_tx.send(RawBackendEvent::Other(BackendEvent::PluginStateChanged {
+                    workspace_gen: state_ws_gen.load(Ordering::Acquire),
                     plugin_id: plugin_id.to_owned(),
                     revision,
                 }));
@@ -1981,8 +2177,12 @@ impl BackendBridge {
         {
             let host_tx = event_tx.clone();
             let host_waker = Arc::clone(&waker);
+            let host_ws_gen = Arc::clone(&workspace_gen);
             plugin_manager.set_host_event_sink(Some(Arc::new(move |ev| {
-                let _ = host_tx.send(RawBackendEvent::Other(BackendEvent::PluginHost(ev)));
+                let _ = host_tx.send(RawBackendEvent::Other(BackendEvent::PluginHost {
+                    workspace_gen: host_ws_gen.load(Ordering::Acquire),
+                    event: ev,
+                }));
                 let guard = host_waker
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
@@ -1996,7 +2196,6 @@ impl BackendBridge {
             config_dir,
             event_tx,
             event_rx,
-            proxy_ctl_tx,
             proxy_ctl_rx,
             waker,
             ca: None,
@@ -2004,12 +2203,16 @@ impl BackendBridge {
             workspace_data_store: None,
             workspace_chat_dir: None,
             workspace_data_db_path: None,
-            proxy_handle: None,
+            proxy_actor_tx,
+            proxy_latest_gen,
+            proxy_running: false,
             proxy_intercept: None,
             desired_intercept: false,
             desired_proxy_rules: floatsuite_core::proxy_rules::ProxyRuntimeRules::default(),
             proxy_gen: 0,
             proxy_starting: false,
+            workspace_gen,
+            ai_sessions_load_seq: AtomicU64::new(0),
             history_cancel: Arc::new(AtomicBool::new(false)),
             history_req_id: 0,
             repeater_cancels: HashMap::new(),
@@ -2028,6 +2231,56 @@ impl BackendBridge {
     /// Returns the shared [`PluginManager`].
     pub fn plugin_manager(&self) -> &Arc<PluginManager> {
         &self.plugin_manager
+    }
+
+    /// Updates the active workspace generation stamped on all workspace-scoped async events.
+    pub fn set_workspace_gen(&self, workspace_gen: u64) {
+        self.workspace_gen.store(workspace_gen, Ordering::Release);
+    }
+
+    /// Returns the current workspace generation stamped on workspace-scoped async events.
+    pub fn workspace_gen(&self) -> u64 {
+        self.workspace_gen.load(Ordering::Acquire)
+    }
+
+    /// Scans global (`~/.floatsuite`) and optional workspace directory trees asynchronously on the
+    /// background blocking pool and emits [`BackendEvent::FileTreeScanned`].
+    pub fn scan_file_trees_async(
+        &self,
+        global_root: PathBuf,
+        workspace_root: Option<PathBuf>,
+    ) {
+        let workspace_gen = self.workspace_gen();
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            let global_dir = GlobalConfigDir {
+                root: global_root,
+                config: Default::default(),
+            };
+            let global_tree = global_dir.scan_tree().ok();
+            let (floatsuite_tree, file_tree, stream_proxy_template) =
+                if let Some(ws_root) = workspace_root {
+                    match Workspace::open(ws_root) {
+                        Ok(ws) => (
+                            ws.scan_floatsuite_tree().ok(),
+                            ws.scan_tree().ok(),
+                            Some(ws.read_stream_proxy_content()),
+                        ),
+                        Err(_) => (None, None, None),
+                    }
+                } else {
+                    (None, None, None)
+                };
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FileTreeScanned {
+                workspace_gen,
+                global_tree,
+                floatsuite_tree,
+                file_tree,
+                stream_proxy_template,
+            }));
+            wake();
+        });
     }
 
     /// Reloads active workspace plugins asynchronously on the background blocking pool and
@@ -2125,6 +2378,7 @@ impl BackendBridge {
         let mgr = Arc::clone(&self.plugin_manager);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let workspace_gen = self.workspace_gen();
         self.runtime.spawn_blocking(move || {
             let result = match std::fs::metadata(&path) {
                 Ok(meta) if meta.len() > HARD_MAX_BODY_BYTES as u64 => Err(format!(
@@ -2154,6 +2408,7 @@ impl BackendBridge {
             };
             let _ = event_tx.send(RawBackendEvent::Other(
                 BackendEvent::PluginActionFinished {
+                    workspace_gen,
                     plugin_name,
                     action_title,
                     repeater_tab_id: None,
@@ -2180,10 +2435,12 @@ impl BackendBridge {
         let mgr = Arc::clone(&self.plugin_manager);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let workspace_gen = self.workspace_gen();
         self.runtime.spawn_blocking(move || {
             let result = mgr.run_action(&plugin_id, &action_id, ctx).map(Box::new);
             let _ = event_tx.send(RawBackendEvent::Other(
                 BackendEvent::PluginActionFinished {
+                    workspace_gen,
                     plugin_name,
                     action_title,
                     repeater_tab_id,
@@ -2201,10 +2458,12 @@ impl BackendBridge {
         let mgr = Arc::clone(&self.plugin_manager);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let workspace_gen = self.workspace_gen();
         self.runtime.spawn_blocking(move || {
             let state_rev = mgr.plugin_state_revision(&plugin_id);
             let result = mgr.render_plugin(&plugin_id, ctx);
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::PluginPageRendered {
+                workspace_gen,
                 render_id,
                 plugin_id,
                 state_rev,
@@ -2226,6 +2485,7 @@ impl BackendBridge {
         let mgr = Arc::clone(&self.plugin_manager);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let workspace_gen = self.workspace_gen();
         self.runtime.spawn_blocking(move || {
             let result = mgr
                 .dispatch_plugin_event(&plugin_id, &event_id, payload, ctx)
@@ -2233,6 +2493,7 @@ impl BackendBridge {
             let state_rev = mgr.plugin_state_revision(&plugin_id);
             let _ = event_tx.send(RawBackendEvent::Other(
                 BackendEvent::PluginPageEventFinished {
+                    workspace_gen,
                     render_id,
                     plugin_id,
                     state_rev,
@@ -2339,6 +2600,7 @@ impl BackendBridge {
         }
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
+        let workspace_gen = self.workspace_gen();
         let upstream_rules = Some(self.desired_proxy_rules.clone());
         let workspace_ctx = workspace_ctx.map(|mut ctx| {
             let approve_tx = event_tx.clone();
@@ -2418,6 +2680,7 @@ impl BackendBridge {
                 },
                 move |path| {
                     let _ = mut_tx.send(RawBackendEvent::Other(BackendEvent::AiWorkspaceMutated {
+                        workspace_gen,
                         paths: vec![path],
                     }));
                     mut_wake();
@@ -2444,26 +2707,39 @@ impl BackendBridge {
         let Some(chat_dir) = self.workspace_chat_dir.clone() else {
             return;
         };
+        let workspace_gen = self.workspace_gen();
+        let load_seq = self
+            .ai_sessions_load_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
             let chat_files = list_chat_files(&chat_dir);
             let sessions = chat_summaries_to_ai_sessions(&chat_files);
-            let auto_select = if auto_select_latest {
-                chat_files.first().and_then(|first| {
-                    let sid = chat_path_session_id(&first.path);
-                    read_chat_file(&first.path).ok().map(|doc| {
-                        (
+            let mut auto_select = None;
+            if auto_select_latest
+                && let Some(first) = chat_files.first()
+            {
+                let sid = chat_path_session_id(&first.path);
+                match read_chat_file(&first.path) {
+                    Ok(doc) => {
+                        auto_select = Some((
                             sid,
                             first.path.clone(),
                             chat_messages_to_persisted(doc.messages),
-                        )
-                    })
-                })
-            } else {
-                None
-            };
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::Error(
+                            format!("读取最近对话文件失败: {err}"),
+                        )));
+                    }
+                }
+            }
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionsLoaded {
+                workspace_gen,
+                load_seq,
                 sessions,
                 chat_files,
                 auto_select,
@@ -2473,19 +2749,33 @@ impl BackendBridge {
     }
 
     /// Loads all persisted messages for a specific `.chat` JSONL file on the background pool.
-    pub fn load_ai_session_messages(&self, session_id: i64, chat_path: PathBuf) {
+    pub fn load_ai_session_messages(
+        &self,
+        session_gen: u64,
+        session_id: i64,
+        chat_path: PathBuf,
+    ) {
+        let workspace_gen = self.workspace_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
-        self.runtime.spawn_blocking(move || {
-            if let Ok(doc) = read_chat_file(&chat_path) {
+        self.runtime.spawn_blocking(move || match read_chat_file(&chat_path) {
+            Ok(doc) => {
                 let messages = chat_messages_to_persisted(doc.messages);
                 let _ = event_tx.send(RawBackendEvent::Other(
                     BackendEvent::AiSessionMessagesLoaded {
+                        workspace_gen,
+                        session_gen,
                         session_id,
                         chat_path,
                         messages,
                     },
                 ));
+                wake();
+            }
+            Err(err) => {
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::Error(format!(
+                    "读取对话文件失败: {err}"
+                ))));
                 wake();
             }
         });
@@ -2500,10 +2790,12 @@ impl BackendBridge {
         title: String,
         messages: Vec<PersistedAiMessage>,
     ) {
+        let workspace_gen = self.workspace_gen();
         let Some(chat_dir) = self.workspace_chat_dir.clone() else {
             let _ = self
                 .event_tx
                 .send(RawBackendEvent::Other(BackendEvent::AiSessionSaved {
+                    workspace_gen,
                     session_gen,
                     session_id: None,
                     saved_path: None,
@@ -2592,7 +2884,16 @@ impl BackendBridge {
                 messages: persisted_to_chat_messages(messages),
             };
 
-            let saved = write_chat_file(&target_path, &doc).is_ok();
+            let write_res = write_chat_file(&target_path, &doc);
+            let saved = match &write_res {
+                Ok(()) => true,
+                Err(err) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::Error(format!(
+                        "保存对话文件失败: {err}"
+                    ))));
+                    false
+                }
+            };
             if saved
                 && let Some(old_rm) = &old_to_remove
                 && old_rm.exists()
@@ -2610,6 +2911,7 @@ impl BackendBridge {
             };
 
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionSaved {
+                workspace_gen,
                 session_gen,
                 session_id: saved_id,
                 saved_path,
@@ -2626,6 +2928,11 @@ impl BackendBridge {
         let Some(chat_dir) = self.workspace_chat_dir.clone() else {
             return;
         };
+        let workspace_gen = self.workspace_gen();
+        let load_seq = self
+            .ai_sessions_load_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
@@ -2633,6 +2940,8 @@ impl BackendBridge {
             let chat_files = list_chat_files(&chat_dir);
             let sessions = chat_summaries_to_ai_sessions(&chat_files);
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionsLoaded {
+                workspace_gen,
+                load_seq,
                 sessions,
                 chat_files,
                 auto_select: None,
@@ -2754,10 +3063,22 @@ impl BackendBridge {
         &mut self,
         workspace: &Workspace,
     ) -> Result<(Arc<HistoryStore>, Option<String>), String> {
+        let next_gen = self.workspace_gen().saturating_add(1);
+        self.open_workspace_store_with_gen(workspace, next_gen)
+    }
+
+    /// Opens the workspace's SQLite WAL `HistoryStore` and stamps `workspace_gen` onto the
+    /// workspace watcher and all subsequent workspace-scoped async events atomically.
+    pub fn open_workspace_store_with_gen(
+        &mut self,
+        workspace: &Workspace,
+        workspace_gen: u64,
+    ) -> Result<(Arc<HistoryStore>, Option<String>), String> {
         let store = HistoryStore::open(&workspace.history_db_path())
             .map(Arc::new)
             .map_err(|err| format!("打开历史数据库失败: {err}"))?;
         self.close_workspace();
+        self.workspace_gen.store(workspace_gen, Ordering::Release);
         self.history_store = Some(Arc::clone(&store));
         self.workspace_chat_dir = Some(workspace.chat_dir());
         self.workspace_data_db_path = Some(workspace.data_db_path());
@@ -2784,19 +3105,28 @@ impl BackendBridge {
     }
 
     /// Spawns a lightweight background poller for global `~/.floatsuite` changes so edits to
-    /// global config files or plugins hot-reload in real time without blocking Tokio workers.
+    /// global config files or plugins hot-reload in real time without blocking the UI thread.
     fn start_global_watch(&mut self, root: &Path) {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Some(prev) = self.global_watch_cancel.replace(Arc::clone(&cancel)) {
             prev.store(true, Ordering::Release);
         }
-        let state = WorkspaceWatchState::new(root.to_path_buf());
+        let root_owned = root.to_path_buf();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
-            let mut state = Some(state);
+            let Ok(initial_state) =
+                tokio::task::spawn_blocking(move || WorkspaceWatchState::new(root_owned)).await
+            else {
+                return;
+            };
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let mut state = Some(initial_state);
+            let mut idle_interval_ms = 1_000u64;
             loop {
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(idle_interval_ms)).await;
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
@@ -2816,30 +3146,43 @@ impl BackendBridge {
                     break;
                 }
                 if !paths.is_empty() {
+                    idle_interval_ms = 600;
                     let _ = event_tx.send(RawBackendEvent::Other(
                         BackendEvent::GlobalFilesChanged { paths },
                     ));
                     wake();
+                } else {
+                    idle_interval_ms = (idle_interval_ms + 300).min(2_000);
                 }
             }
         });
     }
 
     /// Spawns a lightweight background poller that detects filesystem changes inside the
-    /// workspace and emits [`BackendEvent::WorkspaceFilesChanged`] so open tabs and metadata
-    /// stay in sync with the files on disk in real time without blocking Tokio workers.
+    /// workspace and emits [`BackendEvent::WorkspaceFilesChanged`] without running synchronous
+    /// directory scans on the UI thread.
     fn start_workspace_watch(&mut self, root: &Path) {
         let cancel = Arc::new(AtomicBool::new(false));
         if let Some(prev) = self.workspace_watch_cancel.replace(Arc::clone(&cancel)) {
             prev.store(true, Ordering::Release);
         }
-        let state = WorkspaceWatchState::new(root.to_path_buf());
+        let root_owned = root.to_path_buf();
+        let workspace_gen = self.workspace_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn(async move {
-            let mut state = Some(state);
+            let Ok(initial_state) =
+                tokio::task::spawn_blocking(move || WorkspaceWatchState::new(root_owned)).await
+            else {
+                return;
+            };
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let mut state = Some(initial_state);
+            let mut idle_interval_ms = 1_000u64;
             loop {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(Duration::from_millis(idle_interval_ms)).await;
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
@@ -2859,10 +3202,16 @@ impl BackendBridge {
                     break;
                 }
                 if !paths.is_empty() {
+                    idle_interval_ms = 600;
                     let _ = event_tx.send(RawBackendEvent::Other(
-                        BackendEvent::WorkspaceFilesChanged { paths },
+                        BackendEvent::WorkspaceFilesChanged {
+                            workspace_gen,
+                            paths,
+                        },
                     ));
                     wake();
+                } else {
+                    idle_interval_ms = (idle_interval_ms + 350).min(2_500);
                 }
             }
         });
@@ -2898,7 +3247,7 @@ impl BackendBridge {
 
     /// Returns `true` if a proxy instance is currently running or starting.
     pub fn is_proxy_active(&self) -> bool {
-        self.proxy_handle.is_some() || self.proxy_starting
+        self.proxy_running || self.proxy_starting
     }
 
     /// Injects an `InterceptController` for headless UI tests.
@@ -2907,14 +3256,15 @@ impl BackendBridge {
     }
 
     /// Starts the HTTP/HTTPS MITM proxy on the background Tokio runtime.
+    ///
+    /// Start/stop commands are serialized through a single async actor task so rapid toggles or
+    /// config hot-reloads while `proxy_starting == true` never race with `EADDRINUSE`.
     pub fn start_proxy(&mut self, mut cfg: ProxyConfig) -> Result<(), String> {
         let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
             return Err("请先打开项目文件夹".to_owned());
         };
         let ca = self.ensure_ca()?;
-        // Take the previous handle and await its shutdown inside the new start task before
-        // binding the listener so rapid restarts on the same port never race with EADDRINUSE.
-        let prev_handle = self.proxy_handle.take();
+        self.proxy_running = false;
         self.proxy_intercept = None;
         self.plugin_manager.set_proxy_addr(None);
         if cfg.plugin_hook.is_none() {
@@ -2927,6 +3277,7 @@ impl BackendBridge {
         self.plugin_manager.set_network_rules(cfg.rules.clone());
         self.proxy_gen = self.proxy_gen.saturating_add(1);
         let generation = self.proxy_gen;
+        self.proxy_latest_gen.store(generation, Ordering::Release);
         self.proxy_starting = true;
 
         let (proxy_ev_tx, proxy_ev_rx) = unbounded::<ProxyEvent>();
@@ -2940,24 +3291,15 @@ impl BackendBridge {
             }
         });
 
-        let ctl_tx = self.proxy_ctl_tx.clone();
-        let wake_for_ctl = Arc::clone(&wake);
-        self.runtime.spawn(async move {
-            if let Some(prev) = prev_handle {
-                prev.stop().await;
-            }
-            match start_proxy(cfg, ca, store, proxy_ev_tx, wake).await {
-                Ok(handle) => {
-                    let _ = ctl_tx.send(ProxyControlMsg::Started { generation, handle });
-                }
-                Err(err) => {
-                    let _ = ctl_tx.send(ProxyControlMsg::StartFailed {
-                        generation,
-                        error: err.to_string(),
-                    });
-                }
-            }
-            wake_for_ctl();
+        let _ = self.proxy_actor_tx.send(ProxyActorCmd::Start {
+            generation,
+            cfg: Box::new(cfg),
+            ca,
+            store,
+            proxy_ev_tx,
+            wake,
+            desired_intercept: self.desired_intercept,
+            desired_rules: Box::new(self.desired_proxy_rules.clone()),
         });
         Ok(())
     }
@@ -2965,16 +3307,15 @@ impl BackendBridge {
     /// Stops the currently running proxy asynchronously without blocking the UI thread.
     pub fn stop_proxy(&mut self) {
         self.proxy_gen = self.proxy_gen.saturating_add(1);
+        self.proxy_latest_gen
+            .store(self.proxy_gen, Ordering::Release);
         self.proxy_starting = false;
+        self.proxy_running = false;
         self.proxy_intercept = None;
         self.plugin_manager.set_proxy_addr(None);
-        if let Some(handle) = self.proxy_handle.take() {
-            // `floatsuite-proxy` emits `ProxyEvent::Stopped` with the old generation, which
-            // `drain_events` filters out so stale events cannot race with a subsequent restart.
-            self.runtime.spawn(async move {
-                handle.stop().await;
-            });
-        }
+        let _ = self
+            .proxy_actor_tx
+            .send(ProxyActorCmd::Stop { done: None });
     }
 
     /// Updates the proxy's Intercept enabled flag (and remembers it across start handoff).
@@ -2983,6 +3324,7 @@ impl BackendBridge {
         if let Some(ctrl) = &self.proxy_intercept {
             ctrl.set_enabled(enabled);
         }
+        let _ = self.proxy_actor_tx.send(ProxyActorCmd::SetIntercept(enabled));
     }
 
     /// Pushes live Burp-style proxy rules (Intercept filters, Upstream Proxy, TLS Pass-Through,
@@ -2991,9 +3333,9 @@ impl BackendBridge {
     pub fn update_proxy_rules(&mut self, rules: floatsuite_core::proxy_rules::ProxyRuntimeRules) {
         self.desired_proxy_rules = rules.clone();
         self.plugin_manager.set_network_rules(rules.clone());
-        if let Some(handle) = &self.proxy_handle {
-            handle.update_rules(rules);
-        }
+        let _ = self
+            .proxy_actor_tx
+            .send(ProxyActorCmd::UpdateRules(Box::new(rules)));
     }
 
     /// Resolves a single queued intercepted request.
@@ -3028,6 +3370,7 @@ impl BackendBridge {
         let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
             return request_id;
         };
+        let workspace_gen = self.workspace_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
 
@@ -3036,16 +3379,21 @@ impl BackendBridge {
                 Ok(rows) => {
                     if !cancel.load(Ordering::Acquire) {
                         let _ = event_tx.send(RawBackendEvent::Other(
-                            BackendEvent::HistorySummaries { request_id, rows },
+                            BackendEvent::HistorySummaries {
+                                workspace_gen,
+                                request_id,
+                                rows,
+                            },
                         ));
                         wake();
                     }
                 }
                 Err(floatsuite_core::storage::StorageError::Cancelled) => {}
                 Err(err) => {
-                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError(
-                        err.to_string(),
-                    )));
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError {
+                        workspace_gen,
+                        error: err.to_string(),
+                    }));
                     wake();
                 }
             }
@@ -3058,11 +3406,15 @@ impl BackendBridge {
         let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
             return;
         };
+        let workspace_gen = self.workspace_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
             if let Ok(count) = store.count() {
-                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryCount(count)));
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryCount {
+                    workspace_gen,
+                    count,
+                }));
                 wake();
             }
         });
@@ -3073,20 +3425,23 @@ impl BackendBridge {
         let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
             return;
         };
+        let workspace_gen = self.workspace_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || match store.get_detail(id) {
             Ok(detail) => {
                 let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryDetailLoaded {
+                    workspace_gen,
                     id,
                     detail,
                 }));
                 wake();
             }
             Err(err) => {
-                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError(
-                    err.to_string(),
-                )));
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError {
+                    workspace_gen,
+                    error: err.to_string(),
+                }));
                 wake();
             }
         });
@@ -3097,20 +3452,24 @@ impl BackendBridge {
         let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
             return;
         };
+        let workspace_gen = self.workspace_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || match store.delete(id) {
             Ok(()) => {
                 if let Ok(count) = store.count() {
-                    let _ =
-                        event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryCount(count)));
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryCount {
+                        workspace_gen,
+                        count,
+                    }));
                 }
                 wake();
             }
             Err(err) => {
-                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError(
-                    err.to_string(),
-                )));
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError {
+                    workspace_gen,
+                    error: err.to_string(),
+                }));
                 wake();
             }
         });
@@ -3121,18 +3480,25 @@ impl BackendBridge {
         let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
             return;
         };
+        let workspace_gen = self.workspace_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || match store.clear() {
             Ok(()) => {
-                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryCleared));
-                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryCount(0)));
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryCleared {
+                    workspace_gen,
+                }));
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryCount {
+                    workspace_gen,
+                    count: 0,
+                }));
                 wake();
             }
             Err(err) => {
-                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError(
-                    err.to_string(),
-                )));
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError {
+                    workspace_gen,
+                    error: err.to_string(),
+                }));
                 wake();
             }
         });
@@ -3209,25 +3575,25 @@ impl BackendBridge {
         let mut events = Vec::new();
         while let Ok(ctl) = self.proxy_ctl_rx.try_recv() {
             match ctl {
-                ProxyControlMsg::Started { generation, handle } => {
+                ProxyControlMsg::Started {
+                    generation,
+                    listen_addr,
+                    intercept,
+                } => {
                     if generation == self.proxy_gen {
                         self.proxy_starting = false;
-                        handle.intercept.set_enabled(self.desired_intercept);
-                        handle.update_rules(self.desired_proxy_rules.clone());
-                        self.proxy_intercept = Some(handle.intercept.clone());
+                        self.proxy_running = true;
+                        intercept.set_enabled(self.desired_intercept);
+                        self.proxy_intercept = Some(intercept);
                         self.plugin_manager
-                            .set_proxy_addr(Some(format!("http://{}", handle.listen_addr)));
-                        self.proxy_handle = Some(handle);
+                            .set_proxy_addr(Some(format!("http://{listen_addr}")));
                         // `floatsuite-proxy` is the single source of truth for `ProxyEvent::Started`.
-                    } else {
-                        self.runtime.spawn(async move {
-                            handle.stop().await;
-                        });
                     }
                 }
                 ProxyControlMsg::StartFailed { generation, error } => {
                     if generation == self.proxy_gen {
                         self.proxy_starting = false;
+                        self.proxy_running = false;
                         events.push(BackendEvent::Proxy(ProxyEvent::Error(error)));
                     }
                 }
@@ -3239,7 +3605,7 @@ impl BackendBridge {
                     if generation == self.proxy_gen {
                         if matches!(event, ProxyEvent::Stopped) {
                             self.proxy_starting = false;
-                            self.proxy_handle = None;
+                            self.proxy_running = false;
                             self.proxy_intercept = None;
                             self.plugin_manager.set_proxy_addr(None);
                         }
@@ -3494,6 +3860,7 @@ impl BackendBridge {
         query: SearchQuery,
         replacement: String,
     ) {
+        let workspace_gen = self.workspace_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
@@ -3502,8 +3869,10 @@ impl BackendBridge {
                 Err(err) => {
                     let _ = event_tx.send(RawBackendEvent::Other(
                         BackendEvent::WorkspaceReplaceDone {
+                            workspace_gen,
                             files_changed: 0,
                             replacements: 0,
+                            succeeded_paths: Vec::new(),
                             errors: vec![err],
                         },
                     ));
@@ -3513,21 +3882,27 @@ impl BackendBridge {
             };
             let mut files_changed = 0usize;
             let mut replacements = 0usize;
+            let mut succeeded_paths = Vec::new();
             let mut errors = Vec::new();
             for path in paths {
                 match replace_in_disk_file(&path, &matcher, &replacement) {
                     Ok(n) if n > 0 => {
                         files_changed += 1;
                         replacements += n;
+                        succeeded_paths.push(path);
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        succeeded_paths.push(path);
+                    }
                     Err(err) => errors.push(err),
                 }
             }
             let _ = event_tx.send(RawBackendEvent::Other(
                 BackendEvent::WorkspaceReplaceDone {
+                    workspace_gen,
                     files_changed,
                     replacements,
+                    succeeded_paths,
                     errors,
                 },
             ));
@@ -3610,11 +3985,13 @@ impl Drop for BackendBridge {
         for (_, (_, cancel_tx)) in self.repeater_cancels.drain() {
             let _ = cancel_tx.send(true);
         }
-        if let Some(handle) = self.proxy_handle.take() {
-            self.runtime.block_on(async move {
-                let _ = tokio::time::timeout(Duration::from_millis(300), handle.stop()).await;
-            });
-        }
+        let (done_tx, done_rx) = oneshot::channel();
+        let _ = self
+            .proxy_actor_tx
+            .send(ProxyActorCmd::Stop { done: Some(done_tx) });
+        self.runtime.block_on(async move {
+            let _ = tokio::time::timeout(Duration::from_millis(300), done_rx).await;
+        });
         // Replace runtime? We can't move out of &mut self in Drop, so Tokio shuts down on field drop.
         // All child PTYs live in `FloatSuiteApp::terminals` / `bottom_terminal` and terminate on Drop.
     }
@@ -3862,7 +4239,7 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut started_count = 0usize;
-        while bridge.proxy_handle.is_none() || started_count == 0 {
+        while !bridge.proxy_running || started_count == 0 {
             assert!(Instant::now() < deadline, "timed out waiting for proxy start");
             for ev in bridge.drain_events() {
                 if matches!(ev, BackendEvent::Proxy(ProxyEvent::Started(_))) {
@@ -3919,16 +4296,15 @@ mod tests {
             })
             .expect("start proxy");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while bridge.proxy_handle.is_none() {
+        while !bridge.proxy_running {
             assert!(Instant::now() < deadline, "timed out waiting for proxy start");
             let _ = bridge.drain_events();
             std::thread::sleep(Duration::from_millis(10));
         }
         let handle_intercept = bridge
-            .proxy_handle
+            .proxy_intercept
             .as_ref()
-            .expect("proxy handle")
-            .intercept
+            .expect("proxy intercept")
             .clone();
         assert!(!handle_intercept.is_enabled());
         bridge.close_workspace();
@@ -4082,5 +4458,72 @@ mod tests {
                 ]
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_watch_handles_non_ascii_symlinks_without_utf8_panic() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target_dir = tempfile::tempdir().expect("target dir");
+        // "中文链接" is 12 UTF-8 bytes; slicing `len - 7` (= 5) previously panicked mid-codepoint!
+        symlink(target_dir.path(), dir.path().join("中文链接")).expect("symlink non-ascii");
+        symlink(target_dir.path(), dir.path().join("测试插件.plugin")).expect("symlink plugin");
+
+        let mut state = WorkspaceWatchState::new(dir.path().to_path_buf());
+        let changes = state.poll_changes();
+        assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn rapid_proxy_restarts_are_serialized_without_eaddrinuse() {
+        let cfg_dir = tempfile::tempdir().expect("temp config dir");
+        let ws_dir = tempfile::tempdir().expect("temp ws dir");
+        let ws = Workspace::open(ws_dir.path().to_path_buf()).expect("open workspace");
+        let mut bridge = BackendBridge::new(cfg_dir.path().to_path_buf());
+        bridge.open_workspace_store(&ws).expect("open store");
+
+        // Reserve a free local port then drop the probe listener.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let fixed_addr = probe.local_addr().expect("probe addr").to_string();
+        drop(probe);
+
+        let make_cfg = || ProxyConfig {
+            listen_addr: fixed_addr.clone(),
+            strict_upstream_tls: false,
+            plugin_hook: None,
+            rules: Default::default(),
+        };
+
+        // Trigger rapid start -> stop -> start -> start on the exact same port while starting.
+        bridge.start_proxy(make_cfg()).expect("start 1");
+        bridge.stop_proxy();
+        bridge.start_proxy(make_cfg()).expect("start 2");
+        bridge.start_proxy(make_cfg()).expect("start 3");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut started_addr: Option<SocketAddr> = None;
+        let mut errors: Vec<String> = Vec::new();
+        while started_addr.is_none() || !bridge.proxy_running {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for serialized proxy start; errors={errors:?}"
+            );
+            for ev in bridge.drain_events() {
+                match ev {
+                    BackendEvent::Proxy(ProxyEvent::Started(addr)) => started_addr = Some(addr),
+                    BackendEvent::Proxy(ProxyEvent::Error(e)) => errors.push(e),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            errors.is_empty(),
+            "rapid proxy restart must not produce EADDRINUSE errors: {errors:?}"
+        );
+        assert_eq!(started_addr.unwrap().to_string(), fixed_addr);
+        bridge.stop_proxy();
     }
 }

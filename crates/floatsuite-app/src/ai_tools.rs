@@ -5,8 +5,12 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 use floatsuite_plugin::{
     PluginCheckEvent, PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckOptions,
@@ -52,6 +56,8 @@ pub struct AiWorkspaceContext {
     pub plugin_render_errors: HashMap<String, String>,
     /// Confirmation gate for writes targeting `~/.floatsuite/plugins/` (default `None` = deny).
     pub global_write_approver: Option<AiWriteApprover>,
+    /// Whether the active workspace is trusted for AI file write/edit operations (fail-closed `false`).
+    pub allow_workspace_writes: bool,
 }
 
 impl fmt::Debug for AiWorkspaceContext {
@@ -63,6 +69,7 @@ impl fmt::Debug for AiWorkspaceContext {
             .field("has_plugin_manager", &self.plugin_manager.is_some())
             .field("plugin_render_errors", &self.plugin_render_errors)
             .field("has_global_write_approver", &self.global_write_approver.is_some())
+            .field("allow_workspace_writes", &self.allow_workspace_writes)
             .finish()
     }
 }
@@ -413,6 +420,7 @@ pub fn execute_tool(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
             ctx.global_write_approver.as_ref(),
+            ctx.allow_workspace_writes,
             &args,
             summary,
         ),
@@ -420,6 +428,7 @@ pub fn execute_tool(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
             ctx.global_write_approver.as_ref(),
+            ctx.allow_workspace_writes,
             &args,
             summary,
         ),
@@ -451,19 +460,121 @@ fn is_write_protected_internal(rel: &Path) -> bool {
     let Some(Component::Normal(first)) = comps.next() else {
         return false;
     };
-    if first == ".git" {
+    let first_lower = first.to_string_lossy().to_ascii_lowercase();
+    if first_lower == ".git" {
         return true;
     }
-    if first != ".floatsuite" {
+    if first_lower != ".floatsuite" {
         return false;
     }
     let Some(Component::Normal(second)) = comps.next() else {
         return true;
     };
-    let s = second.to_string_lossy();
+    let s = second.to_string_lossy().to_ascii_lowercase();
     s.starts_with("history.flow")
         || s.starts_with("history.db")
         || s.starts_with("data.db")
+        || s == "agents.md"
+        || s == "stream.proxy"
+        || s == "config"
+        || s == "chat"
+        || s == "ca"
+}
+
+fn is_global_root_protected_rel(rel: &Path) -> bool {
+    let mut comps = rel.components();
+    let Some(Component::Normal(first)) = comps.next() else {
+        return true;
+    };
+    let s = first.to_string_lossy().to_ascii_lowercase();
+    s == "agents.md"
+        || s == "config"
+        || s == "docs"
+        || s == "ca"
+        || s == "stream.proxy"
+        || s == "chat"
+        || s.starts_with("history.flow")
+        || s.starts_with("history.db")
+        || s.starts_with("data.db")
+}
+
+/// Canonicalizes `path` if it exists; otherwise canonicalizes its deepest existing ancestor
+/// and appends the remaining non-existent segments.
+fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    loop {
+        let name = cur.file_name()?.to_os_string();
+        missing.push(name);
+        cur = cur.parent()?;
+        if let Ok(mut base) = fs::canonicalize(cur) {
+            for seg in missing.into_iter().rev() {
+                base.push(seg);
+            }
+            return Some(base);
+        }
+    }
+}
+
+/// Writes `data` atomically to `path` via a unique sibling temp file, preserving existing file
+/// permissions when overwriting and refusing to follow a symlink at `path`.
+fn atomic_write_preserving_perms(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let existing_perms = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to overwrite a symlink target",
+                ));
+            }
+            Some(meta.permissions())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent dir")
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.fs-ai-tmp.{}.{seq}",
+        std::process::id()
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(data)?;
+        f.flush()?;
+        if let Some(perms) = existing_perms {
+            let _ = f.set_permissions(perms);
+        }
+        drop(f);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+struct ResolvedWorkspacePath {
+    full_path: PathBuf,
+    clean_rel: PathBuf,
+    in_global_plugins: bool,
+    via_workspace_symlink: bool,
 }
 
 /// Validates and resolves a workspace-relative path (or a symlink inside `.floatsuite/plugins/`
@@ -475,7 +586,7 @@ fn resolve_workspace_path(
     raw_rel: &str,
     allow_empty: bool,
     for_write: bool,
-) -> Result<(PathBuf, PathBuf, bool), String> {
+) -> Result<ResolvedWorkspacePath, String> {
     let trimmed = raw_rel.trim();
     if trimmed.contains('\0') {
         return Err("path cannot contain NUL bytes".to_owned());
@@ -520,9 +631,10 @@ fn resolve_workspace_path(
     let canon_root = fs::canonicalize(workspace_root)
         .map_err(|e| format!("failed to resolve workspace root: {e}"))?;
     let canon_ws_plugins = canon_root.join(".floatsuite").join("plugins");
+    let canon_global_root = global_root.and_then(canonicalize_best_effort);
     let canon_global_plugins = global_root
         .map(|gr| gr.join("plugins"))
-        .and_then(|p| fs::canonicalize(p).ok());
+        .and_then(|p| canonicalize_best_effort(&p));
 
     // Walk every path component with `symlink_metadata` so dangling symlinks (`exists() == false`),
     // symlink escapes outside `canon_root`, and internal symlinks aliasing protected paths
@@ -530,7 +642,7 @@ fn resolve_workspace_path(
     // The sole sanctioned cross-root symlink is `<workspace>/.floatsuite/plugins/<plugin>` ->
     // `<global_root>/plugins/<plugin>`, representing a workspace-enabled global plugin.
     let mut resolved = canon_root.clone();
-    let mut in_global_plugins = false;
+    let mut via_workspace_symlink = false;
     let mut comps = clean_rel.components();
     while let Some(comp) = comps.next() {
         let Component::Normal(seg) = comp else {
@@ -544,14 +656,15 @@ fn resolve_workspace_path(
                         "path '{raw_rel}' traverses a dangling or unresolvable symlink"
                     )
                 })?;
-                if target.starts_with(&canon_root) {
+                let is_ws_plugin_link = resolved.parent() == Some(canon_ws_plugins.as_path())
+                    && canon_global_plugins
+                        .as_deref()
+                        .is_some_and(|gp| target.starts_with(gp));
+                if is_ws_plugin_link {
                     resolved = target;
-                } else if resolved.parent() == Some(canon_ws_plugins.as_path())
-                    && let Some(gp) = canon_global_plugins.as_deref()
-                    && target.starts_with(gp)
-                {
+                    via_workspace_symlink = true;
+                } else if target.starts_with(&canon_root) {
                     resolved = target;
-                    in_global_plugins = true;
                 } else {
                     return Err(format!(
                         "path '{raw_rel}' escapes the workspace directory via symlink"
@@ -573,18 +686,18 @@ fn resolve_workspace_path(
         }
     }
 
-    if in_global_plugins {
-        let Some(gp) = canon_global_plugins.as_deref() else {
-            return Err(format!(
-                "path '{raw_rel}' escapes the workspace directory via symlink"
-            ));
-        };
-        if !resolved.starts_with(gp) {
-            return Err(format!(
-                "path '{raw_rel}' escapes the global plugins directory via symlink"
-            ));
-        }
-    } else if !resolved.starts_with(&canon_root) {
+    // Check `canon_global_plugins` containment on the FINAL resolved path regardless of
+    // `canon_root` (blocks `$HOME` or `~/.floatsuite` workspace approval bypasses).
+    let in_global_plugins = canon_global_plugins
+        .as_deref()
+        .is_some_and(|gp| resolved.starts_with(gp));
+
+    if via_workspace_symlink && !in_global_plugins {
+        return Err(format!(
+            "path '{raw_rel}' escapes the global plugins directory via symlink"
+        ));
+    }
+    if !in_global_plugins && !resolved.starts_with(&canon_root) {
         return Err(format!(
             "path '{raw_rel}' escapes the workspace directory via symlink"
         ));
@@ -600,13 +713,31 @@ fn resolve_workspace_path(
                 canon_rel.display()
             ));
         }
+        // If the workspace root is `$HOME` or `~/.floatsuite`, also guard protected global files.
+        if let Some(gr) = canon_global_root.as_deref()
+            && let Ok(gr_rel) = resolved.strip_prefix(gr)
+            && is_global_root_protected_rel(gr_rel)
+        {
+            return Err(format!(
+                "writing to protected global path '{}' is not permitted",
+                clean_rel.display()
+            ));
+        }
     }
 
-    Ok((resolved, clean_rel, in_global_plugins))
+    Ok(ResolvedWorkspacePath {
+        full_path: resolved,
+        clean_rel,
+        in_global_plugins,
+        via_workspace_symlink,
+    })
 }
 
 /// Resolves `~/.floatsuite/plugins` and `~/.floatsuite/plugins/<sub...>` strictly jailed inside
 /// `<global_root>/plugins/` (never allowing traversal into `config/`, `ca/`, `docs/`, etc.).
+///
+/// Does NOT create `<global_root>/plugins/` on disk; directory creation is deferred until after
+/// interactive user approval succeeds.
 fn resolve_global_plugins_path(
     global_root: &Path,
     raw_path: &str,
@@ -620,29 +751,65 @@ fn resolve_global_plugins_path(
         trimmed.strip_prefix("~/.floatsuite/plugins/")?
     };
     let plugins_root = global_root.join("plugins");
-    if !plugins_root.exists() {
-        if for_write {
-            if let Err(e) = fs::create_dir_all(&plugins_root) {
-                return Some(Err(format!(
-                    "failed to prepare global plugins directory: {e}"
-                )));
-            }
-        } else {
-            return Some(Err("global plugins directory does not exist".to_owned()));
-        }
-    }
-    Some(
-        resolve_workspace_path(&plugins_root, None, sub, allow_empty, for_write).map(
-            |(full, clean_sub, _)| {
-                let display = if clean_sub.as_os_str().is_empty() {
+    match fs::symlink_metadata(&plugins_root) {
+        Ok(meta) if meta.file_type().is_symlink() => Some(Err(
+            "global plugins directory cannot be a symlink".to_owned(),
+        )),
+        Ok(_) => Some(
+            resolve_workspace_path(&plugins_root, None, sub, allow_empty, for_write).map(|res| {
+                let display = if res.clean_rel.as_os_str().is_empty() {
                     PathBuf::from("~/.floatsuite/plugins")
                 } else {
-                    PathBuf::from("~/.floatsuite/plugins").join(clean_sub)
+                    PathBuf::from("~/.floatsuite/plugins").join(res.clean_rel)
                 };
-                (full, display)
-            },
+                (res.full_path, display)
+            }),
         ),
-    )
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !for_write {
+                return Some(Err("global plugins directory does not exist".to_owned()));
+            }
+            if sub.contains('\0') {
+                return Some(Err("path cannot contain NUL bytes".to_owned()));
+            }
+            let rel_str = if sub.trim().is_empty() || sub.trim() == "." {
+                if allow_empty {
+                    ""
+                } else {
+                    return Some(Err("path cannot be empty".to_owned()));
+                }
+            } else {
+                sub.trim().trim_start_matches("./")
+            };
+            let mut clean_sub = PathBuf::new();
+            for comp in Path::new(rel_str).components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::Normal(seg) => clean_sub.push(seg),
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        return Some(Err(format!(
+                            "path '{raw_path}' must stay inside ~/.floatsuite/plugins/"
+                        )));
+                    }
+                }
+            }
+            if clean_sub.as_os_str().is_empty() || is_write_protected_internal(&clean_sub) {
+                return Some(Err(format!(
+                    "writing to protected path '{}' is not permitted",
+                    clean_sub.display()
+                )));
+            }
+            let Some(canon_global) = canonicalize_best_effort(global_root) else {
+                return Some(Err("failed to resolve global root directory".to_owned()));
+            };
+            let full = canon_global.join("plugins").join(&clean_sub);
+            let display = PathBuf::from("~/.floatsuite/plugins").join(&clean_sub);
+            Some(Ok((full, display)))
+        }
+        Err(e) => Some(Err(format!(
+            "failed to inspect global plugins directory: {e}"
+        ))),
+    }
 }
 
 fn tool_list_files(
@@ -661,7 +828,8 @@ fn tool_list_files(
     let resolved = global_root
         .and_then(|gr| resolve_global_plugins_path(gr, rel, true, false))
         .unwrap_or_else(|| {
-            resolve_workspace_path(root, global_root, rel, true, false).map(|(p, c, _)| (p, c))
+            resolve_workspace_path(root, global_root, rel, true, false)
+                .map(|r| (r.full_path, r.clean_rel))
         });
     let (target, clean_rel) = match resolved {
         Ok(v) => v,
@@ -811,14 +979,17 @@ fn resolve_global_docs_read_path(
     if trimmed == "~/.floatsuite/AGENTS.md" {
         return Some(
             resolve_workspace_path(global_root, None, "AGENTS.md", false, false)
-                .map(|(full, _, _)| (full, PathBuf::from("~/.floatsuite/AGENTS.md"))),
+                .map(|r| (r.full_path, PathBuf::from("~/.floatsuite/AGENTS.md"))),
         );
     }
     let sub = trimmed.strip_prefix("~/.floatsuite/docs/")?;
     let docs_root = global_root.join("docs");
     Some(
-        resolve_workspace_path(&docs_root, None, sub, false, false).map(|(full, clean_sub, _)| {
-            (full, PathBuf::from("~/.floatsuite/docs").join(clean_sub))
+        resolve_workspace_path(&docs_root, None, sub, false, false).map(|r| {
+            (
+                r.full_path,
+                PathBuf::from("~/.floatsuite/docs").join(r.clean_rel),
+            )
         }),
     )
 }
@@ -836,7 +1007,8 @@ fn tool_read_file(
                 .or_else(|| resolve_global_docs_read_path(gr, rel))
         })
         .unwrap_or_else(|| {
-            resolve_workspace_path(root, global_root, rel, false, false).map(|(p, c, _)| (p, c))
+            resolve_workspace_path(root, global_root, rel, false, false)
+                .map(|r| (r.full_path, r.clean_rel))
         });
     let (target, clean_rel) = match resolved {
         Ok(v) => v,
@@ -982,7 +1154,8 @@ fn tool_search_files(
     let resolved = global_root
         .and_then(|gr| resolve_global_plugins_path(gr, rel, true, false))
         .unwrap_or_else(|| {
-            resolve_workspace_path(root, global_root, rel, true, false).map(|(p, c, _)| (p, c))
+            resolve_workspace_path(root, global_root, rel, true, false)
+                .map(|r| (r.full_path, r.clean_rel))
         });
     let (target, clean_rel) = match resolved {
         Ok(v) => v,
@@ -1173,6 +1346,7 @@ fn tool_edit_file(
     root: &Path,
     global_root: Option<&Path>,
     global_write_approver: Option<&AiWriteApprover>,
+    allow_workspace_writes: bool,
     args: &serde_json::Value,
     summary: String,
 ) -> AiToolOutcome {
@@ -1199,8 +1373,14 @@ fn tool_edit_file(
     {
         res.map(|(p, c)| (p, c, true, false))
     } else {
-        resolve_workspace_path(root, global_root, rel, false, true)
-            .map(|(p, c, via_sym)| (p, c, via_sym, via_sym))
+        resolve_workspace_path(root, global_root, rel, false, true).map(|r| {
+            (
+                r.full_path,
+                r.clean_rel,
+                r.in_global_plugins,
+                r.via_workspace_symlink,
+            )
+        })
     };
     let (full_path, clean_rel, is_global_target, via_workspace_symlink) = match resolved {
         Ok(v) => v,
@@ -1214,6 +1394,16 @@ fn tool_edit_file(
             };
         }
     };
+    if (!is_global_target || via_workspace_symlink) && !allow_workspace_writes {
+        let err = "current workspace is untrusted; trust the workspace before allowing AI to edit workspace files".to_owned();
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: "工作区未信任，已禁止写入".to_owned(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        };
+    }
     if !full_path.is_file() {
         let err = format!("file '{}' does not exist", clean_rel.display());
         return AiToolOutcome {
@@ -1224,6 +1414,20 @@ fn tool_edit_file(
             mutated_path: None,
         };
     }
+    let pre_meta = match fs::metadata(&full_path) {
+        Ok(m) => m,
+        Err(e) => {
+            let err = format!("failed to stat file: {e}");
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: err.clone(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            };
+        }
+    };
+    let pre_stamp = (pre_meta.modified().ok(), pre_meta.len());
     let original = match fs::read_to_string(&full_path) {
         Ok(s) => s,
         Err(e) => {
@@ -1306,8 +1510,33 @@ fn tool_edit_file(
                 mutated_path: None,
             };
         }
+        // Re-verify target file mtime & content after blocking on modal approval so concurrent
+        // user edits are never silently clobbered.
+        let post_sym = fs::symlink_metadata(&full_path);
+        let post_meta = fs::metadata(&full_path);
+        let post_content = fs::read_to_string(&full_path);
+        let unchanged = post_sym
+            .ok()
+            .is_some_and(|m| !m.file_type().is_symlink())
+            && post_meta
+                .ok()
+                .is_some_and(|m| (m.modified().ok(), m.len()) == pre_stamp)
+            && post_content.ok().as_deref() == Some(original.as_str());
+        if !unchanged {
+            let err = format!(
+                "file '{}' changed on disk while waiting for write approval; re-read the file and retry",
+                clean_rel.display()
+            );
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: "文件在确认期间已被外部修改，已中止写入".to_owned(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            };
+        }
     }
-    if let Err(e) = fs::write(&full_path, updated.as_bytes()) {
+    if let Err(e) = atomic_write_preserving_perms(&full_path, updated.as_bytes()) {
         let err = format!("failed to write edited file: {e}");
         return AiToolOutcome {
             ok: false,
@@ -1341,6 +1570,7 @@ fn tool_write_file(
     root: &Path,
     global_root: Option<&Path>,
     global_write_approver: Option<&AiWriteApprover>,
+    allow_workspace_writes: bool,
     args: &serde_json::Value,
     summary: String,
 ) -> AiToolOutcome {
@@ -1370,8 +1600,14 @@ fn tool_write_file(
     {
         res.map(|(p, c)| (p, c, true, false))
     } else {
-        resolve_workspace_path(root, global_root, rel, false, true)
-            .map(|(p, c, via_sym)| (p, c, via_sym, via_sym))
+        resolve_workspace_path(root, global_root, rel, false, true).map(|r| {
+            (
+                r.full_path,
+                r.clean_rel,
+                r.in_global_plugins,
+                r.via_workspace_symlink,
+            )
+        })
     };
     let (full_path, clean_rel, is_global_target, via_workspace_symlink) = match resolved {
         Ok(v) => v,
@@ -1385,7 +1621,18 @@ fn tool_write_file(
             };
         }
     };
-    if full_path.exists() && !overwrite {
+    if (!is_global_target || via_workspace_symlink) && !allow_workspace_writes {
+        let err = "current workspace is untrusted; trust the workspace before allowing AI to write workspace files".to_owned();
+        return AiToolOutcome {
+            ok: false,
+            summary,
+            output_preview: "工作区未信任，已禁止写入".to_owned(),
+            tool_result: format!("Error: {err}"),
+            mutated_path: None,
+        };
+    }
+    let pre_exists = full_path.exists();
+    if pre_exists && !overwrite {
         let err = format!("file '{}' already exists and overwrite=false", clean_rel.display());
         return AiToolOutcome {
             ok: false,
@@ -1395,10 +1642,22 @@ fn tool_write_file(
             mutated_path: None,
         };
     }
+    let pre_stamp = if pre_exists {
+        fs::metadata(&full_path)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()))
+    } else {
+        None
+    };
+    let pre_bytes = if pre_exists {
+        fs::read(&full_path).ok()
+    } else {
+        None
+    };
     if is_global_target {
         let display_path = clean_rel.to_string_lossy().replace('\\', "/");
         let lines = content.lines().count();
-        let verb = if full_path.exists() { "覆写" } else { "新建" };
+        let verb = if pre_exists { "覆写" } else { "新建" };
         if let Err(err) = request_global_write_approval(
             global_write_approver,
             AiWriteApprovalRequest {
@@ -1417,6 +1676,44 @@ fn tool_write_file(
                 mutated_path: None,
             };
         }
+        // Re-verify disk state after modal approval to prevent clobbering concurrent edits.
+        if pre_exists {
+            let post_sym = fs::symlink_metadata(&full_path);
+            let post_stamp = fs::metadata(&full_path)
+                .ok()
+                .map(|m| (m.modified().ok(), m.len()));
+            let post_bytes = fs::read(&full_path).ok();
+            let unchanged = post_sym
+                .ok()
+                .is_some_and(|m| !m.file_type().is_symlink())
+                && post_stamp == pre_stamp
+                && post_bytes == pre_bytes;
+            if !unchanged {
+                let err = format!(
+                    "file '{}' changed on disk while waiting for write approval; re-read and retry",
+                    clean_rel.display()
+                );
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: "文件在确认期间已被外部修改，已中止写入".to_owned(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        } else if fs::symlink_metadata(&full_path).is_ok() {
+            let err = format!(
+                "file '{}' was created on disk while waiting for write approval; re-read and retry",
+                clean_rel.display()
+            );
+            return AiToolOutcome {
+                ok: false,
+                summary,
+                output_preview: "目标文件在确认期间已出现，已中止覆写".to_owned(),
+                tool_result: format!("Error: {err}"),
+                mutated_path: None,
+            };
+        }
     }
     if let Some(parent) = full_path.parent()
         && let Err(e) = fs::create_dir_all(parent)
@@ -1430,7 +1727,7 @@ fn tool_write_file(
             mutated_path: None,
         };
     }
-    if let Err(e) = fs::write(&full_path, content.as_bytes()) {
+    if let Err(e) = atomic_write_preserving_perms(&full_path, content.as_bytes()) {
         let err = format!("failed to write file: {e}");
         return AiToolOutcome {
             ok: false,
@@ -1489,7 +1786,7 @@ fn tool_check_plugin(
                 false,
                 false,
             )
-            .map(|(p, c, _)| (p, c))
+            .map(|r| (r.full_path, r.clean_rel))
         });
     let (resolved_path, clean_rel) = match resolved {
         Ok(v) => v,
@@ -1819,6 +2116,7 @@ mod tests {
             plugin_manager: None,
             plugin_render_errors: HashMap::new(),
             global_write_approver: None,
+            allow_workspace_writes: true,
         };
 
         // 1) list_files & read_file & search_files & get_active_context
@@ -1930,6 +2228,7 @@ export function render() {
             plugin_manager: Some(pm),
             plugin_render_errors: render_errors,
             global_write_approver: None,
+            allow_workspace_writes: true,
         };
 
         // 0) Legacy single-file .plugin is explicitly rejected
@@ -1991,6 +2290,7 @@ export function render() {
             plugin_manager: None,
             plugin_render_errors: HashMap::new(),
             global_write_approver: None,
+            allow_workspace_writes: true,
         };
 
         let doc = execute_tool(
@@ -2035,6 +2335,7 @@ export function render() {
             plugin_manager: None,
             plugin_render_errors: HashMap::new(),
             global_write_approver: None,
+            allow_workspace_writes: true,
         };
 
         // 0) Default (no approver) MUST deny writes to `~/.floatsuite/plugins/`!
@@ -2199,5 +2500,160 @@ export function render() {
             )
             .ok
         );
+    }
+
+    #[test]
+    fn ai_tools_case_insensitive_protection_home_workspace_gate_deferred_mkdir_and_mtime_recheck() {
+        // 1) Case-insensitive protection for `.git` and `.floatsuite/{AGENTS.md,stream.proxy,config,chat,history.flow,data.db}`.
+        assert!(is_write_protected_internal(Path::new(".GIT/config")));
+        assert!(is_write_protected_internal(Path::new(".FLOATSUITE/history.flow")));
+        assert!(is_write_protected_internal(Path::new(".Floatsuite/data.db-wal")));
+        assert!(is_write_protected_internal(Path::new(".floatsuite/AGENTS.md")));
+        assert!(is_write_protected_internal(Path::new(".FLOATSUITE/agents.md")));
+        assert!(is_write_protected_internal(Path::new(".floatsuite/stream.proxy")));
+        assert!(is_write_protected_internal(Path::new(".floatsuite/config/ai.toml")));
+        assert!(is_write_protected_internal(Path::new(".floatsuite/chat/hello.chat")));
+        assert!(!is_write_protected_internal(Path::new(".floatsuite/plugins/a.plugin/index.js")));
+        assert!(!is_write_protected_internal(Path::new(".floatsuite/repeater/req.http")));
+
+        // 2) Deferred mkdir: when `<global_root>/plugins` does not exist yet and approval is
+        //    denied, the directory MUST NOT be created on disk.
+        let fake_home = tempfile::tempdir().expect("fake home");
+        let global_root = fake_home.path().join(".floatsuite");
+        fs::create_dir_all(&global_root).expect("mkdir global_root");
+        assert!(!global_root.join("plugins").exists());
+
+        let ctx_home_denied = AiWorkspaceContext {
+            workspace_root: fake_home.path().to_path_buf(),
+            global_root: Some(global_root.clone()),
+            active_tab_summary: String::new(),
+            plugin_manager: None,
+            plugin_render_errors: HashMap::new(),
+            global_write_approver: Some(Arc::new(|_| AiWriteApprovalDecision::Deny)),
+            allow_workspace_writes: true,
+        };
+        let denied_mkdir = execute_tool(
+            &ctx_home_denied,
+            "write_file",
+            r#"{"path": "~/.floatsuite/plugins/new.plugin/index.js", "content": "x"}"#,
+        );
+        assert!(!denied_mkdir.ok);
+        assert!(
+            !global_root.join("plugins").exists(),
+            "global plugins dir must not be created before approval"
+        );
+
+        // 3) Opening `$HOME` as workspace must STILL require global approval for
+        //    `.floatsuite/plugins/...` (no bypass via `target.starts_with(&canon_root)`).
+        let bypass_attempt = execute_tool(
+            &ctx_home_denied,
+            "write_file",
+            r#"{"path": ".floatsuite/plugins/new.plugin/index.js", "content": "x"}"#,
+        );
+        assert!(
+            !bypass_attempt.ok,
+            "$HOME workspace write to .floatsuite/plugins must still require global approval"
+        );
+        assert!(!global_root.join("plugins/new.plugin/index.js").exists());
+
+        // Opening `~/.floatsuite` itself as workspace must also gate `plugins/...` and block
+        // `config/ai.toml` and `AGENTS.md`.
+        let ctx_global_as_ws = AiWorkspaceContext {
+            workspace_root: global_root.clone(),
+            global_root: Some(global_root.clone()),
+            active_tab_summary: String::new(),
+            plugin_manager: None,
+            plugin_render_errors: HashMap::new(),
+            global_write_approver: Some(Arc::new(|_| AiWriteApprovalDecision::Deny)),
+            allow_workspace_writes: true,
+        };
+        assert!(
+            !execute_tool(
+                &ctx_global_as_ws,
+                "write_file",
+                r#"{"path": "plugins/p.plugin/index.js", "content": "x"}"#
+            )
+            .ok
+        );
+        assert!(
+            !execute_tool(
+                &ctx_global_as_ws,
+                "write_file",
+                r#"{"path": "config/ai.toml", "content": "x"}"#
+            )
+            .ok
+        );
+        assert!(
+            !execute_tool(
+                &ctx_global_as_ws,
+                "write_file",
+                r#"{"path": "AGENTS.md", "content": "x"}"#
+            )
+            .ok
+        );
+
+        // 4) Re-verify content/mtime after approval: concurrent user edit during modal aborts write.
+        let plugin_file = global_root.join("plugins/live.plugin/index.js");
+        fs::create_dir_all(plugin_file.parent().unwrap()).expect("mkdir live.plugin");
+        fs::write(&plugin_file, "const v = 1;\n").expect("write v1");
+
+        let plugin_file_for_cb = plugin_file.clone();
+        let ctx_race = AiWorkspaceContext {
+            workspace_root: fake_home.path().to_path_buf(),
+            global_root: Some(global_root.clone()),
+            active_tab_summary: String::new(),
+            plugin_manager: None,
+            plugin_render_errors: HashMap::new(),
+            global_write_approver: Some(Arc::new(move |_| {
+                // Simulate concurrent user edit while approval dialog is open.
+                fs::write(&plugin_file_for_cb, "const v = 999; // user edit\n").unwrap();
+                AiWriteApprovalDecision::AllowOnce
+            })),
+            allow_workspace_writes: true,
+        };
+        let raced = execute_tool(
+            &ctx_race,
+            "edit_file",
+            r#"{"path": "~/.floatsuite/plugins/live.plugin/index.js", "target": "const v = 1;", "replacement": "const v = 2;"}"#,
+        );
+        assert!(
+            !raced.ok,
+            "edit_file must abort if file changed while waiting for approval"
+        );
+        assert_eq!(
+            fs::read_to_string(&plugin_file).unwrap(),
+            "const v = 999; // user edit\n"
+        );
+
+        // 5) Untrusted workspace (`allow_workspace_writes: false`) blocks workspace writes but allows reads.
+        let untrusted_ws = tempfile::tempdir().expect("untrusted ws");
+        fs::write(untrusted_ws.path().join("note.txt"), "hello").expect("write note");
+        let ctx_untrusted = AiWorkspaceContext {
+            workspace_root: untrusted_ws.path().to_path_buf(),
+            global_root: Some(global_root),
+            active_tab_summary: String::new(),
+            plugin_manager: None,
+            plugin_render_errors: HashMap::new(),
+            global_write_approver: None,
+            allow_workspace_writes: false,
+        };
+        assert!(execute_tool(&ctx_untrusted, "read_file", r#"{"path": "note.txt"}"#).ok);
+        assert!(
+            !execute_tool(
+                &ctx_untrusted,
+                "write_file",
+                r#"{"path": "pwn.txt", "content": "bad"}"#
+            )
+            .ok
+        );
+        assert!(
+            !execute_tool(
+                &ctx_untrusted,
+                "edit_file",
+                r#"{"path": "note.txt", "target": "hello", "replacement": "bad"}"#
+            )
+            .ok
+        );
+        assert!(!untrusted_ws.path().join("pwn.txt").exists());
     }
 }

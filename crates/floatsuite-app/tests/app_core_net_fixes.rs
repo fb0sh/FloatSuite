@@ -122,6 +122,7 @@ fn ai_tools_blocks_dangling_and_internal_symlink_escapes() {
         plugin_manager: None,
         plugin_render_errors: HashMap::new(),
         global_write_approver: None,
+        allow_workspace_writes: true,
     };
 
     // 1) Dangling file symlink outside workspace must be blocked for write/edit/read.
@@ -829,4 +830,211 @@ fn bench_proxy_10mb_and_ai_sidebar_50_msgs() {
         ai_elapsed.as_secs_f64() * 1000.0,
         ai_ms_per_frame
     );
+}
+
+#[test]
+fn untrusted_workspace_gates_project_agents_md_and_ai_workspace_writes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(dir.path().join(".floatsuite")).expect("mkdir .floatsuite");
+    fs::write(
+        dir.path().join(".floatsuite/AGENTS.md"),
+        "UNTRUSTED_INJECTED_DIRECTIVE_XYZ",
+    )
+    .expect("write ws AGENTS.md");
+
+    let mut app = FloatSuiteApp::new_headless_untrusted_for_test(dir.path().to_path_buf());
+    assert!(!app.workspace_trusted);
+    let prompt_untrusted = app.active_ai_system_prompt();
+    assert!(
+        !prompt_untrusted.contains("UNTRUSTED_INJECTED_DIRECTIVE_XYZ"),
+        "untrusted workspace AGENTS.md must not be injected into AI system prompt"
+    );
+    let ctx_untrusted = app.build_ai_workspace_context().expect("ws ctx");
+    assert!(!ctx_untrusted.allow_workspace_writes);
+
+    app.trust_current_workspace();
+    assert!(app.workspace_trusted);
+    let prompt_trusted = app.active_ai_system_prompt();
+    assert!(prompt_trusted.contains("UNTRUSTED_INJECTED_DIRECTIVE_XYZ"));
+    let ctx_trusted = app.build_ai_workspace_context().expect("ws ctx");
+    assert!(ctx_trusted.allow_workspace_writes);
+}
+
+#[test]
+fn global_replace_skips_protected_global_symlinks_handles_repeaters_and_waits_for_disk_ack() {
+    let ws_dir = tempfile::tempdir().expect("ws tempdir");
+    let outside_dir = tempfile::tempdir().expect("outside tempdir");
+    let normal_file = ws_dir.path().join("notes.txt");
+    fs::write(&normal_file, "TOKEN_OLD line 1\n").expect("write notes.txt");
+
+    let rep_path = ws_dir.path().join(".floatsuite/repeater/demo.http");
+    fs::create_dir_all(rep_path.parent().unwrap()).expect("mkdir repeater");
+    let rep_raw = "# @target https://example.com:443\nGET /TOKEN_OLD HTTP/1.1\nHost: example.com\n\n";
+    fs::write(&rep_path, rep_raw).expect("write demo.http");
+
+    let chat_path = ws_dir.path().join(".floatsuite/chat/keep.chat");
+    fs::create_dir_all(chat_path.parent().unwrap()).expect("mkdir chat");
+    fs::write(&chat_path, "TOKEN_OLD chat\n").expect("write keep.chat");
+
+    let outside_target = outside_dir.path().join("secret.txt");
+    fs::write(&outside_target, "TOKEN_OLD outside\n").expect("write outside");
+    #[cfg(unix)]
+    let link_path = ws_dir.path().join("escape_link.txt");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_target, &link_path).expect("symlink");
+
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(ws_dir.path().to_path_buf()));
+    let global_file = app.global_dir.root().join("AGENTS.md");
+    fs::write(&global_file, "TOKEN_OLD global agents\n").expect("write global AGENTS.md");
+    let stream_proxy = ws_dir.path().join(".floatsuite/stream.proxy");
+    fs::write(&stream_proxy, "TOKEN_OLD stream proxy\n").expect("write stream.proxy");
+
+    // Open both `notes.txt` (clean) and `demo.http` (open Repeater tab)
+    app.open_file_tab(normal_file.clone());
+    let file_tab_id = match app.tabs.last().unwrap().kind {
+        TabKind::File(id) => id,
+        _ => panic!("expected file tab"),
+    };
+    app.open_repeater_file(rep_path.clone());
+    let rep_tab_id = match app.tabs.last().unwrap().kind {
+        TabKind::Repeater(id) => id,
+        _ => panic!("expected repeater tab"),
+    };
+    assert_eq!(app.files[&file_tab_id].content_rev, 0);
+
+    // Seed global_search.results with normal, repeater, global, protected, chat, and symlink paths.
+    app.global_search.query = "TOKEN_OLD".to_owned();
+    app.global_search.replace = "TOKEN_NEW".to_owned();
+    let make_res = |p: PathBuf| floatsuite_core::search::FileSearchResult {
+        path: p.clone(),
+        relative: p.display().to_string(),
+        matches: Vec::new(),
+    };
+    let mut results = vec![
+        make_res(normal_file.clone()),
+        make_res(rep_path.clone()),
+        make_res(global_file.clone()),
+        make_res(stream_proxy.clone()),
+        make_res(chat_path.clone()),
+    ];
+    #[cfg(unix)]
+    results.push(make_res(link_path));
+    app.global_search.results = results;
+
+    app.execute_global_replace();
+
+    // Immediately after execute_global_replace:
+    // 1) Clean open File tab MUST still be dirty until `WorkspaceReplaceDone` confirms disk write!
+    assert_eq!(app.files[&file_tab_id].content, "TOKEN_NEW line 1\n");
+    assert!(app.files[&file_tab_id].dirty);
+    assert!(app.files[&file_tab_id].content_rev > 0);
+    // 2) Open Repeater tab was updated in-memory and NOT overwritten on disk under it.
+    assert!(app.repeaters[&rep_tab_id].raw_editor.contains("TOKEN_NEW"));
+    assert!(app.repeaters[&rep_tab_id].dirty);
+    assert_eq!(fs::read_to_string(&rep_path).unwrap(), rep_raw);
+
+    // Wait for background `WorkspaceReplaceDone` to confirm disk write on `normal_file`.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.files[&file_tab_id].dirty && Instant::now() < deadline {
+        app.poll_backend();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !app.files[&file_tab_id].dirty,
+        "clean open file tab should clear dirty after per-file WorkspaceReplaceDone succeeds"
+    );
+    assert_eq!(fs::read_to_string(&normal_file).unwrap(), "TOKEN_NEW line 1\n");
+    // Global, protected, chat, and symlink targets MUST remain untouched!
+    assert_eq!(fs::read_to_string(&global_file).unwrap(), "TOKEN_OLD global agents\n");
+    assert_eq!(fs::read_to_string(&stream_proxy).unwrap(), "TOKEN_OLD stream proxy\n");
+    assert_eq!(fs::read_to_string(&chat_path).unwrap(), "TOKEN_OLD chat\n");
+    assert_eq!(fs::read_to_string(&outside_target).unwrap(), "TOKEN_OLD outside\n");
+}
+
+#[test]
+fn config_save_validation_open_file_size_cap_history_ops_and_jump_fixes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+
+    // 1) `save_active_tab` on `~/.floatsuite/config/ai.toml` routes through `save_config_doc_path`
+    //    and rejects broken TOML without overwriting disk!
+    let ai_toml = app.global_dir.ai_config_path();
+    let orig_ai = fs::read_to_string(&ai_toml).expect("read ai.toml");
+    app.open_file_tab(ai_toml.clone());
+    let cfg_tab_id = app.active_tab_id.unwrap();
+    if let Some(f) = app.files.get_mut(&cfg_tab_id) {
+        f.content = "base_url = [broken toml".to_owned();
+        f.dirty = true;
+    }
+    app.save_active_tab();
+    assert_eq!(
+        fs::read_to_string(&ai_toml).unwrap(),
+        orig_ai,
+        "broken TOML in save_active_tab must not overwrite ai.toml"
+    );
+    assert!(app.files[&cfg_tab_id].dirty);
+
+    // Closing the config tab reloads `config_docs` immediately without needing UI-thread IO.
+    app.close_tab(cfg_tab_id);
+    assert!(
+        app.config_docs.contains_key(&ai_toml),
+        "closing a config tab must immediately restore its entry in config_docs"
+    );
+
+    // 2) `open_file_tab` caps synchronous read size at 16 MiB (sparse 17 MiB file).
+    let huge_path = dir.path().join("huge.log");
+    let huge_f = fs::File::create(&huge_path).expect("create huge");
+    huge_f.set_len(17 * 1024 * 1024).expect("set_len 17MiB");
+    drop(huge_f);
+    app.open_file_tab(huge_path.clone());
+    let huge_fid = app.active_tab_id.unwrap();
+    assert!(app.files[&huge_fid].load_failed);
+    assert!(app.files[&huge_fid].content.is_empty());
+
+    // 3) `delete_history_rows` subtracts `id_set.len()` even when filtered; `clear_all_history`
+    //    clears `selected_ids` immediately.
+    app.history.total_count = 10;
+    app.history.selected_ids.insert(1);
+    app.history.selected_ids.insert(2);
+    app.history.selected_ids.insert(3);
+    app.delete_history_rows(&[1, 2, 3]);
+    assert_eq!(app.history.total_count, 7);
+    assert!(app.history.selected_ids.is_empty());
+
+    app.history.selected_ids.insert(9);
+    app.clear_all_history();
+    assert!(app.history.selected_ids.is_empty());
+
+    // 4) `jump_to_history_search_hit` clears conflicting active filter if hit is hidden.
+    app.history.filter.method = Some("POST".to_owned());
+    app.history.method_filter = "POST".to_owned();
+    app.global_search.query = "needle".to_owned();
+    app.jump_to_history_search_hit(&floatsuite_core::storage::HistorySearchHit {
+        id: 777,
+        method: "GET".to_owned(),
+        host: "example.com".to_owned(),
+        path: "/needle".to_owned(),
+        query: String::new(),
+        status_code: 200,
+        section: floatsuite_core::storage::HistorySearchSection::Request,
+        preview: "GET /needle".to_owned(),
+        highlight: 5..11,
+    });
+    assert_eq!(app.history.method_filter, "ALL");
+    assert!(app.history.filter.method.is_none());
+
+    // 5) `jump_to_sqlite_search_hit` seeds literal matched snippet when regex mode is active.
+    app.global_search.query = r"foo\d+bar".to_owned();
+    app.global_search.regex = true;
+    let db_path = dir.path().join(".floatsuite/data.db");
+    app.jump_to_sqlite_search_hit(&floatsuite_core::sqlite_viewer::SqliteSearchHit {
+        db_path,
+        table: "plugin_kv".to_owned(),
+        column: "value".to_owned(),
+        row_rowid: Some(1),
+        preview: "prefix foo42bar suffix".to_owned(),
+        highlight: 7..15,
+    });
+    let active_db = app.databases.values().next().expect("db tab");
+    assert_eq!(active_db.search_input, "foo42bar");
 }
