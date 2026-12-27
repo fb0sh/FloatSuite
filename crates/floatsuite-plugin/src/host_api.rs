@@ -45,8 +45,27 @@ pub(crate) const MAX_GZIP_DECOMPRESS_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RANDOM_BYTES: usize = 1024 * 1024;
 /// Maximum size allowed for a single `fs.bundle` read/write file (16 MiB).
 pub const MAX_PLUGIN_BUNDLE_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum keys stored per plugin in the shared cross-pool in-memory `floatsuite.cache`.
+const MAX_PLUGIN_CACHE_KEYS: usize = 4_096;
+/// Maximum serialized byte size of a single `floatsuite.cache` value (256 KiB).
+const MAX_PLUGIN_CACHE_VALUE_BYTES: usize = 256 * 1024;
 /// Relative filename inside each plugin's data dir used for UI `stateKey` persistence.
 const PLUGIN_UI_STATE_FILE: &str = ".ui-state.json";
+
+#[derive(Debug, Clone)]
+struct MemCacheEntry {
+    json: String,
+    expires_at: Option<Instant>,
+    updated_at: Instant,
+}
+
+impl MemCacheEntry {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|exp| now >= exp)
+    }
+}
+
+type PluginMemCacheMap = HashMap<String, HashMap<String, MemCacheEntry>>;
 
 /// Callback invoked whenever any plugin mutates its `.floatsuite/data/<plugin-id>/` storage.
 pub type StateChangeSink = Arc<dyn Fn(&str, u64) + Send + Sync>;
@@ -180,6 +199,10 @@ pub struct PluginStateStore {
     /// Lightweight per-plugin cache for declarative UI `stateKey` bindings (backed by
     /// `<workspace>/.floatsuite/data/<plugin-id>/.ui-state.json`).
     ui_state_cache: Arc<RwLock<HashMap<String, HashMap<String, serde_json::Value>>>>,
+    /// Zero-disk-IO in-memory cache (`floatsuite.cache`) shared across all 4 QuickJS worker
+    /// pools (Fast / Render / Interactive / Task), isolated per plugin and cleared on workspace
+    /// switch.
+    mem_cache: Arc<RwLock<PluginMemCacheMap>>,
     /// Lock-free-readable per-plugin revision cache so UI queries (`plugin_state_revision`)
     /// never block behind disk or SQLite writes.
     revisions: Arc<RwLock<HashMap<String, Arc<AtomicU64>>>>,
@@ -206,6 +229,7 @@ impl Default for PluginStateStore {
         Self {
             storage: PluginStorageManager::new(),
             ui_state_cache: Arc::new(RwLock::new(HashMap::new())),
+            mem_cache: Arc::new(RwLock::new(HashMap::new())),
             revisions: Arc::new(RwLock::new(HashMap::new())),
             on_change: Arc::new(RwLock::new(None)),
             bundle_roots: Arc::new(RwLock::new(HashMap::new())),
@@ -400,10 +424,14 @@ impl PluginStateStore {
     }
 
     /// Attaches (or detaches) the current workspace plugin data root (`<workspace>/.floatsuite/data`),
-    /// closing cached per-plugin SQLite handles and clearing UI state cache atomically.
+    /// closing cached per-plugin SQLite handles and clearing UI state & in-memory caches atomically.
     pub fn attach_workspace_data_dir(&self, data_dir: Option<PathBuf>) {
         self.storage.set_data_root(data_dir);
         self.ui_state_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.mem_cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -411,6 +439,191 @@ impl PluginStateStore {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    pub fn cache_get(&self, plugin_id: &str, key: &str) -> Option<String> {
+        let now = Instant::now();
+        let guard = self.mem_cache.read().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(plugin_id)?.get(key)?;
+        if entry.is_expired(now) {
+            None
+        } else {
+            Some(entry.json.clone())
+        }
+    }
+
+    pub fn cache_has(&self, plugin_id: &str, key: &str) -> bool {
+        let now = Instant::now();
+        let guard = self.mem_cache.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(plugin_id)
+            .and_then(|m| m.get(key))
+            .is_some_and(|e| !e.is_expired(now))
+    }
+
+    fn prune_plugin_cache(map: &mut HashMap<String, MemCacheEntry>, now: Instant) {
+        map.retain(|_, v| !v.is_expired(now));
+        if map.len() >= MAX_PLUGIN_CACHE_KEYS {
+            let excess = map.len() - MAX_PLUGIN_CACHE_KEYS + 1;
+            let mut oldest: Vec<(String, Instant)> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.updated_at))
+                .collect();
+            oldest.sort_by_key(|(_, ts)| *ts);
+            for (k, _) in oldest.into_iter().take(excess) {
+                map.remove(&k);
+            }
+        }
+    }
+
+    pub fn cache_set(
+        &self,
+        plugin_id: &str,
+        key: String,
+        json: String,
+        ttl_ms: Option<u64>,
+    ) -> std::result::Result<(), String> {
+        if json.len() > MAX_PLUGIN_CACHE_VALUE_BYTES {
+            return Err(format!(
+                "floatsuite.cache value exceeds {} KiB limit",
+                MAX_PLUGIN_CACHE_VALUE_BYTES / 1024
+            ));
+        }
+        let now = Instant::now();
+        let expires_at = ttl_ms
+            .filter(|&ms| ms > 0)
+            .and_then(|ms| now.checked_add(Duration::from_millis(ms)));
+        let mut guard = self.mem_cache.write().unwrap_or_else(|e| e.into_inner());
+        let map = guard.entry(plugin_id.to_owned()).or_default();
+        if !map.contains_key(&key) && map.len() >= MAX_PLUGIN_CACHE_KEYS {
+            Self::prune_plugin_cache(map, now);
+        }
+        map.insert(
+            key,
+            MemCacheEntry {
+                json,
+                expires_at,
+                updated_at: now,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn cache_set_if_absent(
+        &self,
+        plugin_id: &str,
+        key: String,
+        json: String,
+        ttl_ms: Option<u64>,
+    ) -> std::result::Result<bool, String> {
+        if json.len() > MAX_PLUGIN_CACHE_VALUE_BYTES {
+            return Err(format!(
+                "floatsuite.cache value exceeds {} KiB limit",
+                MAX_PLUGIN_CACHE_VALUE_BYTES / 1024
+            ));
+        }
+        let now = Instant::now();
+        let expires_at = ttl_ms
+            .filter(|&ms| ms > 0)
+            .and_then(|ms| now.checked_add(Duration::from_millis(ms)));
+        let mut guard = self.mem_cache.write().unwrap_or_else(|e| e.into_inner());
+        let map = guard.entry(plugin_id.to_owned()).or_default();
+        if let Some(existing) = map.get(&key)
+            && !existing.is_expired(now)
+        {
+            return Ok(false);
+        }
+        if !map.contains_key(&key) && map.len() >= MAX_PLUGIN_CACHE_KEYS {
+            Self::prune_plugin_cache(map, now);
+        }
+        map.insert(
+            key,
+            MemCacheEntry {
+                json,
+                expires_at,
+                updated_at: now,
+            },
+        );
+        Ok(true)
+    }
+
+    pub fn cache_incr(
+        &self,
+        plugin_id: &str,
+        key: String,
+        delta: f64,
+        ttl_ms: Option<u64>,
+    ) -> f64 {
+        let now = Instant::now();
+        let mut guard = self.mem_cache.write().unwrap_or_else(|e| e.into_inner());
+        let map = guard.entry(plugin_id.to_owned()).or_default();
+        let (prev_val, prev_exp) = match map.get(&key) {
+            Some(e) if !e.is_expired(now) => (
+                serde_json::from_str::<f64>(&e.json).unwrap_or(0.0),
+                e.expires_at,
+            ),
+            _ => (0.0, None),
+        };
+        let next = prev_val + delta;
+        let expires_at = match ttl_ms {
+            Some(ms) if ms > 0 => now.checked_add(Duration::from_millis(ms)),
+            Some(_) => None,
+            None => prev_exp,
+        };
+        if !map.contains_key(&key) && map.len() >= MAX_PLUGIN_CACHE_KEYS {
+            Self::prune_plugin_cache(map, now);
+        }
+        let json = if next.fract() == 0.0 && next.abs() <= 9_007_199_254_740_991.0 {
+            (next as i64).to_string()
+        } else {
+            next.to_string()
+        };
+        map.insert(
+            key,
+            MemCacheEntry {
+                json,
+                expires_at,
+                updated_at: now,
+            },
+        );
+        next
+    }
+
+    pub fn cache_delete(&self, plugin_id: &str, key: &str) -> bool {
+        let now = Instant::now();
+        let mut guard = self.mem_cache.write().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_mut(plugin_id)
+            .and_then(|m| m.remove(key))
+            .is_some_and(|e| !e.is_expired(now))
+    }
+
+    pub fn cache_clear(&self, plugin_id: &str) {
+        let mut guard = self.mem_cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.remove(plugin_id);
+    }
+
+    pub fn cache_keys(&self, plugin_id: &str, prefix: Option<&str>) -> Vec<String> {
+        let now = Instant::now();
+        let guard = self.mem_cache.read().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.get(plugin_id) else {
+            return Vec::new();
+        };
+        let mut keys: Vec<String> = map
+            .iter()
+            .filter(|(k, v)| !v.is_expired(now) && prefix.is_none_or(|p| k.starts_with(p)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    pub fn cache_size(&self, plugin_id: &str) -> usize {
+        let now = Instant::now();
+        let guard = self.mem_cache.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(plugin_id).map_or(0, |m| {
+            m.values().filter(|v| !v.is_expired(now)).count()
+        })
     }
 
     pub fn workspace_data_dir(&self) -> Option<PathBuf> {
@@ -1198,6 +1411,10 @@ pub(crate) fn install_host_api<'js>(
     api_obj.set(
         "data",
         build_data_obj(ctx, active_plugin.clone(), state_store.clone())?,
+    )?;
+    api_obj.set(
+        "cache",
+        build_cache_obj(ctx, active_plugin.clone(), state_store.clone())?,
     )?;
     api_obj.set(
         "bundle",
@@ -3042,6 +3259,188 @@ fn build_bundle_obj<'js>(
     Ok(obj)
 }
 
+fn build_cache_obj<'js>(
+    ctx: &Ctx<'js>,
+    active_plugin: ActivePluginTag,
+    state_store: PluginStateStore,
+) -> Result<Object<'js>> {
+    let obj = Object::new(ctx.clone())?;
+
+    // get(key, defaultValue?)
+    {
+        let tag = active_plugin.clone();
+        let store = state_store.clone();
+        obj.set(
+            "get",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, key: String, default_val: Opt<Value<'js>>| -> Result<Value<'js>> {
+                    let pid = tag.get();
+                    if let Some(raw) = store.cache_get(&pid, &key) {
+                        return ctx.json_parse(raw);
+                    }
+                    Ok(default_val
+                        .0
+                        .filter(|v| !v.is_undefined())
+                        .unwrap_or_else(|| Value::new_null(ctx.clone())))
+                },
+            )?,
+        )?;
+    }
+
+    // has(key)
+    {
+        let tag = active_plugin.clone();
+        let store = state_store.clone();
+        obj.set(
+            "has",
+            Function::new(ctx.clone(), move |key: String| -> bool {
+                store.cache_has(&tag.get(), &key)
+            })?,
+        )?;
+    }
+
+    // set(key, value, ttlMs?)
+    {
+        let tag = active_plugin.clone();
+        let store = state_store.clone();
+        obj.set(
+            "set",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, key: String, val: Value<'js>, ttl_ms: Opt<f64>| -> Result<bool> {
+                    tag.ensure_not_render("floatsuite.cache.set")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let json = match ctx.json_stringify(val)? {
+                        Some(s) => s.to_string()?,
+                        None => "null".to_owned(),
+                    };
+                    let ttl = ttl_ms
+                        .0
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v.round() as u64);
+                    store
+                        .cache_set(&tag.get(), key, json, ttl)
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    // setIfAbsent(key, value, ttlMs?) -> boolean
+    {
+        let tag = active_plugin.clone();
+        let store = state_store.clone();
+        obj.set(
+            "setIfAbsent",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, key: String, val: Value<'js>, ttl_ms: Opt<f64>| -> Result<bool> {
+                    tag.ensure_not_render("floatsuite.cache.setIfAbsent")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let json = match ctx.json_stringify(val)? {
+                        Some(s) => s.to_string()?,
+                        None => "null".to_owned(),
+                    };
+                    let ttl = ttl_ms
+                        .0
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v.round() as u64);
+                    store
+                        .cache_set_if_absent(&tag.get(), key, json, ttl)
+                        .map_err(|e| throw_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    // incr(key, delta = 1, ttlMs?) -> number
+    {
+        let tag = active_plugin.clone();
+        let store = state_store.clone();
+        obj.set(
+            "incr",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, key: String, delta: Opt<f64>, ttl_ms: Opt<f64>| -> Result<f64> {
+                    tag.ensure_not_render("floatsuite.cache.incr")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let d = delta.0.filter(|v| v.is_finite()).unwrap_or(1.0);
+                    let ttl = ttl_ms
+                        .0
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| v.round() as u64);
+                    Ok(store.cache_incr(&tag.get(), key, d, ttl))
+                },
+            )?,
+        )?;
+    }
+
+    // delete(key) -> boolean
+    {
+        let tag = active_plugin.clone();
+        let store = state_store.clone();
+        obj.set(
+            "delete",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String| -> Result<bool> {
+                tag.ensure_not_render("floatsuite.cache.delete")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                Ok(store.cache_delete(&tag.get(), &key))
+            })?,
+        )?;
+    }
+
+    // clear()
+    {
+        let tag = active_plugin.clone();
+        let store = state_store.clone();
+        obj.set(
+            "clear",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<bool> {
+                tag.ensure_not_render("floatsuite.cache.clear")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                store.cache_clear(&tag.get());
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    // keys(prefix?) -> string[]
+    {
+        let tag = active_plugin.clone();
+        let store = state_store.clone();
+        obj.set(
+            "keys",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, prefix: Opt<String>| -> Result<Array<'js>> {
+                    let keys = store.cache_keys(&tag.get(), prefix.0.as_deref());
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, k) in keys.into_iter().enumerate() {
+                        arr.set(i, k)?;
+                    }
+                    Ok(arr)
+                },
+            )?,
+        )?;
+    }
+
+    // size() -> number
+    {
+        let tag = active_plugin;
+        let store = state_store;
+        obj.set(
+            "size",
+            Function::new(ctx.clone(), move || -> usize {
+                store.cache_size(&tag.get())
+            })?,
+        )?;
+    }
+
+    Ok(obj)
+}
+
 fn js_val_to_json<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<serde_json::Value> {
     if val.is_undefined() || val.is_null() {
         return Ok(serde_json::Value::Null);
@@ -4566,5 +4965,71 @@ mod tests {
                 .expect("eval history multi-header");
             assert!(ok);
         });
+    }
+
+    #[test]
+    fn floatsuite_cache_shares_across_isolated_vm_pools_respects_ttl_and_clears_on_workspace_switch() {
+        let store = PluginStateStore::new();
+        let sink: LogSink = Arc::new(|_, _, _| {});
+
+        // Simulate two completely separate QuickJS VMs (e.g. Fast pool vs Task pool).
+        let rt_fast = rquickjs::Runtime::new().expect("rt fast");
+        let ctx_fast = rquickjs::Context::full(&rt_fast).expect("ctx fast");
+        let inv_fast = ActiveInvocationContext::default();
+        inv_fast.begin("fp-plugin", HookKind::Request, 5_000, None);
+
+        let rt_task = rquickjs::Runtime::new().expect("rt task");
+        let ctx_task = rquickjs::Context::full(&rt_task).expect("ctx task");
+        let inv_task = ActiveInvocationContext::default();
+        inv_task.begin("fp-plugin", HookKind::Task, 5_000, None);
+
+        ctx_fast.with(|c| {
+            install_host_api(&c, inv_fast.clone(), sink.clone(), store.clone()).expect("install");
+            let ok: bool = c
+                .eval(
+                    r#"(function() {
+                        if (!floatsuite.cache.setIfAbsent("seen:10.0.0.1", { hit: true }, 60000)) {
+                            throw new Error("first setIfAbsent must return true");
+                        }
+                        if (floatsuite.cache.setIfAbsent("seen:10.0.0.1", { hit: false }, 60000)) {
+                            throw new Error("duplicate setIfAbsent must return false");
+                        }
+                        if (floatsuite.cache.incr("hits", 2) !== 2) throw new Error("incr 1");
+                        if (floatsuite.cache.incr("hits") !== 3) throw new Error("incr 2");
+                        floatsuite.cache.set("short", "bye", 15);
+                        return true;
+                    })()"#,
+                )
+                .expect("fast eval");
+            assert!(ok);
+        });
+
+        // Task VM sees values written by Fast VM immediately with zero disk IO!
+        ctx_task.with(|c| {
+            install_host_api(&c, inv_task.clone(), sink.clone(), store.clone()).expect("install");
+            let ok: bool = c
+                .eval(
+                    r#"(function() {
+                        const v = floatsuite.cache.get("seen:10.0.0.1");
+                        if (!v || v.hit !== true) throw new Error("missing cross-pool cache");
+                        if (floatsuite.cache.get("hits") !== 3) throw new Error("missing incr");
+                        if (floatsuite.cache.keys("seen:").length !== 1) throw new Error("keys prefix");
+                        if (floatsuite.cache.size() < 2) throw new Error("size");
+                        return true;
+                    })()"#,
+                )
+                .expect("task eval");
+            assert!(ok);
+        });
+
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            store.cache_get("fp-plugin", "short").is_none(),
+            "TTL entry must expire after 15ms"
+        );
+
+        // Switching workspaces clears mem_cache so project A never leaks into project B.
+        store.attach_workspace_data_dir(None);
+        assert_eq!(store.cache_size("fp-plugin"), 0);
     }
 }

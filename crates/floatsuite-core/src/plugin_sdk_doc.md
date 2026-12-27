@@ -1,6 +1,6 @@
 <!-- FloatSuite 内置维护文档：每次启动时自动与当前版本同步至 ~/.floatsuite/docs/PLUGIN_SDK.md -->
 
-# FloatSuite 插件开发手册（Plugin SDK v2.5）
+# FloatSuite 插件开发手册（Plugin SDK v2.6）
 
 > 适用对象：人类开发者与 AI 编程助手（内置 AI / Claude Code / Cursor / Codex / Antigravity 等）。  
 > 命名空间：`globalThis.floatsuite`（以及全局 `fetch()` 与完整 `async`/`await` 支持；兼容别名 `globalThis.fs` 指向同一对象，新插件请统一使用 `floatsuite.*`）。
@@ -327,12 +327,12 @@ export function onSearch(query, ctx) {
 - `"floatsuite"` 对象字段：`id`（可选覆盖 `name`）、`displayName`（UI 展示中文名，兼容 `name`）、`priority`（默认 `100`）、`scopes`（`[]` 不拦截，`"*"` 全部，`"*.example.com"`，`"host:8443/v1/*"`）、`methods`、`contentTypes`、`maxBodyBytes`（默认 `1 MiB`，上限 `10 MiB`）、`actions`（10 处右键目标：`"history"`, `"history.request"`, `"history.response"`, `"proxy"`, `"proxy.request"`, `"repeater"`, `"repeater.response"`, `"file"`, `"folder"`, `"editor"`）、**`ignoreSelfProxy`**（SDK v2.5，默认 `true`，自动跳过指向 FloatSuite 本机代理监听地址的回环流量）、**`observeOnly`**（SDK v2.5，默认 `false`；设为 `true` 时只读观察流量，不应用任何线缆改写、不拷贝修改后的 Body，响应钩子仍允许附加 History `tags`/`note`）。
 - 向后兼容：若入口 JS 仍导出了 `export const manifest = { ... }`，其显式字段会覆盖 `package.json` 对应项；新插件**无需**在 JS 中重复写 `export const manifest`。
 
-### 5.2 Hook 对象便捷方法（SDK v2 / v2.5）
+### 5.2 Hook 对象便捷方法（SDK v2 / v2.6）
 - **`req`**（`onRequest` / `onResponse` / `onAction`）：
-  - 原有属性：`scheme`, `host`, `port`, `method`, `path`, `query`, **`origin`**（SDK v2.5：`"proxy" | "repeater" | "history"`）, `target`, `url`, `bodyLen`, `headers`, `getHeader(name)`, 懒加载 `body` / `bodyBytes`
+  - 原有属性：`scheme`, `host`, `port`, `method`, `path`, `query`, **`origin`**（`"proxy" | "repeater" | "history"`）, `target`, `url`, `bodyLen`, **`headerHash`**（SDK v2.6：Rust 原生 64 位 16 字符 hex 摘要，零 JS 循环）, **`bodyHash`**（SDK v2.6：惰性 SHA-256 hex，未访问时不解码 body）, `headers`, `getHeader(name)`, 懒加载 `body` / `bodyBytes`
   - **v2 便捷方法**：`req.header(name)`（大小写不敏感，返回 `string | null`）、`req.headersAll(name)`、`req.json(fallback?)`、`req.params`（解析后的 query 对象）、`req.cookies`（解析后的 Cookie 对象）、`req.replay(overrides?)`、`req.openInRepeater(overrides?)`、`req.toCurl()`
 - **`res`**（`onResponse` / `onAction`）：
-  - 原有属性：`status`, `reason`, `bodyLen`, `headers`, `getHeader(name)`, 自动解压懒加载 `body` / `bodyBytes`
+  - 原有属性：`status`, `reason`, `bodyLen`, **`headerHash`**（SDK v2.6：Rust 原生 64 位规范化响应头摘要）, **`bodyHash`**（SDK v2.6：惰性 SHA-256 hex，不访问不触发解压）, `headers`, `getHeader(name)`, 自动解压懒加载 `body` / `bodyBytes`
   - **v2 便捷方法**：`res.header(name)`、`res.headersAll(name)`、`res.json(fallback?)`、`res.cookies`、`res.setCookies`
 - **`ctx`**（`onAction` / `onEvent`）：
   - **v2 便捷方法**：`ctx.notify(msg, tone?)`、`ctx.copy(text)`、`ctx.setBadge(val, tone?)`、`ctx.openRepeater(overrides?)`、`ctx.sendToTerminal(cmd, opts?)`
@@ -373,11 +373,22 @@ export function onSearch(query, ctx) {
   - `floatsuite.http.client(defaults?)`：返回带自动 Cookie Jar（`client.jar.{get,set,delete,clear,toHeader}`）的可复用客户端，支持 `baseUrl`、`headers`、`cookies`、`proxy`、`timeoutMs`、`retries`、`followRedirects`（跨 302 自动捕获并传递 `Set-Cookie`），提供 `.get/.post/.put/.delete/.patch/.head/.options/.request/.raw/.batch/.tryGet/.tryPost/.tryRequest/.setHeader/.setCookie/.cookies/.clearCookies/.extend`。
   - `floatsuite.http.parseRaw(raw)` / `buildRaw(req)` / `toCurl(req)` / `replay(reqOrHistoryOrId, overrides?)`
   - `floatsuite.http.batch(reqs, { concurrency?, delayMs?, defaults?, onResult?, onProgress?, task?, stopOnMatch?, recordToHistory? })`
-- **原始非 HTTP 协议与 DNS**：
+- **原始非 HTTP 协议、DNS 与 TLS 证书指纹**：
   - `floatsuite.net.{tcpSend, tlsSend, udpSend, probePort}`（仅用于非 HTTP 原始协议探测）
   - `floatsuite.dns.lookup(host)`
+  - **`floatsuite.tls.certInfo(host, port?)` / `certInfo({ host, port?, sni?, proxy?, timeoutMs? })`**（SDK v2.6）：抓取目标站点 TLS 叶子证书，返回 `{ host, port, subject, subjectCn, issuer, issuerCn, sans, sha256, sha1, serialHex, notBefore, notAfter, selfSigned, chainLength, derBase64, durationMs }`（自动兼容自签名证书）
 
-### 6.2 插件独立存储目录：`floatsuite.data`（`.floatsuite/data/<plugin-id>/`）
+### 6.2 跨池共享内存缓存：`floatsuite.cache`（SDK v2.6，热路径安全）
+
+> **跨 4 池零磁盘 IO 共享**：`onRequest` / `onResponse` / `render` / `onEvent` / `onTask` 四个隔离 QuickJS 池共享同一份 Rust 宿主内存缓存（按插件隔离，切换工作区自动清空，单插件最多 `4,096` 个 key、单值上限 `256 KiB`）。微秒级读写、不碰磁盘，特别适合在代理热路径做主机去重与跨池共享已知状态。
+
+- `floatsuite.cache.get(key, defaultValue?)` / `has(key)` / `keys(prefix?)` / `size()`（只读，含 `render` / `onSearch` 在内全部钩子可用）
+- `floatsuite.cache.set(key, value, ttlMs?)`（支持可选 `ttlMs` 自动过期）
+- `floatsuite.cache.setIfAbsent(key, value, ttlMs?)` → 原子判断并写入，首次命中返回 `true`，已存在且未过期返回 `false`（代理热路径去重推荐）
+- `floatsuite.cache.incr(key, delta = 1, ttlMs?)` → 原子计数并返回最新数值
+- `floatsuite.cache.delete(key)` / `clear()`
+
+### 6.3 插件独立存储目录：`floatsuite.data`（`.floatsuite/data/<plugin-id>/`）
 
 > **隔离与跨池可见契约**：每个插件在当前工作区下独占一个沙箱目录 `<workspace>/.floatsuite/data/<plugin-id>/`（按工作区隔离、禁止 `..`/符号链接逃逸，单文件上限 `16 MiB`）。插件可自由选择存 JSON、JSONL、TXT、CSV、二进制文件，或用内置 SQLite 能力在自己目录内建任意 `.db` 库（无共享 `data.db`，无强制表名前缀）。所有写操作在全部 4 个执行池间立即可见，并自动刷新打开中的插件页；`render()` / `onSearch()` 中仅允许只读操作。
 
@@ -395,7 +406,7 @@ export function onSearch(query, ctx) {
   - 在 `<workspace>/.floatsuite/data/<plugin-id>/<relPath>` 打开 WAL 模式 SQLite 数据库（点击侧栏该 `.db` 文件可直接用内置只读 SQLite 预览器查看），表名完全由插件自定（仅禁用 `ATTACH`/`DETACH`/`LOAD_EXTENSION` 保沙箱，单次查询上限 `20,000` 行 / `5s`）。
   - 返回句柄：`{ path, exec(sql, params?), query(sql, params?), queryOne(sql, params?), tables(), transaction(fn) }`（`params` 支持 `?` 数组或 `{ name: val }` 命名参数）。
 
-### 6.3 工作台联动、后台任务与渗透工具库
+### 6.4 工作台联动、后台任务与渗透工具库
 
 - **后台任务（SDK v2.5 增强）**：
   - `floatsuite.task.spawn(name, payload?, { title?, timeoutMs?, dedupeKey?, ref? })` → 返回任务摘要（`ref` 与 `dedupeKey` 相互独立，互不覆盖）；
@@ -410,4 +421,4 @@ export function onSearch(query, ctx) {
   - `floatsuite.notice.{push, update, dismiss, clear}`、`floatsuite.notify(msg, tone?)`
   - `floatsuite.badge.{set, clear}`、`floatsuite.clipboard.{read, write}`、`floatsuite.terminal.run(cmd, opts?)`
 - **本机命令与文件**：`floatsuite.exec`、`floatsuite.shell`、`floatsuite.file.*`、`floatsuite.env.*`、`floatsuite.bundle.*`
-- **渗透工具库**：`floatsuite.crypto.*`、`floatsuite.encoding.*`、`floatsuite.compress.*`、`floatsuite.httpUtil.*`、`floatsuite.log.{info, warn, error}`
+- **渗透工具库**：`floatsuite.crypto.*`、`floatsuite.encoding.*`、`floatsuite.compress.*`、`floatsuite.httpUtil.*`（含 SDK v2.6 新增 **`faviconHash(bytes)`**，计算 Shodan / FOFA 标准有符号 MurmurHash3 图标指纹）、`floatsuite.log.{info, warn, error}`

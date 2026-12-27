@@ -827,6 +827,155 @@ pub fn show_markdown_streaming(
     );
 }
 
+/// Returns whether `block` can be merged with adjacent prose blocks into one unified selectable
+/// `cpui::RichText` so users can drag-select across arbitrary paragraphs, subheadings (H4–H6),
+/// and plain bullet/ordered list items without hitting single-block selection walls.
+fn is_mergeable_prose_block(block: &CachedMdBlock) -> bool {
+    match block {
+        CachedMdBlock::Paragraph(_) => true,
+        CachedMdBlock::Heading { level, .. } => *level >= 4,
+        CachedMdBlock::List(items) => items.iter().all(|it| it.checked.is_none()),
+        _ => false,
+    }
+}
+
+/// Renders a contiguous slice of prose blocks (`Paragraph`, `H4..=H6`, plain `List`) inside one
+/// single `.selectable()` `RichText`, preserving exact inline styling (bold, italic, inline code
+/// pills, links, strikethrough, muted list markers) while allowing free multi-paragraph selection.
+fn render_merged_prose_blocks(
+    ui: &mut Ui<'_>,
+    blocks: &[CachedMdBlock],
+    in_muted_quote: bool,
+    out_action: &mut Option<MarkdownAction>,
+) {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let code_inline_bg = t.foreground.alpha(if is_dark { 0.12 } else { 0.075 });
+    let base_color = if in_muted_quote {
+        t.muted_foreground
+    } else {
+        t.foreground
+    };
+    let muted_color = t.muted_foreground;
+    let accent = t.accent;
+    let (sz, lh) = if in_muted_quote {
+        (12.0, 18.0)
+    } else {
+        (12.5, 19.0)
+    };
+
+    let mut rt_theme = t;
+    rt_theme.muted = code_inline_bg;
+    rt_theme.accent = accent;
+
+    let clicked = ui.with_theme(rt_theme, |ui| {
+        ui.rich_text::<String>(|rt| {
+            for (i, blk) in blocks.iter().enumerate() {
+                if i > 0 {
+                    let prev_is_heading = matches!(blocks[i - 1], CachedMdBlock::Heading { .. });
+                    let sep = if prev_is_heading { "\n" } else { "\n\n" };
+                    rt.text(sep);
+                }
+                match blk {
+                    CachedMdBlock::Paragraph(inlines) => {
+                        emit_inline_nodes(
+                            rt,
+                            inlines,
+                            InlineStyle {
+                                bold: false,
+                                italic: false,
+                                strike: false,
+                                code: false,
+                                link_url: None,
+                            },
+                            base_color,
+                            muted_color,
+                            accent,
+                            code_inline_bg,
+                        );
+                    }
+                    CachedMdBlock::Heading { level, inlines } => {
+                        let heading_color = if *level >= 5 || in_muted_quote {
+                            muted_color
+                        } else {
+                            base_color
+                        };
+                        emit_inline_nodes(
+                            rt,
+                            inlines,
+                            InlineStyle {
+                                bold: true,
+                                italic: false,
+                                strike: false,
+                                code: false,
+                                link_url: None,
+                            },
+                            heading_color,
+                            muted_color,
+                            accent,
+                            code_inline_bg,
+                        );
+                    }
+                    CachedMdBlock::List(items) => {
+                        for (item_i, item) in items.iter().enumerate() {
+                            if item_i > 0 {
+                                rt.text("\n");
+                            }
+                            if item.indent_level > 0 {
+                                let indent = "  ".repeat(usize::from(item.indent_level));
+                                rt.text(indent);
+                            }
+                            match &item.kind {
+                                MdListKind::Bullet => {
+                                    let bullet = match item.indent_level {
+                                        0 => "• ",
+                                        1 => "◦ ",
+                                        _ => "▪ ",
+                                    };
+                                    rt.text(bullet).text_color(if item.indent_level == 0 {
+                                        base_color
+                                    } else {
+                                        muted_color
+                                    });
+                                }
+                                MdListKind::Ordered(marker) => {
+                                    rt.text(format!("{marker} "))
+                                        .tabular_nums(true)
+                                        .text_color(muted_color);
+                                }
+                            }
+                            emit_inline_nodes(
+                                rt,
+                                &item.inlines,
+                                InlineStyle {
+                                    bold: false,
+                                    italic: false,
+                                    strike: false,
+                                    code: false,
+                                    link_url: None,
+                                },
+                                base_color,
+                                muted_color,
+                                accent,
+                                code_inline_bg,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .text_size(sz)
+        .line_height(lh)
+        .w_fill()
+        .selectable()
+        .clicked_key()
+    });
+    if let Some(url) = clicked {
+        *out_action = Some(MarkdownAction::OpenLink(url));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_blocks(
     ui: &mut Ui<'_>,
@@ -842,10 +991,23 @@ fn render_blocks(
     let gap = if scope_key == 0 { 7 } else { 5 };
 
     ui.column().w_fill().min_w(0).gap(gap).children(|ui| {
-        for (idx, block) in blocks.iter().enumerate() {
+        let mut idx = 0usize;
+        while idx < blocks.len() {
             let block_key = scope_key
                 .wrapping_mul(31)
                 .wrapping_add(idx as u64 + 1);
+            if is_mergeable_prose_block(&blocks[idx]) {
+                let start = idx;
+                while idx < blocks.len() && is_mergeable_prose_block(&blocks[idx]) {
+                    idx += 1;
+                }
+                ui.key(("md_prose", msg_id, block_key), |ui| {
+                    render_merged_prose_blocks(ui, &blocks[start..idx], in_muted_quote, out_action);
+                });
+                continue;
+            }
+            let block = &blocks[idx];
+            idx += 1;
             ui.key(("md_blk", msg_id, block_key), |ui| match block {
                 CachedMdBlock::Heading { level, inlines } => {
                     let (sz, lh, muted) = match level {

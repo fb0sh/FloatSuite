@@ -1857,6 +1857,7 @@ fn build_js_request<'js>(
     obj.set("target", combine_path_and_query(path, query))?;
     obj.set("url", format_request_url(scheme, host, port, path, query))?;
     obj.set("bodyLen", body.len())?;
+    obj.set("headerHash", compute_headers_hash(headers))?;
 
     let hdr_obj = build_js_headers(ctx, headers)?;
     obj.set("headers", hdr_obj)?;
@@ -1881,6 +1882,7 @@ fn build_js_response<'js>(
     obj.set("status", i32::from(status))?;
     obj.set("reason", reason)?;
     obj.set("bodyLen", body.len())?;
+    obj.set("headerHash", compute_headers_hash(headers))?;
 
     let hdr_obj = build_js_headers(ctx, headers)?;
     obj.set("headers", hdr_obj)?;
@@ -1889,6 +1891,33 @@ fn build_js_response<'js>(
         install_lazy_body_props(ctx, &obj, body, content_encoding, body_accessed_flag)?;
     attach_global_prototype(ctx, &obj, "__floatsuite_hook_res_proto");
     Ok((obj, body_slot))
+}
+
+/// Computes a fast, order-insensitive 64-bit FNV-1a lowercase hex digest of HTTP headers
+/// (lowercased names, trimmed values, preserving multi-value order per name) for zero-JS-loop
+/// fingerprinting in `onRequest` / `onResponse`.
+pub(crate) fn compute_headers_hash(headers: &[(String, String)]) -> String {
+    let mut normalized: Vec<(String, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim()))
+        .collect();
+    normalized.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for (k, v) in normalized {
+        for b in k.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= u64::from(b':');
+        hash = hash.wrapping_mul(0x100000001b3);
+        for b in v.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= u64::from(b'\n');
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
 
 fn build_js_headers<'js>(
@@ -2023,7 +2052,8 @@ fn install_lazy_body_props<'js>(
     )?;
 
     // Getter + setter for `bodyBytes` (`Uint8Array`)
-    let get_bytes_fn = resolve_bytes;
+    let get_bytes_fn = resolve_bytes.clone();
+    let get_hash_fn = resolve_bytes;
     let set_bytes_ov = Arc::clone(&override_body);
     let set_bytes_flag = body_accessed_flag;
     target.prop(
@@ -2044,6 +2074,17 @@ fn install_lazy_body_props<'js>(
                 Ok(())
             },
         )
+        .configurable(),
+    )?;
+
+    // Lazy read-only `bodyHash` (lowercase SHA-256 hex); never decodes body unless accessed.
+    target.prop(
+        "bodyHash",
+        Accessor::new_get(move || -> String {
+            use sha2::{Digest, Sha256};
+            let bytes = get_hash_fn();
+            hex::encode(Sha256::digest(&bytes))
+        })
         .configurable(),
     )?;
 

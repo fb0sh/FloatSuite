@@ -4130,9 +4130,401 @@ pub(crate) fn install_net_api<'js>(
 ) -> Result<()> {
     fs_obj.set("http", build_http_obj(ctx, inv.clone(), state.clone())?)?;
     fs_obj.set("net", build_net_obj(ctx, inv.clone(), state.clone())?)?;
-    fs_obj.set("dns", build_dns_obj(ctx, inv, state)?)?;
+    fs_obj.set("dns", build_dns_obj(ctx, inv.clone(), state.clone())?)?;
+    fs_obj.set("tls", build_tls_obj(ctx, inv, state)?)?;
     ctx.eval::<(), _>(FETCH_SHIM_JS)?;
     Ok(())
+}
+
+#[derive(Debug, Default)]
+struct ParsedX509Info {
+    subject: String,
+    subject_cn: String,
+    issuer: String,
+    issuer_cn: String,
+    serial_hex: String,
+    not_before: String,
+    not_after: String,
+    sans: Vec<String>,
+}
+
+fn der_read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &len_byte = input.get(1)?;
+    let (len, hdr_len) = if len_byte & 0x80 == 0 {
+        (usize::from(len_byte), 2usize)
+    } else {
+        let count = usize::from(len_byte & 0x7f);
+        if count == 0 || count > 4 || input.len() < 2 + count {
+            return None;
+        }
+        let mut val = 0usize;
+        for &b in &input[2..2 + count] {
+            val = (val << 8) | usize::from(b);
+        }
+        (val, 2 + count)
+    };
+    let end = hdr_len.checked_add(len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[hdr_len..end], &input[end..]))
+}
+
+fn parse_x509_name(name_bytes: &[u8]) -> (String, String) {
+    let mut parts = Vec::new();
+    let mut cn = String::new();
+    let mut rest = name_bytes;
+    while let Some((tag, set_val, next)) = der_read_tlv(rest) {
+        rest = next;
+        if tag != 0x31 {
+            continue;
+        }
+        let mut set_rest = set_val;
+        while let Some((seq_tag, seq_val, set_next)) = der_read_tlv(set_rest) {
+            set_rest = set_next;
+            if seq_tag != 0x30 {
+                continue;
+            }
+            let Some((oid_tag, oid_val, after_oid)) = der_read_tlv(seq_val) else {
+                continue;
+            };
+            if oid_tag != 0x06 {
+                continue;
+            }
+            let Some((_, str_val, _)) = der_read_tlv(after_oid) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(str_val).into_owned();
+            let key = match oid_val {
+                [0x55, 0x04, 0x03] => {
+                    if cn.is_empty() {
+                        cn = text.clone();
+                    }
+                    "CN"
+                }
+                [0x55, 0x04, 0x0a] => "O",
+                [0x55, 0x04, 0x0b] => "OU",
+                [0x55, 0x04, 0x06] => "C",
+                [0x55, 0x04, 0x07] => "L",
+                [0x55, 0x04, 0x08] => "ST",
+                _ => continue,
+            };
+            parts.push(format!("{key}={text}"));
+        }
+    }
+    (parts.join(", "), cn)
+}
+
+fn format_asn1_time(tag: u8, bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    if tag == 0x17 && raw.len() >= 12 {
+        // UTCTime: YYMMDDHHMMSSZ
+        let yy: u32 = raw[0..2].parse().unwrap_or(0);
+        let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+        return format!(
+            "{year:04}-{}-{}T{}:{}:{}Z",
+            &raw[2..4],
+            &raw[4..6],
+            &raw[6..8],
+            &raw[8..10],
+            &raw[10..12]
+        );
+    }
+    if tag == 0x18 && raw.len() >= 14 {
+        // GeneralizedTime: YYYYMMDDHHMMSSZ
+        return format!(
+            "{}-{}-{}T{}:{}:{}Z",
+            &raw[0..4],
+            &raw[4..6],
+            &raw[6..8],
+            &raw[8..10],
+            &raw[10..12],
+            &raw[12..14]
+        );
+    }
+    raw.into_owned()
+}
+
+fn parse_x509_sans(ext_bytes: &[u8], out: &mut Vec<String>) {
+    // Extensions ::= SEQUENCE OF Extension
+    let Some((0x30, mut rest, _)) = der_read_tlv(ext_bytes) else {
+        return;
+    };
+    while let Some((0x30, ext_val, next)) = der_read_tlv(rest) {
+        rest = next;
+        let Some((0x06, oid, after_oid)) = der_read_tlv(ext_val) else {
+            continue;
+        };
+        // OID 2.5.29.17 (id-ce-subjectAltName)
+        if oid != [0x55, 0x1d, 0x11] {
+            continue;
+        }
+        let mut ext_rest = after_oid;
+        while let Some((tag, val, n)) = der_read_tlv(ext_rest) {
+            ext_rest = n;
+            if tag == 0x04 {
+                if let Some((0x30, mut gn_rest, _)) = der_read_tlv(val) {
+                    while let Some((gn_tag, gn_val, gn_next)) = der_read_tlv(gn_rest) {
+                        gn_rest = gn_next;
+                        match gn_tag {
+                            0x82 => {
+                                // dNSName (IA5String)
+                                let dns = String::from_utf8_lossy(gn_val).into_owned();
+                                if !dns.is_empty() {
+                                    out.push(dns);
+                                }
+                            }
+                            0x87 if gn_val.len() == 4 => {
+                                out.push(
+                                    std::net::Ipv4Addr::new(
+                                        gn_val[0], gn_val[1], gn_val[2], gn_val[3],
+                                    )
+                                    .to_string(),
+                                );
+                            }
+                            0x87 if gn_val.len() == 16 => {
+                                let mut arr = [0u8; 16];
+                                arr.copy_from_slice(gn_val);
+                                out.push(std::net::Ipv6Addr::from(arr).to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn parse_x509_cert_info(der: &[u8]) -> ParsedX509Info {
+    let mut info = ParsedX509Info::default();
+    let Some((0x30, cert_seq, _)) = der_read_tlv(der) else {
+        return info;
+    };
+    let Some((0x30, mut tbs, _)) = der_read_tlv(cert_seq) else {
+        return info;
+    };
+    // Optional [0] EXPLICIT Version
+    if tbs.first() == Some(&0xa0)
+        && let Some((_, _, next)) = der_read_tlv(tbs)
+    {
+        tbs = next;
+    }
+    // serialNumber (INTEGER)
+    if let Some((0x02, serial, next)) = der_read_tlv(tbs) {
+        info.serial_hex = hex::encode(serial);
+        tbs = next;
+    } else {
+        return info;
+    }
+    // signature AlgorithmIdentifier
+    let Some((_, _, next)) = der_read_tlv(tbs) else {
+        return info;
+    };
+    tbs = next;
+    // issuer Name
+    if let Some((0x30, issuer_bytes, next)) = der_read_tlv(tbs) {
+        let (full, cn) = parse_x509_name(issuer_bytes);
+        info.issuer = full;
+        info.issuer_cn = cn;
+        tbs = next;
+    } else {
+        return info;
+    }
+    // validity SEQUENCE { notBefore, notAfter }
+    if let Some((0x30, validity_bytes, next)) = der_read_tlv(tbs) {
+        if let Some((t1, v1, rem)) = der_read_tlv(validity_bytes) {
+            info.not_before = format_asn1_time(t1, v1);
+            if let Some((t2, v2, _)) = der_read_tlv(rem) {
+                info.not_after = format_asn1_time(t2, v2);
+            }
+        }
+        tbs = next;
+    } else {
+        return info;
+    }
+    // subject Name
+    if let Some((0x30, subject_bytes, next)) = der_read_tlv(tbs) {
+        let (full, cn) = parse_x509_name(subject_bytes);
+        info.subject = full;
+        info.subject_cn = cn;
+        tbs = next;
+    } else {
+        return info;
+    }
+    // subjectPublicKeyInfo + optional [1]/[2]/[3] extensions
+    while let Some((tag, val, next)) = der_read_tlv(tbs) {
+        tbs = next;
+        if tag == 0xa3 {
+            parse_x509_sans(val, &mut info.sans);
+            break;
+        }
+    }
+    info
+}
+
+fn build_tls_obj<'js>(
+    ctx: &Ctx<'js>,
+    inv: ActiveInvocationContext,
+    state: PluginStateStore,
+) -> Result<Object<'js>> {
+    let tls_obj = Object::new(ctx.clone())?;
+    tls_obj.set(
+        "certInfo",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, first: Value<'js>, port_opt: Opt<i32>| -> Result<Value<'js>> {
+                inv.ensure_not_render("floatsuite.tls.certInfo")
+                    .map_err(|e| throw_err(&ctx, e))?;
+                let (host, port, sni, timeout_ms, proxy_override) =
+                    if let Some(s) = first.as_string() {
+                        let h = s.to_string()?;
+                        let p = port_opt.0.unwrap_or(443);
+                        if !(1..=65535).contains(&p) {
+                            return Err(throw_err(&ctx, "floatsuite.tls.certInfo: invalid port"));
+                        }
+                        (h, p as u16, None, 5_000u64, None)
+                    } else if let Some(obj) = first.as_object() {
+                        let h = opt_string(obj, "host")?
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| {
+                                throw_err(&ctx, "floatsuite.tls.certInfo requires 'host'")
+                            })?;
+                        let p = parse_valid_port(&ctx, obj, Some(443), "floatsuite.tls.certInfo")?;
+                        let sni = opt_string(obj, "sni")?.filter(|s| !s.trim().is_empty());
+                        let tms =
+                            opt_u64(obj, "timeoutMs", 5_000)?.clamp(100, MAX_HTTP_TIMEOUT_MS);
+                        let pxy = opt_string(obj, "proxy")?;
+                        (h, p, sni, tms, pxy)
+                    } else {
+                        return Err(throw_err(
+                            &ctx,
+                            "floatsuite.tls.certInfo expects (host, port?) or { host, port?, sni?, timeoutMs? }",
+                        ));
+                    };
+
+                if host.trim().is_empty() {
+                    return Err(throw_err(&ctx, "floatsuite.tls.certInfo: empty host"));
+                }
+                let eff_timeout = inv
+                    .remaining_timeout(timeout_ms)
+                    .map_err(|e| throw_err(&ctx, e))?;
+
+                if state.is_dry_run() {
+                    let out = Object::new(ctx.clone())?;
+                    out.set("host", host.as_str())?;
+                    out.set("port", i32::from(port))?;
+                    out.set("subject", format!("CN={host}"))?;
+                    out.set("subjectCn", host.as_str())?;
+                    out.set("issuer", "CN=DryRun CA")?;
+                    out.set("issuerCn", "DryRun CA")?;
+                    out.set("sans", Array::new(ctx.clone())?)?;
+                    out.set("sha256", "0".repeat(64))?;
+                    out.set("sha1", "0".repeat(40))?;
+                    out.set("serialHex", "01")?;
+                    out.set("notBefore", "")?;
+                    out.set("notAfter", "")?;
+                    out.set("selfSigned", false)?;
+                    out.set("chainLength", 1i32)?;
+                    out.set("durationMs", 0.0)?;
+                    return Ok(out.into_value());
+                }
+
+                let rules = if proxy_override
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("direct"))
+                {
+                    floatsuite_core::proxy_rules::ProxyRuntimeRules::default()
+                } else {
+                    state.network_rules()
+                };
+                let cancel = inv.cancel_flag();
+                let (mut cancel_rx, stop_poller) = spawn_cancel_bridge(cancel);
+                let host_owned = host.trim().to_owned();
+                let sni_host = sni.unwrap_or_else(|| host_owned.clone());
+
+                let res = shared_tokio_runtime().block_on(async move {
+                    let started = Instant::now();
+                    let deadline = tokio::time::Instant::now() + eff_timeout;
+                    let fut = async {
+                        let tcp = floatsuite_core::upstream::connect_raw_tcp(
+                            &host_owned,
+                            port,
+                            &rules,
+                        )
+                        .await
+                        .map_err(|e| format!("TCP connect failed: {e}"))?;
+                        let server_name = ServerName::try_from(sni_host.clone())
+                            .map_err(|e| format!("invalid TLS SNI '{sni_host}': {e}"))?;
+                        let connector = TlsConnector::from(build_tls_client_config(false));
+                        let tls = connector
+                            .connect(server_name, tcp)
+                            .await
+                            .map_err(|e| format!("TLS handshake failed: {e}"))?;
+                        let certs = tls.get_ref().1.peer_certificates().unwrap_or(&[]);
+                        let chain_len = certs.len();
+                        let leaf = certs
+                            .first()
+                            .map(|c| c.as_ref().to_vec())
+                            .ok_or_else(|| "peer presented no TLS certificate".to_owned())?;
+                        Ok::<(Vec<u8>, usize), String>((leaf, chain_len))
+                    };
+                    let (leaf_der, chain_len) = tokio::select! {
+                        biased;
+                        () = async {
+                            while !*cancel_rx.borrow_and_update() {
+                                if cancel_rx.changed().await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        } => return Err("operation cancelled".to_owned()),
+                        timed = tokio::time::timeout_at(deadline, fut) => match timed {
+                            Ok(r) => r?,
+                            Err(_) => return Err("TLS certInfo timed out".to_owned()),
+                        }
+                    };
+                    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    Ok::<(Vec<u8>, usize, u64), String>((leaf_der, chain_len, ms))
+                });
+                stop_poller.store(true, Ordering::Release);
+
+                let (leaf_der, chain_len, ms) = res.map_err(|e| throw_err(&ctx, e))?;
+                let parsed = parse_x509_cert_info(&leaf_der);
+                let sha256 = hex::encode(Sha256::digest(&leaf_der));
+                let sha1 = hex::encode(sha1::Sha1::digest(&leaf_der));
+                let self_signed = !parsed.subject.is_empty() && parsed.subject == parsed.issuer;
+
+                let out = Object::new(ctx.clone())?;
+                out.set("host", host.as_str())?;
+                out.set("port", i32::from(port))?;
+                out.set("subject", parsed.subject)?;
+                out.set("subjectCn", parsed.subject_cn)?;
+                out.set("issuer", parsed.issuer)?;
+                out.set("issuerCn", parsed.issuer_cn)?;
+                let sans_arr = Array::new(ctx.clone())?;
+                for (i, san) in parsed.sans.into_iter().enumerate() {
+                    sans_arr.set(i, san)?;
+                }
+                out.set("sans", sans_arr)?;
+                out.set("sha256", sha256)?;
+                out.set("sha1", sha1)?;
+                out.set("serialHex", parsed.serial_hex)?;
+                out.set("notBefore", parsed.not_before)?;
+                out.set("notAfter", parsed.not_after)?;
+                out.set("selfSigned", self_signed)?;
+                out.set("chainLength", chain_len as i32)?;
+                out.set(
+                    "derBase64",
+                    base64::engine::general_purpose::STANDARD.encode(&leaf_der),
+                )?;
+                out.set("durationMs", ms as f64)?;
+                Ok(out.into_value())
+            },
+        )?,
+    )?;
+    Ok(tls_obj)
 }
 
 #[cfg(test)]
@@ -4862,5 +5254,40 @@ mod tests {
             text.contains("X-FloatSuite-Plugin-Internal: deadbeef01234567\r\n"),
             "expected configured token in wire: {text}"
         );
+    }
+
+    #[test]
+    fn tls_cert_info_parses_x509_der_and_supports_dry_run() {
+        // Dry-run JS surface check
+        let state = PluginStateStore::new();
+        state.set_mode(crate::host_api::PluginHostMode::DryRun);
+        let ok: bool = run_js_with_state(
+            state,
+            HookKind::Task,
+            5_000,
+            r#"(function() {
+                const info = floatsuite.tls.certInfo("demo.local", 8443);
+                return info.host === "demo.local"
+                    && info.port === 8443
+                    && info.subjectCn === "demo.local"
+                    && info.sha256.length === 64
+                    && Array.isArray(info.sans);
+            })()"#,
+        )
+        .expect("tls certInfo dry run");
+        assert!(ok);
+
+        // ASN.1 DER parser unit check on a real self-signed cert generated by floatsuite_core::ca
+        let ca_dir = tempfile::tempdir().expect("ca dir");
+        let ca = floatsuite_core::ca::CaAuthority::load_or_generate(ca_dir.path()).expect("ca");
+        let parsed = parse_x509_cert_info(ca.ca_cert_der());
+        assert!(
+            parsed.subject.contains("CN="),
+            "expected parsed CN in root CA subject: {:?}",
+            parsed
+        );
+        assert!(!parsed.serial_hex.is_empty());
+        assert!(!parsed.not_before.is_empty());
+        assert!(!parsed.not_after.is_empty());
     }
 }

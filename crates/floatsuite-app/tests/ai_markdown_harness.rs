@@ -1195,3 +1195,51 @@ fn harness_ai_quiet_collapsible_execution_trace_auto_collapses_and_toggles() {
         "user bubble must expose quiet copy button"
     );
 }
+
+#[test]
+fn ai_markdown_merges_contiguous_paragraphs_and_lists_into_single_selectable_block() {
+    struct ProseApp {
+        src: String,
+    }
+    impl cpui::App for ProseApp {
+        fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+            let mut act = None;
+            ui.column().fill().p(12).children(|ui| {
+                show_markdown_streaming(ui, 99, &self.src, false, &mut act);
+            });
+        }
+    }
+
+    let md = "\
+第一段说明，包含 `res.headers` 摘要。
+
+**SDK 侧改进建议**
+1. 跨池内存共享：`floatsuite.cache` 四池直通。
+2. 响应头摘要：`res.headerHash` 零循环。";
+
+    let mut h = Harness::with(
+        Setup::new().size(560, 420),
+        ProseApp { src: md.to_owned() },
+    );
+    h.frame();
+    h.frame();
+
+    // All 4 prose lines (paragraph + bold intro + 2 numbered list items) must live inside ONE
+    // selectable rich-text element so dragging selects freely across paragraphs & list items!
+    let merged = h
+        .all(Role::Label)
+        .into_iter()
+        .chain(h.all(Role::Paragraph))
+        .chain(h.all(Role::Document))
+        .find(|el| {
+            let text = el.name().or_else(|| el.node.value()).unwrap_or("");
+            text.contains("第一段说明")
+                && text.contains("SDK 侧改进建议")
+                && text.contains("floatsuite.cache")
+                && text.contains("res.headerHash")
+        });
+    assert!(
+        merged.is_some(),
+        "contiguous paragraphs and lists must merge into one selectable RichText element"
+    );
+}

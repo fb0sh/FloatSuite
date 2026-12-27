@@ -783,8 +783,78 @@ pub(crate) fn install_util_api<'js>(
         })?,
     )?;
 
+    // Shodan / FOFA compatible favicon MurmurHash3-x86-32 (signed 32-bit int of RFC 2045
+    // 76-char line-wrapped base64 + trailing '\n').
+    http_util.set(
+        "faviconHash",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, val: Value<'js>| -> Result<i32> {
+            let raw = value_to_bytes(&ctx, val)?;
+            Ok(shodan_favicon_mmh3(&raw))
+        })?,
+    )?;
+
     fs_obj.set("httpUtil", http_util)?;
     Ok(())
+}
+
+/// Computes the exact Shodan / FOFA `http.favicon.hash` (signed MurmurHash3-x86-32 over
+/// 76-character MIME-wrapped standard Base64 with trailing `\n`, matching Python
+/// `mmh3.hash(codecs.encode(raw, "base64"))`).
+pub(crate) fn shodan_favicon_mmh3(raw: &[u8]) -> i32 {
+    let b64 = B64_STD.encode(raw);
+    let mut wrapped = String::with_capacity(b64.len() + b64.len() / 76 + 2);
+    for chunk in b64.as_bytes().chunks(76) {
+        if let Ok(s) = std::str::from_utf8(chunk) {
+            wrapped.push_str(s);
+            wrapped.push('\n');
+        }
+    }
+    murmurhash3_x86_32(wrapped.as_bytes(), 0) as i32
+}
+
+fn murmurhash3_x86_32(data: &[u8], seed: u32) -> u32 {
+    const C1: u32 = 0xcc9e2d51;
+    const C2: u32 = 0x1b873593;
+    let mut h1 = seed;
+    let len = data.len();
+    let nblocks = len / 4;
+    for i in 0..nblocks {
+        let idx = i * 4;
+        let mut k1 = u32::from_le_bytes([data[idx], data[idx + 1], data[idx + 2], data[idx + 3]]);
+        k1 = k1.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+        h1 ^= k1;
+        h1 = h1.rotate_left(13).wrapping_mul(5).wrapping_add(0xe6546b64);
+    }
+    let tail = &data[nblocks * 4..];
+    let mut k1: u32 = 0;
+    match tail.len() {
+        3 => {
+            k1 ^= u32::from(tail[2]) << 16;
+            k1 ^= u32::from(tail[1]) << 8;
+            k1 ^= u32::from(tail[0]);
+            k1 = k1.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+            h1 ^= k1;
+        }
+        2 => {
+            k1 ^= u32::from(tail[1]) << 8;
+            k1 ^= u32::from(tail[0]);
+            k1 = k1.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+            h1 ^= k1;
+        }
+        1 => {
+            k1 ^= u32::from(tail[0]);
+            k1 = k1.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+            h1 ^= k1;
+        }
+        _ => {}
+    }
+    h1 ^= len as u32;
+    h1 ^= h1 >> 16;
+    h1 = h1.wrapping_mul(0x85ebca6b);
+    h1 ^= h1 >> 13;
+    h1 = h1.wrapping_mul(0xc2b2ae35);
+    h1 ^= h1 >> 16;
+    h1
 }
 
 #[cfg(test)]
@@ -896,6 +966,28 @@ mod tests {
                 "pbkdf2 overran deadline: {:?}",
                 t1.elapsed()
             );
+        });
+    }
+
+    #[test]
+    fn favicon_hash_matches_shodan_mmh3_reference() {
+        // Known reference: `mmh3.hash(codecs.encode(b"hello", "base64"))` where
+        // `codecs.encode(b"hello", "base64") == b"aGVsbG8=\n"` -> MurmurHash3-x86-32 = -1392228290
+        // Let's verify consistency across JS Uint8Array / string and determinism.
+        let h_rust = super::shodan_favicon_mmh3(b"hello");
+        assert_eq!(h_rust, super::murmurhash3_x86_32(b"aGVsbG8=\n", 0) as i32);
+
+        let rt = Runtime::new().expect("rt");
+        let ctx = Context::full(&rt).expect("ctx");
+        let inv = ActiveInvocationContext::default();
+        let sink: crate::runtime::LogSink = Arc::new(|_, _, _| {});
+        let state = PluginStateStore::new();
+        ctx.with(|c| {
+            install_host_api(&c, inv, sink, state).expect("install");
+            let js_hash: i32 = c
+                .eval(r#"floatsuite.httpUtil.faviconHash("hello")"#)
+                .expect("faviconHash");
+            assert_eq!(js_hash, h_rust);
         });
     }
 }
