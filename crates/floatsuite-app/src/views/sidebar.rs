@@ -131,6 +131,7 @@ struct PendingBadge {
     section: BadgeSection,
     path: PathBuf,
     item_name: String,
+    depth: usize,
     row_rect: Rect,
     row_selected: bool,
     row_hovered: bool,
@@ -683,6 +684,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         &app.plugin_badges,
                         &paths_cache,
                     );
+                    let primary_selected_snapshot = app.tree_selected.clone();
                     let multi_selected_snapshot: Option<BTreeSet<PathBuf>> =
                         (app.tree_selection.len() > 1).then(|| app.tree_selection.clone());
                     let expanded_renderable: Vec<PathBuf> = app
@@ -733,6 +735,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         history_db: ws_history_db,
                         protected_paths: &paths_cache.protected_paths,
                         has_clipboard,
+                        primary_selected: primary_selected_snapshot.as_deref(),
                         selected_paths: multi_selected_snapshot.as_ref(),
                         expanded_renderable: &expanded_renderable,
                         pinned_items: &app.tree_pinned,
@@ -1803,6 +1806,7 @@ struct TreeRenderCtx<'a> {
     history_db: Option<&'a Path>,
     protected_paths: &'a HashSet<PathBuf>,
     has_clipboard: bool,
+    primary_selected: Option<&'a Path>,
     selected_paths: Option<&'a BTreeSet<PathBuf>>,
     expanded_renderable: &'a [PathBuf],
     pinned_items: &'a [PinnedTreeItem],
@@ -2011,6 +2015,7 @@ fn collect_pending_badge(
     resp: &cpui::Response,
     path: &Path,
     item_name: &str,
+    depth: usize,
     row_selected: bool,
     badge_text: BadgeText<'_>,
     tone: NoticeTone,
@@ -2024,6 +2029,7 @@ fn collect_pending_badge(
         section,
         path: path.to_path_buf(),
         item_name: item_name.to_owned(),
+        depth,
         row_rect,
         row_selected,
         row_hovered: resp.hovered(),
@@ -2047,15 +2053,21 @@ fn render_trailing_badge_in_card(
     {
         return;
     }
+    let sb_bg = sidebar_bg(is_dark);
+    let row_bg = if badge.row_selected {
+        sb_bg.mix(t.accent, 0.14)
+    } else if badge.row_hovered {
+        t.muted
+    } else {
+        sb_bg
+    };
+    // Keep every pill background opaque (composited against `row_bg`) so long filenames never
+    // bleed through the pill, while non-overlapping rows need no rectangular backdrop at all.
     let (bg, fg) = match badge.tone {
         NoticeTone::Info => (t.accent, Color::hex(0xffffff)),
         NoticeTone::Danger => (t.danger, Color::hex(0xffffff)),
         NoticeTone::Success => (
-            if is_dark {
-                Color::hex(0x16a34a).alpha(0.28)
-            } else {
-                Color::hex(0x16a34a).alpha(0.14)
-            },
+            row_bg.mix(Color::hex(0x16a34a), if is_dark { 0.30 } else { 0.15 }),
             if is_dark {
                 Color::hex(0x4ade80)
             } else {
@@ -2063,11 +2075,7 @@ fn render_trailing_badge_in_card(
             },
         ),
         NoticeTone::Warning => (
-            if is_dark {
-                Color::hex(0xd97706).alpha(0.28)
-            } else {
-                Color::hex(0xd97706).alpha(0.15)
-            },
+            row_bg.mix(Color::hex(0xd97706), if is_dark { 0.30 } else { 0.16 }),
             if is_dark {
                 Color::hex(0xfbbf24)
             } else {
@@ -2090,7 +2098,7 @@ fn render_trailing_badge_in_card(
     let shield_w = fade_w + pill_w + right_pad;
     let shield_h = (rect.h - 2.0).max(pill_h).round();
     // Stay strictly left of any scroll container's vertical scrollbar gutter (~12pt) so the
-    // badge's opaque backdrop never paints a rectangular notch over the scrollbar thumb.
+    // badge never overlaps the scrollbar thumb.
     let max_right = match clip_rect {
         Some(clip) => (rect.x + rect.w).min(clip.x + clip.w - 14.0),
         None => rect.x + rect.w - 4.0,
@@ -2099,13 +2107,9 @@ fn render_trailing_badge_in_card(
     let win_y = (rect.y + (rect.h - shield_h) * 0.5).round();
     let local_x = (win_x - card_origin.x) / scale;
     let local_y = (win_y - card_origin.y) / scale;
-    let row_bg = if badge.row_selected {
-        sidebar_bg(is_dark).mix(t.accent, 0.12)
-    } else if badge.row_hovered {
-        t.muted
-    } else {
-        sidebar_bg(is_dark)
-    };
+    let label_font_size = t.font_size;
+    let row_left_x = rect.x;
+    let depth = badge.depth;
     let PendingBadge {
         section,
         path,
@@ -2120,24 +2124,36 @@ fn render_trailing_badge_in_card(
             .top(local_y)
             .children(|ui| {
                 let aria_text = text.as_str();
+                let aria_name = item_name.as_str();
+                let label_for_measure = item_name.clone();
                 ui.canvas(shield_w, shield_h)
                     .pointer_events_none()
-                    .aria_label(format_args!("角标 {item_name}: {aria_text}"))
+                    .aria_label(format_args!("角标 {aria_name}: {aria_text}"))
                     .paint(move |p| {
-                        // Reserve a clean right-edge inset behind the badge so long filenames
-                        // fade cleanly into the badge slot without extending past the pill.
-                        let step = fade_w / 4.0;
-                        for s in 0..4 {
-                            let alpha = (s + 1) as f32 * 0.25;
-                            p.rect(
-                                Rect::new(s as f32 * step, 0.0, step + 0.5, shield_h),
-                                row_bg.alpha(alpha),
-                            );
+                        // Only paint the soft fade + backdrop when the row label actually extends
+                        // near the badge slot; otherwise leave the canvas transparent so native
+                        // tree selection / hover pills shine through seamlessly with zero cutout.
+                        let label_start_x = row_left_x
+                            + 8.0
+                            + (depth as f32) * 16.0
+                            + 16.0
+                            + (label_font_size + 2.0)
+                            + 6.0;
+                        let label_end_x =
+                            label_start_x + p.measure(Font::ui(label_font_size), &label_for_measure);
+                        let pill_left_x = win_x + fade_w;
+                        if label_end_x > pill_left_x - 4.0 {
+                            let steps = 8usize;
+                            let step = fade_w / steps as f32;
+                            for s in 0..steps {
+                                let alpha = (s + 1) as f32 / steps as f32;
+                                p.rect(
+                                    Rect::new(s as f32 * step, 0.0, step + 0.5, shield_h),
+                                    row_bg.alpha(alpha),
+                                );
+                            }
+                            p.rect(Rect::new(fade_w, 0.0, pill_w, shield_h), row_bg);
                         }
-                        p.rect(
-                            Rect::new(fade_w, 0.0, pill_w, shield_h),
-                            row_bg,
-                        );
                         let py = ((shield_h - pill_h) * 0.5).round();
                         let font = Font::ui(10.5).bold();
                         let tw = p.measure(font, &text);
@@ -2219,9 +2235,8 @@ fn render_tree_node(
     let is_top_pinned = ctx.in_pinned_section && depth == 0;
     let path = node.path.as_path();
     let protected = ctx.is_protected(path);
-    let is_row_selected = ctx
-        .selected_paths
-        .is_some_and(|sel| sel.contains(path));
+    let is_row_selected = ctx.primary_selected == Some(path)
+        || ctx.selected_paths.is_some_and(|sel| sel.contains(path));
     if node.is_dir {
         let dir_path = path;
         let renderable_kind = ctx.renderable_kind(dir_path);
@@ -2325,6 +2340,7 @@ fn render_tree_node(
                 &resp,
                 dir_path,
                 &node.name,
+                depth,
                 is_row_selected,
                 badge_text,
                 tone,
@@ -2370,6 +2386,7 @@ fn render_tree_node(
                 &resp,
                 path,
                 &node.name,
+                depth,
                 is_row_selected,
                 badge_text,
                 tone,

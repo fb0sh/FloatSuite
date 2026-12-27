@@ -8475,6 +8475,23 @@ fn sidebar_trailing_badge_stays_left_of_scrollbar_gutter() {
         lower_badge.x + lower_badge.w <= lower_row.x + lower_row.w - 6.0,
         "trailing badge ({lower_badge:?}) must stay strictly left of the scrollbar gutter (lower_row={lower_row:?})"
     );
+
+    // Selecting `history.flow` highlights the row with blue accent fill; the transparent fade
+    // area of the badge canvas must NOT punch a white cutout hole through the selection highlight.
+    h.click_at((lower_row.x + 48.0, lower_row.y + lower_row.h * 0.5));
+    for _ in 0..8 {
+        h.frame();
+    }
+    let snap = h.snapshot();
+    let sample_y = (lower_badge.y + lower_badge.h * 0.5).round() as u32;
+    let sample_x_inside_row = (lower_badge.x - 8.0).round() as u32;
+    let sample_x_inside_badge_fade = (lower_badge.x + 4.0).round() as u32;
+    let px_row = snap.pixels[(sample_y * snap.width + sample_x_inside_row) as usize];
+    let px_fade = snap.pixels[(sample_y * snap.width + sample_x_inside_badge_fade) as usize];
+    assert_eq!(
+        px_fade, px_row,
+        "non-overlapping badge canvas must stay transparent over selected row highlight (fade={px_fade:#010x} vs row={px_row:#010x})"
+    );
 }
 
 #[test]
