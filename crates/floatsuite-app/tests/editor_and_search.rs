@@ -1117,6 +1117,57 @@ fn chat_jsonl_main_area_tabs_and_global_agents_md_rules() {
         "clicking .floatsuite/chat row should open the latest chat tab without forcing expand"
     );
     assert_eq!(h.app.ai.active_chat_path.as_deref(), Some(created_path.as_path()));
+
+    // Verify main-area AI Chat composer:
+    // 1) Full model name renders untruncated (e.g. `deepseek-reasoner ▾`) on wide main tab;
+    // 2) Focus stays intact across frames even while right `ai_panel_visible == false`;
+    // 3) Bare Enter on empty composer does NOT insert `\n`;
+    // 4) Enter with text sends instead of inserting `\n`.
+    h.app.global_dir.config.ai_model = "deepseek-reasoner".to_owned();
+    h.app.global_dir.config.ai_api_key = String::new();
+    h.app.global_dir.config.ai_base_url = "http://127.0.0.1:1/v1".to_owned();
+    h.app.ai_panel_visible = false;
+    h.frame();
+    let model_btn = h
+        .find(Role::Button, "AI 模型选择")
+        .expect("model selector button must render in main AI chat tab");
+    assert!(
+        model_btn.rect().w > 110.0,
+        "wide main-area AI tab must render full model name without truncation (got width={})",
+        model_btn.rect().w
+    );
+
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    h.frame();
+    assert!(
+        h.app.ai.input_focused,
+        "main-area AI chat input must stay focused when ai_panel_visible is false"
+    );
+
+    // Pressing Enter while empty must not fill input with newlines
+    h.key(Key::Enter);
+    h.frame();
+    assert!(
+        h.app.ai.input.is_empty(),
+        "empty composer Enter must not insert newline, got {:?}",
+        h.app.ai.input
+    );
+
+    // Typing text and pressing Enter sends immediately (never appends a newline)
+    h.type_text("ping main tab");
+    h.frame();
+    h.key(Key::Enter);
+    h.frame();
+    assert!(
+        h.app.ai.input.is_empty(),
+        "Enter in main-area AI chat must send and clear input instead of inserting newline, got {:?}",
+        h.app.ai.input
+    );
+    assert!(
+        h.app.ai.messages.iter().any(|m| m.content == "ping main tab"),
+        "Enter in main-area AI chat must append user message"
+    );
+    h.app.stop_ai_chat();
 }
 
 #[test]

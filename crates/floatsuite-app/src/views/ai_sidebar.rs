@@ -82,14 +82,15 @@ pub(crate) fn reasoning_label(level: &str) -> &str {
     }
 }
 
-fn compact_model_label(model: &str) -> String {
+fn compact_model_label(model: &str, max_chars: usize) -> String {
     let trimmed = model.trim();
     if trimmed.is_empty() {
         return "选择模型".to_owned();
     }
     let short = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    if short.chars().count() > 10 {
-        let mut s: String = short.chars().take(9).collect();
+    let cap = max_chars.max(6);
+    if short.chars().count() > cap {
+        let mut s: String = short.chars().take(cap.saturating_sub(1)).collect();
         s.push('…');
         s
     } else {
@@ -235,12 +236,13 @@ fn show_ai_surface(
     };
     let header_h = match surface {
         AiChatSurface::Sidebar(chrome) => chrome.height,
-        AiChatSurface::MainTab { .. } => 34.0,
+        AiChatSurface::MainTab { .. } => 38.0,
     };
     let header_title = match surface {
         AiChatSurface::Sidebar(_) => "AI 助手",
         AiChatSurface::MainTab { title, .. } => title,
     };
+    let main_col_max_w = 820.0_f32;
 
     ui.column()
         .fill()
@@ -256,13 +258,20 @@ fn show_ai_surface(
             ui.row()
                 .w_fill()
                 .h(header_h)
-                .pl(12)
-                .pr(8)
-                .gap(4)
+                .pl(if is_main_tab { 18 } else { 12 })
+                .pr(if is_main_tab { 14 } else { 8 })
+                .gap(6)
                 .items_center()
                 .children(|ui| {
                     ui.icon(IconName::MessageSquare).size(14).text_color(t.accent);
-                    ui.text(header_title).text_size(12.5).truncate();
+                    ui.text(header_title)
+                        .text_size(if is_main_tab { 13.0 } else { 12.5 })
+                        .truncate();
+                    if is_main_tab && !messages.is_empty() {
+                        ui.text(format_args!("{} 条消息", messages.len()))
+                            .text_size(11.0)
+                            .muted();
+                    }
                     ui.spacer();
                     with_chrome_icons(ui, |ui| {
                         if has_workspace
@@ -415,12 +424,27 @@ fn show_ai_surface(
                 .scroll()
                 .w_fill()
                 .h_fill()
-                .pl(12)
-                .pr(6)
-                .py(12)
+                .pl(if is_main_tab { 24 } else { 12 })
+                .pr(if is_main_tab { 18 } else { 6 })
+                .py(if is_main_tab { 20 } else { 12 })
                 .stick_to_end()
                 .scrollbar_gutter()
                 .children_with_response(|ui| {
+                ui.column()
+                    .w_fill()
+                    .min_w(0)
+                    .when(is_main_tab, |c| c.items_center())
+                    .children(|ui| {
+                        let col_w = if is_main_tab {
+                            ui.available_width().min(main_col_max_w)
+                        } else {
+                            ui.available_width()
+                        };
+                        ui.column()
+                            .w_fill()
+                            .min_w(0)
+                            .when(is_main_tab, |c| c.max_w(main_col_max_w))
+                            .children(|ui| {
                 if !has_workspace {
                     ui.column().w_fill().py(48).center().children(|ui| {
                         show_quiet_empty(
@@ -432,25 +456,26 @@ fn show_ai_surface(
                 } else if messages.is_empty() {
                     ui.column()
                         .w_fill()
-                        .pt(28)
+                        .pt(if is_main_tab { 48 } else { 28 })
                         .pb(16)
-                        .gap(16)
+                        .gap(if is_main_tab { 20 } else { 16 })
                         .items_center()
                         .children(|ui| {
                             ui.column().items_center().gap(6).children(|ui| {
                                 ui.row()
-                                    .size(36, 36)
-                                    .rounded(10)
+                                    .size(if is_main_tab { 42 } else { 36 }, if is_main_tab { 42 } else { 36 })
+                                    .rounded(12)
                                     .bg(t.accent.alpha(if is_dark { 0.18 } else { 0.10 }))
                                     .center()
                                     .children(|ui| {
                                         ui.icon(IconName::MessageSquare)
-                                            .size(18)
+                                            .size(if is_main_tab { 20 } else { 18 })
                                             .text_color(t.accent);
                                     });
-                                ui.text("HTTP 调试与插件助手").text_size(14.0);
+                                ui.text("HTTP 调试与插件助手")
+                                    .text_size(if is_main_tab { 16.0 } else { 14.0 });
                                 ui.text("分析抓包流量，或生成即时热重载的 QuickJS 插件")
-                                    .text_size(11.5)
+                                    .text_size(if is_main_tab { 12.5 } else { 11.5 })
                                     .muted();
                             });
 
@@ -480,17 +505,21 @@ fn show_ai_surface(
                                 ),
                             ];
 
-                            ui.column().w_fill().gap(6).children(|ui| {
+                            ui.column()
+                                .w_fill()
+                                .when(is_main_tab, |c| c.max_w(540.0))
+                                .gap(if is_main_tab { 8 } else { 6 })
+                                .children(|ui| {
                                 for (s_idx, (label, prompt, attach)) in starters.iter().enumerate() {
                                     ui.key(("ai_starter", s_idx), |ui| {
                                         let row_resp = ui
                                             .row()
                                             .w_fill()
-                                            .px(11)
-                                            .py(8)
+                                            .px(if is_main_tab { 14 } else { 11 })
+                                            .py(if is_main_tab { 10 } else { 8 })
                                             .gap(8)
                                             .items_center()
-                                            .rounded(8)
+                                            .rounded(if is_main_tab { 10 } else { 8 })
                                             .bg(starter_bg)
                                             .border(1, t.border)
                                             .hover(|s| s.bg(starter_hover))
@@ -501,7 +530,7 @@ fn show_ai_surface(
                                                         .text_color(t.accent);
                                                 }
                                                 ui.text(*label)
-                                                    .text_size(12.0)
+                                                    .text_size(if is_main_tab { 12.5 } else { 12.0 })
                                                     .w_fill()
                                                     .truncate();
                                                 ui.icon(IconName::ChevronRight)
@@ -521,8 +550,18 @@ fn show_ai_surface(
                         });
                 } else {
                     let msg_count = messages.len();
-                    let bubble_max_w = (ui.available_width() * 0.85).clamp(180.0, 480.0);
-                    ui.column().w_fill().min_w(0).gap(16).children(|ui| {
+                    let bubble_max_w = if is_main_tab {
+                        (col_w * 0.76).clamp(220.0, 600.0)
+                    } else {
+                        (col_w * 0.85).clamp(180.0, 480.0)
+                    };
+                    let user_text_size = if is_main_tab { 13.5 } else { 12.5 };
+                    let user_line_h = if is_main_tab { 21.0 } else { 19.0 };
+                    ui.column()
+                        .w_fill()
+                        .min_w(0)
+                        .gap(if is_main_tab { 20 } else { 16 })
+                        .children(|ui| {
                         for (idx, msg) in messages.iter().enumerate() {
                             let is_last = idx + 1 == msg_count;
                             ui.key(("ai_msg", msg.id), |ui| match msg.role {
@@ -533,10 +572,10 @@ fn show_ai_surface(
                                         ui.column()
                                             .max_w(bubble_max_w)
                                             .min_w(0)
-                                            .px(11)
-                                            .py(8)
+                                            .px(if is_main_tab { 14 } else { 11 })
+                                            .py(if is_main_tab { 9 } else { 8 })
                                             .gap(5)
-                                            .rounded(10)
+                                            .rounded(if is_main_tab { 13 } else { 10 })
                                             .bg(bubble_bg)
                                             .children(|ui| {
                                                 if let Some(ctx_label) = msg.context_label.as_deref()
@@ -587,8 +626,8 @@ fn show_ai_surface(
                                                     ui.rich_text::<()>(|rt| {
                                                         rt.text(&msg.content);
                                                     })
-                                                    .text_size(12.5)
-                                                    .line_height(19.0)
+                                                    .text_size(user_text_size)
+                                                    .line_height(user_line_h)
                                                     .selectable();
                                                 }
                                             });
@@ -777,6 +816,8 @@ fn show_ai_surface(
                         }
                     });
                 }
+                            });
+                    });
             });
             if *ai_scroll_to_bottom {
                 ui.scroll_to_end(&chat_scroll);
@@ -785,17 +826,21 @@ fn show_ai_surface(
 
             // 4) Inline error strip (if last request failed)
             if let Some(err) = last_error {
-                ui.row()
+                ui.column()
                     .w_fill()
-                    .px(10)
+                    .min_w(0)
+                    .px(if is_main_tab { 24 } else { 10 })
                     .pb(4)
+                    .when(is_main_tab, |c| c.items_center())
                     .children(|ui| {
                         ui.row()
                             .w_fill()
+                            .min_w(0)
+                            .when(is_main_tab, |r| r.max_w(main_col_max_w))
                             .px(9)
                             .py(6)
                             .gap(6)
-                            .rounded(7)
+                            .rounded(8)
                             .bg(t.danger.alpha(if is_dark { 0.16 } else { 0.09 }))
                             .items_center()
                             .children(|ui| {
@@ -820,7 +865,25 @@ fn show_ai_surface(
 
             // 4.5) Pending Steer / Follow-up Queue strip (auto-sends when current reply finishes)
             if !queued_prompts.is_empty() {
-                show_queued_prompts_strip(ui, queued_prompts, sending, is_dark, &mut action);
+                ui.column()
+                    .w_fill()
+                    .min_w(0)
+                    .when(is_main_tab, |c| c.px(14).items_center())
+                    .children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .min_w(0)
+                            .when(is_main_tab, |c| c.max_w(main_col_max_w))
+                            .children(|ui| {
+                                show_queued_prompts_strip(
+                                    ui,
+                                    queued_prompts,
+                                    sending,
+                                    is_dark,
+                                    &mut action,
+                                );
+                            });
+                    });
             }
 
             // 5) Unified seamless floating Composer dock (unframed multiline input + sleek bottom bar)
@@ -835,14 +898,25 @@ fn show_ai_surface(
             } else {
                 "Ctrl+"
             };
-            ui.column().w_fill().px(10).pt(4).pb(10).children(|ui| {
+            ui.column()
+                .w_fill()
+                .min_w(0)
+                .px(if is_main_tab { 24 } else { 10 })
+                .pt(if is_main_tab { 6 } else { 4 })
+                .pb(if is_main_tab { 16 } else { 10 })
+                .when(is_main_tab, |c| c.items_center())
+                .children(|ui| {
                 ui.column()
                     .w_fill()
-                    .px(11)
-                    .pt(9)
-                    .pb(7)
-                    .gap(6)
-                    .rounded(12)
+                    .min_w(0)
+                    .when(is_main_tab, |c| {
+                        c.max_w(main_col_max_w).shadow(2.0, 0.5, shadow)
+                    })
+                    .px(if is_main_tab { 14 } else { 11 })
+                    .pt(if is_main_tab { 11 } else { 9 })
+                    .pb(if is_main_tab { 8 } else { 7 })
+                    .gap(if is_main_tab { 8 } else { 6 })
+                    .rounded(if is_main_tab { 14 } else { 12 })
                     .bg(composer_bg)
                     .border(1, composer_border)
                     .children(|ui| {
@@ -927,6 +1001,12 @@ fn show_ai_surface(
                                 && ui.take_key(cpui::Key::Enter)
                             {
                                 action = Some(AiSidebarAction::Queue);
+                            } else if (is_plain_enter || is_mod_enter)
+                                && !input_ready
+                                && ui.take_key(cpui::Key::Enter)
+                            {
+                                // Swallow bare Enter on an empty composer so it never fills
+                                // the input with blank newlines (Shift+Enter still inserts `\n`).
                             } else if sending && ui.take_key(cpui::Key::Escape) {
                                 action = Some(AiSidebarAction::Stop);
                             }
@@ -944,8 +1024,8 @@ fn show_ai_surface(
                             .text_input(ai_input)
                             .unframed()
                             .placeholder(placeholder.as_str())
-                            .multiline(4)
-                            .max_rows(9)
+                            .multiline(if is_main_tab { 3 } else { 4 })
+                            .max_rows(if is_main_tab { 10 } else { 9 })
                             .w_fill()
                             .aria_label("AI 输入框")
                             .response();
@@ -964,12 +1044,22 @@ fn show_ai_surface(
                         *ai_input_focused = input_resp.focused();
 
                         // Sleek composer bottom bar: [model ▾] [中 ▾]   [◔ 1.2K] [🔗] [🖼] [➤]
-                        ui.row().w_fill().min_w(0).gap(2).items_center().children(|ui| {
+                        let bar_avail_w = ui.available_width();
+                        let model_max_chars = if is_main_tab || bar_avail_w >= 520.0 {
+                            48
+                        } else if bar_avail_w >= 380.0 {
+                            24
+                        } else if bar_avail_w >= 300.0 {
+                            16
+                        } else {
+                            11
+                        };
+                        ui.row().w_fill().min_w(0).gap(4).items_center().children(|ui| {
                             if has_workspace {
-                                // Model picker trigger (arrow on the right, subtle muted ink)
-                                let short_name = compact_model_label(model);
+                                // Model picker trigger (width-adaptive so wide surfaces show full name)
+                                let display_name = compact_model_label(model, model_max_chars);
                                 let model_trig = ui
-                                    .button(format_args!("{short_name} ▾"))
+                                    .button(format_args!("{display_name} ▾"))
                                     .small()
                                     .ghost()
                                     .aria_label("AI 模型选择")

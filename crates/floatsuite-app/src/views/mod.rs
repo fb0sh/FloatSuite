@@ -284,7 +284,11 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.check_config_mtime_on_focus();
     }
     app.plugins.was_window_focused = window_focused;
-    if !app.ai_panel_visible {
+    let active_tab_is_ai_chat = app
+        .active_tab_id
+        .and_then(|id| app.tabs.iter().find(|t| t.id == id))
+        .is_some_and(|t| matches!(t.kind, TabKind::AiChat(_)));
+    if !app.ai_panel_visible && !active_tab_is_ai_chat {
         app.ai.input_focused = false;
     }
     // Debounced global workspace search trigger (zero idle repaint when no deadline is armed).
