@@ -1719,9 +1719,40 @@ impl Workspace {
         Ok(())
     }
 
-    /// Writes a `.plugin/` directory bundle (`<stem>.plugin/index.js`) into
-    /// `<root>/.floatsuite/plugins/`, normalizing any `.js`/`.plugin`/bare input name to
-    /// `<stem>.plugin/index.js` and avoiding overwrites (`name-2.plugin/index.js`, ...).
+    /// Generates the minimal standard `package.json` for a newly scaffolded `.plugin/` bundle.
+    pub fn default_plugin_package_json(pkg_name: &str) -> String {
+        let safe_name: String = pkg_name
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let safe_name = safe_name.trim_matches('-');
+        let safe_name = if safe_name.is_empty() {
+            "floatsuite-plugin"
+        } else {
+            safe_name
+        };
+        serde_json::to_string_pretty(&serde_json::json!({
+            "name": safe_name,
+            "version": "0.1.0",
+            "private": true,
+            "type": "module",
+            "main": "./index.js"
+        }))
+        .unwrap_or_else(|_| {
+            "{\n  \"name\": \"floatsuite-plugin\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"main\": \"./index.js\"\n}".to_owned()
+        }) + "\n"
+    }
+
+    /// Writes a minimal standard `.plugin/` directory bundle (`<stem>.plugin/{package.json,index.js}`)
+    /// into `<root>/.floatsuite/plugins/`, normalizing any `.js`/`.plugin`/bare input name and
+    /// avoiding overwrites (`name-2.plugin/`, ...).
     pub fn write_workspace_plugin(
         &self,
         file_name: &str,
@@ -1763,6 +1794,14 @@ impl Workspace {
             }
         }
         fs::create_dir_all(&dest)?;
+        let pkg_name = dest
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(stem);
+        let pkg_path = dest.join("package.json");
+        if !pkg_path.exists() {
+            fs::write(&pkg_path, Self::default_plugin_package_json(pkg_name).as_bytes())?;
+        }
         let entry = dest.join("index.js");
         fs::write(&entry, source.as_bytes())?;
         Ok(entry)
@@ -3780,6 +3819,12 @@ items = ["base_url", "api_key"]
             .expect("write bundle plugin");
         assert_eq!(b1, ws.plugins_dir().join("shiro-detect.plugin/index.js"));
         assert!(b1.is_file());
+        let pkg_raw = fs::read_to_string(ws.plugins_dir().join("shiro-detect.plugin/package.json"))
+            .expect("package.json created");
+        let pkg_json: serde_json::Value = serde_json::from_str(&pkg_raw).expect("valid package.json");
+        assert_eq!(pkg_json["name"], "shiro-detect");
+        assert_eq!(pkg_json["type"], "module");
+        assert_eq!(pkg_json["main"], "./index.js");
         let b2 = ws
             .write_workspace_plugin("shiro-detect", "export const manifest = {};")
             .expect("write duplicate bundle plugin");

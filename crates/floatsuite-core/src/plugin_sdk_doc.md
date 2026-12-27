@@ -102,21 +102,33 @@ export async function onTask(name, payload, task) {
 
 ---
 
-## 2. 目录包结构、分模块、`package.json` 与第三方库
+## 2. 目录包最小标准结构、分模块、`package.json` 与第三方库
 
-FloatSuite **仅支持 `.plugin/` 目录包格式**，支持多文件分模块、自定义 `package.json` 入口以及安装纯 JS 第三方库：
+FloatSuite **仅支持 `.plugin/` 目录包格式**。**最小标准插件结构**包含 `package.json` 与入口文件 `index.js`（同时向后兼容无 `package.json` 的旧插件目录）：
 
 ```text
 <workspace>/.floatsuite/plugins/
 └── my-scanner.plugin/
-    ├── package.json      # 可选：自定义入口 ("module" / "main") 及依赖声明
-    ├── index.js          # 默认入口（无 package.json 入口时回退 index.js / plugin.js / index.mjs）
+    ├── package.json      # 最小标准结构必备：声明 name / version / type: "module" / main（支持自定义入口与 npm 依赖）
+    ├── index.js          # 入口文件（或由 package.json 的 "module" / "main" 指定，如 "./src/index.js"）
     ├── lib/
-    │   └── shiro.js      # 可选：包内子模块，通过 import { probe } from "./lib/shiro.js" 引入
+    │   └── shiro.js      # 可选：拆分的子模块，通过 import { probe } from "./lib/shiro.js" 引入
     ├── rules.json        # 可选：可直接 import rules from "./rules.json"，也可用 floatsuite.bundle.readJson("rules.json")
     ├── dicts/
     │   └── keys.txt      # 可选：大字典资源，通过 floatsuite.bundle.readText("dicts/keys.txt") 读取
     └── node_modules/     # 可选：在 .plugin/ 内 npm install 安装的纯 JS 第三方库（支持 ESM exports/module/main 与 CommonJS require）
+```
+
+最小 `package.json` 模板（新建任何插件时推荐始终带上，这样编辑器、TypeScript/ESLint 以及 `npm install` 都能开箱即用）：
+
+```json
+{
+  "name": "my-scanner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.js"
+}
 ```
 
 - **模块与第三方库边界**：

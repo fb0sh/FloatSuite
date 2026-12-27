@@ -8007,6 +8007,20 @@ impl FloatSuiteApp {
                 self.status_message = Some(format!("创建插件包目录失败: {err}"));
                 return;
             }
+            let pkg_name = dest
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(tpl.id);
+            let pkg_path = dest.join("package.json");
+            if !pkg_path.exists()
+                && let Err(err) = fs::write(
+                    &pkg_path,
+                    Workspace::default_plugin_package_json(pkg_name),
+                )
+            {
+                self.status_message = Some(format!("写入插件 package.json 失败: {err}"));
+                return;
+            }
             let entry = dest.join("index.js");
             if let Err(err) = fs::write(&entry, content) {
                 self.status_message = Some(format!("写入插件模板失败: {err}"));

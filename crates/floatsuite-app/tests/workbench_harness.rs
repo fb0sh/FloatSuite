@@ -1525,6 +1525,11 @@ fn plugins_tab_creates_template_toggles_and_reloads() {
     assert!(dir.path().join(".floatsuite/plugins/api-signer.plugin").is_dir());
     assert!(
         dir.path()
+            .join(".floatsuite/plugins/api-signer.plugin/package.json")
+            .is_file()
+    );
+    assert!(
+        dir.path()
             .join(".floatsuite/plugins/api-signer.plugin/index.js")
             .is_file()
     );
