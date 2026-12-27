@@ -78,13 +78,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "list_files",
-                "description": "列出当前工作区目录或指定相对子目录中的文件和文件夹（包含 .floatsuite/plugins、.floatsuite/repeater 及用户项目文件）。",
+                "description": "列出当前工作区目录、指定相对子目录，或全局插件库 `~/.floatsuite/plugins` 中的文件和文件夹（包含 .floatsuite/plugins、已通过软链接启用的全局插件、.floatsuite/repeater 及用户项目文件）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的路径，留空或 '.' 表示根目录"
+                            "description": "相对工作区根目录的路径（留空或 '.' 表示根目录），或全局插件库路径 `~/.floatsuite/plugins` 及其子目录"
                         },
                         "max_depth": {
                             "type": "integer",
@@ -99,13 +99,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "读取当前工作区内指定相对路径的文本文件内容（带行号），支持按行范围分页读取；也支持只读读取内置全局文档 `~/.floatsuite/docs/PLUGIN_SDK.md`。",
+                "description": "读取当前工作区内指定相对路径的文本文件内容（带行号），支持按行范围分页读取；也支持读取全局插件 `~/.floatsuite/plugins/<name>.plugin/...` 以及只读文档 `~/.floatsuite/docs/PLUGIN_SDK.md`、`~/.floatsuite/AGENTS.md`。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的文件路径（例如 .floatsuite/plugins/shiro-detect.plugin/index.js），或只读内置文档路径 ~/.floatsuite/docs/PLUGIN_SDK.md"
+                            "description": "相对工作区根目录的文件路径（如 .floatsuite/plugins/shiro-detect.plugin/index.js），或全局插件路径 ~/.floatsuite/plugins/<name>.plugin/index.js，或只读文档 ~/.floatsuite/docs/PLUGIN_SDK.md"
                         },
                         "start_line": {
                             "type": "integer",
@@ -125,7 +125,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "search_files",
-                "description": "在当前工作区文本文件中按关键词搜索匹配行（不区分大小写）。",
+                "description": "在当前工作区或全局插件库 `~/.floatsuite/plugins` 的文本文件中按关键词搜索匹配行（不区分大小写）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -135,7 +135,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
                         },
                         "path": {
                             "type": "string",
-                            "description": "可选，限定搜索的相对子目录或文件路径"
+                            "description": "可选，限定搜索的相对子目录、文件路径或 `~/.floatsuite/plugins` 路径"
                         }
                     },
                     "required": ["query"],
@@ -147,13 +147,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "edit_file",
-                "description": "对工作区已有文本文件执行精确查找替换（修改 .floatsuite/plugins/<name>.plugin/ 内文件后会自动热重载生效）。target 必须与现有文本完全一致。",
+                "description": "对工作区文件或全局插件 `~/.floatsuite/plugins/<name>.plugin/...` 执行精确查找替换（修改插件文件后会自动热重载生效）。target 必须与现有文本完全一致。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的文件路径"
+                            "description": "相对工作区根目录的文件路径，或全局插件路径 `~/.floatsuite/plugins/<name>.plugin/...`"
                         },
                         "target": {
                             "type": "string",
@@ -177,13 +177,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "在当前工作区新建或覆写文本文件（新建插件必须使用目录包入口 .floatsuite/plugins/<name>.plugin/index.js 及包内资源如 .floatsuite/plugins/<name>.plugin/keys.txt，禁止单文件插件），会自动创建父目录并在修改插件时触发热重载。",
+                "description": "在当前工作区或全局插件库 `~/.floatsuite/plugins/` 新建/覆写文本文件（插件必须使用目录包入口 `<plugins>/<name>.plugin/index.js` 及包内资源，禁止单文件插件），会自动创建父目录并在修改插件时触发热重载。默认新建到工作区 `.floatsuite/plugins/`，当用户明确要求写入/修改全局插件时可直接写入 `~/.floatsuite/plugins/<name>.plugin/...`。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的文件路径"
+                            "description": "相对工作区根目录的文件路径，或全局插件路径 `~/.floatsuite/plugins/<name>.plugin/...`"
                         },
                         "content": {
                             "type": "string",
@@ -203,13 +203,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "check_plugin",
-                "description": "在独立隔离的 QuickJS + 内存 SQLite 沙箱中全面校验指定的 .plugin/ 目录包（传 .floatsuite/plugins/<name>.plugin 目录或 .floatsuite/plugins/<name>.plugin/index.js，拒绝旧单文件格式）：编译语法、manifest 与 actions 契约、floatsuite.bundle 资源读取、render(ctx) 页面结构 Schema（含出错位置 JSON 片段），并支持传入模拟 test_request / test_response / test_event 进行无副作用 dry-run 及写入数据后的 render(ctx) 复测。每次新建或修改插件后必须调用此工具确认通过。",
+                "description": "在独立隔离的 QuickJS + 内存 SQLite 沙箱中全面校验指定的 .plugin/ 目录包（支持工作区 `.floatsuite/plugins/<name>.plugin` 或全局 `~/.floatsuite/plugins/<name>.plugin` 目录及其 `index.js`，拒绝旧单文件格式）：编译语法、manifest 与 actions 契约、floatsuite.bundle 资源读取、render(ctx) 页面结构 Schema（含出错位置 JSON 片段），并支持传入模拟 test_request / test_response / test_event 进行无副作用 dry-run 及写入数据后的 render(ctx) 复测。每次新建或修改插件后必须调用此工具确认通过。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的 .plugin/ 目录包路径或其 index.js，例如 .floatsuite/plugins/shiro-detect.plugin 或 .floatsuite/plugins/shiro-detect.plugin/index.js"
+                            "description": "工作区 `.floatsuite/plugins/<name>.plugin` 或全局 `~/.floatsuite/plugins/<name>.plugin` 目录包路径及其 index.js"
                         },
                         "test_request": {
                             "type": "object",
@@ -362,16 +362,36 @@ pub fn execute_tool(
                 mutated_path: None,
             }
         }
-        "list_files" => tool_list_files(&ctx.workspace_root, &args, summary),
+        "list_files" => tool_list_files(
+            &ctx.workspace_root,
+            ctx.global_root.as_deref(),
+            &args,
+            summary,
+        ),
         "read_file" => tool_read_file(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
             &args,
             summary,
         ),
-        "search_files" => tool_search_files(&ctx.workspace_root, &args, summary),
-        "edit_file" => tool_edit_file(&ctx.workspace_root, &args, summary),
-        "write_file" => tool_write_file(&ctx.workspace_root, &args, summary),
+        "search_files" => tool_search_files(
+            &ctx.workspace_root,
+            ctx.global_root.as_deref(),
+            &args,
+            summary,
+        ),
+        "edit_file" => tool_edit_file(
+            &ctx.workspace_root,
+            ctx.global_root.as_deref(),
+            &args,
+            summary,
+        ),
+        "write_file" => tool_write_file(
+            &ctx.workspace_root,
+            ctx.global_root.as_deref(),
+            &args,
+            summary,
+        ),
         "check_plugin" => tool_check_plugin(ctx, &args, summary),
         "get_plugin_diagnostics" => tool_get_plugin_diagnostics(ctx, &args, summary),
         other => AiToolOutcome {
@@ -415,10 +435,12 @@ fn is_write_protected_internal(rel: &Path) -> bool {
         || s.starts_with("data.db")
 }
 
-/// Validates and resolves a workspace-relative path without allowing `..`, absolute paths,
-/// or symlink escapes outside `workspace_root`.
+/// Validates and resolves a workspace-relative path (or a symlink inside `.floatsuite/plugins/`
+/// targeting an enabled plugin inside `<global_root>/plugins/`) without allowing `..`, absolute
+/// paths, or symlink escapes outside the allowed roots.
 fn resolve_workspace_path(
     workspace_root: &Path,
+    global_root: Option<&Path>,
     raw_rel: &str,
     allow_empty: bool,
     for_write: bool,
@@ -439,7 +461,7 @@ fn resolve_workspace_path(
 
     if rel_str == "~" || rel_str.starts_with("~/") || rel_str.starts_with("~\\") {
         return Err(format!(
-            "path '{raw_rel}' must be a relative path inside the workspace (only ~/.floatsuite/docs/* is readable via read_file)"
+            "path '{raw_rel}' is outside allowed scope (allowed: workspace relative paths, ~/.floatsuite/plugins/*, and read-only ~/.floatsuite/docs/* / ~/.floatsuite/AGENTS.md)"
         ));
     }
 
@@ -466,11 +488,18 @@ fn resolve_workspace_path(
 
     let canon_root = fs::canonicalize(workspace_root)
         .map_err(|e| format!("failed to resolve workspace root: {e}"))?;
+    let canon_ws_plugins = canon_root.join(".floatsuite").join("plugins");
+    let canon_global_plugins = global_root
+        .map(|gr| gr.join("plugins"))
+        .and_then(|p| fs::canonicalize(p).ok());
 
     // Walk every path component with `symlink_metadata` so dangling symlinks (`exists() == false`),
     // symlink escapes outside `canon_root`, and internal symlinks aliasing protected paths
     // (e.g. `.floatsuite/data.db` or `.git`) are all caught before any read/write.
+    // The sole sanctioned cross-root symlink is `<workspace>/.floatsuite/plugins/<plugin>` ->
+    // `<global_root>/plugins/<plugin>`, representing a workspace-enabled global plugin.
     let mut resolved = canon_root.clone();
+    let mut in_global_plugins = false;
     let mut comps = clean_rel.components();
     while let Some(comp) = comps.next() {
         let Component::Normal(seg) = comp else {
@@ -484,12 +513,19 @@ fn resolve_workspace_path(
                         "path '{raw_rel}' traverses a dangling or unresolvable symlink"
                     )
                 })?;
-                if !target.starts_with(&canon_root) {
+                if target.starts_with(&canon_root) {
+                    resolved = target;
+                } else if resolved.parent() == Some(canon_ws_plugins.as_path())
+                    && let Some(gp) = canon_global_plugins.as_deref()
+                    && target.starts_with(gp)
+                {
+                    resolved = target;
+                    in_global_plugins = true;
+                } else {
                     return Err(format!(
                         "path '{raw_rel}' escapes the workspace directory via symlink"
                     ));
                 }
-                resolved = target;
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -506,13 +542,24 @@ fn resolve_workspace_path(
         }
     }
 
-    if !resolved.starts_with(&canon_root) {
+    if in_global_plugins {
+        let Some(gp) = canon_global_plugins.as_deref() else {
+            return Err(format!(
+                "path '{raw_rel}' escapes the workspace directory via symlink"
+            ));
+        };
+        if !resolved.starts_with(gp) {
+            return Err(format!(
+                "path '{raw_rel}' escapes the global plugins directory via symlink"
+            ));
+        }
+    } else if !resolved.starts_with(&canon_root) {
         return Err(format!(
             "path '{raw_rel}' escapes the workspace directory via symlink"
         ));
     }
 
-    if for_write {
+    if for_write && !in_global_plugins {
         let canon_rel = resolved
             .strip_prefix(&canon_root)
             .map_err(|_| format!("path '{raw_rel}' escapes the workspace directory"))?;
@@ -527,7 +574,52 @@ fn resolve_workspace_path(
     Ok((resolved, clean_rel))
 }
 
-fn tool_list_files(root: &Path, args: &serde_json::Value, summary: String) -> AiToolOutcome {
+/// Resolves `~/.floatsuite/plugins` and `~/.floatsuite/plugins/<sub...>` strictly jailed inside
+/// `<global_root>/plugins/` (never allowing traversal into `config/`, `ca/`, `docs/`, etc.).
+fn resolve_global_plugins_path(
+    global_root: &Path,
+    raw_path: &str,
+    allow_empty: bool,
+    for_write: bool,
+) -> Option<Result<(PathBuf, PathBuf), String>> {
+    let trimmed = raw_path.trim().replace('\\', "/");
+    let sub = if trimmed == "~/.floatsuite/plugins" || trimmed == "~/.floatsuite/plugins/" {
+        ""
+    } else {
+        trimmed.strip_prefix("~/.floatsuite/plugins/")?
+    };
+    let plugins_root = global_root.join("plugins");
+    if !plugins_root.exists() {
+        if for_write {
+            if let Err(e) = fs::create_dir_all(&plugins_root) {
+                return Some(Err(format!(
+                    "failed to prepare global plugins directory: {e}"
+                )));
+            }
+        } else {
+            return Some(Err("global plugins directory does not exist".to_owned()));
+        }
+    }
+    Some(
+        resolve_workspace_path(&plugins_root, None, sub, allow_empty, for_write).map(
+            |(full, clean_sub)| {
+                let display = if clean_sub.as_os_str().is_empty() {
+                    PathBuf::from("~/.floatsuite/plugins")
+                } else {
+                    PathBuf::from("~/.floatsuite/plugins").join(clean_sub)
+                };
+                (full, display)
+            },
+        ),
+    )
+}
+
+fn tool_list_files(
+    root: &Path,
+    global_root: Option<&Path>,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let max_depth = args
         .get("max_depth")
@@ -535,7 +627,10 @@ fn tool_list_files(root: &Path, args: &serde_json::Value, summary: String) -> Ai
         .unwrap_or(3)
         .clamp(1, 6) as usize;
 
-    let (target, clean_rel) = match resolve_workspace_path(root, rel, true, false) {
+    let resolved = global_root
+        .and_then(|gr| resolve_global_plugins_path(gr, rel, true, false))
+        .unwrap_or_else(|| resolve_workspace_path(root, global_root, rel, true, false));
+    let (target, clean_rel) = match resolved {
         Ok(v) => v,
         Err(err) => {
             return AiToolOutcome {
@@ -558,11 +653,20 @@ fn tool_list_files(root: &Path, args: &serde_json::Value, summary: String) -> Ai
         };
     }
 
+    let canon_ws_plugins = fs::canonicalize(root)
+        .ok()
+        .map(|r| r.join(".floatsuite").join("plugins"));
+    let canon_global_plugins = global_root
+        .map(|gr| gr.join("plugins"))
+        .and_then(|p| fs::canonicalize(p).ok());
+
     let mut entries = Vec::new();
     let mut truncated = false;
     collect_dir_entries(
         &target,
         &clean_rel,
+        canon_ws_plugins.as_deref(),
+        canon_global_plugins.as_deref(),
         0,
         max_depth,
         &mut entries,
@@ -585,9 +689,12 @@ fn tool_list_files(root: &Path, args: &serde_json::Value, summary: String) -> Ai
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_dir_entries(
     dir: &Path,
     rel_prefix: &Path,
+    canon_ws_plugins: Option<&Path>,
+    canon_global_plugins: Option<&Path>,
     depth: usize,
     max_depth: usize,
     out: &mut Vec<String>,
@@ -602,6 +709,8 @@ fn collect_dir_entries(
     let mut items: Vec<_> = read_dir.filter_map(Result::ok).collect();
     items.sort_by_key(|e| e.file_name());
 
+    let in_ws_plugins_dir = canon_ws_plugins.is_some_and(|p| p == dir);
+
     for entry in items {
         if out.len() >= MAX_LIST_ENTRIES {
             *truncated = true;
@@ -615,20 +724,41 @@ fn collect_dir_entries(
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_symlink() {
-            continue;
-        }
         let child_rel = if rel_prefix.as_os_str().is_empty() {
             PathBuf::from(&*name)
         } else {
             rel_prefix.join(&*name)
         };
         let display_rel = child_rel.to_string_lossy().replace('\\', "/");
+        if ft.is_symlink() {
+            // Traverse workspace-enabled global plugin symlinks inside `.floatsuite/plugins/`.
+            if in_ws_plugins_dir
+                && let Some(gp) = canon_global_plugins
+                && let Ok(target) = fs::canonicalize(entry.path())
+                && target.starts_with(gp)
+                && target.is_dir()
+            {
+                out.push(format!("{display_rel}/ (symlink -> global plugin)"));
+                collect_dir_entries(
+                    &target,
+                    &child_rel,
+                    canon_ws_plugins,
+                    canon_global_plugins,
+                    depth + 1,
+                    max_depth,
+                    out,
+                    truncated,
+                );
+            }
+            continue;
+        }
         if ft.is_dir() {
             out.push(format!("{display_rel}/"));
             collect_dir_entries(
                 &entry.path(),
                 &child_rel,
+                canon_ws_plugins,
+                canon_global_plugins,
                 depth + 1,
                 max_depth,
                 out,
@@ -644,17 +774,17 @@ fn resolve_global_docs_read_path(
     global_root: &Path,
     raw_path: &str,
 ) -> Option<Result<(PathBuf, PathBuf), String>> {
-    let trimmed = raw_path.trim();
+    let trimmed = raw_path.trim().replace('\\', "/");
     if trimmed == "~/.floatsuite/AGENTS.md" {
         return Some(
-            resolve_workspace_path(global_root, "AGENTS.md", false, false)
+            resolve_workspace_path(global_root, None, "AGENTS.md", false, false)
                 .map(|(full, _)| (full, PathBuf::from("~/.floatsuite/AGENTS.md"))),
         );
     }
     let sub = trimmed.strip_prefix("~/.floatsuite/docs/")?;
     let docs_root = global_root.join("docs");
     Some(
-        resolve_workspace_path(&docs_root, sub, false, false)
+        resolve_workspace_path(&docs_root, None, sub, false, false)
             .map(|(full, clean_sub)| (full, PathBuf::from("~/.floatsuite/docs").join(clean_sub))),
     )
 }
@@ -667,8 +797,11 @@ fn tool_read_file(
 ) -> AiToolOutcome {
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let resolved = global_root
-        .and_then(|gr| resolve_global_docs_read_path(gr, rel))
-        .unwrap_or_else(|| resolve_workspace_path(root, rel, false, false));
+        .and_then(|gr| {
+            resolve_global_plugins_path(gr, rel, false, false)
+                .or_else(|| resolve_global_docs_read_path(gr, rel))
+        })
+        .unwrap_or_else(|| resolve_workspace_path(root, global_root, rel, false, false));
     let (target, clean_rel) = match resolved {
         Ok(v) => v,
         Err(err) => {
@@ -789,7 +922,12 @@ fn tool_read_file(
     }
 }
 
-fn tool_search_files(root: &Path, args: &serde_json::Value, summary: String) -> AiToolOutcome {
+fn tool_search_files(
+    root: &Path,
+    global_root: Option<&Path>,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
     let query = args
         .get("query")
         .and_then(|v| v.as_str())
@@ -805,7 +943,10 @@ fn tool_search_files(root: &Path, args: &serde_json::Value, summary: String) -> 
         };
     }
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let (target, clean_rel) = match resolve_workspace_path(root, rel, true, false) {
+    let resolved = global_root
+        .and_then(|gr| resolve_global_plugins_path(gr, rel, true, false))
+        .unwrap_or_else(|| resolve_workspace_path(root, global_root, rel, true, false));
+    let (target, clean_rel) = match resolved {
         Ok(v) => v,
         Err(err) => {
             return AiToolOutcome {
@@ -817,12 +958,26 @@ fn tool_search_files(root: &Path, args: &serde_json::Value, summary: String) -> 
             };
         }
     };
+    let canon_ws_plugins = fs::canonicalize(root)
+        .ok()
+        .map(|r| r.join(".floatsuite").join("plugins"));
+    let canon_global_plugins = global_root
+        .map(|gr| gr.join("plugins"))
+        .and_then(|p| fs::canonicalize(p).ok());
     let needle = query.to_ascii_lowercase();
     let mut hits = Vec::new();
     if target.is_file() {
         search_one_file(&target, &clean_rel, &needle, &mut hits);
     } else if target.is_dir() {
-        search_dir_recursive(&target, &clean_rel, &needle, 0, &mut hits);
+        search_dir_recursive(
+            &target,
+            &clean_rel,
+            canon_ws_plugins.as_deref(),
+            canon_global_plugins.as_deref(),
+            &needle,
+            0,
+            &mut hits,
+        );
     }
     let count = hits.len();
     let body = if hits.is_empty() {
@@ -842,6 +997,8 @@ fn tool_search_files(root: &Path, args: &serde_json::Value, summary: String) -> 
 fn search_dir_recursive(
     dir: &Path,
     rel_prefix: &Path,
+    canon_ws_plugins: Option<&Path>,
+    canon_global_plugins: Option<&Path>,
     needle: &str,
     depth: usize,
     hits: &mut Vec<String>,
@@ -854,6 +1011,7 @@ fn search_dir_recursive(
     };
     let mut items: Vec<_> = rd.filter_map(Result::ok).collect();
     items.sort_by_key(|e| e.file_name());
+    let in_ws_plugins_dir = canon_ws_plugins.is_some_and(|p| p == dir);
     for entry in items {
         if hits.len() >= MAX_SEARCH_HITS {
             return;
@@ -866,16 +1024,40 @@ fn search_dir_recursive(
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_symlink() {
-            continue;
-        }
         let child_rel = if rel_prefix.as_os_str().is_empty() {
             PathBuf::from(&*name)
         } else {
             rel_prefix.join(&*name)
         };
+        if ft.is_symlink() {
+            if in_ws_plugins_dir
+                && let Some(gp) = canon_global_plugins
+                && let Ok(target) = fs::canonicalize(entry.path())
+                && target.starts_with(gp)
+                && target.is_dir()
+            {
+                search_dir_recursive(
+                    &target,
+                    &child_rel,
+                    canon_ws_plugins,
+                    canon_global_plugins,
+                    needle,
+                    depth + 1,
+                    hits,
+                );
+            }
+            continue;
+        }
         if ft.is_dir() {
-            search_dir_recursive(&entry.path(), &child_rel, needle, depth + 1, hits);
+            search_dir_recursive(
+                &entry.path(),
+                &child_rel,
+                canon_ws_plugins,
+                canon_global_plugins,
+                needle,
+                depth + 1,
+                hits,
+            );
         } else if ft.is_file() {
             search_one_file(&entry.path(), &child_rel, needle, hits);
         }
@@ -911,7 +1093,12 @@ fn search_one_file(path: &Path, rel: &Path, needle: &str, hits: &mut Vec<String>
     }
 }
 
-fn tool_edit_file(root: &Path, args: &serde_json::Value, summary: String) -> AiToolOutcome {
+fn tool_edit_file(
+    root: &Path,
+    global_root: Option<&Path>,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let target_str = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
     let replacement = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
@@ -930,7 +1117,10 @@ fn tool_edit_file(root: &Path, args: &serde_json::Value, summary: String) -> AiT
         };
     }
 
-    let (full_path, clean_rel) = match resolve_workspace_path(root, rel, false, true) {
+    let resolved = global_root
+        .and_then(|gr| resolve_global_plugins_path(gr, rel, false, true))
+        .unwrap_or_else(|| resolve_workspace_path(root, global_root, rel, false, true));
+    let (full_path, clean_rel) = match resolved {
         Ok(v) => v,
         Err(err) => {
             return AiToolOutcome {
@@ -1039,7 +1229,12 @@ fn tool_edit_file(root: &Path, args: &serde_json::Value, summary: String) -> AiT
     }
 }
 
-fn tool_write_file(root: &Path, args: &serde_json::Value, summary: String) -> AiToolOutcome {
+fn tool_write_file(
+    root: &Path,
+    global_root: Option<&Path>,
+    args: &serde_json::Value,
+    summary: String,
+) -> AiToolOutcome {
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
     let overwrite = args
@@ -1061,7 +1256,10 @@ fn tool_write_file(root: &Path, args: &serde_json::Value, summary: String) -> Ai
         };
     }
 
-    let (full_path, clean_rel) = match resolve_workspace_path(root, rel, false, true) {
+    let resolved = global_root
+        .and_then(|gr| resolve_global_plugins_path(gr, rel, false, true))
+        .unwrap_or_else(|| resolve_workspace_path(root, global_root, rel, false, true));
+    let (full_path, clean_rel) = match resolved {
         Ok(v) => v,
         Err(err) => {
             return AiToolOutcome {
@@ -1142,8 +1340,20 @@ fn tool_check_plugin(
     summary: String,
 ) -> AiToolOutcome {
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let (resolved_path, clean_rel) = match resolve_workspace_path(&ctx.workspace_root, rel, false, false)
-    {
+    let resolved = ctx
+        .global_root
+        .as_deref()
+        .and_then(|gr| resolve_global_plugins_path(gr, rel, false, false))
+        .unwrap_or_else(|| {
+            resolve_workspace_path(
+                &ctx.workspace_root,
+                ctx.global_root.as_deref(),
+                rel,
+                false,
+                false,
+            )
+        });
+    let (resolved_path, clean_rel) = match resolved {
         Ok(v) => v,
         Err(err) => {
             return AiToolOutcome {
@@ -1665,5 +1875,125 @@ export function render() {
             r#"{"path": "~/.floatsuite/docs/PLUGIN_SDK.md", "content": "hacked", "overwrite": true}"#,
         );
         assert!(!write_attempt.ok);
+    }
+
+    #[test]
+    fn ai_tools_can_list_read_search_edit_write_and_check_global_plugins_and_workspace_symlinks() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        fs::create_dir_all(ws.path().join(".floatsuite/plugins")).expect("mkdir ws plugins");
+        let global_tmp = tempfile::tempdir().expect("global tempdir");
+        let global = floatsuite_core::workspace::GlobalConfigDir::open(
+            global_tmp.path().join(".floatsuite"),
+        )
+        .expect("open global");
+
+        let ctx = AiWorkspaceContext {
+            workspace_root: ws.path().to_path_buf(),
+            global_root: Some(global.root.clone()),
+            active_tab_summary: String::new(),
+            plugin_manager: None,
+            plugin_render_errors: HashMap::new(),
+        };
+
+        // 1) write_file directly into `~/.floatsuite/plugins/<name>.plugin/index.js`
+        let written = execute_tool(
+            &ctx,
+            "write_file",
+            r#"{
+                "path": "~/.floatsuite/plugins/global-probe.plugin/index.js",
+                "content": "export const manifest = { id: 'global-probe', name: 'Global Probe', version: '1.0.0', scopes: [] };\nexport function render() { return { title: 'Global Probe', body: [{ type: 'text', text: 'v1' }] }; }\n"
+            }"#,
+        );
+        assert!(written.ok, "write global plugin failed: {}", written.tool_result);
+        assert!(written.mutated_path.is_some());
+
+        // 2) list_files, read_file, search_files on `~/.floatsuite/plugins`
+        let listed = execute_tool(&ctx, "list_files", r#"{"path": "~/.floatsuite/plugins"}"#);
+        assert!(listed.ok, "list global plugins failed: {}", listed.tool_result);
+        assert!(listed.tool_result.contains("global-probe.plugin/index.js"));
+
+        let read = execute_tool(
+            &ctx,
+            "read_file",
+            r#"{"path": "~/.floatsuite/plugins/global-probe.plugin/index.js"}"#,
+        );
+        assert!(read.ok && read.tool_result.contains("'v1'"));
+
+        let searched = execute_tool(
+            &ctx,
+            "search_files",
+            r#"{"query": "global-probe", "path": "~/.floatsuite/plugins"}"#,
+        );
+        assert!(searched.ok && searched.tool_result.contains("global-probe.plugin/index.js"));
+
+        // 3) edit_file + check_plugin directly on `~/.floatsuite/plugins/global-probe.plugin`
+        let edited = execute_tool(
+            &ctx,
+            "edit_file",
+            r#"{"path": "~/.floatsuite/plugins/global-probe.plugin/index.js", "target": "'v1'", "replacement": "'v2'"}"#,
+        );
+        assert!(edited.ok, "edit global plugin failed: {}", edited.tool_result);
+
+        let checked = execute_tool(
+            &ctx,
+            "check_plugin",
+            r#"{"path": "~/.floatsuite/plugins/global-probe.plugin"}"#,
+        );
+        assert!(checked.ok, "check global plugin failed: {}", checked.tool_result);
+
+        // 4) Enabled workspace symlink `.floatsuite/plugins/global-probe.plugin -> ~/.floatsuite/plugins/global-probe.plugin`
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                global.plugins_dir().join("global-probe.plugin"),
+                ws.path().join(".floatsuite/plugins/global-probe.plugin"),
+            )
+            .expect("create plugin symlink");
+            let ws_list = execute_tool(&ctx, "list_files", r#"{"path": ".floatsuite/plugins"}"#);
+            assert!(
+                ws_list.ok && ws_list.tool_result.contains("global-probe.plugin/index.js"),
+                "workspace list_files should traverse enabled global plugin symlink: {}",
+                ws_list.tool_result
+            );
+            let ws_edit = execute_tool(
+                &ctx,
+                "edit_file",
+                r#"{"path": ".floatsuite/plugins/global-probe.plugin/index.js", "target": "'v2'", "replacement": "'v3'"}"#,
+            );
+            assert!(ws_edit.ok, "editing via workspace plugin symlink failed: {}", ws_edit.tool_result);
+            let ws_check = execute_tool(
+                &ctx,
+                "check_plugin",
+                r#"{"path": ".floatsuite/plugins/global-probe.plugin"}"#,
+            );
+            assert!(ws_check.ok, "check_plugin via symlink failed: {}", ws_check.tool_result);
+        }
+
+        // 5) Sensitive global config (`~/.floatsuite/config/ai.toml`) & `AGENTS.md` write remain strictly denied!
+        assert!(!execute_tool(&ctx, "read_file", r#"{"path": "~/.floatsuite/config/ai.toml"}"#).ok);
+        assert!(
+            !execute_tool(
+                &ctx,
+                "write_file",
+                r#"{"path": "~/.floatsuite/config/ai.toml", "content": "x"}"#
+            )
+            .ok
+        );
+        assert!(
+            !execute_tool(
+                &ctx,
+                "write_file",
+                r#"{"path": "~/.floatsuite/AGENTS.md", "content": "x"}"#
+            )
+            .ok
+        );
+        assert!(
+            !execute_tool(
+                &ctx,
+                "read_file",
+                r#"{"path": "~/.floatsuite/plugins/../config/ai.toml"}"#
+            )
+            .ok
+        );
     }
 }

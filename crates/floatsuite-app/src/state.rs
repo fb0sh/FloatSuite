@@ -5053,11 +5053,28 @@ impl FloatSuiteApp {
         if changed_paths.is_empty() || self.workspace.is_none() {
             return;
         }
-        let (streams_changed, plugins_changed) = {
+        let global_plugins_dir = self.global_dir.plugins_dir();
+        let global_plugins_canon = fs::canonicalize(&global_plugins_dir).ok();
+        let (streams_changed, plugins_changed, global_plugins_changed) = {
             let ws = self.workspace.as_ref().expect("checked workspace");
+            let ws_plugins_dir = ws.plugins_dir();
+            let ws_plugins_canon = fs::canonicalize(&ws_plugins_dir).ok();
+            let is_global_plugin = changed_paths.iter().any(|p| {
+                p.starts_with(&global_plugins_dir)
+                    || global_plugins_canon
+                        .as_deref()
+                        .is_some_and(|gp| p.starts_with(gp))
+            });
+            let is_ws_plugin = changed_paths.iter().any(|p| {
+                p.starts_with(&ws_plugins_dir)
+                    || ws_plugins_canon
+                        .as_deref()
+                        .is_some_and(|wp| p.starts_with(wp))
+            });
             (
                 changed_paths.contains(&ws.stream_proxy_path()),
-                changed_paths.iter().any(|p| p.starts_with(ws.plugins_dir())),
+                is_ws_plugin || is_global_plugin,
+                is_global_plugin,
             )
         };
 
@@ -5065,9 +5082,17 @@ impl FloatSuiteApp {
             self.refresh_stream_proxy_template();
         }
 
-        // Sync clean open File tabs (including TOML source / visual editors).
+        // Sync clean open File tabs (including TOML source / visual editors & symlinked global plugins).
+        let changed_canon: Vec<PathBuf> = changed_paths
+            .iter()
+            .filter_map(|p| fs::canonicalize(p).ok())
+            .collect();
         for file in self.files.values_mut() {
-            if !changed_paths.iter().any(|p| p == &file.path) || file.dirty {
+            let file_matched = changed_paths.iter().any(|p| p == &file.path)
+                || fs::canonicalize(&file.path)
+                    .ok()
+                    .is_some_and(|fp| changed_canon.iter().any(|cp| cp == &fp));
+            if !file_matched || file.dirty {
                 continue;
             }
             match fs::read_to_string(&file.path) {
@@ -5120,6 +5145,11 @@ impl FloatSuiteApp {
             }
         }
 
+        if global_plugins_changed
+            && let Ok(g_tree) = self.global_dir.scan_tree()
+        {
+            self.global_tree = g_tree;
+        }
         if plugins_changed {
             self.reload_plugins_with_workspace_config();
         }
