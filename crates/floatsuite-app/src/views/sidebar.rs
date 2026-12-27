@@ -30,6 +30,7 @@ struct SidebarPathsCache {
     ws_plugins_dir: Option<PathBuf>,
     ws_repeater_dir: Option<PathBuf>,
     ws_chat_dir: Option<PathBuf>,
+    ws_data_dir: Option<PathBuf>,
     ws_history_db: Option<PathBuf>,
     ws_stream_proxy: Option<PathBuf>,
     global_root: PathBuf,
@@ -48,6 +49,7 @@ impl SidebarPathsCache {
             ws_plugins_dir,
             ws_repeater_dir,
             ws_chat_dir,
+            ws_data_dir,
             ws_history_db,
             ws_stream_proxy,
         ) = if let Some(ws) = app.workspace.as_ref() {
@@ -55,6 +57,7 @@ impl SidebarPathsCache {
             let plugins_dir = ws.plugins_dir();
             let repeater_dir = ws.repeater_dir();
             let chat_dir = ws.chat_dir();
+            let data_dir = ws.data_dir();
             let history_db = ws.history_db_path();
             let stream_proxy = ws.stream_proxy_path();
             protected_paths.extend([
@@ -64,7 +67,7 @@ impl SidebarPathsCache {
                 repeater_dir.clone(),
                 chat_dir.clone(),
                 history_db.clone(),
-                ws.data_dir(),
+                data_dir.clone(),
                 stream_proxy.clone(),
             ]);
             (
@@ -73,11 +76,12 @@ impl SidebarPathsCache {
                 Some(plugins_dir),
                 Some(repeater_dir),
                 Some(chat_dir),
+                Some(data_dir),
                 Some(history_db),
                 Some(stream_proxy),
             )
         } else {
-            (None, None, None, None, None, None, None)
+            (None, None, None, None, None, None, None, None)
         };
         Self {
             ws_root,
@@ -85,6 +89,7 @@ impl SidebarPathsCache {
             ws_plugins_dir,
             ws_repeater_dir,
             ws_chat_dir,
+            ws_data_dir,
             ws_history_db,
             ws_stream_proxy,
             global_root: app.global_dir.root.clone(),
@@ -250,6 +255,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let ws_plugins_dir = paths_cache.ws_plugins_dir.as_deref();
     let ws_repeater_dir = paths_cache.ws_repeater_dir.as_deref();
     let ws_chat_dir = paths_cache.ws_chat_dir.as_deref();
+    let ws_data_dir = paths_cache.ws_data_dir.as_deref();
     let ws_history_db = paths_cache.ws_history_db.as_deref();
     let global_root = paths_cache.global_root.as_path();
     let global_config_dir = paths_cache.global_config_dir.as_path();
@@ -277,19 +283,21 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 .iter()
                 .any(|p| p.path == pinned_path && p.is_dir);
         let icon = if is_dir {
-            if pinned_path == global_root {
-                IconName::Globe
-            } else if let Some(kind) = resolve_renderable_dir(
+            let kind = resolve_renderable_dir(
                 &pinned_path,
                 ws_plugins_dir,
                 ws_chat_dir,
                 Some(global_config_dir),
                 Some(global_plugins_dir),
-            ) {
-                renderable_dir_icon(kind)
-            } else {
-                IconName::Folder
-            }
+            );
+            icon_for_dir(
+                &pinned_path,
+                global_root,
+                ws_chat_dir,
+                ws_data_dir,
+                kind,
+                false,
+            )
         } else {
             icon_for_file(&pinned_path, ws_history_db)
         };
@@ -322,19 +330,14 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         let icon = if dragged.len() > 1 {
             IconName::Files
         } else if is_dir_in_cached_trees(app, first) {
-            if first == global_root {
-                IconName::Globe
-            } else if let Some(kind) = resolve_renderable_dir(
+            let kind = resolve_renderable_dir(
                 first,
                 ws_plugins_dir,
                 ws_chat_dir,
                 Some(global_config_dir),
                 Some(global_plugins_dir),
-            ) {
-                renderable_dir_icon(kind)
-            } else {
-                IconName::Folder
-            }
+            );
+            icon_for_dir(first, global_root, ws_chat_dir, ws_data_dir, kind, false)
         } else {
             icon_for_file(first, ws_history_db)
         };
@@ -723,6 +726,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         plugins_dir: ws_plugins_dir,
                         repeater_dir: ws_repeater_dir,
                         chat_dir: ws_chat_dir,
+                        data_dir: ws_data_dir,
                         global_root,
                         global_config_dir,
                         global_plugins_dir,
@@ -1769,6 +1773,7 @@ struct TreeRenderCtx<'a> {
     plugins_dir: Option<&'a Path>,
     repeater_dir: Option<&'a Path>,
     chat_dir: Option<&'a Path>,
+    data_dir: Option<&'a Path>,
     global_root: &'a Path,
     global_config_dir: &'a Path,
     global_plugins_dir: &'a Path,
@@ -2193,17 +2198,14 @@ fn render_tree_node(
         let renderable_kind = ctx.renderable_kind(dir_path);
         let was_expanded = renderable_kind.is_some()
             && ctx.expanded_renderable.iter().any(|p| p.as_path() == dir_path);
-        let icon = if dir_path == ctx.global_root {
-            IconName::Globe
-        } else if ctx.chat_dir == Some(dir_path) {
-            IconName::MessageSquare
-        } else if node.is_symlink && renderable_kind == Some(RenderableDirKind::PluginBundle) {
-            IconName::Link
-        } else {
-            renderable_kind
-                .map(renderable_dir_icon)
-                .unwrap_or(IconName::Folder)
-        };
+        let icon = icon_for_dir(
+            dir_path,
+            ctx.global_root,
+            ctx.chat_dir,
+            ctx.data_dir,
+            renderable_kind,
+            node.is_symlink,
+        );
         let resp = tree
             .item(dir_path.to_path_buf(), format_args!("{}", node.name))
             .icon(icon)
@@ -2860,5 +2862,54 @@ pub(crate) fn icon_for_file(path: &Path, history_db: Option<&Path>) -> IconName 
         Some("zip" | "tar" | "gz" | "xz" | "bz2" | "7z" | "rar") => IconName::FileArchive,
         Some("csv" | "parquet") => IconName::FileData,
         _ => IconName::FileText,
+    }
+}
+
+fn icon_for_dir(
+    dir_path: &Path,
+    global_root: &Path,
+    chat_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+    renderable_kind: Option<RenderableDirKind>,
+    is_symlink: bool,
+) -> IconName {
+    if dir_path == global_root {
+        IconName::Globe
+    } else if chat_dir == Some(dir_path) {
+        IconName::MessageSquare
+    } else if data_dir == Some(dir_path) {
+        IconName::Database
+    } else if is_symlink && renderable_kind == Some(RenderableDirKind::PluginBundle) {
+        IconName::Link
+    } else {
+        renderable_kind
+            .map(renderable_dir_icon)
+            .unwrap_or(IconName::Folder)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot_floatsuite_data_dir_renders_with_database_icon() {
+        let global_root = Path::new("/home/user/.floatsuite");
+        let chat_dir = Path::new("/ws/.floatsuite/chat");
+        let data_dir = Path::new("/ws/.floatsuite/data");
+        let other_dir = Path::new("/ws/.floatsuite/repeater");
+
+        assert_eq!(
+            icon_for_dir(data_dir, global_root, Some(chat_dir), Some(data_dir), None, false),
+            IconName::Database
+        );
+        assert_eq!(
+            icon_for_dir(chat_dir, global_root, Some(chat_dir), Some(data_dir), None, false),
+            IconName::MessageSquare
+        );
+        assert_eq!(
+            icon_for_dir(other_dir, global_root, Some(chat_dir), Some(data_dir), None, false),
+            IconName::Folder
+        );
     }
 }
