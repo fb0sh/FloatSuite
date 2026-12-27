@@ -1088,7 +1088,7 @@ fn build_structured_wire(
     body: &[u8],
     auto_content_length: bool,
     absolute_target: bool,
-    add_internal_proxy_header: bool,
+    internal_proxy_token: Option<&str>,
 ) -> Vec<u8> {
     let target_str = if absolute_target {
         url.full_url()
@@ -1136,9 +1136,11 @@ fn build_structured_wire(
     if !has_connection {
         head.push_str("Connection: close\r\n");
     }
-    if add_internal_proxy_header {
+    if let Some(token) = internal_proxy_token {
         head.push_str(PLUGIN_INTERNAL_HEADER);
-        head.push_str(": 1\r\n");
+        head.push_str(": ");
+        head.push_str(token);
+        head.push_str("\r\n");
     }
     let has_body_method = matches!(method, "POST" | "PUT" | "PATCH");
     if auto_content_length && !has_te && (!body.is_empty() || has_body_method || has_cl) {
@@ -1383,6 +1385,7 @@ async fn send_plugin_http_wire(
     strict_tls: bool,
     timeout: Duration,
     read_opts: ReadResponseOptions,
+    internal_proxy_token: Option<&str>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> std::result::Result<(RawHttpResponse, u64), String> {
     if *cancel_rx.borrow() {
@@ -1399,6 +1402,7 @@ async fn send_plugin_http_wire(
     let started = Instant::now();
     let transport = resolve_transport(target, proxy, rules, bypass_host_overrides, connect_host);
     let mut wire_bytes = raw_wire.to_vec();
+    let internal_header_val = internal_proxy_token.unwrap_or("1");
 
     // Rewrite plain HTTP requests sent over an HTTP proxy to absolute-form and attach Basic
     // `Proxy-Authorization` when configured.
@@ -1417,15 +1421,22 @@ async fn send_plugin_http_wire(
                     inject_header_into_raw_wire(&wire_bytes, "Proxy-Authorization", &auth_val);
             }
             if *is_local_internal && !raw_wire_has_header(&wire_bytes, PLUGIN_INTERNAL_HEADER) {
-                wire_bytes =
-                    inject_header_into_raw_wire(&wire_bytes, PLUGIN_INTERNAL_HEADER, "1");
+                wire_bytes = inject_header_into_raw_wire(
+                    &wire_bytes,
+                    PLUGIN_INTERNAL_HEADER,
+                    internal_header_val,
+                );
             }
         }
         ResolvedTransport::HttpProxyConnect {
             is_local_internal: true,
             ..
         } if !raw_wire_has_header(&wire_bytes, PLUGIN_INTERNAL_HEADER) => {
-            wire_bytes = inject_header_into_raw_wire(&wire_bytes, PLUGIN_INTERNAL_HEADER, "1");
+            wire_bytes = inject_header_into_raw_wire(
+                &wire_bytes,
+                PLUGIN_INTERNAL_HEADER,
+                internal_header_val,
+            );
         }
         _ => {}
     }
@@ -1660,6 +1671,7 @@ async fn execute_http_spec_inner(
             if remaining.is_zero() {
                 return Err("request timed out".to_owned());
             }
+            let internal_token = state.plugin_internal_token();
             let (raw_resp, duration_ms) = send_plugin_http_wire(
                 &target,
                 &raw_wire,
@@ -1672,6 +1684,7 @@ async fn execute_http_spec_inner(
                 !spec.insecure,
                 remaining,
                 read_opts,
+                internal_token.as_deref(),
                 cancel_rx,
             )
             .await?;
@@ -1728,7 +1741,12 @@ async fn execute_http_spec_inner(
                     host: url.host.clone(),
                     port: url.port,
                 };
-                let add_internal = matches!(spec.proxy, ProxySpec::LocalInternal(_));
+                let internal_token = state.plugin_internal_token();
+                let internal_hdr_token = if matches!(spec.proxy, ProxySpec::LocalInternal(_)) {
+                    Some(internal_token.as_deref().unwrap_or("1"))
+                } else {
+                    None
+                };
                 let wire = build_structured_wire(
                     &url,
                     &method,
@@ -1736,7 +1754,7 @@ async fn execute_http_spec_inner(
                     &body,
                     auto_content_length,
                     false,
-                    add_internal,
+                    internal_hdr_token,
                 );
                 let (raw_resp, hop_ms) = send_plugin_http_wire(
                     &target,
@@ -1750,6 +1768,7 @@ async fn execute_http_spec_inner(
                     !spec.insecure,
                     remaining,
                     read_opts,
+                    internal_token.as_deref(),
                     cancel_rx.clone(),
                 )
                 .await?;
@@ -1986,7 +2005,7 @@ fn completed_response_to_js<'js>(
     obj.set("url", resp.url.as_str())?;
 
     let headers_obj = Object::new(ctx.clone())?;
-    let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+    let mut grouped: HashMap<String, (String, Vec<String>)> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     let headers_list = Array::new(ctx.clone())?;
     for (i, (k, v)) in resp.headers_list.iter().enumerate() {
@@ -1994,21 +2013,24 @@ fn completed_response_to_js<'js>(
         pair.set(0, k.as_str())?;
         pair.set(1, v.as_str())?;
         headers_list.set(i, pair)?;
-        if !grouped.contains_key(k) {
-            order.push(k.clone());
+        let low = k.to_ascii_lowercase();
+        if let Some((_, vals)) = grouped.get_mut(&low) {
+            vals.push(v.clone());
+        } else {
+            order.push(low.clone());
+            grouped.insert(low, (k.clone(), vec![v.clone()]));
         }
-        grouped.entry(k.clone()).or_default().push(v.clone());
     }
-    for k in order {
-        if let Some(vals) = grouped.get(&k) {
+    for low in order {
+        if let Some((canonical_key, vals)) = grouped.get(&low) {
             if vals.len() == 1 {
-                headers_obj.set(k.as_str(), vals[0].as_str())?;
+                headers_obj.set(canonical_key.as_str(), vals[0].as_str())?;
             } else {
                 let arr = Array::new(ctx.clone())?;
                 for (i, v) in vals.iter().enumerate() {
                     arr.set(i, v.as_str())?;
                 }
-                headers_obj.set(k.as_str(), arr)?;
+                headers_obj.set(canonical_key.as_str(), arr)?;
             }
         }
     }
@@ -2173,6 +2195,7 @@ fn format_http_timeout_error(
             HookKind::Action | HookKind::Event => "onAction/onEvent 30s",
             HookKind::Task => "onTask",
             HookKind::Render => "render 500ms",
+            HookKind::Search => "onSearch 250ms",
             HookKind::Load => "load 1000ms",
         };
         format!(
@@ -2821,7 +2844,7 @@ fn build_http_obj<'js>(
                         while set.join_next().await.is_some() {}
                     });
 
-                    let mut results: Vec<Option<CompletedHttpResponse>> = vec![None; total];
+                    let mut js_results: Vec<Option<Value<'js>>> = vec![None; total];
                     let mut received = 0usize;
                     while received < total {
                         let rem = match inv.remaining_timeout(25) {
@@ -2837,37 +2860,32 @@ fn build_http_obj<'js>(
                                 received += 1;
                                 let matched_rust = !batch_cancel.load(Ordering::Acquire)
                                     && stop_rule.matches_rust(&resp);
-                                let need_js = on_result.is_some()
-                                    || on_progress.is_some()
-                                    || stop_fn.is_some();
-                                let js_resp = if need_js {
-                                    Some(completed_response_to_js(&ctx, &resp)?)
-                                } else {
-                                    None
-                                };
+                                // Convert each completed response to JS once, reusing the same
+                                // JS object for callbacks and the final returned array while
+                                // dropping the Rust buffer immediately.
+                                let js_resp = completed_response_to_js(&ctx, &resp)?;
+                                drop(resp);
                                 let mut triggered_stop = matched_rust;
-                                if let Some(ref js_r) = js_resp {
-                                    if let Some(cb) = &on_result
-                                        && !batch_cancel.load(Ordering::Acquire)
-                                    {
-                                        let _: Value = cb.call((js_r.clone(), idx as i32))?;
-                                    }
-                                    if let Some(cb) = &on_progress
-                                        && !batch_cancel.load(Ordering::Acquire)
-                                    {
-                                        let _: Value = cb.call((
-                                            received as i32,
-                                            total as i32,
-                                            js_r.clone(),
-                                        ))?;
-                                    }
-                                    if let Some(pred) = &stop_fn
-                                        && !batch_cancel.load(Ordering::Acquire)
-                                    {
-                                        let m: Value = pred.call((js_r.clone(), idx as i32))?;
-                                        if is_truthy(&m) {
-                                            triggered_stop = true;
-                                        }
+                                if let Some(cb) = &on_result
+                                    && !batch_cancel.load(Ordering::Acquire)
+                                {
+                                    let _: Value = cb.call((js_resp.clone(), idx as i32))?;
+                                }
+                                if let Some(cb) = &on_progress
+                                    && !batch_cancel.load(Ordering::Acquire)
+                                {
+                                    let _: Value = cb.call((
+                                        received as i32,
+                                        total as i32,
+                                        js_resp.clone(),
+                                    ))?;
+                                }
+                                if let Some(pred) = &stop_fn
+                                    && !batch_cancel.load(Ordering::Acquire)
+                                {
+                                    let m: Value = pred.call((js_resp.clone(), idx as i32))?;
+                                    if is_truthy(&m) {
+                                        triggered_stop = true;
                                     }
                                 }
                                 if let Some(tp) = &task_progress_fn
@@ -2877,7 +2895,7 @@ fn build_http_obj<'js>(
                                     let _: Value =
                                         tp.call((received as f64, total as f64, msg))?;
                                 }
-                                results[idx] = Some(resp);
+                                js_results[idx] = Some(js_resp);
                                 if triggered_stop {
                                     batch_cancel.store(true, Ordering::Release);
                                     let _ = cancel_tx.send(true);
@@ -2896,15 +2914,19 @@ fn build_http_obj<'js>(
                     }
 
                     let out = Array::new(ctx.clone())?;
-                    for (idx, slot) in results.into_iter().enumerate() {
-                        let item = slot.unwrap_or_else(|| {
-                            CompletedHttpResponse::from_error(
-                                urls_for_cancelled[idx].clone(),
-                                "cancelled".to_owned(),
-                                0,
-                            )
-                        });
-                        out.set(idx, completed_response_to_js(&ctx, &item)?)?;
+                    for (idx, slot) in js_results.into_iter().enumerate() {
+                        let js_item = match slot {
+                            Some(v) => v,
+                            None => completed_response_to_js(
+                                &ctx,
+                                &CompletedHttpResponse::from_error(
+                                    urls_for_cancelled[idx].clone(),
+                                    "cancelled".to_owned(),
+                                    0,
+                                ),
+                            )?,
+                        };
+                        out.set(idx, js_item)?;
                     }
                     Ok(out.into_value())
                 },
@@ -3100,6 +3122,7 @@ fn build_net_obj<'js>(
                 let (mut cancel_rx, stop_poller) = spawn_cancel_bridge(cancel);
                 let res = shared_tokio_runtime().block_on(async move {
                     let started = Instant::now();
+                    let deadline = tokio::time::Instant::now() + eff_timeout;
                     let bind_addr = if host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
                         "[::]:0"
                     } else {
@@ -3108,31 +3131,38 @@ fn build_net_obj<'js>(
                     let sock = UdpSocket::bind(bind_addr)
                         .await
                         .map_err(|e| format!("UDP bind failed: {e}"))?;
-                    sock.connect((host.as_str(), port))
-                        .await
-                        .map_err(|e| format!("UDP connect failed: {e}"))?;
-                    sock.send(&data)
-                        .await
-                        .map_err(|e| format!("UDP send failed: {e}"))?;
-                    let mut received = Vec::new();
-                    if wait_response {
-                        let mut buf = vec![0u8; max_bytes];
-                        tokio::select! {
-                            biased;
-                            () = async {
-                                while !*cancel_rx.borrow_and_update() {
-                                    if cancel_rx.changed().await.is_err() {
-                                        std::future::pending::<()>().await;
-                                    }
-                                }
-                            } => return Err("operation cancelled".to_owned()),
-                            timed = tokio::time::timeout(eff_timeout, sock.recv(&mut buf)) => {
-                                if let Ok(Ok(n)) = timed {
-                                    received.extend_from_slice(&buf[..n]);
-                                }
+                    let io_fut = async {
+                        sock.connect((host.as_str(), port))
+                            .await
+                            .map_err(|e| format!("UDP connect failed: {e}"))?;
+                        sock.send(&data)
+                            .await
+                            .map_err(|e| format!("UDP send failed: {e}"))?;
+                        let mut received = Vec::new();
+                        if wait_response {
+                            let mut buf = vec![0u8; max_bytes];
+                            if let Ok(Ok(n)) =
+                                tokio::time::timeout_at(deadline, sock.recv(&mut buf)).await
+                            {
+                                received.extend_from_slice(&buf[..n]);
                             }
                         }
-                    }
+                        Ok::<Vec<u8>, String>(received)
+                    };
+                    let received = tokio::select! {
+                        biased;
+                        () = async {
+                            while !*cancel_rx.borrow_and_update() {
+                                if cancel_rx.changed().await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        } => return Err("operation cancelled".to_owned()),
+                        timed = tokio::time::timeout_at(deadline, io_fut) => match timed {
+                            Ok(res) => res?,
+                            Err(_) => return Err("UDP operation timed out".to_owned()),
+                        }
+                    };
                     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     Ok::<(Vec<u8>, u64), String>((received, ms))
                 });
@@ -4187,5 +4217,91 @@ mod tests {
         );
         stop.store(true, Ordering::Release);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn response_headers_grouped_case_insensitively_and_batch_reuses_js_object() {
+        let rt = rquickjs::Runtime::new().expect("rt");
+        let ctx = rquickjs::Context::full(&rt).expect("ctx");
+        let resp = CompletedHttpResponse {
+            ok: true,
+            status: 200,
+            status_text: "OK".to_owned(),
+            http_version: "HTTP/1.1".to_owned(),
+            url: "http://example.test/".to_owned(),
+            headers_list: vec![
+                ("Set-Cookie".to_owned(), "a=1".to_owned()),
+                ("set-cookie".to_owned(), "b=2".to_owned()),
+                ("X-Trace".to_owned(), "v1".to_owned()),
+                ("x-trace".to_owned(), "v2".to_owned()),
+            ],
+            body_bytes: b"ok".to_vec(),
+            raw_head: "HTTP/1.1 200 OK".to_owned(),
+            raw_bytes: b"HTTP/1.1 200 OK\r\n\r\nok".to_vec(),
+            duration_ms: 1,
+            redirects: Vec::new(),
+            truncated: false,
+            error: None,
+        };
+        ctx.with(|c| {
+            let val = completed_response_to_js(&c, &resp).expect("to js");
+            c.globals().set("__r", val).expect("set");
+            let ok: bool = c
+                .eval(
+                    r#"(function() {
+                        const h = __r.headers;
+                        const keys = Object.keys(h);
+                        if (keys.length !== 2) throw new Error("expected 2 merged keys, got " + keys.join(","));
+                        if (!Array.isArray(h["Set-Cookie"]) || h["Set-Cookie"].length !== 2) {
+                            throw new Error("Set-Cookie not merged: " + JSON.stringify(h));
+                        }
+                        if (h["Set-Cookie"][0] !== "a=1" || h["Set-Cookie"][1] !== "b=2") {
+                            throw new Error("Set-Cookie values wrong");
+                        }
+                        if (!Array.isArray(h["X-Trace"]) || h["X-Trace"].length !== 2) {
+                            throw new Error("X-Trace not merged");
+                        }
+                        return true;
+                    })()"#,
+                )
+                .expect("eval");
+            assert!(ok);
+        });
+
+        // Verify fs.http.batch passes the same JS object to onResult and final array (no double convert)
+        let dry_state = PluginStateStore::new();
+        dry_state.set_mode(crate::host_api::PluginHostMode::DryRun);
+        let reused: bool = run_js_with_state(
+            dry_state,
+            HookKind::Event,
+            2_000,
+            r#"(function() {
+                const seen = [];
+                const res = fs.http.batch(
+                    [{ url: "http://example.test/a" }, { url: "http://example.test/b" }],
+                    { onResult(r, idx) { seen[idx] = r; } }
+                );
+                return res.length === 2 && res[0] === seen[0] && res[1] === seen[1];
+            })()"#,
+        )
+        .expect("batch dry run");
+        assert!(reused, "fs.http.batch should reuse JS response objects instead of double-converting");
+    }
+
+    #[test]
+    fn plugin_internal_token_attached_when_configured() {
+        let url = ParsedUrl {
+            scheme: "http".to_owned(),
+            host: "example.test".to_owned(),
+            port: 80,
+            path: "/probe".to_owned(),
+            query: String::new(),
+        };
+        let wire = build_structured_wire(&url, "GET", &[], &[], true, false, Some("deadbeef01234567"));
+        let text = String::from_utf8_lossy(&wire);
+        assert!(
+            text.contains("X-FloatSuite-Plugin-Internal: deadbeef01234567\r\n"),
+            "expected configured token in wire: {text}"
+        );
     }
 }

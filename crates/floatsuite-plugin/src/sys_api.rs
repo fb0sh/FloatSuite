@@ -298,6 +298,36 @@ fn run_command_impl<'js>(
     Ok(out.into_value())
 }
 
+fn read_capped_file(path: &Path, max_bytes: usize) -> std::result::Result<Vec<u8>, String> {
+    let file = fs::File::open(path)
+        .map_err(|e| format!("fs.file: cannot read '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("fs.file: cannot read '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("fs.file: '{}' is not a file", path.display()));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "fs.file: '{}' exceeds {} MiB limit",
+            path.display(),
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes).min(64 * 1024));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("fs.file: failed to read '{}': {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "fs.file: '{}' exceeds {} MiB limit",
+            path.display(),
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    Ok(buf)
+}
+
 fn read_file_bytes_with_overlay(
     path: &Path,
     state: &PluginStateStore,
@@ -314,19 +344,7 @@ fn read_file_bytes_with_overlay(
             };
         }
     }
-    let meta = fs::metadata(path)
-        .map_err(|e| format!("fs.file: cannot read '{}': {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("fs.file: '{}' is not a file", path.display()));
-    }
-    if meta.len() > MAX_FILE_IO_BYTES as u64 {
-        return Err(format!(
-            "fs.file: '{}' exceeds {} MiB limit",
-            path.display(),
-            MAX_FILE_IO_BYTES / (1024 * 1024)
-        ));
-    }
-    fs::read(path).map_err(|e| format!("fs.file: failed to read '{}': {e}", path.display()))
+    read_capped_file(path, MAX_FILE_IO_BYTES)
 }
 
 fn write_file_bytes_with_overlay(
@@ -365,9 +383,7 @@ fn write_file_bytes_with_overlay(
                                 MAX_FILE_IO_BYTES / (1024 * 1024)
                             ));
                         }
-                        fs::read(path).map_err(|e| {
-                            format!("fs.file: failed to read '{}': {e}", path.display())
-                        })?
+                        read_capped_file(path, MAX_FILE_IO_BYTES)?
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
                     Err(e) => {
@@ -390,11 +406,32 @@ fn write_file_bytes_with_overlay(
             .map_err(|e| format!("fs.file: failed to create parent directory: {e}"))?;
     }
     if append {
+        if let Ok(meta) = fs::metadata(path) {
+            if !meta.is_file() {
+                return Err(format!("fs.file: '{}' is not a file", path.display()));
+            }
+            if meta.len().saturating_add(bytes.len() as u64) > MAX_FILE_IO_BYTES as u64 {
+                return Err(format!(
+                    "fs.file: appended '{}' exceeds {} MiB limit",
+                    path.display(),
+                    MAX_FILE_IO_BYTES / (1024 * 1024)
+                ));
+            }
+        }
         let mut f = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .map_err(|e| format!("fs.file: failed to open '{}' for append: {e}", path.display()))?;
+        if let Ok(meta) = f.metadata()
+            && meta.len().saturating_add(bytes.len() as u64) > MAX_FILE_IO_BYTES as u64
+        {
+            return Err(format!(
+                "fs.file: appended '{}' exceeds {} MiB limit",
+                path.display(),
+                MAX_FILE_IO_BYTES / (1024 * 1024)
+            ));
+        }
         f.write_all(bytes)
             .map_err(|e| format!("fs.file: failed to append '{}': {e}", path.display()))?;
     } else {
@@ -1073,5 +1110,29 @@ mod tests {
             read_file_bytes_with_overlay(&missing, &dry).expect("read overlay"),
             b"part1+part2"
         );
+    }
+
+    #[test]
+    fn live_append_enforces_size_cap_and_read_capped_uses_take_bound() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f = dir.path().join("capped.bin");
+        fs::write(&f, b"0123456789").expect("write");
+
+        // read_capped_file enforces explicit cap using Take(cap + 1)
+        assert_eq!(read_capped_file(&f, 10).expect("exact cap"), b"0123456789");
+        let err = read_capped_file(&f, 9).expect_err("over cap must fail");
+        assert!(err.contains("exceeds"), "unexpected err: {err}");
+
+        // Live append enforces MAX_FILE_IO_BYTES total cap without writing a full 64 MiB buffer
+        // (sparse file on Unix/NTFS or direct metadata len check).
+        let big = dir.path().join("sparse.bin");
+        let file = fs::File::create(&big).expect("create");
+        file.set_len(MAX_FILE_IO_BYTES as u64).expect("set_len");
+        drop(file);
+
+        let live = PluginStateStore::new();
+        let append_err = write_file_bytes_with_overlay(&big, b"x", true, &live)
+            .expect_err("live append exceeding 64 MiB total must fail");
+        assert!(append_err.contains("exceeds"), "unexpected err: {append_err}");
     }
 }

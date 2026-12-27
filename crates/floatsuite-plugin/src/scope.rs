@@ -32,6 +32,7 @@ impl HostPattern {
 
 #[derive(Debug, Clone)]
 struct ScopeRule {
+    scheme: Option<String>,
     host: HostPattern,
     port: Option<u16>,
     path_glob: Option<String>,
@@ -45,16 +46,22 @@ impl ScopeRule {
         }
         if trimmed == "*" {
             return Some(Self {
+                scheme: None,
                 host: HostPattern::Any,
                 port: None,
                 path_glob: None,
             });
         }
-        // Strip optional http:// or https:// prefix if a user writes a URL-like scope.
-        let without_scheme = trimmed
-            .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))
-            .unwrap_or(trimmed);
+        // Preserve optional http:// or https:// scheme filter when specified.
+        let (scheme, without_scheme) = if trimmed.len() >= 8
+            && trimmed[..8].eq_ignore_ascii_case("https://")
+        {
+            (Some("https".to_string()), &trimmed[8..])
+        } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+            (Some("http".to_string()), &trimmed[7..])
+        } else {
+            (None, trimmed)
+        };
 
         let (authority, path_glob) = match without_scheme.find('/') {
             Some(idx) => {
@@ -94,6 +101,7 @@ impl ScopeRule {
         };
 
         Some(Self {
+            scheme,
             host,
             port,
             path_glob,
@@ -101,7 +109,12 @@ impl ScopeRule {
     }
 
     #[inline]
-    fn matches(&self, host: &str, port: u16, path: &str) -> bool {
+    fn matches(&self, scheme: &str, host: &str, port: u16, path: &str) -> bool {
+        if let Some(expected_scheme) = &self.scheme
+            && !expected_scheme.eq_ignore_ascii_case(scheme)
+        {
+            return false;
+        }
         if !self.host.matches(host) {
             return false;
         }
@@ -180,7 +193,7 @@ impl ScopeMatcher {
         }
         self.rules
             .iter()
-            .any(|rule| rule.matches(&meta.host, meta.port, &meta.path))
+            .any(|rule| rule.matches(&meta.scheme, &meta.host, meta.port, &meta.path))
     }
 
     pub fn matches_response(&self, meta: &ResponseHookMeta) -> bool {
@@ -200,7 +213,7 @@ impl ScopeMatcher {
         }
         self.rules
             .iter()
-            .any(|rule| rule.matches(&meta.host, meta.port, &meta.path))
+            .any(|rule| rule.matches(&meta.scheme, &meta.host, meta.port, &meta.path))
     }
 
     fn matches_method(&self, method: &str) -> bool {
@@ -221,14 +234,11 @@ impl ScopeMatcher {
             return false;
         };
         let mime = raw.split(';').next().unwrap_or("").trim();
-        let mime_bytes = mime.as_bytes();
         self.content_types.iter().any(|pat| {
             if pat.contains('*') {
                 glob_match_ascii_icase(pat.as_str(), mime)
             } else {
-                let pat_bytes = pat.as_bytes();
-                mime_bytes.len() >= pat_bytes.len()
-                    && mime_bytes[..pat_bytes.len()].eq_ignore_ascii_case(pat_bytes)
+                mime.eq_ignore_ascii_case(pat.as_str())
             }
         })
     }
@@ -420,5 +430,44 @@ mod tests {
             ScopeMatcher::from_manifest(&manifest_with(&["*"], &[], &["text/*"], 1024));
         assert!(!text_glob.matches_request(&get_no_ct));
         assert!(text_glob.matches_response(&resp_html));
+    }
+
+    #[test]
+    fn scheme_filter_and_exact_mime_matching() {
+        let https_only = ScopeMatcher::from_manifest(&manifest_with(
+            &["https://api.example.com/v1/*"],
+            &[],
+            &["application/js"],
+            1024,
+        ));
+        let mut req = RequestHookMeta {
+            scheme: "https".to_string(),
+            host: "api.example.com".to_string(),
+            port: 443,
+            method: "GET".to_string(),
+            path: "/v1/app.js".to_string(),
+            query: String::new(),
+            content_type: Some("application/js; charset=utf-8".to_string()),
+            body_len: 10,
+        };
+        assert!(https_only.matches_request(&req));
+
+        // http:// must NOT match https:// scope rule
+        req.scheme = "http".to_string();
+        assert!(!https_only.matches_request(&req));
+
+        // application/json must NOT prefix-match exact application/js content type
+        req.scheme = "https".to_string();
+        req.content_type = Some("application/json".to_string());
+        assert!(!https_only.matches_request(&req));
+
+        // Wildcard application/js* DOES match application/json
+        let wild = ScopeMatcher::from_manifest(&manifest_with(
+            &["https://api.example.com/*"],
+            &[],
+            &["application/js*"],
+            1024,
+        ));
+        assert!(wild.matches_request(&req));
     }
 }

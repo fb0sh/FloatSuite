@@ -100,6 +100,15 @@ pub struct PluginHooksSummary {
     pub render: bool,
     pub on_event: bool,
     pub on_task: bool,
+    pub on_search: bool,
+}
+
+/// Summary of dry-running `onSearch(query, ctx)` during verification.
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchCheckSummary {
+    pub ok: bool,
+    pub hit_count: usize,
+    pub error: Option<String>,
 }
 
 /// Summary of dry-running a single background `onTask(name, payload, task)` spawned during verification.
@@ -173,6 +182,7 @@ pub struct PluginCheckReport {
     pub request_check: Option<HookCheckSummary>,
     pub response_check: Option<HookCheckSummary>,
     pub event_check: Option<EventCheckSummary>,
+    pub search_check: Option<SearchCheckSummary>,
     pub task_checks: Vec<TaskCheckSummary>,
     pub logs: Vec<PluginCheckLogEntry>,
 }
@@ -224,6 +234,7 @@ pub fn check_plugin_source(
         request_check: None,
         response_check: None,
         event_check: None,
+        search_check: None,
         task_checks: Vec::new(),
         logs: Vec::new(),
     };
@@ -271,6 +282,7 @@ pub fn check_plugin_source(
         render: compiled.has_render_hook,
         on_event: compiled.has_event_hook,
         on_task: compiled.has_task_hook,
+        on_search: compiled.has_search_hook,
     };
 
     let matcher = ScopeMatcher::from_manifest(&compiled.manifest);
@@ -683,6 +695,39 @@ pub fn check_plugin_source(
                     node_count: 0,
                     table_count: 0,
                     table_row_counts: Vec::new(),
+                    error: Some(msg),
+                });
+            }
+        }
+    }
+
+    // 8. Optional read-only onSearch(query, ctx) dry-run when exported.
+    if compiled.has_search_hook {
+        let search_q = crate::types::PluginSearchQuery {
+            query: "test".to_owned(),
+            case_sensitive: false,
+            whole_word: false,
+            regex: false,
+            limit: 10,
+        };
+        match vm.invoke_search(1, &compiled, &search_q, &log_sink, &state_store) {
+            Ok(hits) => {
+                report.search_check = Some(SearchCheckSummary {
+                    ok: true,
+                    hit_count: hits.len(),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                report.ok = false;
+                report
+                    .stage_failed
+                    .get_or_insert_with(|| "onSearch".to_owned());
+                report.errors.push(format!("onSearch(query) 执行失败: {msg}"));
+                report.search_check = Some(SearchCheckSummary {
+                    ok: false,
+                    hit_count: 0,
                     error: Some(msg),
                 });
             }
@@ -1151,8 +1196,9 @@ export function onResponse(req, res) {
   return { tags: ["checked"], note: "ok" };
 }
 export function render(ctx) {
-  const tbl = ensureTable();
-  const rows = fs.db.query(`SELECT host, hits FROM ${tbl} ORDER BY hits DESC`);
+  const tbl = fs.db.tableName("hosts");
+  const hasTbl = fs.db.tables().some(t => t.name === tbl);
+  const rows = hasTbl ? fs.db.query(`SELECT host, hits FROM ${tbl} ORDER BY hits DESC`) : [];
   return {
     title: "Full OK",
     body: [
@@ -1425,5 +1471,51 @@ export function render(ctx) {{
             Some("tasks=1 last=virtual:200:0")
         );
         assert!(!report_file.exists(), "DryRun must never write real files on disk");
+    }
+
+    #[test]
+    fn check_plugin_reports_and_dry_runs_on_search_hook() {
+        let ok_src = r#"
+export const manifest = { id: "search-verify", name: "SearchVerify", version: "1.0.0" };
+export function onSearch(q) {
+  return [{ title: "Found " + q, snippet: "detail" }];
+}
+"#;
+        let ok_report = check_plugin_source(
+            PathBuf::from("search-verify.plugin/index.js"),
+            ok_src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(ok_report.ok, "expected ok report, got: {ok_report:?}");
+        assert!(ok_report.hooks.on_search);
+        let sc = ok_report.search_check.expect("search_check");
+        assert!(sc.ok);
+        assert_eq!(sc.hit_count, 1);
+
+        // Mutating fs.state.set inside onSearch must be rejected by HookKind::Search guard.
+        let bad_src = r#"
+export const manifest = { id: "search-bad", name: "SearchBad", version: "1.0.0" };
+export function onSearch(q) {
+  fs.state.set("mutated", true);
+  return [];
+}
+"#;
+        let bad_report = check_plugin_source(
+            PathBuf::from("search-bad.plugin/index.js"),
+            bad_src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(!bad_report.ok);
+        assert_eq!(bad_report.stage_failed.as_deref(), Some("onSearch"));
+        let bad_sc = bad_report.search_check.expect("bad search_check");
+        assert!(!bad_sc.ok);
+        assert!(
+            bad_sc
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("onSearch()")),
+            "expected onSearch() error, got: {:?}",
+            bad_sc.error
+        );
     }
 }

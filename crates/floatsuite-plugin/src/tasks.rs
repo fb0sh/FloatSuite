@@ -165,13 +165,17 @@ impl PluginTaskManager {
             let store_c = self.state_store.clone();
             let target_c = Arc::clone(&self.target_workers);
             let live_c = Arc::clone(&self.live_workers);
-            let handle = thread::Builder::new()
+            match thread::Builder::new()
                 .name(format!("floatsuite-qjs-task-{idx}"))
                 .spawn(move || {
                     task_worker_loop(rx_c, mgr_weak, lookup_c, sink_c, store_c, target_c, live_c)
-                })
-                .expect("failed to spawn plugin task worker thread");
-            handles.push(handle);
+                }) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => {
+                    self.live_workers.fetch_sub(1, Ordering::AcqRel);
+                    break;
+                }
+            }
         }
     }
 
@@ -693,6 +697,40 @@ fn try_claim_task_shrink(live: &AtomicUsize, target: &AtomicUsize) -> bool {
     false
 }
 
+struct LiveTaskWorkerGuard {
+    live: Arc<AtomicUsize>,
+    decremented: bool,
+}
+
+impl LiveTaskWorkerGuard {
+    fn new(live: Arc<AtomicUsize>) -> Self {
+        Self {
+            live,
+            decremented: false,
+        }
+    }
+
+    fn try_claim_shrink(&mut self, target: &AtomicUsize) -> bool {
+        if self.decremented {
+            return true;
+        }
+        if try_claim_task_shrink(&self.live, target) {
+            self.decremented = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for LiveTaskWorkerGuard {
+    fn drop(&mut self) {
+        if !self.decremented {
+            self.live.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 fn task_worker_loop(
     rx: Receiver<QueuedTask>,
     mgr_weak: Weak<PluginTaskManager>,
@@ -702,19 +740,19 @@ fn task_worker_loop(
     target_workers: Arc<AtomicUsize>,
     live_workers: Arc<AtomicUsize>,
 ) {
+    let mut live_guard = LiveTaskWorkerGuard::new(live_workers);
     let mut vm: Option<WorkerVm> = None;
 
     loop {
         let task = match rx.recv_timeout(TASK_WORKER_IDLE_POLL) {
             Ok(task) => task,
             Err(RecvTimeoutError::Timeout) => {
-                if try_claim_task_shrink(&live_workers, &target_workers) {
+                if live_guard.try_claim_shrink(&target_workers) {
                     return;
                 }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => {
-                live_workers.fetch_sub(1, Ordering::AcqRel);
                 return;
             }
         };
@@ -785,7 +823,7 @@ fn task_worker_loop(
             &state_store,
         );
 
-        let reset_vm = crate::pool::should_reset_worker_vm(&res);
+        let reset_vm = task.cancel.load(Ordering::Acquire) || crate::pool::should_reset_worker_vm(&res);
 
         if let Some(mgr) = mgr_weak.upgrade() {
             if task.cancel.load(Ordering::Acquire) {
@@ -809,7 +847,7 @@ fn task_worker_loop(
         if reset_vm {
             vm = None;
         }
-        if try_claim_task_shrink(&live_workers, &target_workers) {
+        if live_guard.try_claim_shrink(&target_workers) {
             return;
         }
     }

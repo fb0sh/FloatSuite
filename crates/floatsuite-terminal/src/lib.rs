@@ -4,6 +4,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ const DEFAULT_SCROLLBACK: usize = 10_000;
 const READ_BUFFER_BYTES: usize = 32 * 1024;
 const WAKE_COALESCE_INTERVAL: Duration = Duration::from_millis(8);
 const READER_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
+const WRITER_CHANNEL_CAP: usize = 256;
 
 struct ReaderDoneSignal(Arc<(Mutex<bool>, Condvar)>);
 
@@ -287,7 +289,8 @@ pub enum TerminalError {
 pub struct TerminalSession {
     shell_name: String,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    writer_tx: Mutex<Option<SyncSender<Vec<u8>>>>,
+    writer_thread: Mutex<Option<JoinHandle<()>>>,
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
     reader: Mutex<Option<JoinHandle<()>>>,
     reader_done: Arc<(Mutex<bool>, Condvar)>,
@@ -375,6 +378,28 @@ impl TerminalSession {
             Condvar::new(),
         ));
 
+        let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(WRITER_CHANNEL_CAP);
+        let writer_dropped = Arc::clone(&dropped);
+        let writer_handle = match std::thread::Builder::new()
+            .name("floatsuite-pty-writer".to_owned())
+            .spawn(move || {
+                let mut writer = writer;
+                while let Ok(bytes) = writer_rx.recv() {
+                    if writer_dropped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                terminate_and_reap(&mut *child);
+                return Err(TerminalError::Io(err));
+            }
+        };
+
         let reader_parser = Arc::clone(&parser);
         let reader_revision = Arc::clone(&revision);
         let reader_exited = Arc::clone(&exited);
@@ -414,7 +439,10 @@ impl TerminalSession {
             }) {
             Ok(handle) => handle,
             Err(err) => {
+                dropped.store(true, Ordering::Release);
                 terminate_and_reap(&mut *child);
+                drop(writer_tx);
+                let _ = writer_handle.join();
                 return Err(TerminalError::Io(err));
             }
         };
@@ -422,7 +450,8 @@ impl TerminalSession {
         Ok(Self {
             shell_name,
             master: Mutex::new(Some(pair.master)),
-            writer: Mutex::new(Some(writer)),
+            writer_tx: Mutex::new(Some(writer_tx)),
+            writer_thread: Mutex::new(Some(writer_handle)),
             child: Mutex::new(Some(child)),
             reader: Mutex::new(Some(reader_handle)),
             reader_done,
@@ -449,10 +478,11 @@ impl TerminalSession {
         self.revision.load(Ordering::Acquire)
     }
 
-    /// Writes raw input bytes (e.g. encoded keystrokes or pasted text) to the PTY.
+    /// Enqueues raw input bytes (e.g. encoded keystrokes or pasted text) for the dedicated PTY
+    /// writer thread without blocking the caller when the PTY input buffer is full.
     pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), TerminalError> {
-        let mut guard = self.writer.lock().map_err(|_| TerminalError::Poisoned)?;
-        let writer = guard.as_mut().ok_or_else(|| {
+        let guard = self.writer_tx.lock().map_err(|_| TerminalError::Poisoned)?;
+        let tx = guard.as_ref().ok_or_else(|| {
             TerminalError::Io(std::io::Error::new(
                 ErrorKind::BrokenPipe,
                 "terminal writer is closed",
@@ -461,9 +491,17 @@ impl TerminalSession {
         if bytes.is_empty() {
             return Ok(());
         }
-        writer.write_all(bytes)?;
-        writer.flush()?;
-        Ok(())
+        match tx.try_send(bytes.to_vec()) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err(TerminalError::Io(std::io::Error::new(
+                ErrorKind::WouldBlock,
+                "terminal input buffer full",
+            ))),
+            Err(TrySendError::Disconnected(_)) => Err(TerminalError::Io(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "terminal writer is closed",
+            ))),
+        }
     }
 
     /// Resizes both the underlying PTY and the VT100 grid.
@@ -603,46 +641,64 @@ impl Drop for TerminalSession {
             state.closed = true;
             cvar.notify_all();
         }
-        // Terminate and reap the child before dropping `writer`: on Unix,
-        // `portable-pty`'s `UnixMasterWriter::drop` writes `\n` + `VEOF`, which
-        // would execute any partial unsubmitted command at a live shell prompt.
-        if let Some(mut child) = self
+
+        // Release master PTY first so kernel teardown/SIGHUP begins promptly.
+        let master = self
+            .master
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(master);
+
+        let child = self
             .child
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            terminate_and_reap(&mut *child);
-        }
-        drop(
-            self.writer
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
-        drop(
-            self.master
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
-        if let Some(reader) = self
+            .take();
+        // Keep `writer_tx` alive until the child is terminated & reaped on the cleanup thread:
+        // on Unix, `portable-pty`'s `UnixMasterWriter::drop` writes `\n` + `VEOF`, which would
+        // execute any partial unsubmitted command if dropped while the shell is still alive.
+        let writer_tx = self
+            .writer_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let writer_thread = self
+            .writer_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let reader = self
             .reader
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            let (lock, cvar) = &*self.reader_done;
-            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let (guard, _) = cvar
-                .wait_timeout_while(guard, READER_JOIN_TIMEOUT, |done| !*done)
-                .unwrap_or_else(PoisonError::into_inner);
-            if *guard {
-                drop(guard);
-                let _ = reader.join();
-            }
-            // Otherwise detach so Drop returns promptly when a grandchild holds the slave fd.
-        }
+            .take();
+        let reader_done = Arc::clone(&self.reader_done);
+
+        // Offload child termination, writer teardown, and reader join to a background thread
+        // so dropping a terminal session on the UI thread never blocks for 200ms+.
+        let _ = std::thread::Builder::new()
+            .name("floatsuite-pty-cleanup".to_owned())
+            .spawn(move || {
+                if let Some(mut child) = child {
+                    terminate_and_reap(&mut *child);
+                }
+                drop(writer_tx);
+                if let Some(handle) = writer_thread {
+                    let _ = handle.join();
+                }
+                if let Some(reader) = reader {
+                    let (lock, cvar) = &*reader_done;
+                    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    let (guard, _) = cvar
+                        .wait_timeout_while(guard, READER_JOIN_TIMEOUT, |done| !*done)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if *guard {
+                        drop(guard);
+                        let _ = reader.join();
+                    }
+                }
+            });
     }
 }
 
@@ -1384,5 +1440,80 @@ mod tests {
         let (lock, _) = &*wake_shared;
         let state = lock.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(state.closed, "wake coalescer state must be marked closed on Drop");
+    }
+
+    #[test]
+    fn drop_is_non_blocking_on_ui_thread_even_with_active_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = TerminalSession::spawn(
+            TerminalConfig {
+                cwd: dir.path().to_path_buf(),
+                rows: 10,
+                cols: 80,
+                shell: test_shell(),
+                ..TerminalConfig::default()
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn shell");
+
+        session
+            .write_bytes(b"sh -c 'sleep 30'\n")
+            .expect("spawn sleeping child");
+        std::thread::sleep(Duration::from_millis(40));
+
+        let start = Instant::now();
+        drop(session);
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "Drop should offload teardown to background thread instead of stalling UI: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn write_bytes_does_not_block_when_writer_channel_is_saturated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = TerminalSession::spawn(
+            TerminalConfig {
+                cwd: dir.path().to_path_buf(),
+                rows: 10,
+                cols: 80,
+                shell: test_shell(),
+                ..TerminalConfig::default()
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn shell");
+
+        // Replace writer_tx with a capacity-1 channel whose receiver is never drained to simulate
+        // a stalled PTY (e.g. XOFF / Ctrl+S with full kernel buffer).
+        let (tx, _rx_held) = mpsc::sync_channel::<Vec<u8>>(1);
+        let old_tx = session
+            .writer_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(tx);
+        session.write_bytes(b"first").expect("first fits in channel");
+
+        let start = Instant::now();
+        let err = session
+            .write_bytes(b"second")
+            .expect_err("saturated channel must return WouldBlock instead of freezing");
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "write_bytes blocked on full channel: {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(
+            err,
+            TerminalError::Io(ref io_err) if io_err.kind() == ErrorKind::WouldBlock
+        ));
+
+        // Restore original tx so Drop tears down cleanly.
+        *session
+            .writer_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = old_tx;
     }
 }

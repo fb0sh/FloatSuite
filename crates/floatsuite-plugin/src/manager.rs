@@ -726,6 +726,7 @@ impl PluginManager {
         }
         let reg = self.snapshot();
         let mut modified = false;
+        let mut body_modified = false;
         let mut final_auto_cl = true;
 
         for p in &reg.plugins {
@@ -767,6 +768,7 @@ impl PluginManager {
                     if let Some(body) = m.body {
                         input.meta.body_len = body.len();
                         input.body = Arc::from(body.into_boxed_slice());
+                        body_modified = true;
                     }
                 }
                 Err(err) => {
@@ -787,7 +789,7 @@ impl PluginManager {
                 path: Some(input.meta.path),
                 query: Some(input.meta.query),
                 headers: Some(HeaderEdit::FullReplace(input.headers)),
-                body: Some(input.body.to_vec()),
+                body: body_modified.then(|| input.body.to_vec()),
                 auto_content_length: final_auto_cl,
             })
         }
@@ -1177,57 +1179,120 @@ impl PluginManager {
             }
         }
 
-        // 2. Custom `onSearch(query, ctx)` hook for enabled plugins that export it.
-        for p in &reg.plugins {
-            if cancel.load(Ordering::Relaxed) || out.len() >= limit {
-                break;
-            }
-            if !p.enabled {
-                continue;
-            }
-            let Some(compiled) = &p.compiled else {
-                continue;
-            };
-            if !compiled.has_search_hook {
-                continue;
-            }
-            let remaining = limit.saturating_sub(out.len()).min(30);
-            let pq = crate::types::PluginSearchQuery {
-                query: query.pattern.clone(),
-                case_sensitive: query.case_sensitive,
-                whole_word: query.whole_word,
-                regex: query.is_regex,
-                limit: remaining,
-            };
-            if let Ok(raw_hits) = self.runtime.invoke_search(reg.generation, compiled, &pq) {
-                for raw in raw_hits {
-                    if out.len() >= limit {
+        // 2. Custom `onSearch(query, ctx)` hook for enabled plugins that export it —
+        //    fanned out in parallel across the Fast worker pool with cooperative cancellation
+        //    and error logging.
+        if !cancel.load(Ordering::Relaxed) && out.len() < limit {
+            let search_targets: Vec<&RegisteredPlugin> = reg
+                .plugins
+                .iter()
+                .filter(|p| {
+                    p.enabled && p.compiled.as_ref().is_some_and(|c| c.has_search_hook)
+                })
+                .collect();
+            if !search_targets.is_empty() {
+                let per_plugin_limit = limit.saturating_sub(out.len()).min(30);
+                let pq = crate::types::PluginSearchQuery {
+                    query: query.pattern.clone(),
+                    case_sensitive: query.case_sensitive,
+                    whole_word: query.whole_word,
+                    regex: query.is_regex,
+                    limit: per_plugin_limit,
+                };
+                let local_cancel = Arc::new(AtomicBool::new(cancel.load(Ordering::Relaxed)));
+                let bridge_done = Arc::new(AtomicBool::new(false));
+                let results: Vec<Result<Vec<crate::types::RawPluginSearchHit>, PluginError>> =
+                    std::thread::scope(|s| {
+                        let lc_bridge = Arc::clone(&local_cancel);
+                        let done_bridge = Arc::clone(&bridge_done);
+                        s.spawn(move || {
+                            while !done_bridge.load(Ordering::Acquire) {
+                                if cancel.load(Ordering::Relaxed) {
+                                    lc_bridge.store(true, Ordering::Release);
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                        });
+
+                        let handles: Vec<_> = search_targets
+                            .iter()
+                            .map(|p| {
+                                let compiled = p.compiled.as_ref().expect("filtered has_search_hook");
+                                let rt = Arc::clone(&self.runtime);
+                                let pq_ref = &pq;
+                                let lc = Arc::clone(&local_cancel);
+                                let generation = reg.generation;
+                                s.spawn(move || {
+                                    if lc.load(Ordering::Acquire) {
+                                        return Ok(Vec::new());
+                                    }
+                                    rt.invoke_search_cancellable(generation, compiled, pq_ref, lc)
+                                })
+                            })
+                            .collect();
+
+                        let collected: Vec<_> = handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join().unwrap_or_else(|_| {
+                                    Err(PluginError::Runtime("onSearch worker panicked".to_owned()))
+                                })
+                            })
+                            .collect();
+                        bridge_done.store(true, Ordering::Release);
+                        collected
+                    });
+
+                for (p, res) in search_targets.into_iter().zip(results) {
+                    if cancel.load(Ordering::Relaxed) || out.len() >= limit {
                         break;
                     }
-                    let base_snippet = raw
-                        .snippet
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| raw.subtitle.clone())
-                        .unwrap_or_else(|| raw.title.clone());
-                    let (snippet, highlight) =
-                        floatsuite_core::search::extract_first_snippet(&base_snippet, matcher)
-                            .map(|(_, s, hl)| (s, hl))
-                            .unwrap_or_else(|| (base_snippet, 0..0));
-                    out.push(crate::types::PluginSearchHit {
-                        plugin_id: p.manifest.id.clone(),
-                        plugin_name: p.manifest.name.clone(),
-                        bundle_dir: p.bundle_dir.clone(),
-                        plugin_path: p.path.clone(),
-                        title: raw.title,
-                        subtitle: raw.subtitle,
-                        snippet,
-                        highlight,
-                        event_id: raw.event_id,
-                        payload: raw.payload,
-                        history_id: raw.history_id,
-                        file_path: raw.file_path,
-                    });
+                    match res {
+                        Ok(raw_hits) => {
+                            for raw in raw_hits {
+                                if out.len() >= limit {
+                                    break;
+                                }
+                                let base_snippet = raw
+                                    .snippet
+                                    .clone()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .or_else(|| raw.subtitle.clone())
+                                    .unwrap_or_else(|| raw.title.clone());
+                                let (snippet, highlight) =
+                                    floatsuite_core::search::extract_first_snippet(
+                                        &base_snippet,
+                                        matcher,
+                                    )
+                                    .map(|(_, s, hl)| (s, hl))
+                                    .unwrap_or_else(|| (base_snippet, 0..0));
+                                out.push(crate::types::PluginSearchHit {
+                                    plugin_id: p.manifest.id.clone(),
+                                    plugin_name: p.manifest.name.clone(),
+                                    bundle_dir: p.bundle_dir.clone(),
+                                    plugin_path: p.path.clone(),
+                                    title: raw.title,
+                                    subtitle: raw.subtitle,
+                                    snippet,
+                                    highlight,
+                                    event_id: raw.event_id,
+                                    payload: raw.payload,
+                                    history_id: raw.history_id,
+                                    file_path: raw.file_path,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            if !cancel.load(Ordering::Relaxed) {
+                                let msg = format!("onSearch error: {err}");
+                                if let Ok(mut g) = p.metrics.last_error.lock() {
+                                    *g = Some(msg.clone());
+                                }
+                                push_log(&self.logs, &p.manifest.id, PluginLogLevel::Error, msg);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1327,7 +1392,13 @@ fn collect_workspace_plugin_entries(
             });
         }
     }
-    found.sort_by(|a, b| a.entry_path.cmp(&b.entry_path));
+    // Always order Global (linked) entries before Workspace-local entries so Workspace bundles
+    // deterministically win on manifest ID collision regardless of alphabetical folder names.
+    found.sort_by(|a, b| {
+        (a.origin == PluginOrigin::Workspace)
+            .cmp(&(b.origin == PluginOrigin::Workspace))
+            .then_with(|| a.entry_path.cmp(&b.entry_path))
+    });
     out.extend(found);
 }
 
@@ -1420,9 +1491,19 @@ fn collect_bundle_fingerprint_files(dir: &Path, depth: usize, out: &mut Vec<Path
         {
             continue;
         }
-        if p.is_dir() {
+        let Ok(sym_meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() {
+            // Skip nested directory symlinks inside a bundle to avoid symlink loops and out-of-tree walks.
+            if p.is_file() {
+                out.push(p);
+            }
+            continue;
+        }
+        if sym_meta.is_dir() {
             collect_bundle_fingerprint_files(&p, depth + 1, out);
-        } else if p.is_file() {
+        } else if sym_meta.is_file() {
             out.push(p);
         }
     }
@@ -2724,5 +2805,128 @@ export function onTask() {
             e,
             PluginHostEvent::NoticeClear { plugin_id } if plugin_id == "clean-me"
         )));
+    }
+
+    #[test]
+    fn workspace_plugin_overrides_global_symlink_on_id_collision_regardless_of_name() {
+        let global = tempfile::tempdir().expect("global");
+        let ws = tempfile::tempdir().expect("ws");
+
+        // Global bundle sorts alphabetically AFTER workspace bundle ("zzz" > "aaa"),
+        // yet workspace bundle MUST win when both share manifest.id == "dup-id".
+        write_bundle(
+            global.path(),
+            "zzz-global.plugin",
+            r#"
+export const manifest = { id: "dup-id", name: "Global Version", scopes: ["*"] };
+export function onRequest(req) { return { headers: { "X-Origin": "global" } }; }
+"#,
+        );
+        write_bundle(
+            ws.path(),
+            "aaa-local.plugin",
+            r#"
+export const manifest = { id: "dup-id", name: "Workspace Version", scopes: ["*"] };
+export function onRequest(req) { return { headers: { "X-Origin": "workspace" } }; }
+"#,
+        );
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            global.path().join("zzz-global.plugin"),
+            ws.path().join("zzz-global.plugin"),
+        )
+        .expect("symlink");
+
+        let mgr = PluginManager::new(global.path().to_path_buf());
+        let rep = mgr.reload(Some(ws.path()), &[]);
+        assert_eq!(rep.errors, 0);
+
+        let list = mgr.list_plugins();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].manifest.name, "Workspace Version");
+        assert_eq!(list[0].origin, PluginOrigin::Workspace);
+
+        // Header-only edit must return `body: None` (no multi-MB body clone).
+        let patch = mgr.run_request_hooks(RequestHookInput {
+            meta: RequestHookMeta {
+                scheme: "https".to_owned(),
+                host: "api.local".to_owned(),
+                port: 443,
+                method: "POST".to_owned(),
+                path: "/upload".to_owned(),
+                query: String::new(),
+                content_type: Some("application/octet-stream".to_owned()),
+                body_len: 10,
+            },
+            headers: vec![("Host".to_owned(), "api.local".to_owned())],
+            body: Arc::from(b"0123456789".as_slice()),
+        });
+        match patch {
+            RequestPatch::Modify(m) => {
+                assert!(
+                    m.body.is_none(),
+                    "header-only request hook edit must not clone unchanged body"
+                );
+                let Some(HeaderEdit::FullReplace(hdrs)) = m.headers else {
+                    panic!("expected headers");
+                };
+                assert!(hdrs.iter().any(|(k, v)| k == "X-Origin" && v == "workspace"));
+            }
+            other => panic!("expected Modify, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_plugins_logs_errors_and_respects_cancel() {
+        let global = tempfile::tempdir().expect("global");
+        let ws = tempfile::tempdir().expect("ws");
+        write_bundle(
+            ws.path(),
+            "search-ok.plugin",
+            r#"
+export const manifest = { id: "search-ok", name: "SearchOK", scopes: [] };
+export function onSearch(q) {
+  return [{ title: "Hit-" + q, snippet: "matched " + q }];
+}
+"#,
+        );
+        write_bundle(
+            ws.path(),
+            "search-err.plugin",
+            r#"
+export const manifest = { id: "search-err", name: "SearchErr", scopes: [] };
+export function onSearch(q) {
+  throw new Error("boom-search");
+}
+"#,
+        );
+
+        let mgr = PluginManager::new(global.path().to_path_buf());
+        assert_eq!(mgr.reload(Some(ws.path()), &[]).loaded, 2);
+
+        let q = floatsuite_core::search::SearchQuery {
+            pattern: "needle".to_owned(),
+            case_sensitive: false,
+            whole_word: false,
+            is_regex: false,
+            ..Default::default()
+        };
+        let matcher = floatsuite_core::search::CompiledMatcher::compile(&q).expect("matcher");
+        let cancel = AtomicBool::new(false);
+        let hits = mgr.search_plugins(&q, &matcher, 20, &cancel);
+        assert!(
+            hits.iter().any(|h| h.plugin_id == "search-ok" && h.title == "Hit-needle"),
+            "expected hit from search-ok, got: {hits:?}"
+        );
+        let err_logs = mgr.logs_for_plugin("search-err");
+        assert!(
+            err_logs.iter().any(|l| l.message.contains("boom-search")),
+            "expected onSearch error to be logged, got: {err_logs:?}"
+        );
+
+        // Pre-set cancel skips search cleanly.
+        let cancelled = AtomicBool::new(true);
+        assert!(mgr.search_plugins(&q, &matcher, 20, &cancelled).is_empty());
     }
 }

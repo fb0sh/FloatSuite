@@ -167,6 +167,7 @@ pub enum HookKind {
     Request,
     Response,
     Render,
+    Search,
     Event,
     Action,
     Task,
@@ -213,6 +214,7 @@ pub struct PluginStateStore {
     history_store: Arc<RwLock<Option<Arc<HistoryStore>>>>,
     workspace_root: Arc<RwLock<Option<PathBuf>>>,
     proxy_addr: Arc<RwLock<Option<String>>>,
+    plugin_internal_token: Arc<RwLock<Option<String>>>,
     network_rules: Arc<RwLock<floatsuite_core::proxy_rules::ProxyRuntimeRules>>,
     runtime_config: Arc<RwLock<floatsuite_core::workspace::PluginRuntimeConfig>>,
     host_event_sink: Arc<RwLock<Option<HostEventSink>>>,
@@ -233,6 +235,7 @@ impl Default for PluginStateStore {
             history_store: Arc::new(RwLock::new(None)),
             workspace_root: Arc::new(RwLock::new(None)),
             proxy_addr: Arc::new(RwLock::new(None)),
+            plugin_internal_token: Arc::new(RwLock::new(None)),
             network_rules: Arc::new(RwLock::new(
                 floatsuite_core::proxy_rules::ProxyRuntimeRules::default(),
             )),
@@ -298,6 +301,23 @@ impl PluginStateStore {
 
     pub fn proxy_addr(&self) -> Option<String> {
         self.proxy_addr
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Sets the per-session secret token attached to `X-FloatSuite-Plugin-Internal` when plugins
+    /// send active HTTP probes through the local FloatSuite proxy (`proxy: true`).
+    pub fn set_plugin_internal_token(&self, token: Option<String>) {
+        *self
+            .plugin_internal_token
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = token.filter(|t| !t.trim().is_empty());
+    }
+
+    /// Returns the configured per-session secret token for local proxy internal bypass, if set.
+    pub fn plugin_internal_token(&self) -> Option<String> {
+        self.plugin_internal_token
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -1270,6 +1290,9 @@ impl ActiveInvocationContext {
             HookKind::Render => Err(format!(
                 "{api} cannot be called inside render(); use onEvent() or fs.task.spawn()"
             )),
+            HookKind::Search => Err(format!(
+                "{api} cannot be called inside onSearch(); onSearch() is read-only"
+            )),
             HookKind::Load => Err(format!(
                 "{api} cannot be called at module top-level during plugin load; call it inside a hook or onTask()"
             )),
@@ -1306,6 +1329,7 @@ impl ActiveInvocationContext {
                     }
                     HookKind::Task => "task deadline exceeded",
                     HookKind::Render => "render() deadline exceeded (500ms limit)",
+                    HookKind::Search => "onSearch() deadline exceeded (250ms limit)",
                     HookKind::Load => "plugin load deadline exceeded (1000ms limit)",
                 };
                 return Err(msg.to_owned());
@@ -1488,6 +1512,52 @@ pub(crate) fn install_host_api<'js>(
     // Temporary compatibility alias for existing `.plugin` bundles written against `fs.*`.
     ctx.globals().set("fs", api_obj)?;
     crate::sdk_v2_js::install_sdk_v2_js(ctx)?;
+    // Freeze `globalThis.floatsuite`/`fs` bindings and all nested host API namespaces to block
+    // cross-plugin API/prototype tampering on shared QuickJS worker contexts.
+    ctx.eval::<(), _>(
+        r#"(function () {
+          const seen = new Set();
+          function deepFreeze(obj) {
+            if (!obj || (typeof obj !== "object" && typeof obj !== "function") || seen.has(obj)) {
+              return;
+            }
+            seen.add(obj);
+            Object.freeze(obj);
+            for (const key of Reflect.ownKeys(obj)) {
+              const desc = Object.getOwnPropertyDescriptor(obj, key);
+              if (desc && "value" in desc) {
+                deepFreeze(desc.value);
+              }
+            }
+          }
+          const api = globalThis.floatsuite;
+          if (api) {
+            deepFreeze(api);
+            Object.defineProperty(globalThis, "floatsuite", {
+              value: api,
+              writable: false,
+              configurable: false,
+              enumerable: true,
+            });
+            Object.defineProperty(globalThis, "fs", {
+              value: api,
+              writable: false,
+              configurable: false,
+              enumerable: true,
+            });
+          }
+          for (const key of [
+            "__floatsuite_http_resp_proto",
+            "__floatsuite_hook_req_proto",
+            "__floatsuite_hook_res_proto",
+            "__floatsuite_hook_ctx_proto",
+          ]) {
+            if (globalThis[key]) {
+              deepFreeze(globalThis[key]);
+            }
+          }
+        })();"#,
+    )?;
     Ok(())
 }
 
@@ -2378,10 +2448,13 @@ fn build_clipboard_obj<'js>(
 ) -> Result<Object<'js>> {
     let clip = Object::new(ctx.clone())?;
     {
+        let inv = inv.clone();
         let state = state.clone();
         clip.set(
             "read",
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>> {
+                inv.ensure_not_render("fs.clipboard.read")
+                    .map_err(|e| throw_err(&ctx, e))?;
                 match state.clipboard_provider().read_text() {
                     Ok(Some(text)) => Ok(rquickjs::String::from_str(ctx, &text)?.into_value()),
                     Ok(None) => Ok(Value::new_null(ctx)),
@@ -2398,8 +2471,10 @@ fn build_clipboard_obj<'js>(
             Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> Result<bool> {
                 inv.ensure_not_render("fs.clipboard.write")
                     .map_err(|e| throw_err(&ctx, e))?;
-                let _ = state.clipboard_provider().write_text(&text);
-                state.emit_host_event(PluginHostEvent::CopyClipboard { text });
+                state
+                    .clipboard_provider()
+                    .write_text(&text)
+                    .map_err(|e| throw_err(&ctx, e))?;
                 Ok(true)
             })?,
         )?;
@@ -3243,6 +3318,9 @@ fn build_kv_obj<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, key: String, val: Value<'js>| -> Result<()> {
+                tag_set
+                    .ensure_not_render("fs.state.set")
+                    .map_err(|e| throw_err(&ctx, e))?;
                 let pid = tag_set.get();
                 if val.is_undefined() {
                     store_set
@@ -3266,6 +3344,9 @@ fn build_kv_obj<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, key: String| -> Result<bool> {
+                tag_del
+                    .ensure_not_render("fs.state.delete")
+                    .map_err(|e| throw_err(&ctx, e))?;
                 store_del
                     .delete_scoped(scope, &tag_del.get(), &key)
                     .map_err(|e| throw_err(&ctx, e))
@@ -3278,6 +3359,9 @@ fn build_kv_obj<'js>(
     obj.set(
         "clear",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<()> {
+            tag_clear
+                .ensure_not_render("fs.state.clear")
+                .map_err(|e| throw_err(&ctx, e))?;
             store_clear
                 .clear_plugin_scoped(scope, &tag_clear.get())
                 .map_err(|e| throw_err(&ctx, e))
@@ -3304,6 +3388,9 @@ fn build_kv_obj<'js>(
                   item: Value<'js>,
                   max_items: Opt<usize>|
                   -> Result<usize> {
+                tag_push
+                    .ensure_not_render("fs.state.push")
+                    .map_err(|e| throw_err(&ctx, e))?;
                 let pid = tag_push.get();
                 let json = js_val_to_json(&ctx, item)?;
                 store_push
@@ -3369,6 +3456,9 @@ fn build_records_obj<'js>(
     obj.set(
         "append",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, rec: Value<'js>| -> Result<i64> {
+            tag_app
+                .ensure_not_render("fs.records.append")
+                .map_err(|e| throw_err(&ctx, e))?;
             let json = js_val_to_json(&ctx, rec)?;
             let Some(map) = json.as_object() else {
                 return Err(throw_err(&ctx, "records.append expects an object"));
@@ -3465,6 +3555,9 @@ fn build_records_obj<'js>(
     obj.set(
         "delete",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: i64| -> Result<bool> {
+            tag_del
+                .ensure_not_render("fs.records.delete")
+                .map_err(|e| throw_err(&ctx, e))?;
             store_del
                 .delete_record(scope, &tag_del.get(), id)
                 .map_err(|e| throw_err(&ctx, e))
@@ -3476,6 +3569,9 @@ fn build_records_obj<'js>(
     obj.set(
         "clear",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<f64> {
+            tag_clr
+                .ensure_not_render("fs.records.clear")
+                .map_err(|e| throw_err(&ctx, e))?;
             let n = store_clr
                 .clear_records(scope, &tag_clr.get())
                 .map_err(|e| throw_err(&ctx, e))?;
@@ -3690,6 +3786,9 @@ fn build_db_obj<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, first: Value<'js>, second: Opt<Value<'js>>| -> Result<Value<'js>> {
+                active_plugin
+                    .ensure_not_render("fs.db.registerTable")
+                    .map_err(|e| throw_err(&ctx, e))?;
                 let (name, def_val) = match second.0 {
                     Some(v) if !v.is_undefined() => {
                         let name = if v.is_null() {
@@ -3750,6 +3849,9 @@ fn build_db_obj<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, sql: String, params: Opt<Value<'js>>| -> Result<Value<'js>> {
+                tag_exec
+                    .ensure_not_render("fs.db.exec")
+                    .map_err(|e| throw_err(&ctx, e))?;
                 let bound = parse_sql_params(&ctx, params)?;
                 let res = store_exec
                     .exec_plugin_sql(scope, &tag_exec.get(), &sql, &bound)
@@ -3819,6 +3921,9 @@ fn build_db_obj<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, name: Opt<String>| -> Result<bool> {
+                tag_drop
+                    .ensure_not_render("fs.db.dropTable")
+                    .map_err(|e| throw_err(&ctx, e))?;
                 store_drop
                     .drop_plugin_table(scope, &tag_drop.get(), name.0.as_deref().unwrap_or(""))
                     .map_err(|e| throw_err(&ctx, e))
@@ -4385,7 +4490,7 @@ mod tests {
             logs_ref.lock().expect("lock").push(format!("{id}:{msg}"));
         });
         let tag = ActivePluginTag::default();
-        tag.set("crypto-test");
+        tag.begin("crypto-test", HookKind::Event, 5_000, None);
 
         ctx.with(|ctx| {
             let store = PluginStateStore::new();
@@ -4547,25 +4652,65 @@ mod tests {
                 .expect("eval host apis");
             assert!(ok);
 
-            // Switch to Render phase -> side-effecting calls must throw
+            // Switch to Render phase -> side-effecting calls and clipboard.read must throw
             inv.set_hook_phase(HookKind::Render, 500);
             for call in [
                 r#"fs.notify("x")"#,
+                r#"fs.clipboard.read()"#,
                 r#"fs.clipboard.write("x")"#,
+                r#"fs.state.set("k", 1)"#,
+                r#"fs.state.delete("k")"#,
+                r#"fs.state.clear()"#,
+                r#"fs.state.push("arr", 1)"#,
+                r#"fs.records.append({ kind: "k", title: "t" })"#,
+                r#"fs.records.delete(1)"#,
+                r#"fs.records.clear()"#,
+                r#"fs.db.exec("SELECT 1")"#,
+                r#"fs.db.registerTable("t", "id INTEGER")"#,
+                r#"fs.db.dropTable("t")"#,
                 r#"fs.repeater.open({host:"a"})"#,
                 r#"fs.terminal.run("ls")"#,
             ] {
                 assert!(
-                    c.eval::<bool, _>(call).is_err(),
+                    c.eval::<Value, _>(call).is_err(),
                     "render() must reject {call}"
                 );
                 let _ = c.catch();
             }
+
+            // Switch to Search phase -> mutations must report onSearch() read-only error
+            inv.set_hook_phase(HookKind::Search, 250);
+            assert!(c.eval::<Value, _>(r#"fs.state.set("k", 1)"#).is_err());
+            let search_err = format!("{:?}", c.catch());
+            assert!(
+                search_err.contains("onSearch()"),
+                "expected onSearch() error message, got: {search_err}"
+            );
+
+            // Global floatsuite/fs bindings & nested APIs are frozen against tampering
+            let frozen_ok: bool = c
+                .eval(
+                    r#"(function() {
+                        if (!Object.isFrozen(globalThis.floatsuite)) return false;
+                        if (!Object.isFrozen(globalThis.floatsuite.state)) return false;
+                        try { globalThis.floatsuite.state.get = () => "hacked"; } catch (_) {}
+                        try { globalThis.floatsuite = {}; } catch (_) {}
+                        return typeof globalThis.floatsuite.state.get === "function"
+                            && globalThis.floatsuite.state.get("x") !== "hacked";
+                    })()"#,
+                )
+                .expect("eval freeze check");
+            assert!(frozen_ok, "globalThis.floatsuite/fs must be frozen");
         });
 
         let emitted = events.lock().expect("lock");
         assert!(emitted.iter().any(|e| matches!(e, PluginHostEvent::Notify { message, .. } if message == "found shiro")));
-        assert!(emitted.iter().any(|e| matches!(e, PluginHostEvent::CopyClipboard { text } if text == "updated-clip")));
+        assert!(
+            !emitted
+                .iter()
+                .any(|e| matches!(e, PluginHostEvent::CopyClipboard { .. })),
+            "fs.clipboard.write must not double-write via CopyClipboard host event"
+        );
         assert!(emitted.iter().any(|e| matches!(e, PluginHostEvent::OpenRepeater(_))));
         assert!(emitted.iter().any(|e| matches!(e, PluginHostEvent::RunTerminal(_))));
         assert!(emitted.iter().any(|e| matches!(e, PluginHostEvent::HistoryChanged)));

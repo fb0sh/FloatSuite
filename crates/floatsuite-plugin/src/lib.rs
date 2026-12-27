@@ -34,8 +34,8 @@ pub use templates::{BUILTIN_TEMPLATES, PluginTemplate};
 pub use verify::{
     EventCheckSummary, HookCheckSummary, PluginCheckEvent, PluginCheckHttpRequest,
     PluginCheckHttpResponse, PluginCheckLogEntry, PluginCheckOptions, PluginCheckReport,
-    PluginHooksSummary, PluginManifestSummary, RenderCheckSummary, TaskCheckSummary,
-    check_plugin_source,
+    PluginHooksSummary, PluginManifestSummary, RenderCheckSummary, SearchCheckSummary,
+    TaskCheckSummary, check_plugin_source,
 };
 pub use types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionPlacement,

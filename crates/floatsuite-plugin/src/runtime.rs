@@ -119,6 +119,17 @@ pub trait PluginRuntime: Send + Sync {
         query: &PluginSearchQuery,
     ) -> Result<Vec<RawPluginSearchHit>, PluginError>;
 
+    /// Executes optional read-only `onSearch(query, ctx)` with cooperative cancellation.
+    fn invoke_search_cancellable(
+        &self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        query: &PluginSearchQuery,
+        _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<RawPluginSearchHit>, PluginError> {
+        self.invoke_search(generation, plugin, query)
+    }
+
     /// Applies updated runtime pool/timeout/memory configuration dynamically without restart.
     fn apply_runtime_config(&self, _config: &floatsuite_core::workspace::PluginRuntimeConfig) {}
 }

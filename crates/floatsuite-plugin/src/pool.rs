@@ -2,7 +2,7 @@
 //! without a global VM mutex.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -61,6 +61,7 @@ enum WorkItem {
         generation: u64,
         plugin: CompiledPlugin,
         query: crate::types::PluginSearchQuery,
+        cancel: Option<Arc<AtomicBool>>,
         reply: Sender<Result<Vec<crate::types::RawPluginSearchHit>, PluginError>>,
     },
 }
@@ -72,6 +73,7 @@ struct PoolLane {
     rx: Receiver<WorkItem>,
     target: Arc<AtomicUsize>,
     live: Arc<AtomicUsize>,
+    shutdown_cancel: Arc<AtomicBool>,
     next_id: AtomicUsize,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -81,6 +83,7 @@ impl PoolLane {
         name_prefix: &'static str,
         initial: usize,
         rx: Receiver<WorkItem>,
+        shutdown_cancel: Arc<AtomicBool>,
         log_sink: &LogSink,
         state_store: &PluginStateStore,
     ) -> Self {
@@ -89,6 +92,7 @@ impl PoolLane {
             rx,
             target: Arc::new(AtomicUsize::new(initial)),
             live: Arc::new(AtomicUsize::new(0)),
+            shutdown_cancel,
             next_id: AtomicUsize::new(0),
             workers: Mutex::new(Vec::with_capacity(initial)),
         };
@@ -109,11 +113,17 @@ impl PoolLane {
             let state_c = state_store.clone();
             let target_c = Arc::clone(&self.target);
             let live_c = Arc::clone(&self.live);
-            let handle = thread::Builder::new()
+            let cancel_c = Arc::clone(&self.shutdown_cancel);
+            match thread::Builder::new()
                 .name(format!("{}-{idx}", self.name_prefix))
-                .spawn(move || worker_loop(rx_c, sink_c, state_c, target_c, live_c))
-                .expect("failed to spawn QuickJS worker thread");
-            guard.push(handle);
+                .spawn(move || worker_loop(rx_c, sink_c, state_c, target_c, live_c, cancel_c))
+            {
+                Ok(handle) => guard.push(handle),
+                Err(_) => {
+                    self.live.fetch_sub(1, Ordering::AcqRel);
+                    break;
+                }
+            }
         }
     }
 
@@ -141,6 +151,7 @@ pub struct QuickJsWorkerPool {
     interactive_tx: Option<Sender<WorkItem>>,
     fast_lane: PoolLane,
     interactive_lane: PoolLane,
+    shutdown_cancel: Arc<AtomicBool>,
     log_sink: LogSink,
     state_store: PluginStateStore,
 }
@@ -158,12 +169,14 @@ impl QuickJsWorkerPool {
             .unwrap_or_else(|| rt_cfg.effective_fast_worker_threads())
             .max(1);
         let interactive_count = rt_cfg.interactive_worker_threads.max(1);
+        let shutdown_cancel = Arc::new(AtomicBool::new(false));
         let (fast_tx, fast_rx) = unbounded::<WorkItem>();
         let (interactive_tx, interactive_rx) = unbounded::<WorkItem>();
         let fast_lane = PoolLane::new(
             "floatsuite-qjs-fast",
             fast_count,
             fast_rx,
+            Arc::clone(&shutdown_cancel),
             &log_sink,
             &state_store,
         );
@@ -171,6 +184,7 @@ impl QuickJsWorkerPool {
             "floatsuite-qjs-ui",
             interactive_count,
             interactive_rx,
+            Arc::clone(&shutdown_cancel),
             &log_sink,
             &state_store,
         );
@@ -179,6 +193,7 @@ impl QuickJsWorkerPool {
             interactive_tx: Some(interactive_tx),
             fast_lane,
             interactive_lane,
+            shutdown_cancel,
             log_sink,
             state_store,
         }
@@ -195,6 +210,9 @@ impl QuickJsWorkerPool {
 
 impl Drop for QuickJsWorkerPool {
     fn drop(&mut self) {
+        // Trip pool shutdown cancel first so any active QuickJS execution or blocking host call
+        // aborts promptly instead of stalling Drop for interactive_timeout_ms (up to 10 min).
+        self.shutdown_cancel.store(true, Ordering::Release);
         self.fast_tx.take();
         self.interactive_tx.take();
         self.fast_lane.shutdown_and_join();
@@ -356,6 +374,34 @@ impl PluginRuntime for QuickJsWorkerPool {
             generation,
             plugin: plugin.clone(),
             query: query.clone(),
+            cancel: None,
+            reply: reply_tx,
+        })
+        .map_err(|_| PluginError::Runtime("plugin pool disconnected".to_string()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| PluginError::Runtime("plugin worker crashed".to_string()))?
+    }
+
+    fn invoke_search_cancellable(
+        &self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        query: &crate::types::PluginSearchQuery,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<crate::types::RawPluginSearchHit>, PluginError> {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        let Some(tx) = &self.fast_tx else {
+            return Err(PluginError::Runtime("plugin pool shut down".to_string()));
+        };
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        tx.send(WorkItem::Search {
+            generation,
+            plugin: plugin.clone(),
+            query: query.clone(),
+            cancel: Some(cancel),
             reply: reply_tx,
         })
         .map_err(|_| PluginError::Runtime("plugin pool disconnected".to_string()))?;
@@ -390,31 +436,77 @@ fn try_claim_shrink(live: &AtomicUsize, target: &AtomicUsize) -> bool {
     false
 }
 
+struct LiveWorkerGuard {
+    live: Arc<AtomicUsize>,
+    decremented: bool,
+}
+
+impl LiveWorkerGuard {
+    fn new(live: Arc<AtomicUsize>) -> Self {
+        Self {
+            live,
+            decremented: false,
+        }
+    }
+
+    fn try_claim_shrink(&mut self, target: &AtomicUsize) -> bool {
+        if self.decremented {
+            return true;
+        }
+        if try_claim_shrink(&self.live, target) {
+            self.decremented = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for LiveWorkerGuard {
+    fn drop(&mut self) {
+        if !self.decremented {
+            self.live.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 fn worker_loop(
     rx: Receiver<WorkItem>,
     log_sink: LogSink,
     state_store: PluginStateStore,
     target_threads: Arc<AtomicUsize>,
     live_threads: Arc<AtomicUsize>,
+    shutdown_cancel: Arc<AtomicBool>,
 ) {
+    let mut live_guard = LiveWorkerGuard::new(live_threads);
     let mut vm: Option<WorkerVm> = None;
 
     loop {
+        if shutdown_cancel.load(Ordering::Acquire) {
+            return;
+        }
         let item = match rx.recv_timeout(WORKER_IDLE_POLL) {
             Ok(item) => item,
             Err(RecvTimeoutError::Timeout) => {
-                if try_claim_shrink(&live_threads, &target_threads) {
+                if live_guard.try_claim_shrink(&target_threads) {
                     return;
                 }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => {
-                live_threads.fetch_sub(1, Ordering::AcqRel);
                 return;
             }
         };
+        if shutdown_cancel.load(Ordering::Acquire) {
+            reply_error(item, PluginError::Runtime("plugin pool shut down".to_string()));
+            return;
+        }
         if vm.is_none() {
-            match WorkerVm::new(Arc::clone(&log_sink), state_store.clone()) {
+            match WorkerVm::new_with_cancel(
+                Arc::clone(&log_sink),
+                state_store.clone(),
+                Some(Arc::clone(&shutdown_cancel)),
+            ) {
                 Ok(created) => vm = Some(created),
                 Err(err) => {
                     reply_error(item, err);
@@ -527,16 +619,19 @@ fn worker_loop(
                 generation,
                 plugin,
                 query,
+                cancel,
                 reply,
             } => {
-                let res = active_vm.invoke_search(
+                let res = active_vm.invoke_search_with_cancel(
                     generation,
                     &plugin,
                     &query,
+                    cancel.clone(),
                     &log_sink,
                     &state_store,
                 );
-                let reset = should_reset_worker_vm(&res);
+                let cancelled = cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire));
+                let reset = cancelled || should_reset_worker_vm(&res);
                 let _ = reply.send(res);
                 reset
             }
@@ -544,15 +639,15 @@ fn worker_loop(
         if needs_reset {
             vm = None;
         }
-        if try_claim_shrink(&live_threads, &target_threads) {
+        if live_guard.try_claim_shrink(&target_threads) {
             return;
         }
     }
 }
 
 /// Returns `true` when the shared worker QuickJS VM should be torn down and recreated
-/// (timeout, OOM including QuickJS hard-OOM `JS_NULL`, or JS stack overflow in either
-/// compile or runtime paths).
+/// (timeout, cancellation/interruption, OOM including QuickJS hard-OOM `JS_NULL`, or JS stack
+/// overflow in either compile or runtime paths).
 pub(crate) fn should_reset_worker_vm<T>(res: &Result<T, PluginError>) -> bool {
     match res {
         Err(PluginError::Timeout(_)) => true,
@@ -563,6 +658,8 @@ pub(crate) fn should_reset_worker_vm<T>(res: &Result<T, PluginError>) -> bool {
                 || lower.contains("maximum call stack")
                 || lower.contains("js threw value: null")
                 || lower.contains("interrupted")
+                || lower.contains("task cancelled")
+                || lower.contains("operation cancelled")
         }
         _ => false,
     }
@@ -744,5 +841,55 @@ mod tests {
             .invoke_request(1, &good, &input)
             .expect("clean VM after stack overflow reset");
         assert!(matches!(ok, RequestPatch::Modify(_)));
+    }
+
+    #[test]
+    fn pool_drop_cancels_inflight_slow_action_promptly() {
+        let sink: LogSink = Arc::new(|_, _, _| {});
+        let store = PluginStateStore::new();
+        let owned_pool = QuickJsWorkerPool::new(Some(1), sink, store);
+        let slow = owned_pool
+            .inspect_plugin(
+                PathBuf::from("slow.plugin/index.js"),
+                PluginOrigin::Workspace,
+                r#"
+                export const manifest = { id: "slow", name: "Slow", scopes: ["*"] };
+                export function onAction() {
+                    while (true) {}
+                }
+                "#
+                .to_owned(),
+            )
+            .expect("compile slow");
+
+        let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+        owned_pool
+            .interactive_tx
+            .as_ref()
+            .unwrap()
+            .send(WorkItem::Action {
+                generation: 1,
+                plugin: slow,
+                action_id: "spin".to_owned(),
+                ctx: ActionContext {
+                    target: ActionTarget::History,
+                    request: None,
+                    response: None,
+                    file: None,
+                    folder: None,
+                    selection: None,
+                },
+                reply: reply_tx,
+            })
+            .expect("enqueue spin");
+        thread::sleep(Duration::from_millis(40));
+
+        let started = Instant::now();
+        drop(owned_pool);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "QuickJsWorkerPool::drop blocked instead of interrupting active JS: {:?}",
+            started.elapsed()
+        );
     }
 }

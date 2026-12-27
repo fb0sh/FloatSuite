@@ -43,9 +43,10 @@ type BodyOverrideSlot = Arc<std::sync::Mutex<Option<Vec<u8>>>>;
 pub(crate) struct WorkerVm {
     modules: HashMap<String, Persistent<Object<'static>>>,
     get_header_fn: Option<Persistent<Function<'static>>>,
-    context: Context,
+    context: Option<Context>,
     runtime: Runtime,
     active_plugin: ActivePluginTag,
+    pool_cancel: Option<Arc<AtomicBool>>,
     deadline_ms: Arc<AtomicU64>,
     epoch: Instant,
     timed_out: Arc<AtomicBool>,
@@ -57,6 +58,7 @@ impl Drop for WorkerVm {
     fn drop(&mut self) {
         self.modules.clear();
         self.get_header_fn = None;
+        self.context = None;
         self.runtime.run_gc();
     }
 }
@@ -65,6 +67,14 @@ impl WorkerVm {
     pub(crate) fn new(
         log_sink: LogSink,
         state_store: PluginStateStore,
+    ) -> Result<Self, PluginError> {
+        Self::new_with_cancel(log_sink, state_store, None)
+    }
+
+    pub(crate) fn new_with_cancel(
+        log_sink: LogSink,
+        state_store: PluginStateStore,
+        pool_cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self, PluginError> {
         let runtime = Runtime::new().map_err(|e| PluginError::Runtime(e.to_string()))?;
         let memory_limit_bytes = state_store.runtime_config().vm_memory_limit_bytes();
@@ -79,8 +89,13 @@ impl WorkerVm {
         let to_ref = Arc::clone(&timed_out);
         let active_plugin = ActivePluginTag::default();
         let inv_ref = active_plugin.clone();
+        let pool_cancel_ref = pool_cancel.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || {
-            if inv_ref.is_cancelled() {
+            if pool_cancel_ref
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+                || inv_ref.is_cancelled()
+            {
                 return true;
             }
             let limit = dl_ref.load(Ordering::Relaxed);
@@ -108,9 +123,10 @@ impl WorkerVm {
 
         Ok(Self {
             runtime,
-            context,
+            context: Some(context),
             get_header_fn: Some(get_header_fn),
             active_plugin,
+            pool_cancel,
             deadline_ms,
             epoch,
             timed_out,
@@ -118,6 +134,12 @@ impl WorkerVm {
             memory_limit_bytes,
             modules: HashMap::new(),
         })
+    }
+
+    fn context(&self) -> &Context {
+        self.context
+            .as_ref()
+            .expect("WorkerVm QuickJS context initialized")
     }
 
     fn sync_memory_limit(&mut self, state_store: &PluginStateStore) {
@@ -129,6 +151,8 @@ impl WorkerVm {
     }
 
     /// Resets the cached module namespaces when the registry generation advances.
+    /// Drops old modules & context and forces QuickJS GC before allocating the new `Context`
+    /// so hot-reloading under tight `vm_memory_limit_bytes` never OOMs.
     fn sync_generation(
         &mut self,
         generation: u64,
@@ -136,11 +160,13 @@ impl WorkerVm {
         state_store: &PluginStateStore,
     ) -> Result<(), PluginError> {
         self.sync_memory_limit(state_store);
-        if self.generation == generation {
+        if self.generation == generation && self.context.is_some() {
             return Ok(());
         }
         self.modules.clear();
         self.get_header_fn = None;
+        self.context = None;
+        self.runtime.run_gc();
         let new_ctx =
             Context::full(&self.runtime).map_err(|e| PluginError::Runtime(e.to_string()))?;
         let tag_clone = self.active_plugin.clone();
@@ -153,7 +179,7 @@ impl WorkerVm {
                 Ok::<Persistent<Function<'static>>, Error>(Persistent::save(&ctx, helper))
             })
             .map_err(|e| PluginError::Runtime(e.to_string()))?;
-        self.context = new_ctx;
+        self.context = Some(new_ctx);
         self.get_header_fn = Some(get_header_fn);
         self.generation = generation;
         Ok(())
@@ -178,11 +204,15 @@ impl WorkerVm {
         if self.modules.contains_key(&plugin.manifest.id) {
             return Ok(());
         }
-        self.active_plugin
-            .begin(&plugin.manifest.id, HookKind::Load, LOAD_TIMEOUT_MS, None);
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Load,
+            LOAD_TIMEOUT_MS,
+            self.pool_cancel.clone(),
+        );
         self.arm_timeout(LOAD_TIMEOUT_MS);
         let module_name = format!("floatsuite:{}:{}", self.generation, plugin.manifest.id);
-        let eval_res = self.context.with(|ctx| {
+        let eval_res = self.context().with(|ctx| {
             let declared = Module::declare(ctx.clone(), module_name, plugin.source.clone())
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
@@ -226,11 +256,15 @@ impl WorkerVm {
         };
 
         let timeout_ms = state_store.runtime_config().proxy_hook_timeout_ms;
-        self.active_plugin
-            .begin(&plugin.manifest.id, HookKind::Request, timeout_ms, None);
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Request,
+            timeout_ms,
+            self.pool_cancel.clone(),
+        );
         self.arm_timeout(timeout_ms);
         let get_header_fn = self.get_header_fn.as_ref();
-        let res = self.context.with(|ctx| {
+        let res = self.context().with(|ctx| {
             let ns = ns_handle
                 .clone()
                 .restore(&ctx)
@@ -260,9 +294,18 @@ impl WorkerVm {
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
             let ret = resolve_value_and_drain_jobs(&ctx, ret)?;
-            parse_request_patch(&ctx, ret, &orig_req_obj, &req_body_slot, &input.meta.query)
-                .catch(&ctx)
-                .map_err(|e| format_caught(&e))
+            parse_request_patch(
+                &ctx,
+                ret,
+                &orig_req_obj,
+                &req_body_slot,
+                &input.meta.method,
+                &input.meta.path,
+                &input.meta.query,
+                &input.headers,
+            )
+            .catch(&ctx)
+            .map_err(|e| format_caught(&e))
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
@@ -290,11 +333,15 @@ impl WorkerVm {
         };
 
         let timeout_ms = state_store.runtime_config().proxy_hook_timeout_ms;
-        self.active_plugin
-            .begin(&plugin.manifest.id, HookKind::Response, timeout_ms, None);
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Response,
+            timeout_ms,
+            self.pool_cancel.clone(),
+        );
         self.arm_timeout(timeout_ms);
         let get_header_fn = self.get_header_fn.as_ref();
-        let res = self.context.with(|ctx| {
+        let res = self.context().with(|ctx| {
             let ns = ns_handle
                 .clone()
                 .restore(&ctx)
@@ -336,9 +383,17 @@ impl WorkerVm {
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
             let ret = resolve_value_and_drain_jobs(&ctx, ret)?;
-            parse_response_patch(&ctx, ret, &orig_resp_obj, &resp_body_slot)
-                .catch(&ctx)
-                .map_err(|e| format_caught(&e))
+            parse_response_patch(
+                &ctx,
+                ret,
+                &orig_resp_obj,
+                &resp_body_slot,
+                input.status,
+                &input.reason,
+                &input.resp_headers,
+            )
+            .catch(&ctx)
+            .map_err(|e| format_caught(&e))
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
@@ -367,11 +422,15 @@ impl WorkerVm {
         };
 
         let timeout_ms = state_store.runtime_config().interactive_timeout_ms;
-        self.active_plugin
-            .begin(&plugin.manifest.id, HookKind::Action, timeout_ms, None);
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Action,
+            timeout_ms,
+            self.pool_cancel.clone(),
+        );
         self.arm_timeout(timeout_ms);
         let get_header_fn = self.get_header_fn.as_ref();
-        let res = self.context.with(|ctx| {
+        let res = self.context().with(|ctx| {
             let ns = ns_handle
                 .clone()
                 .restore(&ctx)
@@ -427,10 +486,14 @@ impl WorkerVm {
         };
 
         let timeout_ms = state_store.runtime_config().render_timeout_ms;
-        self.active_plugin
-            .begin(&plugin.manifest.id, HookKind::Render, timeout_ms, None);
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Render,
+            timeout_ms,
+            self.pool_cancel.clone(),
+        );
         self.arm_timeout(timeout_ms);
-        let res = self.context.with(|ctx| {
+        let res = self.context().with(|ctx| {
             let ns = ns_handle
                 .clone()
                 .restore(&ctx)
@@ -456,19 +519,34 @@ impl WorkerVm {
         log_sink: &LogSink,
         state_store: &PluginStateStore,
     ) -> Result<Vec<crate::types::RawPluginSearchHit>, PluginError> {
+        self.invoke_search_with_cancel(generation, plugin, query, None, log_sink, state_store)
+    }
+
+    pub(crate) fn invoke_search_with_cancel(
+        &mut self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        query: &crate::types::PluginSearchQuery,
+        cancel: Option<Arc<AtomicBool>>,
+        log_sink: &LogSink,
+        state_store: &PluginStateStore,
+    ) -> Result<Vec<crate::types::RawPluginSearchHit>, PluginError> {
         self.sync_generation(generation, log_sink, state_store)?;
         self.ensure_module_loaded(plugin)?;
         let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
-        // Reuse `HookKind::Render` purity guard so `onSearch` can read `state`/`records`/`db`/`bundle`
-        // without triggering network, exec, or side-effect mutations.
+        let eff_cancel = cancel.or_else(|| self.pool_cancel.clone());
         let timeout_ms = state_store.runtime_config().search_timeout_ms;
-        self.active_plugin
-            .begin(&plugin.manifest.id, HookKind::Render, timeout_ms, None);
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Search,
+            timeout_ms,
+            eff_cancel.clone(),
+        );
         self.arm_timeout(timeout_ms);
-        let res = self.context.with(|ctx| {
+        let res = self.context().with(|ctx| {
             let ns = ns_handle
                 .clone()
                 .restore(&ctx)
@@ -476,9 +554,15 @@ impl WorkerVm {
             call_search_on_ns(&ctx, &ns, query)
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
+        let hit_cancel = eff_cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire));
         self.clear_timeout();
         self.active_plugin.end();
 
+        if hit_cancel {
+            return Err(PluginError::Runtime("operation cancelled".to_owned()));
+        }
         match res {
             Ok(hits) => Ok(hits),
             Err(_) if hit_timeout => Err(PluginError::Timeout(timeout_ms)),
@@ -508,11 +592,15 @@ impl WorkerVm {
         let rt_cfg = state_store.runtime_config();
         let event_timeout_ms = rt_cfg.interactive_timeout_ms;
         let render_timeout_ms = rt_cfg.render_timeout_ms;
-        self.active_plugin
-            .begin(&plugin.manifest.id, HookKind::Event, event_timeout_ms, None);
+        self.active_plugin.begin(
+            &plugin.manifest.id,
+            HookKind::Event,
+            event_timeout_ms,
+            self.pool_cancel.clone(),
+        );
         self.arm_timeout(event_timeout_ms);
         let mut active_timeout_ms = event_timeout_ms;
-        let event_res = self.context.with(|ctx| {
+        let event_res = self.context().with(|ctx| {
             let ns = ns_handle
                 .clone()
                 .restore(&ctx)
@@ -582,7 +670,7 @@ impl WorkerVm {
                         .set_hook_phase(HookKind::Render, render_timeout_ms);
                     self.arm_timeout(render_timeout_ms);
                     active_timeout_ms = render_timeout_ms;
-                    self.context
+                    self.context()
                         .with(|ctx| {
                             let ns = ns_handle
                                 .clone()
@@ -648,7 +736,7 @@ impl WorkerVm {
         let pid_for_log = plugin.manifest.id.clone();
         let log_sink_c = Arc::clone(log_sink);
         let cancel_js = Arc::clone(&cancel);
-        let res = self.context.with(|ctx| {
+        let res = self.context().with(|ctx| {
             let ns = ns_handle
                 .clone()
                 .restore(&ctx)
@@ -1536,12 +1624,37 @@ fn build_js_action_file<'js>(
     Ok(obj)
 }
 
+fn expected_js_header_pairs(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let mut grouped: Vec<(&str, Vec<&str>)> = Vec::with_capacity(headers.len());
+    for (k, v) in headers {
+        if let Some((_, vals)) = grouped
+            .iter_mut()
+            .find(|(ek, _)| ek.eq_ignore_ascii_case(k.as_str()))
+        {
+            vals.push(v.as_str());
+        } else {
+            grouped.push((k.as_str(), vec![v.as_str()]));
+        }
+    }
+    let mut out = Vec::with_capacity(headers.len());
+    for (k, vals) in grouped {
+        for v in vals {
+            out.push((k.to_owned(), v.to_owned()));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_request_patch<'js>(
     ctx: &Ctx<'js>,
     ret: Value<'js>,
     orig_req_obj: &Object<'js>,
     body_slot: &BodyOverrideSlot,
+    orig_method: &str,
+    orig_path: &str,
     orig_query: &str,
+    orig_headers: &[(String, String)],
 ) -> rquickjs::Result<RequestPatch> {
     if ret.is_null() || ret.is_undefined() {
         return Ok(RequestPatch::Pass);
@@ -1554,20 +1667,36 @@ fn parse_request_patch<'js>(
     }
 
     let is_snapshot = obj == orig_req_obj;
-    let method = get_opt_string(obj, "method")?;
-    let path = get_opt_string(obj, "path")?;
+    let mut method = get_opt_string(obj, "method")?;
+    let mut path = get_opt_string(obj, "path")?;
     let mut query = get_opt_string(obj, "query")?;
     // If plugin mutated `req.path = "/v2?foo=1"` on the input snapshot without changing `req.query`,
     // let the query embedded in `path` take precedence (spec §4.1).
-    if is_snapshot
-        && path.as_deref().is_some_and(|p| p.contains('?'))
-        && query.as_deref() == Some(orig_query)
-    {
+    let path_embedded_query =
+        is_snapshot && path.as_deref().is_some_and(|p| p.contains('?')) && query.as_deref() == Some(orig_query);
+    if path_embedded_query {
         query = None;
     }
     let auto_content_length = get_opt_bool(obj, "autoContentLength")?.unwrap_or(true);
-    let headers = extract_header_edit(ctx, obj, is_snapshot)?;
+    let mut headers = extract_header_edit(ctx, obj, is_snapshot)?;
     let body = extract_body_edit(ctx, obj, is_snapshot.then_some(body_slot))?;
+
+    if is_snapshot {
+        if method.as_deref() == Some(orig_method) {
+            method = None;
+        }
+        if path.as_deref() == Some(orig_path) {
+            path = None;
+        }
+        if !path_embedded_query && query.as_deref() == Some(orig_query) {
+            query = None;
+        }
+        if let Some(HeaderEdit::FullReplace(ref extracted)) = headers
+            && *extracted == expected_js_header_pairs(orig_headers)
+        {
+            headers = None;
+        }
+    }
 
     if method.is_none() && path.is_none() && query.is_none() && headers.is_none() && body.is_none()
     {
@@ -1584,11 +1713,15 @@ fn parse_request_patch<'js>(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_response_patch<'js>(
     ctx: &Ctx<'js>,
     ret: Value<'js>,
     orig_resp_obj: &Object<'js>,
     body_slot: &BodyOverrideSlot,
+    orig_status: u16,
+    orig_reason: &str,
+    orig_headers: &[(String, String)],
 ) -> rquickjs::Result<ResponsePatch> {
     if ret.is_null() || ret.is_undefined() {
         return Ok(ResponsePatch::default());
@@ -1598,11 +1731,24 @@ fn parse_response_patch<'js>(
     };
 
     let is_snapshot = obj == orig_resp_obj;
-    let status = get_opt_i32(obj, "status")?.and_then(|s| u16::try_from(s).ok());
-    let reason = get_opt_string(obj, "reason")?;
+    let mut status = get_opt_i32(obj, "status")?.and_then(|s| u16::try_from(s).ok());
+    let mut reason = get_opt_string(obj, "reason")?;
     let auto_content_length = get_opt_bool(obj, "autoContentLength")?.unwrap_or(true);
-    let headers = extract_header_edit(ctx, obj, is_snapshot)?;
+    let mut headers = extract_header_edit(ctx, obj, is_snapshot)?;
     let body = extract_body_edit(ctx, obj, is_snapshot.then_some(body_slot))?;
+    if is_snapshot {
+        if status == Some(orig_status) {
+            status = None;
+        }
+        if reason.as_deref() == Some(orig_reason) {
+            reason = None;
+        }
+        if let Some(HeaderEdit::FullReplace(ref extracted)) = headers
+            && *extracted == expected_js_header_pairs(orig_headers)
+        {
+            headers = None;
+        }
+    }
     let mut tags = get_opt_string_vec(obj, "tags")?;
     if let Some(single_tag) = get_opt_string(obj, "tag")?
         && !single_tag.trim().is_empty()
@@ -2572,5 +2718,100 @@ mod tests {
             hook_elapsed,
             hook_elapsed.as_micros() as f64 / ITERS as f64,
         );
+    }
+
+    #[test]
+    fn unmodified_returned_req_and_res_snapshots_skip_wire_rebuild() {
+        let sink = noop_sink();
+        let store = PluginStateStore::new();
+        let plugin = inspect_esm_plugin(
+            PathBuf::from("noop-snap.plugin/index.js"),
+            PluginOrigin::Workspace,
+            r#"
+            export const manifest = { id: "noop-snap", name: "NoopSnap", scopes: ["*"] };
+            export function onRequest(req) { return req; }
+            export function onResponse(req, res) {
+                res.tags = ["observed"];
+                res.note = "only-meta";
+                return res;
+            }
+            "#
+            .to_owned(),
+            Arc::clone(&sink),
+            store.clone(),
+        )
+        .expect("inspect");
+
+        let mut vm = WorkerVm::new(Arc::clone(&sink), store.clone()).expect("vm");
+        let req_in = sample_req_input();
+        let req_patch = vm
+            .invoke_request(1, &plugin, &req_in, &sink, &store)
+            .expect("invoke_request");
+        assert_eq!(
+            req_patch,
+            RequestPatch::Pass,
+            "returning unmodified req snapshot must yield RequestPatch::Pass"
+        );
+
+        let resp_in = ResponseHookInput {
+            req_meta: req_in.meta.clone(),
+            req_headers: req_in.headers.clone(),
+            req_body: Arc::clone(&req_in.body),
+            status: 200,
+            reason: "OK".to_owned(),
+            resp_headers: vec![
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+                ("Set-Cookie".to_owned(), "a=1".to_owned()),
+                ("set-cookie".to_owned(), "b=2".to_owned()),
+            ],
+            resp_body: Arc::from(b"{\"ok\":true}".as_slice()),
+            content_encoding: None,
+        };
+        let resp_patch = vm
+            .invoke_response(1, &plugin, &resp_in, &sink, &store)
+            .expect("invoke_response");
+        assert!(
+            !resp_patch.modifies_wire(),
+            "returning unmodified res snapshot with tags/note must not rebuild wire: {resp_patch:?}"
+        );
+        assert_eq!(resp_patch.tags, vec!["observed".to_owned()]);
+        assert_eq!(resp_patch.note.as_deref(), Some("only-meta"));
+    }
+
+    #[test]
+    fn sync_generation_releases_old_context_before_allocating_new_one() {
+        let sink = noop_sink();
+        let store = PluginStateStore::new();
+        let cfg = floatsuite_core::workspace::PluginRuntimeConfig {
+            vm_memory_limit_mb: 16,
+            ..Default::default()
+        };
+        store.set_runtime_config(cfg);
+
+        // Allocate ~10 MiB (>50% of the 16 MiB limit) in module scope so creating a second Context
+        // before dropping + GC'ing the old Context would OOM.
+        let plugin = inspect_esm_plugin(
+            PathBuf::from("big-gen.plugin/index.js"),
+            PluginOrigin::Workspace,
+            r#"
+            export const manifest = { id: "big-gen", name: "BigGen", scopes: ["*"] };
+            const ballast = new Uint8Array(10 * 1024 * 1024);
+            ballast[0] = 42;
+            export function onRequest(req) { return { headers: { "X-Gen": String(ballast[0]) } }; }
+            "#
+            .to_owned(),
+            Arc::clone(&sink),
+            store.clone(),
+        )
+        .expect("inspect");
+
+        let mut vm = WorkerVm::new(Arc::clone(&sink), store.clone()).expect("vm");
+        let input = sample_req_input();
+        for gen_num in 1..=3u64 {
+            let patch = vm
+                .invoke_request(gen_num, &plugin, &input, &sink, &store)
+                .unwrap_or_else(|e| panic!("generation {gen_num} OOM/failed: {e}"));
+            assert!(matches!(patch, RequestPatch::Modify(_)));
+        }
     }
 }
