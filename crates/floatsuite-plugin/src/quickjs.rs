@@ -1275,6 +1275,12 @@ pub(crate) fn inspect_esm_plugin(
     }
     module_state.set_active_bundle(bundle_dir.as_deref());
 
+    let pkg_manifest = match bundle_dir.as_deref() {
+        Some(dir) => parse_package_json_manifest(dir, &default_id)
+            .map_err(PluginError::InvalidManifest)?,
+        None => None,
+    };
+
     let fallback_name = path.display().to_string();
     let module_name = entry_module_name(&path, bundle_dir.as_deref(), &fallback_name);
     let inspect_res = context.with(|ctx| {
@@ -1304,7 +1310,7 @@ pub(crate) fn inspect_esm_plugin(
             .get("manifest")
             .catch(&ctx)
             .map_err(|e| PluginError::InvalidManifest(format_caught(&e)))?;
-        let manifest = parse_manifest(&ctx, manifest_val, &default_id)
+        let manifest = parse_manifest(&ctx, manifest_val, &default_id, pkg_manifest)
             .catch(&ctx)
             .map_err(|e| PluginError::InvalidManifest(format_caught(&e)))?;
 
@@ -1365,19 +1371,302 @@ fn is_exported_function<'js>(ns: &Object<'js>, name: &str) -> bool {
         .is_some_and(|v| v.is_function())
 }
 
+fn parse_json_string_vec(val: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_owned()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn parse_json_group_path(val: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        return if trimmed.is_empty() {
+            Some(Vec::new())
+        } else {
+            Some(vec![trimmed.to_owned()])
+        };
+    }
+    if let Some(arr) = v.as_array() {
+        let mut out = Vec::new();
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                    if out.len() >= MAX_ACTION_GROUP_DEPTH {
+                        break;
+                    }
+                }
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn parse_json_actions(val: Option<&serde_json::Value>) -> Vec<PluginActionSpec> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut actions = Vec::new();
+    for item in arr {
+        let Some(aobj) = item.as_object() else {
+            continue;
+        };
+        let Some(aid) = aobj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let title = aobj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| aid.clone());
+        let default_group = parse_json_group_path(aobj.get("group")).unwrap_or_default();
+        let default_placement = aobj
+            .get("placement")
+            .and_then(|v| v.as_str())
+            .and_then(ActionPlacement::parse_js)
+            .unwrap_or(ActionPlacement::Auto);
+        let default_order = aobj
+            .get("order")
+            .and_then(|v| v.as_i64())
+            .and_then(|n| i32::try_from(n).ok())
+            .unwrap_or(DEFAULT_ACTION_ORDER);
+        let danger = aobj
+            .get("danger")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let separator_before = aobj
+            .get("separatorBefore")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let requires_selection = aobj
+            .get("requiresSelection")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut targets = Vec::new();
+        let mut bindings = Vec::new();
+        if let Some(tarr) = aobj.get("targets").and_then(|v| v.as_array()) {
+            for entry in tarr {
+                if let Some(raw) = entry.as_str() {
+                    if let Some(target) = ActionTarget::parse_js(raw) {
+                        if !targets.contains(&target) {
+                            targets.push(target);
+                        }
+                        if !bindings
+                            .iter()
+                            .any(|b: &ActionTargetBinding| b.target == target)
+                        {
+                            bindings.push(ActionTargetBinding {
+                                target,
+                                group: None,
+                                placement: None,
+                                title: None,
+                                order: None,
+                            });
+                        }
+                    }
+                } else if let Some(bobj) = entry.as_object() {
+                    let Some(target) = bobj
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .and_then(ActionTarget::parse_js)
+                    else {
+                        continue;
+                    };
+                    if !targets.contains(&target) {
+                        targets.push(target);
+                    }
+                    let binding = ActionTargetBinding {
+                        target,
+                        group: parse_json_group_path(bobj.get("group")),
+                        placement: bobj
+                            .get("placement")
+                            .and_then(|v| v.as_str())
+                            .and_then(ActionPlacement::parse_js),
+                        title: bobj
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        order: bobj
+                            .get("order")
+                            .and_then(|v| v.as_i64())
+                            .and_then(|n| i32::try_from(n).ok()),
+                    };
+                    if let Some(existing) = bindings.iter_mut().find(|b| b.target == target) {
+                        *existing = binding;
+                    } else {
+                        bindings.push(binding);
+                    }
+                }
+            }
+        }
+        if !targets.is_empty() {
+            actions.push(PluginActionSpec {
+                id: aid,
+                title,
+                targets,
+                bindings,
+                group: default_group,
+                placement: default_placement,
+                order: default_order,
+                danger,
+                separator_before,
+                requires_selection,
+            });
+        }
+    }
+    actions
+}
+
+/// Parses a VS Code-style plugin manifest from `<bundle>/package.json` (combining top-level
+/// `name`/`displayName`/`version`/`description` with optional `"floatsuite": { ... }` fields).
+pub(crate) fn parse_package_json_manifest(
+    bundle_dir: &std::path::Path,
+    default_id: &str,
+) -> Result<Option<PluginManifest>, String> {
+    let pkg_path = bundle_dir.join("package.json");
+    if !pkg_path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&pkg_path)
+        .map_err(|e| format!("failed to read package.json: {e}"))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid package.json: {e}"))?;
+    let Some(root) = json.as_object() else {
+        return Err("package.json root must be a JSON object".to_owned());
+    };
+    let fs_obj = match root.get("floatsuite") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Object(map)) => Some(map),
+        Some(_) => {
+            return Err("package.json \"floatsuite\" field must be a JSON object".to_owned());
+        }
+    };
+
+    let get_str = |obj: &serde_json::Map<String, serde_json::Value>, key: &str| -> Option<String> {
+        obj.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+
+    let raw_id = fs_obj
+        .and_then(|o| get_str(o, "id"))
+        .or_else(|| {
+            get_str(root, "name").map(|n| {
+                // Strip npm `@scope/` prefix when deriving plugin ID from scoped package name.
+                if let Some(rest) = n.strip_prefix('@')
+                    && let Some((_, tail)) = rest.split_once('/')
+                {
+                    tail.to_owned()
+                } else {
+                    n
+                }
+            })
+        })
+        .unwrap_or_else(|| default_id.to_owned());
+    let id = sanitize_id(&raw_id);
+    if id.is_empty() {
+        return Err("package.json name / floatsuite.id must contain alphanumeric characters, '-' or '_'".to_owned());
+    }
+
+    let name = fs_obj
+        .and_then(|o| get_str(o, "displayName").or_else(|| get_str(o, "name")))
+        .or_else(|| get_str(root, "displayName"))
+        .or_else(|| get_str(root, "name"))
+        .unwrap_or_else(|| id.clone());
+    let version = fs_obj
+        .and_then(|o| get_str(o, "version"))
+        .or_else(|| get_str(root, "version"))
+        .unwrap_or_else(|| "0.1.0".to_owned());
+    let description = fs_obj
+        .and_then(|o| get_str(o, "description"))
+        .or_else(|| get_str(root, "description"))
+        .unwrap_or_default();
+    let priority = fs_obj
+        .and_then(|o| o.get("priority"))
+        .and_then(|v| v.as_i64())
+        .and_then(|n| i32::try_from(n).ok())
+        .unwrap_or(DEFAULT_PRIORITY);
+    let scopes = parse_json_string_vec(fs_obj.and_then(|o| o.get("scopes")));
+    let methods = parse_json_string_vec(fs_obj.and_then(|o| o.get("methods")));
+    let content_types = parse_json_string_vec(fs_obj.and_then(|o| o.get("contentTypes")));
+    let max_body_bytes = fs_obj
+        .and_then(|o| o.get("maxBodyBytes"))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(DEFAULT_MAX_BODY_BYTES)
+        .min(HARD_MAX_BODY_BYTES);
+    let ignore_self_proxy = fs_obj
+        .and_then(|o| o.get("ignoreSelfProxy"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let observe_only = fs_obj
+        .and_then(|o| o.get("observeOnly"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let actions = parse_json_actions(fs_obj.and_then(|o| o.get("actions")));
+
+    Ok(Some(PluginManifest {
+        id,
+        name,
+        version,
+        description,
+        priority,
+        scopes,
+        methods,
+        content_types,
+        max_body_bytes,
+        actions,
+        ignore_self_proxy,
+        observe_only,
+    }))
+}
+
 fn parse_manifest<'js>(
     ctx: &Ctx<'js>,
     val: Value<'js>,
     default_id: &str,
+    pkg_base: Option<PluginManifest>,
 ) -> rquickjs::Result<PluginManifest> {
+    if val.is_undefined() || val.is_null() {
+        if let Some(base) = pkg_base {
+            return Ok(base);
+        }
+        return Err(rquickjs::Exception::throw_type(
+            ctx,
+            "plugin must declare manifest in package.json (with optional \"floatsuite\" field) or `export const manifest = { ... }`",
+        ));
+    }
     let Some(obj) = val.as_object() else {
         return Err(rquickjs::Exception::throw_type(
             ctx,
-            "plugin must `export const manifest = { ... }`",
+            "exported `manifest` must be an object",
         ));
     };
 
-    let raw_id = get_opt_string(obj, "id")?.unwrap_or_else(|| default_id.to_string());
+    let base = pkg_base;
+    let raw_id = get_opt_string(obj, "id")?
+        .or_else(|| base.as_ref().map(|b| b.id.clone()))
+        .unwrap_or_else(|| default_id.to_string());
     let id = sanitize_id(&raw_id);
     if id.is_empty() {
         return Err(rquickjs::Exception::throw_message(
@@ -1385,23 +1674,59 @@ fn parse_manifest<'js>(
             "manifest.id must contain alphanumeric characters, '-' or '_'",
         ));
     }
-    let name = get_opt_string(obj, "name")?
+    let name = get_opt_string(obj, "displayName")?
+        .or(get_opt_string(obj, "name")?)
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| base.as_ref().map(|b| b.name.clone()))
         .unwrap_or_else(|| id.clone());
-    let version = get_opt_string(obj, "version")?.unwrap_or_else(|| "0.1.0".to_string());
-    let description = get_opt_string(obj, "description")?.unwrap_or_default();
-    let priority = get_opt_i32(obj, "priority")?.unwrap_or(DEFAULT_PRIORITY);
-    let scopes = get_opt_string_vec(obj, "scopes")?;
-    let methods = get_opt_string_vec(obj, "methods")?;
-    let content_types = get_opt_string_vec(obj, "contentTypes")?;
+    let version = get_opt_string(obj, "version")?
+        .or_else(|| base.as_ref().map(|b| b.version.clone()))
+        .unwrap_or_else(|| "0.1.0".to_string());
+    let description = get_opt_string(obj, "description")?
+        .or_else(|| base.as_ref().map(|b| b.description.clone()))
+        .unwrap_or_default();
+    let priority = get_opt_i32(obj, "priority")?
+        .or_else(|| base.as_ref().map(|b| b.priority))
+        .unwrap_or(DEFAULT_PRIORITY);
+    let has_scopes = obj.contains_key("scopes").unwrap_or(false);
+    let scopes = if has_scopes {
+        get_opt_string_vec(obj, "scopes")?
+    } else {
+        base.as_ref().map(|b| b.scopes.clone()).unwrap_or_default()
+    };
+    let has_methods = obj.contains_key("methods").unwrap_or(false);
+    let methods = if has_methods {
+        get_opt_string_vec(obj, "methods")?
+    } else {
+        base.as_ref().map(|b| b.methods.clone()).unwrap_or_default()
+    };
+    let has_content_types = obj.contains_key("contentTypes").unwrap_or(false);
+    let content_types = if has_content_types {
+        get_opt_string_vec(obj, "contentTypes")?
+    } else {
+        base.as_ref()
+            .map(|b| b.content_types.clone())
+            .unwrap_or_default()
+    };
     let max_body_bytes = get_opt_usize(obj, "maxBodyBytes")?
+        .or_else(|| base.as_ref().map(|b| b.max_body_bytes))
         .unwrap_or(DEFAULT_MAX_BODY_BYTES)
         .min(HARD_MAX_BODY_BYTES);
-    let ignore_self_proxy = get_opt_bool(obj, "ignoreSelfProxy")?.unwrap_or(true);
-    let observe_only = get_opt_bool(obj, "observeOnly")?.unwrap_or(false);
+    let ignore_self_proxy = get_opt_bool(obj, "ignoreSelfProxy")?
+        .or_else(|| base.as_ref().map(|b| b.ignore_self_proxy))
+        .unwrap_or(true);
+    let observe_only = get_opt_bool(obj, "observeOnly")?
+        .or_else(|| base.as_ref().map(|b| b.observe_only))
+        .unwrap_or(false);
 
-    let mut actions = Vec::new();
-    if let Ok(act_val) = obj.get::<_, Value>("actions")
+    let has_actions = obj.contains_key("actions").unwrap_or(false);
+    let mut actions = if has_actions {
+        Vec::new()
+    } else {
+        base.as_ref().map(|b| b.actions.clone()).unwrap_or_default()
+    };
+    if has_actions
+        && let Ok(act_val) = obj.get::<_, Value>("actions")
         && let Some(arr) = act_val.as_array()
     {
         for item in arr.iter::<Value>() {

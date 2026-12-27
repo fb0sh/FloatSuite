@@ -119,7 +119,7 @@ FloatSuite **仅支持 `.plugin/` 目录包格式**。**最小标准插件结构
     └── node_modules/     # 可选：在 .plugin/ 内 npm install 安装的纯 JS 第三方库（支持 ESM exports/module/main 与 CommonJS require）
 ```
 
-最小 `package.json` 模板（新建任何插件时推荐始终带上，这样编辑器、TypeScript/ESLint 以及 `npm install` 都能开箱即用）：
+标准 `package.json` 清单模板（**推荐直接把插件元信息、拦截范围与右键菜单统一声明在 `package.json` 的 `"floatsuite"` 字段中，`index.js` 无需再重复写 `export const manifest`**；同时仍向后兼容旧的 `export const manifest`）：
 
 ```json
 {
@@ -127,7 +127,21 @@ FloatSuite **仅支持 `.plugin/` 目录包格式**。**最小标准插件结构
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "main": "./index.js"
+  "main": "./index.js",
+  "description": "插件简介",
+  "floatsuite": {
+    "displayName": "我的扫描插件",
+    "priority": 100,
+    "scopes": ["*"],
+    "methods": ["*"],
+    "contentTypes": ["*"],
+    "observeOnly": true,
+    "ignoreSelfProxy": true,
+    "maxBodyBytes": 4096,
+    "actions": [
+      { "id": "probe_now", "title": "后台探测目标", "group": ["探测"], "targets": ["history", "proxy", "repeater"] }
+    ]
+  }
 }
 ```
 
@@ -145,20 +159,29 @@ FloatSuite **仅支持 `.plugin/` 目录包格式**。**最小标准插件结构
 
 ## 3. 快速上手：SDK v2 推荐完整骨架
 
+```json
+// <workspace>/.floatsuite/plugins/hello-v2.plugin/package.json
+{
+  "name": "hello-v2",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "description": "演示 http.client、data.sqlite / data.*、async onTask、ui.* DSL、taskList 与确认按钮",
+  "floatsuite": {
+    "displayName": "SDK v2 示例探测插件",
+    "scopes": ["*"],
+    "actions": [
+      { "id": "probe_now", "title": "后台探测目标", "group": ["探测"], "targets": ["history", "proxy", "repeater"] }
+    ]
+  }
+}
+```
+
 ```js
 // <workspace>/.floatsuite/plugins/hello-v2.plugin/index.js
+// 清单已在 package.json 中声明，入口文件只需专注导出业务钩子！
 const ui = floatsuite.ui;
-
-export const manifest = {
-  id: "hello-v2",
-  name: "SDK v2 示例探测插件",
-  version: "0.2.0",
-  description: "演示 http.client、data.sqlite / data.*、async onTask、ui.* DSL、taskList 与确认按钮",
-  scopes: ["*"],
-  actions: [
-    { id: "probe_now", title: "后台探测目标", group: ["探测"], targets: ["history", "proxy", "repeater"] },
-  ],
-};
 
 function hitsDb() {
   return floatsuite.data.sqlite("hits.db");
@@ -296,10 +319,13 @@ export function onSearch(query, ctx) {
 
 ---
 
-## 5. `manifest` 与导出钩子
+## 5. 插件清单（`package.json`）与导出钩子
 
-### 5.1 `export const manifest`
-字段：`id`（必填）、`name`、`version`、`description`、`priority`（默认 `100`）、`scopes`（`[]` 不拦截，`"*"` 全部，`"*.example.com"`，`"host:8443/v1/*"`）、`methods`、`contentTypes`、`maxBodyBytes`（默认 `1 MiB`，上限 `10 MiB`）、`actions`（10 处右键目标：`"history"`, `"history.request"`, `"history.response"`, `"proxy"`, `"proxy.request"`, `"repeater"`, `"repeater.response"`, `"file"`, `"folder"`, `"editor"`）、**`ignoreSelfProxy`**（SDK v2.5，默认 `true`，自动跳过指向 FloatSuite 本机代理监听地址的回环流量）、**`observeOnly`**（SDK v2.5，默认 `false`；设为 `true` 时只读观察流量，不应用任何线缆改写、不拷贝修改后的 Body，响应钩子仍允许附加 History `tags`/`note`）。
+### 5.1 `package.json` + `"floatsuite"`（推荐标准；兼容 `export const manifest`）
+推荐将插件清单统一声明在 `<name>.plugin/package.json` 中，避免 `name`/`version`/`description` 重复维护，也让全局插件库无需执行 JS 即可读取元数据：
+- 顶层字段：`name`（用作插件默认 `id`，自动去掉 `@scope/` 前缀）、`version`、`description`、`displayName`（可选）、`type: "module"`、`main` / `module`（入口路径，默认 `./index.js`）。
+- `"floatsuite"` 对象字段：`id`（可选覆盖 `name`）、`displayName`（UI 展示中文名，兼容 `name`）、`priority`（默认 `100`）、`scopes`（`[]` 不拦截，`"*"` 全部，`"*.example.com"`，`"host:8443/v1/*"`）、`methods`、`contentTypes`、`maxBodyBytes`（默认 `1 MiB`，上限 `10 MiB`）、`actions`（10 处右键目标：`"history"`, `"history.request"`, `"history.response"`, `"proxy"`, `"proxy.request"`, `"repeater"`, `"repeater.response"`, `"file"`, `"folder"`, `"editor"`）、**`ignoreSelfProxy`**（SDK v2.5，默认 `true`，自动跳过指向 FloatSuite 本机代理监听地址的回环流量）、**`observeOnly`**（SDK v2.5，默认 `false`；设为 `true` 时只读观察流量，不应用任何线缆改写、不拷贝修改后的 Body，响应钩子仍允许附加 History `tags`/`note`）。
+- 向后兼容：若入口 JS 仍导出了 `export const manifest = { ... }`，其显式字段会覆盖 `package.json` 对应项；新插件**无需**在 JS 中重复写 `export const manifest`。
 
 ### 5.2 Hook 对象便捷方法（SDK v2 / v2.5）
 - **`req`**（`onRequest` / `onResponse` / `onAction`）：

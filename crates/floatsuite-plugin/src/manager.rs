@@ -1516,25 +1516,55 @@ fn collect_workspace_plugin_entries(
     out.extend(found);
 }
 
-/// Best-effort zero-execution static scan of `manifest.name` and `manifest.description` from the
-/// head of a plugin's `index.js` so the global catalog can show readable metadata without running
-/// any JS code.
+/// Zero-execution preview of plugin display name and description for the global catalog.
+///
+/// Prefers `<bundle>/package.json` (`floatsuite.displayName` / `floatsuite.name` / `displayName` /
+/// `name` and `floatsuite.description` / `description`), falling back to scanning `export const
+/// manifest` in the entry script for legacy plugins without a `package.json` manifest.
 fn extract_static_manifest_preview(entry_path: &Path) -> (Option<String>, String) {
+    let mut pkg_name: Option<String> = None;
+    let mut pkg_has_display_name = false;
+    let mut pkg_desc = String::new();
+    if let Some(bundle_dir) = crate::types::bundle_dir_for_path(entry_path)
+        && let Ok(Some(m)) = crate::quickjs::parse_package_json_manifest(&bundle_dir, "")
+    {
+        if !m.name.is_empty() {
+            pkg_has_display_name = m.name != m.id;
+            pkg_name = Some(m.name);
+        }
+        pkg_desc = m.description;
+    }
+    if pkg_has_display_name && !pkg_desc.is_empty() {
+        return (pkg_name, pkg_desc);
+    }
+
     let Ok(raw) = fs::read_to_string(entry_path) else {
-        return (None, String::new());
+        return (pkg_name, pkg_desc);
     };
     let head: String = raw.chars().take(4096).collect();
     let Some(manifest_pos) = head.find("manifest") else {
-        return (None, String::new());
+        return (pkg_name, pkg_desc);
     };
     let after = &head[manifest_pos..];
     let Some(brace_pos) = after.find('{') else {
-        return (None, String::new());
+        return (pkg_name, pkg_desc);
     };
     let block = &after[brace_pos..];
-    let name = extract_js_string_field(block, "name");
-    let desc = extract_js_string_field(block, "description").unwrap_or_default();
-    (name, desc)
+    let js_name =
+        extract_js_string_field(block, "displayName").or_else(|| extract_js_string_field(block, "name"));
+    let js_desc = extract_js_string_field(block, "description").unwrap_or_default();
+
+    let final_name = if pkg_has_display_name {
+        pkg_name
+    } else {
+        js_name.or(pkg_name)
+    };
+    let final_desc = if !pkg_desc.is_empty() {
+        pkg_desc
+    } else {
+        js_desc
+    };
+    (final_name, final_desc)
 }
 
 fn extract_js_string_field(block: &str, key: &str) -> Option<String> {
@@ -1876,7 +1906,10 @@ mod tests {
         let global = tempfile::tempdir().expect("global");
         let ws = tempfile::tempdir().expect("ws");
         for tpl in BUILTIN_TEMPLATES {
-            write_bundle(ws.path(), tpl.file_name, tpl.source);
+            let bundle = ws.path().join(tpl.file_name);
+            fs::create_dir_all(&bundle).expect("mkdir template bundle");
+            fs::write(bundle.join("package.json"), tpl.package_json).expect("write package.json");
+            fs::write(bundle.join("index.js"), tpl.source).expect("write index.js");
         }
         let mgr = PluginManager::new(global.path().to_path_buf());
         mgr.set_workspace_data_dir(Some(ws.path().join(".floatsuite/data")));
@@ -3307,5 +3340,119 @@ export function render() {
             .expect("render 2")
             .expect("page 2");
         assert_eq!(page2.title.as_deref(), Some("[v2:MOD]|14|ok|1|hi|4"));
+    }
+
+    #[test]
+    fn package_json_floatsuite_manifest_works_without_js_manifest_and_powers_global_catalog() {
+        let global = tempfile::tempdir().expect("global");
+        let ws = tempfile::tempdir().expect("ws");
+
+        // 1) Pure VS Code-style plugin in global catalog: ALL manifest fields in package.json,
+        //    NO `export const manifest` in index.js!
+        let g_bundle = global.path().join("pkg-only.plugin");
+        fs::create_dir_all(&g_bundle).expect("mkdir g_bundle");
+        fs::write(
+            g_bundle.join("package.json"),
+            r#"{
+  "name": "@sec/framework-fp",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "description": "规则表驱动的框架主动识别",
+  "floatsuite": {
+    "displayName": "框架主动识别",
+    "priority": 50,
+    "scopes": ["*"],
+    "methods": ["GET", "POST"],
+    "observeOnly": true,
+    "ignoreSelfProxy": true,
+    "maxBodyBytes": 4096,
+    "actions": [
+      {
+        "id": "fp-probe",
+        "title": "框架主动识别",
+        "group": "框架识别",
+        "order": 10,
+        "targets": ["history.request", "proxy.request", "repeater"]
+      }
+    ]
+  }
+}"#,
+        )
+        .expect("write package.json");
+        fs::write(
+            g_bundle.join("index.js"),
+            r#"
+export function onAction(actionId, ctx) {
+  return { notify: actionId + ":" + (ctx.request?.host || "none") };
+}
+export function render() {
+  return { title: "来自 package.json", body: [{ type: "text", text: "ok" }] };
+}
+"#,
+        )
+        .expect("write index.js");
+
+        // Also copy into workspace plugins dir to verify live loading & hook/action dispatch
+        let w_bundle = ws.path().join("pkg-only.plugin");
+        fs::create_dir_all(&w_bundle).expect("mkdir w_bundle");
+        fs::copy(g_bundle.join("package.json"), w_bundle.join("package.json")).expect("copy pkg");
+        fs::copy(g_bundle.join("index.js"), w_bundle.join("index.js")).expect("copy js");
+
+        let mgr = PluginManager::new(global.path().to_path_buf());
+
+        // Zero-execution global catalog reads displayName & description directly from package.json!
+        let catalog = mgr.list_global_catalog(None);
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].display_name, "框架主动识别");
+        assert_eq!(catalog[0].description, "规则表驱动的框架主动识别");
+
+        // Reload parses full PluginManifest directly from package.json without JS `export const manifest`
+        let rep = mgr.reload(Some(ws.path()), &[]);
+        assert_eq!(rep.errors, 0);
+        assert_eq!(rep.loaded, 1);
+        let list = mgr.list_plugins();
+        let m = &list[0].manifest;
+        assert_eq!(m.id, "framework-fp");
+        assert_eq!(m.name, "框架主动识别");
+        assert_eq!(m.version, "4.0.0");
+        assert_eq!(m.description, "规则表驱动的框架主动识别");
+        assert_eq!(m.priority, 50);
+        assert_eq!(m.scopes, vec!["*".to_owned()]);
+        assert_eq!(m.methods, vec!["GET".to_owned(), "POST".to_owned()]);
+        assert!(m.observe_only);
+        assert!(m.ignore_self_proxy);
+        assert_eq!(m.max_body_bytes, 4096);
+        assert_eq!(m.actions.len(), 1);
+        assert_eq!(m.actions[0].id, "fp-probe");
+        assert_eq!(m.actions[0].group, vec!["框架识别".to_owned()]);
+        assert_eq!(m.actions[0].targets.len(), 3);
+
+        // Action & render execute cleanly
+        let eff = mgr
+            .run_action(
+                "framework-fp",
+                "fp-probe",
+                ActionContext {
+                    target: ActionTarget::Repeater,
+                    request: Some(ActionRequestData {
+                        scheme: "https".to_owned(),
+                        host: "shiro.test".to_owned(),
+                        port: 443,
+                        method: "GET".to_owned(),
+                        path: "/".to_owned(),
+                        query: String::new(),
+                        headers: vec![],
+                        body: Arc::from(b"".as_slice()),
+                    }),
+                    response: None,
+                    file: None,
+                    folder: None,
+                    selection: None,
+                },
+            )
+            .expect("run_action");
+        assert_eq!(eff.notify.as_deref(), Some("fp-probe:shiro.test"));
     }
 }

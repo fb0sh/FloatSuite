@@ -15,9 +15,9 @@
 
 ## 插件契约
 
-每个 `.plugin/index.js` 导出 `manifest` 与按需钩子：
+插件清单统一声明在 `<name>.plugin/package.json`（顶层 `name`/`version`/`description`/`main` + `"floatsuite": { id?, displayName, priority?, scopes?, methods?, contentTypes?, maxBodyBytes?, observeOnly?, ignoreSelfProxy?, actions? }`），入口脚本无需重复 `export const manifest`（仍向后兼容旧插件的 `export const manifest` 覆盖），只需按需导出钩子：
 
-- `export const manifest`：`id`、`name`、`priority`（默认 `100`）、`scopes`、`methods`、`contentTypes`、`maxBodyBytes`、`actions`（10 处右键目标与多级子菜单）。
+- **`package.json` 清单**：`name`/`floatsuite.id`、`floatsuite.displayName`、`priority`（默认 `100`）、`scopes`、`methods`、`contentTypes`、`maxBodyBytes`、`observeOnly`、`ignoreSelfProxy`、`actions`（10 处右键目标与多级子菜单）；全局插件库直接零执行读取 `package.json`。
 - `export function onRequest(req)` / `export function onResponse(req, res)`：流经 Proxy 的流量钩子，经 Rust 侧 `ScopeMatcher` 预过滤，懒加载 `body`/`bodyBytes`；需要主动探测时推荐直接 `floatsuite.task.spawn(...)` 派发后台任务。
 - `export function onAction(actionId, ctx)`：右键菜单或模块动作，支持全套跨模块 `ActionEffects`（`openRepeater`/`replaceRepeater`/`replaceProxy`/`saveFile`/`sendToAi`/`sendToTerminal`/`openHistory`/`openFile`/`openDatabase`/`openPlugin`/`notify`/`copy`）。
 - `export function render(ctx)` / `export function onEvent(eventId, payload, ctx)`：自由布局声明式页面（`centered`/`full`、`split`/`tabs`/`scroll`/`box`/`collapse`/`httpView`/`progress`/`tags`/可选中 `table`、页内多级 `contextMenu` 与自动跨模块 `context`），`ctx.tasks` 实时携带该插件后台任务列表。

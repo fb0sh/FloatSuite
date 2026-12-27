@@ -7989,12 +7989,18 @@ impl FloatSuiteApp {
             }
         }
         let mut content = tpl.source.to_owned();
+        let mut pkg_content = tpl.package_json.to_owned();
         if let Some(stem) = dest.file_stem().and_then(|s| s.to_str())
             && stem != tpl.id
         {
             content = content.replacen(
                 &format!("id: \"{}\"", tpl.id),
                 &format!("id: \"{stem}\""),
+                1,
+            );
+            pkg_content = pkg_content.replacen(
+                &format!("\"name\": \"{}\"", tpl.id),
+                &format!("\"name\": \"{stem}\""),
                 1,
             );
         }
@@ -8007,16 +8013,9 @@ impl FloatSuiteApp {
                 self.status_message = Some(format!("创建插件包目录失败: {err}"));
                 return;
             }
-            let pkg_name = dest
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(tpl.id);
             let pkg_path = dest.join("package.json");
             if !pkg_path.exists()
-                && let Err(err) = fs::write(
-                    &pkg_path,
-                    Workspace::default_plugin_package_json(pkg_name),
-                )
+                && let Err(err) = fs::write(&pkg_path, pkg_content)
             {
                 self.status_message = Some(format!("写入插件 package.json 失败: {err}"));
                 return;
@@ -15542,7 +15541,10 @@ mod tests {
     #[test]
     fn ai_system_prompt_covers_all_plugin_hooks_and_host_apis() {
         for needle in [
-            // Hooks & manifest
+            // Hooks & package.json manifest
+            "package.json",
+            "\"floatsuite\"",
+            "displayName",
             "export const manifest",
             "onRequest",
             "onResponse",

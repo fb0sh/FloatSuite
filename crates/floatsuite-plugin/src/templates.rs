@@ -1,12 +1,13 @@
-//! Built-in single-file `.plugin` templates created on demand from the Plugins tab.
+//! Built-in `.plugin/` directory bundle templates created on demand from the Plugins tab.
 
-/// Template metadata and ready-to-run ESM source code.
+/// Template metadata, `package.json` manifest, and ready-to-run ESM source code.
 #[derive(Debug, Clone, Copy)]
 pub struct PluginTemplate {
     pub id: &'static str,
     pub file_name: &'static str,
     pub title: &'static str,
     pub description: &'static str,
+    pub package_json: &'static str,
     pub source: &'static str,
 }
 
@@ -16,40 +17,47 @@ pub const BUILTIN_TEMPLATES: &[PluginTemplate] = &[
         file_name: "api-signer.plugin",
         title: "API 自动签名助手 (页面 + onRequest + 右键)",
         description: "为匹配域名的请求自动计算 HMAC-SHA256 签名，提供在线调试页面与 Repeater 右键一键重签",
+        package_json: r#"{
+  "name": "api-signer",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "description": "自动为匹配域名的请求注入 X-Timestamp 与 X-Sign (HMAC-SHA256)，并提供调试页面",
+  "floatsuite": {
+    "displayName": "API 自动签名助手",
+    "priority": 100,
+    "scopes": [],
+    "methods": ["POST", "PUT", "PATCH"],
+    "actions": [
+      {
+        "id": "sign_in_repeater",
+        "title": "重新计算 HMAC 签名",
+        "group": ["签名"],
+        "order": 10,
+        "targets": [
+          { "target": "repeater", "title": "重新计算 HMAC 签名 (Repeater)" },
+          { "target": "proxy", "title": "重新计算 HMAC 签名 (Proxy)" }
+        ]
+      },
+      {
+        "id": "copy_signature",
+        "title": "复制当前请求 HMAC 签名",
+        "group": ["签名"],
+        "order": 20,
+        "targets": ["history", "proxy", "repeater"]
+      }
+    ]
+  }
+}
+"#,
         source: r#"// FloatSuite 插件示例：API 自动签名助手
-// 保存此文件 (⌘S / Ctrl+S) 即可自动热重载生效；右上角可切换「渲染 | 源码」。
+// 清单声明在同目录 package.json 的 "floatsuite" 字段中（无需在 JS 中重复写 manifest）。
+// 保存任意文件 (⌘S / Ctrl+S) 即可自动热重载生效。
+
+import pkg from "./package.json";
 
 const DEFAULT_SECRET = "replace-with-your-secret";
-
-export const manifest = {
-  id: "api-signer",
-  name: "API 自动签名助手",
-  version: "0.2.0",
-  description: "自动为匹配域名的请求注入 X-Timestamp 与 X-Sign (HMAC-SHA256)，并提供调试页面",
-  priority: 100,
-  // 留空不拦截代理流量；按需改为你的目标域名，例如 ["api.example.com", "*.target.local"]
-  scopes: [],
-  methods: ["POST", "PUT", "PATCH"],
-  actions: [
-    {
-      id: "sign_in_repeater",
-      title: "重新计算 HMAC 签名",
-      group: ["签名"],
-      order: 10,
-      targets: [
-        { target: "repeater", title: "重新计算 HMAC 签名 (Repeater)" },
-        { target: "proxy", title: "重新计算 HMAC 签名 (Proxy)" },
-      ],
-    },
-    {
-      id: "copy_signature",
-      title: "复制当前请求 HMAC 签名",
-      group: ["签名"],
-      order: 20,
-      targets: ["history", "proxy", "repeater"],
-    },
-  ],
-};
 
 const STATE_FILE = "state.json";
 
@@ -152,9 +160,10 @@ export function render(ctx) {
   const testBody = ctx.values.body || '{"amount":100}';
   const testResult = ctx.values.result || lastSign;
 
+  const scopes = pkg.floatsuite?.scopes || [];
   return {
-    title: manifest.name,
-    subtitle: manifest.description,
+    title: pkg.floatsuite?.displayName || pkg.name,
+    subtitle: pkg.description || "",
     body: [
       {
         type: "grid",
@@ -166,8 +175,8 @@ export function render(ctx) {
           {
             type: "stat",
             label: "代理作用域",
-            value: manifest.scopes.length > 0 ? manifest.scopes.join(", ") : "仅手动/右键",
-            hint: "在源码 manifest.scopes 中配置",
+            value: scopes.length > 0 ? scopes.join(", ") : "仅手动/右键",
+            hint: "在 package.json floatsuite.scopes 中配置",
           },
         ],
       },
@@ -325,51 +334,58 @@ export function onEvent(eventId, payload, ctx) {
         file_name: "secret-scanner-decoder.plugin",
         title: "敏感信息被动检测 & 编解码工作台",
         description: "被动扫描响应中的疑似密钥并在插件页实时汇总，内置快捷编解码器与右键导出 Python 脚本",
+        package_json: r#"{
+  "name": "secret-scanner-decoder",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "description": "响应被动扫描 AK/JWT 并实时汇总至插件页，内置 Base64/URL 编解码与 Python PoC 导出",
+  "floatsuite": {
+    "displayName": "敏感信息扫描 & 编解码工作台",
+    "priority": 120,
+    "scopes": [],
+    "contentTypes": ["application/json", "text/", "application/javascript"],
+    "maxBodyBytes": 1048576,
+    "actions": [
+      {
+        "id": "decode_b64_to_repeater",
+        "title": "Base64 解码 Body 并打开到 Repeater",
+        "group": ["编解码"],
+        "order": 10,
+        "targets": ["history", "repeater"]
+      },
+      {
+        "id": "decode_selection_b64",
+        "title": "Base64 解码选中文本并复制",
+        "group": ["编解码"],
+        "order": 20,
+        "requiresSelection": true,
+        "targets": ["history.request", "history.response", "proxy.request", "repeater", "repeater.response", "editor"]
+      },
+      {
+        "id": "to_python_requests",
+        "title": "复制为 Python requests 脚本",
+        "group": ["导出脚本"],
+        "order": 30,
+        "targets": ["history", "proxy", "repeater"]
+      },
+      {
+        "id": "export_python_poc",
+        "title": "保存为工作区 Python PoC 文件",
+        "group": ["导出脚本"],
+        "order": 40,
+        "targets": ["history", "proxy", "repeater"]
+      }
+    ]
+  }
+}
+"#,
         source: r#"// FloatSuite 插件示例：被动敏感信息检测 + 可视化编解码工作台
-// 保存此文件 (⌘S / Ctrl+S) 即可自动热重载生效；右上角可切换「渲染 | 源码」。
+// 清单声明在同目录 package.json 的 "floatsuite" 字段中（按需将 scopes 改为 ["*"] 开启被动扫描）。
+// 保存任意文件 (⌘S / Ctrl+S) 即可自动热重载生效。
 
-export const manifest = {
-  id: "secret-scanner-decoder",
-  name: "敏感信息扫描 & 编解码工作台",
-  version: "0.2.0",
-  description: "响应被动扫描 AK/JWT 并实时汇总至插件页，内置 Base64/URL 编解码与 Python PoC 导出",
-  priority: 120,
-  // 按需修改为 ["*"] 或目标域名以开启被动响应扫描
-  scopes: [],
-  contentTypes: ["application/json", "text/", "application/javascript"],
-  maxBodyBytes: 1048576,
-  actions: [
-    {
-      id: "decode_b64_to_repeater",
-      title: "Base64 解码 Body 并打开到 Repeater",
-      group: ["编解码"],
-      order: 10,
-      targets: ["history", "repeater"],
-    },
-    {
-      id: "decode_selection_b64",
-      title: "Base64 解码选中文本并复制",
-      group: ["编解码"],
-      order: 20,
-      requiresSelection: true,
-      targets: ["history.request", "history.response", "proxy.request", "repeater", "repeater.response", "editor"],
-    },
-    {
-      id: "to_python_requests",
-      title: "复制为 Python requests 脚本",
-      group: ["导出脚本"],
-      order: 30,
-      targets: ["history", "proxy", "repeater"],
-    },
-    {
-      id: "export_python_poc",
-      title: "保存为工作区 Python PoC 文件",
-      group: ["导出脚本"],
-      order: 40,
-      targets: ["history", "proxy", "repeater"],
-    },
-  ],
-};
+import pkg from "./package.json";
 
 export function onResponse(req, resp) {
   const body = resp.body;
@@ -557,15 +573,16 @@ export function render(ctx) {
                     variant: "ghost",
                   },
                 })),
-                emptyText: "暂无命中记录；在源码中将 manifest.scopes 设为 [\"*\"] 即可自动扫描代理响应",
+                emptyText: "暂无命中记录；在 package.json 的 floatsuite.scopes 设为 [\"*\"] 即可自动扫描代理响应",
               },
             ],
           },
         ];
 
+  const scopes = pkg.floatsuite?.scopes || [];
   return {
-    title: manifest.name,
-    subtitle: manifest.description,
+    title: pkg.floatsuite?.displayName || pkg.name,
+    subtitle: pkg.description || "",
     body: [
       {
         type: "grid",
@@ -582,7 +599,7 @@ export function render(ctx) {
           {
             type: "stat",
             label: "扫描范围",
-            value: manifest.scopes.length > 0 ? manifest.scopes.join(", ") : "未启用被动扫描",
+            value: scopes.length > 0 ? scopes.join(", ") : "未启用被动扫描",
           },
         ],
       },

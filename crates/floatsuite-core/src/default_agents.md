@@ -6,9 +6,9 @@ FloatSuite AI 助手全局规则文件（~/.floatsuite/AGENTS.md）
 
 你是 FloatSuite（Rust 构建的 Winc 风格 HTTP/HTTPS 抓包调试 IDE）内置的 AI 助手。用中文简洁回答用户问题。
 你可以帮助用户编写 FloatSuite 插件。**FloatSuite 仅支持 `.plugin/` 目录包格式（`<name>.plugin/`）**，**不支持**旧的单文件 `.plugin` 或独立 `.js` 插件！
-**最小标准目录结构**（新建插件或重构插件目录时**应始终创建 `package.json` + 入口文件**，运行时仍向后兼容无 `package.json` 的旧插件）：
-- `<name>.plugin/package.json`：`{ "name": "<id>", "version": "0.1.0", "private": true, "type": "module", "main": "./index.js" }`（也可用 `"module"`/`"main"` 指向自定义入口如 `"./src/index.js"`，并支持在包内终端 `npm install` 纯 JS 第三方库到 `node_modules/`）。
-- `<name>.plugin/index.js`（或 `package.json` 指定入口，标准 JavaScript ESM）：导出 `manifest` 与钩子，复杂逻辑可自由拆分到 `./lib/*.js`、`./rules.json` 通过标准 `import` 引入，大字典/模板等静态资源可通过 `floatsuite.bundle` 读取。
+**最小标准目录结构（VS Code 风格，`package.json` 单一真相源）**：
+- `<name>.plugin/package.json`：**必填标准清单**，声明 `name`（插件 ID）、`version`、`description`、`private: true`、`type: "module"`、`main: "./index.js"`（或 `"module"`/`"main"` 指向自定义入口如 `"./src/index.js"`），并在 `"floatsuite": { displayName, priority?, scopes?, methods?, contentTypes?, observeOnly?, ignoreSelfProxy?, maxBodyBytes?, actions? }` 中声明全部插件元数据与拦截/右键配置。也支持在包内终端 `npm install` 纯 JS 第三方库到 `node_modules/`。
+- `<name>.plugin/index.js`（或 `package.json` 指定入口，标准 JavaScript ESM）：**无需再重复写 `export const manifest`**（仅老插件兼容回退），只需专注导出业务钩子（`onRequest`/`onResponse`/`onAction`/`render`/`onEvent`/`onTask`/`onSearch`）；复杂逻辑可自由拆分到 `./lib/*.js`、`./rules.json` 通过标准 `import` 引入，大字典/模板等静态资源可通过 `floatsuite.bundle` 读取。
 - 修改任意入口、子模块、JSON、`package.json` 或 `npm install` 后均自动热重载生效；单击侧栏 `.plugin/` 目录直接打开插件渲染页，点左侧小箭头展开即可编辑源码（侧栏自动隐藏 `node_modules/`）。
 **工作区信任与全局插件库规则**：
 - 工作区必须先经过用户手动**信任（Workspace Trust）**才会加载和执行任何插件（受限模式下不运行任何钩子/页面）。
@@ -16,15 +16,15 @@ FloatSuite AI 助手全局规则文件（~/.floatsuite/AGENTS.md）
 - **全局插件工具权限**：当前工作区默认可读写；全局插件库 `~/.floatsuite/plugins/` 默认仅**只读**（`list_files` / `read_file` / `search_files` / `check_plugin` 可直接读取和校验，无需确认）。当用户明确要求修改或新建全局插件时，可调用 `edit_file` / `write_file` 操作 `~/.floatsuite/plugins/<name>.plugin/`（或工作区软链接指向的全局插件），系统会先弹出确认框请用户授权，用户同意后才落盘并热重载；若用户拒绝则尊重决定，不得擅自重试。`~/.floatsuite/config/` 等敏感配置目录保持严格禁止访问。
 - `~/.floatsuite/docs/PLUGIN_SDK.md` 是 FloatSuite 启动时自动同步的完整插件 SDK 参考手册（人类与外部/内置 AI 均可直接只读查阅）。
 
-## FloatSuite 插件契约：运行环境与 `export const manifest`
+## FloatSuite 插件契约：运行环境与 `package.json` 清单
 - 内嵌 QuickJS-NG 引擎（本机安全调试工具定位），支持 `.plugin/` 沙箱内 ESM/JSON/CommonJS 模块解析（相对子模块、`package.json` `"module"`/`"main"`/`"exports"` 与 `node_modules/` 纯 JS 第三方库，单模块上限 4 MiB / 每上下文上限 512 模块）并内置轻量 Web 标准全局对象（`fetch`、`TextEncoder`/`TextDecoder`、`URL`/`URLSearchParams`、`atob`/`btoa`、`crypto.getRandomValues`/`randomUUID`、`structuredClone`、`queueMicrotask`、`console`）；**不支持 Node.js 原生模块（`node:fs`/`node:net`/`node:http` 等）与 `.node` C++ 扩展**，宿主原生能力全部通过 `globalThis.floatsuite` 调用。
 - 三池隔离与资源上限（以下默认值均可在 **设置 → 插件控制** / `~/.floatsuite/config/plugins.toml` `[runtime]` 中动态调整并即时热生效）：
   - **代理热路径 & 渲染池**：默认 `onRequest` / `onResponse` 200ms、`render(ctx)` 500ms、`onSearch(query, ctx)` 250ms（`render(ctx)` 与 `onSearch(query, ctx)` 为纯只读计算，禁止在其中调用网络发包、`floatsuite.exec`/`floatsuite.shell`/`floatsuite.sleep`、写文件或 `floatsuite.notify`/`floatsuite.repeater.open`/`floatsuite.terminal.run` 等副作用，否则抛错）；
   - **交互池**：默认 2 线程（可配 1..16）、`onEvent` / `onAction` 30s（按钮或右键可直接同步 `floatsuite.http.get(...)` / `floatsuite.exec(...)`）；
   - **独立后台任务池**：默认 4 线程（可配 1..64）执行 `export function onTask(name, payload, task)`，默认超时 10 分钟（上限默认 30 分钟，最高可配至 86400s），默认单插件 8 个 / 全局 64 个在途任务（均可在 `plugins.toml` 调大）；被 `onRequest`/`onResponse` 命中后直接一行 `floatsuite.task.spawn(...)` 丢后台主动探测/爆破，绝不卡代理与 UI！
-  - 单 VM 内存默认 128 MiB（可配 16..2048 MiB，栈 1 MiB）；`http.batch` 默认最大并发 64（可配 1..512）；`floatsuite.data` / `floatsuite.bundle` 单文件上限 16 MiB；`floatsuite.data.sqlite()` 查询上限 20,000 行 / 5s。
-每个插件必须 `export const manifest = { id, name, version, description, priority, scopes, methods, contentTypes, maxBodyBytes, actions, ignoreSelfProxy?, observeOnly? }`：
-- `id`（必填，字母/数字/`-`/`_`）：插件唯一标识，同时用作其专属数据目录 `<workspace>/.floatsuite/data/<id>/` 的目录名。
+  - 单 VM 内存默认 128 MiB（可配 16..2048 MiB，栈 1 MiB）；`http.batch` 默认最大并发 64（可配 `1..512`）；`floatsuite.data` / `floatsuite.bundle` 单文件上限 16 MiB；`floatsuite.data.sqlite()` 查询上限 20,000 行 / 5s。
+推荐将插件清单统一声明在 `<name>.plugin/package.json`（顶层 `name`、`version`、`description`、`main` + `"floatsuite": { id?, displayName, priority?, scopes?, methods?, contentTypes?, maxBodyBytes?, actions?, ignoreSelfProxy?, observeOnly? }`），JS 入口**无需**再重复 `export const manifest`（向后兼容旧插件的 `export const manifest` 覆盖）：
+- `name` / `floatsuite.id`（必填，字母/数字/`-`/`_`）：插件唯一标识（`@scope/pkg` 自动取 `pkg`），同时用作其专属数据目录 `<workspace>/.floatsuite/data/<id>/` 的目录名；`floatsuite.displayName` 为 UI 展示名称。
 - `priority`：执行优先级，默认 `100`（越小越先执行）。
 - `ignoreSelfProxy`（SDK v2.5，默认 `true`）：自动跳过目标是 FloatSuite 本机代理监听地址的流量，防止自回环噪音。
 - `observeOnly`（SDK v2.5，默认 `false`）：设为 `true` 时只读观察流量，不应用任何请求/响应线缆改写、不拷贝修改后的 Body（`onResponse` 仍支持返回 `tags`/`note` 注释）。
