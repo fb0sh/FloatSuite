@@ -8,8 +8,8 @@
 //! - Human/Git/grep-friendly and naturally indexed line-by-line by the workspace search engine.
 //! - Filename directly reflects the conversation title (e.g. `写一个简单的 框架主动识别插件.chat`).
 
-use std::fs;
-use std::io::{BufRead, BufReader};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -77,6 +77,14 @@ fn is_false(b: &bool) -> bool {
 pub struct ChatFileDocument {
     pub meta: ChatFileMeta,
     pub messages: Vec<ChatFileMessage>,
+}
+
+/// Result of reading a `.chat` JSONL file, including the count of unparseable lines so callers
+/// can warn the user or avoid destructively overwriting corrupted transcripts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatFileReadResult {
+    pub doc: ChatFileDocument,
+    pub corrupt_lines: usize,
 }
 
 /// Lightweight summary of one `.chat` file for sidebar/history listing (parsed without
@@ -167,8 +175,30 @@ pub fn is_chat_file(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(CHAT_FILE_EXT))
 }
 
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).trim();
+    if base.eq_ignore_ascii_case("CON")
+        || base.eq_ignore_ascii_case("PRN")
+        || base.eq_ignore_ascii_case("AUX")
+        || base.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    if base.len() == 4 {
+        let prefix = &base[..3];
+        let last = base.as_bytes()[3];
+        if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+            && (b'1'..=b'9').contains(&last)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Sanitizes a conversation title into a readable, cross-platform-safe filename stem
-/// (without the `.chat` suffix), preserving Chinese/Unicode characters and spaces.
+/// (without the `.chat` suffix), preserving Chinese/Unicode characters and spaces while
+/// escaping Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`).
 pub fn sanitize_chat_filename(title: &str) -> String {
     let mut out = String::with_capacity(title.len().min(96));
     let mut last_was_space = false;
@@ -198,9 +228,11 @@ pub fn sanitize_chat_filename(title: &str) -> String {
             break;
         }
     }
-    let trimmed = out.trim().trim_matches('.');
+    let trimmed = out.trim_matches(|c: char| c == '.' || c.is_whitespace());
     if trimmed.is_empty() {
         "新对话".to_owned()
+    } else if is_windows_reserved_stem(trimmed) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_owned()
     }
@@ -235,9 +267,16 @@ pub fn title_from_chat_path(path: &Path) -> String {
 
 /// Reads and parses a `.chat` JSONL file into a [`ChatFileDocument`].
 pub fn read_chat_file(path: &Path) -> Result<ChatFileDocument, String> {
+    Ok(read_chat_file_checked(path)?.doc)
+}
+
+/// Reads and parses a `.chat` JSONL file while also tracking how many non-empty lines failed to
+/// parse (`corrupt_lines`), so callers never silently drop or overwrite corrupted transcripts.
+pub fn read_chat_file_checked(path: &Path) -> Result<ChatFileReadResult, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("读取对话文件失败: {e}"))?;
     let mut meta: Option<ChatFileMeta> = None;
     let mut messages = Vec::new();
+    let mut corrupt_lines = 0usize;
     let fallback_title = title_from_chat_path(path);
 
     for line in raw.lines() {
@@ -245,30 +284,31 @@ pub fn read_chat_file(path: &Path) -> Result<ChatFileDocument, String> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(parsed) = serde_json::from_str::<ChatJsonlLine>(trimmed) {
-            match parsed {
-                ChatJsonlLine::Meta {
-                    id,
-                    title,
+        match serde_json::from_str::<ChatJsonlLine>(trimmed) {
+            Ok(ChatJsonlLine::Meta {
+                id,
+                title,
+                created_at,
+                updated_at,
+                model,
+                reasoning_effort,
+            }) => {
+                meta = Some(ChatFileMeta {
+                    id: if id.is_empty() { new_chat_id() } else { id },
+                    title: if title.trim().is_empty() {
+                        fallback_title.clone()
+                    } else {
+                        title
+                    },
                     created_at,
                     updated_at,
                     model,
                     reasoning_effort,
-                } => {
-                    meta = Some(ChatFileMeta {
-                        id: if id.is_empty() { new_chat_id() } else { id },
-                        title: if title.trim().is_empty() {
-                            fallback_title.clone()
-                        } else {
-                            title
-                        },
-                        created_at,
-                        updated_at,
-                        model,
-                        reasoning_effort,
-                    });
-                }
-                ChatJsonlLine::Message(m) => messages.push(m),
+                });
+            }
+            Ok(ChatJsonlLine::Message(m)) => messages.push(m),
+            Err(_) => {
+                corrupt_lines += 1;
             }
         }
     }
@@ -291,7 +331,10 @@ pub fn read_chat_file(path: &Path) -> Result<ChatFileDocument, String> {
             meta.title = fallback_title;
         }
     }
-    Ok(ChatFileDocument { meta, messages })
+    Ok(ChatFileReadResult {
+        doc: ChatFileDocument { meta, messages },
+        corrupt_lines,
+    })
 }
 
 /// Fast summary reader for sidebar / history listing: parses only the metadata line and counts
@@ -363,11 +406,7 @@ pub fn read_chat_summary(path: &Path) -> Result<ChatFileSummary, String> {
     })
 }
 
-/// Atomically writes `doc` as JSONL to `path` (creating parent dirs when needed).
-pub fn write_chat_file(path: &Path, doc: &ChatFileDocument) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建 chat 目录失败: {e}"))?;
-    }
+fn serialize_chat_document(doc: &ChatFileDocument) -> Result<String, String> {
     let mut out = String::with_capacity(256 + doc.messages.len() * 256);
     let meta_line = serde_json::to_string(&MetaLineOut {
         kind: "meta",
@@ -387,6 +426,65 @@ pub fn write_chat_file(path: &Path, doc: &ChatFileDocument) -> Result<(), String
         out.push_str(&line);
         out.push('\n');
     }
+    Ok(out)
+}
+
+/// Atomically creates and writes a brand-new unique `<chat_dir>/<sanitized_title>.chat` file
+/// using `OpenOptions::create_new(true)` so concurrent saves can never TOCTOU-clobber an
+/// existing conversation file.
+pub fn create_unique_chat_file(
+    chat_dir: &Path,
+    title: &str,
+    doc: &ChatFileDocument,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(chat_dir).map_err(|e| format!("创建 chat 目录失败: {e}"))?;
+    let out = serialize_chat_document(doc)?;
+    let stem = sanitize_chat_filename(title);
+
+    for n in 1u32..=9999 {
+        let candidate = if n == 1 {
+            chat_dir.join(format!("{stem}.{CHAT_FILE_EXT}"))
+        } else {
+            chat_dir.join(format!("{stem} ({n}).{CHAT_FILE_EXT}"))
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(out.as_bytes()) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("写入对话文件失败: {err}"));
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建对话文件失败: {e}")),
+        }
+    }
+
+    let fallback = chat_dir.join(format!("{stem}-{}.{CHAT_FILE_EXT}", new_chat_id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&fallback)
+        .map_err(|e| format!("创建对话文件失败: {e}"))?;
+    if let Err(err) = file.write_all(out.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(&fallback);
+        return Err(format!("写入对话文件失败: {err}"));
+    }
+    Ok(fallback)
+}
+
+/// Atomically writes `doc` as JSONL to `path` (creating parent dirs when needed).
+pub fn write_chat_file(path: &Path, doc: &ChatFileDocument) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 chat 目录失败: {e}"))?;
+    }
+    let out = serialize_chat_document(doc)?;
 
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
@@ -519,5 +617,62 @@ mod tests {
         let listed = list_chat_files(&chat_dir);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].title, "请探测是什么框架");
+    }
+
+    #[test]
+    fn tracks_corrupt_lines_escapes_windows_reserved_names_and_creates_atomically() {
+        // 1) Windows reserved device stems are escaped case-insensitively
+        for reserved in ["CON", "con", "PRN", "aux", "NUL", "COM1", "com9", "LPT1", "lpt9", "CON.notes"] {
+            let safe = sanitize_chat_filename(reserved);
+            assert!(
+                safe.starts_with('_'),
+                "expected reserved stem {reserved:?} to be escaped, got {safe:?}"
+            );
+        }
+        assert_eq!(sanitize_chat_filename("CONCEPT"), "CONCEPT");
+        assert_eq!(sanitize_chat_filename("COM10"), "COM10");
+
+        // 2) Corrupt JSONL lines are counted instead of silently dropped
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chat_dir = dir.path().join("chat");
+        let corrupt_path = chat_dir.join("broken.chat");
+        fs::create_dir_all(&chat_dir).expect("mkdir");
+        fs::write(
+            &corrupt_path,
+            "{\"type\":\"meta\",\"v\":1,\"id\":\"c1\",\"title\":\"Broken\",\"created_at\":1,\"updated_at\":2}\n\
+             {not valid json at all\n\
+             {\"type\":\"message\",\"role\":\"user\",\"content\":\"hi\"}\n\
+             another corrupt line\n",
+        )
+        .expect("write");
+
+        let checked = read_chat_file_checked(&corrupt_path).expect("read checked");
+        assert_eq!(checked.corrupt_lines, 2);
+        assert_eq!(checked.doc.messages.len(), 1);
+        assert_eq!(checked.doc.messages[0].content, "hi");
+
+        // 3) Atomic create_unique_chat_file never clobbers an existing file
+        let doc = ChatFileDocument {
+            meta: ChatFileMeta {
+                id: "c2".to_owned(),
+                title: "并发对话".to_owned(),
+                created_at: 10,
+                updated_at: 20,
+                model: None,
+                reasoning_effort: None,
+            },
+            messages: Vec::new(),
+        };
+        let p1 = create_unique_chat_file(&chat_dir, "并发对话", &doc).expect("create p1");
+        let p2 = create_unique_chat_file(&chat_dir, "并发对话", &doc).expect("create p2");
+        assert_ne!(p1, p2);
+        assert_eq!(
+            p1.file_name().and_then(|s| s.to_str()),
+            Some("并发对话.chat")
+        );
+        assert_eq!(
+            p2.file_name().and_then(|s| s.to_str()),
+            Some("并发对话 (2).chat")
+        );
     }
 }

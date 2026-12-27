@@ -3,10 +3,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+static NEXT_REPLACE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::{WalkBuilder, WalkState};
@@ -157,8 +160,37 @@ impl CompiledMatcher {
 
     /// Finds all non-overlapping matches in `text` (capped at `limit`).
     pub fn find_all_limited(&self, text: &str, limit: usize) -> Vec<Range<usize>> {
-        let mut out = Vec::new();
         if text.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let Some(first) = self.find_first(text) else {
+            return Vec::new();
+        };
+        self.find_all_from(text, first, limit)
+    }
+
+    /// Continues finding non-overlapping matches in `text` given an already-found `first` match
+    /// (capped at `limit`), avoiding a redundant rescan from byte 0.
+    pub fn find_all_from(
+        &self,
+        text: &str,
+        first: Range<usize>,
+        limit: usize,
+    ) -> Vec<Range<usize>> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(limit.min(16));
+        let next_pos = if first.end > first.start {
+            first.end
+        } else if first.end < text.len() {
+            next_char_boundary(text, first.end)
+        } else {
+            out.push(first);
+            return out;
+        };
+        out.push(first);
+        if out.len() >= limit || next_pos > text.len() {
             return out;
         }
         match &self.kind {
@@ -166,7 +198,7 @@ impl CompiledMatcher {
                 if pat.is_empty() {
                     return out;
                 }
-                let mut pos = 0usize;
+                let mut pos = next_pos;
                 while pos <= text.len() {
                     let Some(rel) = text[pos..].find(pat.as_str()) else {
                         break;
@@ -186,7 +218,7 @@ impl CompiledMatcher {
             }
             MatcherKind::LiteralAsciiCaseInsensitive(pat_lower) => {
                 let hay = text.as_bytes();
-                let mut pos = 0usize;
+                let mut pos = next_pos;
                 while let Some(start) = find_ascii_ci(hay, pat_lower, pos) {
                     let end = start + pat_lower.len();
                     if !self.whole_word || is_whole_word_boundary(text, start, end) {
@@ -201,7 +233,7 @@ impl CompiledMatcher {
                 }
             }
             MatcherKind::Regex(re) => {
-                let mut pos = 0usize;
+                let mut pos = next_pos;
                 while pos <= text.len() {
                     let Some(m) = re.find_at(text, pos) else {
                         break;
@@ -476,19 +508,81 @@ fn should_skip_internal_path(relative: &str) -> bool {
     if relative.is_empty() {
         return false;
     }
-    for seg in relative.split('/') {
+    for (seg_idx, seg) in relative.split('/').enumerate() {
         if matches!(seg, ".git" | "target" | "node_modules") {
             return true;
         }
+        // Exclude top-level `ca/` (e.g. `~/.floatsuite/ca/root-ca-key.pem`) and any
+        // `root-ca-key.pem` file so Root CA private keys are never leaked into search results.
+        if seg_idx == 0 && seg.eq_ignore_ascii_case("ca") {
+            return true;
+        }
+        if seg.eq_ignore_ascii_case("root-ca-key.pem") {
+            return true;
+        }
     }
-    if let Some(rest) = relative.strip_prefix(".floatsuite/")
-        && (rest.starts_with("history.flow")
-            || rest.starts_with("history.db")
-            || rest.starts_with("data.db"))
+    if let Some((first, rest)) = relative.split_once('/')
+        && first.eq_ignore_ascii_case(".floatsuite")
     {
-        return true;
+        let rest_lower = rest.to_ascii_lowercase();
+        if rest_lower.starts_with("history.flow")
+            || rest_lower.starts_with("history.db")
+            || rest_lower.starts_with("data.db")
+            || rest_lower == "ca"
+            || rest_lower.starts_with("ca/")
+        {
+            return true;
+        }
     }
     false
+}
+
+/// Sniffs the first [`BINARY_SNIFF_LEN`] bytes via `File::open` before reading the rest of the
+/// file, skipping large binary files after a single 8 KiB read.
+fn read_text_file_with_binary_sniff(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len > max_bytes {
+        return None;
+    }
+
+    let mut sniff = [0u8; BINARY_SNIFF_LEN];
+    let mut sniff_len = 0usize;
+    let mut reached_eof = false;
+    while sniff_len < BINARY_SNIFF_LEN {
+        match file.read(&mut sniff[sniff_len..]) {
+            Ok(0) => {
+                reached_eof = true;
+                break;
+            }
+            Ok(n) => {
+                if sniff[sniff_len..sniff_len + n].contains(&0) {
+                    return None;
+                }
+                sniff_len += n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+
+    if reached_eof {
+        return std::str::from_utf8(&sniff[..sniff_len])
+            .ok()
+            .map(str::to_owned);
+    }
+
+    let cap = (file_len as usize)
+        .min(max_bytes as usize)
+        .max(sniff_len);
+    let mut buf = Vec::with_capacity(cap);
+    buf.extend_from_slice(&sniff[..sniff_len]);
+    let remaining_limit = max_bytes.saturating_sub(sniff_len as u64).saturating_add(1);
+    file.take(remaining_limit).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 /// Extracts [`SearchMatch`] entries with trimmed single-line previews from `content`.
@@ -498,32 +592,51 @@ pub fn extract_file_matches(
     max_matches: usize,
 ) -> Vec<SearchMatch> {
     let ranges = matcher.find_all_limited(content, max_matches);
+    extract_file_matches_from_ranges(content, ranges)
+}
+
+/// Builds [`SearchMatch`] entries from pre-computed sorted byte `ranges` using incremental line
+/// counting (avoids building a full-file `line_starts` index or rescanning from byte 0).
+fn extract_file_matches_from_ranges(
+    content: &str,
+    ranges: Vec<Range<usize>>,
+) -> Vec<SearchMatch> {
     if ranges.is_empty() {
         return Vec::new();
     }
-    let mut line_starts = Vec::with_capacity((content.len() / 48).clamp(8, 2048));
-    line_starts.push(0usize);
-    for (idx, b) in content.bytes().enumerate() {
-        if b == b'\n' {
-            line_starts.push(idx + 1);
-        }
-    }
-
+    let bytes = content.as_bytes();
     let mut out = Vec::with_capacity(ranges.len());
+    let mut cur_line_idx = 0usize;
+    let mut cur_line_start = 0usize;
+    let mut scanned_to = 0usize;
+    let mut cached_line_end_for_start: Option<(usize, usize)> = None;
+
     for range in ranges {
-        let line_idx = match line_starts.binary_search(&range.start) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
-        let ls = line_starts[line_idx];
-        let mut le = if line_idx + 1 < line_starts.len() {
-            line_starts[line_idx + 1].saturating_sub(1)
-        } else {
-            content.len()
-        };
-        if le > ls && content.as_bytes().get(le - 1) == Some(&b'\r') {
-            le -= 1;
+        if range.start > scanned_to {
+            let chunk = &bytes[scanned_to..range.start];
+            for (rel_i, &b) in chunk.iter().enumerate() {
+                if b == b'\n' {
+                    cur_line_idx += 1;
+                    cur_line_start = scanned_to + rel_i + 1;
+                }
+            }
+            scanned_to = range.start;
         }
+        let ls = cur_line_start;
+        let le = match cached_line_end_for_start {
+            Some((cached_ls, cached_le)) if cached_ls == ls => cached_le,
+            _ => {
+                let mut end = bytes[range.start..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(content.len(), |p| range.start + p);
+                if end > ls && bytes.get(end - 1) == Some(&b'\r') {
+                    end -= 1;
+                }
+                cached_line_end_for_start = Some((ls, end));
+                end
+            }
+        };
         let line_str = &content[ls..le];
         let m_start_in_line = range.start.saturating_sub(ls).min(line_str.len());
         let m_end_in_line = range.end.saturating_sub(ls).min(line_str.len());
@@ -531,7 +644,7 @@ pub fn extract_file_matches(
         let col_end = line_str[..m_end_in_line].chars().count();
         let (preview, highlight) = build_preview_snippet(line_str, m_start_in_line, m_end_in_line);
         out.push(SearchMatch {
-            line: line_idx,
+            line: cur_line_idx,
             col_start,
             col_end,
             byte_range: range,
@@ -542,7 +655,12 @@ pub fn extract_file_matches(
     out
 }
 
-/// Fast ASCII case-insensitive substring search starting at `from`.
+#[inline]
+fn has_zero_byte(x: u64) -> bool {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 != 0
+}
+
+/// Fast SWAR-accelerated ASCII case-insensitive substring search starting at `from`.
 ///
 /// `pat_lower` MUST be non-empty lowercase ASCII bytes. Because UTF-8 continuation bytes never
 /// collide with ASCII bytes (`< 0x80`), every returned index is guaranteed to be a valid UTF-8
@@ -554,31 +672,66 @@ fn find_ascii_ci(hay: &[u8], pat_lower: &[u8], from: usize) -> Option<usize> {
         return None;
     }
     let first_lo = pat_lower[0];
+    let first_is_alpha = first_lo.is_ascii_lowercase();
     let first_hi = first_lo.to_ascii_uppercase();
     let last_start = hay.len() - plen;
+    let last_lo = pat_lower[plen - 1];
+    let last_hi = last_lo.to_ascii_uppercase();
+    let splat_lo = u64::from_ne_bytes([first_lo; 8]);
+    let case_mask = u64::from_ne_bytes([0x20; 8]);
+
     let mut i = from;
-    if plen == 1 {
-        while i <= last_start {
-            let b = hay[i];
-            if b == first_lo || b == first_hi {
-                return Some(i);
+    // Scan 8 bytes at a time via SWAR to skip non-matching runs without per-byte branches.
+    while i + 8 <= last_start + 1 {
+        let chunk = u64::from_ne_bytes([
+            hay[i],
+            hay[i + 1],
+            hay[i + 2],
+            hay[i + 3],
+            hay[i + 4],
+            hay[i + 5],
+            hay[i + 6],
+            hay[i + 7],
+        ]);
+        let masked = if first_is_alpha {
+            (chunk | case_mask) ^ splat_lo
+        } else {
+            chunk ^ splat_lo
+        };
+        if has_zero_byte(masked) {
+            let chunk_end = (i + 8).min(last_start + 1);
+            for pos in i..chunk_end {
+                let b = hay[pos];
+                if (b == first_lo || b == first_hi)
+                    && (plen == 1 || {
+                        let lb = hay[pos + plen - 1];
+                        (lb == last_lo || lb == last_hi)
+                            && hay[pos + 1..pos + plen - 1]
+                                .iter()
+                                .zip(pat_lower[1..plen - 1].iter())
+                                .all(|(h, p)| h.to_ascii_lowercase() == *p)
+                    })
+                {
+                    return Some(pos);
+                }
             }
-            i += 1;
         }
-        return None;
+        i += 8;
     }
-    let tail = &pat_lower[1..];
+
     while i <= last_start {
         let b = hay[i];
-        if b == first_lo || b == first_hi {
-            let cand = &hay[i + 1..i + plen];
-            if cand
-                .iter()
-                .zip(tail.iter())
-                .all(|(h, p)| h.to_ascii_lowercase() == *p)
-            {
-                return Some(i);
-            }
+        if (b == first_lo || b == first_hi)
+            && (plen == 1 || {
+                let lb = hay[i + plen - 1];
+                (lb == last_lo || lb == last_hi)
+                    && hay[i + 1..i + plen - 1]
+                        .iter()
+                        .zip(pat_lower[1..plen - 1].iter())
+                        .all(|(h, p)| h.to_ascii_lowercase() == *p)
+            })
+        {
+            return Some(i);
         }
         i += 1;
     }
@@ -738,10 +891,21 @@ pub fn search_workspace_multi(
             .ignore(!query.include_ignored)
             .filter_entry(|entry| {
                 let name = entry.file_name().to_string_lossy();
-                if entry.file_type().is_some_and(|ft| ft.is_dir())
-                    && matches!(name.as_ref(), ".git" | "target" | "node_modules")
-                {
-                    return false;
+                if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                    if matches!(name.as_ref(), ".git" | "target" | "node_modules") {
+                        return false;
+                    }
+                    if name.eq_ignore_ascii_case("ca")
+                        && (entry.depth() == 1
+                            || entry
+                                .path()
+                                .parent()
+                                .and_then(|p| p.file_name())
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.eq_ignore_ascii_case(".floatsuite")))
+                    {
+                        return false;
+                    }
                 }
                 true
             });
@@ -803,30 +967,21 @@ pub fn search_workspace_multi(
                     }
                     buf.as_str()
                 } else {
-                    let Ok(meta) = fs::metadata(&path) else {
-                        return WalkState::Continue;
-                    };
-                    if meta.len() > MAX_WORKSPACE_FILE_BYTES {
-                        return WalkState::Continue;
-                    }
-                    let Ok(bytes) = fs::read(&path) else {
-                        return WalkState::Continue;
-                    };
-                    if looks_binary(&bytes) {
-                        return WalkState::Continue;
-                    }
-                    let Ok(s) = String::from_utf8(bytes) else {
+                    let Some(s) = read_text_file_with_binary_sniff(&path, MAX_WORKSPACE_FILE_BYTES)
+                    else {
                         return WalkState::Continue;
                     };
                     owned_text = s;
                     owned_text.as_str()
                 };
 
-                // Fast zero-alloc reject for the ~99% of files that have no match.
-                if matcher.find_first(text).is_none() {
+                // Fast zero-alloc reject for the ~99% of files that have no match,
+                // then resume from the first match without rescanning from byte 0.
+                let Some(first) = matcher.find_first(text) else {
                     return WalkState::Continue;
-                }
-                let mut matches = extract_file_matches(text, &matcher, remaining + 1);
+                };
+                let ranges = matcher.find_all_from(text, first, remaining + 1);
+                let mut matches = extract_file_matches_from_ranges(text, ranges);
                 if matches.is_empty() {
                     return WalkState::Continue;
                 }
@@ -903,10 +1058,11 @@ pub fn search_workspace_multi(
                 break;
             }
             scanned_files.fetch_add(1, Ordering::Relaxed);
-            if matcher.find_first(buf).is_none() {
+            let Some(first) = matcher.find_first(buf) else {
                 continue;
-            }
-            let mut matches = extract_file_matches(buf, &matcher, remaining + 1);
+            };
+            let ranges = matcher.find_all_from(buf, first, remaining + 1);
+            let mut matches = extract_file_matches_from_ranges(buf, ranges);
             if matches.is_empty() {
                 continue;
             }
@@ -935,12 +1091,20 @@ pub fn search_workspace_multi(
 }
 
 /// Applies `matcher` + `replacement` to a single disk file atomically, returning the number
-/// of replacements applied. Binary files are skipped safely (`Ok(0)`).
+/// of replacements applied. Binary files are skipped safely (`Ok(0)`). Symlinks are rejected
+/// so replacement never replaces a symlink with a regular file or escapes into its target.
 pub fn replace_in_disk_file(
     path: &Path,
     matcher: &CompiledMatcher,
     replacement: &str,
 ) -> Result<usize, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("读取 {} 元数据失败: {err}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("拒绝替换符号链接: {}", path.display()));
+    }
+    let orig_perms = meta.permissions();
+
     let bytes = fs::read(path).map_err(|err| format!("读取 {} 失败: {err}", path.display()))?;
     if looks_binary(&bytes) {
         return Ok(0);
@@ -952,17 +1116,19 @@ pub fn replace_in_disk_file(
         return Ok(0);
     }
 
-    // Atomic sibling temp write + rename so partial writes never corrupt workspace files.
+    // Atomic sibling temp write + rename with unique PID+seq name and preserved permissions.
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("floatsuite");
+    let seq = NEXT_REPLACE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(
-        ".{file_name}.floatsuite-tmp-{}",
-        std::process::id()
+        ".{file_name}.floatsuite-tmp-{}-{seq:x}",
+        std::process::id(),
     ));
     if fs::write(&tmp_path, updated.as_bytes()).is_ok() {
+        let _ = fs::set_permissions(&tmp_path, orig_perms);
         if fs::rename(&tmp_path, path).is_ok() {
             return Ok(count);
         }
@@ -973,88 +1139,268 @@ pub fn replace_in_disk_file(
     Ok(count)
 }
 
+/// Zero-allocation fuzzy subsequence path scorer for Quick Open (`Mod+P`).
+///
+/// Expects `query_lower` to be pre-lowercased (whitespace inside `query_lower` is still ignored,
+/// and ASCII uppercase letters are safely folded). Returns `Some(score)` matching the exact
+/// ranking of [`fuzzy_match_path`] without allocating any temporary `Vec` or `String`.
+pub fn fuzzy_score_path_lower(query_lower: &str, relative_path: &str) -> Option<i32> {
+    fuzzy_match_inner(query_lower, relative_path, None)
+}
+
 /// Fast fuzzy subsequence path scorer for Quick Open (`Mod+P`).
 ///
 /// Returns `Some((score, matched_char_indices))` when every non-whitespace character in `query`
 /// matches in order inside `relative_path` (case-insensitively), prioritizing basename matches,
 /// segment boundaries (`/`, `_`, `-`, `.`, camelCase), and consecutive runs.
 pub fn fuzzy_match_path(query: &str, relative_path: &str) -> Option<(i32, Vec<usize>)> {
-    let q_chars: Vec<char> = query
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if q_chars.is_empty() {
-        return Some((0, Vec::new()));
-    }
-    let p_chars: Vec<char> = relative_path.chars().collect();
-    let p_lower: Vec<char> = p_chars.iter().map(|c| c.to_ascii_lowercase()).collect();
-
-    // Quick subsequence check + prefer matching inside the basename when possible.
-    let basename_start = p_chars
-        .iter()
-        .rposition(|&c| c == '/' || c == '\\')
-        .map_or(0, |i| i + 1);
-
-    let matched = match_subsequence(&q_chars, &p_lower, basename_start)
-        .or_else(|| match_subsequence(&q_chars, &p_lower, 0))?;
-
-    let mut score: i32 = 0;
-    let mut prev_idx: Option<usize> = None;
-    for &idx in &matched {
-        score += 10;
-        if idx >= basename_start {
-            score += 18;
-        }
-        if idx == basename_start {
-            score += 30;
-        }
-        if let Some(prev) = prev_idx {
-            if idx == prev + 1 {
-                score += 22;
-            } else {
-                score -= ((idx - prev) as i32).min(12);
-            }
-        }
-        if idx == 0 {
-            score += 18;
-        } else {
-            let prev_c = p_chars[idx - 1];
-            if matches!(prev_c, '/' | '\\' | '_' | '-' | '.' | ' ') {
-                score += 24;
-            } else if prev_c.is_ascii_lowercase() && p_chars[idx].is_ascii_uppercase() {
-                score += 16;
-            }
-        }
-        prev_idx = Some(idx);
-    }
-
-    // Exact basename bonus and shorter path tie-breaker.
-    let basename_lower: String = p_lower[basename_start..].iter().collect();
-    let q_str: String = q_chars.iter().collect();
-    if basename_lower == q_str {
-        score += 200;
-    } else if basename_lower.starts_with(&q_str) {
-        score += 80;
-    }
-    score -= (p_chars.len() as i32).min(120) / 3;
-
+    let mut matched = Vec::new();
+    let score = fuzzy_match_inner(query, relative_path, Some(&mut matched))?;
     Some((score, matched))
 }
 
-fn match_subsequence(q: &[char], p: &[char], start: usize) -> Option<Vec<usize>> {
-    let mut qi = 0usize;
-    let mut out = Vec::with_capacity(q.len());
-    for (pi, &pc) in p.iter().enumerate().skip(start) {
-        if pc == q[qi] {
-            out.push(pi);
-            qi += 1;
-            if qi == q.len() {
-                return Some(out);
+fn fuzzy_match_inner(
+    query: &str,
+    relative_path: &str,
+    mut out_indices: Option<&mut Vec<usize>>,
+) -> Option<i32> {
+    if query.is_ascii() && relative_path.is_ascii() {
+        return fuzzy_match_ascii(query.as_bytes(), relative_path.as_bytes(), out_indices);
+    }
+    let has_query = query.chars().any(|c| !c.is_whitespace());
+    if !has_query {
+        return Some(0);
+    }
+
+    // Unicode path fallback: find basename char offset and total char count in one pass.
+    let mut basename_start = 0usize;
+    let mut p_char_len = 0usize;
+    for (ci, ch) in relative_path.chars().enumerate() {
+        if ch == '/' || ch == '\\' {
+            basename_start = ci + 1;
+        }
+        p_char_len = ci + 1;
+    }
+
+    // Try matching inside basename first, then fall back to full path.
+    let start_from = if match_subsequence_unicode_exists(query, relative_path, basename_start) {
+        basename_start
+    } else if basename_start > 0 && match_subsequence_unicode_exists(query, relative_path, 0) {
+        0
+    } else {
+        return None;
+    };
+
+    let mut score: i32 = 0;
+    let mut prev_idx: Option<usize> = None;
+    let mut q_iter = query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase());
+    let mut cur_q = q_iter.next();
+    let mut prev_char: Option<char> = None;
+
+    for (ci, ch) in relative_path.chars().enumerate() {
+        if ci >= start_from
+            && let Some(qc) = cur_q
+            && ch.to_ascii_lowercase() == qc
+        {
+            score += 10;
+            if ci >= basename_start {
+                score += 18;
+            }
+            if ci == basename_start {
+                score += 30;
+            }
+            if let Some(prev) = prev_idx {
+                if ci == prev + 1 {
+                    score += 22;
+                } else {
+                    score -= ((ci - prev) as i32).min(12);
+                }
+            }
+            if ci == 0 {
+                score += 18;
+            } else if let Some(prev_c) = prev_char {
+                if matches!(prev_c, '/' | '\\' | '_' | '-' | '.' | ' ') {
+                    score += 24;
+                } else if prev_c.is_ascii_lowercase() && ch.is_ascii_uppercase() {
+                    score += 16;
+                }
+            }
+            if let Some(ref mut vec) = out_indices {
+                vec.push(ci);
+            }
+            prev_idx = Some(ci);
+            cur_q = q_iter.next();
+            if cur_q.is_none() {
+                break;
+            }
+        }
+        prev_char = Some(ch);
+    }
+
+    // Exact / prefix basename bonus without allocating temporary Strings.
+    let mut b_iter = relative_path
+        .chars()
+        .skip(basename_start)
+        .map(|c| c.to_ascii_lowercase());
+    let mut q_cmp = query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase());
+    let mut all_prefix = true;
+    for qc in &mut q_cmp {
+        if b_iter.next() != Some(qc) {
+            all_prefix = false;
+            break;
+        }
+    }
+    if all_prefix {
+        if b_iter.next().is_none() {
+            score += 200;
+        } else {
+            score += 80;
+        }
+    }
+    score -= (p_char_len as i32).min(120) / 3;
+    Some(score)
+}
+
+fn match_subsequence_unicode_exists(query: &str, path: &str, start_char: usize) -> bool {
+    let mut q_iter = query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase());
+    let Some(mut cur_q) = q_iter.next() else {
+        return true;
+    };
+    for ch in path.chars().skip(start_char) {
+        if ch.to_ascii_lowercase() == cur_q {
+            match q_iter.next() {
+                Some(next) => cur_q = next,
+                None => return true,
             }
         }
     }
-    None
+    false
+}
+
+fn fuzzy_match_ascii(
+    query: &[u8],
+    path: &[u8],
+    mut out_indices: Option<&mut Vec<usize>>,
+) -> Option<i32> {
+    if !query.iter().any(|b| !b.is_ascii_whitespace()) {
+        return Some(0);
+    }
+    let basename_start = path
+        .iter()
+        .rposition(|&b| b == b'/' || b == b'\\')
+        .map_or(0, |i| i + 1);
+
+    let start_from = if match_subsequence_ascii_exists(query, path, basename_start) {
+        basename_start
+    } else if basename_start > 0 && match_subsequence_ascii_exists(query, path, 0) {
+        0
+    } else {
+        return None;
+    };
+
+    let mut score: i32 = 0;
+    let mut prev_idx: Option<usize> = None;
+    let mut qi = 0usize;
+    while qi < query.len() && query[qi].is_ascii_whitespace() {
+        qi += 1;
+    }
+    let mut pi = start_from;
+    while qi < query.len() && pi < path.len() {
+        let qb = query[qi].to_ascii_lowercase();
+        let pb = path[pi];
+        if pb.to_ascii_lowercase() == qb {
+            score += 10;
+            if pi >= basename_start {
+                score += 18;
+            }
+            if pi == basename_start {
+                score += 30;
+            }
+            if let Some(prev) = prev_idx {
+                if pi == prev + 1 {
+                    score += 22;
+                } else {
+                    score -= ((pi - prev) as i32).min(12);
+                }
+            }
+            if pi == 0 {
+                score += 18;
+            } else {
+                let prev_b = path[pi - 1];
+                if matches!(prev_b, b'/' | b'\\' | b'_' | b'-' | b'.' | b' ') {
+                    score += 24;
+                } else if prev_b.is_ascii_lowercase() && pb.is_ascii_uppercase() {
+                    score += 16;
+                }
+            }
+            if let Some(ref mut vec) = out_indices {
+                vec.push(pi);
+            }
+            prev_idx = Some(pi);
+            qi += 1;
+            while qi < query.len() && query[qi].is_ascii_whitespace() {
+                qi += 1;
+            }
+        }
+        pi += 1;
+    }
+
+    // Exact / prefix basename bonus without heap allocations.
+    let base = &path[basename_start..];
+    let mut bi = 0usize;
+    let mut all_prefix = true;
+    for &qb in query {
+        if qb.is_ascii_whitespace() {
+            continue;
+        }
+        if bi >= base.len() || !base[bi].eq_ignore_ascii_case(&qb) {
+            all_prefix = false;
+            break;
+        }
+        bi += 1;
+    }
+    if all_prefix {
+        if bi == base.len() {
+            score += 200;
+        } else {
+            score += 80;
+        }
+    }
+    score -= (path.len() as i32).min(120) / 3;
+    Some(score)
+}
+
+#[inline]
+fn match_subsequence_ascii_exists(query: &[u8], path: &[u8], start: usize) -> bool {
+    let mut pi = start;
+    for &qb in query {
+        if qb.is_ascii_whitespace() {
+            continue;
+        }
+        let q_lo = qb.to_ascii_lowercase();
+        let mut found = false;
+        while pi < path.len() {
+            let pb = path[pi];
+            pi += 1;
+            if pb.to_ascii_lowercase() == q_lo {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
 }
 
 /// Splits Quick Open input into `(path_query, optional_1based_line, optional_1based_col)`.
@@ -1368,5 +1714,95 @@ mod tests {
             matcher_ms < 50.0 && ws_ms < 3000.0,
             "unexpectedly slow search: matcher={matcher_ms:.2}ms workspace={ws_ms:.2}ms"
         );
+    }
+
+    #[test]
+    fn excludes_ca_private_keys_sniffs_binary_and_protects_symlinks_and_perms() {
+        let ws = tempfile::tempdir().unwrap();
+        let global = tempfile::tempdir().unwrap();
+
+        fs::create_dir_all(ws.path().join(".floatsuite/ca")).unwrap();
+        fs::create_dir_all(global.path().join("ca")).unwrap();
+        fs::create_dir_all(global.path().join("config")).unwrap();
+
+        fs::write(
+            global.path().join("ca/root-ca-key.pem"),
+            "-----BEGIN PRIVATE KEY-----\nSUPER_SECRET_CA_KEY\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join(".floatsuite/ca/root-ca-key.pem"),
+            "SUPER_SECRET_CA_KEY\n",
+        )
+        .unwrap();
+        fs::write(
+            global.path().join("config/proxy.toml"),
+            "# note SUPER_SECRET_CA_KEY\n",
+        )
+        .unwrap();
+        // Large binary file with NUL inside first 8 KiB
+        let mut big_bin = vec![b'A'; 128 * 1024];
+        big_bin[100] = 0;
+        big_bin[100_000..100_019].copy_from_slice(b"SUPER_SECRET_CA_KEY");
+        fs::write(ws.path().join("big.bin"), &big_bin).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let hits = Mutex::new(Vec::<String>::new());
+        search_workspace_multi(
+            ws.path(),
+            &[("~/.floatsuite", global.path())],
+            &SearchQuery::literal("SUPER_SECRET_CA_KEY"),
+            &HashMap::new(),
+            &cancel,
+            |res| {
+                hits.lock().unwrap().push(res.relative);
+            },
+        )
+        .unwrap();
+        let found = hits.into_inner().unwrap();
+        assert_eq!(found, vec!["~/.floatsuite/config/proxy.toml"]);
+
+        // SWAR find_ascii_ci correctness across alignments, lengths, and non-alpha leading bytes
+        let hay = b"0123456789abcdef_HelloWorld_99_X";
+        assert_eq!(find_ascii_ci(hay, b"helloworld", 0), Some(17));
+        assert_eq!(find_ascii_ci(hay, b"_99_", 0), Some(27));
+        assert_eq!(find_ascii_ci(hay, b"x", 0), Some(31));
+        assert_eq!(find_ascii_ci(hay, b"missing", 0), None);
+
+        // fuzzy_score_path_lower matches fuzzy_match_path identically on ASCII & Unicode
+        for (q, p) in [
+            ("fe.rs", "crates/app/src/views/file_editor.rs"),
+            ("main.rs", "src/main.rs"),
+            ("框架", "docs/框架指南.md"),
+            ("zzz", "src/main.rs"),
+            ("  ", "src/main.rs"),
+        ] {
+            let expected = fuzzy_match_path(q, p).map(|(s, _)| s);
+            let actual = fuzzy_score_path_lower(&q.to_ascii_lowercase(), p);
+            assert_eq!(actual, expected, "mismatch for query={q:?} path={p:?}");
+        }
+
+        // replace_in_disk_file rejects symlinks and preserves executable permissions
+        let script = ws.path().join("run.sh");
+        fs::write(&script, "#!/bin/sh\necho old_val\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let link = ws.path().join("run_link.sh");
+            std::os::unix::fs::symlink(&script, &link).unwrap();
+
+            let matcher = CompiledMatcher::compile(&SearchQuery::literal("old_val")).unwrap();
+            assert!(
+                replace_in_disk_file(&link, &matcher, "new_val").is_err(),
+                "replace_in_disk_file must reject symlinks"
+            );
+            assert_eq!(
+                replace_in_disk_file(&script, &matcher, "new_val").unwrap(),
+                1
+            );
+            let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "file permissions must be preserved");
+        }
     }
 }

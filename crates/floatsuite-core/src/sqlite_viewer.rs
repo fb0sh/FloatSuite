@@ -19,6 +19,10 @@ pub const MAX_SQLITE_CELL_TEXT_BYTES: usize = 256 * 1024;
 pub const DEFAULT_SQLITE_PAGE_LIMIT: usize = 100;
 /// Maximum page size allowed for a single viewer query.
 pub const MAX_SQLITE_PAGE_LIMIT: usize = 200;
+/// Maximum characters retained in a compact single-line cell preview.
+pub const COMPACT_PREVIEW_MAX_CHARS: usize = 120;
+/// Upper bound for bounded schema row counting (`> 10,000` returns `None` instead of full scan).
+const SCHEMA_BOUNDED_COUNT_CAP: usize = 10_000;
 
 const VIEWER_BUSY_TIMEOUT_SECS: u64 = 3;
 const VIEWER_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -70,23 +74,31 @@ pub enum SqliteCellValue {
     Blob(usize),
 }
 
+/// Formats at most [`COMPACT_PREVIEW_MAX_CHARS`] characters of `value` into a single-line
+/// preview, scanning at most 121 chars so 256 KiB cells never allocate full copies.
+pub fn make_compact_preview(value: &str) -> String {
+    let mut out = String::with_capacity(value.len().min(COMPACT_PREVIEW_MAX_CHARS + 8));
+    for (idx, ch) in value.chars().enumerate() {
+        if idx == COMPACT_PREVIEW_MAX_CHARS {
+            out.push('…');
+            break;
+        }
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 impl SqliteCellValue {
-    /// Short single-line representation for table cells.
+    /// Short single-line representation for table cells (scans at most 121 chars).
     pub fn display_compact(&self) -> String {
         match self {
             Self::Null => "NULL".to_owned(),
             Self::Integer(i) => i.to_string(),
             Self::Real(f) => format!("{f}"),
-            Self::Text { value, .. } => {
-                let single = value.replace(['\r', '\n', '\t'], " ");
-                if single.chars().count() > 120 {
-                    let mut s: String = single.chars().take(120).collect();
-                    s.push('…');
-                    s
-                } else {
-                    single
-                }
-            }
+            Self::Text { value, .. } => make_compact_preview(value),
             Self::Blob(len) => format!("<BLOB {len} B>"),
         }
     }
@@ -135,6 +147,27 @@ pub struct SqlitePageResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<SqliteCellValue>>,
     pub total_rows: u64,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+impl SqlitePageResult {
+    /// Returns whether another page exists after this slice.
+    pub fn has_next(&self) -> bool {
+        (self.offset.saturating_add(self.rows.len()) as u64) < self.total_rows
+    }
+}
+
+/// Fast paginated result returned by [`query_sqlite_page_fast`] with precomputed compact
+/// single-line previews and `LIMIT limit + 1` `has_next` detection (never runs `COUNT(*)`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SqlitePageFastResult {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<SqliteCellValue>>,
+    pub compact_rows: Vec<Vec<String>>,
+    pub has_next: bool,
+    pub total_rows: Option<u64>,
     pub offset: usize,
     pub limit: usize,
 }
@@ -213,8 +246,21 @@ fn load_table_columns(conn: &Connection, table: &str) -> Vec<SqliteColumnInfo> {
 }
 
 /// Inspects a SQLite database file in strict read-only mode, returning its user tables, views,
-/// DDL statements, columns, and row counts.
+/// DDL statements, columns, and bounded row counts (tables with `> 10,000` rows report `None`
+/// instead of triggering an eager full-table `COUNT(*)` scan).
 pub fn load_sqlite_schema(path: &Path) -> Result<SqliteSchemaSummary, String> {
+    load_sqlite_schema_inner(path, true)
+}
+
+/// Fast schema loader that skips row counting entirely (`row_count = None` for every object).
+pub fn load_sqlite_schema_fast(path: &Path) -> Result<SqliteSchemaSummary, String> {
+    load_sqlite_schema_inner(path, false)
+}
+
+fn load_sqlite_schema_inner(
+    path: &Path,
+    bounded_counts: bool,
+) -> Result<SqliteSchemaSummary, String> {
     let file_size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let conn = open_readonly(path)?;
 
@@ -246,13 +292,20 @@ pub fn load_sqlite_schema(path: &Path) -> Result<SqliteSchemaSummary, String> {
 
     let mut tables = Vec::with_capacity(entries.len());
     for (name, kind, sql) in entries {
-        // Never eagerly run `SELECT COUNT(*)` on views: a malicious or recursive CTE view
-        // would hang schema loading or exhaust CPU.
-        let row_count = if kind == SqliteObjectKind::Table {
-            let count_sql = format!("SELECT COUNT(*) FROM {}", quote_ident(&name));
+        // Never eagerly run full-table `SELECT COUNT(*)` on views or massive tables: bound table
+        // counting to `SCHEMA_BOUNDED_COUNT_CAP + 1` rows so schema load stays sub-millisecond.
+        let row_count = if bounded_counts && kind == SqliteObjectKind::Table {
+            let cap_plus_one = SCHEMA_BOUNDED_COUNT_CAP + 1;
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM {} LIMIT {cap_plus_one})",
+                quote_ident(&name)
+            );
             conn.query_row(&count_sql, [], |r| r.get::<_, i64>(0))
                 .ok()
-                .map(|c| c.max(0) as u64)
+                .and_then(|c| {
+                    let count = c.max(0) as usize;
+                    (count <= SCHEMA_BOUNDED_COUNT_CAP).then_some(count as u64)
+                })
         } else {
             None
         };
@@ -273,11 +326,53 @@ pub fn load_sqlite_schema(path: &Path) -> Result<SqliteSchemaSummary, String> {
     })
 }
 
-/// Queries one paginated slice of rows from `query.table` in strict read-only mode, supporting
-/// cross-column substring search (`CAST(col AS TEXT) LIKE ... ESCAPE '\'`).
-pub fn query_sqlite_page(path: &Path, query: &SqlitePageQuery) -> Result<SqlitePageResult, String> {
+/// Queries one paginated slice of rows from `query.table` in strict read-only mode using
+/// `LIMIT limit + 1` for `has_next` and precomputing 120-char compact cell previews once on load
+/// (never executes `SELECT COUNT(*)`).
+pub fn query_sqlite_page_fast(
+    path: &Path,
+    query: &SqlitePageQuery,
+) -> Result<SqlitePageFastResult, String> {
     let conn = open_readonly(path)?;
+    let (columns, rows, has_next, _where_sql, _bind_search, limit, offset) =
+        fetch_page_rows_plus_one(&conn, query)?;
+    let compact_rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(SqliteCellValue::display_compact).collect())
+        .collect();
+    let total_rows = if !has_next && (offset == 0 || !rows.is_empty()) {
+        Some((offset.saturating_add(rows.len())) as u64)
+    } else {
+        None
+    };
+    Ok(SqlitePageFastResult {
+        table: query.table.clone(),
+        columns,
+        rows,
+        compact_rows,
+        has_next,
+        total_rows,
+        offset,
+        limit,
+    })
+}
 
+#[allow(clippy::type_complexity)]
+fn fetch_page_rows_plus_one(
+    conn: &Connection,
+    query: &SqlitePageQuery,
+) -> Result<
+    (
+        Vec<String>,
+        Vec<Vec<SqliteCellValue>>,
+        bool,
+        String,
+        Vec<rusqlite::types::Value>,
+        usize,
+        usize,
+    ),
+    String,
+> {
     // Verify `query.table` exists in `sqlite_master` before interpolating the quoted identifier.
     let exists: bool = conn
         .query_row(
@@ -295,7 +390,7 @@ pub fn query_sqlite_page(path: &Path, query: &SqlitePageQuery) -> Result<SqliteP
     }
 
     let quoted_table = quote_ident(&query.table);
-    let col_infos = load_table_columns(&conn, &query.table);
+    let col_infos = load_table_columns(conn, &query.table);
     let col_names: Vec<String> = col_infos.into_iter().map(|c| c.name).collect();
 
     let search = query.search.trim();
@@ -312,28 +407,11 @@ pub fn query_sqlite_page(path: &Path, query: &SqlitePageQuery) -> Result<SqliteP
             (String::new(), Vec::new())
         };
 
-    let count_sql = format!("SELECT COUNT(*) FROM {quoted_table}{where_sql}");
-    let total_rows: u64 = conn
-        .query_row(&count_sql, params_from_iter(bind_search.clone()), |r| {
-            r.get::<_, i64>(0)
-        })
-        .map_err(|e| {
-            if is_sqlite_interrupted(&e) {
-                format!(
-                    "统计行数超时（超过 {} 秒），视图或表可能存在递归查询或数据量过大",
-                    VIEWER_QUERY_TIMEOUT.as_secs()
-                )
-            } else {
-                format!("统计行数失败: {e}")
-            }
-        })?
-        .max(0) as u64;
-
     let limit = query.limit.clamp(1, MAX_SQLITE_PAGE_LIMIT);
     let offset = query.offset;
 
-    let mut page_binds = bind_search;
-    page_binds.push(rusqlite::types::Value::Integer(limit as i64));
+    let mut page_binds = bind_search.clone();
+    page_binds.push(rusqlite::types::Value::Integer((limit + 1) as i64));
     page_binds.push(rusqlite::types::Value::Integer(offset as i64));
 
     let select_sql = format!("SELECT * FROM {quoted_table}{where_sql} LIMIT ? OFFSET ?");
@@ -350,7 +428,7 @@ pub fn query_sqlite_page(path: &Path, query: &SqlitePageQuery) -> Result<SqliteP
     let mut rows_iter = stmt
         .query(params_from_iter(page_binds))
         .map_err(|e| format!("执行查询失败: {e}"))?;
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(limit + 1);
     while let Some(row) = rows_iter.next().map_err(|e| {
         if is_sqlite_interrupted(&e) {
             format!(
@@ -383,6 +461,44 @@ pub fn query_sqlite_page(path: &Path, query: &SqlitePageQuery) -> Result<SqliteP
         rows.push(cells);
     }
 
+    let has_next = rows.len() > limit;
+    if has_next {
+        rows.truncate(limit);
+    }
+    Ok((columns, rows, has_next, where_sql, bind_search, limit, offset))
+}
+
+/// Queries one paginated slice of rows from `query.table` in strict read-only mode, supporting
+/// cross-column substring search (`CAST(col AS TEXT) LIKE ... ESCAPE '\'`).
+///
+/// Uses `LIMIT limit + 1` first so single-page / last-page queries skip `SELECT COUNT(*)`
+/// completely, avoiding redundant full-table double scans.
+pub fn query_sqlite_page(path: &Path, query: &SqlitePageQuery) -> Result<SqlitePageResult, String> {
+    let conn = open_readonly(path)?;
+    let (columns, rows, has_next, where_sql, bind_search, limit, offset) =
+        fetch_page_rows_plus_one(&conn, query)?;
+
+    let total_rows: u64 = if !has_next && (offset == 0 || !rows.is_empty()) {
+        (offset.saturating_add(rows.len())) as u64
+    } else {
+        let quoted_table = quote_ident(&query.table);
+        let count_sql = format!("SELECT COUNT(*) FROM {quoted_table}{where_sql}");
+        conn.query_row(&count_sql, params_from_iter(bind_search), |r| {
+            r.get::<_, i64>(0)
+        })
+        .map_err(|e| {
+            if is_sqlite_interrupted(&e) {
+                format!(
+                    "统计行数超时（超过 {} 秒），视图或表可能存在递归查询或数据量过大",
+                    VIEWER_QUERY_TIMEOUT.as_secs()
+                )
+            } else {
+                format!("统计行数失败: {e}")
+            }
+        })?
+        .max(0) as u64
+    };
+
     Ok(SqlitePageResult {
         table: query.table.clone(),
         columns,
@@ -404,12 +520,20 @@ pub struct SqliteSearchHit {
     pub highlight: Range<usize>,
 }
 
+/// Detailed result from [`search_sqlite_database_detailed`] including truncation/timeout flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SqliteSearchResult {
+    pub hits: Vec<SqliteSearchHit>,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+}
+
 /// Searches all real user tables inside a SQLite database (`data.db`, etc.) in strict read-only
 /// mode with cooperative cancellation and a 2-second deadline.
 ///
-/// Views and `sqlite_*` internal tables are intentionally skipped so recursive CTE views cannot
-/// stall global search. Literal queries push down `CAST(col AS TEXT) LIKE ...` into SQLite C code
-/// before running exact [`CompiledMatcher`] verification & snippet extraction.
+/// Streams past SQL `LIMIT` until `hits.len() >= limit` (or deadline/cancel) so case-sensitive
+/// and whole-word hits after early case-insensitive `LIKE` candidates are never silently dropped.
 pub fn search_sqlite_database(
     path: &Path,
     query: &SearchQuery,
@@ -417,8 +541,26 @@ pub fn search_sqlite_database(
     limit: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<SqliteSearchHit>, String> {
-    if limit == 0 || query.pattern.is_empty() || !path.is_file() || cancel.load(Ordering::Relaxed) {
-        return Ok(Vec::new());
+    Ok(search_sqlite_database_detailed(path, query, matcher, limit, cancel)?.hits)
+}
+
+/// Detailed version of [`search_sqlite_database`] that also reports whether results were
+/// truncated due to `limit` or the 2-second scan deadline.
+pub fn search_sqlite_database_detailed(
+    path: &Path,
+    query: &SearchQuery,
+    matcher: &CompiledMatcher,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Result<SqliteSearchResult, String> {
+    if limit == 0 || query.pattern.is_empty() || !path.is_file() {
+        return Ok(SqliteSearchResult::default());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(SqliteSearchResult {
+            cancelled: true,
+            ..SqliteSearchResult::default()
+        });
     }
     let conn = Connection::open_with_flags(
         path,
@@ -431,8 +573,8 @@ pub fn search_sqlite_database(
 
     let deadline = Instant::now() + Duration::from_secs(2);
     let cancel_ptr = cancel as *const AtomicBool as usize;
-    // SAFETY: `progress_handler` is cleared before `search_sqlite_database` returns, so `cancel`
-    // outlives every callback invocation.
+    // SAFETY: `progress_handler` is cleared before `search_sqlite_database_detailed` returns, so
+    // `cancel` outlives every callback invocation.
     conn.progress_handler(
         512,
         Some(move || {
@@ -464,11 +606,23 @@ pub fn search_sqlite_database(
     };
 
     let mut hits = Vec::with_capacity(limit.min(32));
+    let mut truncated = false;
+    let mut timed_out = false;
+    let mut cancelled = false;
     let literal_like = (!query.is_regex && !query.pattern.contains('\0'))
         .then(|| format!("%{}%", escape_like(&query.pattern)));
 
     for table in tables {
-        if cancel.load(Ordering::Relaxed) || hits.len() >= limit {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            truncated = true;
+            break;
+        }
+        if truncated {
             break;
         }
         let col_infos = load_table_columns(&conn, &table);
@@ -482,9 +636,10 @@ pub fn search_sqlite_database(
             .map(|c| quote_ident(c))
             .collect::<Vec<_>>()
             .join(", ");
-        let remaining = limit.saturating_sub(hits.len());
-        let row_cap = (remaining.saturating_mul(3)).clamp(remaining, 300);
 
+        // Stream without an artificial SQL `LIMIT` so exact `CompiledMatcher` filtering
+        // (`case_sensitive`, `whole_word`, regex) never misses hits beyond row 300/2000;
+        // bounded instead by `limit + 1` verified hits and the 2-second progress_handler deadline.
         let (sql, binds): (String, Vec<rusqlite::types::Value>) = if let Some(ref pat) = literal_like
         {
             let exprs: Vec<String> = col_names
@@ -494,16 +649,13 @@ pub fn search_sqlite_database(
             let binds = vec![rusqlite::types::Value::Text(pat.clone()); col_names.len()];
             (
                 format!(
-                    "SELECT {col_list} FROM {quoted_table} WHERE {} LIMIT {row_cap}",
+                    "SELECT {col_list} FROM {quoted_table} WHERE {}",
                     exprs.join(" OR ")
                 ),
                 binds,
             )
         } else {
-            (
-                format!("SELECT {col_list} FROM {quoted_table} LIMIT 2000"),
-                Vec::new(),
-            )
+            (format!("SELECT {col_list} FROM {quoted_table}"), Vec::new())
         };
 
         let Ok(mut stmt) = conn.prepare(&sql) else {
@@ -513,11 +665,31 @@ pub fn search_sqlite_database(
             continue;
         };
         let mut row_idx = 0i64;
-        while let Ok(Some(row)) = rows.next() {
-            row_idx += 1;
-            if cancel.load(Ordering::Relaxed) || hits.len() >= limit {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
                 break;
             }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                truncated = true;
+                break;
+            }
+            let row = match rows.next() {
+                Ok(Some(r)) => r,
+                Ok(None) => break,
+                Err(e) if is_sqlite_interrupted(&e) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                    } else {
+                        timed_out = true;
+                        truncated = true;
+                    }
+                    break;
+                }
+                Err(_) => break,
+            };
+            row_idx += 1;
             for (ci, col_name) in col_names.iter().enumerate() {
                 let text_cow = match row.get_ref(ci) {
                     Ok(ValueRef::Text(b)) => String::from_utf8_lossy(b),
@@ -526,6 +698,10 @@ pub fn search_sqlite_database(
                     _ => continue,
                 };
                 if let Some((_, preview, highlight)) = extract_first_snippet(&text_cow, matcher) {
+                    if hits.len() >= limit {
+                        truncated = true;
+                        break;
+                    }
                     hits.push(SqliteSearchHit {
                         db_path: path.to_path_buf(),
                         table: table.clone(),
@@ -537,10 +713,18 @@ pub fn search_sqlite_database(
                     break;
                 }
             }
+            if truncated {
+                break;
+            }
         }
     }
 
-    Ok(hits)
+    Ok(SqliteSearchResult {
+        hits,
+        truncated,
+        timed_out,
+        cancelled,
+    })
 }
 
 #[cfg(test)]
@@ -670,5 +854,76 @@ mod tests {
             err.contains("超时"),
             "expected timeout error message, got: {err}"
         );
+    }
+
+    #[test]
+    fn compact_preview_fast_paging_and_case_sensitive_streaming_search() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("streaming.db");
+        {
+            let conn = Connection::open(&db_path).expect("open db");
+            conn.execute_batch("CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT);")
+                .expect("create table");
+            let tx = conn.unchecked_transaction().expect("tx");
+            {
+                let mut stmt = tx
+                    .prepare("INSERT INTO logs (msg) VALUES (?1)")
+                    .expect("prep");
+                // Insert 350 lowercase/partial rows (> old LIMIT 300) before the exact match!
+                for i in 0..350 {
+                    stmt.execute([format!("alpha_token_lower_{i}")])
+                        .expect("insert lower");
+                }
+                stmt.execute(["exact match Token here"]).expect("insert exact 1");
+                stmt.execute(["another exact Token here"]).expect("insert exact 2");
+            }
+            tx.commit().expect("commit");
+        }
+
+        // 1) Compact preview handles huge 256 KiB strings by scanning <= 121 chars
+        let huge = format!("line1\nline2\t{}", "x".repeat(256 * 1024));
+        let compact = make_compact_preview(&huge);
+        assert_eq!(compact.chars().count(), COMPACT_PREVIEW_MAX_CHARS + 1);
+        assert!(compact.starts_with("line1 line2 "));
+        assert!(compact.ends_with('…'));
+
+        // 2) Fast paging uses LIMIT limit+1 for has_next without COUNT(*) and precomputes compact
+        let fast = query_sqlite_page_fast(
+            &db_path,
+            &SqlitePageQuery {
+                table: "logs".to_owned(),
+                search: String::new(),
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .expect("fast page");
+        assert!(fast.has_next);
+        assert_eq!(fast.total_rows, None);
+        assert_eq!(fast.rows.len(), 10);
+        assert_eq!(fast.compact_rows.len(), 10);
+
+        let fast_schema = load_sqlite_schema_fast(&db_path).expect("fast schema");
+        assert_eq!(fast_schema.tables[0].row_count, None);
+
+        // 3) Case-sensitive + whole-word search streams past row 350 and reports truncation
+        let q = SearchQuery {
+            pattern: "Token".to_owned(),
+            case_sensitive: true,
+            whole_word: true,
+            ..Default::default()
+        };
+        let matcher = CompiledMatcher::compile(&q).expect("compile");
+        let cancel = AtomicBool::new(false);
+        let res = search_sqlite_database_detailed(&db_path, &q, &matcher, 1, &cancel)
+            .expect("search detailed");
+        assert_eq!(res.hits.len(), 1, "must find exact match past row 350");
+        assert!(res.hits[0].preview.contains("exact match Token here"));
+        assert!(
+            res.truncated,
+            "second matching row exists so truncated must be true"
+        );
+        assert!(!res.timed_out);
+        assert!(!res.cancelled);
     }
 }

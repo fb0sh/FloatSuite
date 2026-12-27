@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -42,6 +42,13 @@ const MAX_SQL_IDENT_LEN: usize = 64;
 
 const BUSY_TIMEOUT_SECS: u64 = 5;
 const STATEMENT_CACHE_CAPACITY: usize = 64;
+
+const READ_PRAGMAS_SQL: &str = r#"
+PRAGMA query_only = ON;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16384;
+PRAGMA mmap_size = 268435456;
+"#;
 
 const INIT_PLUGIN_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -301,9 +308,12 @@ struct PluginDataInner {
     record_counts: HashMap<String, usize>,
 }
 
-/// Thread-safe SQLite WAL store holding `plugin_kv` and `plugin_records`.
+/// Thread-safe SQLite WAL store holding `plugin_kv` and `plugin_records`, with a dedicated
+/// read-only WAL connection for file-backed stores so slow plugin SQL reads never starve
+/// concurrent proxy hook writes on the write `Mutex`.
 pub struct PluginDataStore {
     inner: Mutex<PluginDataInner>,
+    read_conn: Option<Mutex<Connection>>,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -401,11 +411,21 @@ impl PluginDataStore {
         let _ = conn.execute_batch(
             "DROP TABLE IF EXISTS ai_messages; DROP TABLE IF EXISTS ai_sessions;",
         );
+
+        let read_conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        read_conn.busy_timeout(Duration::from_secs(BUSY_TIMEOUT_SECS))?;
+        read_conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+        read_conn.execute_batch(READ_PRAGMAS_SQL)?;
+
         Ok(Self {
             inner: Mutex::new(PluginDataInner {
                 conn,
                 record_counts: HashMap::new(),
             }),
+            read_conn: Some(Mutex::new(read_conn)),
         })
     }
 
@@ -421,7 +441,23 @@ impl PluginDataStore {
                 conn,
                 record_counts: HashMap::new(),
             }),
+            read_conn: None,
         })
+    }
+
+    fn with_read_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, PluginDataError>,
+    ) -> Result<T, PluginDataError> {
+        if let Some(ref read_mutex) = self.read_conn {
+            let conn = read_mutex
+                .lock()
+                .map_err(|_| PluginDataError::LockPoisoned)?;
+            f(&conn)
+        } else {
+            let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
+            f(&inner.conn)
+        }
     }
 
     /// Loads every persisted KV entry grouped by `plugin_id` (`plugin_id -> key -> (value, size)`).
@@ -429,23 +465,24 @@ impl PluginDataStore {
     pub fn load_all_kv(
         &self,
     ) -> Result<HashMap<String, HashMap<String, (serde_json::Value, usize)>>, PluginDataError> {
-        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let mut stmt = inner
-            .conn
-            .prepare_cached("SELECT plugin_id, key, value_json, size_bytes FROM plugin_kv")?;
-        let mut rows = stmt.query([])?;
-        let mut out: HashMap<String, HashMap<String, (serde_json::Value, usize)>> = HashMap::new();
-        while let Some(row) = rows.next()? {
-            let pid: String = row.get(0)?;
-            let key: String = row.get(1)?;
-            let raw_json: String = row.get(2)?;
-            let size: i64 = row.get(3)?;
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_json) {
-                let bytes = usize::try_from(size).unwrap_or(raw_json.len());
-                out.entry(pid).or_default().insert(key, (val, bytes));
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT plugin_id, key, value_json, size_bytes FROM plugin_kv")?;
+            let mut rows = stmt.query([])?;
+            let mut out: HashMap<String, HashMap<String, (serde_json::Value, usize)>> =
+                HashMap::new();
+            while let Some(row) = rows.next()? {
+                let pid: String = row.get(0)?;
+                let key: String = row.get(1)?;
+                let raw_json: String = row.get(2)?;
+                let size: i64 = row.get(3)?;
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_json) {
+                    let bytes = usize::try_from(size).unwrap_or(raw_json.len());
+                    out.entry(pid).or_default().insert(key, (val, bytes));
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Upserts one serialized KV entry for `plugin_id`.
@@ -636,14 +673,15 @@ impl PluginDataStore {
              ORDER BY id {order_sql}
              LIMIT ? OFFSET ?"
         );
-        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let mut stmt = inner.conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bind), parse_record_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bind), parse_record_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     /// Counts records owned by `plugin_id` matching `filter`.
@@ -654,10 +692,11 @@ impl PluginDataStore {
     ) -> Result<u64, PluginDataError> {
         let (where_sql, bind) = build_record_where(plugin_id, filter);
         let sql = format!("SELECT COUNT(*) FROM plugin_records WHERE {where_sql}");
-        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let mut stmt = inner.conn.prepare_cached(&sql)?;
-        let count: i64 = stmt.query_row(params_from_iter(bind), |r| r.get(0))?;
-        Ok(count.max(0) as u64)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let count: i64 = stmt.query_row(params_from_iter(bind), |r| r.get(0))?;
+            Ok(count.max(0) as u64)
+        })
     }
 
     /// Loads one record by `id` if it belongs to `plugin_id`.
@@ -666,15 +705,16 @@ impl PluginDataStore {
         plugin_id: &str,
         id: i64,
     ) -> Result<Option<PluginRecord>, PluginDataError> {
-        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let mut stmt = inner.conn.prepare_cached(
-            "SELECT id, created_at, kind, host, path, title, summary, tags, data_json
-             FROM plugin_records WHERE plugin_id = ?1 AND id = ?2",
-        )?;
-        let row = stmt
-            .query_row(params![plugin_id, id], parse_record_row)
-            .optional()?;
-        Ok(row)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, created_at, kind, host, path, title, summary, tags, data_json
+                 FROM plugin_records WHERE plugin_id = ?1 AND id = ?2",
+            )?;
+            let row = stmt
+                .query_row(params![plugin_id, id], parse_record_row)
+                .optional()?;
+            Ok(row)
+        })
     }
 
     /// Deletes one record by `id` if it belongs to `plugin_id`.
@@ -944,28 +984,29 @@ impl PluginDataStore {
         &self,
         plugin_id: &str,
     ) -> Result<Vec<PluginTableInfo>, PluginDataError> {
-        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let mut stmt = inner.conn.prepare_cached(
-            "SELECT table_name, plugin_id, created_at
-             FROM plugin_tables
-             ORDER BY table_name COLLATE NOCASE ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let name: String = row.get(0)?;
-            let owner: String = row.get(1)?;
-            let created_at: i64 = row.get(2)?;
-            Ok(PluginTableInfo {
-                own: owner == plugin_id,
-                name,
-                plugin_id: owner,
-                created_at,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT table_name, plugin_id, created_at
+                 FROM plugin_tables
+                 ORDER BY table_name COLLATE NOCASE ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let name: String = row.get(0)?;
+                let owner: String = row.get(1)?;
+                let created_at: i64 = row.get(2)?;
+                Ok(PluginTableInfo {
+                    own: owner == plugin_id,
+                    name,
+                    plugin_id: owner,
+                    created_at,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     /// Executes a single guarded write or DDL statement on custom `plugin_*` tables owned by
@@ -1076,79 +1117,79 @@ impl PluginDataStore {
         }
         validate_sql_params(params)?;
 
-        let inner = self.inner.lock().map_err(|_| PluginDataError::LockPoisoned)?;
-        let conn = &inner.conn;
-        let guard = SqlHookGuard::install_read_only(conn, PLUGIN_SQL_TIMEOUT);
-        let res = (|| -> Result<Vec<PluginSqlRow>, PluginDataError> {
-            let mut stmt = conn.prepare(sql)?;
-            if !stmt.readonly() {
-                return Err(PluginDataError::Denied(
-                    "fs.db.query only permits read-only SELECT statements".to_owned(),
-                ));
-            }
-            let col_names: Vec<String> = stmt
-                .column_names()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            let mut rows = query_with_params(&mut stmt, params)?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                if out.len() >= MAX_PLUGIN_SQL_QUERY_ROWS {
-                    return Err(PluginDataError::Limit(format!(
-                        "query exceeded maximum of {MAX_PLUGIN_SQL_QUERY_ROWS} rows; add a LIMIT clause"
-                    )));
+        self.with_read_conn(|conn| {
+            let guard = SqlHookGuard::install_read_only(conn, PLUGIN_SQL_TIMEOUT);
+            let res = (|| -> Result<Vec<PluginSqlRow>, PluginDataError> {
+                let mut stmt = conn.prepare(sql)?;
+                if !stmt.readonly() {
+                    return Err(PluginDataError::Denied(
+                        "fs.db.query only permits read-only SELECT statements".to_owned(),
+                    ));
                 }
-                let mut record = Vec::with_capacity(col_names.len());
-                for (i, col) in col_names.iter().enumerate() {
-                    let raw = row.get_ref(i)?;
-                    let val = match raw {
-                        rusqlite::types::ValueRef::Null => PluginSqlValue::Null,
-                        rusqlite::types::ValueRef::Integer(n) => PluginSqlValue::Integer(n),
-                        rusqlite::types::ValueRef::Real(f) => PluginSqlValue::Real(f),
-                        rusqlite::types::ValueRef::Text(bytes) => {
-                            if bytes.len() > MAX_PLUGIN_SQL_VALUE_BYTES {
-                                return Err(PluginDataError::Limit(format!(
-                                    "column '{col}' exceeded {} KiB limit",
-                                    MAX_PLUGIN_SQL_VALUE_BYTES / 1024
-                                )));
+                let col_names: Vec<String> = stmt
+                    .column_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                let mut rows = query_with_params(&mut stmt, params)?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    if out.len() >= MAX_PLUGIN_SQL_QUERY_ROWS {
+                        return Err(PluginDataError::Limit(format!(
+                            "query exceeded maximum of {MAX_PLUGIN_SQL_QUERY_ROWS} rows; add a LIMIT clause"
+                        )));
+                    }
+                    let mut record = Vec::with_capacity(col_names.len());
+                    for (i, col) in col_names.iter().enumerate() {
+                        let raw = row.get_ref(i)?;
+                        let val = match raw {
+                            rusqlite::types::ValueRef::Null => PluginSqlValue::Null,
+                            rusqlite::types::ValueRef::Integer(n) => PluginSqlValue::Integer(n),
+                            rusqlite::types::ValueRef::Real(f) => PluginSqlValue::Real(f),
+                            rusqlite::types::ValueRef::Text(bytes) => {
+                                if bytes.len() > MAX_PLUGIN_SQL_VALUE_BYTES {
+                                    return Err(PluginDataError::Limit(format!(
+                                        "column '{col}' exceeded {} KiB limit",
+                                        MAX_PLUGIN_SQL_VALUE_BYTES / 1024
+                                    )));
+                                }
+                                PluginSqlValue::Text(String::from_utf8_lossy(bytes).into_owned())
                             }
-                            PluginSqlValue::Text(String::from_utf8_lossy(bytes).into_owned())
-                        }
-                        rusqlite::types::ValueRef::Blob(bytes) => {
-                            if bytes.len() > MAX_PLUGIN_SQL_VALUE_BYTES {
-                                return Err(PluginDataError::Limit(format!(
-                                    "column '{col}' exceeded {} KiB limit",
-                                    MAX_PLUGIN_SQL_VALUE_BYTES / 1024
-                                )));
+                            rusqlite::types::ValueRef::Blob(bytes) => {
+                                if bytes.len() > MAX_PLUGIN_SQL_VALUE_BYTES {
+                                    return Err(PluginDataError::Limit(format!(
+                                        "column '{col}' exceeded {} KiB limit",
+                                        MAX_PLUGIN_SQL_VALUE_BYTES / 1024
+                                    )));
+                                }
+                                PluginSqlValue::Blob(bytes.to_vec())
                             }
-                            PluginSqlValue::Blob(bytes.to_vec())
-                        }
-                    };
-                    record.push((col.clone(), val));
+                        };
+                        record.push((col.clone(), val));
+                    }
+                    out.push(record);
                 }
-                out.push(record);
-            }
-            Ok(out)
-        })();
-        let deny = guard.take_deny_reason();
-        drop(guard);
-        match res {
-            Ok(rows) => Ok(rows),
-            Err(PluginDataError::Sqlite(err)) => {
-                if let Some(msg) = deny {
-                    Err(PluginDataError::Denied(msg))
-                } else if is_sqlite_interrupt(&err) {
-                    Err(PluginDataError::Limit(format!(
-                        "SQL query timed out after {} ms",
-                        PLUGIN_SQL_TIMEOUT.as_millis()
-                    )))
-                } else {
-                    Err(PluginDataError::Sqlite(err))
+                Ok(out)
+            })();
+            let deny = guard.take_deny_reason();
+            drop(guard);
+            match res {
+                Ok(rows) => Ok(rows),
+                Err(PluginDataError::Sqlite(err)) => {
+                    if let Some(msg) = deny {
+                        Err(PluginDataError::Denied(msg))
+                    } else if is_sqlite_interrupt(&err) {
+                        Err(PluginDataError::Limit(format!(
+                            "SQL query timed out after {} ms",
+                            PLUGIN_SQL_TIMEOUT.as_millis()
+                        )))
+                    } else {
+                        Err(PluginDataError::Sqlite(err))
+                    }
                 }
+                Err(other) => Err(other),
             }
-            Err(other) => Err(other),
-        }
+        })
     }
 }
 
@@ -2486,6 +2527,68 @@ mod tests {
             store
                 .drop_plugin_table("evil", "plugin_evil_own2")
                 .expect("drop own autoincrement table")
+        );
+    }
+
+    #[test]
+    fn slow_plugin_sql_read_does_not_block_concurrent_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("concurrent.db");
+        let store = Arc::new(PluginDataStore::open(&db_path).expect("open store"));
+        store
+            .register_plugin_table("p1", "items", "id INTEGER PRIMARY KEY, val TEXT", &[])
+            .expect("register table");
+
+        // Start a heavy read-only recursive CTE query on a background thread.
+        let started = Arc::new(AtomicBool::new(false));
+        let store_reader = Arc::clone(&store);
+        let started_reader = Arc::clone(&started);
+        let reader_handle = std::thread::spawn(move || {
+            started_reader.store(true, Ordering::Release);
+            let _ = store_reader.query_plugin_sql(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 3000000) \
+                 SELECT COUNT(*) FROM cnt",
+                &PluginSqlParams::None,
+            );
+        });
+
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+
+        // Concurrent write on the write Mutex must finish fast without waiting for the reader.
+        let t0 = Instant::now();
+        store
+            .set_kv("p1", "live", "\"ok\"", 4)
+            .expect("concurrent set_kv");
+        let rec_id = store
+            .append_record(
+                "p1",
+                NewPluginRecord {
+                    kind: "hit".to_owned(),
+                    host: "example.com".to_owned(),
+                    path: "/".to_owned(),
+                    title: "Concurrent write".to_owned(),
+                    summary: "must not block".to_owned(),
+                    tags: vec![],
+                    data: serde_json::json!({}),
+                },
+            )
+            .expect("concurrent append_record");
+        let write_elapsed = t0.elapsed();
+        assert!(rec_id > 0);
+        assert!(
+            write_elapsed < Duration::from_millis(500),
+            "write was starved by concurrent read: {write_elapsed:?}"
+        );
+
+        reader_handle.join().expect("join reader");
+        assert_eq!(
+            store
+                .count_records("p1", &PluginRecordFilter::default())
+                .expect("count"),
+            1
         );
     }
 }

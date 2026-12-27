@@ -71,6 +71,20 @@ async fn connect_direct(
     connect_direct_with_overrides(target_host, target_port, Some(rules)).await
 }
 
+fn validate_connect_target_host(host: &str) -> io::Result<()> {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '[' || c == ']')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid HTTP CONNECT target host: {host:?}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Establishes a tunneled TCP connection through an HTTP proxy using `CONNECT` with optional
 /// Basic authentication, reading the proxy response header byte-by-byte so tunneled protocol
 /// bytes are never over-read or lost.
@@ -83,6 +97,7 @@ pub async fn connect_via_http_proxy_direct(
     password: &str,
 ) -> io::Result<TcpStream> {
     let clean_target = strip_ipv6_brackets(target_host);
+    validate_connect_target_host(clean_target)?;
     let clean_proxy = strip_ipv6_brackets(proxy_host.trim());
     let mut tcp = TcpStream::connect((clean_proxy, proxy_port))
         .await
@@ -384,5 +399,27 @@ mod tests {
             .expect("connect via bracketed IPv6 host override");
         drop(stream);
         accept_task.await.expect("accept task");
+    }
+
+    #[tokio::test]
+    async fn http_proxy_connect_rejects_crlf_control_and_whitespace_in_target_host() {
+        for bad_host in [
+            "example.com\r\nX-Injected: 1",
+            "example.com\nHost: evil.com",
+            "example.com HTTP/1.1",
+            "example.com\tbad",
+            "example.com\x00null",
+            "",
+            "bad[host]",
+        ] {
+            let err = connect_via_http_proxy_direct(bad_host, 443, "127.0.0.1", 1, "", "")
+                .await
+                .expect_err(&format!("must reject target_host {bad_host:?}"));
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "expected InvalidInput for {bad_host:?}, got {err:?}"
+            );
+        }
     }
 }

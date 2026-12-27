@@ -15,6 +15,8 @@ use crate::http_wire::{MAX_CAPTURE_BODY_BYTES, decompress_body_prefix, split_hea
 
 /// Maximum decompressed payload size indexed for full-text substring search (2 MiB).
 pub const MAX_SEARCH_DECOMPRESS_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum cumulative payload bytes scanned during non-FTS `search_global` fallback (32 MiB).
+const MAX_FALLBACK_PAYLOAD_SCAN_BYTES: usize = 32 * 1024 * 1024;
 
 const BUSY_TIMEOUT_SECS: u64 = 5;
 const STATEMENT_CACHE_CAPACITY: usize = 64;
@@ -199,14 +201,17 @@ pub struct HistoryDetail {
     pub response_content_encoding: Option<String>,
 }
 
-/// Filter criteria for [`HistoryStore::query_summaries`].
+/// Filter criteria for [`HistoryStore::query_summaries`] and [`HistoryStore::count_filtered`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistoryFilter {
     pub search: String,
     pub search_payload: bool,
     pub method: Option<String>,
+    pub host: Option<String>,
     pub status_class: Option<u16>,
     pub hide_static: bool,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
 }
 
 /// Which part of a captured HTTP exchange matched a global search query.
@@ -358,9 +363,9 @@ impl HistoryStore {
         Ok(summaries)
     }
 
-    /// Queries lightweight summary rows matching `filter`, aborting early with
-    /// [`StorageError::Cancelled`] when `cancel` is set to `true` (including mid-scan inside
-    /// SQLite via `progress_handler`).
+    /// Queries lightweight summary rows matching `filter` (honoring optional `host`, `limit`,
+    /// and `offset`), aborting early with [`StorageError::Cancelled`] when `cancel` is set to
+    /// `true` (including mid-scan inside SQLite via `progress_handler`).
     pub fn query_summaries(
         &self,
         filter: &HistoryFilter,
@@ -368,89 +373,26 @@ impl HistoryStore {
     ) -> Result<Vec<HistorySummary>, StorageError> {
         check_cancelled(cancel)?;
 
-        let mut clauses: Vec<String> = Vec::new();
-        let mut values: Vec<Value> = Vec::new();
-        let mut push_param = |value: Value| -> usize {
-            values.push(value);
-            values.len()
-        };
-
-        let search = filter.search.trim();
-        if !search.is_empty() {
-            let can_match_status = search.bytes().all(|b| b.is_ascii_digit());
-            if search.chars().count() >= 3 && !search.contains('\0') {
-                // Fast FTS5 trigram index lookup (O(matches) instead of full-table payload scan).
-                let fts_query =
-                    build_fts5_trigram_query(search, filter.search_payload, can_match_status);
-                let idx = push_param(Value::Text(fts_query));
-                clauses.push(format!(
-                    "id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?{idx})"
-                ));
-            } else {
-                // Sub-3-character search: fall back to LIKE (trigram requires >= 3 characters).
-                let pattern = escape_like_pattern(&search.to_lowercase());
-                let idx = push_param(Value::Text(pattern));
-                let status_clause = if can_match_status {
-                    format!(" OR CAST(status_code AS TEXT) LIKE ?{idx} ESCAPE '\\'")
-                } else {
-                    String::new()
-                };
-                if filter.search_payload {
-                    clauses.push(format!(
-                        "(host LIKE ?{idx} ESCAPE '\\' \
-                          OR path LIKE ?{idx} ESCAPE '\\' \
-                          OR query LIKE ?{idx} ESCAPE '\\' \
-                          OR method LIKE ?{idx} ESCAPE '\\' \
-                          OR tags LIKE ?{idx} ESCAPE '\\' \
-                          OR note LIKE ?{idx} ESCAPE '\\'\
-                          {status_clause} \
-                          OR EXISTS (SELECT 1 FROM history_payloads p \
-                                     WHERE p.history_id = history.id \
-                                       AND (p.request_search_text LIKE ?{idx} ESCAPE '\\' \
-                                            OR p.response_search_text LIKE ?{idx} ESCAPE '\\')))"
-                    ));
-                } else {
-                    clauses.push(format!(
-                        "(host LIKE ?{idx} ESCAPE '\\' \
-                          OR path LIKE ?{idx} ESCAPE '\\' \
-                          OR query LIKE ?{idx} ESCAPE '\\' \
-                          OR method LIKE ?{idx} ESCAPE '\\' \
-                          OR tags LIKE ?{idx} ESCAPE '\\' \
-                          OR note LIKE ?{idx} ESCAPE '\\'\
-                          {status_clause})"
-                    ));
-                }
+        let (where_sql, mut values) = build_history_where(filter);
+        let mut sql = format!("SELECT {SUMMARY_COLUMNS} FROM history{where_sql} ORDER BY id DESC");
+        if let Some(limit) = filter.limit {
+            values.push(Value::Integer(limit.min(i64::MAX as usize) as i64));
+            let lim_idx = values.len();
+            sql.push_str(&format!(" LIMIT ?{lim_idx}"));
+            if let Some(offset) = filter.offset
+                && offset > 0
+            {
+                values.push(Value::Integer(offset.min(i64::MAX as usize) as i64));
+                let off_idx = values.len();
+                sql.push_str(&format!(" OFFSET ?{off_idx}"));
             }
-        }
-
-        if filter.hide_static {
-            clauses.push("is_static = 0".to_owned());
-        }
-
-        if let Some(method) = filter
-            .method
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
+        } else if let Some(offset) = filter.offset
+            && offset > 0
         {
-            let idx = push_param(Value::Text(method.to_ascii_uppercase()));
-            clauses.push(format!("method = ?{idx} COLLATE NOCASE"));
+            values.push(Value::Integer(offset.min(i64::MAX as usize) as i64));
+            let off_idx = values.len();
+            sql.push_str(&format!(" LIMIT -1 OFFSET ?{off_idx}"));
         }
-
-        if let Some(class) = filter.status_class {
-            let lo = i64::from(class) * 100;
-            let hi = lo + 99;
-            let lo_idx = push_param(Value::Integer(lo));
-            let hi_idx = push_param(Value::Integer(hi));
-            clauses.push(format!("status_code BETWEEN ?{lo_idx} AND ?{hi_idx}"));
-        }
-
-        let mut sql = format!("SELECT {SUMMARY_COLUMNS} FROM history");
-        if !clauses.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&clauses.join(" AND "));
-        }
-        sql.push_str(" ORDER BY id DESC");
 
         let conn = self
             .read_conn
@@ -472,6 +414,46 @@ impl HistoryStore {
 
         check_cancelled(cancel)?;
         Ok(summaries)
+    }
+
+    /// Queries a bounded page of summary rows matching `filter` using SQL `LIMIT`/`OFFSET`.
+    pub fn query_summaries_page(
+        &self,
+        filter: &HistoryFilter,
+        limit: usize,
+        offset: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<HistorySummary>, StorageError> {
+        let mut paged = filter.clone();
+        paged.limit = Some(limit);
+        paged.offset = Some(offset);
+        self.query_summaries(&paged, cancel)
+    }
+
+    /// Counts history rows matching `filter` directly in SQL (ignoring `limit`/`offset`).
+    pub fn count_filtered(
+        &self,
+        filter: &HistoryFilter,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize, StorageError> {
+        check_cancelled(cancel)?;
+
+        let (where_sql, values) = build_history_where(filter);
+        let sql = format!("SELECT COUNT(*) FROM history{where_sql}");
+
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        check_cancelled(cancel)?;
+        let _progress_guard = QueryProgressGuard::install(&conn, cancel);
+
+        let mut stmt = conn.prepare_cached(&sql).map_err(map_query_sqlite_err)?;
+        let n: i64 = stmt
+            .query_row(params_from_iter(values), |row| row.get(0))
+            .map_err(map_query_sqlite_err)?;
+        check_cancelled(cancel)?;
+        Ok(usize::try_from(n).unwrap_or(0))
     }
 
     /// Lazily fetches the full raw request and response payloads for `id`.
@@ -619,20 +601,26 @@ impl HistoryStore {
                 }
             }
         } else {
-            // Regex or sub-3-char search: stream newest-first with cooperative SQLite cancellation.
-            let mut stmt = conn
+            // Regex or sub-3-char search: scan metadata columns first and only fetch payloads
+            // by primary key when metadata does not match, capping total scanned payload bytes.
+            let mut meta_stmt = conn
                 .prepare_cached(
-                    "SELECT h.id, h.method, h.host, h.path, h.query, h.status_code, \
-                            h.tags, h.note, \
-                            COALESCE(p.request_search_text, ''), \
-                            COALESCE(p.response_search_text, '') \
-                     FROM history h \
-                     LEFT JOIN history_payloads p ON p.history_id = h.id \
-                     ORDER BY h.id DESC \
+                    "SELECT id, method, host, path, query, status_code, tags, note \
+                     FROM history \
+                     ORDER BY id DESC \
                      LIMIT 5000",
                 )
                 .map_err(map_query_sqlite_err)?;
-            let mut rows = stmt.query([]).map_err(map_query_sqlite_err)?;
+            let mut payload_stmt = conn
+                .prepare_cached(
+                    "SELECT COALESCE(request_search_text, ''), \
+                            COALESCE(response_search_text, '') \
+                     FROM history_payloads \
+                     WHERE history_id = ?1",
+                )
+                .map_err(map_query_sqlite_err)?;
+            let mut rows = meta_stmt.query([]).map_err(map_query_sqlite_err)?;
+            let mut scanned_payload_bytes = 0usize;
             while let Some(row) = rows.next().map_err(map_query_sqlite_err)? {
                 check_cancelled(Some(cancel))?;
                 let id: i64 = row.get(0)?;
@@ -643,21 +631,63 @@ impl HistoryStore {
                 let status_code = u16::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
                 let tags: String = row.get(6)?;
                 let note: String = row.get(7)?;
-                let req_text: String = row.get(8)?;
-                let resp_text: String = row.get(9)?;
-                if let Some(hit) = build_hit(
-                    id,
-                    method,
-                    host,
-                    path,
-                    qstr,
-                    status_code,
-                    tags,
-                    note,
-                    req_text,
-                    resp_text,
-                ) {
-                    hits.push(hit);
+
+                let meta_line = if qstr.is_empty() {
+                    format!("{method} {host}{path} {status_code} {tags} {note}")
+                } else {
+                    format!("{method} {host}{path}?{qstr} {status_code} {tags} {note}")
+                };
+                if let Some((_, preview, highlight)) =
+                    crate::search::extract_first_snippet(&meta_line, matcher)
+                {
+                    hits.push(HistorySearchHit {
+                        id,
+                        method,
+                        host,
+                        path,
+                        query: qstr,
+                        status_code,
+                        section: HistorySearchSection::Meta,
+                        preview,
+                        highlight,
+                    });
+                    if hits.len() >= limit {
+                        break;
+                    }
+                    continue;
+                }
+
+                if scanned_payload_bytes >= MAX_FALLBACK_PAYLOAD_SCAN_BYTES {
+                    continue;
+                }
+                let payload_opt: Option<(String, String)> = payload_stmt
+                    .query_row(params![id], |p_row| Ok((p_row.get(0)?, p_row.get(1)?)))
+                    .optional()
+                    .map_err(map_query_sqlite_err)?;
+                let Some((req_text, resp_text)) = payload_opt else {
+                    continue;
+                };
+                scanned_payload_bytes = scanned_payload_bytes
+                    .saturating_add(req_text.len())
+                    .saturating_add(resp_text.len());
+                let matched = crate::search::extract_first_snippet(&req_text, matcher)
+                    .map(|(_, p, hl)| (HistorySearchSection::Request, p, hl))
+                    .or_else(|| {
+                        crate::search::extract_first_snippet(&resp_text, matcher)
+                            .map(|(_, p, hl)| (HistorySearchSection::Response, p, hl))
+                    });
+                if let Some((section, preview, highlight)) = matched {
+                    hits.push(HistorySearchHit {
+                        id,
+                        method,
+                        host,
+                        path,
+                        query: qstr,
+                        status_code,
+                        section,
+                        preview,
+                        highlight,
+                    });
                     if hits.len() >= limit {
                         break;
                     }
@@ -793,6 +823,103 @@ fn map_query_sqlite_err(err: rusqlite::Error) -> StorageError {
     } else {
         StorageError::Sqlite(err)
     }
+}
+
+fn build_history_where(filter: &HistoryFilter) -> (String, Vec<Value>) {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut values: Vec<Value> = Vec::new();
+    let mut push_param = |value: Value| -> usize {
+        values.push(value);
+        values.len()
+    };
+
+    let search = filter.search.trim();
+    if !search.is_empty() {
+        let can_match_status = search.bytes().all(|b| b.is_ascii_digit());
+        if search.chars().count() >= 3 && !search.contains('\0') {
+            // Fast FTS5 trigram index lookup (O(matches) instead of full-table payload scan).
+            let fts_query =
+                build_fts5_trigram_query(search, filter.search_payload, can_match_status);
+            let idx = push_param(Value::Text(fts_query));
+            clauses.push(format!(
+                "id IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ?{idx})"
+            ));
+        } else {
+            // Sub-3-character search: fall back to LIKE (trigram requires >= 3 characters).
+            let pattern = escape_like_pattern(&search.to_lowercase());
+            let idx = push_param(Value::Text(pattern));
+            let status_clause = if can_match_status {
+                format!(" OR CAST(status_code AS TEXT) LIKE ?{idx} ESCAPE '\\'")
+            } else {
+                String::new()
+            };
+            if filter.search_payload {
+                clauses.push(format!(
+                    "(host LIKE ?{idx} ESCAPE '\\' \
+                      OR path LIKE ?{idx} ESCAPE '\\' \
+                      OR query LIKE ?{idx} ESCAPE '\\' \
+                      OR method LIKE ?{idx} ESCAPE '\\' \
+                      OR tags LIKE ?{idx} ESCAPE '\\' \
+                      OR note LIKE ?{idx} ESCAPE '\\'\
+                      {status_clause} \
+                      OR EXISTS (SELECT 1 FROM history_payloads p \
+                                 WHERE p.history_id = history.id \
+                                   AND (p.request_search_text LIKE ?{idx} ESCAPE '\\' \
+                                        OR p.response_search_text LIKE ?{idx} ESCAPE '\\')))"
+                ));
+            } else {
+                clauses.push(format!(
+                    "(host LIKE ?{idx} ESCAPE '\\' \
+                      OR path LIKE ?{idx} ESCAPE '\\' \
+                      OR query LIKE ?{idx} ESCAPE '\\' \
+                      OR method LIKE ?{idx} ESCAPE '\\' \
+                      OR tags LIKE ?{idx} ESCAPE '\\' \
+                      OR note LIKE ?{idx} ESCAPE '\\'\
+                      {status_clause})"
+                ));
+            }
+        }
+    }
+
+    if filter.hide_static {
+        clauses.push("is_static = 0".to_owned());
+    }
+
+    if let Some(method) = filter
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        let idx = push_param(Value::Text(method.to_ascii_uppercase()));
+        clauses.push(format!("method = ?{idx} COLLATE NOCASE"));
+    }
+
+    if let Some(host) = filter
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        let pattern = escape_like_pattern(&host.to_lowercase());
+        let idx = push_param(Value::Text(pattern));
+        clauses.push(format!("host LIKE ?{idx} ESCAPE '\\'"));
+    }
+
+    if let Some(class) = filter.status_class {
+        let lo = i64::from(class) * 100;
+        let hi = lo + 99;
+        let lo_idx = push_param(Value::Integer(lo));
+        let hi_idx = push_param(Value::Integer(hi));
+        clauses.push(format!("status_code BETWEEN ?{lo_idx} AND ?{hi_idx}"));
+    }
+
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    (where_sql, values)
 }
 
 fn build_fts5_trigram_query(search: &str, search_payload: bool, include_status: bool) -> String {
@@ -1333,15 +1460,6 @@ fn extract_header_value<'a>(head: &'a [u8], header_name: &str) -> Option<Cow<'a,
     None
 }
 
-fn lowercase_in_place_or_alloc(mut s: String) -> String {
-    if s.is_ascii() {
-        s.make_ascii_lowercase();
-        s
-    } else {
-        s.to_lowercase()
-    }
-}
-
 fn append_capped_text(out: &mut String, bytes: &[u8]) {
     let capped = &bytes[..bytes.len().min(MAX_SEARCH_DECOMPRESS_BYTES)];
     if !out.is_empty() {
@@ -1357,7 +1475,7 @@ fn build_request_search_text(request_raw: &[u8]) -> String {
     if !body.is_empty() && content_type.as_deref().is_none_or(is_text_like_mime) {
         append_capped_text(&mut out, body);
     }
-    lowercase_in_place_or_alloc(out)
+    out
 }
 
 fn build_response_search_text(
@@ -1378,7 +1496,7 @@ fn build_response_search_text(
             append_capped_text(&mut out, body);
         }
     }
-    lowercase_in_place_or_alloc(out)
+    out
 }
 
 #[cfg(test)]
@@ -2439,5 +2557,103 @@ mod tests {
         println!(
             "[BENCH core] PluginDataStore 10k append_record: {prec_ms:.2} ms ({prec_per_sec:.0} rec/s)"
         );
+    }
+
+    #[test]
+    fn preserves_case_for_global_search_and_supports_host_limit_offset_and_count_filtered() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = HistoryStore::open(&dir.path().join("history.flow")).expect("open");
+
+        let mut e1 = sample_entry("GET", "/v1/alpha", 200);
+        e1.host = "auth.example.com".to_owned();
+        e1.request_raw =
+            b"GET /v1/alpha HTTP/1.1\r\nHost: auth.example.com\r\nAuthorization: Bearer TokABC\r\n\r\n"
+                .to_vec();
+        e1.response_raw =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: Sid=XYZ\r\n\r\n{\"Role\":\"Admin\"}"
+                .to_vec();
+        let s1 = store.insert(e1).expect("insert e1");
+
+        let mut e2 = sample_entry("POST", "/v1/beta", 201);
+        e2.host = "api.other.test".to_owned();
+        e2.request_raw = b"POST /v1/beta HTTP/1.1\r\nHost: api.other.test\r\n\r\nbody=ok".to_vec();
+        e2.response_raw = b"HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\n\r\nok".to_vec();
+        let s2 = store.insert(e2).expect("insert e2");
+
+        let mut e3 = sample_entry("GET", "/v1/gamma", 200);
+        e3.host = "sub.auth.example.com".to_owned();
+        let s3 = store.insert(e3).expect("insert e3");
+
+        let cancel = AtomicBool::new(false);
+
+        // 1) Case-sensitive global search matches original-case request/response headers & body
+        let q_cs = crate::search::SearchQuery {
+            pattern: "Authorization".to_owned(),
+            case_sensitive: true,
+            ..Default::default()
+        };
+        let m_cs = crate::search::CompiledMatcher::compile(&q_cs).unwrap();
+        let cs_hits = store.search_global(&q_cs, &m_cs, 20, &cancel).unwrap();
+        assert_eq!(cs_hits.len(), 1);
+        assert_eq!(cs_hits[0].id, s1.id);
+        assert_eq!(cs_hits[0].section, HistorySearchSection::Request);
+
+        // Lowercase case-sensitive query does NOT match "Authorization"
+        let q_cs_miss = crate::search::SearchQuery {
+            pattern: "authorization".to_owned(),
+            case_sensitive: true,
+            ..Default::default()
+        };
+        let m_cs_miss = crate::search::CompiledMatcher::compile(&q_cs_miss).unwrap();
+        assert!(
+            store
+                .search_global(&q_cs_miss, &m_cs_miss, 20, &cancel)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Response body case-sensitive match
+        let q_resp_cs = crate::search::SearchQuery {
+            pattern: "Set-Cookie".to_owned(),
+            case_sensitive: true,
+            ..Default::default()
+        };
+        let m_resp_cs = crate::search::CompiledMatcher::compile(&q_resp_cs).unwrap();
+        let resp_hits = store
+            .search_global(&q_resp_cs, &m_resp_cs, 20, &cancel)
+            .unwrap();
+        assert_eq!(resp_hits.len(), 1);
+        assert_eq!(resp_hits[0].section, HistorySearchSection::Response);
+
+        // Fallback regex search matches metadata first AND payload when metadata misses
+        let q_re = crate::search::SearchQuery {
+            pattern: r"Tok[A-Z]{3}".to_owned(),
+            case_sensitive: true,
+            is_regex: true,
+            ..Default::default()
+        };
+        let m_re = crate::search::CompiledMatcher::compile(&q_re).unwrap();
+        let re_hits = store.search_global(&q_re, &m_re, 20, &cancel).unwrap();
+        assert_eq!(re_hits.len(), 1);
+        assert_eq!(re_hits[0].id, s1.id);
+        assert_eq!(re_hits[0].section, HistorySearchSection::Request);
+
+        // 2) Host filter + LIMIT/OFFSET + count_filtered
+        let host_filter = HistoryFilter {
+            host: Some("AUTH.example.com".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(store.count_filtered(&host_filter, None).unwrap(), 2);
+        let page1 = store
+            .query_summaries_page(&host_filter, 1, 0, None)
+            .unwrap();
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].id, s3.id);
+        let page2 = store
+            .query_summaries_page(&host_filter, 1, 1, None)
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].id, s1.id);
+        assert_ne!(s2.id, page1[0].id);
     }
 }

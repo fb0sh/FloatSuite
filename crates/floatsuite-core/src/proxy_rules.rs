@@ -374,6 +374,10 @@ impl ProxyRuntimeRules {
     }
 }
 
+fn sanitize_header_line(raw: &str) -> String {
+    raw.chars().filter(|&c| c != '\r' && c != '\n').collect()
+}
+
 fn apply_match_replace_rules(
     rules: &[&MatchReplaceRule],
     raw_head: &[u8],
@@ -385,11 +389,16 @@ fn apply_match_replace_rules(
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
         .collect();
+    while lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
     if lines.is_empty() {
         return None;
     }
 
-    let mut body_out = body.to_vec();
+    // Lazily allocate `body_out` only when a body rule actually matches so header-only or
+    // non-matching traffic never clones multi-megabyte request/response bodies.
+    let mut body_out: Option<Vec<u8>> = None;
     let mut head_changed = false;
     let mut body_changed = false;
 
@@ -404,8 +413,11 @@ fn apply_match_replace_rules(
                         rule.case_sensitive,
                     )
                 {
-                    lines[0] = replaced;
-                    head_changed = true;
+                    let clean = sanitize_header_line(&replaced);
+                    if clean != lines[0] {
+                        lines[0] = clean;
+                        head_changed = true;
+                    }
                 }
             }
             MatchReplaceScope::RequestHeader if is_request => {
@@ -419,8 +431,9 @@ fn apply_match_replace_rules(
                 }
             }
             MatchReplaceScope::RequestBody if is_request => {
+                let current_body = body_out.as_deref().unwrap_or(body);
                 if !rule.match_pattern.is_empty()
-                    && let Ok(text) = std::str::from_utf8(&body_out)
+                    && let Ok(text) = std::str::from_utf8(current_body)
                     && let Some(replaced) = replace_pattern_in_text(
                         text,
                         &rule.match_pattern,
@@ -428,13 +441,14 @@ fn apply_match_replace_rules(
                         rule.case_sensitive,
                     )
                 {
-                    body_out = replaced.into_bytes();
+                    body_out = Some(replaced.into_bytes());
                     body_changed = true;
                 }
             }
             MatchReplaceScope::ResponseBody if !is_request => {
+                let current_body = body_out.as_deref().unwrap_or(body);
                 if !rule.match_pattern.is_empty()
-                    && let Ok(text) = std::str::from_utf8(&body_out)
+                    && let Ok(text) = std::str::from_utf8(current_body)
                     && let Some(replaced) = replace_pattern_in_text(
                         text,
                         &rule.match_pattern,
@@ -442,7 +456,7 @@ fn apply_match_replace_rules(
                         rule.case_sensitive,
                     )
                 {
-                    body_out = replaced.into_bytes();
+                    body_out = Some(replaced.into_bytes());
                     body_changed = true;
                 }
             }
@@ -454,19 +468,21 @@ fn apply_match_replace_rules(
         return None;
     }
 
+    let final_body = body_out.unwrap_or_else(|| body.to_vec());
     let joined_head = lines.join("\r\n");
     let final_head = if body_changed {
-        apply_auto_content_length(&joined_head, &body_out, true)
+        apply_auto_content_length(&joined_head, &final_body, true)
     } else {
         joined_head
     };
-    Some((final_head.into_bytes(), body_out))
+    Some((final_head.into_bytes(), final_body))
 }
 
 fn apply_header_rule(lines: &mut Vec<String>, rule: &MatchReplaceRule) -> bool {
     let pat = rule.match_pattern.trim();
     if pat.is_empty() {
-        let rep = rule.replace.trim();
+        let rep = sanitize_header_line(rule.replace.trim());
+        let rep = rep.trim();
         if rep.is_empty() {
             return false;
         }
@@ -474,30 +490,36 @@ fn apply_header_rule(lines: &mut Vec<String>, rule: &MatchReplaceRule) -> bool {
         return true;
     }
 
+    let clean_replace = sanitize_header_line(&rule.replace);
     let mut changed = false;
     let mut idx = 1; // skip start/status line
     while idx < lines.len() {
         let line = &lines[idx];
         let full_matches = wildcard_match(pat, line, rule.case_sensitive);
         if full_matches {
-            if rule.replace.is_empty() {
+            if clean_replace.is_empty() {
                 lines.remove(idx);
                 changed = true;
                 continue;
             }
-            lines[idx] = rule.replace.clone();
-            changed = true;
+            if lines[idx] != clean_replace {
+                lines[idx] = clean_replace.clone();
+                changed = true;
+            }
         } else if !pat.contains('*')
             && let Some(replaced) =
-                replace_pattern_in_text(line, pat, &rule.replace, rule.case_sensitive)
+                replace_pattern_in_text(line, pat, &clean_replace, rule.case_sensitive)
         {
-            if rule.replace.is_empty() && replaced.trim().is_empty() {
+            let clean = sanitize_header_line(&replaced);
+            if clean_replace.is_empty() && clean.trim().is_empty() {
                 lines.remove(idx);
                 changed = true;
                 continue;
             }
-            lines[idx] = replaced;
-            changed = true;
+            if lines[idx] != clean {
+                lines[idx] = clean;
+                changed = true;
+            }
         }
         idx += 1;
     }
@@ -879,5 +901,59 @@ mod tests {
         };
         assert!(strict.should_intercept_request("api.target.test", "/v1/login"));
         assert!(!strict.should_intercept_request("other.example.com", "/v1/login"));
+    }
+
+    #[test]
+    fn match_replace_pops_trailing_empty_lines_strips_crlf_and_skips_unmatched_body() {
+        let rules = ProxyRuntimeRules {
+            match_replace: vec![
+                MatchReplaceRule {
+                    enabled: true,
+                    scope: MatchReplaceScope::RequestHeader,
+                    match_pattern: String::new(),
+                    replace: "X-Injected: safe\r\nEvil-Header: nope".to_owned(),
+                    case_sensitive: false,
+                    comment: "Add sanitized header".to_owned(),
+                },
+                MatchReplaceRule {
+                    enabled: true,
+                    scope: MatchReplaceScope::RequestHeader,
+                    match_pattern: "X-Orig: *".to_owned(),
+                    replace: "X-Orig: ok\nInjected: bad".to_owned(),
+                    case_sensitive: false,
+                    comment: "Replace sanitized header".to_owned(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Raw head with trailing CRLF + blank line must NOT push added header after blank line.
+        let raw_head = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Orig: 1\r\n\r\n";
+        let (new_head, new_body) = rules
+            .apply_request_match_replace(raw_head, b"raw-body")
+            .expect("modified");
+        let head_str = String::from_utf8(new_head).unwrap();
+        assert!(!head_str.contains("\r\n\r\n"));
+        assert!(head_str.ends_with("X-Injected: safeEvil-Header: nope"));
+        assert!(head_str.contains("X-Orig: okInjected: bad"));
+        assert_eq!(new_body, b"raw-body");
+
+        // Unmatched body rule returns None cleanly without modifying body
+        let body_only = ProxyRuntimeRules {
+            match_replace: vec![MatchReplaceRule {
+                enabled: true,
+                scope: MatchReplaceScope::ResponseBody,
+                match_pattern: "never_matches".to_owned(),
+                replace: "x".to_owned(),
+                case_sensitive: true,
+                comment: String::new(),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            body_only
+                .apply_response_match_replace(b"HTTP/1.1 200 OK\r\nContent-Length: 4", b"test")
+                .is_none()
+        );
     }
 }

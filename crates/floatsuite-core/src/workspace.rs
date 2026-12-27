@@ -963,8 +963,8 @@ impl GlobalConfigDir {
         self.config_dir().join(AI_CONFIG_FILENAME)
     }
 
-    /// Returns whether `path` is a protected built-in global item (`~/.floatsuite`, `config`,
-    /// `plugins`, `docs`, `docs/PLUGIN_SDK.md`, and the 4 built-in `config/*.toml` files).
+    /// Returns whether `path` is a protected built-in global item (`~/.floatsuite`, `AGENTS.md`,
+    /// `config`, `plugins`, `docs`, `docs/PLUGIN_SDK.md`, and the 4 built-in `config/*.toml` files).
     pub fn is_protected_path(&self, path: &Path) -> bool {
         let resolved = canonicalize_for_containment(path, false);
         self.protected_paths()
@@ -976,6 +976,7 @@ impl GlobalConfigDir {
     pub fn protected_paths(&self) -> Vec<PathBuf> {
         vec![
             self.root.clone(),
+            self.agents_md_path(),
             self.config_dir(),
             self.plugins_dir(),
             self.docs_dir(),
@@ -2199,26 +2200,33 @@ where
             // Also upgrade earlier built-in plugins.toml files that lacked `[runtime]` pool/timeout
             // groups so users immediately get editable worker-pool & timeout controls without losing
             // their existing `disabled` list.
-            let is_pre_runtime_plugins_builtin = path
+            let is_plugins_file = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n == PLUGINS_CONFIG_FILENAME)
+                .is_some_and(|n| n == PLUGINS_CONFIG_FILENAME);
+            let is_pre_runtime_plugins_builtin = is_plugins_file
                 && raw_tbl
                     .get("meta")
                     .and_then(toml::Value::as_table)
                     .and_then(|m| m.get("title"))
                     .and_then(toml::Value::as_str)
-                    == Some("插件控制")
+                    .is_some_and(|t| matches!(t, "插件控制" | "插件启用控制"))
                 && !raw_tbl
                     .get("layout")
                     .and_then(toml::Value::as_table)
                     .and_then(|l| l.get("groups"))
                     .and_then(toml::Value::as_table)
                     .is_some_and(|g| g.contains_key("runtime_pools"));
+            let is_missing_runtime_plugins =
+                is_plugins_file && !raw_tbl.get("runtime").is_some_and(toml::Value::is_table);
             let needs_builtin_upgrade = is_pre_groups_builtin
                 || is_pre_burp_proxy_builtin
                 || is_pre_runtime_plugins_builtin;
-            if (has_legacy || !has_meta || !has_layout || needs_builtin_upgrade)
+            if (has_legacy
+                || !has_meta
+                || !has_layout
+                || needs_builtin_upgrade
+                || is_missing_runtime_plugins)
                 && let Ok(mut default_doc) = toml::from_str::<toml::Table>(default_meta_toml)
             {
                 if (!has_meta || needs_builtin_upgrade)
@@ -2231,7 +2239,7 @@ where
                 {
                     raw_tbl.insert("layout".to_owned(), v);
                 }
-                if is_pre_runtime_plugins_builtin
+                if is_plugins_file
                     && let Ok(toml::Value::Table(default_val_tbl)) =
                         toml::Value::try_from(T::default())
                     && let Some(runtime_val) = default_val_tbl.get("runtime")
@@ -4056,5 +4064,51 @@ mod tests {
                 Err(WorkspaceError::AlreadyExists(_))
             ));
         }
+    }
+
+    #[test]
+    fn upgrades_pre_groups_plugins_toml_with_runtime_and_protects_agents_md() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let global_root = dir.path().join("global");
+        let cfg_dir = global_root.join("config");
+        fs::create_dir_all(&cfg_dir).expect("mkdir");
+
+        // Legacy pre-groups plugins.toml with title = "插件启用控制" and no [runtime] section
+        let legacy_plugins = r#"
+disabled = ["demo-plugin"]
+
+[meta]
+title = "插件启用控制"
+icon = "plug"
+
+[layout]
+columns = 1
+"#;
+        let plugins_path = cfg_dir.join("plugins.toml");
+        fs::write(&plugins_path, legacy_plugins).expect("write legacy plugins.toml");
+
+        let global = GlobalConfigDir::open(global_root.clone()).expect("open global");
+        assert_eq!(global.config.disabled_plugins, vec!["demo-plugin"]);
+
+        let upgraded_raw = fs::read_to_string(&plugins_path).expect("read upgraded");
+        let parsed: toml::Table = toml::from_str(&upgraded_raw).expect("parse upgraded toml");
+        let runtime_tbl = parsed
+            .get("runtime")
+            .and_then(toml::Value::as_table)
+            .expect("upgraded pre-groups plugins.toml must backfill [runtime]");
+        assert!(runtime_tbl.contains_key("task_worker_threads"));
+        assert!(runtime_tbl.contains_key("vm_memory_limit_mb"));
+
+        // GlobalConfigDir protects AGENTS.md against deletion/renaming
+        let agents_md = global.agents_md_path();
+        assert!(global.is_protected_path(&agents_md));
+        assert!(matches!(
+            global.delete_entry(&agents_md),
+            Err(WorkspaceError::ProtectedPath(_))
+        ));
+        assert!(matches!(
+            global.rename_entry(&agents_md, "HACKED.md"),
+            Err(WorkspaceError::ProtectedPath(_))
+        ));
     }
 }
