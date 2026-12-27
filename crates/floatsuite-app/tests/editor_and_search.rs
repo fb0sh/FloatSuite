@@ -1095,8 +1095,28 @@ fn chat_jsonl_main_area_tabs_and_global_agents_md_rules() {
     // Clicking `.chat` via `open_path` opens TabKind::AiChat, while `open_file_tab` opens JSONL source
     h.app.open_path(created_path.clone());
     assert!(matches!(active_tab_kind(&h), Some(TabKind::AiChat(_))));
-    h.app.open_file_tab(created_path);
+    h.app.open_file_tab(created_path.clone());
     assert!(matches!(active_tab_kind(&h), Some(TabKind::File(_))));
+
+    // Clicking `.floatsuite/chat` row in the sidebar tree directly opens the latest session
+    // in the main tab area without expanding the directory (expanding only happens on chevron click).
+    h.app.tree_expanded.remove(&ws.chat_dir());
+    h.frame();
+    let chat_rect = h
+        .find(Role::TreeItem, "chat")
+        .expect("chat tree item in sidebar")
+        .rect();
+    h.click_at((
+        chat_rect.x + chat_rect.w * 0.6,
+        chat_rect.y + chat_rect.h * 0.5,
+    ));
+    h.frame();
+    assert!(matches!(active_tab_kind(&h), Some(TabKind::AiChat(_))));
+    assert!(
+        !h.app.tree_expanded.contains(&ws.chat_dir()),
+        "clicking .floatsuite/chat row should open the latest chat tab without forcing expand"
+    );
+    assert_eq!(h.app.ai.active_chat_path.as_deref(), Some(created_path.as_path()));
 }
 
 #[test]

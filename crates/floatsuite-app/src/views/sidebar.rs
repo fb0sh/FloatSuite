@@ -261,6 +261,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             } else if let Some(kind) = resolve_renderable_dir(
                 &pinned_path,
                 ws_plugins_dir,
+                ws_chat_dir,
                 Some(global_config_dir),
                 Some(global_plugins_dir),
             ) {
@@ -305,6 +306,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             } else if let Some(kind) = resolve_renderable_dir(
                 first,
                 ws_plugins_dir,
+                ws_chat_dir,
                 Some(global_config_dir),
                 Some(global_plugins_dir),
             ) {
@@ -664,6 +666,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             resolve_renderable_dir(
                                 p,
                                 ws_plugins_dir,
+                                ws_chat_dir,
                                 Some(global_config_dir),
                                 Some(global_plugins_dir),
                             )
@@ -681,6 +684,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 resolve_renderable_dir(
                                     p,
                                     ws_plugins_dir,
+                                    ws_chat_dir,
                                     Some(global_config_dir),
                                     Some(global_plugins_dir),
                                 )
@@ -1704,6 +1708,7 @@ fn renderable_dir_icon(kind: RenderableDirKind) -> IconName {
     match kind {
         RenderableDirKind::Config => IconName::Settings,
         RenderableDirKind::PluginsRoot | RenderableDirKind::PluginBundle => IconName::Plug,
+        RenderableDirKind::ChatRoot => IconName::MessageSquare,
     }
 }
 
@@ -1712,6 +1717,7 @@ fn renderable_dir_open_label(kind: RenderableDirKind) -> &'static str {
         RenderableDirKind::Config => "打开设置",
         RenderableDirKind::PluginsRoot => "打开插件管理",
         RenderableDirKind::PluginBundle => "打开插件页面",
+        RenderableDirKind::ChatRoot => "打开最近对话",
     }
 }
 
@@ -1742,6 +1748,7 @@ impl TreeRenderCtx<'_> {
         resolve_renderable_dir(
             path,
             self.plugins_dir,
+            self.chat_dir,
             Some(self.global_config_dir),
             Some(self.global_plugins_dir),
         )

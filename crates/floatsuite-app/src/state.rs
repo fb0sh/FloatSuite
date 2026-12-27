@@ -530,13 +530,16 @@ pub enum RenderableDirKind {
     PluginsRoot,
     /// Any `*.plugin/` directory bundle -> pure declarative Plugin Render tab (`TabKind::Plugin`).
     PluginBundle,
+    /// `<workspace>/.floatsuite/chat` -> opens the latest / active AI Chat conversation in the main tab area.
+    ChatRoot,
 }
 
 /// Resolves whether `path` is a designated renderable directory (`~/.floatsuite/config`,
-/// workspace/global `plugins`, or any `*.plugin/` bundle).
+/// workspace/global `plugins`, `<workspace>/.floatsuite/chat`, or any `*.plugin/` bundle).
 pub fn resolve_renderable_dir(
     path: &Path,
     ws_plugins_dir: Option<&Path>,
+    ws_chat_dir: Option<&Path>,
     global_config_dir: Option<&Path>,
     global_plugins_dir: Option<&Path>,
 ) -> Option<RenderableDirKind> {
@@ -545,6 +548,9 @@ pub fn resolve_renderable_dir(
     }
     if ws_plugins_dir == Some(path) || global_plugins_dir == Some(path) {
         return Some(RenderableDirKind::PluginsRoot);
+    }
+    if ws_chat_dir == Some(path) {
+        return Some(RenderableDirKind::ChatRoot);
     }
     if is_plugin_bundle_dir(path) {
         return Some(RenderableDirKind::PluginBundle);
@@ -3899,11 +3905,13 @@ impl FloatSuiteApp {
     /// (`~/.floatsuite/config`, workspace/global `plugins`, or any `*.plugin/` bundle).
     pub fn renderable_dir_kind(&self, path: &Path) -> Option<RenderableDirKind> {
         let plugins_dir = self.workspace.as_ref().map(|ws| ws.plugins_dir());
+        let chat_dir = self.workspace.as_ref().map(|ws| ws.chat_dir());
         let global_config_dir = self.global_dir.config_dir();
         let global_plugins_dir = self.global_dir.plugins_dir();
         resolve_renderable_dir(
             path,
             plugins_dir.as_deref(),
+            chat_dir.as_deref(),
             Some(global_config_dir.as_path()),
             Some(global_plugins_dir.as_path()),
         )
@@ -3967,6 +3975,7 @@ impl FloatSuiteApp {
                 RenderableDirKind::Config => self.open_settings_tab(self.settings_section),
                 RenderableDirKind::PluginsRoot => self.open_plugins_tab(),
                 RenderableDirKind::PluginBundle => self.open_plugin_bundle_tab(path),
+                RenderableDirKind::ChatRoot => self.open_latest_ai_chat_tab(),
             }
             return;
         }
@@ -4038,6 +4047,33 @@ impl FloatSuiteApp {
         }
         self.ai.cached_system_tokens = estimate_tokens(&prompt);
         prompt
+    }
+
+    /// Opens or focuses the most recent / active AI Chat conversation in the main editor tab
+    /// area (triggered when clicking `.floatsuite/chat` directly in the sidebar).
+    pub fn open_latest_ai_chat_tab(&mut self) {
+        if let Some(p) = self.ai.active_chat_path.clone() {
+            self.ai_panel_visible = false;
+            self.open_ai_chat_tab(Some(p));
+            return;
+        }
+        if let Some(latest) = self.ai.chat_files.first().map(|f| f.path.clone()) {
+            self.ai_panel_visible = false;
+            self.open_ai_chat_tab(Some(latest));
+            return;
+        }
+        if let Some(&tab_id) = self.ai_chat_tabs.keys().next() {
+            self.ai_panel_visible = false;
+            self.activate_tab(tab_id);
+            self.ai.focus_input_requested = true;
+            return;
+        }
+        if !self.ai.messages.is_empty() {
+            self.promote_ai_to_main_tab();
+            return;
+        }
+        self.ai_panel_visible = false;
+        self.open_ai_chat_tab(None);
     }
 
     /// Opens or focuses a main-area AI Chat tab (`TabKind::AiChat`) for `path` (`.floatsuite/chat/*.chat`),
