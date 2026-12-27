@@ -55,15 +55,17 @@ pub struct AiChatConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
-    /// `0` omits `max_tokens` from the request.
+    /// `0` auto-selects output tokens (default 32,768 clamped to context window).
     pub max_tokens: u64,
+    /// Optional sampling temperature (`None` omits `temperature` from the request).
+    pub temperature: Option<f64>,
     /// Empty omits `reasoning_effort` from the request.
     pub reasoning_effort: String,
-    /// Maximum consecutive Agent tool-calling rounds (`1..=200`, default `40`).
+    /// Maximum consecutive Agent tool-calling rounds (`0` = unlimited, matching Pi).
     pub max_tool_rounds: usize,
     /// Automatic context compaction trigger percentage (`0` = disabled, `1..=95`, default `80`).
     pub auto_compact_percent: u8,
-    /// Known model context window limit (for in-loop auto-compaction fallback to 128k).
+    /// Known model context window limit (from custom model profile -> top-level setting -> models.dev).
     pub context_limit_tokens: Option<u64>,
 }
 
@@ -1155,6 +1157,7 @@ struct AiRoundPayloadOpts {
     include_stream_usage: bool,
     use_max_completion_tokens: bool,
     send_reasoning_effort: bool,
+    send_temperature: bool,
     reasoning_effort_override: Option<String>,
     max_tokens_override: Option<u64>,
 }
@@ -1166,6 +1169,7 @@ impl AiRoundPayloadOpts {
             include_stream_usage: true,
             use_max_completion_tokens: false,
             send_reasoning_effort: true,
+            send_temperature: true,
             reasoning_effort_override: None,
             max_tokens_override: None,
         }
@@ -1177,6 +1181,7 @@ impl AiRoundPayloadOpts {
             include_stream_usage: false,
             use_max_completion_tokens: false,
             send_reasoning_effort: false,
+            send_temperature: false,
             reasoning_effort_override: None,
             max_tokens_override: None,
         }
@@ -1229,6 +1234,19 @@ fn looks_like_tools_unsupported_400(status: u16, detail: &str) -> bool {
     }
     let lower = detail.to_ascii_lowercase();
     lower.contains("tool") || lower.contains("function")
+}
+
+fn looks_like_temperature_unsupported_400(status: u16, detail: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("temperature")
+        && (lower.contains("unsupported")
+            || lower.contains("not supported")
+            || lower.contains("does not support")
+            || lower.contains("not allowed")
+            || lower.contains("invalid"))
 }
 
 fn looks_like_max_completion_tokens_required_400(status: u16, detail: &str) -> bool {
@@ -1471,6 +1489,13 @@ where
             "max_tokens"
         };
         payload[key] = serde_json::json!(eff_max_tokens);
+    }
+    if opts.send_temperature
+        && let Some(temp) = cfg.temperature
+        && temp.is_finite()
+        && (0.0..=2.0).contains(&temp)
+    {
+        payload["temperature"] = serde_json::json!(temp);
     }
     if opts.send_reasoning_effort {
         let effort = opts
@@ -1883,6 +1908,13 @@ where
                     {
                         round_opts.send_reasoning_effort = false;
                         payload_opts.send_reasoning_effort = false;
+                        adapted = true;
+                    } else if round_opts.send_temperature
+                        && cfg.temperature.is_some()
+                        && looks_like_temperature_unsupported_400(status, &msg)
+                    {
+                        round_opts.send_temperature = false;
+                        payload_opts.send_temperature = false;
                         adapted = true;
                     } else if round == 0
                         && round_opts.include_tools
@@ -5733,6 +5765,7 @@ mod tests {
             api_key: String::new(),
             model: "deepseek-v4.1-flash".to_owned(),
             max_tokens: 0,
+            temperature: None,
             reasoning_effort: "high".to_owned(),
             max_tool_rounds: 40,
             auto_compact_percent: 80,
@@ -5873,6 +5906,7 @@ mod tests {
             api_key: "sk-test".to_owned(),
             model: "deepseek-v4.1-flash".to_owned(),
             max_tokens: 0,
+            temperature: None,
             reasoning_effort: "high".to_owned(),
             max_tool_rounds: 8,
             auto_compact_percent: 80,
@@ -6067,6 +6101,7 @@ mod tests {
             api_key: String::new(),
             model: "test-model".to_owned(),
             max_tokens: 0,
+            temperature: None,
             reasoning_effort: String::new(),
             max_tool_rounds: 0,
             auto_compact_percent: 80,

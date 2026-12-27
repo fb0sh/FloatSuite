@@ -8576,4 +8576,72 @@ fn sidebar_pinned_and_global_sections_push_dividers_past_legacy_fixed_caps() {
     );
 }
 
+#[test]
+fn ai_custom_model_profiles_configure_limits_reasoning_map_vision_and_context_breakdown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    app.global_dir.config.ai_model = "auto/deepseek-v4.1-flash".to_owned();
+    app.global_dir.config.ai_reasoning_effort = "max".to_owned();
+    app.persist_ai_config().expect("persist initial ai config");
+
+    let mut h = Harness::with(Setup::new().size(1280, 1400), app);
+    h.app
+        .open_settings_tab(floatsuite_app::state::SettingsSection::Ai);
+    h.frame();
+    h.frame();
+
+    // 1) Click "配置当前模型" inside `@slot:ai.model_profiles` -> seeds card for active model.
+    h.click(Role::Button, "配置当前模型");
+    h.frame();
+    assert_eq!(h.app.global_dir.config.ai_models.len(), 1);
+    assert_eq!(
+        h.app.global_dir.config.ai_models[0].id,
+        "auto/deepseek-v4.1-flash"
+    );
+
+    // 2) Fill human-friendly `1M` context window, `384K` max output, and custom `max` API value.
+    h.click(Role::TextInput, "上下文窗口 0");
+    h.type_text("1M");
+    h.frame();
+    h.click(Role::TextInput, "最大输出 token 0");
+    h.type_text("384K");
+    h.frame();
+
+    // Update the 3rd default tier (`max`) API parameter value to `max_thinking` and toggle image off.
+    h.app.global_dir.config.ai_models[0].reasoning_levels[2].api_value = "max_thinking".to_owned();
+    h.app.persist_ai_config().expect("persist profile");
+    h.frame();
+
+    // 3) Effective model info & built chat config immediately honor the custom profile over models.dev!
+    let info = h
+        .app
+        .effective_ai_model_info()
+        .expect("custom profile provides effective model info");
+    assert_eq!(info.limit_context, Some(1_000_000));
+    assert_eq!(info.limit_output, Some(384_000));
+    assert!(h.app.active_ai_model_supports_image());
+
+    let chat_cfg = h.app.build_ai_chat_config();
+    assert_eq!(chat_cfg.context_limit_tokens, Some(1_000_000));
+    assert_eq!(chat_cfg.max_tokens, 384_000);
+    assert_eq!(chat_cfg.reasoning_effort, "max_thinking");
+
+    // 4) Unchecking "图片" disables image attachment capability for this model.
+    h.click(Role::CheckBox, "模型图片输入 0");
+    h.frame();
+    assert!(!h.app.active_ai_model_supports_image());
+
+    // 5) Context usage reconciles API-reported prompt tokens via `tools_overhead_tokens` and uses 1M limit.
+    h.app.ai.last_usage_tokens = Some(46_000);
+    h.app.ai.last_usage_msg_count = h.app.ai.messages.len();
+    let usage = h.app.ai_context_usage();
+    assert_eq!(usage.limit_tokens, Some(1_000_000));
+    assert_eq!(usage.total_tokens, 46_000);
+    assert_eq!(
+        usage.system_tokens + usage.history_tokens + usage.tools_overhead_tokens,
+        46_000,
+        "API-reported context breakdown must sum to 100% of total tokens"
+    );
+}
+
 

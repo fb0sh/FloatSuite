@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cpui::{Color, FileDialog, IconName, Ui};
+use floatsuite_core::workspace::{
+    AiModelProfile, AiReasoningTierMapping, format_token_count_short, parse_token_count_input,
+};
 
 use crate::actions::{Cmd, build_keymap_for, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
@@ -43,6 +46,8 @@ struct HostSlotSnapshot {
     ca_cert_path: String,
     theme_mode: ThemeMode,
     ai_test_status: AiConnectionTestStatus,
+    ai_active_model: String,
+    ai_model_profiles: Vec<AiModelProfile>,
     ai_model_info: Option<crate::backend::AiModelInfo>,
     ai_model_info_loading: bool,
     ai_models: Vec<String>,
@@ -65,6 +70,7 @@ struct HostSlotEvents {
     trust_workspace: bool,
     proxy_action: Option<ProxySettingsAction>,
     refresh_ai_info: bool,
+    ai_profiles_updated: Option<Vec<AiModelProfile>>,
     save_doc: bool,
     revert_doc: bool,
 }
@@ -88,14 +94,31 @@ fn capture_host_snapshot(
         } else {
             AiConnectionTestStatus::Idle
         },
+        ai_active_model: if include_ai {
+            app.global_dir.config.ai_model.clone()
+        } else {
+            String::new()
+        },
+        ai_model_profiles: if include_ai {
+            app.global_dir.config.ai_models.clone()
+        } else {
+            Vec::new()
+        },
         ai_model_info: if include_ai {
-            app.ai.model_info.clone()
+            app.effective_ai_model_info()
         } else {
             None
         },
         ai_model_info_loading: include_ai && app.ai.model_info_loading,
         ai_models: if include_ai {
-            app.ai.models.clone()
+            let mut merged = app.ai.models.clone();
+            for prof in &app.global_dir.config.ai_models {
+                let id = prof.id.trim();
+                if !id.is_empty() && !merged.iter().any(|m| m.eq_ignore_ascii_case(id)) {
+                    merged.insert(0, id.to_owned());
+                }
+            }
+            merged
         } else {
             Vec::new()
         },
@@ -258,6 +281,9 @@ fn render_host_slot(
                     .text_size(11.5)
                     .muted();
             }
+        }
+        "ai.model_profiles" => {
+            show_ai_model_profiles_slot(snap, events, ui);
         }
         "proxy.intercept_rules" => {
             show_proxy_intercept_rules_slot(proxy, ui, &mut events.proxy_action);
@@ -533,6 +559,451 @@ fn apply_host_outcomes(
     }
     if let Some(proxy_act) = slot_events.proxy_action {
         apply_proxy_settings_action(app, proxy_act);
+    }
+    if let Some(updated_profiles) = slot_events.ai_profiles_updated {
+        app.global_dir.config.ai_models = updated_profiles;
+        if let Err(err) = app.persist_ai_config() {
+            app.status_message = Some(err);
+        } else {
+            let ai_cfg_path = app.global_dir.ai_config_path();
+            app.sync_open_config_file_tab(&ai_cfg_path);
+        }
+    }
+}
+
+const REASONING_TIER_OPTIONS: [(&str, &str); 6] = [
+    ("minimal", "minimal"),
+    ("low", "low"),
+    ("medium", "medium"),
+    ("high", "high"),
+    ("xhigh", "xhigh"),
+    ("max", "max"),
+];
+
+#[derive(Default)]
+struct ModelProfileCardDraft {
+    expanded: bool,
+    synced_ctx: u64,
+    ctx_text: String,
+    synced_out: u64,
+    out_text: String,
+    initialized: bool,
+}
+
+fn show_ai_model_profiles_slot(
+    snap: &HostSlotSnapshot,
+    events: &mut HostSlotEvents,
+    ui: &mut Ui<'_>,
+) {
+    let t = ui.theme();
+    let mut profiles = snap.ai_model_profiles.clone();
+    let mut changed = false;
+    let active_id = snap.ai_active_model.trim();
+    let active_already_added = !active_id.is_empty()
+        && profiles
+            .iter()
+            .any(|p| p.id.trim().eq_ignore_ascii_case(active_id));
+
+    ui.column().w_fill().gap(10).children(|ui| {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            if !active_id.is_empty()
+                && !active_already_added
+                && ui
+                    .button(format_args!("配置当前模型 ({active_id})"))
+                    .icon(IconName::Plus)
+                    .small()
+                    .outline()
+                    .aria_label("配置当前模型")
+                    .clicked()
+            {
+                let seed_ctx = snap
+                    .ai_model_info
+                    .as_ref()
+                    .and_then(|i| i.limit_context)
+                    .unwrap_or(0);
+                let seed_out = snap
+                    .ai_model_info
+                    .as_ref()
+                    .and_then(|i| i.limit_output)
+                    .unwrap_or(0);
+                profiles.push(AiModelProfile {
+                    id: active_id.to_owned(),
+                    name: active_id
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(active_id)
+                        .to_owned(),
+                    context_window: seed_ctx,
+                    max_output_tokens: seed_out,
+                    input_text: true,
+                    input_image: true,
+                    reasoning_enabled: true,
+                    reasoning_levels: AiModelProfile::default_reasoning_levels(),
+                });
+                changed = true;
+            }
+            if ui
+                .button("添加模型")
+                .icon(IconName::Plus)
+                .small()
+                .ghost()
+                .aria_label("添加自定义模型")
+                .clicked()
+            {
+                profiles.push(AiModelProfile {
+                    id: String::new(),
+                    name: String::new(),
+                    context_window: 0,
+                    max_output_tokens: 0,
+                    input_text: true,
+                    input_image: true,
+                    reasoning_enabled: true,
+                    reasoning_levels: AiModelProfile::default_reasoning_levels(),
+                });
+                changed = true;
+            }
+        });
+
+        if profiles.is_empty() {
+            ui.text("暂无自定义模型配置；当网关聚合模型或新模型未被 models.dev 收录时，可在此配置上下文窗口（如 1M）、最大输出（如 384K）、图片输入与推理档位映射。")
+                .text_size(11.5)
+                .muted();
+        } else {
+            let mut remove_idx: Option<usize> = None;
+            for (idx, prof) in profiles.iter_mut().enumerate() {
+                ui.key(("ai_model_profile_card", idx), |ui| {
+                    let mut expanded = true;
+                    let mut ctx_text = String::new();
+                    let mut out_text = String::new();
+                    ui.local_mut(
+                        ("ai_model_profile_draft", idx),
+                        ModelProfileCardDraft::default,
+                        |d| {
+                            if !d.initialized {
+                                d.initialized = true;
+                                d.expanded = true;
+                                d.synced_ctx = prof.context_window;
+                                d.ctx_text = format_token_count_short(prof.context_window);
+                                d.synced_out = prof.max_output_tokens;
+                                d.out_text = format_token_count_short(prof.max_output_tokens);
+                            } else {
+                                if d.synced_ctx != prof.context_window {
+                                    d.synced_ctx = prof.context_window;
+                                    d.ctx_text = format_token_count_short(prof.context_window);
+                                }
+                                if d.synced_out != prof.max_output_tokens {
+                                    d.synced_out = prof.max_output_tokens;
+                                    d.out_text = format_token_count_short(prof.max_output_tokens);
+                                }
+                            }
+                            expanded = d.expanded;
+                            ctx_text = d.ctx_text.clone();
+                            out_text = d.out_text.clone();
+                        },
+                    );
+
+                    ui.column()
+                        .w_fill()
+                        .p(12)
+                        .gap(10)
+                        .rounded(10)
+                        .border(1, t.border)
+                        .bg(t.background)
+                        .children(|ui| {
+                            // Top row: Model ID + Display Name + Expand/Collapse + Delete
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                if ui
+                                    .text_input(&mut prof.id)
+                                    .mono()
+                                    .placeholder("模型 ID（如 auto/deepseek-v4.1-flash）")
+                                    .w_fill()
+                                    .aria_label(format_args!("模型 ID {idx}"))
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                if ui
+                                    .text_input(&mut prof.name)
+                                    .placeholder("显示名称（可选）")
+                                    .w_fill()
+                                    .aria_label(format_args!("模型显示名 {idx}"))
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                with_chrome_icons(ui, |ui| {
+                                    if ui
+                                        .button("展开/收起")
+                                        .icon(if expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label(format_args!("切换展开模型 {idx}"))
+                                        .tooltip(if expanded { "收起详情" } else { "展开详情" })
+                                        .clicked()
+                                    {
+                                        expanded = !expanded;
+                                    }
+                                    if ui
+                                        .button("删除模型")
+                                        .icon(IconName::Trash)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label(format_args!("删除模型配置 {idx}"))
+                                        .tooltip("删除此模型配置")
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            });
+
+                            if expanded {
+                                // Row 1: Context Window + Max Output Tokens (supports 1M / 384K)
+                                ui.row().w_fill().gap(10).children(|ui| {
+                                    ui.column().w_fill().gap(4).children(|ui| {
+                                        ui.text("上下文窗口").text_size(11.5).muted();
+                                        let ctx_resp = ui
+                                            .text_input(&mut ctx_text)
+                                            .mono()
+                                            .placeholder("如 1M / 200K / 128000")
+                                            .w_fill()
+                                            .aria_label(format_args!("上下文窗口 {idx}"));
+                                        if ctx_resp.changed()
+                                            && let Some(parsed) = parse_token_count_input(&ctx_text)
+                                            && parsed != prof.context_window
+                                        {
+                                            prof.context_window = parsed;
+                                            changed = true;
+                                        }
+                                        if !ctx_text.trim().is_empty()
+                                            && parse_token_count_input(&ctx_text).is_none()
+                                        {
+                                            ui.text("格式无效，支持 1M / 384K / 纯数字")
+                                                .text_size(10.5)
+                                                .text_color(t.danger);
+                                        }
+                                    });
+                                    ui.column().w_fill().gap(4).children(|ui| {
+                                        ui.text("最大输出 token 数").text_size(11.5).muted();
+                                        let out_resp = ui
+                                            .text_input(&mut out_text)
+                                            .mono()
+                                            .placeholder("如 384K / 64K / 32768")
+                                            .w_fill()
+                                            .aria_label(format_args!("最大输出 token {idx}"));
+                                        if out_resp.changed()
+                                            && let Some(parsed) = parse_token_count_input(&out_text)
+                                            && parsed != prof.max_output_tokens
+                                        {
+                                            prof.max_output_tokens = parsed;
+                                            changed = true;
+                                        }
+                                        if !out_text.trim().is_empty()
+                                            && parse_token_count_input(&out_text).is_none()
+                                        {
+                                            ui.text("格式无效，支持 384K / 64K / 纯数字")
+                                                .text_size(10.5)
+                                                .text_color(t.danger);
+                                        }
+                                    });
+                                });
+
+                                // Row 2: Input modalities (Text + Image)
+                                ui.column().w_fill().gap(5).children(|ui| {
+                                    ui.text("输入类型").text_size(11.5).muted();
+                                    ui.row().gap(16).items_center().children(|ui| {
+                                        if ui
+                                            .checkbox(&mut prof.input_text, "文本")
+                                            .aria_label(format_args!("模型文本输入 {idx}"))
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .checkbox(&mut prof.input_image, "图片")
+                                            .aria_label(format_args!("模型图片输入 {idx}"))
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    });
+                                });
+
+                                // Row 3: Reasoning levels toggle + `tier -> API value` mapping rows
+                                ui.column().w_fill().gap(6).children(|ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .items_center()
+                                        .justify_between()
+                                        .children(|ui| {
+                                            ui.row().gap(6).items_center().children(|ui| {
+                                                ui.text("推理等级").text_size(11.5).muted();
+                                                ui.text("按档位映射实际发送的 reasoning_effort 值")
+                                                    .text_size(10.5)
+                                                    .muted();
+                                            });
+                                            if ui
+                                                .switch(&mut prof.reasoning_enabled, "")
+                                                .aria_label(format_args!("启用推理等级 {idx}"))
+                                                .changed()
+                                            {
+                                                if prof.reasoning_enabled
+                                                    && prof.reasoning_levels.is_empty()
+                                                {
+                                                    prof.reasoning_levels =
+                                                        AiModelProfile::default_reasoning_levels();
+                                                }
+                                                changed = true;
+                                            }
+                                        });
+
+                                    if prof.reasoning_enabled {
+                                        ui.row().w_fill().gap(8).children(|ui| {
+                                            ui.row().w_fill().children(|ui| {
+                                                ui.text("档位").text_size(11.0).muted();
+                                            });
+                                            ui.row().w_fill().children(|ui| {
+                                                ui.text("API 参数值").text_size(11.0).muted();
+                                            });
+                                            ui.row().w(26).children(|_| {});
+                                        });
+                                        let mut remove_tier: Option<usize> = None;
+                                        for (t_idx, tier) in
+                                            prof.reasoning_levels.iter_mut().enumerate()
+                                        {
+                                            ui.key(("ai_model_tier", idx, t_idx), |ui| {
+                                                let prev_level = tier.level.clone();
+                                                let mut cur_level = prev_level.as_str();
+                                                ui.row()
+                                                    .w_fill()
+                                                    .gap(8)
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        ui.row().w_fill().children(|ui| {
+                                                            if ui
+                                                                .select(
+                                                                    &mut cur_level,
+                                                                    &REASONING_TIER_OPTIONS,
+                                                                )
+                                                                .w_fill()
+                                                                .aria_label(format_args!(
+                                                                    "推理档位 {idx}-{t_idx}"
+                                                                ))
+                                                                .changed()
+                                                            {
+                                                                let was_same =
+                                                                    tier.api_value.trim()
+                                                                        == prev_level.trim();
+                                                                tier.level = cur_level.to_owned();
+                                                                if was_same
+                                                                    || tier
+                                                                        .api_value
+                                                                        .trim()
+                                                                        .is_empty()
+                                                                {
+                                                                    tier.api_value =
+                                                                        cur_level.to_owned();
+                                                                }
+                                                                changed = true;
+                                                            }
+                                                        });
+                                                        ui.row().w_fill().children(|ui| {
+                                                            if ui
+                                                                .text_input(&mut tier.api_value)
+                                                                .mono()
+                                                                .placeholder("API 参数值")
+                                                                .w_fill()
+                                                                .aria_label(format_args!(
+                                                                    "推理 API 参数值 {idx}-{t_idx}"
+                                                                ))
+                                                                .changed()
+                                                            {
+                                                                changed = true;
+                                                            }
+                                                        });
+                                                        with_chrome_icons(ui, |ui| {
+                                                            if ui
+                                                                .button("删除档位")
+                                                                .icon(IconName::Trash)
+                                                                .icon_only()
+                                                                .small()
+                                                                .ghost()
+                                                                .aria_label(format_args!(
+                                                                    "删除推理档位 {idx}-{t_idx}"
+                                                                ))
+                                                                .tooltip("删除此推理档位")
+                                                                .clicked()
+                                                            {
+                                                                remove_tier = Some(t_idx);
+                                                            }
+                                                        });
+                                                    });
+                                            });
+                                        }
+                                        if let Some(ti) = remove_tier
+                                            && ti < prof.reasoning_levels.len()
+                                        {
+                                            prof.reasoning_levels.remove(ti);
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .button("添加档位")
+                                            .icon(IconName::Plus)
+                                            .small()
+                                            .ghost()
+                                            .aria_label(format_args!("添加推理档位 {idx}"))
+                                            .clicked()
+                                        {
+                                            let next = ["low", "medium", "high", "max", "xhigh", "minimal"]
+                                                .into_iter()
+                                                .find(|cand| {
+                                                    !prof
+                                                        .reasoning_levels
+                                                        .iter()
+                                                        .any(|t| t.level.eq_ignore_ascii_case(cand))
+                                                })
+                                                .unwrap_or("high");
+                                            prof.reasoning_levels.push(AiReasoningTierMapping {
+                                                level: next.to_owned(),
+                                                api_value: next.to_owned(),
+                                            });
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+
+                    ui.local_mut(
+                        ("ai_model_profile_draft", idx),
+                        ModelProfileCardDraft::default,
+                        |d| {
+                            d.expanded = expanded;
+                            d.ctx_text = ctx_text;
+                            d.out_text = out_text;
+                            d.synced_ctx = prof.context_window;
+                            d.synced_out = prof.max_output_tokens;
+                        },
+                    );
+                });
+            }
+            if let Some(rm) = remove_idx
+                && rm < profiles.len()
+            {
+                profiles.remove(rm);
+                changed = true;
+            }
+        }
+    });
+
+    if changed {
+        events.ai_profiles_updated = Some(profiles);
     }
 }
 

@@ -194,10 +194,13 @@ fn show_ai_surface(
     let dual_ai_surfaces = app.ai_panel_visible && active_tab_is_ai_chat;
     let has_active_ctx = has_workspace && app.ai.messages.is_empty() && app.has_active_ai_context();
     let ctx_usage = app.ai_context_usage();
+    let effective_model_info = app.effective_ai_model_info();
+    let model_supports_image = app.active_ai_model_supports_image();
     let cfg = &app.global_dir.config;
     let base_url = cfg.ai_base_url.as_str();
     let api_key = cfg.ai_api_key.as_str();
     let model = cfg.ai_model.as_str();
+    let custom_model_profiles = &cfg.ai_models;
     let reasoning_effort = cfg.ai_reasoning_effort.as_str();
     let clipboard = &app.clipboard;
     let ai = &mut app.ai;
@@ -261,7 +264,7 @@ fn show_ai_surface(
     let last_error = ai.last_error.as_deref();
     let models = &ai.models;
     let models_error = ai.models_error.as_deref();
-    let model_info = ai.model_info.as_ref();
+    let model_info = effective_model_info.as_ref();
     let model_info_error = ai.model_info_error.as_deref();
     let attached_label = ai.attached_context.as_ref().map(|c| c.label.as_str());
     let ai_input = &mut ai.input;
@@ -1411,7 +1414,14 @@ fn show_ai_surface(
                             if !has_workspace {
                                 return;
                             }
-                            let display_name = compact_model_label(model, model_max_chars);
+                            let active_profile_display = custom_model_profiles
+                                .iter()
+                                .find(|p| p.id.trim().eq_ignore_ascii_case(model.trim()))
+                                .map(|p| p.display_name())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(model);
+                            let display_name =
+                                compact_model_label(active_profile_display, model_max_chars);
                             let model_trig = ui
                                 .button(format_args!("{display_name} ▾"))
                                 .small()
@@ -1432,6 +1442,7 @@ fn show_ai_surface(
                                             ui,
                                             ai_model_filter,
                                             model,
+                                            custom_model_profiles,
                                             models,
                                             models_loading,
                                             models_error,
@@ -1707,6 +1718,16 @@ fn show_ai_surface(
                                             r.bg(t.accent.alpha(if is_dark { 0.22 } else { 0.12 }))
                                         })
                                         .children(|ui| {
+                                            let img_disabled = !model_supports_image
+                                                || pending_images.len() >= MAX_AI_MESSAGE_IMAGES;
+                                            let img_tip = if !model_supports_image {
+                                                "当前模型未启用图片输入（可在 AI 设置 → 自定义模型能力配置 中开启）"
+                                                    .to_owned()
+                                            } else {
+                                                format!(
+                                                    "附带图片（最多 {MAX_AI_MESSAGE_IMAGES} 张，也可直接 {mod_key}V 粘贴截图）"
+                                                )
+                                            };
                                             let show_btn = |ui: &mut Ui<'_>| {
                                                 if ui
                                                     .button("添加图片")
@@ -1714,14 +1735,9 @@ fn show_ai_surface(
                                                     .icon_only()
                                                     .small()
                                                     .ghost()
-                                                    .disabled(
-                                                        pending_images.len()
-                                                            >= MAX_AI_MESSAGE_IMAGES,
-                                                    )
+                                                    .disabled(img_disabled)
                                                     .aria_label("添加图片")
-                                                    .tooltip(format_args!(
-                                                        "附带图片（最多 {MAX_AI_MESSAGE_IMAGES} 张，也可直接 {mod_key}V 粘贴截图）"
-                                                    ))
+                                                    .tooltip(img_tip.as_str())
                                                     .clicked()
                                                 {
                                                     *action = Some(AiSidebarAction::PickImage);
@@ -1891,6 +1907,7 @@ fn show_model_picker_popover(
     ui: &mut Ui<'_>,
     filter: &mut String,
     current_model: &str,
+    custom_profiles: &[floatsuite_core::workspace::AiModelProfile],
     models: &[String],
     models_loading: bool,
     models_error: Option<&str>,
@@ -1949,16 +1966,35 @@ fn show_model_picker_popover(
         }
 
         let needle = filter.trim().to_ascii_lowercase();
-        let mut items: Vec<String> = models
-            .iter()
-            .filter(|m| needle.is_empty() || m.to_ascii_lowercase().contains(&needle))
-            .cloned()
-            .collect();
+        let mut items: Vec<(String, Option<String>)> = Vec::new();
+        for prof in custom_profiles {
+            let id = prof.id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            let display = prof.name.trim();
+            let matches_filter = needle.is_empty()
+                || id.to_ascii_lowercase().contains(&needle)
+                || display.to_ascii_lowercase().contains(&needle);
+            if matches_filter && !items.iter().any(|(existing, _)| existing == id) {
+                items.push((
+                    id.to_owned(),
+                    (!display.is_empty()).then(|| display.to_owned()),
+                ));
+            }
+        }
+        for m in models {
+            if (needle.is_empty() || m.to_ascii_lowercase().contains(&needle))
+                && !items.iter().any(|(existing, _)| existing == m)
+            {
+                items.push((m.clone(), None));
+            }
+        }
         if !current_model.is_empty()
-            && !items.iter().any(|m| m == current_model)
+            && !items.iter().any(|(m, _)| m == current_model)
             && (needle.is_empty() || current_model.to_ascii_lowercase().contains(&needle))
         {
-            items.insert(0, current_model.to_owned());
+            items.insert(0, (current_model.to_owned(), None));
         }
 
         if items.is_empty() {
@@ -1971,7 +2007,7 @@ fn show_model_picker_popover(
             let is_dark = t.is_dark();
             ui.scroll().w_fill().max_h(210).pr(8).children(|ui| {
                 ui.column().w_fill().gap(1).children(|ui| {
-                    for id in &items {
+                    for (id, custom_name) in &items {
                         ui.key(("ai_model_opt", id.as_str()), |ui| {
                             let is_active = id == current_model;
                             let active_bg =
@@ -1995,7 +2031,8 @@ fn show_model_picker_popover(
                                         }
                                     });
                                     ui.row().w_fill().min_w(0).children(|ui| {
-                                        ui.text(format_args!("{id}"))
+                                        let label = custom_name.as_deref().unwrap_or(id.as_str());
+                                        ui.text(format_args!("{label}"))
                                             .text_size(12.0)
                                             .when(is_active, |txt| txt.text_color(t.accent))
                                             .truncate();
@@ -2128,9 +2165,10 @@ fn show_context_usage_popover(
             });
 
         ui.column().w_fill().gap(4).children(|ui| {
-            let rows: [(&str, u64); 4] = [
+            let rows: [(&str, u64); 5] = [
                 ("系统提示词", usage.system_tokens),
                 ("历史对话", usage.history_tokens),
+                ("工具与协议", usage.tools_overhead_tokens),
                 ("附带流量", usage.attached_tokens),
                 ("当前输入", usage.draft_tokens),
             ];

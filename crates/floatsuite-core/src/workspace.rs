@@ -320,7 +320,10 @@ auto_save = false
 
 [layout]
 columns = 1
-group_order = ["connection", "generation", "agent_context", "advanced"]
+group_order = ["connection", "generation", "model_profiles", "agent_context", "advanced"]
+
+[layout.fields.models]
+hidden = true
 
 [layout.groups.connection]
 title = "服务商与连接"
@@ -337,8 +340,17 @@ items = [
   "model",
   "@slot:ai.model_info",
   "reasoning_effort",
+  "context_window",
   "max_tokens",
+  "temperature",
 ]
+
+[layout.groups.model_profiles]
+title = "自定义模型能力配置"
+description = "为网关/私有模型独立配置上下文窗口（支持 1M / 200K）、最大输出（384K）、文本/图片输入与推理档位 API 映射；优先级高于 models.dev"
+collapsible = true
+collapsed = false
+items = ["@slot:ai.model_profiles"]
 
 [layout.groups.agent_context]
 title = "Agent 与上下文"
@@ -381,7 +393,7 @@ default = ""
 
 [layout.fields.model]
 label = "默认模型"
-description = "可从接口返回的模型列表筛选，或直接输入任意模型 ID"
+description = "可从接口返回的模型列表或下方自定义模型筛选，也可直接输入任意模型 ID"
 placeholder = "gpt-4.1-mini"
 widget = "ai_model"
 mono = true
@@ -390,7 +402,7 @@ default = "gpt-4.1-mini"
 
 [layout.fields.reasoning_effort]
 label = "推理强度"
-description = "推理模型思考深度（对齐 Pi ThinkingLevel）；不传由服务端默认决定，遇到仅输出思考被截断时会自动降档重试"
+description = "推理模型思考深度（对齐 Pi ThinkingLevel + max）；若下方模型配置了档位映射，发送时自动按映射值转换"
 widget = "segmented"
 options = [
   "不传 | ",
@@ -399,17 +411,34 @@ options = [
   "中 | medium",
   "高 | high",
   "极高 | xhigh",
+  "最高 | max",
 ]
 locked = true
 default = ""
 
-[layout.fields.max_tokens]
-label = "最大输出 Tokens"
-description = "0 表示自动（默认 32768 并按上下文窗口安全钳位，支持 models.dev 的模型会自动按输出上限填充）"
+[layout.fields.context_window]
+label = "默认上下文窗口 (Tokens)"
+description = "0 表示自动（优先用下方模型能力配置，其次匹配 models.dev）；网关新模型查不到时可填如 1000000"
 placeholder = "0"
 min = 0
 locked = true
 default = 0
+
+[layout.fields.max_tokens]
+label = "默认最大输出 Tokens"
+description = "0 表示自动（优先用下方模型能力配置，其次 models.dev 输出上限，兜底 32768 并按上下文窗口安全钳位）"
+placeholder = "0"
+min = 0
+locked = true
+default = 0
+
+[layout.fields.temperature]
+label = "采样温度 (Temperature)"
+description = "留空表示不传（推荐，避免推理模型报错）；填写 0.0–2.0 时随请求下发"
+placeholder = "留空（不传）"
+mono = true
+locked = true
+default = ""
 
 [layout.fields.max_tool_rounds]
 label = "最大工具调用轮数"
@@ -678,6 +707,173 @@ impl Default for WorkbenchFileConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Parses human-friendly token counts such as `"1M"`, `"1.5m"`, `"384K"`, `"128,000"`, or `"0"`.
+/// Returns `Some(0)` for empty input so blank fields represent "auto".
+pub fn parse_token_count_input(raw: &str) -> Option<u64> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, ',' | '_' | ' '))
+        .collect();
+    if cleaned.is_empty() {
+        return Some(0);
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    let (num_str, mult): (&str, f64) = if let Some(s) = lower.strip_suffix('m') {
+        (s, 1_000_000.0)
+    } else if let Some(s) = lower.strip_suffix('k') {
+        (s, 1_000.0)
+    } else {
+        (lower.as_str(), 1.0)
+    };
+    if num_str.is_empty() {
+        return None;
+    }
+    if mult == 1.0 {
+        return num_str.parse::<u64>().ok();
+    }
+    let val: f64 = num_str.parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    Some((val * mult).round() as u64)
+}
+
+/// Formats a token count concisely for editable inputs (`1_000_000` -> `"1M"`, `384_000` -> `"384K"`,
+/// `0` -> `""`), preserving exact numbers when not an even `K`/`M` multiple.
+pub fn format_token_count_short(tokens: u64) -> String {
+    if tokens == 0 {
+        return String::new();
+    }
+    if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
+        return format!("{}M", tokens / 1_000_000);
+    }
+    if tokens >= 1_000_000 && tokens.is_multiple_of(100_000) {
+        return format!("{:.1}M", tokens as f64 / 1_000_000.0);
+    }
+    if tokens >= 1_000 && tokens.is_multiple_of(1_000) {
+        return format!("{}K", tokens / 1_000);
+    }
+    tokens.to_string()
+}
+
+/// One reasoning effort tier mapping (e.g. logical level `"max"` -> API parameter `"max"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiReasoningTierMapping {
+    pub level: String,
+    pub api_value: String,
+}
+
+impl Default for AiReasoningTierMapping {
+    fn default() -> Self {
+        Self {
+            level: "high".to_owned(),
+            api_value: "high".to_owned(),
+        }
+    }
+}
+
+/// Per-model capability profile stored under `[[models]]` in `~/.floatsuite/config/ai.toml`.
+///
+/// Overrides `models.dev` auto-detection for custom gateways or brand-new models so context
+/// window (`1M`), max output (`384K`), image input capability, and custom reasoning tier API
+/// mappings are always accurate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiModelProfile {
+    /// Exact model ID sent in API requests (e.g. `"auto/deepseek-v4.1-flash"`).
+    pub id: String,
+    /// Optional friendly display name shown in the UI (e.g. `"Deepseek-V4.1-Flash-Auto"`).
+    pub name: String,
+    /// Context window in tokens (`0` = fall back to global `context_window` / `models.dev`).
+    pub context_window: u64,
+    /// Max output tokens (`0` = fall back to global `max_tokens` / `models.dev` / Pi auto).
+    pub max_output_tokens: u64,
+    /// Whether this model accepts text input (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub input_text: bool,
+    /// Whether this model accepts image input (`image_url` multimodal attachments).
+    #[serde(default = "default_true")]
+    pub input_image: bool,
+    /// Whether reasoning effort control is enabled for this model.
+    #[serde(default)]
+    pub reasoning_enabled: bool,
+    /// Ordered `tier -> API value` mappings (e.g. `low->low`, `high->high`, `max->max`).
+    #[serde(default)]
+    pub reasoning_levels: Vec<AiReasoningTierMapping>,
+}
+
+impl Default for AiModelProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            context_window: 0,
+            max_output_tokens: 0,
+            input_text: true,
+            input_image: true,
+            reasoning_enabled: false,
+            reasoning_levels: Vec::new(),
+        }
+    }
+}
+
+impl AiModelProfile {
+    /// Standard default tier list seeded when a user enables reasoning levels on a custom model.
+    pub fn default_reasoning_levels() -> Vec<AiReasoningTierMapping> {
+        vec![
+            AiReasoningTierMapping {
+                level: "low".to_owned(),
+                api_value: "low".to_owned(),
+            },
+            AiReasoningTierMapping {
+                level: "high".to_owned(),
+                api_value: "high".to_owned(),
+            },
+            AiReasoningTierMapping {
+                level: "max".to_owned(),
+                api_value: "max".to_owned(),
+            },
+        ]
+    }
+
+    /// Returns the friendly display name if non-empty, otherwise the model `id`.
+    pub fn display_name(&self) -> &str {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() {
+            self.id.trim()
+        } else {
+            trimmed
+        }
+    }
+
+    /// Resolves the logical UI reasoning tier (e.g. `"high"`, `"max"`) to the configured API
+    /// parameter value. Returns `None` when reasoning is disabled on this profile or the tier is
+    /// empty / `"none"`.
+    pub fn resolve_reasoning_api_value(&self, ui_level: &str) -> Option<String> {
+        let lvl = ui_level.trim();
+        if lvl.is_empty() || lvl.eq_ignore_ascii_case("none") || !self.reasoning_enabled {
+            return None;
+        }
+        if let Some(mapped) = self
+            .reasoning_levels
+            .iter()
+            .find(|m| m.level.trim().eq_ignore_ascii_case(lvl))
+        {
+            let v = mapped.api_value.trim();
+            if !v.is_empty() {
+                return Some(v.to_owned());
+            }
+        }
+        Some(lvl.to_owned())
+    }
+}
+
 /// AI assistant settings persisted in `<root>/.floatsuite/config/ai.toml`.
 ///
 /// Talks to any OpenAI-compatible Chat Completions endpoint (`POST {base_url}/chat/completions`).
@@ -689,21 +885,31 @@ pub struct AiFileConfig {
     pub api_key: String,
     #[serde(default = "default_ai_model")]
     pub model: String,
-    /// `0` omits `max_tokens` from chat requests (auto-filled from models.dev output limit).
+    /// `0` means auto (use matching `models` profile -> `models.dev` context window).
+    #[serde(default)]
+    pub context_window: u64,
+    /// `0` means auto (use matching `models` profile -> `models.dev` output limit -> Pi default).
     pub max_tokens: u64,
-    /// Empty omits `reasoning_effort` from chat requests (auto-filled from models.dev levels).
+    /// Empty omits `temperature` from requests; numeric string (`"0.0"`–`"2.0"`) sends it.
+    #[serde(default)]
+    pub temperature: String,
+    /// Empty omits `reasoning_effort` from chat requests.
     pub reasoning_effort: String,
     /// models.dev catalog endpoint used to auto-fill model metadata / reasoning levels;
     /// set to an empty string to disable.
     #[serde(default = "default_models_dev_url")]
     pub models_dev_url: String,
-    /// Maximum consecutive Agent tool-calling rounds per assistant turn (`1..=200`, default `40`).
+    /// Maximum consecutive Agent tool-calling rounds per assistant turn (`0` = unlimited,
+    /// matching Pi; `1..=1000` sets an optional safety cap).
     #[serde(default = "default_ai_max_tool_rounds")]
     pub max_tool_rounds: usize,
     /// Automatic context compaction trigger threshold in percent of model context limit
     /// (`0` = disabled, `1..=95`, default `80`).
     #[serde(default = "default_ai_auto_compact_percent")]
     pub auto_compact_percent: u8,
+    /// Custom per-model capability profiles (`[[models]]`) overriding `models.dev`.
+    #[serde(default)]
+    pub models: Vec<AiModelProfile>,
 }
 
 impl Default for AiFileConfig {
@@ -712,11 +918,14 @@ impl Default for AiFileConfig {
             base_url: default_ai_base_url(),
             api_key: String::new(),
             model: default_ai_model(),
+            context_window: 0,
             max_tokens: 0,
+            temperature: String::new(),
             reasoning_effort: String::new(),
             models_dev_url: default_models_dev_url(),
             max_tool_rounds: default_ai_max_tool_rounds(),
             auto_compact_percent: default_ai_auto_compact_percent(),
+            models: Vec::new(),
         }
     }
 }
@@ -744,7 +953,11 @@ pub struct WorkspaceConfig {
     #[serde(default = "default_ai_model")]
     pub ai_model: String,
     #[serde(default)]
+    pub ai_context_window: u64,
+    #[serde(default)]
     pub ai_max_tokens: u64,
+    #[serde(default)]
+    pub ai_temperature: String,
     #[serde(default)]
     pub ai_reasoning_effort: String,
     #[serde(default = "default_models_dev_url")]
@@ -753,6 +966,8 @@ pub struct WorkspaceConfig {
     pub ai_max_tool_rounds: usize,
     #[serde(default = "default_ai_auto_compact_percent")]
     pub ai_auto_compact_percent: u8,
+    #[serde(default)]
+    pub ai_models: Vec<AiModelProfile>,
 }
 
 impl Default for WorkspaceConfig {
@@ -769,16 +984,29 @@ impl Default for WorkspaceConfig {
             ai_base_url: default_ai_base_url(),
             ai_api_key: String::new(),
             ai_model: default_ai_model(),
+            ai_context_window: 0,
             ai_max_tokens: 0,
+            ai_temperature: String::new(),
             ai_reasoning_effort: String::new(),
             ai_models_dev_url: default_models_dev_url(),
             ai_max_tool_rounds: default_ai_max_tool_rounds(),
             ai_auto_compact_percent: default_ai_auto_compact_percent(),
+            ai_models: Vec::new(),
         }
     }
 }
 
 impl WorkspaceConfig {
+    /// Finds a custom [`AiModelProfile`] matching `model_id` (case-insensitive exact match).
+    pub fn find_ai_model_profile(&self, model_id: &str) -> Option<&AiModelProfile> {
+        let needle = model_id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.ai_models
+            .iter()
+            .find(|p| p.id.trim().eq_ignore_ascii_case(needle))
+    }
     fn proxy_file(&self) -> ProxyFileConfig {
         ProxyFileConfig {
             listen_addr: self.listen_addr.clone(),
@@ -807,11 +1035,14 @@ impl WorkspaceConfig {
             base_url: self.ai_base_url.clone(),
             api_key: self.ai_api_key.clone(),
             model: self.ai_model.clone(),
+            context_window: self.ai_context_window,
             max_tokens: self.ai_max_tokens,
+            temperature: self.ai_temperature.clone(),
             reasoning_effort: self.ai_reasoning_effort.clone(),
             models_dev_url: self.ai_models_dev_url.clone(),
             max_tool_rounds: self.ai_max_tool_rounds.min(1000),
             auto_compact_percent: self.ai_auto_compact_percent.min(95),
+            models: self.ai_models.clone(),
         }
     }
 
@@ -833,11 +1064,14 @@ impl WorkspaceConfig {
             ai_base_url: ai.base_url,
             ai_api_key: ai.api_key,
             ai_model: ai.model,
+            ai_context_window: ai.context_window,
             ai_max_tokens: ai.max_tokens,
+            ai_temperature: ai.temperature,
             ai_reasoning_effort: ai.reasoning_effort,
             ai_models_dev_url: ai.models_dev_url,
             ai_max_tool_rounds: ai.max_tool_rounds.min(1000),
             ai_auto_compact_percent: ai.auto_compact_percent.min(95),
+            ai_models: ai.models,
         }
     }
 
@@ -889,10 +1123,20 @@ impl WorkspaceConfig {
                 workspace.ai_api_key.clone()
             },
             ai_model: pick_str(&workspace.ai_model, &global.ai_model, &def.ai_model),
+            ai_context_window: if workspace.ai_context_window == 0 {
+                global.ai_context_window
+            } else {
+                workspace.ai_context_window
+            },
             ai_max_tokens: if workspace.ai_max_tokens == 0 {
                 global.ai_max_tokens
             } else {
                 workspace.ai_max_tokens
+            },
+            ai_temperature: if workspace.ai_temperature.trim().is_empty() {
+                global.ai_temperature.clone()
+            } else {
+                workspace.ai_temperature.clone()
             },
             ai_reasoning_effort: if workspace.ai_reasoning_effort.trim().is_empty() {
                 global.ai_reasoning_effort.clone()
@@ -915,6 +1159,11 @@ impl WorkspaceConfig {
                 global.ai_auto_compact_percent.min(95)
             } else {
                 workspace.ai_auto_compact_percent.min(95)
+            },
+            ai_models: if workspace.ai_models.is_empty() {
+                global.ai_models.clone()
+            } else {
+                workspace.ai_models.clone()
             },
         }
     }
@@ -2348,6 +2597,19 @@ where
                     .and_then(|l| l.get("groups"))
                     .and_then(toml::Value::as_table)
                     .is_some_and(|g| g.contains_key("agent_context"));
+            let is_pre_model_profiles_ai_builtin = is_ai_file
+                && raw_tbl
+                    .get("meta")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|m| m.get("title"))
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|t| matches!(t, "AI 助手" | "AI 助手配置"))
+                && !raw_tbl
+                    .get("layout")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|l| l.get("groups"))
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|g| g.contains_key("model_profiles"));
             let is_legacy_capped_ai_rounds = is_ai_file
                 && raw_tbl
                     .get("layout")
@@ -2361,11 +2623,14 @@ where
                     == Some(1);
             let is_missing_ai_agent_keys = is_ai_file
                 && (!raw_tbl.contains_key("max_tool_rounds")
-                    || !raw_tbl.contains_key("auto_compact_percent"));
+                    || !raw_tbl.contains_key("auto_compact_percent")
+                    || !raw_tbl.contains_key("context_window")
+                    || !raw_tbl.contains_key("temperature"));
             let needs_builtin_upgrade = is_pre_groups_builtin
                 || is_pre_burp_proxy_builtin
                 || is_pre_runtime_plugins_builtin
                 || is_pre_agent_ai_builtin
+                || is_pre_model_profiles_ai_builtin
                 || is_legacy_capped_ai_rounds;
             if (has_legacy
                 || !has_meta
@@ -2417,7 +2682,12 @@ where
                     {
                         raw_tbl.insert("max_tool_rounds".to_owned(), toml::Value::Integer(0));
                     }
-                    for key in ["max_tool_rounds", "auto_compact_percent"] {
+                    for key in [
+                        "context_window",
+                        "temperature",
+                        "max_tool_rounds",
+                        "auto_compact_percent",
+                    ] {
                         if let Some(val) = default_val_tbl.get(key) {
                             raw_tbl
                                 .entry(key.to_owned())
@@ -4122,11 +4392,23 @@ default = 40
             ai_base_url: "https://api.deepseek.com/v1".to_owned(),
             ai_api_key: "sk-global-key".to_owned(),
             ai_model: "deepseek-reasoner".to_owned(),
+            ai_context_window: 1_000_000,
             ai_max_tokens: 8192,
+            ai_temperature: "0.2".to_owned(),
             ai_reasoning_effort: "high".to_owned(),
             ai_models_dev_url: "https://models.dev/api.json".to_owned(),
             ai_max_tool_rounds: 60,
             ai_auto_compact_percent: 70,
+            ai_models: vec![AiModelProfile {
+                id: "auto/deepseek-v4.1-flash".to_owned(),
+                name: "Deepseek-V4.1-Flash-Auto".to_owned(),
+                context_window: 1_000_000,
+                max_output_tokens: 384_000,
+                input_text: true,
+                input_image: true,
+                reasoning_enabled: true,
+                reasoning_levels: AiModelProfile::default_reasoning_levels(),
+            }],
         };
 
         // 1) Fresh workspace with factory defaults inherits all global fields (except open_tabs).
@@ -4139,10 +4421,19 @@ default = 40
         assert_eq!(merged_default.ai_base_url, "https://api.deepseek.com/v1");
         assert_eq!(merged_default.ai_api_key, "sk-global-key");
         assert_eq!(merged_default.ai_model, "deepseek-reasoner");
+        assert_eq!(merged_default.ai_context_window, 1_000_000);
         assert_eq!(merged_default.ai_max_tokens, 8192);
+        assert_eq!(merged_default.ai_temperature, "0.2");
         assert_eq!(merged_default.ai_reasoning_effort, "high");
         assert_eq!(merged_default.ai_max_tool_rounds, 60);
         assert_eq!(merged_default.ai_auto_compact_percent, 70);
+        assert_eq!(merged_default.ai_models.len(), 1);
+        assert_eq!(
+            merged_default
+                .find_ai_model_profile("auto/deepseek-v4.1-flash")
+                .map(|p| p.max_output_tokens),
+            Some(384_000)
+        );
         assert!(merged_default.open_tabs.is_empty());
 
         // 2) Workspace overriding only `ai_model`, `listen_addr`, `disabled_plugins`, and disabling
@@ -4425,5 +4716,62 @@ columns = 1
             global.rename_entry(&agents_md, "HACKED.md"),
             Err(WorkspaceError::ProtectedPath(_))
         ));
+    }
+
+    #[test]
+    fn ai_model_profiles_and_token_count_parser_roundtrip() {
+        assert_eq!(parse_token_count_input("1M"), Some(1_000_000));
+        assert_eq!(parse_token_count_input("1.5m"), Some(1_500_000));
+        assert_eq!(parse_token_count_input("384K"), Some(384_000));
+        assert_eq!(parse_token_count_input("128,000"), Some(128_000));
+        assert_eq!(parse_token_count_input("  "), Some(0));
+        assert_eq!(parse_token_count_input("abc"), None);
+
+        assert_eq!(format_token_count_short(1_000_000), "1M");
+        assert_eq!(format_token_count_short(1_500_000), "1.5M");
+        assert_eq!(format_token_count_short(384_000), "384K");
+        assert_eq!(format_token_count_short(131_072), "131072");
+        assert_eq!(format_token_count_short(0), "");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut global = GlobalConfigDir::open(dir.path().to_path_buf()).expect("open");
+        let profile = AiModelProfile {
+            id: "auto/deepseek-v4.1-flash".to_owned(),
+            name: "Deepseek-V4.1-Flash-Auto".to_owned(),
+            context_window: 1_000_000,
+            max_output_tokens: 384_000,
+            input_text: true,
+            input_image: true,
+            reasoning_enabled: true,
+            reasoning_levels: vec![
+                AiReasoningTierMapping {
+                    level: "low".to_owned(),
+                    api_value: "low".to_owned(),
+                },
+                AiReasoningTierMapping {
+                    level: "high".to_owned(),
+                    api_value: "high".to_owned(),
+                },
+                AiReasoningTierMapping {
+                    level: "max".to_owned(),
+                    api_value: "max_thinking".to_owned(),
+                },
+            ],
+        };
+        assert_eq!(
+            profile.resolve_reasoning_api_value("max").as_deref(),
+            Some("max_thinking")
+        );
+        assert_eq!(profile.resolve_reasoning_api_value("none"), None);
+
+        global.config.ai_context_window = 200_000;
+        global.config.ai_temperature = "0.2".to_owned();
+        global.config.ai_models = vec![profile.clone()];
+        global.save_ai_config().expect("save ai config");
+
+        let reopened = GlobalConfigDir::open(dir.path().to_path_buf()).expect("reopen");
+        assert_eq!(reopened.config.ai_context_window, 200_000);
+        assert_eq!(reopened.config.ai_temperature, "0.2");
+        assert_eq!(reopened.config.ai_models, vec![profile]);
     }
 }

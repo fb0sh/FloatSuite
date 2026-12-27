@@ -37,8 +37,8 @@ use floatsuite_core::storage::{
     HistoryDetail, HistoryFilter, HistorySearchHit, HistorySearchSection, HistorySummary,
 };
 use floatsuite_core::workspace::{
-    FileTreeNode, GlobalConfigDir, RecentWorkspaces, SidebarPins, TrustedWorkspaces, Workspace,
-    WorkspaceConfig, is_path_symlink, remove_symlink_only,
+    AiModelProfile, FileTreeNode, GlobalConfigDir, RecentWorkspaces, SidebarPins,
+    TrustedWorkspaces, Workspace, WorkspaceConfig, is_path_symlink, remove_symlink_only,
 };
 use floatsuite_plugin::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionRequestData,
@@ -2354,6 +2354,9 @@ pub struct PendingAiWriteApproval {
 pub struct AiContextUsage {
     pub system_tokens: u64,
     pub history_tokens: u64,
+    /// Tool schema definitions + mid-turn tool call/result & wire overhead so the popover
+    /// breakdown reconciles accurately with API-reported `prompt_tokens`.
+    pub tools_overhead_tokens: u64,
     pub attached_tokens: u64,
     pub draft_tokens: u64,
     pub total_tokens: u64,
@@ -2978,10 +2981,18 @@ impl FloatSuiteApp {
             if let Some(v) = tbl.get("models_dev_url").and_then(toml::Value::as_str) {
                 dir.config.ai_models_dev_url = v.to_owned();
             }
+            if let Some(v) = tbl.get("context_window").and_then(toml::Value::as_integer)
+                && v >= 0
+            {
+                dir.config.ai_context_window = v as u64;
+            }
             if let Some(v) = tbl.get("max_tokens").and_then(toml::Value::as_integer)
                 && v >= 0
             {
                 dir.config.ai_max_tokens = v as u64;
+            }
+            if let Some(v) = tbl.get("temperature").and_then(toml::Value::as_str) {
+                dir.config.ai_temperature = v.to_owned();
             }
             if let Some(v) = tbl.get("reasoning_effort").and_then(toml::Value::as_str) {
                 dir.config.ai_reasoning_effort = v.to_owned();
@@ -2997,6 +3008,11 @@ impl FloatSuiteApp {
                 && v >= 0
             {
                 dir.config.ai_auto_compact_percent = (v as u64).min(95) as u8;
+            }
+            if let Some(models_val) = tbl.get("models")
+                && let Ok(parsed_models) = models_val.clone().try_into::<Vec<AiModelProfile>>()
+            {
+                dir.config.ai_models = parsed_models;
             }
         }
     }
@@ -6004,7 +6020,7 @@ impl FloatSuiteApp {
     }
 
     /// Persists the mutated `ai_*` fields into `~/.floatsuite/config/ai.toml`.
-    pub(crate) fn persist_ai_config(&mut self) -> Result<(), String> {
+    pub fn persist_ai_config(&mut self) -> Result<(), String> {
         let ai_cfg = self.global_dir.ai_config_path();
         self.guard_programmatic_config_save(&ai_cfg)?;
         self.global_dir
@@ -6014,17 +6030,153 @@ impl FloatSuiteApp {
         Ok(())
     }
 
-    fn build_ai_chat_config(&self) -> AiChatConfig {
+    /// Returns effective metadata for the active AI model by overlaying any user-defined
+    /// `AiModelProfile` (`[[models]]` in `ai.toml`) and top-level `context_window` / `max_tokens`
+    /// overrides onto `models.dev` metadata.
+    pub fn effective_ai_model_info(&self) -> Option<AiModelInfo> {
         let eff = self.effective_config();
+        let profile = eff.find_ai_model_profile(&eff.ai_model);
+        let base = self.ai.model_info.clone();
+
+        if let Some(prof) = profile {
+            let mut info = base.unwrap_or_else(|| AiModelInfo {
+                provider: "自定义".to_owned(),
+                id: prof.id.clone(),
+                name: prof.display_name().to_owned(),
+                reasoning: prof.reasoning_enabled,
+                reasoning_options: Vec::new(),
+                temperature: true,
+                tool_call: true,
+                limit_context: None,
+                limit_output: None,
+                cost_input: None,
+                cost_output: None,
+                modalities_input: Vec::new(),
+                modalities_output: vec!["text".to_owned()],
+            });
+            if !prof.name.trim().is_empty() {
+                info.name = prof.name.trim().to_owned();
+            }
+            if info.provider.is_empty() {
+                info.provider = "自定义".to_owned();
+            }
+            if prof.context_window > 0 {
+                info.limit_context = Some(prof.context_window);
+            } else if eff.ai_context_window > 0 {
+                info.limit_context = Some(eff.ai_context_window);
+            }
+            if prof.max_output_tokens > 0 {
+                info.limit_output = Some(prof.max_output_tokens);
+            } else if eff.ai_max_tokens > 0 {
+                info.limit_output = Some(eff.ai_max_tokens);
+            }
+            info.reasoning = prof.reasoning_enabled;
+            info.reasoning_options = if prof.reasoning_enabled {
+                let mut opts: Vec<String> = prof
+                    .reasoning_levels
+                    .iter()
+                    .map(|m| m.level.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if opts.is_empty() {
+                    opts = AiModelProfile::default_reasoning_levels()
+                        .into_iter()
+                        .map(|m| m.level)
+                        .collect();
+                }
+                opts
+            } else {
+                Vec::new()
+            };
+            let mut mods = Vec::new();
+            if prof.input_text {
+                mods.push("text".to_owned());
+            }
+            if prof.input_image {
+                mods.push("image".to_owned());
+            }
+            info.modalities_input = mods;
+            return Some(info);
+        }
+
+        if eff.ai_context_window > 0 || eff.ai_max_tokens > 0 {
+            let mut info = base.unwrap_or_else(|| AiModelInfo {
+                provider: "自定义".to_owned(),
+                id: eff.ai_model.clone(),
+                name: eff.ai_model.clone(),
+                reasoning: !eff.ai_reasoning_effort.trim().is_empty(),
+                reasoning_options: Vec::new(),
+                temperature: true,
+                tool_call: true,
+                limit_context: None,
+                limit_output: None,
+                cost_input: None,
+                cost_output: None,
+                modalities_input: vec!["text".to_owned(), "image".to_owned()],
+                modalities_output: vec!["text".to_owned()],
+            });
+            if eff.ai_context_window > 0 {
+                info.limit_context = Some(eff.ai_context_window);
+            }
+            if eff.ai_max_tokens > 0 {
+                info.limit_output = Some(eff.ai_max_tokens);
+            }
+            return Some(info);
+        }
+
+        base
+    }
+
+    /// Returns whether the currently selected AI model accepts image input attachments.
+    /// Defaults to `true` when unknown so users are never blocked on uncatalogued vision models.
+    pub fn active_ai_model_supports_image(&self) -> bool {
+        let eff = self.effective_config();
+        if let Some(prof) = eff.find_ai_model_profile(&eff.ai_model) {
+            return prof.input_image;
+        }
+        self.ai
+            .model_info
+            .as_ref()
+            .filter(|i| !i.modalities_input.is_empty())
+            .is_none_or(|i| {
+                i.modalities_input
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case("image") || m.eq_ignore_ascii_case("vision"))
+            })
+    }
+
+    pub fn build_ai_chat_config(&self) -> AiChatConfig {
+        let eff = self.effective_config();
+        let profile = eff.find_ai_model_profile(&eff.ai_model);
+        let eff_info = self.effective_ai_model_info();
+        let max_tokens = profile
+            .filter(|p| p.max_output_tokens > 0)
+            .map(|p| p.max_output_tokens)
+            .or_else(|| (eff.ai_max_tokens > 0).then_some(eff.ai_max_tokens))
+            .or_else(|| eff_info.as_ref().and_then(|i| i.limit_output))
+            .unwrap_or(0);
+        let reasoning_effort = if let Some(prof) = profile {
+            prof.resolve_reasoning_api_value(&eff.ai_reasoning_effort)
+                .unwrap_or_default()
+        } else {
+            eff.ai_reasoning_effort.clone()
+        };
+        let temperature = eff
+            .ai_temperature
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.0..=2.0).contains(v));
         AiChatConfig {
             base_url: eff.ai_base_url,
             api_key: eff.ai_api_key,
             model: eff.ai_model,
-            max_tokens: eff.ai_max_tokens,
-            reasoning_effort: eff.ai_reasoning_effort,
+            max_tokens,
+            temperature,
+            reasoning_effort,
             max_tool_rounds: eff.ai_max_tool_rounds.min(1000),
             auto_compact_percent: eff.ai_auto_compact_percent.min(95),
-            context_limit_tokens: self.ai.model_info.as_ref().and_then(|i| i.limit_context),
+            context_limit_tokens: eff_info.and_then(|i| i.limit_context),
         }
     }
 
@@ -6125,51 +6277,59 @@ impl FloatSuiteApp {
     }
 
     /// Applies models.dev metadata: stores the info card and auto-fills `max_tokens` (from
-    /// `limit.output`) and `reasoning_effort` (default reasoning level) when unset/incompatible.
+    /// `limit.output`) and `reasoning_effort` (default reasoning level) when unset/incompatible
+    /// — unless the active model has an explicit user-defined `AiModelProfile` in `ai.toml`.
     fn apply_ai_model_info(&mut self, info: AiModelInfo) {
+        let has_custom_profile = self
+            .global_dir
+            .config
+            .find_ai_model_profile(&self.global_dir.config.ai_model)
+            .is_some();
         let mut config_changed = false;
-        let target_cfg = &mut self.global_dir.config;
-        if info.reasoning_options.is_empty() {
-            if !info.reasoning && !target_cfg.ai_reasoning_effort.is_empty() {
-                target_cfg.ai_reasoning_effort.clear();
-                config_changed = true;
-            }
-        } else if !info
-            .reasoning_options
-            .iter()
-            .any(|level| level == &target_cfg.ai_reasoning_effort)
-        {
-            let default_level = info
+        if !has_custom_profile {
+            let target_cfg = &mut self.global_dir.config;
+            if info.reasoning_options.is_empty() {
+                if !info.reasoning && !target_cfg.ai_reasoning_effort.is_empty() {
+                    target_cfg.ai_reasoning_effort.clear();
+                    config_changed = true;
+                }
+            } else if !info
                 .reasoning_options
                 .iter()
-                .find(|level| level.as_str() == "medium")
-                .or_else(|| {
-                    info.reasoning_options
-                        .iter()
-                        .find(|level| level.as_str() == "high")
-                })
-                .or_else(|| {
-                    info.reasoning_options
-                        .iter()
-                        .find(|level| level.as_str() != "none")
-                })
-                .or_else(|| info.reasoning_options.first());
-            if let Some(level) = default_level {
-                target_cfg.ai_reasoning_effort = level.clone();
-                config_changed = true;
-            }
-        }
-        if let Some(limit_output) = info.limit_output {
-            let limit = limit_output.clamp(1, 1_000_000);
-            let previous_auto = self.ai.auto_max_tokens;
-            if target_cfg.ai_max_tokens == 0
-                || Some(target_cfg.ai_max_tokens) == previous_auto
-                || target_cfg.ai_max_tokens > limit
+                .any(|level| level == &target_cfg.ai_reasoning_effort)
             {
-                target_cfg.ai_max_tokens = limit;
-                config_changed = true;
+                let default_level = info
+                    .reasoning_options
+                    .iter()
+                    .find(|level| level.as_str() == "medium")
+                    .or_else(|| {
+                        info.reasoning_options
+                            .iter()
+                            .find(|level| level.as_str() == "high")
+                    })
+                    .or_else(|| {
+                        info.reasoning_options
+                            .iter()
+                            .find(|level| level.as_str() != "none")
+                    })
+                    .or_else(|| info.reasoning_options.first());
+                if let Some(level) = default_level {
+                    target_cfg.ai_reasoning_effort = level.clone();
+                    config_changed = true;
+                }
             }
-            self.ai.auto_max_tokens = Some(limit);
+            if let Some(limit_output) = info.limit_output {
+                let limit = limit_output.clamp(1, 1_000_000);
+                let previous_auto = self.ai.auto_max_tokens;
+                if target_cfg.ai_max_tokens == 0
+                    || Some(target_cfg.ai_max_tokens) == previous_auto
+                    || target_cfg.ai_max_tokens > limit
+                {
+                    target_cfg.ai_max_tokens = limit;
+                    config_changed = true;
+                }
+                self.ai.auto_max_tokens = Some(limit);
+            }
         }
         self.ai.model_info = Some(info);
         self.ai.model_info_loading = false;
@@ -6388,17 +6548,32 @@ impl FloatSuiteApp {
             tok
         };
         let draft_tokens = input_tokens + queued_tokens;
-        let (base_total, from_api) = match self.ai.last_usage_tokens {
+        static AI_TOOLS_SCHEMA_TOKENS: OnceLock<u64> = OnceLock::new();
+        let tools_schema_tokens = *AI_TOOLS_SCHEMA_TOKENS.get_or_init(|| {
+            estimate_tokens(&crate::ai_tools::tool_definitions_json().to_string())
+        });
+        let (base_total, tools_overhead_tokens, from_api) = match self.ai.last_usage_tokens {
             Some(api_total) if self.ai.last_usage_msg_count == self.ai.messages.len() => {
-                (api_total, true)
+                let overhead = api_total.saturating_sub(system_tokens + history_tokens);
+                (api_total, overhead, true)
             }
-            _ => (system_tokens + history_tokens, false),
+            _ => {
+                let overhead = if self.workspace.is_some() {
+                    tools_schema_tokens
+                } else {
+                    0
+                };
+                (system_tokens + history_tokens + overhead, overhead, false)
+            }
         };
         let total_tokens = base_total + attached_tokens + draft_tokens;
-        let limit_tokens = self.ai.model_info.as_ref().and_then(|i| i.limit_context);
+        let limit_tokens = self
+            .effective_ai_model_info()
+            .and_then(|i| i.limit_context);
         AiContextUsage {
             system_tokens,
             history_tokens,
+            tools_overhead_tokens,
             attached_tokens,
             draft_tokens,
             total_tokens,
