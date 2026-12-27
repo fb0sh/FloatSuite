@@ -13,7 +13,7 @@
 | `.floatsuite/config/*.toml` | 代理、插件禁用、工作台键位与 AI 助手配置文件（默认自带 `[meta]` + `[layout]`，含中文文案、`locked = true` 与字段 `default`） | `[meta]` + `[layout]` 驱动的所见即所得 `可视化 \| 源码` 编辑器（带「恢复默认」与保存热加载） | 是（受保护，禁止删除/重命名） |
 | `.floatsuite/plugins` | 工作区插件目录（内含 `*.plugin/` 目录包） | 可渲染目录：单击直接打开 `TabKind::Plugins` 插件管理页，仅点击左侧小箭头展开 | 是（目录受保护） |
 | `.floatsuite/repeater/*.http`（及工作区任意 `.http`） | HTTP 重放请求文件（二进制 Body 自动 `# @body-encoding base64`） | `TabKind::Repeater` | `repeater` 目录受保护，内部 `.http` 可编辑删除 |
-| `.floatsuite/plugins/*.plugin/` | 工作区 QuickJS-NG 目录包插件（入口 `index.js`，可内置资源 via `floatsuite.bundle`） | 可渲染目录：单击直接打开 `TabKind::Plugin` 纯渲染页，仅点击左侧小箭头展开编辑源码 | 否 |
+| `.floatsuite/plugins/*.plugin/` | 工作区 QuickJS-NG 目录包插件（支持 `package.json` 入口或默认 `index.js`、相对 ESM/JSON 子模块、纯 JS `node_modules` 及 `floatsuite.bundle` 资源） | 可渲染目录：单击直接打开 `TabKind::Plugin` 纯渲染页，仅点击左侧小箭头展开编辑源码（自动隐藏 `node_modules/`） | 否 |
 
 ## Winc 风格界面与交互约定
 

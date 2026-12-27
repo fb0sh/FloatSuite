@@ -239,13 +239,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "check_plugin",
-                "description": "在独立隔离的 QuickJS + 内存 SQLite 沙箱中全面校验指定的 .plugin/ 目录包（支持工作区 `.floatsuite/plugins/<name>.plugin` 或全局 `~/.floatsuite/plugins/<name>.plugin` 目录及其 `index.js`，拒绝旧单文件格式）：编译语法、manifest 与 actions 契约、floatsuite.bundle 资源读取、render(ctx) 页面结构 Schema（含出错位置 JSON 片段），并支持传入模拟 test_request / test_response / test_event / test_task 进行无副作用 dry-run（自动同步执行派发的 onTask，汇报未覆盖的 unreached_hooks 与捕获的 logs）。每次新建或修改插件后必须调用此工具确认通过。",
+                "description": "在独立隔离的 QuickJS + 临时 .floatsuite/data/ 沙箱中全面校验指定的 .plugin/ 目录包（支持工作区 `.floatsuite/plugins/<name>.plugin` 或全局 `~/.floatsuite/plugins/<name>.plugin` 目录、入口脚本或包内任意子模块路径，自动解析 package.json 入口、相对子模块与 node_modules 依赖，拒绝旧单文件格式）：编译语法、manifest 与 actions 契约、floatsuite.bundle 资源读取、render(ctx) 页面结构 Schema（含出错位置 JSON 片段），并支持传入模拟 test_request / test_response / test_event / test_task 进行无副作用 dry-run（自动同步执行派发的 onTask，汇报未覆盖的 unreached_hooks 与捕获的 logs）。每次新建或修改插件后必须调用此工具确认通过。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "工作区 `.floatsuite/plugins/<name>.plugin` 或全局 `~/.floatsuite/plugins/<name>.plugin` 目录包路径及其 index.js"
+                            "description": "工作区 `.floatsuite/plugins/<name>.plugin` 或全局 `~/.floatsuite/plugins/<name>.plugin` 目录包路径、入口文件或包内子模块路径"
                         },
                         "test_request": {
                             "type": "object",

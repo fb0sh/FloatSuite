@@ -280,7 +280,7 @@ export function onSearch(query, ctx) {
 | **Interactive 池** | `onEvent` / `onAction` | `30 s`（`500..600000 ms`） | 默认 `2` 线程（可配 `1..16`）；支持同步/`async` 发包、轻量外部命令与工作台交互 |
 | **Background Task 池** | `onTask(name, payload, task)` | 默认 `600 s` / 上限 `1800 s`（最高 `86400 s`） | 默认 `4` 线程（可配 `1..64`），单插件上限 `8`（可配 `1..256`），全局上限 `64`（可配 `1..1024`）；停用/重载/切换工作区自动取消 |
 
-其他上限：单 VM 内存默认 `128 MiB`（可在 `plugins.toml` 配 `16..2048 MiB`，栈 `1 MiB`）；`http.batch` 最大并发默认 `64`（可配 `1..512`）；`state` / `bundle` `16 MiB`；`file` 单文件 `64 MiB`；`records` `50,000` 条；`db` 单插件 `32` 张表、单次查询 `20,000` 行 / `5 s`。
+其他上限：单 VM 内存默认 `128 MiB`（可在 `plugins.toml` 配 `16..2048 MiB`，栈 `1 MiB`）；`http.batch` 最大并发默认 `64`（可配 `1..512`）；`floatsuite.data` / `floatsuite.bundle` 单文件上限 `16 MiB`；`floatsuite.file` 单文件 `64 MiB`；`floatsuite.data.sqlite()` 单次查询上限 `20,000` 行 / `5 s`；单个导入模块上限 `4 MiB`、每 VM 上下文最多 `512` 个模块。
 
 ---
 
