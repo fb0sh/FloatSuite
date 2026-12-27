@@ -2987,9 +2987,9 @@ impl FloatSuiteApp {
                 dir.config.ai_reasoning_effort = v.to_owned();
             }
             if let Some(v) = tbl.get("max_tool_rounds").and_then(toml::Value::as_integer)
-                && v >= 1
+                && v >= 0
             {
-                dir.config.ai_max_tool_rounds = (v as usize).clamp(1, 200);
+                dir.config.ai_max_tool_rounds = (v as usize).min(1000);
             }
             if let Some(v) = tbl
                 .get("auto_compact_percent")
@@ -6022,7 +6022,7 @@ impl FloatSuiteApp {
             model: eff.ai_model,
             max_tokens: eff.ai_max_tokens,
             reasoning_effort: eff.ai_reasoning_effort,
-            max_tool_rounds: eff.ai_max_tool_rounds.clamp(1, 200),
+            max_tool_rounds: eff.ai_max_tool_rounds.min(1000),
             auto_compact_percent: eff.ai_auto_compact_percent.min(95),
             context_limit_tokens: self.ai.model_info.as_ref().and_then(|i| i.limit_context),
         }

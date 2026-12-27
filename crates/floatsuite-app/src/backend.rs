@@ -1739,10 +1739,22 @@ where
         messages.iter().map(AiWireMessage::to_json).collect();
     let mut payload_opts = AiRoundPayloadOpts::for_agent_loop(workspace_ctx.is_some());
     let mut emitted_content_before = false;
-    let max_rounds = cfg.max_tool_rounds.clamp(1, 200);
+    // Pi-aligned default: `0` means unlimited tool rounds (runs until the model finishes
+    // naturally or the user cancels). Any positive value acts as an optional safety cap.
+    let max_rounds: Option<usize> = (cfg.max_tool_rounds > 0).then(|| cfg.max_tool_rounds.min(1000));
     let mut last_reported_tokens: Option<u64> = None;
+    let mut round = 0usize;
 
-    for round in 0..max_rounds {
+    loop {
+        if let Some(cap) = max_rounds
+            && round >= cap
+        {
+            return Ok(AiAgentLoopOutcome {
+                hit_tool_round_limit: true,
+                truncated_by_length: false,
+                rounds_used: cap,
+            });
+        }
         if *cancel_rx.borrow() {
             return Err((true, String::new()));
         }
@@ -2198,7 +2210,8 @@ where
         // Mid-loop Pi-aligned auto-compaction: triggers when context exceeds
         // `min(auto_compact_percent, context_limit - 16384)` and preserves the latest 20K tokens
         // verbatim so recent file reads and edits are never lost to amnesia.
-        if round + 1 < max_rounds
+        let has_more_rounds = max_rounds.is_none_or(|cap| round + 1 < cap);
+        if has_more_rounds
             && cfg.auto_compact_percent > 0
             && wire_messages.len() > 4
         {
@@ -2227,13 +2240,8 @@ where
                 on_in_loop_compact(freed);
             }
         }
+        round = round.saturating_add(1);
     }
-
-    Ok(AiAgentLoopOutcome {
-        hit_tool_round_limit: true,
-        truncated_by_length: false,
-        rounds_used: max_rounds,
-    })
 }
 
 async fn fetch_ai_models_async(
@@ -6060,7 +6068,7 @@ mod tests {
             model: "test-model".to_owned(),
             max_tokens: 0,
             reasoning_effort: String::new(),
-            max_tool_rounds: 10,
+            max_tool_rounds: 0,
             auto_compact_percent: 80,
             context_limit_tokens: Some(128_000),
         };

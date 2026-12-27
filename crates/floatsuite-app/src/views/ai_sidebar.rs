@@ -1083,7 +1083,7 @@ fn show_ai_surface(
             if !sending && !compacting && (hit_tool_round_limit || truncated_by_length) {
                 let notice_text = if hit_tool_round_limit {
                     format!(
-                        "已达到最大工具调用轮数上限（{last_rounds_used} 轮），可在 AI 设置中调高 max_tool_rounds"
+                        "已达到最大工具调用轮数上限（{last_rounds_used} 轮），可在 AI 设置中将 max_tool_rounds 设为 0（不限）"
                     )
                 } else {
                     "本次回复因达到输出长度上限（length）而被截断".to_owned()

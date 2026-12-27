@@ -413,12 +413,13 @@ default = 0
 
 [layout.fields.max_tool_rounds]
 label = "最大工具调用轮数"
-description = "单次回复最多连续执行的 Agent 工具轮数（1–200，默认 100），达到上限后可一键继续执行"
+description = "0 表示不限轮数（与 Pi 一致，可随时点停止中断）；设为正整数（1–1000）时作为安全上限"
 unit = "轮"
-min = 1
-max = 200
+placeholder = "0"
+min = 0
+max = 1000
 locked = true
-default = 100
+default = 0
 
 [layout.fields.auto_compact_percent]
 label = "自动压缩上下文阈值"
@@ -483,7 +484,7 @@ fn default_models_dev_url() -> String {
 }
 
 fn default_ai_max_tool_rounds() -> usize {
-    100
+    0
 }
 
 fn default_ai_auto_compact_percent() -> u8 {
@@ -809,7 +810,7 @@ impl WorkspaceConfig {
             max_tokens: self.ai_max_tokens,
             reasoning_effort: self.ai_reasoning_effort.clone(),
             models_dev_url: self.ai_models_dev_url.clone(),
-            max_tool_rounds: self.ai_max_tool_rounds.clamp(1, 200),
+            max_tool_rounds: self.ai_max_tool_rounds.min(1000),
             auto_compact_percent: self.ai_auto_compact_percent.min(95),
         }
     }
@@ -835,7 +836,7 @@ impl WorkspaceConfig {
             ai_max_tokens: ai.max_tokens,
             ai_reasoning_effort: ai.reasoning_effort,
             ai_models_dev_url: ai.models_dev_url,
-            ai_max_tool_rounds: ai.max_tool_rounds.clamp(1, 200),
+            ai_max_tool_rounds: ai.max_tool_rounds.min(1000),
             ai_auto_compact_percent: ai.auto_compact_percent.min(95),
         }
     }
@@ -904,9 +905,9 @@ impl WorkspaceConfig {
                 workspace.ai_models_dev_url.clone()
             },
             ai_max_tool_rounds: if workspace.ai_max_tool_rounds == def.ai_max_tool_rounds {
-                global.ai_max_tool_rounds.clamp(1, 200)
+                global.ai_max_tool_rounds.min(1000)
             } else {
-                workspace.ai_max_tool_rounds.clamp(1, 200)
+                workspace.ai_max_tool_rounds.min(1000)
             },
             ai_auto_compact_percent: if workspace.ai_auto_compact_percent
                 == def.ai_auto_compact_percent
@@ -2264,7 +2265,7 @@ where
 {
     if path.is_file() {
         let content = fs::read_to_string(path)?;
-        let parsed: T = toml::from_str(&content)?;
+        let mut parsed: T = toml::from_str(&content)?;
         // Backfill built-in `[meta]` + `[layout]` (and cleanly upgrade legacy `[_meta]` files)
         // without altering any existing user keys or values.
         if let Ok(mut raw_tbl) = toml::from_str::<toml::Table>(&content) {
@@ -2347,13 +2348,25 @@ where
                     .and_then(|l| l.get("groups"))
                     .and_then(toml::Value::as_table)
                     .is_some_and(|g| g.contains_key("agent_context"));
+            let is_legacy_capped_ai_rounds = is_ai_file
+                && raw_tbl
+                    .get("layout")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|l| l.get("fields"))
+                    .and_then(toml::Value::as_table)
+                    .and_then(|f| f.get("max_tool_rounds"))
+                    .and_then(toml::Value::as_table)
+                    .and_then(|fld| fld.get("min"))
+                    .and_then(toml::Value::as_integer)
+                    == Some(1);
             let is_missing_ai_agent_keys = is_ai_file
                 && (!raw_tbl.contains_key("max_tool_rounds")
                     || !raw_tbl.contains_key("auto_compact_percent"));
             let needs_builtin_upgrade = is_pre_groups_builtin
                 || is_pre_burp_proxy_builtin
                 || is_pre_runtime_plugins_builtin
-                || is_pre_agent_ai_builtin;
+                || is_pre_agent_ai_builtin
+                || is_legacy_capped_ai_rounds;
             if (has_legacy
                 || !has_meta
                 || !has_layout
@@ -2394,6 +2407,16 @@ where
                     && let Ok(toml::Value::Table(default_val_tbl)) =
                         toml::Value::try_from(T::default())
                 {
+                    // Migrate untouched historical factory defaults (40 / 100) from the old
+                    // min=1 schema to 0 (unlimited, matching Pi) while preserving any custom cap.
+                    if is_legacy_capped_ai_rounds
+                        && raw_tbl
+                            .get("max_tool_rounds")
+                            .and_then(toml::Value::as_integer)
+                            .is_some_and(|v| matches!(v, 40 | 100))
+                    {
+                        raw_tbl.insert("max_tool_rounds".to_owned(), toml::Value::Integer(0));
+                    }
                     for key in ["max_tool_rounds", "auto_compact_percent"] {
                         if let Some(val) = default_val_tbl.get(key) {
                             raw_tbl
@@ -2404,6 +2427,11 @@ where
                 }
                 if let Ok(updated) = toml::to_string_pretty(&raw_tbl) {
                     let _ = atomic_write(path, updated.as_bytes());
+                    if is_legacy_capped_ai_rounds
+                        && let Ok(reparsed) = toml::from_str::<T>(&updated)
+                    {
+                        parsed = reparsed;
+                    }
                 }
             }
         }
@@ -3696,7 +3724,7 @@ mod tests {
         assert_eq!(global.config.ai_max_tokens, 0);
         assert!(global.config.ai_reasoning_effort.is_empty());
         assert_eq!(global.config.ai_models_dev_url, "https://models.dev/api.json");
-        assert_eq!(global.config.ai_max_tool_rounds, 100);
+        assert_eq!(global.config.ai_max_tool_rounds, 0);
         assert_eq!(global.config.ai_auto_compact_percent, 80);
 
         global.config.ai_base_url = "http://127.0.0.1:9000/v1".to_string();
@@ -3763,7 +3791,7 @@ items = ["base_url", "api_key"]
         assert_eq!(upgraded.config.ai_api_key, "sk-keep-me");
         assert_eq!(upgraded.config.ai_model, "custom-model-v2");
         assert_eq!(upgraded.config.ai_max_tokens, 4096);
-        assert_eq!(upgraded.config.ai_max_tool_rounds, 100);
+        assert_eq!(upgraded.config.ai_max_tool_rounds, 0);
         assert_eq!(upgraded.config.ai_auto_compact_percent, 80);
 
         let disk_raw = fs::read_to_string(&legacy_ai_path).expect("read upgraded ai.toml");
@@ -3782,7 +3810,7 @@ items = ["base_url", "api_key"]
         );
         assert_eq!(
             disk_tbl.get("max_tool_rounds").and_then(toml::Value::as_integer),
-            Some(100)
+            Some(0)
         );
         assert_eq!(
             disk_tbl
@@ -3790,6 +3818,60 @@ items = ["base_url", "api_key"]
                 .and_then(toml::Value::as_integer),
             Some(80)
         );
+
+        // Earlier min=1 ai.toml with old factory default `max_tool_rounds = 40` smoothly upgrades
+        // to 0 (unlimited), while an explicit custom cap like `15` is preserved.
+        let capped_dir = tempfile::tempdir().expect("capped tempdir");
+        let capped_cfg_dir = capped_dir.path().join("config");
+        fs::create_dir_all(&capped_cfg_dir).expect("mkdir capped config");
+        fs::write(
+            capped_cfg_dir.join("ai.toml"),
+            r#"
+base_url = "https://api.example/v1"
+api_key = "sk-old"
+model = "m"
+max_tool_rounds = 40
+auto_compact_percent = 80
+
+[meta]
+title = "AI 助手"
+locked = true
+
+[layout.fields.max_tool_rounds]
+min = 1
+max = 200
+default = 40
+"#,
+        )
+        .expect("write capped ai.toml");
+        let migrated = GlobalConfigDir::open(capped_dir.path().to_path_buf()).expect("migrate");
+        assert_eq!(migrated.config.ai_max_tool_rounds, 0);
+
+        let custom_dir = tempfile::tempdir().expect("custom tempdir");
+        let custom_cfg_dir = custom_dir.path().join("config");
+        fs::create_dir_all(&custom_cfg_dir).expect("mkdir custom config");
+        fs::write(
+            custom_cfg_dir.join("ai.toml"),
+            r#"
+base_url = "https://api.example/v1"
+api_key = "sk-custom"
+model = "m"
+max_tool_rounds = 15
+auto_compact_percent = 80
+
+[meta]
+title = "AI 助手"
+locked = true
+
+[layout.fields.max_tool_rounds]
+min = 1
+max = 200
+default = 40
+"#,
+        )
+        .expect("write custom ai.toml");
+        let kept = GlobalConfigDir::open(custom_dir.path().to_path_buf()).expect("keep custom");
+        assert_eq!(kept.config.ai_max_tool_rounds, 15);
         assert!(
             disk_tbl
                 .get("layout")
