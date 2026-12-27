@@ -1816,8 +1816,8 @@ fn winc_keymap_presets_tab_switching_and_terminal_focus_arbitration() {
     h.shortcut(Shortcut::parse(focus_2).expect("parse focus_2"));
     assert_eq!(h.app.active_tab_id, Some(second_id));
 
-    // Mod+Shift+G switches sidebar to Modules; Mod+Shift+E switches back to Files.
-    h.shortcut(Shortcut::parse("mod-shift-g").expect("parse mod-shift-g"));
+    // Ctrl+Shift+G switches sidebar to Modules; Mod+Shift+E switches back to Files.
+    h.shortcut(Shortcut::parse("ctrl-shift-g").expect("parse ctrl-shift-g"));
     assert_eq!(h.app.sidebar_mode, SidebarMode::Modules);
     h.shortcut(Shortcut::parse("mod-shift-e").expect("parse mod-shift-e"));
     assert_eq!(h.app.sidebar_mode, SidebarMode::Files);

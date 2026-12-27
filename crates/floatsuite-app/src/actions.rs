@@ -169,114 +169,128 @@ pub fn build_keymap() -> Keymap {
     build_keymap_for(KeymapPreset::default())
 }
 
-/// Builds a Winc-aligned keymap for the chosen `preset` and current OS.
-pub fn build_keymap_for(preset: KeymapPreset) -> Keymap {
-    let common = Keymap::new()
-        .bind("mod-s", Cmd::SaveActiveTab)
-        .bind("mod-r", Cmd::ToggleAiPanel)
-        .bind("mod-,", Cmd::OpenSettings)
-        .bind("mod-enter", Cmd::SendRepeater)
-        .bind("mod-shift-i", Cmd::ToggleIntercept)
-        .bind("mod-o", Cmd::OpenFolder)
-        .bind("mod-f", Cmd::FindInFile)
-        .bind("f3", Cmd::FindNext)
-        .bind("shift-f3", Cmd::FindPrev)
-        .bind("mod-shift-f", Cmd::FindInFiles)
-        .bind("mod-shift-h", Cmd::ReplaceInFiles)
-        .bind("mod-p", Cmd::QuickOpen)
-        .bind("ctrl-g", Cmd::GoToLine)
-        .bind("ctrl-tab", Cmd::NextTab)
-        .bind("ctrl-shift-tab", Cmd::PrevTab);
+/// Returns the `(shortcut_spec, Cmd)` bindings for `preset` and target platform (`is_macos`).
+///
+/// Factored out from [`build_keymap_for`] so unit tests verify both macOS and PC/Linux keymaps
+/// for duplicate-binding panics on every host OS.
+fn keymap_bindings(preset: KeymapPreset, is_macos: bool) -> Vec<(&'static str, Cmd)> {
+    let mut bindings = vec![
+        ("mod-s", Cmd::SaveActiveTab),
+        ("mod-r", Cmd::ToggleAiPanel),
+        ("mod-,", Cmd::OpenSettings),
+        ("mod-enter", Cmd::SendRepeater),
+        ("mod-shift-i", Cmd::ToggleIntercept),
+        ("mod-o", Cmd::OpenFolder),
+        ("mod-f", Cmd::FindInFile),
+        ("f3", Cmd::FindNext),
+        ("shift-f3", Cmd::FindPrev),
+        ("mod-shift-f", Cmd::FindInFiles),
+        ("mod-shift-h", Cmd::ReplaceInFiles),
+        ("mod-p", Cmd::QuickOpen),
+        ("ctrl-g", Cmd::GoToLine),
+        ("ctrl-tab", Cmd::NextTab),
+        ("ctrl-shift-tab", Cmd::PrevTab),
+    ];
 
-    #[cfg(target_os = "macos")]
-    let common = common
-        .bind("alt-cmd-f", Cmd::ReplaceInFile)
-        .bind("cmd-g", Cmd::FindNext)
-        .bind("shift-cmd-g", Cmd::FindPrev);
-
-    #[cfg(not(target_os = "macos"))]
-    let common = common.bind("ctrl-h", Cmd::ReplaceInFile);
+    if is_macos {
+        bindings.extend_from_slice(&[
+            ("alt-cmd-f", Cmd::ReplaceInFile),
+            ("cmd-g", Cmd::FindNext),
+            ("shift-cmd-g", Cmd::FindPrev),
+        ]);
+    } else {
+        bindings.push(("ctrl-h", Cmd::ReplaceInFile));
+    }
 
     match preset {
-        KeymapPreset::VsCode => build_vscode_keymap(common),
-        KeymapPreset::Idea => build_idea_keymap(common),
+        KeymapPreset::VsCode => {
+            bindings.extend_from_slice(&[
+                ("mod-b", Cmd::ToggleSidebar),
+                ("mod-shift-e", Cmd::ShowSidebarFiles),
+                // Matches VS Code: `Ctrl+Shift+G` on both macOS (`⌃⇧G`) and PC (`Ctrl+Shift+G`),
+                // avoiding a collision with macOS's standard `⇧⌘G` (`FindPrev`).
+                ("ctrl-shift-g", Cmd::ShowSidebarModules),
+                ("ctrl-`", Cmd::ToggleBottomTerminal),
+                ("mod-j", Cmd::ToggleBottomTerminal),
+                ("mod-n", Cmd::NewRepeater),
+                ("ctrl-shift-`", Cmd::NewTerminal),
+                ("mod-shift-t", Cmd::NewTerminal),
+                ("mod-w", Cmd::CloseActiveTab),
+            ]);
+            if is_macos {
+                bindings.extend_from_slice(&[
+                    ("cmd-shift-]", Cmd::NextTab),
+                    ("cmd-shift-[", Cmd::PrevTab),
+                    ("ctrl-1", Cmd::FocusTab1),
+                    ("ctrl-2", Cmd::FocusTab2),
+                    ("ctrl-3", Cmd::FocusTab3),
+                    ("ctrl-4", Cmd::FocusTab4),
+                    ("ctrl-5", Cmd::FocusTab5),
+                    ("ctrl-6", Cmd::FocusTab6),
+                    ("ctrl-7", Cmd::FocusTab7),
+                    ("ctrl-8", Cmd::FocusTab8),
+                    ("ctrl-9", Cmd::FocusTab9),
+                ]);
+            } else {
+                bindings.extend_from_slice(&[
+                    ("ctrl-f4", Cmd::CloseActiveTab),
+                    ("ctrl-pagedown", Cmd::NextTab),
+                    ("ctrl-pageup", Cmd::PrevTab),
+                    ("alt-1", Cmd::FocusTab1),
+                    ("alt-2", Cmd::FocusTab2),
+                    ("alt-3", Cmd::FocusTab3),
+                    ("alt-4", Cmd::FocusTab4),
+                    ("alt-5", Cmd::FocusTab5),
+                    ("alt-6", Cmd::FocusTab6),
+                    ("alt-7", Cmd::FocusTab7),
+                    ("alt-8", Cmd::FocusTab8),
+                    ("alt-9", Cmd::FocusTab9),
+                ]);
+            }
+        }
+        KeymapPreset::Idea => {
+            bindings.extend_from_slice(&[
+                ("mod-shift-f12", Cmd::ToggleSidebar),
+                ("alt-f12", Cmd::ToggleBottomTerminal),
+                ("mod-shift-t", Cmd::NewTerminal),
+            ]);
+            if is_macos {
+                bindings.extend_from_slice(&[
+                    ("cmd-1", Cmd::ShowSidebarFiles),
+                    ("cmd-2", Cmd::ShowSidebarModules),
+                    ("cmd-3", Cmd::ShowSidebarSearch),
+                    ("cmd-l", Cmd::GoToLine),
+                    ("cmd-n", Cmd::NewRepeater),
+                    ("cmd-w", Cmd::CloseActiveTab),
+                    ("cmd-shift-]", Cmd::NextTab),
+                    ("ctrl-right", Cmd::NextTab),
+                    ("cmd-shift-[", Cmd::PrevTab),
+                    ("ctrl-left", Cmd::PrevTab),
+                ]);
+            } else {
+                bindings.extend_from_slice(&[
+                    ("alt-1", Cmd::ShowSidebarFiles),
+                    ("alt-2", Cmd::ShowSidebarModules),
+                    ("alt-3", Cmd::ShowSidebarSearch),
+                    ("alt-insert", Cmd::NewRepeater),
+                    ("mod-n", Cmd::NewRepeater),
+                    ("ctrl-f4", Cmd::CloseActiveTab),
+                    ("alt-right", Cmd::NextTab),
+                    ("alt-left", Cmd::PrevTab),
+                ]);
+            }
+        }
     }
+
+    bindings
 }
 
-fn build_vscode_keymap(base: Keymap) -> Keymap {
-    let km = base
-        .bind("mod-b", Cmd::ToggleSidebar)
-        .bind("mod-shift-e", Cmd::ShowSidebarFiles)
-        .bind("mod-shift-g", Cmd::ShowSidebarModules)
-        .bind("ctrl-`", Cmd::ToggleBottomTerminal)
-        .bind("mod-j", Cmd::ToggleBottomTerminal)
-        .bind("mod-n", Cmd::NewRepeater)
-        .bind("ctrl-shift-`", Cmd::NewTerminal)
-        .bind("mod-shift-t", Cmd::NewTerminal)
-        .bind("mod-w", Cmd::CloseActiveTab);
-
-    #[cfg(target_os = "macos")]
-    let km = km
-        .bind("cmd-shift-]", Cmd::NextTab)
-        .bind("cmd-shift-[", Cmd::PrevTab)
-        .bind("ctrl-1", Cmd::FocusTab1)
-        .bind("ctrl-2", Cmd::FocusTab2)
-        .bind("ctrl-3", Cmd::FocusTab3)
-        .bind("ctrl-4", Cmd::FocusTab4)
-        .bind("ctrl-5", Cmd::FocusTab5)
-        .bind("ctrl-6", Cmd::FocusTab6)
-        .bind("ctrl-7", Cmd::FocusTab7)
-        .bind("ctrl-8", Cmd::FocusTab8)
-        .bind("ctrl-9", Cmd::FocusTab9);
-
-    #[cfg(not(target_os = "macos"))]
-    let km = km
-        .bind("ctrl-f4", Cmd::CloseActiveTab)
-        .bind("ctrl-pagedown", Cmd::NextTab)
-        .bind("ctrl-pageup", Cmd::PrevTab)
-        .bind("alt-1", Cmd::FocusTab1)
-        .bind("alt-2", Cmd::FocusTab2)
-        .bind("alt-3", Cmd::FocusTab3)
-        .bind("alt-4", Cmd::FocusTab4)
-        .bind("alt-5", Cmd::FocusTab5)
-        .bind("alt-6", Cmd::FocusTab6)
-        .bind("alt-7", Cmd::FocusTab7)
-        .bind("alt-8", Cmd::FocusTab8)
-        .bind("alt-9", Cmd::FocusTab9);
-
-    km
-}
-
-fn build_idea_keymap(base: Keymap) -> Keymap {
-    let km = base
-        .bind("mod-shift-f12", Cmd::ToggleSidebar)
-        .bind("alt-f12", Cmd::ToggleBottomTerminal)
-        .bind("mod-shift-t", Cmd::NewTerminal);
-
-    #[cfg(target_os = "macos")]
-    let km = km
-        .bind("cmd-1", Cmd::ShowSidebarFiles)
-        .bind("cmd-2", Cmd::ShowSidebarModules)
-        .bind("cmd-3", Cmd::ShowSidebarSearch)
-        .bind("cmd-l", Cmd::GoToLine)
-        .bind("cmd-n", Cmd::NewRepeater)
-        .bind("cmd-w", Cmd::CloseActiveTab)
-        .bind("cmd-shift-]", Cmd::NextTab)
-        .bind("ctrl-right", Cmd::NextTab)
-        .bind("cmd-shift-[", Cmd::PrevTab)
-        .bind("ctrl-left", Cmd::PrevTab);
-
-    #[cfg(not(target_os = "macos"))]
-    let km = km
-        .bind("alt-1", Cmd::ShowSidebarFiles)
-        .bind("alt-2", Cmd::ShowSidebarModules)
-        .bind("alt-3", Cmd::ShowSidebarSearch)
-        .bind("alt-insert", Cmd::NewRepeater)
-        .bind("mod-n", Cmd::NewRepeater)
-        .bind("ctrl-f4", Cmd::CloseActiveTab)
-        .bind("alt-right", Cmd::NextTab)
-        .bind("alt-left", Cmd::PrevTab);
-
+/// Builds a Winc-aligned keymap for the chosen `preset` and current OS.
+pub fn build_keymap_for(preset: KeymapPreset) -> Keymap {
+    let mut km = Keymap::new();
+    for (spec, cmd) in keymap_bindings(preset, cfg!(target_os = "macos")) {
+        km = km.bind(spec, cmd);
+    }
     km
 }
 
@@ -374,4 +388,47 @@ pub fn format_shortcut(shortcut: Shortcut) -> String {
 /// Returns the formatted primary shortcut bound to `cmd` in the active `Ui` keymap.
 pub fn cmd_shortcut_label(ui: &Ui<'_>, cmd: Cmd) -> String {
     ui.key_for(cmd).map(format_shortcut).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn resolve_for_os(spec: &str, is_macos: bool) -> Shortcut {
+        let mut normalized = Vec::new();
+        for part in spec.split('-') {
+            if part.eq_ignore_ascii_case("mod") {
+                normalized.push(if is_macos { "cmd" } else { "ctrl" });
+            } else {
+                normalized.push(part);
+            }
+        }
+        let resolved = normalized.join("-");
+        Shortcut::parse(&resolved)
+            .unwrap_or_else(|| panic!("invalid shortcut `{spec}` (resolved `{resolved}`)"))
+    }
+
+    #[test]
+    fn all_presets_have_no_duplicate_shortcuts_on_macos_or_pc() {
+        for preset in [KeymapPreset::VsCode, KeymapPreset::Idea] {
+            // Also verify `build_keymap_for` does not panic on the host OS.
+            let _ = build_keymap_for(preset);
+
+            for is_macos in [false, true] {
+                let mut seen: HashMap<Shortcut, (&'static str, Cmd)> = HashMap::new();
+                for (spec, cmd) in keymap_bindings(preset, is_macos) {
+                    let shortcut = resolve_for_os(spec, is_macos);
+                    if let Some((prev_spec, prev_cmd)) = seen.insert(shortcut, (spec, cmd)) {
+                        panic!(
+                            "duplicate shortcut on {} ({:?}): `{prev_spec}` ({prev_cmd:?}) collides with `{spec}` ({cmd:?})",
+                            if is_macos { "macOS" } else { "PC/Linux" },
+                            preset,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
