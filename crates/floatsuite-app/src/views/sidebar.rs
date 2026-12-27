@@ -752,37 +752,61 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     // `.floatsuite` below: identical chevron gutter, icon alignment line, guide
                     // lines, and recursive folder expansion. Nodes are borrowed directly from
                     // cached trees with zero `FileTreeNode` subtree cloning.
-                    if ws_root.is_some() && !app.tree_pinned.is_empty() {
-                        let pinned_nodes: Vec<PinnedNodeRef<'_>> = app
-                            .tree_pinned
-                            .iter()
-                            .map(|item| {
-                                find_node_in_all_trees(
-                                    &app.floatsuite_tree,
-                                    &app.global_tree,
-                                    &app.file_tree,
-                                    ws_floatsuite_dir,
-                                    global_root,
-                                    &item.path,
-                                )
-                                .map(PinnedNodeRef::Borrowed)
-                                .unwrap_or_else(|| {
-                                    PinnedNodeRef::Fallback(FileTreeNode {
-                                        name: path_name_cow(&item.path).into_owned(),
-                                        path: item.path.clone(),
-                                        is_dir: item.is_dir,
-                                        is_http_file: !item.is_dir
-                                            && item
-                                                .path
-                                                .extension()
-                                                .and_then(|e| e.to_str())
-                                                .is_some_and(|e| e.eq_ignore_ascii_case("http")),
-                                        is_symlink: false,
-                                        children: Vec::new(),
+                    let pinned_nodes: Vec<PinnedNodeRef<'_>> =
+                        if ws_root.is_some() && !app.tree_pinned.is_empty() {
+                            app.tree_pinned
+                                .iter()
+                                .map(|item| {
+                                    find_node_in_all_trees(
+                                        &app.floatsuite_tree,
+                                        &app.global_tree,
+                                        &app.file_tree,
+                                        ws_floatsuite_dir,
+                                        global_root,
+                                        &item.path,
+                                    )
+                                    .map(PinnedNodeRef::Borrowed)
+                                    .unwrap_or_else(|| {
+                                        PinnedNodeRef::Fallback(FileTreeNode {
+                                            name: path_name_cow(&item.path).into_owned(),
+                                            path: item.path.clone(),
+                                            is_dir: item.is_dir,
+                                            is_http_file: !item.is_dir
+                                                && item
+                                                    .path
+                                                    .extension()
+                                                    .and_then(|e| e.to_str())
+                                                    .is_some_and(|e| {
+                                                        e.eq_ignore_ascii_case("http")
+                                                    }),
+                                            is_symlink: false,
+                                            children: Vec::new(),
+                                        })
                                     })
                                 })
-                            })
-                            .collect();
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                    let (_, win_h) = ui.window_size();
+                    let global_expanded = ws_root.is_some()
+                        && !app.global_tree.is_empty()
+                        && app.tree_expanded.contains(global_root);
+                    let pinned_visible_rows =
+                        count_visible_pinned_nodes(&pinned_nodes, &app.pinned_tree_expanded);
+                    let global_visible_rows = if global_expanded {
+                        count_visible_nodes(&app.global_tree, &app.tree_expanded)
+                    } else {
+                        0
+                    };
+                    let (pinned_max_h, global_max_h) = compute_sidebar_section_caps(
+                        win_h,
+                        pinned_visible_rows,
+                        global_visible_rows,
+                        global_expanded,
+                    );
+
+                    if !pinned_nodes.is_empty() {
                         let needs_scroll =
                             !app.pinned_tree_expanded.is_empty() || pinned_nodes.len() > 6;
                         let pinned_ctx = TreeRenderCtx {
@@ -810,7 +834,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     let (_, sp_resp) = ui
                                         .scroll()
                                         .w_fill()
-                                        .max_h(260)
+                                        .max_h(pinned_max_h)
                                         .children_with_response(|ui| {
                                             ui.key("sidebar_pinned_tree", |ui| {
                                                 ui.tree(&mut app.tree_selected)
@@ -990,7 +1014,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             // create a new file in the workspace root (matching Winc), or
                             // right-click for workspace root actions.
                             if let Some(root) = ws_root {
-                                ui.stack().w_fill().h(180).children(|ui| {
+                                ui.stack().w_fill().h(72).children(|ui| {
                                     let empty_resp = ui
                                         .canvas(Sizing::FILL, Sizing::FILL)
                                         .track_pointer()
@@ -1065,7 +1089,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     // top divider, single compact collapsible row without a grey background band
                     // or redundant second header line.
                     if ws_root.is_some() && !app.global_tree.is_empty() {
-                        let global_expanded = app.tree_expanded.contains(global_root);
                         let global_ctx = TreeRenderCtx {
                             badge_section: BadgeSection::Global,
                             ..ctx
@@ -1099,7 +1122,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     let (_, gs_resp) = ui
                                         .scroll()
                                         .w_fill()
-                                        .max_h(220)
+                                        .max_h(global_max_h)
                                         .px(6)
                                         .py(4)
                                         .children_with_response(|ui| {
@@ -2894,9 +2917,114 @@ fn icon_for_dir(
     }
 }
 
+fn count_visible_nodes(nodes: &[FileTreeNode], expanded: &BTreeSet<PathBuf>) -> usize {
+    let mut count = 0usize;
+    for node in nodes {
+        count += 1;
+        if node.is_dir && expanded.contains(&node.path) {
+            count += count_visible_nodes(&node.children, expanded);
+        }
+    }
+    count
+}
+
+fn count_visible_pinned_nodes(
+    pinned_nodes: &[PinnedNodeRef<'_>],
+    expanded: &BTreeSet<PathBuf>,
+) -> usize {
+    let mut count = 0usize;
+    for item in pinned_nodes {
+        let node = item.as_node();
+        count += 1;
+        if node.is_dir && expanded.contains(&node.path) {
+            count += count_visible_nodes(&node.children, expanded);
+        }
+    }
+    count
+}
+
+/// Computes generous dynamic height caps `(pinned_max_h, global_max_h)` for the top Pinned
+/// section and bottom `~/.floatsuite` dock so expanding either section pushes its divider
+/// smoothly across available sidebar height instead of hitting a tiny fixed 220/260px ceiling,
+/// while still preserving a minimum breathing slice (`~96pt`) for the middle workspace tree.
+fn compute_sidebar_section_caps(
+    win_h: f32,
+    pinned_visible_rows: usize,
+    global_visible_rows: usize,
+    global_expanded: bool,
+) -> (f32, f32) {
+    const CHROME_H: f32 = 96.0;
+    const MIN_MAIN_H: f32 = 96.0;
+    const COLLAPSED_GLOBAL_H: f32 = 36.0;
+    const ROW_H: f32 = 28.0;
+
+    let body_h = (win_h - CHROME_H).max(320.0);
+    if !global_expanded {
+        let pinned_cap = (body_h - MIN_MAIN_H - COLLAPSED_GLOBAL_H).max(240.0);
+        return (pinned_cap, COLLAPSED_GLOBAL_H);
+    }
+
+    let flex_budget = (body_h - MIN_MAIN_H).max(260.0);
+    let pinned_desired = if pinned_visible_rows == 0 {
+        0.0
+    } else {
+        pinned_visible_rows as f32 * ROW_H + 40.0
+    };
+    let global_desired = if global_visible_rows == 0 {
+        COLLAPSED_GLOBAL_H
+    } else {
+        global_visible_rows as f32 * ROW_H + 20.0
+    };
+
+    if pinned_desired + global_desired <= flex_budget {
+        let pinned_cap = (flex_budget - global_desired).max(120.0);
+        let global_cap = (flex_budget - pinned_desired).max(160.0);
+        return (pinned_cap, global_cap);
+    }
+
+    let half = flex_budget * 0.5;
+    if pinned_desired <= half {
+        (
+            pinned_desired.max(96.0),
+            (flex_budget - pinned_desired).max(160.0),
+        )
+    } else if global_desired <= half {
+        (
+            (flex_budget - global_desired).max(160.0),
+            global_desired.max(96.0),
+        )
+    } else {
+        (half.max(140.0), half.max(140.0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_section_caps_expand_generously_and_balance_when_both_overflow() {
+        // Pinned expanded while global is collapsed: divider pushes far past old 260pt ceiling.
+        let (p_cap, _) = compute_sidebar_section_caps(860.0, 14, 0, false);
+        assert!(
+            p_cap > 550.0,
+            "pinned cap should let divider push generously down, got {p_cap}"
+        );
+
+        // Global expanded deeply while pinned stays compact (3 rows): global gets unused budget
+        // and pushes far past old 220pt ceiling.
+        let (p_cap2, g_cap2) = compute_sidebar_section_caps(860.0, 3, 24, true);
+        assert!(p_cap2 >= 120.0);
+        assert!(
+            g_cap2 > 480.0,
+            "global cap should absorb unused pinned budget and push far past 220pt, got {g_cap2}"
+        );
+
+        // Both pinned and global overflow heavily -> split fairly 50/50 while reserving middle tree.
+        let (p_both, g_both) = compute_sidebar_section_caps(860.0, 30, 30, true);
+        assert!((p_both - g_both).abs() < 1.0);
+        assert!(p_both > 300.0 && p_both + g_both <= 860.0 - 96.0 - 90.0);
+    }
 
     #[test]
     fn dot_floatsuite_data_dir_renders_with_database_icon() {

@@ -8477,4 +8477,86 @@ fn sidebar_trailing_badge_stays_left_of_scrollbar_gutter() {
     );
 }
 
+#[test]
+fn sidebar_pinned_and_global_sections_push_dividers_past_legacy_fixed_caps() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pinned_folder = dir.path().join("big-pinned");
+    fs::create_dir_all(&pinned_folder).expect("mkdir big-pinned");
+    for i in 0..14 {
+        fs::write(pinned_folder.join(format!("p-{i:02}.js")), "export {};").expect("write p");
+    }
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 900),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    // 1) Pin & expand `big-pinned` (14 children -> ~450pt total). The pinned section must grow
+    //    well past the old 260pt ceiling so `p-13.js` is rendered directly without cramped clipping.
+    h.app.toggle_sidebar_pin(pinned_folder.clone());
+    h.app.pinned_tree_expanded.insert(pinned_folder.clone());
+    h.frame();
+    h.frame();
+
+    let first_pinned = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .find(|el| el.name() == Some("p-00.js"))
+        .expect("p-00.js visible")
+        .rect();
+    let last_pinned = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .find(|el| el.name() == Some("p-13.js"))
+        .expect("p-13.js visible")
+        .rect();
+    let pinned_span = (last_pinned.y + last_pinned.h) - first_pinned.y;
+    assert!(
+        pinned_span > 300.0,
+        "expanded pinned folder should push divider past legacy 260pt cap (span={pinned_span})"
+    );
+    let main_floatsuite_row = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .find(|el| el.name() == Some(".floatsuite"))
+        .expect(".floatsuite visible")
+        .rect();
+    assert!(
+        main_floatsuite_row.y >= last_pinned.y + last_pinned.h - 2.0,
+        "divider and .floatsuite ({main_floatsuite_row:?}) must be pushed cleanly below expanded pinned items ({last_pinned:?})"
+    );
+
+    // 2) Collapse pinned folder, populate global `~/.floatsuite/plugins` with 12 entries, and
+    //    expand global `~/.floatsuite` -> global dock must expand well past the old 220pt cap!
+    h.app.pinned_tree_expanded.clear();
+    let global_root = h.app.global_dir.root.clone();
+    let global_plugins = global_root.join("plugins");
+    fs::create_dir_all(&global_plugins).expect("mkdir global plugins");
+    for i in 0..12 {
+        fs::write(global_plugins.join(format!("g-{i:02}.js")), "export {};").expect("write g");
+    }
+    h.app.refresh_file_tree();
+    h.app.tree_expanded.insert(global_root);
+    h.app.tree_expanded.insert(global_plugins);
+    h.frame();
+    h.frame();
+
+    let first_global = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .find(|el| el.name() == Some("g-00.js"))
+        .expect("g-00.js visible")
+        .rect();
+    let last_global = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .find(|el| el.name() == Some("g-11.js"))
+        .expect("g-11.js visible")
+        .rect();
+    let global_span = (last_global.y + last_global.h) - first_global.y;
+    assert!(
+        global_span > 260.0,
+        "expanded ~/.floatsuite dock should push divider up past legacy 220pt cap (span={global_span})"
+    );
+}
+
 
