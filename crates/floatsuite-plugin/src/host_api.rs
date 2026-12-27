@@ -214,6 +214,7 @@ pub struct PluginStateStore {
     workspace_root: Arc<RwLock<Option<PathBuf>>>,
     proxy_addr: Arc<RwLock<Option<String>>>,
     network_rules: Arc<RwLock<floatsuite_core::proxy_rules::ProxyRuntimeRules>>,
+    runtime_config: Arc<RwLock<floatsuite_core::workspace::PluginRuntimeConfig>>,
     host_event_sink: Arc<RwLock<Option<HostEventSink>>>,
     clipboard: Arc<RwLock<Arc<dyn ClipboardProvider>>>,
     dry_run_file_overlay: Arc<RwLock<DryRunFileOverlay>>,
@@ -234,6 +235,9 @@ impl Default for PluginStateStore {
             proxy_addr: Arc::new(RwLock::new(None)),
             network_rules: Arc::new(RwLock::new(
                 floatsuite_core::proxy_rules::ProxyRuntimeRules::default(),
+            )),
+            runtime_config: Arc::new(RwLock::new(
+                floatsuite_core::workspace::PluginRuntimeConfig::default(),
             )),
             host_event_sink: Arc::new(RwLock::new(None)),
             clipboard: Arc::new(RwLock::new(Arc::new(MemoryClipboardProvider::default()))),
@@ -308,6 +312,22 @@ impl PluginStateStore {
     /// Returns a snapshot of the active FloatSuite-wide upstream proxy & hostname rules.
     pub fn network_rules(&self) -> floatsuite_core::proxy_rules::ProxyRuntimeRules {
         self.network_rules
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Updates live plugin runtime limits (pool sizes, timeouts, batch concurrency, VM memory).
+    pub fn set_runtime_config(&self, config: floatsuite_core::workspace::PluginRuntimeConfig) {
+        *self
+            .runtime_config
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = config.normalized();
+    }
+
+    /// Returns a snapshot of the active normalized plugin runtime limits.
+    pub fn runtime_config(&self) -> floatsuite_core::workspace::PluginRuntimeConfig {
+        self.runtime_config
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()

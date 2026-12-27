@@ -313,6 +313,7 @@ pub struct PluginInfo {
     pub has_action_hook: bool,
     pub has_render_hook: bool,
     pub has_event_hook: bool,
+    pub has_search_hook: bool,
     pub hits: u64,
     pub total_us: u64,
     pub last_error: Option<String>,
@@ -339,6 +340,53 @@ pub struct GlobalPluginCatalogItem {
     /// Whether this global bundle is currently symlinked into the active workspace's
     /// `.floatsuite/plugins/` directory.
     pub linked_in_workspace: bool,
+}
+
+/// Query parameters passed to a plugin's optional `export function onSearch(query, ctx)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSearchQuery {
+    pub query: String,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+    pub limit: usize,
+}
+
+/// Raw JSON item returned by a plugin's `onSearch(query, ctx)` export.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawPluginSearchHit {
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub snippet: Option<String>,
+    #[serde(default)]
+    pub event_id: Option<String>,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub history_id: Option<i64>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+}
+
+/// Unified search hit returned by [`crate::PluginManager::search_plugins`] (covers plugin
+/// metadata/logs AND custom `onSearch` results).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSearchHit {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub bundle_dir: Option<PathBuf>,
+    pub plugin_path: PathBuf,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub snippet: String,
+    pub highlight: std::ops::Range<usize>,
+    pub event_id: Option<String>,
+    pub payload: serde_json::Value,
+    pub history_id: Option<i64>,
+    pub file_path: Option<String>,
 }
 
 /// Summary of a reload pass.

@@ -557,69 +557,82 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .sync(app.preview_webview_slot.as_ref(), webview_obscured, ui);
 
     if let Some(act) = ai_action {
-        match act {
-            ai_sidebar::AiSidebarAction::Send => app.send_ai_message(),
-            ai_sidebar::AiSidebarAction::Queue => app.queue_ai_message(),
-            ai_sidebar::AiSidebarAction::Steer => app.steer_ai_message(),
-            ai_sidebar::AiSidebarAction::SteerQueued(id) => app.steer_queued_ai_message(id),
-            ai_sidebar::AiSidebarAction::RemoveQueued(id) => app.remove_queued_ai_message(id),
-            ai_sidebar::AiSidebarAction::NewSession => app.new_ai_session(),
-            ai_sidebar::AiSidebarAction::SelectSession(id) => app.select_ai_session(id),
-            ai_sidebar::AiSidebarAction::DeleteSession(id) => app.delete_ai_session(id),
-            ai_sidebar::AiSidebarAction::SendStarter {
-                prompt,
-                attach_context,
-            } => {
-                let ctx = if attach_context {
-                    app.capture_active_ai_context()
-                } else {
-                    None
-                };
-                app.send_ai_prompt(prompt, ctx);
+        dispatch_ai_sidebar_action(app, ui, act);
+    }
+}
+
+fn dispatch_ai_sidebar_action(
+    app: &mut FloatSuiteApp,
+    ui: &mut Ui<'_>,
+    act: ai_sidebar::AiSidebarAction,
+) {
+    match act {
+        ai_sidebar::AiSidebarAction::Send => app.send_ai_message(),
+        ai_sidebar::AiSidebarAction::Queue => app.queue_ai_message(),
+        ai_sidebar::AiSidebarAction::Steer => app.steer_ai_message(),
+        ai_sidebar::AiSidebarAction::SteerQueued(id) => app.steer_queued_ai_message(id),
+        ai_sidebar::AiSidebarAction::RemoveQueued(id) => app.remove_queued_ai_message(id),
+        ai_sidebar::AiSidebarAction::NewSession => app.new_ai_session(),
+        ai_sidebar::AiSidebarAction::SelectSession(id) => app.select_ai_session(id),
+        ai_sidebar::AiSidebarAction::DeleteSession(id) => app.delete_ai_session(id),
+        ai_sidebar::AiSidebarAction::SendStarter {
+            prompt,
+            attach_context,
+        } => {
+            let ctx = if attach_context {
+                app.capture_active_ai_context()
+            } else {
+                None
+            };
+            app.send_ai_prompt(prompt, ctx);
+        }
+        ai_sidebar::AiSidebarAction::Stop => app.stop_ai_chat(),
+        ai_sidebar::AiSidebarAction::Clear => app.clear_ai_chat(),
+        ai_sidebar::AiSidebarAction::Regenerate => app.regenerate_last_ai_message(),
+        ai_sidebar::AiSidebarAction::ToggleContext => app.toggle_attach_ai_context(),
+        ai_sidebar::AiSidebarAction::RemoveContext => {
+            app.ai.attached_context = None;
+        }
+        ai_sidebar::AiSidebarAction::PasteImage(img) => {
+            app.attach_ai_clipboard_image(img);
+        }
+        ai_sidebar::AiSidebarAction::PickImage => {
+            file_dialog::show_dialog(
+                ui,
+                &app.file_dialogs,
+                DialogPurpose::AttachAiImage,
+                FileDialog::open_file()
+                    .title("选择要发送的图片")
+                    .filter("图片文件", &["png", "jpg", "jpeg", "webp", "gif"]),
+            );
+        }
+        ai_sidebar::AiSidebarAction::RemoveImage(id) => app.remove_pending_ai_image(id),
+        ai_sidebar::AiSidebarAction::SavePluginCode { file_name, source } => {
+            app.save_ai_plugin_code(&file_name, &source);
+        }
+        ai_sidebar::AiSidebarAction::CopyText(text) => {
+            app.clipboard.write_text(ui, &text);
+            app.status_message = Some("已复制到剪贴板".to_owned());
+        }
+        ai_sidebar::AiSidebarAction::ToggleReasoning(msg_id) => {
+            if let Some(msg) = app.ai.messages.iter_mut().find(|m| m.id == msg_id) {
+                msg.reasoning_expanded = !msg.reasoning_expanded;
             }
-            ai_sidebar::AiSidebarAction::Stop => app.stop_ai_chat(),
-            ai_sidebar::AiSidebarAction::Clear => app.clear_ai_chat(),
-            ai_sidebar::AiSidebarAction::Regenerate => app.regenerate_last_ai_message(),
-            ai_sidebar::AiSidebarAction::ToggleContext => app.toggle_attach_ai_context(),
-            ai_sidebar::AiSidebarAction::RemoveContext => {
-                app.ai.attached_context = None;
-            }
-            ai_sidebar::AiSidebarAction::PasteImage(img) => {
-                app.attach_ai_clipboard_image(img);
-            }
-            ai_sidebar::AiSidebarAction::PickImage => {
-                file_dialog::show_dialog(
-                    ui,
-                    &app.file_dialogs,
-                    DialogPurpose::AttachAiImage,
-                    FileDialog::open_file()
-                        .title("选择要发送的图片")
-                        .filter("图片文件", &["png", "jpg", "jpeg", "webp", "gif"]),
-                );
-            }
-            ai_sidebar::AiSidebarAction::RemoveImage(id) => app.remove_pending_ai_image(id),
-            ai_sidebar::AiSidebarAction::SavePluginCode { file_name, source } => {
-                app.save_ai_plugin_code(&file_name, &source);
-            }
-            ai_sidebar::AiSidebarAction::CopyText(text) => {
-                app.clipboard.write_text(ui, &text);
-                app.status_message = Some("已复制到剪贴板".to_owned());
-            }
-            ai_sidebar::AiSidebarAction::ToggleReasoning(msg_id) => {
-                if let Some(msg) = app.ai.messages.iter_mut().find(|m| m.id == msg_id) {
-                    msg.reasoning_expanded = !msg.reasoning_expanded;
-                }
-            }
-            ai_sidebar::AiSidebarAction::OpenSettings(section) => {
-                app.open_settings_tab(section);
-            }
-            ai_sidebar::AiSidebarAction::Close => app.ai_panel_visible = false,
-            ai_sidebar::AiSidebarAction::RefreshModels => app.refresh_ai_models(),
-            ai_sidebar::AiSidebarAction::RefreshModelInfo => app.lookup_ai_model_info(),
-            ai_sidebar::AiSidebarAction::SelectModel(model) => app.select_ai_model(model),
-            ai_sidebar::AiSidebarAction::SetReasoning(level) => {
-                app.set_ai_reasoning_effort(level);
-            }
+        }
+        ai_sidebar::AiSidebarAction::OpenSettings(section) => {
+            app.open_settings_tab(section);
+        }
+        ai_sidebar::AiSidebarAction::OpenAgentsMd => app.open_agents_md(),
+        ai_sidebar::AiSidebarAction::PromoteToMainTab => app.promote_ai_to_main_tab(),
+        ai_sidebar::AiSidebarAction::DemoteToSidebar(tab_id) => {
+            app.demote_ai_tab_to_sidebar(tab_id);
+        }
+        ai_sidebar::AiSidebarAction::Close => app.ai_panel_visible = false,
+        ai_sidebar::AiSidebarAction::RefreshModels => app.refresh_ai_models(),
+        ai_sidebar::AiSidebarAction::RefreshModelInfo => app.lookup_ai_model_info(),
+        ai_sidebar::AiSidebarAction::SelectModel(model) => app.select_ai_model(model),
+        ai_sidebar::AiSidebarAction::SetReasoning(level) => {
+            app.set_ai_reasoning_effort(level);
         }
     }
 }
@@ -629,9 +642,13 @@ fn dispatch_actions(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     // not marked `active_in_terminal` yield to the focused PTY shell so Ctrl+W/Ctrl+S/Ctrl+N
     // do not hijack shell editing; macOS Cmd shortcuts never collide with PTY control bytes.
     let yield_non_terminal_cmds = app.terminal_focused && !cfg!(target_os = "macos");
-    // While the AI composer holds focus, Mod+Enter belongs to AI Send/Steer and must never
-    // trigger `Cmd::SendRepeater` on an underlying Repeater tab.
-    let ai_input_focused = app.ai_panel_visible && app.ai.input_focused;
+    // While the AI composer holds focus (in either right sidebar or a main-area AiChat tab),
+    // Mod+Enter belongs to AI Send/Steer and must never trigger `Cmd::SendRepeater`.
+    let active_tab_is_ai_chat = app
+        .active_tab_id
+        .and_then(|id| app.tabs.iter().find(|t| t.id == id))
+        .is_some_and(|t| matches!(t.kind, TabKind::AiChat(_)));
+    let ai_input_focused = (app.ai_panel_visible || active_tab_is_ai_chat) && app.ai.input_focused;
     for cmd in Cmd::DISPATCH_ALL {
         let enabled = (!yield_non_terminal_cmds || cmd.active_in_terminal())
             && !(ai_input_focused && cmd == Cmd::SendRepeater);
@@ -1055,6 +1072,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                 TabKind::Plugin(_) => IconName::Plug,
                                 TabKind::Terminal(_) => IconName::Terminal,
                                 TabKind::Database(_) => IconName::Database,
+                                TabKind::AiChat(_) => IconName::MessageSquare,
                             };
                             let label_text = if matches!(kind, TabKind::Proxy) && queue_len > 0 {
                                 format!("{title} •{queue_len}")
@@ -1882,6 +1900,11 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             }
             if term_ev.close {
                 app.close_tab(tab_id);
+            }
+        }
+        TabKind::AiChat(_) => {
+            if let Some(act) = ai_sidebar::show_ai_chat_tab(app, tab_id, &title, ui) {
+                dispatch_ai_sidebar_action(app, ui, act);
             }
         }
     }

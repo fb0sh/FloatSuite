@@ -1,4 +1,5 @@
 pub mod ca;
+pub mod chat_store;
 pub mod http_file;
 pub mod http_wire;
 pub mod plugin_data;

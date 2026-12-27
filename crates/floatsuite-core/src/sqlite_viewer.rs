@@ -2,11 +2,15 @@
 //! preview tab (including `<workspace>/.floatsuite/data.db`).
 
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
+
+use crate::search::{CompiledMatcher, SearchQuery, extract_first_snippet};
 
 /// Maximum UTF-8 bytes returned for a single text cell in a preview page (256 KiB — covers all
 /// `plugin_records.data_json` entries losslessly for JSON pretty-printing & copy).
@@ -387,6 +391,156 @@ pub fn query_sqlite_page(path: &Path, query: &SqlitePageQuery) -> Result<SqliteP
         offset,
         limit,
     })
+}
+
+/// Single matched cell from [`search_sqlite_database`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteSearchHit {
+    pub db_path: PathBuf,
+    pub table: String,
+    pub column: String,
+    pub row_rowid: Option<i64>,
+    pub preview: String,
+    pub highlight: Range<usize>,
+}
+
+/// Searches all real user tables inside a SQLite database (`data.db`, etc.) in strict read-only
+/// mode with cooperative cancellation and a 2-second deadline.
+///
+/// Views and `sqlite_*` internal tables are intentionally skipped so recursive CTE views cannot
+/// stall global search. Literal queries push down `CAST(col AS TEXT) LIKE ...` into SQLite C code
+/// before running exact [`CompiledMatcher`] verification & snippet extraction.
+pub fn search_sqlite_database(
+    path: &Path,
+    query: &SearchQuery,
+    matcher: &CompiledMatcher,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<SqliteSearchHit>, String> {
+    if limit == 0 || query.pattern.is_empty() || !path.is_file() || cancel.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("无法以只读方式打开 SQLite 文件: {e}"))?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    conn.execute_batch("PRAGMA query_only = ON;")
+        .map_err(|e| format!("启用只读模式失败: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let cancel_ptr = cancel as *const AtomicBool as usize;
+    // SAFETY: `progress_handler` is cleared before `search_sqlite_database` returns, so `cancel`
+    // outlives every callback invocation.
+    conn.progress_handler(
+        512,
+        Some(move || {
+            let flag = unsafe { &*(cancel_ptr as *const AtomicBool) };
+            flag.load(Ordering::Relaxed) || Instant::now() >= deadline
+        }),
+    );
+
+    struct ClearHandler<'a>(&'a Connection);
+    impl Drop for ClearHandler<'_> {
+        fn drop(&mut self) {
+            self.0.progress_handler(0, None::<fn() -> bool>);
+        }
+    }
+    let _clear_guard = ClearHandler(&conn);
+
+    let tables: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master \
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+                 ORDER BY name COLLATE NOCASE",
+            )
+            .map_err(|e| format!("读取表目录失败: {e}"))?;
+        let mapped = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("读取表目录失败: {e}"))?;
+        mapped.filter_map(Result::ok).collect()
+    };
+
+    let mut hits = Vec::with_capacity(limit.min(32));
+    let literal_like = (!query.is_regex && !query.pattern.contains('\0'))
+        .then(|| format!("%{}%", escape_like(&query.pattern)));
+
+    for table in tables {
+        if cancel.load(Ordering::Relaxed) || hits.len() >= limit {
+            break;
+        }
+        let col_infos = load_table_columns(&conn, &table);
+        let col_names: Vec<String> = col_infos.into_iter().map(|c| c.name).collect();
+        if col_names.is_empty() {
+            continue;
+        }
+        let quoted_table = quote_ident(&table);
+        let col_list = col_names
+            .iter()
+            .map(|c| quote_ident(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let remaining = limit.saturating_sub(hits.len());
+        let row_cap = (remaining.saturating_mul(3)).clamp(remaining, 300);
+
+        let (sql, binds): (String, Vec<rusqlite::types::Value>) = if let Some(ref pat) = literal_like
+        {
+            let exprs: Vec<String> = col_names
+                .iter()
+                .map(|c| format!("CAST({} AS TEXT) LIKE ? ESCAPE '\\'", quote_ident(c)))
+                .collect();
+            let binds = vec![rusqlite::types::Value::Text(pat.clone()); col_names.len()];
+            (
+                format!(
+                    "SELECT {col_list} FROM {quoted_table} WHERE {} LIMIT {row_cap}",
+                    exprs.join(" OR ")
+                ),
+                binds,
+            )
+        } else {
+            (
+                format!("SELECT {col_list} FROM {quoted_table} LIMIT 2000"),
+                Vec::new(),
+            )
+        };
+
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            continue;
+        };
+        let Ok(mut rows) = stmt.query(params_from_iter(binds)) else {
+            continue;
+        };
+        let mut row_idx = 0i64;
+        while let Ok(Some(row)) = rows.next() {
+            row_idx += 1;
+            if cancel.load(Ordering::Relaxed) || hits.len() >= limit {
+                break;
+            }
+            for (ci, col_name) in col_names.iter().enumerate() {
+                let text_cow = match row.get_ref(ci) {
+                    Ok(ValueRef::Text(b)) => String::from_utf8_lossy(b),
+                    Ok(ValueRef::Integer(v)) => std::borrow::Cow::Owned(v.to_string()),
+                    Ok(ValueRef::Real(v)) => std::borrow::Cow::Owned(v.to_string()),
+                    _ => continue,
+                };
+                if let Some((_, preview, highlight)) = extract_first_snippet(&text_cow, matcher) {
+                    hits.push(SqliteSearchHit {
+                        db_path: path.to_path_buf(),
+                        table: table.clone(),
+                        column: col_name.clone(),
+                        row_rowid: Some(row_idx),
+                        preview,
+                        highlight,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(hits)
 }
 
 #[cfg(test)]

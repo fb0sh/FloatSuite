@@ -10,24 +10,33 @@ use std::time::{Duration, Instant};
 use cpui::Waker;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use floatsuite_core::ca::{CA_CERT_FILENAME, CaAuthority};
+use floatsuite_core::chat_store::{
+    ChatFileDocument, ChatFileMessage, ChatFileMeta, ChatFileSummary, list_chat_files, new_chat_id,
+    now_unix_secs, read_chat_file, sanitize_chat_filename, unique_chat_path, write_chat_file,
+};
 use floatsuite_core::http_wire::{TargetEndpoint, decompress_body};
-use floatsuite_core::plugin_data::{AiSessionSummary, PersistedAiMessage, PluginDataStore};
+use floatsuite_core::plugin_data::{
+    AiSessionSummary, PersistedAiImage, PersistedAiMessage, PersistedAiToolCall, PluginDataStore,
+};
 use floatsuite_core::repeater::{
     RepeaterError, RepeaterOutcome, SendOptions, send_raw_request, send_raw_request_streaming,
 };
 use floatsuite_core::search::{
-    CompiledMatcher, FileSearchResult, SearchQuery, replace_in_disk_file, search_workspace,
+    CompiledMatcher, FileSearchResult, SearchQuery, replace_in_disk_file, search_workspace_multi,
 };
 use floatsuite_core::sqlite_viewer::{
-    SqlitePageQuery, SqlitePageResult, SqliteSchemaSummary, load_sqlite_schema, query_sqlite_page,
+    SqlitePageQuery, SqlitePageResult, SqliteSchemaSummary, SqliteSearchHit, load_sqlite_schema,
+    query_sqlite_page, search_sqlite_database,
 };
-use floatsuite_core::storage::{HistoryDetail, HistoryFilter, HistoryStore, HistorySummary};
+use floatsuite_core::storage::{
+    HistoryDetail, HistoryFilter, HistorySearchHit, HistoryStore, HistorySummary,
+};
 use floatsuite_core::workspace::Workspace;
 use floatsuite_plugin::{
     ActionContext, ActionEffects, ActionFileData, ActionTarget, HARD_MAX_BODY_BYTES, HeaderEdit,
     PluginEventOutcome, PluginHostEvent, PluginInfo, PluginLogEntry, PluginManager,
-    PluginUiContext, PluginUiPage, ReloadReport, RequestHookInput, RequestHookMeta, RequestPatch,
-    ResponseHookInput, ResponseHookMeta,
+    PluginSearchHit, PluginUiContext, PluginUiPage, ReloadReport, RequestHookInput,
+    RequestHookMeta, RequestPatch, ResponseHookInput, ResponseHookMeta,
 };
 use floatsuite_proxy::{
     InterceptController, InterceptDecision, ProxyConfig, ProxyEvent, ProxyHandle, ProxyPluginHook,
@@ -128,21 +137,27 @@ pub enum BackendEvent {
     AiWorkspaceMutated {
         paths: Vec<PathBuf>,
     },
-    /// Persisted AI session list loaded (with optional newest session messages for auto-resume).
+    /// Persisted AI session list loaded from `.floatsuite/chat/*.chat` (with optional newest
+    /// session messages for auto-resume).
     AiSessionsLoaded {
         sessions: Vec<AiSessionSummary>,
-        auto_select: Option<(i64, Vec<PersistedAiMessage>)>,
+        chat_files: Vec<ChatFileSummary>,
+        auto_select: Option<(i64, PathBuf, Vec<PersistedAiMessage>)>,
     },
-    /// Messages loaded for one selected historical AI session.
+    /// Messages loaded for one selected historical `.chat` AI session.
     AiSessionMessagesLoaded {
         session_id: i64,
+        chat_path: PathBuf,
         messages: Vec<PersistedAiMessage>,
     },
-    /// Persisted AI session save completed on the background pool.
+    /// Persisted `.chat` JSONL session save completed on the background pool.
     AiSessionSaved {
         session_gen: u64,
         session_id: Option<i64>,
+        saved_path: Option<PathBuf>,
+        old_path: Option<PathBuf>,
         sessions: Option<Vec<AiSessionSummary>>,
+        chat_files: Option<Vec<ChatFileSummary>>,
     },
     /// Token usage metadata reported by the AI endpoint for the active chat completion.
     AiChatUsage {
@@ -211,11 +226,18 @@ pub enum BackendEvent {
         request_id: u64,
         result: Result<SqlitePageResult, String>,
     },
-    /// Incremental batch of workspace search results streamed from the background pool.
+    /// Incremental batch of workspace file search results streamed from the background pool.
     WorkspaceSearchBatch {
         search_id: u64,
         files: Vec<FileSearchResult>,
         scanned: usize,
+    },
+    /// Structured module search hits (History FTS5, `data.db` SQLite, Plugins / `onSearch`).
+    WorkspaceSearchModuleHits {
+        search_id: u64,
+        history: Vec<HistorySearchHit>,
+        sqlite: Vec<SqliteSearchHit>,
+        plugins: Vec<PluginSearchHit>,
     },
     /// Background workspace search completed (or failed with an invalid regex/glob error).
     WorkspaceSearchDone {
@@ -1891,6 +1913,8 @@ pub struct BackendBridge {
     ca: Option<Arc<CaAuthority>>,
     history_store: Option<Arc<HistoryStore>>,
     workspace_data_store: Option<Arc<PluginDataStore>>,
+    workspace_chat_dir: Option<PathBuf>,
+    workspace_data_db_path: Option<PathBuf>,
     proxy_handle: Option<ProxyHandle>,
     proxy_intercept: Option<InterceptController>,
     desired_intercept: bool,
@@ -1971,6 +1995,8 @@ impl BackendBridge {
             ca: None,
             history_store: None,
             workspace_data_store: None,
+            workspace_chat_dir: None,
+            workspace_data_db_path: None,
             proxy_handle: None,
             proxy_intercept: None,
             desired_intercept: false,
@@ -2038,6 +2064,14 @@ impl BackendBridge {
     pub fn set_disabled_plugins(&self, disabled_ids: &[String]) -> Vec<PluginInfo> {
         self.plugin_manager.set_disabled(disabled_ids);
         self.plugin_manager.list_plugins()
+    }
+
+    /// Applies updated plugin worker-pool, concurrency, timeout, and VM memory settings live.
+    pub fn apply_plugin_runtime_config(
+        &self,
+        config: floatsuite_core::workspace::PluginRuntimeConfig,
+    ) {
+        self.plugin_manager.apply_runtime_config(config);
     }
 
     /// Performs a lightweight `mtime` scan on the background pool and reloads plugins only if changed.
@@ -2363,48 +2397,51 @@ impl BackendBridge {
         });
     }
 
-    /// Loads persisted AI session summaries for the current workspace on the background pool,
+    /// Loads `.floatsuite/chat/*.chat` JSONL conversation summaries on the background pool,
     /// optionally hydrating the newest session's messages for automatic resume.
     pub fn load_ai_sessions(&self, auto_select_latest: bool) {
-        let Some(store) = self.workspace_data_store.clone() else {
+        let Some(chat_dir) = self.workspace_chat_dir.clone() else {
             return;
         };
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
-            let Ok(sessions) = store.list_ai_sessions(50) else {
-                return;
-            };
+            let chat_files = list_chat_files(&chat_dir);
+            let sessions = chat_summaries_to_ai_sessions(&chat_files);
             let auto_select = if auto_select_latest {
-                sessions.first().and_then(|s| {
-                    store
-                        .load_ai_session_messages(s.id)
-                        .ok()
-                        .map(|msgs| (s.id, msgs))
+                chat_files.first().and_then(|first| {
+                    let sid = chat_path_session_id(&first.path);
+                    read_chat_file(&first.path).ok().map(|doc| {
+                        (
+                            sid,
+                            first.path.clone(),
+                            chat_messages_to_persisted(doc.messages),
+                        )
+                    })
                 })
             } else {
                 None
             };
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionsLoaded {
                 sessions,
+                chat_files,
                 auto_select,
             }));
             wake();
         });
     }
 
-    /// Loads all persisted messages for a specific historical AI session on the background pool.
-    pub fn load_ai_session_messages(&self, session_id: i64) {
-        let Some(store) = self.workspace_data_store.clone() else {
-            return;
-        };
+    /// Loads all persisted messages for a specific `.chat` JSONL file on the background pool.
+    pub fn load_ai_session_messages(&self, session_id: i64, chat_path: PathBuf) {
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
-            if let Ok(messages) = store.load_ai_session_messages(session_id) {
+            if let Ok(doc) = read_chat_file(&chat_path) {
+                let messages = chat_messages_to_persisted(doc.messages);
                 let _ = event_tx.send(RawBackendEvent::Other(
                     BackendEvent::AiSessionMessagesLoaded {
                         session_id,
+                        chat_path,
                         messages,
                     },
                 ));
@@ -2413,22 +2450,25 @@ impl BackendBridge {
         });
     }
 
-    /// Persists an AI session's messages to `<workspace>/.floatsuite/data.db` on the background
-    /// pool, creating a new session row first when `session_id` is `None`.
+    /// Persists an AI session as JSONL to `<workspace>/.floatsuite/chat/<title>.chat` on the
+    /// background pool. Renames placeholder `新对话.chat` files once a real title is derived.
     pub fn save_ai_session(
         &self,
-        session_id: Option<i64>,
+        existing_path: Option<PathBuf>,
         session_gen: u64,
         title: String,
         messages: Vec<PersistedAiMessage>,
     ) {
-        let Some(store) = self.workspace_data_store.clone() else {
+        let Some(chat_dir) = self.workspace_chat_dir.clone() else {
             let _ = self
                 .event_tx
                 .send(RawBackendEvent::Other(BackendEvent::AiSessionSaved {
                     session_gen,
                     session_id: None,
+                    saved_path: None,
+                    old_path: existing_path,
                     sessions: None,
+                    chat_files: None,
                 }));
             self.wake_now();
             return;
@@ -2436,52 +2476,127 @@ impl BackendBridge {
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
-            let outcome = (|| -> Option<(i64, Vec<AiSessionSummary>)> {
-                let sid = match session_id {
-                    Some(id) => id,
-                    None => store.create_ai_session(&title).ok()?.id,
-                };
-                let title_opt = if title.trim().is_empty() {
-                    None
-                } else {
-                    Some(title.as_str())
-                };
-                store
-                    .save_ai_session_messages(sid, title_opt, &messages)
-                    .ok()?;
-                let sessions = store.list_ai_sessions(50).ok()?;
-                Some((sid, sessions))
-            })();
-            let (saved_id, sessions) = match outcome {
-                Some((sid, list)) => (Some(sid), Some(list)),
-                None => (None, None),
+            let now = now_unix_secs();
+            let clean_title = if title.trim().is_empty() {
+                "新对话".to_owned()
+            } else {
+                title.trim().to_owned()
             };
+
+            let prev_meta = existing_path
+                .as_deref()
+                .and_then(|p| read_chat_file(p).ok())
+                .map(|d| d.meta);
+
+            let (target_path, old_to_remove) = match existing_path.as_deref() {
+                Some(old) => {
+                    let old_stem = old.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                    let is_placeholder = old_stem == "新对话"
+                        || old_stem == "新会话"
+                        || old_stem.starts_with("新对话 (")
+                        || old_stem.starts_with("新会话 (");
+                    let has_real_title = clean_title != "新对话" && clean_title != "新会话";
+                    if is_placeholder && has_real_title {
+                        let renamed = unique_chat_path(&chat_dir, &clean_title, Some(old));
+                        let remove = (renamed != old).then(|| old.to_path_buf());
+                        (renamed, remove)
+                    } else {
+                        (old.to_path_buf(), None)
+                    }
+                }
+                None => (unique_chat_path(&chat_dir, &clean_title, None), None),
+            };
+
+            let effective_title = match &prev_meta {
+                Some(m) if old_to_remove.is_none() && existing_path.is_some() => {
+                    // Keep user-renamed filename stem if the file wasn't a placeholder.
+                    let stem = target_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&m.title);
+                    if stem.is_empty() {
+                        m.title.clone()
+                    } else {
+                        stem.to_owned()
+                    }
+                }
+                _ => {
+                    let sanitized = sanitize_chat_filename(&clean_title);
+                    if sanitized.is_empty() {
+                        clean_title
+                    } else {
+                        sanitized
+                    }
+                }
+            };
+
+            let meta = ChatFileMeta {
+                id: prev_meta
+                    .as_ref()
+                    .map(|m| m.id.clone())
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(new_chat_id),
+                title: effective_title,
+                created_at: prev_meta
+                    .as_ref()
+                    .map(|m| m.created_at)
+                    .filter(|&c| c > 0)
+                    .unwrap_or(now),
+                updated_at: now,
+                model: prev_meta.as_ref().and_then(|m| m.model.clone()),
+                reasoning_effort: prev_meta.as_ref().and_then(|m| m.reasoning_effort.clone()),
+            };
+            let doc = ChatFileDocument {
+                meta,
+                messages: persisted_to_chat_messages(messages),
+            };
+
+            let saved = write_chat_file(&target_path, &doc).is_ok();
+            if saved
+                && let Some(old_rm) = &old_to_remove
+                && old_rm.exists()
+            {
+                let _ = std::fs::remove_file(old_rm);
+            }
+
+            let (saved_id, saved_path, sessions, chat_files) = if saved {
+                let list = list_chat_files(&chat_dir);
+                let sess = chat_summaries_to_ai_sessions(&list);
+                let sid = chat_path_session_id(&target_path);
+                (Some(sid), Some(target_path), Some(sess), Some(list))
+            } else {
+                (None, None, None, None)
+            };
+
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionSaved {
                 session_gen,
                 session_id: saved_id,
+                saved_path,
+                old_path: old_to_remove.or(existing_path),
                 sessions,
+                chat_files,
             }));
             wake();
         });
     }
 
-    /// Deletes a persisted AI session on the background pool and refreshes the session list.
-    pub fn delete_ai_session(&self, session_id: i64) {
-        let Some(store) = self.workspace_data_store.clone() else {
+    /// Deletes a `.chat` JSONL session file on the background pool and refreshes the session list.
+    pub fn delete_ai_session(&self, chat_path: PathBuf) {
+        let Some(chat_dir) = self.workspace_chat_dir.clone() else {
             return;
         };
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
-            if store.delete_ai_session(session_id).is_ok()
-                && let Ok(sessions) = store.list_ai_sessions(50)
-            {
-                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionsLoaded {
-                    sessions,
-                    auto_select: None,
-                }));
-                wake();
-            }
+            let _ = std::fs::remove_file(&chat_path);
+            let chat_files = list_chat_files(&chat_dir);
+            let sessions = chat_summaries_to_ai_sessions(&chat_files);
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionsLoaded {
+                sessions,
+                chat_files,
+                auto_select: None,
+            }));
+            wake();
         });
     }
 
@@ -2603,6 +2718,8 @@ impl BackendBridge {
             .map_err(|err| format!("打开历史数据库失败: {err}"))?;
         self.close_workspace();
         self.history_store = Some(Arc::clone(&store));
+        self.workspace_chat_dir = Some(workspace.chat_dir());
+        self.workspace_data_db_path = Some(workspace.data_db_path());
         self.plugin_manager.set_history_store(Some(Arc::clone(&store)));
         self.plugin_manager
             .set_workspace_root(Some(workspace.root.clone()));
@@ -2733,6 +2850,8 @@ impl BackendBridge {
         self.plugin_manager.set_workspace_root(None);
         self.plugin_manager.set_proxy_addr(None);
         self.workspace_data_store = None;
+        self.workspace_chat_dir = None;
+        self.workspace_data_db_path = None;
         self.history_store = None;
     }
 
@@ -3104,83 +3223,225 @@ impl BackendBridge {
         events
     }
 
-    /// Starts a non-blocking cancelable streaming workspace search on the background blocking pool.
+    /// Starts a non-blocking cancelable multi-source workspace search on the background pool.
     ///
-    /// Flushes batched [`BackendEvent::WorkspaceSearchBatch`] events at most every 50ms
-    /// (matching Winc's wake throttle) and wakes the UI thread cleanly.
+    /// Concurrently executes:
+    /// 1. Fast structured module search (History FTS5 trigram, `data.db` read-only SQLite,
+    ///    and loaded Plugin metadata/logs/`onSearch` hooks) — emitting results immediately.
+    /// 2. Multi-threaded parallel file search across `root` (+ optional `~/.floatsuite`) —
+    ///    flushing batched [`BackendEvent::WorkspaceSearchBatch`] events every 50ms.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_workspace_search(
         &self,
         search_id: u64,
         root: PathBuf,
+        global_root: Option<PathBuf>,
+        data_db_path: Option<PathBuf>,
         query: SearchQuery,
         dirty_buffers: HashMap<PathBuf, String>,
+        search_files: bool,
+        search_history: bool,
+        search_data: bool,
+        search_plugins: bool,
     ) -> Arc<AtomicBool> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_bg = Arc::clone(&cancel);
-        let event_tx = self.event_tx.clone();
-        let wake = self.wake_callback();
+        let matcher = match CompiledMatcher::compile(&query) {
+            Ok(m) => Arc::new(m),
+            Err(err) => {
+                let _ = self.event_tx.send(RawBackendEvent::Other(
+                    BackendEvent::WorkspaceSearchDone {
+                        search_id,
+                        scanned: 0,
+                        truncated: false,
+                        error: Some(err),
+                    },
+                ));
+                (self.wake_callback())();
+                return cancel;
+            }
+        };
 
-        self.runtime.spawn_blocking(move || {
-            let mut batch: Vec<FileSearchResult> = Vec::with_capacity(16);
-            let mut last_flush = Instant::now();
-            let mut files_emitted = 0usize;
+        let need_modules = search_history || search_data || search_plugins;
+        let total_tasks = usize::from(search_files) + usize::from(need_modules);
+        if total_tasks == 0 {
+            let _ = self.event_tx.send(RawBackendEvent::Other(
+                BackendEvent::WorkspaceSearchDone {
+                    search_id,
+                    scanned: 0,
+                    truncated: false,
+                    error: None,
+                },
+            ));
+            (self.wake_callback())();
+            return cancel;
+        }
 
-            let outcome = search_workspace(&root, &query, &dirty_buffers, &cancel_bg, |file_res| {
-                files_emitted += 1;
-                batch.push(file_res);
-                if batch.len() >= 24 || last_flush.elapsed() >= Duration::from_millis(50) {
-                    let files = std::mem::take(&mut batch);
+        let pending = Arc::new(std::sync::atomic::AtomicUsize::new(total_tasks));
+        let file_stats = Arc::new(Mutex::new((0usize, false, Option::<String>::None)));
+
+        // Task 1: Structured modules (History FTS5 + `data.db` SQLite + Plugins/`onSearch`).
+        if need_modules {
+            let cancel_mod = Arc::clone(&cancel);
+            let event_tx = self.event_tx.clone();
+            let wake = self.wake_callback();
+            let history_store = self.history_store.clone();
+            let plugin_manager = Arc::clone(&self.plugin_manager);
+            let query_mod = query.clone();
+            let matcher_mod = Arc::clone(&matcher);
+            let pending_mod = Arc::clone(&pending);
+            let file_stats_mod = Arc::clone(&file_stats);
+
+            self.runtime.spawn_blocking(move || {
+                let history_hits = if search_history && !cancel_mod.load(Ordering::Relaxed) {
+                    history_store
+                        .as_ref()
+                        .and_then(|s| s.search_global(&query_mod, &matcher_mod, 120, &cancel_mod).ok())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let sqlite_hits = if search_data && !cancel_mod.load(Ordering::Relaxed) {
+                    data_db_path
+                        .as_deref()
+                        .and_then(|p| {
+                            search_sqlite_database(p, &query_mod, &matcher_mod, 120, &cancel_mod).ok()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let plugin_hits = if search_plugins && !cancel_mod.load(Ordering::Relaxed) {
+                    plugin_manager.search_plugins(&query_mod, &matcher_mod, 80, &cancel_mod)
+                } else {
+                    Vec::new()
+                };
+
+                if !cancel_mod.load(Ordering::Relaxed)
+                    && (!history_hits.is_empty() || !sqlite_hits.is_empty() || !plugin_hits.is_empty())
+                {
                     let _ = event_tx.send(RawBackendEvent::Other(
-                        BackendEvent::WorkspaceSearchBatch {
+                        BackendEvent::WorkspaceSearchModuleHits {
                             search_id,
-                            files,
-                            scanned: files_emitted,
+                            history: history_hits,
+                            sqlite: sqlite_hits,
+                            plugins: plugin_hits,
                         },
                     ));
                     wake();
-                    last_flush = Instant::now();
+                }
+
+                if pending_mod.fetch_sub(1, Ordering::AcqRel) == 1
+                    && !cancel_mod.load(Ordering::Relaxed)
+                {
+                    let (scanned, truncated, error) = file_stats_mod
+                        .lock()
+                        .map(|mut g| (g.0, g.1, g.2.take()))
+                        .unwrap_or((0, false, None));
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::WorkspaceSearchDone {
+                            search_id,
+                            scanned,
+                            truncated,
+                            error,
+                        },
+                    ));
+                    wake();
                 }
             });
+        }
 
-            if cancel_bg.load(Ordering::Relaxed) {
-                return;
-            }
-            if !batch.is_empty() {
-                let _ = event_tx.send(RawBackendEvent::Other(
-                    BackendEvent::WorkspaceSearchBatch {
-                        search_id,
-                        files: batch,
-                        scanned: files_emitted,
+        // Task 2: Parallel workspace (+ optional `~/.floatsuite`) file scanner.
+        if search_files {
+            let cancel_bg = Arc::clone(&cancel);
+            let event_tx = self.event_tx.clone();
+            let wake = self.wake_callback();
+            let pending_files = Arc::clone(&pending);
+            let file_stats_files = Arc::clone(&file_stats);
+
+            self.runtime.spawn_blocking(move || {
+                let batch_state = Mutex::new((Vec::<FileSearchResult>::with_capacity(24), Instant::now(), 0usize));
+                let extra_vec: Vec<(&str, &Path)> = global_root
+                    .as_deref()
+                    .map(|p| vec![("~/.floatsuite", p)])
+                    .unwrap_or_default();
+
+                let outcome = search_workspace_multi(
+                    &root,
+                    &extra_vec,
+                    &query,
+                    &dirty_buffers,
+                    &cancel_bg,
+                    |file_res| {
+                        if let Ok(mut st) = batch_state.lock() {
+                            st.2 += 1;
+                            st.0.push(file_res);
+                            if st.0.len() >= 24 || st.1.elapsed() >= Duration::from_millis(50) {
+                                let files = std::mem::take(&mut st.0);
+                                let scanned = st.2;
+                                st.1 = Instant::now();
+                                drop(st);
+                                let _ = event_tx.send(RawBackendEvent::Other(
+                                    BackendEvent::WorkspaceSearchBatch {
+                                        search_id,
+                                        files,
+                                        scanned,
+                                    },
+                                ));
+                                wake();
+                            }
+                        }
                     },
-                ));
-            }
-            match outcome {
-                Ok(summary) => {
-                    if !summary.cancelled {
+                );
+
+                if !cancel_bg.load(Ordering::Relaxed) {
+                    if let Ok(mut st) = batch_state.lock()
+                        && !st.0.is_empty()
+                    {
+                        let files = std::mem::take(&mut st.0);
+                        let scanned = st.2;
+                        drop(st);
                         let _ = event_tx.send(RawBackendEvent::Other(
-                            BackendEvent::WorkspaceSearchDone {
+                            BackendEvent::WorkspaceSearchBatch {
                                 search_id,
-                                scanned: summary.scanned_files,
-                                truncated: summary.truncated,
-                                error: None,
+                                files,
+                                scanned,
                             },
                         ));
                         wake();
                     }
+                    if let Ok(mut guard) = file_stats_files.lock() {
+                        match outcome {
+                            Ok(summary) if !summary.cancelled => {
+                                guard.0 = summary.scanned_files;
+                                guard.1 = summary.truncated;
+                            }
+                            Err(err) => {
+                                guard.2 = Some(err);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                Err(err) => {
+
+                if pending_files.fetch_sub(1, Ordering::AcqRel) == 1
+                    && !cancel_bg.load(Ordering::Relaxed)
+                {
+                    let (scanned, truncated, error) = file_stats_files
+                        .lock()
+                        .map(|mut g| (g.0, g.1, g.2.take()))
+                        .unwrap_or((0, false, None));
                     let _ = event_tx.send(RawBackendEvent::Other(
                         BackendEvent::WorkspaceSearchDone {
                             search_id,
-                            scanned: 0,
-                            truncated: false,
-                            error: Some(err),
+                            scanned,
+                            truncated,
+                            error,
                         },
                     ));
                     wake();
                 }
-            }
-        });
+            });
+        }
 
         cancel
     }
@@ -3316,6 +3577,69 @@ impl Drop for BackendBridge {
         // Replace runtime? We can't move out of &mut self in Drop, so Tokio shuts down on field drop.
         // All child PTYs live in `FloatSuiteApp::terminals` / `bottom_terminal` and terminate on Drop.
     }
+}
+
+/// Deterministic positive `i64` session ID derived from a `.chat` file path so UI popover
+/// selection IDs stay stable across reloads.
+pub fn chat_path_session_id(path: &Path) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in path.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let positive = (hash & 0x7fff_ffff_ffff_ffff) as i64;
+    if positive == 0 { 1 } else { positive }
+}
+
+fn chat_summaries_to_ai_sessions(files: &[ChatFileSummary]) -> Vec<AiSessionSummary> {
+    files
+        .iter()
+        .map(|f| AiSessionSummary {
+            id: chat_path_session_id(&f.path),
+            title: f.title.clone(),
+            created_at: f.created_at,
+            updated_at: f.updated_at,
+            message_count: f.message_count as u64,
+        })
+        .collect()
+}
+
+fn chat_messages_to_persisted(msgs: Vec<ChatFileMessage>) -> Vec<PersistedAiMessage> {
+    msgs.into_iter()
+        .map(|m| {
+            let images: Vec<PersistedAiImage> =
+                serde_json::from_str(&m.images_json).unwrap_or_default();
+            let tool_calls: Vec<PersistedAiToolCall> =
+                serde_json::from_str(&m.tools_json).unwrap_or_default();
+            PersistedAiMessage {
+                role: m.role,
+                content: m.content,
+                reasoning: m.reasoning,
+                thinking_secs: m.thinking_secs,
+                context_label: m.context_label,
+                wire_content: m.wire_content,
+                images,
+                tool_calls,
+                interrupted: m.interrupted,
+            }
+        })
+        .collect()
+}
+
+fn persisted_to_chat_messages(msgs: Vec<PersistedAiMessage>) -> Vec<ChatFileMessage> {
+    msgs.into_iter()
+        .map(|m| ChatFileMessage {
+            role: m.role,
+            content: m.content,
+            reasoning: m.reasoning,
+            thinking_secs: m.thinking_secs,
+            context_label: m.context_label,
+            wire_content: m.wire_content,
+            images_json: serde_json::to_string(&m.images).unwrap_or_else(|_| "[]".to_owned()),
+            tools_json: serde_json::to_string(&m.tool_calls).unwrap_or_else(|_| "[]".to_owned()),
+            interrupted: m.interrupted,
+        })
+        .collect()
 }
 
 #[cfg(test)]

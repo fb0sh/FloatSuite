@@ -7,8 +7,8 @@ use thiserror::Error;
 
 use crate::types::{
     ActionContext, ActionEffects, PluginEventOutcome, PluginInfo, PluginLogEntry, PluginManifest,
-    PluginOrigin, PluginUiContext, PluginUiPage, RequestHookInput, RequestPatch, ResponseHookInput,
-    ResponsePatch,
+    PluginOrigin, PluginSearchQuery, PluginUiContext, PluginUiPage, RawPluginSearchHit,
+    RequestHookInput, RequestPatch, ResponseHookInput, ResponsePatch,
 };
 
 /// Errors returned while loading, compiling, or executing plugins.
@@ -46,6 +46,7 @@ pub struct CompiledPlugin {
     pub has_render_hook: bool,
     pub has_event_hook: bool,
     pub has_task_hook: bool,
+    pub has_search_hook: bool,
 }
 
 /// Callback sink invoked when a plugin calls `fs.log.{info,warn,error}`.
@@ -109,4 +110,15 @@ pub trait PluginRuntime: Send + Sync {
         payload: &serde_json::Value,
         ctx: &PluginUiContext,
     ) -> Result<PluginEventOutcome, PluginError>;
+
+    /// Executes optional read-only `onSearch(query, ctx)` on the fast worker lane.
+    fn invoke_search(
+        &self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        query: &PluginSearchQuery,
+    ) -> Result<Vec<RawPluginSearchHit>, PluginError>;
+
+    /// Applies updated runtime pool/timeout/memory configuration dynamically without restart.
+    fn apply_runtime_config(&self, _config: &floatsuite_core::workspace::PluginRuntimeConfig) {}
 }

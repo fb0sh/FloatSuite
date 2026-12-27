@@ -1,4 +1,8 @@
 //! Winc-style Quick Open (`Mod+P`) and Go to Line (`Ctrl+G`) floating top-center overlays.
+//!
+//! Quick Open searches workspace files (with `:line:col`), global `~/.floatsuite` files,
+//! built-in modules (`stream.proxy`, `history.flow`, `data.db`, `Plugins`, `Settings`),
+//! enabled plugin pages, and loaded SQLite tables with zero disk IO per frame.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -7,9 +11,9 @@ use cpui::accesskit::Role;
 use cpui::{Color, IconName, Key, Sizing, Tone, Ui};
 use floatsuite_core::search::{fuzzy_match_path, parse_quick_open_input};
 
-use crate::state::FloatSuiteApp;
+use crate::state::{FloatSuiteApp, QuickOpenModule, QuickOpenTarget};
 use crate::views::sidebar::icon_for_file;
-use crate::views::{active_tab_bg, card_border, chrome_icon, path_name_cow};
+use crate::views::{active_tab_bg, card_border, chrome_icon};
 
 /// Renders any active top-center navigation overlay (Quick Open or Go to Line) inside the root
 /// workbench `ui.stack()`.
@@ -40,20 +44,28 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     } else {
         Color::hex(0xf2f5fa)
     };
+    let badge_bg = if is_dark {
+        Color::hex(0x2d3545)
+    } else {
+        Color::hex(0xe6ebf3)
+    };
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
 
-    // Open files receive a small priority boost so active workspace files rank at the top.
+    // Open files receive a small priority boost so active workspace files rank near the top.
     let open_paths: HashSet<&PathBuf> = app.files.values().map(|f| &f.path).collect();
     let (path_query, jump_line_1, jump_col_1) = parse_quick_open_input(&app.quick_open.query);
 
     let mut ranked: Vec<(i32, usize)> = app
         .quick_open
-        .cached_paths
+        .entries
         .iter()
         .enumerate()
-        .filter_map(|(idx, (full, rel))| {
-            let (mut score, _) = fuzzy_match_path(path_query, rel)?;
-            if open_paths.contains(full) {
+        .filter_map(|(idx, entry)| {
+            let (mut score, _) = fuzzy_match_path(path_query, &entry.match_key)?;
+            score += entry.priority_boost;
+            if let QuickOpenTarget::File(p) = &entry.target
+                && open_paths.contains(p)
+            {
                 score += 40;
             }
             Some((score, idx))
@@ -61,9 +73,9 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .collect();
     ranked.sort_by(|a, b| {
         b.0.cmp(&a.0).then_with(|| {
-            app.quick_open.cached_paths[a.1]
-                .1
-                .cmp(&app.quick_open.cached_paths[b.1].1)
+            app.quick_open.entries[a.1]
+                .match_key
+                .cmp(&app.quick_open.entries[b.1].match_key)
         })
     });
 
@@ -73,7 +85,7 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         app.quick_open.selected = ranked.len() - 1;
     }
 
-    let mut chosen: Option<PathBuf> = None;
+    let mut chosen: Option<QuickOpenTarget> = None;
     let mut want_close = false;
     let mut want_commit = false;
 
@@ -108,7 +120,7 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .text_color(chrome_icon(is_dark));
                 let resp = ui
                     .text_input(&mut app.quick_open.query)
-                    .placeholder("快速打开文件（支持 file:line 或 file:line:col）")
+                    .placeholder("快速打开文件、模块、插件或表（支持 file:line:col）")
                     .w_fill()
                     .aria_label("快速打开文件")
                     .response();
@@ -135,23 +147,34 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
             if ranked.is_empty() {
                 ui.row().w_fill().h(36).center().children(|ui| {
-                    ui.text("没有匹配的工作区文件").text_sm().muted();
+                    ui.text("没有匹配的文件或模块").text_sm().muted();
                 });
             } else {
                 ui.list(ranked.len())
                     .row_height(28.0)
                     .h(list_h)
                     .show(|ui, row_idx| {
-                        let (_, path_idx) = ranked[row_idx];
-                        let entry = &app.quick_open.cached_paths[path_idx];
-                        let full = &entry.0;
-                        let rel = entry.1.as_str();
+                        let (_, entry_idx) = ranked[row_idx];
+                        let entry = &app.quick_open.entries[entry_idx];
                         let is_sel = row_idx == app.quick_open.selected;
-                        let name = path_name_cow(full);
-                        let parent = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                        let icon = icon_for_file(full, ws_history_db.as_deref());
+                        let icon = match &entry.target {
+                            QuickOpenTarget::File(full) => {
+                                icon_for_file(full, ws_history_db.as_deref())
+                            }
+                            QuickOpenTarget::Module(QuickOpenModule::Proxy) => IconName::Zap,
+                            QuickOpenTarget::Module(QuickOpenModule::History) => IconName::History,
+                            QuickOpenTarget::Module(QuickOpenModule::Database) => {
+                                IconName::Database
+                            }
+                            QuickOpenTarget::Module(QuickOpenModule::Plugins) => IconName::Plug,
+                            QuickOpenTarget::Module(QuickOpenModule::Settings) => {
+                                IconName::Settings
+                            }
+                            QuickOpenTarget::PluginBundle(_) => IconName::Plug,
+                            QuickOpenTarget::DatabaseTable { .. } => IconName::Table,
+                        };
 
-                        ui.key(("qo_item", full), |ui| {
+                        ui.key(("qo_entry", entry_idx), |ui| {
                             let mut hit_clicked = false;
                             ui.stack()
                                 .w_fill()
@@ -171,25 +194,38 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                         .items_center()
                                         .children(|ui| {
                                             ui.icon(icon).size(14).text_color(chrome_icon(is_dark));
-                                            ui.text(format_args!("{name}")).text_size(12.5);
-                                            if !parent.is_empty() {
-                                                ui.text(format_args!("{parent}"))
+                                            ui.text(format_args!("{}", entry.title))
+                                                .text_size(12.5);
+                                            if !entry.subtitle.is_empty() {
+                                                ui.text(format_args!("{}", entry.subtitle))
                                                     .text_size(11.5)
                                                     .muted()
                                                     .truncate();
+                                            }
+                                            if let Some(badge) = entry.badge {
+                                                ui.spacer();
+                                                ui.row()
+                                                    .px(5)
+                                                    .h(16)
+                                                    .center()
+                                                    .rounded_full()
+                                                    .bg(badge_bg)
+                                                    .children(|ui| {
+                                                        ui.text(badge).text_size(10.0).muted();
+                                                    });
                                             }
                                         });
                                     let hit = ui
                                         .canvas(Sizing::FILL, Sizing::FILL)
                                         .aria_role(Role::Button)
-                                        .aria_label(format_args!("打开文件 {rel}"))
+                                        .aria_label(format_args!("打开 {}", entry.title))
                                         .paint(|_| {});
                                     if hit.clicked() {
                                         hit_clicked = true;
                                     }
                                 });
                             if hit_clicked {
-                                chosen = Some(full.clone());
+                                chosen = Some(entry.target.clone());
                             }
                         });
                     });
@@ -197,20 +233,14 @@ fn show_quick_open(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         });
 
     if want_commit
-        && let Some(&(_, path_idx)) = ranked.get(app.quick_open.selected)
+        && let Some(&(_, entry_idx)) = ranked.get(app.quick_open.selected)
     {
-        chosen = Some(app.quick_open.cached_paths[path_idx].0.clone());
+        chosen = Some(app.quick_open.entries[entry_idx].target.clone());
     }
 
-    if let Some(path) = chosen {
+    if let Some(target) = chosen {
         app.close_quick_open();
-        if let Some(line_1) = jump_line_1 {
-            let line_0 = line_1.saturating_sub(1);
-            let col_0 = jump_col_1.map(|c| c.saturating_sub(1));
-            app.open_file_at_line_col(path, line_0, col_0);
-        } else {
-            app.open_path(path);
-        }
+        app.open_quick_open_target(target, jump_line_1, jump_col_1);
     } else if want_close {
         app.close_quick_open();
     }

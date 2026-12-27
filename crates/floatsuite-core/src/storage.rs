@@ -209,6 +209,28 @@ pub struct HistoryFilter {
     pub hide_static: bool,
 }
 
+/// Which part of a captured HTTP exchange matched a global search query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistorySearchSection {
+    Meta,
+    Request,
+    Response,
+}
+
+/// Single matched history item returned by [`HistoryStore::search_global`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySearchHit {
+    pub id: i64,
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub query: String,
+    pub status_code: u16,
+    pub section: HistorySearchSection,
+    pub preview: String,
+    pub highlight: std::ops::Range<usize>,
+}
+
 /// Thread-safe SQLite-backed history store operating in WAL mode with separate writer and
 /// read-only query connections so concurrent UI searches never stall proxy inserts.
 pub struct HistoryStore {
@@ -473,6 +495,178 @@ impl HistoryStore {
         })
         .optional()
         .map_err(StorageError::from)
+    }
+
+    /// Searches across captured HTTP history (metadata + request/response search text) for the
+    /// unified Global Search panel.
+    ///
+    /// Uses the FTS5 trigram index on literal queries `>= 3` chars for sub-millisecond candidate
+    /// narrowing, then verifies exact `CompiledMatcher` semantics (`case_sensitive`, `whole_word`,
+    /// `is_regex`) and returns highlighted snippets with cooperative cancellation.
+    pub fn search_global(
+        &self,
+        query: &crate::search::SearchQuery,
+        matcher: &crate::search::CompiledMatcher,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<HistorySearchHit>, StorageError> {
+        check_cancelled(Some(cancel))?;
+        if limit == 0 || query.pattern.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conn = self
+            .read_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        check_cancelled(Some(cancel))?;
+        let _progress_guard = QueryProgressGuard::install(&conn, Some(cancel));
+
+        let use_fts = !query.is_regex
+            && query.pattern.chars().count() >= 3
+            && !query.pattern.contains('\0');
+
+        let mut hits = Vec::with_capacity(limit.min(64));
+        let build_hit = |id: i64,
+                         method: String,
+                         host: String,
+                         path: String,
+                         qstr: String,
+                         status_code: u16,
+                         tags: String,
+                         note: String,
+                         req_text: String,
+                         resp_text: String|
+         -> Option<HistorySearchHit> {
+            let meta_line = if qstr.is_empty() {
+                format!("{method} {host}{path} {status_code} {tags} {note}")
+            } else {
+                format!("{method} {host}{path}?{qstr} {status_code} {tags} {note}")
+            };
+            let matched = crate::search::extract_first_snippet(&meta_line, matcher)
+                .map(|(_, p, hl)| (HistorySearchSection::Meta, p, hl))
+                .or_else(|| {
+                    crate::search::extract_first_snippet(&req_text, matcher)
+                        .map(|(_, p, hl)| (HistorySearchSection::Request, p, hl))
+                })
+                .or_else(|| {
+                    crate::search::extract_first_snippet(&resp_text, matcher)
+                        .map(|(_, p, hl)| (HistorySearchSection::Response, p, hl))
+                });
+            matched.map(|(section, preview, highlight)| HistorySearchHit {
+                id,
+                method,
+                host,
+                path,
+                query: qstr,
+                status_code,
+                section,
+                preview,
+                highlight,
+            })
+        };
+
+        if use_fts {
+            let can_match_status = query.pattern.bytes().all(|b| b.is_ascii_digit());
+            let fts_query = build_fts5_trigram_query(&query.pattern, true, can_match_status);
+            let cand_limit = (limit.saturating_mul(4)).clamp(limit, 2000) as i64;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT h.id, h.method, h.host, h.path, h.query, h.status_code, \
+                            h.tags, h.note, \
+                            COALESCE(p.request_search_text, ''), \
+                            COALESCE(p.response_search_text, '') \
+                     FROM history h \
+                     LEFT JOIN history_payloads p ON p.history_id = h.id \
+                     WHERE h.id IN ( \
+                         SELECT rowid FROM history_fts WHERE history_fts MATCH ?1 \
+                         ORDER BY rowid DESC LIMIT ?2 \
+                     ) \
+                     ORDER BY h.id DESC",
+                )
+                .map_err(map_query_sqlite_err)?;
+            let mut rows = stmt
+                .query(params![fts_query, cand_limit])
+                .map_err(map_query_sqlite_err)?;
+            while let Some(row) = rows.next().map_err(map_query_sqlite_err)? {
+                check_cancelled(Some(cancel))?;
+                let id: i64 = row.get(0)?;
+                let method: String = row.get(1)?;
+                let host: String = row.get(2)?;
+                let path: String = row.get(3)?;
+                let qstr: String = row.get(4)?;
+                let status_code = u16::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
+                let tags: String = row.get(6)?;
+                let note: String = row.get(7)?;
+                let req_text: String = row.get(8)?;
+                let resp_text: String = row.get(9)?;
+                if let Some(hit) = build_hit(
+                    id,
+                    method,
+                    host,
+                    path,
+                    qstr,
+                    status_code,
+                    tags,
+                    note,
+                    req_text,
+                    resp_text,
+                ) {
+                    hits.push(hit);
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Regex or sub-3-char search: stream newest-first with cooperative SQLite cancellation.
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT h.id, h.method, h.host, h.path, h.query, h.status_code, \
+                            h.tags, h.note, \
+                            COALESCE(p.request_search_text, ''), \
+                            COALESCE(p.response_search_text, '') \
+                     FROM history h \
+                     LEFT JOIN history_payloads p ON p.history_id = h.id \
+                     ORDER BY h.id DESC \
+                     LIMIT 5000",
+                )
+                .map_err(map_query_sqlite_err)?;
+            let mut rows = stmt.query([]).map_err(map_query_sqlite_err)?;
+            while let Some(row) = rows.next().map_err(map_query_sqlite_err)? {
+                check_cancelled(Some(cancel))?;
+                let id: i64 = row.get(0)?;
+                let method: String = row.get(1)?;
+                let host: String = row.get(2)?;
+                let path: String = row.get(3)?;
+                let qstr: String = row.get(4)?;
+                let status_code = u16::try_from(row.get::<_, i64>(5)?).unwrap_or(0);
+                let tags: String = row.get(6)?;
+                let note: String = row.get(7)?;
+                let req_text: String = row.get(8)?;
+                let resp_text: String = row.get(9)?;
+                if let Some(hit) = build_hit(
+                    id,
+                    method,
+                    host,
+                    path,
+                    qstr,
+                    status_code,
+                    tags,
+                    note,
+                    req_text,
+                    resp_text,
+                ) {
+                    hits.push(hit);
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+
+        check_cancelled(Some(cancel))?;
+        Ok(hits)
     }
 
     /// Deletes a single history row by `id`.

@@ -247,6 +247,25 @@ impl PluginManager {
         self.state_store.set_network_rules(rules);
     }
 
+    /// Updates live plugin worker-pool thread counts, task concurrency caps, hook timeouts,
+    /// batch concurrency, and QuickJS VM memory ceiling without requiring a restart.
+    pub fn apply_runtime_config(&self, config: floatsuite_core::workspace::PluginRuntimeConfig) {
+        let norm = config.normalized();
+        self.state_store.set_runtime_config(norm.clone());
+        self.runtime.apply_runtime_config(&norm);
+        self.task_manager.apply_runtime_config(&norm);
+    }
+
+    /// Returns a snapshot of the active normalized plugin runtime limits.
+    pub fn runtime_config(&self) -> floatsuite_core::workspace::PluginRuntimeConfig {
+        self.state_store.runtime_config()
+    }
+
+    /// Returns the configured target worker thread count of the background `onTask` pool.
+    pub fn task_worker_target_count(&self) -> usize {
+        self.task_manager.target_worker_count()
+    }
+
     /// Installs a callback invoked when any plugin triggers live host actions (`fs.notify`, etc.).
     pub fn set_host_event_sink(&self, sink: Option<HostEventSink>) {
         self.state_store.set_host_event_sink(sink);
@@ -1084,6 +1103,137 @@ impl PluginManager {
         self.has_request_hooks.store(any_req, Ordering::Release);
         self.has_response_hooks.store(any_resp, Ordering::Release);
     }
+
+    /// Searches across loaded plugin metadata, recent plugin logs, and any enabled plugin's
+    /// optional `export function onSearch(query, ctx)` hook (250ms read-only budget per plugin).
+    pub fn search_plugins(
+        &self,
+        query: &floatsuite_core::search::SearchQuery,
+        matcher: &floatsuite_core::search::CompiledMatcher,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Vec<crate::types::PluginSearchHit> {
+        if limit == 0 || query.pattern.is_empty() || cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let reg = self.snapshot();
+        let mut out = Vec::with_capacity(limit.min(32));
+
+        // 1. Instant metadata & recent log match across loaded plugins (zero JS cost).
+        for p in &reg.plugins {
+            if cancel.load(Ordering::Relaxed) || out.len() >= limit {
+                break;
+            }
+            let meta_blob = format!(
+                "{} {} {}",
+                p.manifest.name, p.manifest.id, p.manifest.description
+            );
+            if let Some((_, snippet, highlight)) =
+                floatsuite_core::search::extract_first_snippet(&meta_blob, matcher)
+            {
+                out.push(crate::types::PluginSearchHit {
+                    plugin_id: p.manifest.id.clone(),
+                    plugin_name: p.manifest.name.clone(),
+                    bundle_dir: p.bundle_dir.clone(),
+                    plugin_path: p.path.clone(),
+                    title: p.manifest.name.clone(),
+                    subtitle: Some(format!("插件 · {}", p.manifest.id)),
+                    snippet,
+                    highlight,
+                    event_id: None,
+                    payload: serde_json::Value::Null,
+                    history_id: None,
+                    file_path: None,
+                });
+            }
+
+            if out.len() >= limit {
+                break;
+            }
+            let logs = self.logs_for_plugin(&p.manifest.id);
+            for entry in logs.iter().rev().take(60) {
+                if cancel.load(Ordering::Relaxed) || out.len() >= limit {
+                    break;
+                }
+                if let Some((_, snippet, highlight)) =
+                    floatsuite_core::search::extract_first_snippet(&entry.message, matcher)
+                {
+                    out.push(crate::types::PluginSearchHit {
+                        plugin_id: p.manifest.id.clone(),
+                        plugin_name: p.manifest.name.clone(),
+                        bundle_dir: p.bundle_dir.clone(),
+                        plugin_path: p.path.clone(),
+                        title: format!("{} · 日志", p.manifest.name),
+                        subtitle: Some("最近日志".to_owned()),
+                        snippet,
+                        highlight,
+                        event_id: None,
+                        payload: serde_json::Value::Null,
+                        history_id: None,
+                        file_path: None,
+                    });
+                    break;
+                }
+            }
+        }
+
+        // 2. Custom `onSearch(query, ctx)` hook for enabled plugins that export it.
+        for p in &reg.plugins {
+            if cancel.load(Ordering::Relaxed) || out.len() >= limit {
+                break;
+            }
+            if !p.enabled {
+                continue;
+            }
+            let Some(compiled) = &p.compiled else {
+                continue;
+            };
+            if !compiled.has_search_hook {
+                continue;
+            }
+            let remaining = limit.saturating_sub(out.len()).min(30);
+            let pq = crate::types::PluginSearchQuery {
+                query: query.pattern.clone(),
+                case_sensitive: query.case_sensitive,
+                whole_word: query.whole_word,
+                regex: query.is_regex,
+                limit: remaining,
+            };
+            if let Ok(raw_hits) = self.runtime.invoke_search(reg.generation, compiled, &pq) {
+                for raw in raw_hits {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    let base_snippet = raw
+                        .snippet
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| raw.subtitle.clone())
+                        .unwrap_or_else(|| raw.title.clone());
+                    let (snippet, highlight) =
+                        floatsuite_core::search::extract_first_snippet(&base_snippet, matcher)
+                            .map(|(_, s, hl)| (s, hl))
+                            .unwrap_or_else(|| (base_snippet, 0..0));
+                    out.push(crate::types::PluginSearchHit {
+                        plugin_id: p.manifest.id.clone(),
+                        plugin_name: p.manifest.name.clone(),
+                        bundle_dir: p.bundle_dir.clone(),
+                        plugin_path: p.path.clone(),
+                        title: raw.title,
+                        subtitle: raw.subtitle,
+                        snippet,
+                        highlight,
+                        event_id: raw.event_id,
+                        payload: raw.payload,
+                        history_id: raw.history_id,
+                        file_path: raw.file_path,
+                    });
+                }
+            }
+        }
+
+        out
+    }
 }
 
 /// Applies a [`HeaderEdit`] to a mutable header list, preserving original header order and casing
@@ -1139,6 +1289,7 @@ fn plugin_info_from_registered(p: &RegisteredPlugin) -> PluginInfo {
         has_action_hook: p.compiled.as_ref().is_some_and(|c| c.has_action_hook),
         has_render_hook: p.compiled.as_ref().is_some_and(|c| c.has_render_hook),
         has_event_hook: p.compiled.as_ref().is_some_and(|c| c.has_event_hook),
+        has_search_hook: p.compiled.as_ref().is_some_and(|c| c.has_search_hook),
         hits: p.metrics.hits.load(Ordering::Relaxed),
         total_us: p.metrics.total_us.load(Ordering::Relaxed),
         last_error: p.metrics.last_error.lock().ok().and_then(|g| g.clone()),

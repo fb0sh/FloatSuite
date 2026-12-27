@@ -2,10 +2,13 @@
 //! without a global VM mutex.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
+use floatsuite_core::workspace::PluginRuntimeConfig;
 
 use crate::host_api::PluginStateStore;
 use crate::quickjs::{WorkerVm, inspect_esm_plugin};
@@ -54,18 +57,90 @@ enum WorkItem {
         ctx: PluginUiContext,
         reply: Sender<Result<PluginEventOutcome, PluginError>>,
     },
+    Search {
+        generation: u64,
+        plugin: CompiledPlugin,
+        query: crate::types::PluginSearchQuery,
+        reply: Sender<Result<Vec<crate::types::RawPluginSearchHit>, PluginError>>,
+    },
+}
+
+const WORKER_IDLE_POLL: Duration = Duration::from_millis(250);
+
+struct PoolLane {
+    name_prefix: &'static str,
+    rx: Receiver<WorkItem>,
+    target: Arc<AtomicUsize>,
+    live: Arc<AtomicUsize>,
+    next_id: AtomicUsize,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl PoolLane {
+    fn new(
+        name_prefix: &'static str,
+        initial: usize,
+        rx: Receiver<WorkItem>,
+        log_sink: &LogSink,
+        state_store: &PluginStateStore,
+    ) -> Self {
+        let lane = Self {
+            name_prefix,
+            rx,
+            target: Arc::new(AtomicUsize::new(initial)),
+            live: Arc::new(AtomicUsize::new(0)),
+            next_id: AtomicUsize::new(0),
+            workers: Mutex::new(Vec::with_capacity(initial)),
+        };
+        lane.resize(initial, log_sink, state_store);
+        lane
+    }
+
+    fn resize(&self, desired: usize, log_sink: &LogSink, state_store: &PluginStateStore) {
+        let desired = desired.max(1);
+        self.target.store(desired, Ordering::Release);
+        let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|h| !h.is_finished());
+        while self.live.load(Ordering::Acquire) < desired {
+            let idx = self.next_id.fetch_add(1, Ordering::Relaxed);
+            self.live.fetch_add(1, Ordering::AcqRel);
+            let rx_c = self.rx.clone();
+            let sink_c = Arc::clone(log_sink);
+            let state_c = state_store.clone();
+            let target_c = Arc::clone(&self.target);
+            let live_c = Arc::clone(&self.live);
+            let handle = thread::Builder::new()
+                .name(format!("{}-{idx}", self.name_prefix))
+                .spawn(move || worker_loop(rx_c, sink_c, state_c, target_c, live_c))
+                .expect("failed to spawn QuickJS worker thread");
+            guard.push(handle);
+        }
+    }
+
+    fn target_count(&self) -> usize {
+        self.target.load(Ordering::Acquire)
+    }
+
+    fn shutdown_and_join(&self) {
+        self.target.store(0, Ordering::Release);
+        let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        for handle in guard.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Multi-threaded QuickJS-NG pool implementing [`PluginRuntime`].
 ///
-/// Isolates workloads across two lanes so 30s interactive `onEvent`/`onAction` calls can never
-/// starve 200ms proxy hot-path (`onRequest`/`onResponse`) or 500ms `render(ctx)` calls:
-/// - **Fast lane**: `2..=6` worker threads serving `Request`, `Response`, and `Render`.
-/// - **Interactive lane**: `2` dedicated worker threads serving `Action` and `Event`.
+/// Isolates workloads across two dynamically resizable lanes so interactive `onEvent`/`onAction`
+/// calls can never starve proxy hot-path (`onRequest`/`onResponse`), `render(ctx)`, or `onSearch`:
+/// - **Fast lane**: default `2..=6` worker threads (configurable via `plugins.toml`).
+/// - **Interactive lane**: default `2` worker threads (configurable via `plugins.toml`).
 pub struct QuickJsWorkerPool {
     fast_tx: Option<Sender<WorkItem>>,
     interactive_tx: Option<Sender<WorkItem>>,
-    workers: Vec<JoinHandle<()>>,
+    fast_lane: PoolLane,
+    interactive_lane: PoolLane,
     log_sink: LogSink,
     state_store: PluginStateStore,
 }
@@ -78,45 +153,43 @@ impl QuickJsWorkerPool {
         log_sink: LogSink,
         state_store: PluginStateStore,
     ) -> Self {
+        let rt_cfg = state_store.runtime_config();
         let fast_count = worker_count
-            .unwrap_or_else(|| {
-                thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(2)
-                    .clamp(2, 6)
-            })
+            .unwrap_or_else(|| rt_cfg.effective_fast_worker_threads())
             .max(1);
-        let interactive_count = 2usize;
+        let interactive_count = rt_cfg.interactive_worker_threads.max(1);
         let (fast_tx, fast_rx) = unbounded::<WorkItem>();
         let (interactive_tx, interactive_rx) = unbounded::<WorkItem>();
-        let mut workers = Vec::with_capacity(fast_count + interactive_count);
-        for idx in 0..fast_count {
-            let rx_clone = fast_rx.clone();
-            let sink_clone = Arc::clone(&log_sink);
-            let state_clone = state_store.clone();
-            let handle = thread::Builder::new()
-                .name(format!("floatsuite-qjs-fast-{idx}"))
-                .spawn(move || worker_loop(rx_clone, sink_clone, state_clone))
-                .expect("failed to spawn QuickJS fast worker thread");
-            workers.push(handle);
-        }
-        for idx in 0..interactive_count {
-            let rx_clone = interactive_rx.clone();
-            let sink_clone = Arc::clone(&log_sink);
-            let state_clone = state_store.clone();
-            let handle = thread::Builder::new()
-                .name(format!("floatsuite-qjs-ui-{idx}"))
-                .spawn(move || worker_loop(rx_clone, sink_clone, state_clone))
-                .expect("failed to spawn QuickJS interactive worker thread");
-            workers.push(handle);
-        }
+        let fast_lane = PoolLane::new(
+            "floatsuite-qjs-fast",
+            fast_count,
+            fast_rx,
+            &log_sink,
+            &state_store,
+        );
+        let interactive_lane = PoolLane::new(
+            "floatsuite-qjs-ui",
+            interactive_count,
+            interactive_rx,
+            &log_sink,
+            &state_store,
+        );
         Self {
             fast_tx: Some(fast_tx),
             interactive_tx: Some(interactive_tx),
-            workers,
+            fast_lane,
+            interactive_lane,
             log_sink,
             state_store,
         }
+    }
+
+    /// Returns the configured `(fast_lane_threads, interactive_lane_threads)` targets.
+    pub fn lane_targets(&self) -> (usize, usize) {
+        (
+            self.fast_lane.target_count(),
+            self.interactive_lane.target_count(),
+        )
     }
 }
 
@@ -124,9 +197,8 @@ impl Drop for QuickJsWorkerPool {
     fn drop(&mut self) {
         self.fast_tx.take();
         self.interactive_tx.take();
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
+        self.fast_lane.shutdown_and_join();
+        self.interactive_lane.shutdown_and_join();
     }
 }
 
@@ -269,12 +341,78 @@ impl PluginRuntime for QuickJsWorkerPool {
             .recv()
             .map_err(|_| PluginError::Runtime("plugin worker crashed".to_string()))?
     }
+
+    fn invoke_search(
+        &self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        query: &crate::types::PluginSearchQuery,
+    ) -> Result<Vec<crate::types::RawPluginSearchHit>, PluginError> {
+        let Some(tx) = &self.fast_tx else {
+            return Err(PluginError::Runtime("plugin pool shut down".to_string()));
+        };
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        tx.send(WorkItem::Search {
+            generation,
+            plugin: plugin.clone(),
+            query: query.clone(),
+            reply: reply_tx,
+        })
+        .map_err(|_| PluginError::Runtime("plugin pool disconnected".to_string()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| PluginError::Runtime("plugin worker crashed".to_string()))?
+    }
+
+    fn apply_runtime_config(&self, config: &PluginRuntimeConfig) {
+        let norm = config.normalized();
+        self.fast_lane.resize(
+            norm.effective_fast_worker_threads(),
+            &self.log_sink,
+            &self.state_store,
+        );
+        self.interactive_lane.resize(
+            norm.interactive_worker_threads,
+            &self.log_sink,
+            &self.state_store,
+        );
+    }
 }
 
-fn worker_loop(rx: Receiver<WorkItem>, log_sink: LogSink, state_store: PluginStateStore) {
+fn try_claim_shrink(live: &AtomicUsize, target: &AtomicUsize) -> bool {
+    let mut cur = live.load(Ordering::Acquire);
+    while cur > target.load(Ordering::Acquire) {
+        match live.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+    false
+}
+
+fn worker_loop(
+    rx: Receiver<WorkItem>,
+    log_sink: LogSink,
+    state_store: PluginStateStore,
+    target_threads: Arc<AtomicUsize>,
+    live_threads: Arc<AtomicUsize>,
+) {
     let mut vm: Option<WorkerVm> = None;
 
-    while let Ok(item) = rx.recv() {
+    loop {
+        let item = match rx.recv_timeout(WORKER_IDLE_POLL) {
+            Ok(item) => item,
+            Err(RecvTimeoutError::Timeout) => {
+                if try_claim_shrink(&live_threads, &target_threads) {
+                    return;
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                live_threads.fetch_sub(1, Ordering::AcqRel);
+                return;
+            }
+        };
         if vm.is_none() {
             match WorkerVm::new(Arc::clone(&log_sink), state_store.clone()) {
                 Ok(created) => vm = Some(created),
@@ -385,9 +523,29 @@ fn worker_loop(rx: Receiver<WorkItem>, log_sink: LogSink, state_store: PluginSta
                 let _ = reply.send(res);
                 reset
             }
+            WorkItem::Search {
+                generation,
+                plugin,
+                query,
+                reply,
+            } => {
+                let res = active_vm.invoke_search(
+                    generation,
+                    &plugin,
+                    &query,
+                    &log_sink,
+                    &state_store,
+                );
+                let reset = should_reset_worker_vm(&res);
+                let _ = reply.send(res);
+                reset
+            }
         };
         if needs_reset {
             vm = None;
+        }
+        if try_claim_shrink(&live_threads, &target_threads) {
+            return;
         }
     }
 }
@@ -422,6 +580,9 @@ fn reply_error(item: WorkItem, err: PluginError) {
             let _ = reply.send(Err(err));
         }
         WorkItem::Render { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkItem::Search { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WorkItem::Event { reply, .. } => {

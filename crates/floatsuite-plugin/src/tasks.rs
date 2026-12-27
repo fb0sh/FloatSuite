@@ -10,19 +10,19 @@
 //! - `DryRun` capture queue so `verify::check_plugin_source` can synchronously validate `onTask`
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
+use floatsuite_core::workspace::PluginRuntimeConfig;
 
 use crate::host_api::PluginStateStore;
 use crate::quickjs::WorkerVm;
 use crate::runtime::{CompiledPlugin, LogSink};
 use crate::types::{PluginLogLevel, PluginTaskStatus, PluginTaskSummary};
 
-const TASK_WORKER_THREADS: usize = 4;
 pub const MAX_INFLIGHT_TASKS_PER_PLUGIN: usize = 8;
 pub const MAX_GLOBAL_INFLIGHT_TASKS: usize = 64;
 const MAX_FINISHED_TASKS_PER_PLUGIN: usize = 50;
@@ -68,14 +68,21 @@ struct TaskManagerState {
     dry_run_queue: VecDeque<DryRunTaskRequest>,
 }
 
+const TASK_WORKER_IDLE_POLL: Duration = Duration::from_millis(250);
+
 /// Thread-safe background task coordinator shared across `PluginManager`, `PluginStateStore`,
-/// QuickJS worker threads, and the dedicated 4-thread `PluginTaskPool`.
+/// QuickJS worker threads, and the dynamically resizable `PluginTaskPool`.
 pub struct PluginTaskManager {
     state: Arc<Mutex<TaskManagerState>>,
     seq: AtomicU64,
     tx: Mutex<Option<Sender<QueuedTask>>>,
+    rx: Option<Receiver<QueuedTask>>,
+    target_workers: Arc<AtomicUsize>,
+    live_workers: Arc<AtomicUsize>,
+    next_worker_idx: AtomicUsize,
     workers: Mutex<Vec<JoinHandle<()>>>,
     lookup: Option<PluginLookup>,
+    log_sink: Option<LogSink>,
     state_store: PluginStateStore,
     dry_run: bool,
 }
@@ -88,37 +95,32 @@ fn now_ms() -> i64 {
 }
 
 impl PluginTaskManager {
-    /// Creates a live background task pool with 4 dedicated QuickJS worker threads.
+    /// Creates a live background task pool sized from `state_store.runtime_config()`.
     pub fn new(
         lookup: PluginLookup,
         log_sink: LogSink,
         state_store: PluginStateStore,
     ) -> Arc<Self> {
+        let initial_threads = state_store
+            .runtime_config()
+            .task_worker_threads
+            .clamp(1, 64);
         let (tx, rx) = unbounded::<QueuedTask>();
         let mgr = Arc::new(Self {
             state: Arc::new(Mutex::new(TaskManagerState::default())),
             seq: AtomicU64::new(1),
             tx: Mutex::new(Some(tx)),
-            workers: Mutex::new(Vec::with_capacity(TASK_WORKER_THREADS)),
+            rx: Some(rx),
+            target_workers: Arc::new(AtomicUsize::new(initial_threads)),
+            live_workers: Arc::new(AtomicUsize::new(0)),
+            next_worker_idx: AtomicUsize::new(0),
+            workers: Mutex::new(Vec::with_capacity(initial_threads)),
             lookup: Some(Arc::clone(&lookup)),
+            log_sink: Some(Arc::clone(&log_sink)),
             state_store: state_store.clone(),
             dry_run: false,
         });
-
-        let mut handles = Vec::with_capacity(TASK_WORKER_THREADS);
-        for idx in 0..TASK_WORKER_THREADS {
-            let rx_c = rx.clone();
-            let mgr_weak = Arc::downgrade(&mgr);
-            let lookup_c = Arc::clone(&lookup);
-            let sink_c = Arc::clone(&log_sink);
-            let store_c = state_store.clone();
-            let handle = thread::Builder::new()
-                .name(format!("floatsuite-qjs-task-{idx}"))
-                .spawn(move || task_worker_loop(rx_c, mgr_weak, lookup_c, sink_c, store_c))
-                .expect("failed to spawn plugin task worker thread");
-            handles.push(handle);
-        }
-        *mgr.workers.lock().unwrap_or_else(|e| e.into_inner()) = handles;
+        mgr.resize_workers(initial_threads);
         mgr
     }
 
@@ -128,11 +130,64 @@ impl PluginTaskManager {
             state: Arc::new(Mutex::new(TaskManagerState::default())),
             seq: AtomicU64::new(1),
             tx: Mutex::new(None),
+            rx: None,
+            target_workers: Arc::new(AtomicUsize::new(0)),
+            live_workers: Arc::new(AtomicUsize::new(0)),
+            next_worker_idx: AtomicUsize::new(0),
             workers: Mutex::new(Vec::new()),
             lookup: None,
+            log_sink: None,
             state_store,
             dry_run: true,
         })
+    }
+
+    /// Dynamically resizes the background `onTask` worker pool without restarting or dropping tasks.
+    pub fn resize_workers(self: &Arc<Self>, desired: usize) {
+        if self.dry_run {
+            return;
+        }
+        let desired = desired.clamp(1, 64);
+        self.target_workers.store(desired, Ordering::Release);
+        let (Some(rx), Some(lookup), Some(log_sink)) = (&self.rx, &self.lookup, &self.log_sink)
+        else {
+            return;
+        };
+        let mut handles = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        handles.retain(|h| !h.is_finished());
+        while self.live_workers.load(Ordering::Acquire) < desired {
+            let idx = self.next_worker_idx.fetch_add(1, Ordering::Relaxed);
+            self.live_workers.fetch_add(1, Ordering::AcqRel);
+            let rx_c = rx.clone();
+            let mgr_weak = Arc::downgrade(self);
+            let lookup_c = Arc::clone(lookup);
+            let sink_c = Arc::clone(log_sink);
+            let store_c = self.state_store.clone();
+            let target_c = Arc::clone(&self.target_workers);
+            let live_c = Arc::clone(&self.live_workers);
+            let handle = thread::Builder::new()
+                .name(format!("floatsuite-qjs-task-{idx}"))
+                .spawn(move || {
+                    task_worker_loop(rx_c, mgr_weak, lookup_c, sink_c, store_c, target_c, live_c)
+                })
+                .expect("failed to spawn plugin task worker thread");
+            handles.push(handle);
+        }
+    }
+
+    /// Applies updated runtime pool configuration (resizing background workers live).
+    pub fn apply_runtime_config(self: &Arc<Self>, config: &PluginRuntimeConfig) {
+        self.resize_workers(config.normalized().task_worker_threads);
+    }
+
+    /// Returns the configured target worker thread count for the background task pool.
+    pub fn target_worker_count(&self) -> usize {
+        self.target_workers.load(Ordering::Acquire)
+    }
+
+    /// Returns the current number of live worker threads in the background task pool.
+    pub fn live_worker_count(&self) -> usize {
+        self.live_workers.load(Ordering::Acquire)
     }
 
     /// Spawns (or deduplicates) a background task for `plugin_id`.
@@ -162,9 +217,14 @@ impl PluginTaskManager {
             }
         }
 
+        let rt_cfg = self.state_store.runtime_config();
+        let max_timeout_ms = rt_cfg.max_task_timeout_ms().max(50);
+        let default_timeout_ms = rt_cfg.default_task_timeout_ms().clamp(50, max_timeout_ms);
         let eff_timeout = timeout_ms
-            .unwrap_or(DEFAULT_TASK_TIMEOUT_MS)
-            .clamp(50, MAX_TASK_TIMEOUT_MS);
+            .unwrap_or(default_timeout_ms)
+            .clamp(50, max_timeout_ms);
+        let max_per_plugin = rt_cfg.max_inflight_tasks_per_plugin.max(1);
+        let max_global = rt_cfg.max_global_inflight_tasks.max(max_per_plugin);
         let display_title = title
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| name.clone());
@@ -204,14 +264,14 @@ impl PluginTaskManager {
                     }
                 }
             }
-            if plugin_inflight >= MAX_INFLIGHT_TASKS_PER_PLUGIN {
+            if plugin_inflight >= max_per_plugin {
                 return Err(format!(
-                    "fs.task.spawn: plugin '{plugin_id}' reached max {MAX_INFLIGHT_TASKS_PER_PLUGIN} concurrent/queued tasks"
+                    "fs.task.spawn: plugin '{plugin_id}' reached max {max_per_plugin} concurrent/queued tasks"
                 ));
             }
-            if global_inflight >= MAX_GLOBAL_INFLIGHT_TASKS {
+            if global_inflight >= max_global {
                 return Err(format!(
-                    "fs.task.spawn: global task queue reached limit ({MAX_GLOBAL_INFLIGHT_TASKS})"
+                    "fs.task.spawn: global task queue reached limit ({max_global})"
                 ));
             }
 
@@ -582,6 +642,7 @@ impl PluginTaskManager {
 
 impl Drop for PluginTaskManager {
     fn drop(&mut self) {
+        self.target_workers.store(0, Ordering::Release);
         let _ = self.cancel_all();
         if let Ok(mut guard) = self.tx.lock() {
             guard.take();
@@ -621,16 +682,42 @@ fn prune_finished_locked(st: &mut TaskManagerState, plugin_id: &str) {
     }
 }
 
+fn try_claim_task_shrink(live: &AtomicUsize, target: &AtomicUsize) -> bool {
+    let mut cur = live.load(Ordering::Acquire);
+    while cur > target.load(Ordering::Acquire) {
+        match live.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+    false
+}
+
 fn task_worker_loop(
     rx: Receiver<QueuedTask>,
     mgr_weak: Weak<PluginTaskManager>,
     lookup: PluginLookup,
     log_sink: LogSink,
     state_store: PluginStateStore,
+    target_workers: Arc<AtomicUsize>,
+    live_workers: Arc<AtomicUsize>,
 ) {
     let mut vm: Option<WorkerVm> = None;
 
-    while let Ok(task) = rx.recv() {
+    loop {
+        let task = match rx.recv_timeout(TASK_WORKER_IDLE_POLL) {
+            Ok(task) => task,
+            Err(RecvTimeoutError::Timeout) => {
+                if try_claim_task_shrink(&live_workers, &target_workers) {
+                    return;
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                live_workers.fetch_sub(1, Ordering::AcqRel);
+                return;
+            }
+        };
         let Some(mgr) = mgr_weak.upgrade() else {
             break;
         };
@@ -722,6 +809,9 @@ fn task_worker_loop(
         if reset_vm {
             vm = None;
         }
+        if try_claim_task_shrink(&live_workers, &target_workers) {
+            return;
+        }
     }
 }
 
@@ -781,5 +871,60 @@ mod tests {
         // clear_all wipes all finished/cancelled task records cleanly.
         dry.clear_all();
         assert!(dry.list_for_plugin("p1").is_empty());
+    }
+
+    #[test]
+    fn runtime_config_resizes_task_pool_and_updates_inflight_caps_dynamically() {
+        let store = PluginStateStore::new();
+        let lookup: PluginLookup = Arc::new(|_| None);
+        let sink: LogSink = Arc::new(|_, _, _| {});
+        let mgr = PluginTaskManager::new(lookup, sink, store.clone());
+        assert_eq!(mgr.target_worker_count(), 4);
+        assert_eq!(mgr.live_worker_count(), 4);
+
+        // Scale UP live to 10 threads
+        let mut cfg = PluginRuntimeConfig {
+            task_worker_threads: 10,
+            max_inflight_tasks_per_plugin: 2,
+            ..Default::default()
+        };
+        store.set_runtime_config(cfg.clone());
+        mgr.apply_runtime_config(&cfg);
+        assert_eq!(mgr.target_worker_count(), 10);
+        assert_eq!(mgr.live_worker_count(), 10);
+
+        // Scale DOWN live to 2 threads; idle workers exit within poll interval
+        cfg.task_worker_threads = 2;
+        store.set_runtime_config(cfg.clone());
+        mgr.apply_runtime_config(&cfg);
+        assert_eq!(mgr.target_worker_count(), 2);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mgr.live_worker_count() > 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(mgr.live_worker_count(), 2);
+
+        // Dynamic per-plugin in-flight quota enforcement (set to 2 above)
+        let dry = PluginTaskManager::new_dry_run(store.clone());
+        assert!(
+            dry.spawn("p1", "j1".to_owned(), serde_json::Value::Null, None, None, None)
+                .is_ok()
+        );
+        assert!(
+            dry.spawn("p1", "j2".to_owned(), serde_json::Value::Null, None, None, None)
+                .is_ok()
+        );
+        let err = dry
+            .spawn("p1", "j3".to_owned(), serde_json::Value::Null, None, None, None)
+            .expect_err("3rd task must hit dynamic limit 2");
+        assert!(err.contains("max 2"), "unexpected error: {err}");
+
+        // Raising limit live allows spawning immediately
+        cfg.max_inflight_tasks_per_plugin = 5;
+        store.set_runtime_config(cfg);
+        assert!(
+            dry.spawn("p1", "j3".to_owned(), serde_json::Value::Null, None, None, None)
+                .is_ok()
+        );
     }
 }

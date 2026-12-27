@@ -309,6 +309,7 @@ pub fn check_plugin_source(
         has_action_hook: compiled.has_action_hook,
         has_render_hook: compiled.has_render_hook,
         has_event_hook: compiled.has_event_hook,
+        has_search_hook: compiled.has_search_hook,
         hits: 0,
         total_us: 0,
         last_error: None,

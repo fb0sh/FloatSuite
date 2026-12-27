@@ -1,0 +1,523 @@
+//! File-first JSONL AI chat conversation storage (`.floatsuite/chat/*.chat`).
+//!
+//! Each `.chat` file is newline-delimited JSON (JSONL):
+//! - Line 1: `{"type":"meta","v":1,"id":"...","title":"...","created_at":...,"updated_at":...}`
+//! - Line 2+: `{"type":"message","role":"user"|"assistant","content":"...",...}`
+//!
+//! Benefits:
+//! - Human/Git/grep-friendly and naturally indexed line-by-line by the workspace search engine.
+//! - Filename directly reflects the conversation title (e.g. `写一个简单的 框架主动识别插件.chat`).
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+static NEXT_CHAT_SEQ: AtomicU64 = AtomicU64::new(1);
+static LAST_CHAT_TS_MS: AtomicI64 = AtomicI64::new(0);
+
+/// File extension used for FloatSuite AI chat conversation files.
+pub const CHAT_FILE_EXT: &str = "chat";
+
+/// Header metadata written on line 1 of a `.chat` JSONL file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatFileMeta {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Single message line stored in a `.chat` JSONL file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatFileMessage {
+    pub role: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_secs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_label: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wire_content: String,
+    #[serde(default = "default_empty_json_array", skip_serializing_if = "is_empty_json_array")]
+    pub images_json: String,
+    #[serde(default = "default_empty_json_array", skip_serializing_if = "is_empty_json_array")]
+    pub tools_json: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interrupted: bool,
+}
+
+fn default_empty_json_array() -> String {
+    "[]".to_owned()
+}
+
+fn is_empty_json_array(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t == "[]"
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// Full parsed `.chat` conversation document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatFileDocument {
+    pub meta: ChatFileMeta,
+    pub messages: Vec<ChatFileMessage>,
+}
+
+/// Lightweight summary of one `.chat` file for sidebar/history listing (parsed without
+/// allocating message bodies).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatFileSummary {
+    pub path: PathBuf,
+    pub id: String,
+    pub title: String,
+    pub message_count: usize,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Serialize)]
+struct MetaLineOut<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    v: u8,
+    #[serde(flatten)]
+    meta: &'a ChatFileMeta,
+}
+
+#[derive(Serialize)]
+struct MessageLineOut<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(flatten)]
+    msg: &'a ChatFileMessage,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum ChatJsonlLine {
+    Meta {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        created_at: i64,
+        #[serde(default)]
+        updated_at: i64,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
+    },
+    Message(ChatFileMessage),
+}
+
+/// Returns a strictly monotonic UNIX timestamp in milliseconds so rapid consecutive saves
+/// always sort newest-first deterministically.
+pub fn now_unix_secs() -> i64 {
+    let raw = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut prev = LAST_CHAT_TS_MS.load(Ordering::Relaxed);
+    loop {
+        let next = raw.max(prev.saturating_add(1));
+        match LAST_CHAT_TS_MS.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(cur) => prev = cur,
+        }
+    }
+}
+
+/// Generates a unique chat ID string.
+pub fn new_chat_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = NEXT_CHAT_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("chat-{nanos:x}-{seq:x}")
+}
+
+/// Returns `true` when `path` has a `.chat` extension (case-insensitive).
+pub fn is_chat_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(CHAT_FILE_EXT))
+}
+
+/// Sanitizes a conversation title into a readable, cross-platform-safe filename stem
+/// (without the `.chat` suffix), preserving Chinese/Unicode characters and spaces.
+pub fn sanitize_chat_filename(title: &str) -> String {
+    let mut out = String::with_capacity(title.len().min(96));
+    let mut last_was_space = false;
+    for ch in title.trim().chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
+        {
+            if !last_was_space && !out.is_empty() {
+                out.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_was_space && !out.is_empty() {
+                out.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        out.push(ch);
+        last_was_space = false;
+        if out.chars().count() >= 60 {
+            break;
+        }
+    }
+    let trimmed = out.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "新对话".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Computes a unique `<chat_dir>/<sanitized_title>.chat` path, keeping `self_path` if it
+/// already matches the desired path and deduplicating collisions with ` (2)`, ` (3)`, ...
+pub fn unique_chat_path(chat_dir: &Path, title: &str, self_path: Option<&Path>) -> PathBuf {
+    let stem = sanitize_chat_filename(title);
+    let candidate = chat_dir.join(format!("{stem}.{CHAT_FILE_EXT}"));
+    if self_path.is_some_and(|p| p == candidate) || !candidate.exists() {
+        return candidate;
+    }
+    for n in 2..=9999 {
+        let next = chat_dir.join(format!("{stem} ({n}).{CHAT_FILE_EXT}"));
+        if self_path.is_some_and(|p| p == next) || !next.exists() {
+            return next;
+        }
+    }
+    chat_dir.join(format!("{stem}-{}.{CHAT_FILE_EXT}", new_chat_id()))
+}
+
+/// Derives a fallback display title from a `.chat` file's filename stem.
+pub fn title_from_chat_path(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("新对话")
+        .to_owned()
+}
+
+/// Reads and parses a `.chat` JSONL file into a [`ChatFileDocument`].
+pub fn read_chat_file(path: &Path) -> Result<ChatFileDocument, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("读取对话文件失败: {e}"))?;
+    let mut meta: Option<ChatFileMeta> = None;
+    let mut messages = Vec::new();
+    let fallback_title = title_from_chat_path(path);
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<ChatJsonlLine>(trimmed) {
+            match parsed {
+                ChatJsonlLine::Meta {
+                    id,
+                    title,
+                    created_at,
+                    updated_at,
+                    model,
+                    reasoning_effort,
+                } => {
+                    meta = Some(ChatFileMeta {
+                        id: if id.is_empty() { new_chat_id() } else { id },
+                        title: if title.trim().is_empty() {
+                            fallback_title.clone()
+                        } else {
+                            title
+                        },
+                        created_at,
+                        updated_at,
+                        model,
+                        reasoning_effort,
+                    });
+                }
+                ChatJsonlLine::Message(m) => messages.push(m),
+            }
+        }
+    }
+
+    let now = file_mtime_secs(path).unwrap_or_else(now_unix_secs);
+    let mut meta = meta.unwrap_or_else(|| ChatFileMeta {
+        id: new_chat_id(),
+        title: fallback_title.clone(),
+        created_at: now,
+        updated_at: now,
+        model: None,
+        reasoning_effort: None,
+    });
+    // Keep title synced with filename stem when the user renamed the `.chat` file in sidebar.
+    if !fallback_title.is_empty() && meta.title != fallback_title {
+        let sanitized_meta = sanitize_chat_filename(&meta.title);
+        if fallback_title != sanitized_meta
+            && !fallback_title.starts_with(&format!("{sanitized_meta} ("))
+        {
+            meta.title = fallback_title;
+        }
+    }
+    Ok(ChatFileDocument { meta, messages })
+}
+
+/// Fast summary reader for sidebar / history listing: parses only the metadata line and counts
+/// message lines without allocating full message payloads.
+pub fn read_chat_summary(path: &Path) -> Result<ChatFileSummary, String> {
+    let file = fs::File::open(path).map_err(|e| format!("打开对话文件失败: {e}"))?;
+    let reader = BufReader::new(file);
+    let fallback_title = title_from_chat_path(path);
+    let mtime = file_mtime_secs(path).unwrap_or_else(now_unix_secs);
+
+    let mut id = String::new();
+    let mut title = fallback_title.clone();
+    let mut created_at = mtime;
+    let mut updated_at = mtime;
+    let mut message_count = 0usize;
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if id.is_empty()
+            && trimmed.contains("\"meta\"")
+            && let Ok(ChatJsonlLine::Meta {
+                id: mid,
+                title: mtitle,
+                created_at: c,
+                updated_at: u,
+                ..
+            }) = serde_json::from_str::<ChatJsonlLine>(trimmed)
+        {
+            id = mid;
+            if !mtitle.trim().is_empty() {
+                title = mtitle;
+            }
+            if c > 0 {
+                created_at = c;
+            }
+            if u > 0 {
+                updated_at = u;
+            }
+            continue;
+        }
+        if trimmed.starts_with("{\"type\":\"message\"") || trimmed.contains("\"type\":\"message\"") {
+            message_count += 1;
+        }
+    }
+
+    if !fallback_title.is_empty() && title != fallback_title {
+        let sanitized = sanitize_chat_filename(&title);
+        if fallback_title != sanitized && !fallback_title.starts_with(&format!("{sanitized} (")) {
+            title = fallback_title;
+        }
+    }
+    if id.is_empty() {
+        id = path.to_string_lossy().into_owned();
+    }
+
+    Ok(ChatFileSummary {
+        path: path.to_path_buf(),
+        id,
+        title,
+        message_count,
+        created_at,
+        updated_at,
+    })
+}
+
+/// Atomically writes `doc` as JSONL to `path` (creating parent dirs when needed).
+pub fn write_chat_file(path: &Path, doc: &ChatFileDocument) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 chat 目录失败: {e}"))?;
+    }
+    let mut out = String::with_capacity(256 + doc.messages.len() * 256);
+    let meta_line = serde_json::to_string(&MetaLineOut {
+        kind: "meta",
+        v: 1,
+        meta: &doc.meta,
+    })
+    .map_err(|e| format!("序列化对话元数据失败: {e}"))?;
+    out.push_str(&meta_line);
+    out.push('\n');
+
+    for msg in &doc.messages {
+        let line = serde_json::to_string(&MessageLineOut {
+            kind: "message",
+            msg,
+        })
+        .map_err(|e| format!("序列化对话消息失败: {e}"))?;
+        out.push_str(&line);
+        out.push('\n');
+    }
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("chat");
+    let seq = NEXT_CHAT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{name}.floatsuite-tmp-{}-{seq:x}",
+        std::process::id(),
+    ));
+    if fs::write(&tmp, out.as_bytes()).is_ok() {
+        if fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    fs::write(path, out.as_bytes()).map_err(|e| format!("写入对话文件失败: {e}"))
+}
+
+/// Lists all `.chat` files in `chat_dir` sorted by `updated_at` descending.
+pub fn list_chat_files(chat_dir: &Path) -> Vec<ChatFileSummary> {
+    let Ok(entries) = fs::read_dir(chat_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let p = entry.path();
+        if p.is_file()
+            && is_chat_file(&p)
+            && let Ok(summary) = read_chat_summary(&p)
+        {
+            out.push(summary);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    out
+}
+
+fn file_mtime_secs(path: &Path) -> Option<i64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jsonl_chat_roundtrip_and_sanitization() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chat_dir = dir.path().join("chat");
+        fs::create_dir_all(&chat_dir).expect("mkdir");
+
+        assert_eq!(
+            sanitize_chat_filename("写一个简单的 / 框架:主动识别*插件?"),
+            "写一个简单的 框架 主动识别 插件"
+        );
+
+        let p1 = unique_chat_path(&chat_dir, "请探测是什么框架", None);
+        assert_eq!(
+            p1.file_name().and_then(|s| s.to_str()),
+            Some("请探测是什么框架.chat")
+        );
+
+        let doc = ChatFileDocument {
+            meta: ChatFileMeta {
+                id: "chat-1".to_owned(),
+                title: "请探测是什么框架".to_owned(),
+                created_at: 100,
+                updated_at: 200,
+                model: Some("deepseek-chat".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+            },
+            messages: vec![
+                ChatFileMessage {
+                    role: "user".to_owned(),
+                    content: "探测一下 10.66.66.2".to_owned(),
+                    reasoning: String::new(),
+                    thinking_secs: None,
+                    context_label: None,
+                    wire_content: "探测一下 10.66.66.2".to_owned(),
+                    images_json: "[]".to_owned(),
+                    tools_json: "[]".to_owned(),
+                    interrupted: false,
+                },
+                ChatFileMessage {
+                    role: "assistant".to_owned(),
+                    content: "检测到 Shiro 框架".to_owned(),
+                    reasoning: "检查 Set-Cookie".to_owned(),
+                    thinking_secs: Some(1.2),
+                    context_label: None,
+                    wire_content: "检测到 Shiro 框架".to_owned(),
+                    images_json: "[]".to_owned(),
+                    tools_json: "[]".to_owned(),
+                    interrupted: false,
+                },
+            ],
+        };
+        write_chat_file(&p1, &doc).expect("write");
+
+        // Verify valid JSONL (3 lines: 1 meta + 2 messages)
+        let raw = fs::read_to_string(&p1).expect("read raw");
+        assert_eq!(raw.lines().count(), 3);
+
+        let loaded = read_chat_file(&p1).expect("read");
+        assert_eq!(loaded.meta.title, "请探测是什么框架");
+        assert_eq!(loaded.messages.len(), 2);
+
+        let summary = read_chat_summary(&p1).expect("summary");
+        assert_eq!(summary.message_count, 2);
+
+        // Collision deduplication
+        let p2 = unique_chat_path(&chat_dir, "请探测是什么框架", None);
+        assert_eq!(
+            p2.file_name().and_then(|s| s.to_str()),
+            Some("请探测是什么框架 (2).chat")
+        );
+        assert_eq!(unique_chat_path(&chat_dir, "请探测是什么框架", Some(&p1)), p1);
+
+        let listed = list_chat_files(&chat_dir);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].title, "请探测是什么框架");
+    }
+}

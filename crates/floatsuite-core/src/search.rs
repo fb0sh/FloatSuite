@@ -5,10 +5,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use regex::{Regex, RegexBuilder};
 
 /// Maximum bytes inspected from the start of a file to sniff binary (NUL) content.
@@ -55,6 +56,7 @@ pub struct CompiledMatcher {
 #[derive(Debug, Clone)]
 enum MatcherKind {
     LiteralCaseSensitive(String),
+    LiteralAsciiCaseInsensitive(Vec<u8>),
     Regex(Regex),
 }
 
@@ -74,6 +76,10 @@ impl CompiledMatcher {
             MatcherKind::Regex(re)
         } else if query.case_sensitive {
             MatcherKind::LiteralCaseSensitive(query.pattern.clone())
+        } else if query.pattern.is_ascii() {
+            MatcherKind::LiteralAsciiCaseInsensitive(
+                query.pattern.as_bytes().iter().map(u8::to_ascii_lowercase).collect(),
+            )
         } else {
             let escaped = regex::escape(&query.pattern);
             let re = RegexBuilder::new(&escaped)
@@ -93,6 +99,60 @@ impl CompiledMatcher {
     /// Returns whether this matcher was compiled in regex mode.
     pub fn is_regex(&self) -> bool {
         self.is_regex
+    }
+
+    /// Finds the first match in `text` without allocating a `Vec`.
+    #[inline]
+    pub fn find_first(&self, text: &str) -> Option<Range<usize>> {
+        if text.is_empty() {
+            return None;
+        }
+        match &self.kind {
+            MatcherKind::LiteralCaseSensitive(pat) => {
+                if pat.is_empty() {
+                    return None;
+                }
+                let mut pos = 0usize;
+                while pos <= text.len() {
+                    let rel = text[pos..].find(pat.as_str())?;
+                    let start = pos + rel;
+                    let end = start + pat.len();
+                    if !self.whole_word || is_whole_word_boundary(text, start, end) {
+                        return Some(start..end);
+                    }
+                    pos = next_char_boundary(text, start);
+                }
+                None
+            }
+            MatcherKind::LiteralAsciiCaseInsensitive(pat_lower) => {
+                let mut pos = 0usize;
+                while let Some(start) = find_ascii_ci(text.as_bytes(), pat_lower, pos) {
+                    let end = start + pat_lower.len();
+                    if !self.whole_word || is_whole_word_boundary(text, start, end) {
+                        return Some(start..end);
+                    }
+                    pos = start + 1;
+                }
+                None
+            }
+            MatcherKind::Regex(re) => {
+                let mut pos = 0usize;
+                while pos <= text.len() {
+                    let m = re.find_at(text, pos)?;
+                    let start = m.start();
+                    let end = m.end();
+                    if !self.whole_word || is_whole_word_boundary(text, start, end) {
+                        return Some(start..end);
+                    }
+                    if start < text.len() {
+                        pos = next_char_boundary(text, start);
+                    } else {
+                        break;
+                    }
+                }
+                None
+            }
+        }
     }
 
     /// Finds all non-overlapping matches in `text` (capped at `limit`).
@@ -121,6 +181,22 @@ impl CompiledMatcher {
                         pos = end;
                     } else {
                         pos = next_char_boundary(text, start);
+                    }
+                }
+            }
+            MatcherKind::LiteralAsciiCaseInsensitive(pat_lower) => {
+                let hay = text.as_bytes();
+                let mut pos = 0usize;
+                while let Some(start) = find_ascii_ci(hay, pat_lower, pos) {
+                    let end = start + pat_lower.len();
+                    if !self.whole_word || is_whole_word_boundary(text, start, end) {
+                        out.push(start..end);
+                        if out.len() >= limit {
+                            break;
+                        }
+                        pos = end;
+                    } else {
+                        pos = start + 1;
                     }
                 }
             }
@@ -466,7 +542,78 @@ pub fn extract_file_matches(
     out
 }
 
-fn build_preview_snippet(
+/// Fast ASCII case-insensitive substring search starting at `from`.
+///
+/// `pat_lower` MUST be non-empty lowercase ASCII bytes. Because UTF-8 continuation bytes never
+/// collide with ASCII bytes (`< 0x80`), every returned index is guaranteed to be a valid UTF-8
+/// char boundary.
+#[inline]
+fn find_ascii_ci(hay: &[u8], pat_lower: &[u8], from: usize) -> Option<usize> {
+    let plen = pat_lower.len();
+    if plen == 0 || from + plen > hay.len() {
+        return None;
+    }
+    let first_lo = pat_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let last_start = hay.len() - plen;
+    let mut i = from;
+    if plen == 1 {
+        while i <= last_start {
+            let b = hay[i];
+            if b == first_lo || b == first_hi {
+                return Some(i);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let tail = &pat_lower[1..];
+    while i <= last_start {
+        let b = hay[i];
+        if b == first_lo || b == first_hi {
+            let cand = &hay[i + 1..i + plen];
+            if cand
+                .iter()
+                .zip(tail.iter())
+                .all(|(h, p)| h.to_ascii_lowercase() == *p)
+            {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts a single trimmed preview snippet and highlight range for the FIRST match in `text`
+/// without scanning the rest of the buffer (ideal for History/Proxy/SQLite/Plugin hits).
+pub fn extract_first_snippet(
+    text: &str,
+    matcher: &CompiledMatcher,
+) -> Option<(usize, String, Range<usize>)> {
+    let range = matcher.find_first(text)?;
+    let bytes = text.as_bytes();
+    let ls = bytes[..range.start]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |p| p + 1);
+    let mut le = bytes[range.start..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(text.len(), |p| range.start + p);
+    if le > ls && bytes.get(le - 1) == Some(&b'\r') {
+        le -= 1;
+    }
+    let line_0 = bytes[..ls].iter().filter(|&&b| b == b'\n').count();
+    let line_str = &text[ls..le];
+    let m_start = range.start.saturating_sub(ls).min(line_str.len());
+    let m_end = range.end.saturating_sub(ls).clamp(m_start, line_str.len());
+    let (preview, highlight) = build_preview_snippet(line_str, m_start, m_end);
+    Some((line_0, preview, highlight))
+}
+
+/// Builds a trimmed, window-clamped preview snippet and accurate UTF-8 highlight range.
+pub fn build_preview_snippet(
     line: &str,
     match_start: usize,
     match_end: usize,
@@ -526,159 +673,265 @@ pub fn search_workspace(
     cancel: &AtomicBool,
     mut on_file: impl FnMut(FileSearchResult),
 ) -> Result<WorkspaceSearchSummary, String> {
-    let matcher = CompiledMatcher::compile(query)?;
-    let include_set = parse_glob_set(&query.include_globs)?;
-    let exclude_set = parse_glob_set(&query.exclude_globs)?;
+    let collected = Mutex::new(Vec::<FileSearchResult>::new());
+    let summary = search_workspace_multi(root, &[], query, dirty_buffers, cancel, |res| {
+        if let Ok(mut guard) = collected.lock() {
+            guard.push(res);
+        }
+    })?;
+    if let Ok(mut list) = collected.into_inner() {
+        list.sort_by(|a, b| a.relative.cmp(&b.relative));
+        for item in list {
+            on_file(item);
+        }
+    }
+    Ok(summary)
+}
 
-    let mut summary = WorkspaceSearchSummary::default();
-    let mut visited_dirty: HashSet<PathBuf> = HashSet::new();
+/// Multi-threaded parallel workspace search across `root` plus optional `extra_roots`
+/// (each `(display_prefix, dir_path)`, e.g. `("~/.floatsuite", global_root)`).
+///
+/// Uses `ignore::WalkBuilder::build_parallel` with up to 6 worker threads, lock-free match
+/// budgets & cancellation, and zero-allocation fast-path pre-matching.
+pub fn search_workspace_multi(
+    root: &Path,
+    extra_roots: &[(&str, &Path)],
+    query: &SearchQuery,
+    dirty_buffers: &HashMap<PathBuf, String>,
+    cancel: &AtomicBool,
+    on_file: impl Fn(FileSearchResult) + Send + Sync,
+) -> Result<WorkspaceSearchSummary, String> {
+    let matcher = Arc::new(CompiledMatcher::compile(query)?);
+    let include_set = Arc::new(parse_glob_set(&query.include_globs)?);
+    let exclude_set = Arc::new(parse_glob_set(&query.exclude_globs)?);
 
-    let mut walker = WalkBuilder::new(root);
-    walker
-        .hidden(false)
-        .follow_links(false)
-        .require_git(false)
-        .git_ignore(!query.include_ignored)
-        .git_global(!query.include_ignored)
-        .git_exclude(!query.include_ignored)
-        .ignore(!query.include_ignored)
-        .filter_entry(move |entry| {
-            let name = entry.file_name().to_string_lossy();
-            if entry.file_type().is_some_and(|ft| ft.is_dir())
-                && matches!(name.as_ref(), ".git" | "target" | "node_modules")
-            {
-                return false;
-            }
-            true
-        });
+    let scanned_files = Arc::new(AtomicUsize::new(0));
+    let total_matches = Arc::new(AtomicUsize::new(0));
+    let truncated = Arc::new(AtomicBool::new(false));
+    let visited_dirty = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
 
-    for entry in walker.build() {
-        if cancel.load(Ordering::Relaxed) {
-            summary.cancelled = true;
-            return Ok(summary);
-        }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let path = entry.into_path();
-        let relative = normalize_relative(root, &path);
-        if should_skip_internal_path(&relative) {
-            continue;
-        }
-        if let Some(ref inc) = include_set
-            && !inc.is_match(&relative)
-        {
-            continue;
-        }
-        if let Some(ref exc) = exclude_set
-            && exc.is_match(&relative)
-        {
-            continue;
-        }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6))
+        .unwrap_or(4);
 
-        summary.scanned_files += 1;
-        let remaining = MAX_WORKSPACE_MATCHES.saturating_sub(summary.total_matches);
-        if remaining == 0 {
-            summary.truncated = true;
-            break;
-        }
-
-        let dirty_text = dirty_buffers.get(&path);
-        let owned_text: String;
-        let text: &str = if let Some(buf) = dirty_text {
-            visited_dirty.insert(path.clone());
-            buf.as_str()
-        } else {
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
-            };
-            if meta.len() > MAX_WORKSPACE_FILE_BYTES {
-                continue;
-            }
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            if looks_binary(&bytes) {
-                continue;
-            }
-            let Ok(s) = String::from_utf8(bytes) else {
-                continue;
-            };
-            owned_text = s;
-            owned_text.as_str()
-        };
-
-        let matches = extract_file_matches(text, &matcher, remaining + 1);
-        if matches.is_empty() {
-            continue;
-        }
-        let mut matches = matches;
-        if matches.len() > remaining {
-            matches.truncate(remaining);
-            summary.truncated = true;
-        }
-        summary.total_matches += matches.len();
-        on_file(FileSearchResult {
-            path,
-            relative,
-            matches,
-        });
-        if summary.truncated {
-            break;
+    let mut roots: Vec<(Option<String>, PathBuf)> = Vec::with_capacity(1 + extra_roots.len());
+    roots.push((None, root.to_path_buf()));
+    for (prefix, dir) in extra_roots {
+        if dir.is_dir() && *dir != root {
+            roots.push((Some((*prefix).to_owned()), dir.to_path_buf()));
         }
     }
 
-    // Also include any dirty open buffer under `root` that might not yet exist on disk
-    // (or was filtered out solely because it is unsaved).
-    if !summary.truncated && !cancel.load(Ordering::Relaxed) {
+    for (prefix_opt, walk_root) in &roots {
+        if cancel.load(Ordering::Relaxed) || truncated.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut walker = WalkBuilder::new(walk_root);
+        walker
+            .threads(threads)
+            .hidden(false)
+            .follow_links(false)
+            .require_git(false)
+            .git_ignore(!query.include_ignored)
+            .git_global(!query.include_ignored)
+            .git_exclude(!query.include_ignored)
+            .ignore(!query.include_ignored)
+            .filter_entry(|entry| {
+                let name = entry.file_name().to_string_lossy();
+                if entry.file_type().is_some_and(|ft| ft.is_dir())
+                    && matches!(name.as_ref(), ".git" | "target" | "node_modules")
+                {
+                    return false;
+                }
+                true
+            });
+
+        let on_file_ref = &on_file;
+        walker.build_parallel().run(|| {
+            let matcher = Arc::clone(&matcher);
+            let include_set = Arc::clone(&include_set);
+            let exclude_set = Arc::clone(&exclude_set);
+            let scanned_files = Arc::clone(&scanned_files);
+            let total_matches = Arc::clone(&total_matches);
+            let truncated = Arc::clone(&truncated);
+            let visited_dirty = Arc::clone(&visited_dirty);
+            let walk_root = walk_root.clone();
+            let prefix_opt = prefix_opt.clone();
+
+            Box::new(move |entry_res| {
+                if cancel.load(Ordering::Relaxed) || truncated.load(Ordering::Relaxed) {
+                    return WalkState::Quit;
+                }
+                let Ok(entry) = entry_res else {
+                    return WalkState::Continue;
+                };
+                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    return WalkState::Continue;
+                }
+                let path = entry.into_path();
+                let base_rel = normalize_relative(&walk_root, &path);
+                if should_skip_internal_path(&base_rel) {
+                    return WalkState::Continue;
+                }
+                let relative = match &prefix_opt {
+                    Some(prefix) => format!("{prefix}/{base_rel}"),
+                    None => base_rel,
+                };
+                if let Some(ref inc) = *include_set
+                    && !inc.is_match(&relative)
+                {
+                    return WalkState::Continue;
+                }
+                if let Some(ref exc) = *exclude_set
+                    && exc.is_match(&relative)
+                {
+                    return WalkState::Continue;
+                }
+
+                let cur_total = total_matches.load(Ordering::Relaxed);
+                if cur_total >= MAX_WORKSPACE_MATCHES {
+                    truncated.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
+                let remaining = MAX_WORKSPACE_MATCHES.saturating_sub(cur_total);
+                scanned_files.fetch_add(1, Ordering::Relaxed);
+
+                let owned_text: String;
+                let text: &str = if let Some(buf) = dirty_buffers.get(&path) {
+                    if let Ok(mut guard) = visited_dirty.lock() {
+                        guard.insert(path.clone());
+                    }
+                    buf.as_str()
+                } else {
+                    let Ok(meta) = fs::metadata(&path) else {
+                        return WalkState::Continue;
+                    };
+                    if meta.len() > MAX_WORKSPACE_FILE_BYTES {
+                        return WalkState::Continue;
+                    }
+                    let Ok(bytes) = fs::read(&path) else {
+                        return WalkState::Continue;
+                    };
+                    if looks_binary(&bytes) {
+                        return WalkState::Continue;
+                    }
+                    let Ok(s) = String::from_utf8(bytes) else {
+                        return WalkState::Continue;
+                    };
+                    owned_text = s;
+                    owned_text.as_str()
+                };
+
+                // Fast zero-alloc reject for the ~99% of files that have no match.
+                if matcher.find_first(text).is_none() {
+                    return WalkState::Continue;
+                }
+                let mut matches = extract_file_matches(text, &matcher, remaining + 1);
+                if matches.is_empty() {
+                    return WalkState::Continue;
+                }
+                let prev = total_matches.fetch_add(matches.len(), Ordering::Relaxed);
+                if prev >= MAX_WORKSPACE_MATCHES {
+                    truncated.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
+                let budget = MAX_WORKSPACE_MATCHES.saturating_sub(prev);
+                if matches.len() > budget {
+                    matches.truncate(budget);
+                    truncated.store(true, Ordering::Relaxed);
+                }
+                on_file_ref(FileSearchResult {
+                    path,
+                    relative,
+                    matches,
+                });
+                if truncated.load(Ordering::Relaxed) {
+                    WalkState::Quit
+                } else {
+                    WalkState::Continue
+                }
+            })
+        });
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(WorkspaceSearchSummary {
+            scanned_files: scanned_files.load(Ordering::Relaxed),
+            total_matches: total_matches.load(Ordering::Relaxed).min(MAX_WORKSPACE_MATCHES),
+            truncated: truncated.load(Ordering::Relaxed),
+            cancelled: true,
+        });
+    }
+
+    // Also include any dirty open buffer under `root` or `extra_roots` that might not yet exist
+    // on disk (or was filtered out solely because it is unsaved).
+    let visited = visited_dirty
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if !truncated.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
         for (path, buf) in dirty_buffers {
-            if visited_dirty.contains(path) || !path.starts_with(root) {
+            if visited.contains(path) {
                 continue;
             }
-            let relative = normalize_relative(root, path);
-            if should_skip_internal_path(&relative) {
+            let matched_root = roots.iter().find(|(_, r)| path.starts_with(r));
+            let Some((prefix_opt, base_root)) = matched_root else {
+                continue;
+            };
+            let base_rel = normalize_relative(base_root, path);
+            if should_skip_internal_path(&base_rel) {
                 continue;
             }
-            if let Some(ref inc) = include_set
+            let relative = match prefix_opt {
+                Some(prefix) => format!("{prefix}/{base_rel}"),
+                None => base_rel,
+            };
+            if let Some(ref inc) = *include_set
                 && !inc.is_match(&relative)
             {
                 continue;
             }
-            if let Some(ref exc) = exclude_set
+            if let Some(ref exc) = *exclude_set
                 && exc.is_match(&relative)
             {
                 continue;
             }
-            let remaining = MAX_WORKSPACE_MATCHES.saturating_sub(summary.total_matches);
+            let cur_total = total_matches.load(Ordering::Relaxed);
+            let remaining = MAX_WORKSPACE_MATCHES.saturating_sub(cur_total);
             if remaining == 0 {
-                summary.truncated = true;
+                truncated.store(true, Ordering::Relaxed);
                 break;
             }
-            summary.scanned_files += 1;
+            scanned_files.fetch_add(1, Ordering::Relaxed);
+            if matcher.find_first(buf).is_none() {
+                continue;
+            }
             let mut matches = extract_file_matches(buf, &matcher, remaining + 1);
             if matches.is_empty() {
                 continue;
             }
             if matches.len() > remaining {
                 matches.truncate(remaining);
-                summary.truncated = true;
+                truncated.store(true, Ordering::Relaxed);
             }
-            summary.total_matches += matches.len();
+            total_matches.fetch_add(matches.len(), Ordering::Relaxed);
             on_file(FileSearchResult {
                 path: path.clone(),
                 relative,
                 matches,
             });
-            if summary.truncated {
+            if truncated.load(Ordering::Relaxed) {
                 break;
             }
         }
     }
 
-    Ok(summary)
+    Ok(WorkspaceSearchSummary {
+        scanned_files: scanned_files.load(Ordering::Relaxed),
+        total_matches: total_matches.load(Ordering::Relaxed).min(MAX_WORKSPACE_MATCHES),
+        truncated: truncated.load(Ordering::Relaxed),
+        cancelled: false,
+    })
 }
 
 /// Applies `matcher` + `replacement` to a single disk file atomically, returning the number

@@ -29,18 +29,10 @@ use crate::types::{
     combine_path_and_query, format_request_url,
 };
 
-/// Single-VM memory ceiling (128 MiB) allowing large dictionaries, batch responses, and binary payloads.
-pub(crate) const VM_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 /// Single-VM stack ceiling (1 MiB).
 pub(crate) const VM_STACK_LIMIT_BYTES: usize = 1024 * 1024;
-/// Maximum execution time for `onRequest` / `onResponse` hooks.
-pub(crate) const PROXY_HOOK_TIMEOUT_MS: u64 = 200;
-/// Maximum execution time for right-click `onAction` and interactive `onEvent` invocations.
-pub(crate) const INTERACTIVE_TIMEOUT_MS: u64 = 30_000;
 /// Maximum execution time for initial module load / manifest inspection.
 const LOAD_TIMEOUT_MS: u64 = 1_000;
-/// Maximum execution time for pure `render(ctx)` UI description calls.
-pub(crate) const RENDER_TIMEOUT_MS: u64 = 500;
 
 type BodyOverrideSlot = Arc<std::sync::Mutex<Option<Vec<u8>>>>;
 
@@ -58,6 +50,7 @@ pub(crate) struct WorkerVm {
     epoch: Instant,
     timed_out: Arc<AtomicBool>,
     generation: u64,
+    memory_limit_bytes: usize,
 }
 
 impl Drop for WorkerVm {
@@ -74,7 +67,8 @@ impl WorkerVm {
         state_store: PluginStateStore,
     ) -> Result<Self, PluginError> {
         let runtime = Runtime::new().map_err(|e| PluginError::Runtime(e.to_string()))?;
-        runtime.set_memory_limit(VM_MEMORY_LIMIT_BYTES);
+        let memory_limit_bytes = state_store.runtime_config().vm_memory_limit_bytes();
+        runtime.set_memory_limit(memory_limit_bytes);
         runtime.set_max_stack_size(VM_STACK_LIMIT_BYTES);
 
         let epoch = Instant::now();
@@ -121,8 +115,17 @@ impl WorkerVm {
             epoch,
             timed_out,
             generation: 0,
+            memory_limit_bytes,
             modules: HashMap::new(),
         })
+    }
+
+    fn sync_memory_limit(&mut self, state_store: &PluginStateStore) {
+        let desired = state_store.runtime_config().vm_memory_limit_bytes();
+        if desired != self.memory_limit_bytes {
+            self.runtime.set_memory_limit(desired);
+            self.memory_limit_bytes = desired;
+        }
     }
 
     /// Resets the cached module namespaces when the registry generation advances.
@@ -132,6 +135,7 @@ impl WorkerVm {
         log_sink: &LogSink,
         state_store: &PluginStateStore,
     ) -> Result<(), PluginError> {
+        self.sync_memory_limit(state_store);
         if self.generation == generation {
             return Ok(());
         }
@@ -221,13 +225,10 @@ impl WorkerVm {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
-        self.active_plugin.begin(
-            &plugin.manifest.id,
-            HookKind::Request,
-            PROXY_HOOK_TIMEOUT_MS,
-            None,
-        );
-        self.arm_timeout(PROXY_HOOK_TIMEOUT_MS);
+        let timeout_ms = state_store.runtime_config().proxy_hook_timeout_ms;
+        self.active_plugin
+            .begin(&plugin.manifest.id, HookKind::Request, timeout_ms, None);
+        self.arm_timeout(timeout_ms);
         let get_header_fn = self.get_header_fn.as_ref();
         let res = self.context.with(|ctx| {
             let ns = ns_handle
@@ -269,7 +270,7 @@ impl WorkerVm {
 
         match res {
             Ok(patch) => Ok(patch),
-            Err(_) if hit_timeout => Err(PluginError::Timeout(PROXY_HOOK_TIMEOUT_MS)),
+            Err(_) if hit_timeout => Err(PluginError::Timeout(timeout_ms)),
             Err(err) => Err(PluginError::Runtime(err)),
         }
     }
@@ -288,13 +289,10 @@ impl WorkerVm {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
-        self.active_plugin.begin(
-            &plugin.manifest.id,
-            HookKind::Response,
-            PROXY_HOOK_TIMEOUT_MS,
-            None,
-        );
-        self.arm_timeout(PROXY_HOOK_TIMEOUT_MS);
+        let timeout_ms = state_store.runtime_config().proxy_hook_timeout_ms;
+        self.active_plugin
+            .begin(&plugin.manifest.id, HookKind::Response, timeout_ms, None);
+        self.arm_timeout(timeout_ms);
         let get_header_fn = self.get_header_fn.as_ref();
         let res = self.context.with(|ctx| {
             let ns = ns_handle
@@ -348,7 +346,7 @@ impl WorkerVm {
 
         match res {
             Ok(patch) => Ok(patch),
-            Err(_) if hit_timeout => Err(PluginError::Timeout(PROXY_HOOK_TIMEOUT_MS)),
+            Err(_) if hit_timeout => Err(PluginError::Timeout(timeout_ms)),
             Err(err) => Err(PluginError::Runtime(err)),
         }
     }
@@ -368,13 +366,10 @@ impl WorkerVm {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
-        self.active_plugin.begin(
-            &plugin.manifest.id,
-            HookKind::Action,
-            INTERACTIVE_TIMEOUT_MS,
-            None,
-        );
-        self.arm_timeout(INTERACTIVE_TIMEOUT_MS);
+        let timeout_ms = state_store.runtime_config().interactive_timeout_ms;
+        self.active_plugin
+            .begin(&plugin.manifest.id, HookKind::Action, timeout_ms, None);
+        self.arm_timeout(timeout_ms);
         let get_header_fn = self.get_header_fn.as_ref();
         let res = self.context.with(|ctx| {
             let ns = ns_handle
@@ -409,7 +404,7 @@ impl WorkerVm {
 
         match res {
             Ok(effects) => Ok(effects),
-            Err(_) if hit_timeout => Err(PluginError::Timeout(INTERACTIVE_TIMEOUT_MS)),
+            Err(_) if hit_timeout => Err(PluginError::Timeout(timeout_ms)),
             Err(err) => Err(PluginError::Runtime(err)),
         }
     }
@@ -431,13 +426,10 @@ impl WorkerVm {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
-        self.active_plugin.begin(
-            &plugin.manifest.id,
-            HookKind::Render,
-            RENDER_TIMEOUT_MS,
-            None,
-        );
-        self.arm_timeout(RENDER_TIMEOUT_MS);
+        let timeout_ms = state_store.runtime_config().render_timeout_ms;
+        self.active_plugin
+            .begin(&plugin.manifest.id, HookKind::Render, timeout_ms, None);
+        self.arm_timeout(timeout_ms);
         let res = self.context.with(|ctx| {
             let ns = ns_handle
                 .clone()
@@ -451,7 +443,45 @@ impl WorkerVm {
 
         match res {
             Ok(page) => Ok(page),
-            Err(_) if hit_timeout => Err(PluginError::Timeout(RENDER_TIMEOUT_MS)),
+            Err(_) if hit_timeout => Err(PluginError::Timeout(timeout_ms)),
+            Err(err) => Err(PluginError::Runtime(err)),
+        }
+    }
+
+    pub(crate) fn invoke_search(
+        &mut self,
+        generation: u64,
+        plugin: &CompiledPlugin,
+        query: &crate::types::PluginSearchQuery,
+        log_sink: &LogSink,
+        state_store: &PluginStateStore,
+    ) -> Result<Vec<crate::types::RawPluginSearchHit>, PluginError> {
+        self.sync_generation(generation, log_sink, state_store)?;
+        self.ensure_module_loaded(plugin)?;
+        let Some(ns_handle) = self.modules.get(&plugin.manifest.id) else {
+            return Err(PluginError::NotFound(plugin.manifest.id.clone()));
+        };
+
+        // Reuse `HookKind::Render` purity guard so `onSearch` can read `state`/`records`/`db`/`bundle`
+        // without triggering network, exec, or side-effect mutations.
+        let timeout_ms = state_store.runtime_config().search_timeout_ms;
+        self.active_plugin
+            .begin(&plugin.manifest.id, HookKind::Render, timeout_ms, None);
+        self.arm_timeout(timeout_ms);
+        let res = self.context.with(|ctx| {
+            let ns = ns_handle
+                .clone()
+                .restore(&ctx)
+                .map_err(|e| e.to_string())?;
+            call_search_on_ns(&ctx, &ns, query)
+        });
+        let hit_timeout = self.timed_out.load(Ordering::Acquire);
+        self.clear_timeout();
+        self.active_plugin.end();
+
+        match res {
+            Ok(hits) => Ok(hits),
+            Err(_) if hit_timeout => Err(PluginError::Timeout(timeout_ms)),
             Err(err) => Err(PluginError::Runtime(err)),
         }
     }
@@ -475,14 +505,13 @@ impl WorkerVm {
             return Err(PluginError::NotFound(plugin.manifest.id.clone()));
         };
 
-        self.active_plugin.begin(
-            &plugin.manifest.id,
-            HookKind::Event,
-            INTERACTIVE_TIMEOUT_MS,
-            None,
-        );
-        self.arm_timeout(INTERACTIVE_TIMEOUT_MS);
-        let mut active_timeout_ms = INTERACTIVE_TIMEOUT_MS;
+        let rt_cfg = state_store.runtime_config();
+        let event_timeout_ms = rt_cfg.interactive_timeout_ms;
+        let render_timeout_ms = rt_cfg.render_timeout_ms;
+        self.active_plugin
+            .begin(&plugin.manifest.id, HookKind::Event, event_timeout_ms, None);
+        self.arm_timeout(event_timeout_ms);
+        let mut active_timeout_ms = event_timeout_ms;
         let event_res = self.context.with(|ctx| {
             let ns = ns_handle
                 .clone()
@@ -550,9 +579,9 @@ impl WorkerVm {
                     Err("event timed out while draining pending jobs".to_owned())
                 } else if plugin.has_render_hook {
                     self.active_plugin
-                        .set_hook_phase(HookKind::Render, RENDER_TIMEOUT_MS);
-                    self.arm_timeout(RENDER_TIMEOUT_MS);
-                    active_timeout_ms = RENDER_TIMEOUT_MS;
+                        .set_hook_phase(HookKind::Render, render_timeout_ms);
+                    self.arm_timeout(render_timeout_ms);
+                    active_timeout_ms = render_timeout_ms;
                     self.context
                         .with(|ctx| {
                             let ns = ns_handle
@@ -867,6 +896,43 @@ fn call_render_on_ns<'js>(
     Ok(page)
 }
 
+fn call_search_on_ns<'js>(
+    ctx: &Ctx<'js>,
+    ns: &Object<'js>,
+    query: &crate::types::PluginSearchQuery,
+) -> Result<Vec<crate::types::RawPluginSearchHit>, String> {
+    let func: Function = ns
+        .get("onSearch")
+        .catch(ctx)
+        .map_err(|e| format_caught(&e))?;
+    let js_ctx = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
+    let _ = js_ctx.set("caseSensitive", query.case_sensitive);
+    let _ = js_ctx.set("wholeWord", query.whole_word);
+    let _ = js_ctx.set("regex", query.regex);
+    let _ = js_ctx.set("limit", query.limit as u32);
+
+    let ret: Value = func
+        .call((query.query.as_str(), js_ctx))
+        .catch(ctx)
+        .map_err(|e| format_caught(&e))?;
+    let ret = resolve_value_and_drain_jobs(ctx, ret)?;
+    if ret.is_undefined() || ret.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(json_str) = ctx
+        .json_stringify(ret)
+        .catch(ctx)
+        .map_err(|e| format_caught(&e))?
+    else {
+        return Ok(Vec::new());
+    };
+    let text = json_str.to_string().map_err(|e| e.to_string())?;
+    let mut items: Vec<crate::types::RawPluginSearchHit> =
+        serde_json::from_str(&text).map_err(|e| format!("onSearch() 返回值格式无效: {e}"))?;
+    items.truncate(query.limit.min(100));
+    Ok(items)
+}
+
 fn format_render_json_error(json: &str, err: &serde_json::Error) -> String {
     let col_1based = err.column();
     let excerpt = if col_1based > 0 {
@@ -894,7 +960,7 @@ pub(crate) fn inspect_esm_plugin(
     state_store: PluginStateStore,
 ) -> Result<CompiledPlugin, PluginError> {
     let runtime = Runtime::new().map_err(|e| PluginError::Compile(e.to_string()))?;
-    runtime.set_memory_limit(VM_MEMORY_LIMIT_BYTES);
+    runtime.set_memory_limit(state_store.runtime_config().vm_memory_limit_bytes());
     runtime.set_max_stack_size(VM_STACK_LIMIT_BYTES);
     let start = Instant::now();
     let timed_out = Arc::new(AtomicBool::new(false));
@@ -968,8 +1034,9 @@ pub(crate) fn inspect_esm_plugin(
         let has_render_hook = is_exported_function(&ns, "render");
         let has_event_hook = is_exported_function(&ns, "onEvent");
         let has_task_hook = is_exported_function(&ns, "onTask");
+        let has_search_hook = is_exported_function(&ns, "onSearch");
 
-        Ok::<(PluginManifest, bool, bool, bool, bool, bool, bool), PluginError>((
+        Ok::<(PluginManifest, bool, bool, bool, bool, bool, bool, bool), PluginError>((
             manifest,
             has_request_hook,
             has_response_hook,
@@ -977,6 +1044,7 @@ pub(crate) fn inspect_esm_plugin(
             has_render_hook,
             has_event_hook,
             has_task_hook,
+            has_search_hook,
         ))
     });
     active_tag.end();
@@ -993,6 +1061,7 @@ pub(crate) fn inspect_esm_plugin(
         has_render_hook,
         has_event_hook,
         has_task_hook,
+        has_search_hook,
     ) = inspect_res?;
     Ok(CompiledPlugin {
         manifest,
@@ -1006,6 +1075,7 @@ pub(crate) fn inspect_esm_plugin(
         has_render_hook,
         has_event_hook,
         has_task_hook,
+        has_search_hook,
     })
 }
 

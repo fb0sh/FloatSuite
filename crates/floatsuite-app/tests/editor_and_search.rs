@@ -751,3 +751,443 @@ fn render_editor_find_and_global_search_light_dark_screenshots() {
         save_png(&h, &out_dir.join(format!("global_search_{suffix}.png")));
     }
 }
+
+fn active_tab_kind(h: &Harness<FloatSuiteApp>) -> Option<TabKind> {
+    h.app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+}
+
+#[test]
+fn unified_multi_source_search_hits_files_history_proxy_sqlite_plugins_and_quick_open_modules() {
+    use floatsuite_core::chat_store::{
+        ChatFileDocument, ChatFileMessage, ChatFileMeta, write_chat_file,
+    };
+    use floatsuite_core::http_wire::{RequestBody, TargetEndpoint};
+    use floatsuite_core::plugin_data::{NewPluginRecord, PluginDataStore};
+    use floatsuite_proxy::{InterceptDirection, InterceptedRequest};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    fs::write(
+        root.join("notes.txt"),
+        "found shiro_multi_needle in workspace file\n",
+    )
+    .expect("write notes");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(root.clone())),
+    );
+    h.app.trust_current_workspace();
+
+    // 1. Seed `.floatsuite/chat/*.chat` JSONL conversation
+    let ws = h.app.workspace.clone().expect("workspace");
+    let chat_path = ws.chat_dir().join("探测记录.chat");
+    write_chat_file(
+        &chat_path,
+        &ChatFileDocument {
+            meta: ChatFileMeta {
+                id: "chat-test-1".to_owned(),
+                title: "探测记录".to_owned(),
+                created_at: 100,
+                updated_at: 200,
+                model: None,
+                reasoning_effort: None,
+            },
+            messages: vec![ChatFileMessage {
+                role: "assistant".to_owned(),
+                content: "确认发现 shiro_multi_needle 特征".to_owned(),
+                reasoning: String::new(),
+                thinking_secs: None,
+                context_label: None,
+                wire_content: String::new(),
+                images_json: "[]".to_owned(),
+                tools_json: "[]".to_owned(),
+                interrupted: false,
+            }],
+        },
+    )
+    .expect("write chat");
+
+    // 2. Seed `history.flow` SQLite FTS5
+    let hist_store = h.app.backend.history_store().expect("history store");
+    let hist_summary = hist_store
+        .insert(NewHistoryEntry {
+            timestamp_ms: 1_700_000_000_000,
+            scheme: "http".to_owned(),
+            host: "10.66.66.2".to_owned(),
+            port: 8080,
+            method: "GET".to_owned(),
+            path: "/login".to_owned(),
+            query: String::new(),
+            status_code: 200,
+            mime_type: "text/html".to_owned(),
+            duration_ms: 12,
+            tls: false,
+            edited: false,
+            truncated: false,
+            tags: vec!["shiro".to_owned()],
+            note: String::new(),
+            request_raw: b"GET /login HTTP/1.1\r\nHost: 10.66.66.2\r\n\r\n".to_vec(),
+            response_raw: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\nshiro_multi_needle_resp".to_vec(),
+            response_content_encoding: None,
+        })
+        .expect("insert history");
+
+    // 3. Seed `data.db` SQLite plugin_records
+    {
+        let pstore = PluginDataStore::open(&ws.data_db_path()).expect("open data.db");
+        pstore
+            .append_record(
+                "shiro-probe",
+                NewPluginRecord {
+                    kind: "finding".to_owned(),
+                    host: "10.66.66.2".to_owned(),
+                    path: "/login".to_owned(),
+                    title: "Shiro Hit".to_owned(),
+                    summary: "cookie has shiro_multi_needle_db".to_owned(),
+                    tags: vec!["shiro".to_owned()],
+                    data: serde_json::json!({"hit": true}),
+                },
+            )
+            .expect("append record");
+    }
+
+    // 4. Seed live Proxy intercept queue item
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 77,
+        direction: InterceptDirection::Request,
+        received_at_ms: 1_700_000_000_000,
+        target: TargetEndpoint {
+            scheme: "http".to_owned(),
+            host: "10.66.66.2".to_owned(),
+            port: 8080,
+        },
+        head_text: "POST /api HTTP/1.1\r\nHost: 10.66.66.2\r\nX-Tag: shiro_multi_needle_proxy"
+            .to_owned(),
+        body: RequestBody::Utf8("payload=1".to_owned()),
+        original_wire: Vec::new(),
+        was_chunked: false,
+        request_summary: None,
+        associated_request: None,
+        status_code: None,
+        body_decompressed: false,
+    });
+
+    // 5. Seed a plugin bundle exporting `onSearch(query, ctx)`
+    let bundle_dir = ws.plugins_dir().join("search-ext.plugin");
+    fs::create_dir_all(&bundle_dir).expect("mkdir plugin");
+    fs::write(
+        bundle_dir.join("index.js"),
+        r#"
+export const manifest = { id: "search-ext", name: "Search Ext", version: "1.0.0", description: "Custom search plugin", scopes: [] };
+export function onSearch(query, ctx) {
+  if (query.includes("shiro_multi_needle")) {
+    return [{ title: "Custom Hit", subtitle: "from onSearch", snippet: "plugin hit shiro_multi_needle_ext" }];
+  }
+  return [];
+}
+export function render() {
+  return { title: "Search Ext", body: [{ type: "text", text: "ok" }] };
+}
+"#,
+    )
+    .expect("write plugin");
+    h.app.reload_plugins();
+    let reload_start = Instant::now();
+    while reload_start.elapsed() < Duration::from_secs(5) {
+        h.app.poll_backend();
+        h.frame();
+        if h.app.plugins.list.iter().any(|p| p.manifest.id == "search-ext") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        h.app.plugins.list.iter().any(|p| p.manifest.id == "search-ext" && p.has_search_hook),
+        "search-ext plugin with onSearch hook must load: {:?}",
+        h.app.plugins.list
+    );
+    h.app.refresh_file_tree();
+
+    // Run unified Global Search across ALL sources
+    h.app.sidebar_visible = true;
+    h.app.sidebar_mode = SidebarMode::Search;
+    h.app.global_search.query = "shiro_multi_needle".to_owned();
+    h.app.start_global_search();
+    wait_for_global_search(&mut h);
+    h.frame();
+
+    assert!(
+        h.app
+            .global_search
+            .results
+            .iter()
+            .any(|f| f.relative.ends_with("notes.txt")),
+        "workspace file must match"
+    );
+    assert!(
+        h.app
+            .global_search
+            .results
+            .iter()
+            .any(|f| f.relative.ends_with("探测记录.chat")),
+        ".floatsuite/chat/*.chat JSONL file must match"
+    );
+    assert_eq!(
+        h.app.global_search.history_hits.len(),
+        1,
+        "History FTS5 hit expected"
+    );
+    assert_eq!(h.app.global_search.history_hits[0].id, hist_summary.id);
+    assert_eq!(
+        h.app.global_search.proxy_hits.len(),
+        1,
+        "Proxy queue hit expected"
+    );
+    assert_eq!(h.app.global_search.proxy_hits[0].id, 77);
+    assert!(
+        !h.app.global_search.sqlite_hits.is_empty(),
+        "data.db SQLite hit expected"
+    );
+    assert!(
+        h.app
+            .global_search
+            .plugin_hits
+            .iter()
+            .any(|p| p.title == "Custom Hit"),
+        "Plugin onSearch() hit expected: {:?}",
+        h.app.global_search.plugin_hits
+    );
+
+    // Click-to-jump verification across all 4 module hit types
+    let h_hit = h.app.global_search.history_hits[0].clone();
+    h.app.jump_to_history_search_hit(&h_hit);
+    assert!(matches!(active_tab_kind(&h), Some(TabKind::History)));
+    assert_eq!(h.app.history.selected_id, Some(hist_summary.id));
+    assert!(h.app.history.resp_canvas.find.open);
+
+    let p_hit = h.app.global_search.proxy_hits[0].clone();
+    h.app.jump_to_proxy_search_hit(&p_hit);
+    assert!(matches!(active_tab_kind(&h), Some(TabKind::Proxy)));
+    assert_eq!(h.app.proxy.selected_id, Some(77));
+
+    let s_hit = h.app.global_search.sqlite_hits[0].clone();
+    h.app.jump_to_sqlite_search_hit(&s_hit);
+    assert!(matches!(active_tab_kind(&h), Some(TabKind::Database(_))));
+
+    let pl_hit = h
+        .app
+        .global_search
+        .plugin_hits
+        .iter()
+        .find(|p| p.title == "Custom Hit")
+        .expect("custom hit")
+        .clone();
+    h.app.jump_to_plugin_search_hit(&pl_hit);
+    assert!(matches!(active_tab_kind(&h), Some(TabKind::Plugin(_))));
+
+    // Quick Open (`Mod+P`) resolves built-in modules too
+    h.app.open_quick_open();
+    assert!(
+        h.app
+            .quick_open
+            .entries
+            .iter()
+            .any(|e| e.title == "history.flow" && e.badge == Some("模块"))
+    );
+    assert!(
+        h.app
+            .quick_open
+            .entries
+            .iter()
+            .any(|e| e.title == "Settings" && e.badge == Some("模块"))
+    );
+    assert!(
+        h.app
+            .quick_open
+            .entries
+            .iter()
+            .any(|e| e.title == "Search Ext" && e.badge == Some("插件"))
+    );
+    h.app.open_quick_open_target(
+        floatsuite_app::state::QuickOpenTarget::Module(
+            floatsuite_app::state::QuickOpenModule::Settings,
+        ),
+        None,
+        None,
+    );
+    assert!(matches!(active_tab_kind(&h), Some(TabKind::Settings)));
+}
+
+#[test]
+fn chat_jsonl_main_area_tabs_and_global_agents_md_rules() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(root.clone())),
+    );
+    h.frame();
+
+    // 1. `~/.floatsuite/AGENTS.md` is seeded on startup and read dynamically (user edits persist)
+    let agents_path = h.app.global_dir.agents_md_path();
+    assert!(
+        agents_path.is_file(),
+        "AGENTS.md must be seeded in global dir"
+    );
+    let custom_rule = "CUSTOM_USER_RULE_998877: 始终先检查认证绕过。";
+    fs::write(&agents_path, custom_rule).expect("write custom AGENTS.md");
+    let prompt = h.app.active_ai_system_prompt();
+    assert!(
+        prompt.contains("CUSTOM_USER_RULE_998877"),
+        "active_ai_system_prompt must dynamically read ~/.floatsuite/AGENTS.md"
+    );
+
+    // Optional workspace `.floatsuite/AGENTS.md` is appended cleanly
+    let ws = h.app.workspace.clone().expect("ws");
+    fs::write(
+        ws.floatsuite_dir().join("AGENTS.md"),
+        "PROJECT_EXTRA_RULE_42",
+    )
+    .expect("write project AGENTS.md");
+    let prompt_with_ws = h.app.active_ai_system_prompt();
+    assert!(prompt_with_ws.contains("CUSTOM_USER_RULE_998877"));
+    assert!(prompt_with_ws.contains("PROJECT_EXTRA_RULE_42"));
+
+    // Opening AGENTS.md opens it in an editor tab
+    h.app.open_agents_md();
+    assert!(matches!(active_tab_kind(&h), Some(TabKind::File(_))));
+
+    // 2. `.floatsuite/chat/` directory exists and creating a new `.chat` opens a main AiChat tab
+    assert!(ws.chat_dir().is_dir(), ".floatsuite/chat/ must be created");
+    h.app.new_chat_file_in_workspace();
+    h.frame();
+    assert!(matches!(active_tab_kind(&h), Some(TabKind::AiChat(_))));
+    let chat_tab_id = h.app.active_tab_id.expect("chat tab id");
+    let created_path = h
+        .app
+        .ai_chat_tabs
+        .get(&chat_tab_id)
+        .and_then(|p| p.clone())
+        .expect("chat path recorded");
+    assert!(created_path.is_file());
+    assert_eq!(
+        created_path.extension().and_then(|e| e.to_str()),
+        Some("chat")
+    );
+
+    // Demote main AI tab -> closes tab and opens right AI sidebar
+    h.app.demote_ai_tab_to_sidebar(chat_tab_id);
+    h.frame();
+    assert!(h.app.ai_panel_visible);
+    assert!(!h.app.ai_chat_tabs.contains_key(&chat_tab_id));
+
+    // Promote right AI sidebar back to main tab -> hides right panel & opens TabKind::AiChat
+    h.app.promote_ai_to_main_tab();
+    h.frame();
+    assert!(!h.app.ai_panel_visible);
+    assert!(matches!(active_tab_kind(&h), Some(TabKind::AiChat(_))));
+
+    // Clicking `.chat` via `open_path` opens TabKind::AiChat, while `open_file_tab` opens JSONL source
+    h.app.open_path(created_path.clone());
+    assert!(matches!(active_tab_kind(&h), Some(TabKind::AiChat(_))));
+    h.app.open_file_tab(created_path);
+    assert!(matches!(active_tab_kind(&h), Some(TabKind::File(_))));
+}
+
+#[test]
+fn plugin_runtime_pool_settings_render_hot_reload_and_upgrade_legacy_plugins_toml() {
+    use floatsuite_app::state::SettingsSection;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("ws");
+    fs::create_dir_all(&root).expect("mkdir ws");
+
+    // 1) Verify upgrading a pre-runtime `plugins.toml` preserves `disabled` and backfills `[runtime]`
+    let legacy_global_dir = tmp.path().join("legacy_global");
+    fs::create_dir_all(legacy_global_dir.join("config")).expect("mkdir cfg");
+    let legacy_plugins_toml = r#"disabled = ["demo-disabled"]
+
+[meta]
+title = "插件控制"
+locked = true
+auto_save = true
+
+[layout]
+columns = 1
+group_order = ["installed", "disabled_raw"]
+
+[layout.groups.installed]
+title = "工作区与全局插件"
+items = ["@slot:plugins.list"]
+
+[layout.groups.disabled_raw]
+title = "已禁用插件 ID 列表"
+items = ["disabled"]
+"#;
+    fs::write(
+        legacy_global_dir.join("config/plugins.toml"),
+        legacy_plugins_toml,
+    )
+    .expect("write legacy plugins.toml");
+    let upgraded_global =
+        floatsuite_core::workspace::GlobalConfigDir::open(legacy_global_dir).expect("open global");
+    assert_eq!(upgraded_global.config.disabled_plugins, vec!["demo-disabled"]);
+    assert_eq!(upgraded_global.config.plugin_runtime.task_worker_threads, 4);
+    let upgraded_raw =
+        fs::read_to_string(upgraded_global.plugins_config_path()).expect("read upgraded");
+    assert!(
+        upgraded_raw.contains("runtime_pools") && upgraded_raw.contains("task_worker_threads = 4"),
+        "upgraded plugins.toml must backfill [runtime] and layout groups: {upgraded_raw}"
+    );
+
+    // 2) Open Settings -> 插件控制 via Harness and verify runtime pool/timeout controls render & hot-reload
+    let mut h = Harness::with(
+        Setup::new().size(1280, 900),
+        FloatSuiteApp::new_headless_for_test(Some(root)),
+    );
+    h.app.open_settings_tab(SettingsSection::Plugins);
+    h.frame();
+
+    assert!(
+        h.find(Role::TextInput, "TOML runtime.task_worker_threads")
+            .is_some(),
+        "Settings -> 插件控制 must expose runtime.task_worker_threads input"
+    );
+    assert!(
+        h.find(Role::TextInput, "TOML runtime.proxy_hook_timeout_ms")
+            .is_some(),
+        "Settings -> 插件控制 must expose runtime.proxy_hook_timeout_ms input"
+    );
+    assert_eq!(h.app.backend.plugin_manager().task_worker_target_count(), 4);
+
+    // Edit `runtime.task_worker_threads` from 4 -> 12 directly through the Settings UI
+    h.click(Role::TextInput, "TOML runtime.task_worker_threads");
+    h.shortcut(Shortcut::parse("mod-a").expect("mod-a"));
+    h.type_text("12");
+    h.key(Key::Enter);
+    h.frame();
+
+    assert_eq!(
+        h.app.global_dir.config.plugin_runtime.task_worker_threads,
+        12,
+        "editing Settings UI must persist runtime.task_worker_threads to global config"
+    );
+    assert_eq!(
+        h.app.backend.plugin_manager().task_worker_target_count(),
+        12,
+        "editing Settings UI must live-resize the background onTask worker pool"
+    );
+    assert_eq!(
+        h.app
+            .backend
+            .plugin_manager()
+            .runtime_config()
+            .task_worker_threads,
+        12
+    );
+}

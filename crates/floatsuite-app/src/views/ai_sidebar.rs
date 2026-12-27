@@ -42,6 +42,9 @@ pub enum AiSidebarAction {
     CopyText(String),
     ToggleReasoning(u64),
     OpenSettings(SettingsSection),
+    OpenAgentsMd,
+    PromoteToMainTab,
+    DemoteToSidebar(u64),
     Close,
     RefreshModels,
     RefreshModelInfo,
@@ -137,12 +140,37 @@ fn estimate_reasoning_box_height(text: &str, streaming: bool) -> f32 {
     }
 }
 
+enum AiChatSurface<'a> {
+    Sidebar(TopBarChrome),
+    MainTab { tab_id: u64, title: &'a str },
+}
+
 /// Renders the right-side Winc AI assistant floating card.
 pub fn show_ai_panel(
     app: &mut FloatSuiteApp,
     chrome: TopBarChrome,
     ui: &mut Ui<'_>,
 ) -> Option<AiSidebarAction> {
+    show_ai_surface(app, AiChatSurface::Sidebar(chrome), ui)
+}
+
+/// Renders an AI conversation (`.floatsuite/chat/*.chat`) as a full-width tab in the main editor
+/// area (mirroring Terminal's main-tab mode), directly on `t.background` with zero grey bars.
+pub fn show_ai_chat_tab(
+    app: &mut FloatSuiteApp,
+    tab_id: u64,
+    title: &str,
+    ui: &mut Ui<'_>,
+) -> Option<AiSidebarAction> {
+    show_ai_surface(app, AiChatSurface::MainTab { tab_id, title }, ui)
+}
+
+fn show_ai_surface(
+    app: &mut FloatSuiteApp,
+    surface: AiChatSurface<'_>,
+    ui: &mut Ui<'_>,
+) -> Option<AiSidebarAction> {
+    let is_main_tab = matches!(surface, AiChatSurface::MainTab { .. });
     let t = ui.theme();
     let is_dark = t.is_dark();
     let border = card_border(is_dark);
@@ -200,25 +228,41 @@ pub fn show_ai_panel(
         Color::hex(0xebeef5)
     };
 
+    let surface_bg = if is_main_tab {
+        t.background
+    } else {
+        sidebar_bg(is_dark)
+    };
+    let header_h = match surface {
+        AiChatSurface::Sidebar(chrome) => chrome.height,
+        AiChatSurface::MainTab { .. } => 34.0,
+    };
+    let header_title = match surface {
+        AiChatSurface::Sidebar(_) => "AI 助手",
+        AiChatSurface::MainTab { title, .. } => title,
+    };
+
     ui.column()
         .fill()
-        .bg(sidebar_bg(is_dark))
-        .rounded(CARD_RADIUS)
-        .shadow(3.0, 0.5, shadow)
-        .when(is_dark, |c| c.border(1.0, border))
+        .bg(surface_bg)
+        .when(!is_main_tab, |c| {
+            c.rounded(CARD_RADIUS)
+                .shadow(3.0, 0.5, shadow)
+                .when(is_dark, |c| c.border(1.0, border))
+        })
         .overflow_hidden()
         .children(|ui| {
             // 1) Slim single-row header aligned with the left sidebar & tab bar chrome.
             ui.row()
                 .w_fill()
-                .h(chrome.height)
+                .h(header_h)
                 .pl(12)
                 .pr(8)
                 .gap(4)
                 .items_center()
                 .children(|ui| {
                     ui.icon(IconName::MessageSquare).size(14).text_color(t.accent);
-                    ui.text("AI 助手").text_size(12.5);
+                    ui.text(header_title).text_size(12.5).truncate();
                     ui.spacer();
                     with_chrome_icons(ui, |ui| {
                         if has_workspace
@@ -229,7 +273,7 @@ pub fn show_ai_panel(
                                 .small()
                                 .ghost()
                                 .aria_label("新建 AI 会话")
-                                .tooltip("开启新会话（自动保留当前历史）")
+                                .tooltip("开启新会话（自动保存到 .floatsuite/chat/）")
                                 .clicked()
                         {
                             action = Some(AiSidebarAction::NewSession);
@@ -260,6 +304,18 @@ pub fn show_ai_panel(
                                 });
                         }
                         if ui
+                            .button("编辑 AGENTS.md")
+                            .icon(IconName::FileText)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .aria_label("编辑全局 AGENTS.md 规则")
+                            .tooltip("编辑全局规则 ~/.floatsuite/AGENTS.md")
+                            .clicked()
+                        {
+                            action = Some(AiSidebarAction::OpenAgentsMd);
+                        }
+                        if ui
                             .button("清空 AI 对话")
                             .icon(IconName::Trash)
                             .icon_only()
@@ -284,17 +340,47 @@ pub fn show_ai_panel(
                         {
                             action = Some(AiSidebarAction::OpenSettings(SettingsSection::Ai));
                         }
-                        if ui
-                            .button("收起 AI 面板")
-                            .icon(IconName::CollapseRight)
-                            .icon_only()
-                            .small()
-                            .ghost()
-                            .aria_label("收起 AI 面板")
-                            .tooltip(format_args!("收起 AI 面板 ({toggle_ai_key})"))
-                            .clicked()
-                        {
-                            action = Some(AiSidebarAction::Close);
+                        match surface {
+                            AiChatSurface::Sidebar(_) => {
+                                if ui
+                                    .button("移至主标签栏")
+                                    .icon(IconName::PanelBottomToEditor)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label("AI 移至主标签栏")
+                                    .tooltip("在主标签栏打开 AI 对话")
+                                    .clicked()
+                                {
+                                    action = Some(AiSidebarAction::PromoteToMainTab);
+                                }
+                                if ui
+                                    .button("收起 AI 面板")
+                                    .icon(IconName::CollapseRight)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label("收起 AI 面板")
+                                    .tooltip(format_args!("收起 AI 面板 ({toggle_ai_key})"))
+                                    .clicked()
+                                {
+                                    action = Some(AiSidebarAction::Close);
+                                }
+                            }
+                            AiChatSurface::MainTab { tab_id, .. } => {
+                                if ui
+                                    .button("收回到右侧栏")
+                                    .icon(IconName::CollapseRight)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label("AI 收回到右侧栏")
+                                    .tooltip("收回到右侧 AI 面板")
+                                    .clicked()
+                                {
+                                    action = Some(AiSidebarAction::DemoteToSidebar(tab_id));
+                                }
+                            }
                         }
                     });
                 });

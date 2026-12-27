@@ -29,6 +29,7 @@ struct SidebarPathsCache {
     ws_floatsuite_dir: Option<PathBuf>,
     ws_plugins_dir: Option<PathBuf>,
     ws_repeater_dir: Option<PathBuf>,
+    ws_chat_dir: Option<PathBuf>,
     ws_history_db: Option<PathBuf>,
     ws_stream_proxy: Option<PathBuf>,
     global_root: PathBuf,
@@ -46,12 +47,14 @@ impl SidebarPathsCache {
             ws_floatsuite_dir,
             ws_plugins_dir,
             ws_repeater_dir,
+            ws_chat_dir,
             ws_history_db,
             ws_stream_proxy,
         ) = if let Some(ws) = app.workspace.as_ref() {
             let fs_dir = ws.floatsuite_dir();
             let plugins_dir = ws.plugins_dir();
             let repeater_dir = ws.repeater_dir();
+            let chat_dir = ws.chat_dir();
             let history_db = ws.history_db_path();
             let stream_proxy = ws.stream_proxy_path();
             protected_paths.extend([
@@ -59,6 +62,7 @@ impl SidebarPathsCache {
                 fs_dir.clone(),
                 plugins_dir.clone(),
                 repeater_dir.clone(),
+                chat_dir.clone(),
                 history_db.clone(),
                 ws.data_db_path(),
                 stream_proxy.clone(),
@@ -68,17 +72,19 @@ impl SidebarPathsCache {
                 Some(fs_dir),
                 Some(plugins_dir),
                 Some(repeater_dir),
+                Some(chat_dir),
                 Some(history_db),
                 Some(stream_proxy),
             )
         } else {
-            (None, None, None, None, None, None)
+            (None, None, None, None, None, None, None)
         };
         Self {
             ws_root,
             ws_floatsuite_dir,
             ws_plugins_dir,
             ws_repeater_dir,
+            ws_chat_dir,
             ws_history_db,
             ws_stream_proxy,
             global_root: app.global_dir.root.clone(),
@@ -155,6 +161,8 @@ enum SidebarAction {
     OpenWorkspace(PathBuf),
     OpenFolderDialog,
     NewRepeater,
+    NewChat,
+    OpenPathAsSource(PathBuf),
     ToggleDir(PathBuf),
     PromptNewFile { parent_dir: PathBuf, is_http: bool },
     PromptNewFolder { parent_dir: PathBuf },
@@ -229,6 +237,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let ws_floatsuite_dir = paths_cache.ws_floatsuite_dir.as_deref();
     let ws_plugins_dir = paths_cache.ws_plugins_dir.as_deref();
     let ws_repeater_dir = paths_cache.ws_repeater_dir.as_deref();
+    let ws_chat_dir = paths_cache.ws_chat_dir.as_deref();
     let ws_history_db = paths_cache.ws_history_db.as_deref();
     let global_root = paths_cache.global_root.as_path();
     let global_config_dir = paths_cache.global_config_dir.as_path();
@@ -686,6 +695,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         ws_root,
                         plugins_dir: ws_plugins_dir,
                         repeater_dir: ws_repeater_dir,
+                        chat_dir: ws_chat_dir,
                         global_root,
                         global_config_dir,
                         global_plugins_dir,
@@ -1284,6 +1294,8 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 );
             }
             SidebarAction::NewRepeater => app.new_repeater_tab(),
+            SidebarAction::NewChat => app.new_chat_file_in_workspace(),
+            SidebarAction::OpenPathAsSource(path) => app.open_file_tab(path),
             SidebarAction::ToggleDir(dir_path) => {
                 if !app.tree_expanded.remove(&dir_path) {
                     app.tree_expanded.insert(dir_path);
@@ -1708,6 +1720,7 @@ struct TreeRenderCtx<'a> {
     ws_root: Option<&'a Path>,
     plugins_dir: Option<&'a Path>,
     repeater_dir: Option<&'a Path>,
+    chat_dir: Option<&'a Path>,
     global_root: &'a Path,
     global_config_dir: &'a Path,
     global_plugins_dir: &'a Path,
@@ -1741,6 +1754,11 @@ impl TreeRenderCtx<'_> {
     fn is_in_repeater_dir(&self, path: &Path) -> bool {
         self.repeater_dir
             .is_some_and(|rep_dir| path == rep_dir || path.starts_with(rep_dir))
+    }
+
+    fn is_in_chat_dir(&self, path: &Path) -> bool {
+        self.chat_dir
+            .is_some_and(|c_dir| path == c_dir || path.starts_with(c_dir))
     }
 
     fn is_pinned(&self, path: &Path) -> bool {
@@ -2094,6 +2112,8 @@ fn render_tree_node(
             && ctx.expanded_renderable.iter().any(|p| p.as_path() == dir_path);
         let icon = if dir_path == ctx.global_root {
             IconName::Globe
+        } else if ctx.chat_dir == Some(dir_path) {
+            IconName::MessageSquare
         } else if node.is_symlink && renderable_kind == Some(RenderableDirKind::PluginBundle) {
             IconName::Link
         } else {
@@ -2304,6 +2324,14 @@ fn render_dir_context_menu(
             }
             ui.menu_separator();
         }
+        if ctx.is_in_chat_dir(dir_path)
+            && ui
+                .menu_item("新建对话 (.chat)")
+                .icon(IconName::MessageSquare)
+                .clicked()
+        {
+            *action = Some(SidebarAction::NewChat);
+        }
         if ctx.is_in_repeater_dir(dir_path)
             && ui
                 .menu_item("新建 Repeater (.http)")
@@ -2487,6 +2515,14 @@ fn render_file_context_menu(
 
         if ui.menu_item("打开").icon(IconName::FileOpen).clicked() {
             *action = Some(SidebarAction::OpenPath(file_buf.clone()));
+        }
+        if floatsuite_core::chat_store::is_chat_file(file_path)
+            && ui
+                .menu_item("以源码打开 (JSONL)")
+                .icon(IconName::FileCode)
+                .clicked()
+        {
+            *action = Some(SidebarAction::OpenPathAsSource(file_buf.clone()));
         }
         if ctx.ws_root.is_some() {
             let is_pinned = ctx.is_pinned(file_path);
@@ -2704,6 +2740,7 @@ pub(crate) fn icon_for_file(path: &Path, history_db: Option<&Path>) -> IconName 
 
     match ext_lower {
         Some("http") => IconName::Send,
+        Some("chat") => IconName::MessageSquare,
         Some("flow") => IconName::History,
         Some("db" | "sqlite" | "sqlite3") => IconName::Database,
         Some("proxy") => IconName::Zap,

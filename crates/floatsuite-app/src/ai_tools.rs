@@ -645,6 +645,12 @@ fn resolve_global_docs_read_path(
     raw_path: &str,
 ) -> Option<Result<(PathBuf, PathBuf), String>> {
     let trimmed = raw_path.trim();
+    if trimmed == "~/.floatsuite/AGENTS.md" {
+        return Some(
+            resolve_workspace_path(global_root, "AGENTS.md", false, false)
+                .map(|(full, _)| (full, PathBuf::from("~/.floatsuite/AGENTS.md"))),
+        );
+    }
     let sub = trimmed.strip_prefix("~/.floatsuite/docs/")?;
     let docs_root = global_root.join("docs");
     Some(

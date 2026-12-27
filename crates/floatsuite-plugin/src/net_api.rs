@@ -50,7 +50,6 @@ const MAX_HTTP_RETRY_DELAY_MS: u64 = 10_000;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = MAX_CAPTURE_BODY_BYTES;
 const HARD_MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BATCH_REQUESTS: usize = 2_000;
-const MAX_BATCH_CONCURRENCY: usize = 64;
 const DEFAULT_BATCH_CONCURRENCY: usize = 10;
 const DEFAULT_NET_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_NET_READ_TIMEOUT_MS: u64 = 2_000;
@@ -2539,12 +2538,16 @@ fn build_http_obj<'js>(
                         }
                         None => None,
                     };
+                    let max_batch_concurrency = state
+                        .runtime_config()
+                        .max_batch_concurrency
+                        .clamp(1, 512) as u64;
                     let concurrency = opts_obj
                         .as_ref()
                         .map(|o| opt_u64(o, "concurrency", DEFAULT_BATCH_CONCURRENCY as u64))
                         .transpose()?
                         .unwrap_or(DEFAULT_BATCH_CONCURRENCY as u64)
-                        .clamp(1, MAX_BATCH_CONCURRENCY as u64) as usize;
+                        .clamp(1, max_batch_concurrency) as usize;
                     let default_timeout_ms = opts_obj
                         .as_ref()
                         .map(|o| opt_u64(o, "timeoutMs", DEFAULT_HTTP_TIMEOUT_MS))

@@ -20,6 +20,7 @@ const WORKSPACE_META_DIR: &str = ".floatsuite";
 const CONFIG_DIR: &str = "config";
 const DOCS_DIR: &str = "docs";
 const PLUGIN_SDK_DOC_FILENAME: &str = "PLUGIN_SDK.md";
+const AGENTS_MD_FILENAME: &str = "AGENTS.md";
 const PROXY_CONFIG_FILENAME: &str = "proxy.toml";
 const PLUGINS_CONFIG_FILENAME: &str = "plugins.toml";
 const WORKBENCH_CONFIG_FILENAME: &str = "workbench.toml";
@@ -27,6 +28,11 @@ const AI_CONFIG_FILENAME: &str = "ai.toml";
 
 /// Built-in human- and AI-readable plugin SDK reference synced to `~/.floatsuite/docs/PLUGIN_SDK.md`.
 pub const DEFAULT_PLUGIN_SDK_DOC_MD: &str = include_str!("plugin_sdk_doc.md");
+
+/// Built-in default AI assistant rules seeded to `~/.floatsuite/AGENTS.md` on first launch.
+///
+/// Never overwrites an existing `~/.floatsuite/AGENTS.md` so users can customize their own rules.
+pub const DEFAULT_AGENTS_MD: &str = include_str!("default_agents.md");
 
 const DEFAULT_PROXY_META_TOML: &str = r#"
 [meta]
@@ -93,20 +99,50 @@ const DEFAULT_PLUGINS_META_TOML: &str = r#"
 [meta]
 title = "插件控制"
 subtitle = "保存后自动热重载"
-description = "启用或禁用已加载的 QuickJS 插件，状态同步至 plugins.toml。"
+description = "管理 QuickJS 插件的启停状态、线程池并发规模、各钩子执行超时与单 VM 内存上限，修改后即时热生效。"
 icon = "plug"
 locked = true
 auto_save = true
 
 [layout]
 columns = 1
-group_order = ["installed", "disabled_raw"]
+group_order = ["installed", "runtime_pools", "runtime_timeouts", "disabled_raw"]
+
+[layout.sections.runtime]
+hidden = true
 
 [layout.groups.installed]
 title = "工作区与全局插件"
 items = [
   "@action:plugins.reload|重新加载|outline|refresh",
   "@slot:plugins.list",
+]
+
+[layout.groups.runtime_pools]
+title = "线程池与并发限制"
+description = "所有插件池与并发上限均支持保存后即时动态调整，无需重启"
+items = [
+  "runtime.task_worker_threads",
+  "runtime.max_inflight_tasks_per_plugin",
+  "runtime.max_global_inflight_tasks",
+  "runtime.fast_worker_threads",
+  "runtime.interactive_worker_threads",
+  "runtime.max_batch_concurrency",
+]
+
+[layout.groups.runtime_timeouts]
+title = "执行超时与内存上限"
+description = "按钩子类型独立控制最大执行时长与单个 QuickJS VM 内存上限"
+collapsible = true
+collapsed = false
+items = [
+  "runtime.default_task_timeout_secs",
+  "runtime.max_task_timeout_secs",
+  "runtime.proxy_hook_timeout_ms",
+  "runtime.interactive_timeout_ms",
+  "runtime.render_timeout_ms",
+  "runtime.search_timeout_ms",
+  "runtime.vm_memory_limit_mb",
 ]
 
 [layout.groups.disabled_raw]
@@ -121,6 +157,123 @@ description = "下方列出的插件 ID 将被禁用，不会在 Proxy、History
 placeholder = "输入要禁用的插件 ID..."
 locked = true
 default = []
+
+[layout.fields."runtime.task_worker_threads"]
+label = "后台任务池线程数 (onTask)"
+description = "同时执行异步 onTask 后台探测/扫描任务的独立 QuickJS 线程数（1–64）"
+unit = "线程"
+min = 1
+max = 64
+locked = true
+default = 4
+
+[layout.fields."runtime.max_inflight_tasks_per_plugin"]
+label = "单插件任务队列上限"
+description = "单个插件允许同时运行和排队的 onTask 任务总数（1–256）"
+unit = "个"
+min = 1
+max = 256
+locked = true
+default = 8
+
+[layout.fields."runtime.max_global_inflight_tasks"]
+label = "全局任务队列上限"
+description = "所有插件共享的 onTask 运行中与排队任务总上限（1–1024）"
+unit = "个"
+min = 1
+max = 1024
+locked = true
+default = 64
+
+[layout.fields."runtime.fast_worker_threads"]
+label = "热路径池线程数 (Proxy / Render / Search)"
+description = "执行 onRequest、onResponse、render 与 onSearch 的线程数；填 0 表示按 CPU 核数自动选择（2–6）"
+unit = "线程"
+min = 0
+max = 32
+locked = true
+default = 0
+
+[layout.fields."runtime.interactive_worker_threads"]
+label = "交互池线程数 (onAction / onEvent)"
+description = "执行右键菜单动作与插件页面按钮事件的专用线程数（1–16）"
+unit = "线程"
+min = 1
+max = 16
+locked = true
+default = 2
+
+[layout.fields."runtime.max_batch_concurrency"]
+label = "HTTP 批量请求最大并发 (http.batch)"
+description = "单次 floatsuite.http.batch 调用允许的最大并发连接数（1–512）"
+unit = "并发"
+min = 1
+max = 512
+locked = true
+default = 64
+
+[layout.fields."runtime.default_task_timeout_secs"]
+label = "onTask 默认超时"
+description = "插件未指定 timeoutMs 时后台任务的默认最长运行时间（5–86400 秒）"
+unit = "秒"
+min = 5
+max = 86400
+locked = true
+default = 600
+
+[layout.fields."runtime.max_task_timeout_secs"]
+label = "onTask 最大允许超时"
+description = "插件通过 timeoutMs 可申请的后台任务最大运行时间上限（10–86400 秒）"
+unit = "秒"
+min = 10
+max = 86400
+locked = true
+default = 1800
+
+[layout.fields."runtime.proxy_hook_timeout_ms"]
+label = "Proxy 钩子超时 (onRequest / onResponse)"
+description = "拦截热路径钩子的单次执行时间上限，避免阻塞正常抓包转发（50–30000 ms）"
+unit = "ms"
+min = 50
+max = 30000
+locked = true
+default = 200
+
+[layout.fields."runtime.interactive_timeout_ms"]
+label = "交互钩子超时 (onAction / onEvent)"
+description = "右键菜单动作与插件页面事件的单次执行时间上限（500–600000 ms）"
+unit = "ms"
+min = 500
+max = 600000
+locked = true
+default = 30000
+
+[layout.fields."runtime.render_timeout_ms"]
+label = "UI 渲染超时 (render)"
+description = "插件页面 render(ctx) 纯函数渲染的最大执行时间（100–10000 ms）"
+unit = "ms"
+min = 100
+max = 10000
+locked = true
+default = 500
+
+[layout.fields."runtime.search_timeout_ms"]
+label = "全局搜索超时 (onSearch)"
+description = "插件 onSearch(query, ctx) 钩子的单次搜索时间上限（50–10000 ms）"
+unit = "ms"
+min = 50
+max = 10000
+locked = true
+default = 250
+
+[layout.fields."runtime.vm_memory_limit_mb"]
+label = "单 VM 内存上限"
+description = "每个 QuickJS 线程虚拟机的最大堆内存上限（16–2048 MB）"
+unit = "MB"
+min = 16
+max = 2048
+locked = true
+default = 128
 "#;
 
 const DEFAULT_WORKBENCH_META_TOML: &str = r#"
@@ -274,6 +427,7 @@ pub const DEFAULT_STREAM_PROXY_CONTENT: &str = "\
 #   Root CA: {{ROOT_CA_PATH}}
 ";
 const REPEATER_DIR: &str = "repeater";
+const CHAT_DIR: &str = "chat";
 const PLUGINS_DIR: &str = "plugins";
 const RECENT_FILENAME: &str = "recent.json";
 const TRUSTED_WORKSPACES_FILENAME: &str = "trusted-workspaces.json";
@@ -337,11 +491,133 @@ impl Default for ProxyFileConfig {
     }
 }
 
+/// User-configurable QuickJS plugin worker pool, concurrency, timeout, and memory limits
+/// persisted in `~/.floatsuite/config/plugins.toml` under `[runtime]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginRuntimeConfig {
+    /// Background `onTask` worker pool thread count (`1..=64`, default `4`).
+    pub task_worker_threads: usize,
+    /// Maximum queued + running `onTask` tasks per plugin (`1..=256`, default `8`).
+    pub max_inflight_tasks_per_plugin: usize,
+    /// Maximum queued + running `onTask` tasks globally across all plugins (`1..=1024`, default `64`).
+    pub max_global_inflight_tasks: usize,
+    /// Fast-lane worker threads (`onRequest`/`onResponse`/`render`/`onSearch`); `0` = auto (`2..=6`).
+    pub fast_worker_threads: usize,
+    /// Interactive-lane worker threads (`onEvent`/`onAction`; `1..=16`, default `2`).
+    pub interactive_worker_threads: usize,
+    /// Maximum concurrent HTTP requests per `floatsuite.http.batch` call (`1..=512`, default `64`).
+    pub max_batch_concurrency: usize,
+    /// Default timeout in seconds for `onTask` (`5..=86400`, default `600`).
+    pub default_task_timeout_secs: u64,
+    /// Maximum allowed timeout in seconds for `onTask` (`10..=86400`, default `1800`).
+    pub max_task_timeout_secs: u64,
+    /// Timeout in milliseconds for `onRequest`/`onResponse` hooks (`50..=30000`, default `200`).
+    pub proxy_hook_timeout_ms: u64,
+    /// Timeout in milliseconds for `onAction`/`onEvent` hooks (`500..=600000`, default `30000`).
+    pub interactive_timeout_ms: u64,
+    /// Timeout in milliseconds for `render(ctx)` UI rendering (`100..=10000`, default `500`).
+    pub render_timeout_ms: u64,
+    /// Timeout in milliseconds for `onSearch(query, ctx)` global search hooks (`50..=10000`, default `250`).
+    pub search_timeout_ms: u64,
+    /// Per-QuickJS-VM memory limit in MiB (`16..=2048`, default `128`).
+    pub vm_memory_limit_mb: usize,
+}
+
+impl Default for PluginRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            task_worker_threads: 4,
+            max_inflight_tasks_per_plugin: 8,
+            max_global_inflight_tasks: 64,
+            fast_worker_threads: 0,
+            interactive_worker_threads: 2,
+            max_batch_concurrency: 64,
+            default_task_timeout_secs: 600,
+            max_task_timeout_secs: 1_800,
+            proxy_hook_timeout_ms: 200,
+            interactive_timeout_ms: 30_000,
+            render_timeout_ms: 500,
+            search_timeout_ms: 250,
+            vm_memory_limit_mb: 128,
+        }
+    }
+}
+
+impl PluginRuntimeConfig {
+    /// Clamps every setting into its safe runtime bounds and enforces cross-field invariants
+    /// (`max_task_timeout_secs >= default_task_timeout_secs`,
+    /// `max_global_inflight_tasks >= max_inflight_tasks_per_plugin`).
+    pub fn normalized(&self) -> Self {
+        let task_worker_threads = self.task_worker_threads.clamp(1, 64);
+        let max_inflight_tasks_per_plugin = self.max_inflight_tasks_per_plugin.clamp(1, 256);
+        let max_global_inflight_tasks = self
+            .max_global_inflight_tasks
+            .clamp(max_inflight_tasks_per_plugin, 1_024);
+        let fast_worker_threads = self.fast_worker_threads.min(32);
+        let interactive_worker_threads = self.interactive_worker_threads.clamp(1, 16);
+        let max_batch_concurrency = self.max_batch_concurrency.clamp(1, 512);
+        let default_task_timeout_secs = self.default_task_timeout_secs.clamp(5, 86_400);
+        let max_task_timeout_secs = self
+            .max_task_timeout_secs
+            .clamp(default_task_timeout_secs.max(10), 86_400);
+        let proxy_hook_timeout_ms = self.proxy_hook_timeout_ms.clamp(50, 30_000);
+        let interactive_timeout_ms = self.interactive_timeout_ms.clamp(500, 600_000);
+        let render_timeout_ms = self.render_timeout_ms.clamp(100, 10_000);
+        let search_timeout_ms = self.search_timeout_ms.clamp(50, 10_000);
+        let vm_memory_limit_mb = self.vm_memory_limit_mb.clamp(16, 2_048);
+        Self {
+            task_worker_threads,
+            max_inflight_tasks_per_plugin,
+            max_global_inflight_tasks,
+            fast_worker_threads,
+            interactive_worker_threads,
+            max_batch_concurrency,
+            default_task_timeout_secs,
+            max_task_timeout_secs,
+            proxy_hook_timeout_ms,
+            interactive_timeout_ms,
+            render_timeout_ms,
+            search_timeout_ms,
+            vm_memory_limit_mb,
+        }
+    }
+
+    /// Resolves `fast_worker_threads` (`0` = automatic `2..=6` by available CPU parallelism).
+    pub fn effective_fast_worker_threads(&self) -> usize {
+        if self.fast_worker_threads == 0 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(2, 6)
+        } else {
+            self.fast_worker_threads.clamp(1, 32)
+        }
+    }
+
+    /// Returns `default_task_timeout_secs` in milliseconds.
+    pub fn default_task_timeout_ms(&self) -> u64 {
+        self.default_task_timeout_secs.saturating_mul(1_000)
+    }
+
+    /// Returns `max_task_timeout_secs` in milliseconds.
+    pub fn max_task_timeout_ms(&self) -> u64 {
+        self.max_task_timeout_secs.saturating_mul(1_000)
+    }
+
+    /// Returns `vm_memory_limit_mb` in bytes.
+    pub fn vm_memory_limit_bytes(&self) -> usize {
+        self.vm_memory_limit_mb.saturating_mul(1024 * 1024)
+    }
+}
+
 /// Plugin settings persisted in `<root>/.floatsuite/config/plugins.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginsFileConfig {
     pub disabled: Vec<String>,
+    #[serde(default)]
+    pub runtime: PluginRuntimeConfig,
 }
 
 /// Workbench UI/keymap settings persisted in `~/.floatsuite/config/workbench.toml`.
@@ -409,6 +685,8 @@ pub struct WorkspaceConfig {
     pub proxy_rules: ProxyRuntimeRules,
     pub open_tabs: Vec<String>,
     pub disabled_plugins: Vec<String>,
+    #[serde(default)]
+    pub plugin_runtime: PluginRuntimeConfig,
     #[serde(default = "default_keymap_preset")]
     pub keymap_preset: String,
     #[serde(default = "default_ai_base_url")]
@@ -434,6 +712,7 @@ impl Default for WorkspaceConfig {
             proxy_rules: ProxyRuntimeRules::default(),
             open_tabs: Vec::new(),
             disabled_plugins: Vec::new(),
+            plugin_runtime: PluginRuntimeConfig::default(),
             keymap_preset: default_keymap_preset(),
             ai_base_url: default_ai_base_url(),
             ai_api_key: String::new(),
@@ -458,6 +737,7 @@ impl WorkspaceConfig {
     fn plugins_file(&self) -> PluginsFileConfig {
         PluginsFileConfig {
             disabled: self.disabled_plugins.clone(),
+            runtime: self.plugin_runtime.normalized(),
         }
     }
 
@@ -492,6 +772,7 @@ impl WorkspaceConfig {
             proxy_rules: proxy.rules,
             open_tabs: workbench.open_tabs,
             disabled_plugins: plugins.disabled,
+            plugin_runtime: plugins.runtime.normalized(),
             keymap_preset: workbench.keymap_preset,
             ai_base_url: ai.base_url,
             ai_api_key: ai.api_key,
@@ -533,6 +814,11 @@ impl WorkspaceConfig {
             },
             open_tabs: workspace.open_tabs.clone(),
             disabled_plugins,
+            plugin_runtime: if workspace.plugin_runtime == def.plugin_runtime {
+                global.plugin_runtime.normalized()
+            } else {
+                workspace.plugin_runtime.normalized()
+            },
             keymap_preset: pick_str(
                 &workspace.keymap_preset,
                 &global.keymap_preset,
@@ -595,6 +881,12 @@ impl GlobalConfigDir {
             atomic_write(&sdk_doc_path, DEFAULT_PLUGIN_SDK_DOC_MD.as_bytes())?;
         }
 
+        // Seed `~/.floatsuite/AGENTS.md` only when absent so user rules are never overwritten.
+        let agents_md_path = root.join(AGENTS_MD_FILENAME);
+        if !agents_md_path.exists() {
+            let _ = atomic_write(&agents_md_path, DEFAULT_AGENTS_MD.as_bytes());
+        }
+
         let proxy_path = cfg_dir.join(PROXY_CONFIG_FILENAME);
         let plugins_path = cfg_dir.join(PLUGINS_CONFIG_FILENAME);
         let workbench_path = cfg_dir.join(WORKBENCH_CONFIG_FILENAME);
@@ -635,6 +927,20 @@ impl GlobalConfigDir {
     /// Returns the path to `<global_root>/docs/PLUGIN_SDK.md`.
     pub fn plugin_sdk_doc_path(&self) -> PathBuf {
         self.docs_dir().join(PLUGIN_SDK_DOC_FILENAME)
+    }
+
+    /// Returns the path to `<global_root>/AGENTS.md` (user-editable AI system rules).
+    pub fn agents_md_path(&self) -> PathBuf {
+        self.root.join(AGENTS_MD_FILENAME)
+    }
+
+    /// Reads the live `~/.floatsuite/AGENTS.md` rules file, falling back to [`DEFAULT_AGENTS_MD`]
+    /// when missing, unreadable, or blank.
+    pub fn read_agents_md(&self) -> String {
+        match fs::read_to_string(self.agents_md_path()) {
+            Ok(text) if !text.trim().is_empty() => text,
+            _ => DEFAULT_AGENTS_MD.to_owned(),
+        }
     }
 
     /// Returns the path to `<global_root>/config/proxy.toml`.
@@ -1100,6 +1406,7 @@ impl Workspace {
 
         let meta_dir = root.join(WORKSPACE_META_DIR);
         fs::create_dir_all(meta_dir.join(REPEATER_DIR))?;
+        fs::create_dir_all(meta_dir.join(CHAT_DIR))?;
         fs::create_dir_all(meta_dir.join(PLUGINS_DIR))?;
         migrate_legacy_history_db(&meta_dir)?;
 
@@ -1157,6 +1464,11 @@ impl Workspace {
     /// Returns the path to `<root>/.floatsuite/repeater`.
     pub fn repeater_dir(&self) -> PathBuf {
         self.floatsuite_dir().join(REPEATER_DIR)
+    }
+
+    /// Returns the path to `<root>/.floatsuite/chat` (JSONL `.chat` AI conversation files).
+    pub fn chat_dir(&self) -> PathBuf {
+        self.floatsuite_dir().join(CHAT_DIR)
     }
 
     /// Returns the path to `<root>/.floatsuite/plugins`.
@@ -1782,6 +2094,7 @@ impl Workspace {
             self.config_dir(),
             self.plugins_dir(),
             self.repeater_dir(),
+            self.chat_dir(),
             self.history_db_path(),
             self.data_db_path(),
             self.stream_proxy_path(),
@@ -1883,7 +2196,28 @@ where
                     .and_then(|l| l.get("groups"))
                     .and_then(toml::Value::as_table)
                     .is_some_and(|g| g.contains_key("upstream"));
-            let needs_builtin_upgrade = is_pre_groups_builtin || is_pre_burp_proxy_builtin;
+            // Also upgrade earlier built-in plugins.toml files that lacked `[runtime]` pool/timeout
+            // groups so users immediately get editable worker-pool & timeout controls without losing
+            // their existing `disabled` list.
+            let is_pre_runtime_plugins_builtin = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == PLUGINS_CONFIG_FILENAME)
+                && raw_tbl
+                    .get("meta")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|m| m.get("title"))
+                    .and_then(toml::Value::as_str)
+                    == Some("插件控制")
+                && !raw_tbl
+                    .get("layout")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|l| l.get("groups"))
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|g| g.contains_key("runtime_pools"));
+            let needs_builtin_upgrade = is_pre_groups_builtin
+                || is_pre_burp_proxy_builtin
+                || is_pre_runtime_plugins_builtin;
             if (has_legacy || !has_meta || !has_layout || needs_builtin_upgrade)
                 && let Ok(mut default_doc) = toml::from_str::<toml::Table>(default_meta_toml)
             {
@@ -1896,6 +2230,24 @@ where
                     && let Some(v) = default_doc.remove("layout")
                 {
                     raw_tbl.insert("layout".to_owned(), v);
+                }
+                if is_pre_runtime_plugins_builtin
+                    && let Ok(toml::Value::Table(default_val_tbl)) =
+                        toml::Value::try_from(T::default())
+                    && let Some(runtime_val) = default_val_tbl.get("runtime")
+                {
+                    match raw_tbl.get_mut("runtime") {
+                        Some(toml::Value::Table(existing_rt)) => {
+                            if let toml::Value::Table(def_rt) = runtime_val {
+                                for (k, v) in def_rt {
+                                    existing_rt.entry(k.clone()).or_insert_with(|| v.clone());
+                                }
+                            }
+                        }
+                        _ => {
+                            raw_tbl.insert("runtime".to_owned(), runtime_val.clone());
+                        }
+                    }
                 }
                 if let Ok(updated) = toml::to_string_pretty(&raw_tbl) {
                     let _ = atomic_write(path, updated.as_bytes());
@@ -2876,8 +3228,8 @@ mod tests {
             .iter()
             .map(|n| n.name.as_str())
             .collect();
-        assert_eq!(meta_names, vec!["plugins", "repeater", "stream.proxy"]);
-        assert_eq!(fs_tree[0].children[1].children.len(), 2);
+        assert_eq!(meta_names, vec!["chat", "plugins", "repeater", "stream.proxy"]);
+        assert_eq!(fs_tree[0].children[2].children.len(), 2);
 
         // RecentWorkspaces round-trip and deduplication.
         let cfg_dir = tempfile::tempdir().expect("cfg tempdir");
@@ -2928,6 +3280,7 @@ mod tests {
         assert_eq!(
             meta_entries,
             vec![
+                CHAT_DIR.to_string(),
                 PLUGINS_DIR.to_string(),
                 REPEATER_DIR.to_string(),
                 STREAM_PROXY_FILENAME.to_string(),
@@ -3438,6 +3791,7 @@ mod tests {
             proxy_rules: ProxyRuntimeRules::default(),
             open_tabs: vec!["ignored.http".to_owned()],
             disabled_plugins: vec!["global-off".to_owned()],
+            plugin_runtime: PluginRuntimeConfig::default(),
             keymap_preset: "idea".to_owned(),
             ai_base_url: "https://api.deepseek.com/v1".to_owned(),
             ai_api_key: "sk-global-key".to_owned(),

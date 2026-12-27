@@ -227,20 +227,37 @@ export function onEvent(eventId, payload, ctx) {
     floatsuite.repeater.open({ url: `https://${payload.host}/robots.txt` });
   }
 }
+
+// 接入 FloatSuite 统一全局搜索（250ms 纯只读预算，可查 state/records/db）
+export function onSearch(query, ctx) {
+  const q = query.toLowerCase();
+  return hitsTable()
+    .find({ orderBy: "updated_at DESC", limit: ctx.limit || 20 })
+    .filter((r) => String(r.host).toLowerCase().includes(q) || String(r.title || "").toLowerCase().includes(q))
+    .map((r) => ({
+      title: `${r.host} [${r.status}]`,
+      subtitle: "指纹探测结果",
+      snippet: r.title || r.host,
+      eventId: "open_rep",
+      payload: { host: r.host },
+    }));
+}
 ```
 
 ---
 
-## 4. 运行环境与三池资源上限
+## 4. 运行环境与三池资源上限（全部可在设置页实时调整）
 
-| 执行池 | 覆盖钩子 | 默认/最大超时 | 说明与限制 |
+所有线程池规模、队列并发、钩子超时与单 VM 内存上限均可在 **设置 → 插件控制**（`~/.floatsuite/config/plugins.toml` 的 `[runtime]` 块）中由用户自由调整，保存后**即时热生效**，无需重启：
+
+| 执行池 | 覆盖钩子 | 默认超时（可配） | 默认规模与限制（可配） |
 | --- | --- | --- | --- |
-| **Fast 池**（2..6 线程） | `onRequest` / `onResponse` | `200 ms` | 代理热路径；需要主动探测请用 `floatsuite.task.spawn` |
-| **Fast 池** | `render(ctx)` | `500 ms` | **纯视图计算**：禁止网络发包、`exec`/`shell`/`sleep`、写文件及工作台副作用 |
-| **Interactive 池**（2 线程） | `onEvent` / `onAction` | `30 s` | 支持同步/`async` 发包、轻量外部命令与工作台交互 |
-| **Background Task 池**（4 线程） | `onTask(name, payload, task)` | 默认 `10 min`，上限 `30 min` | 单插件上限 8 个在途任务，全局上限 64；停用/重载/切换工作区自动取消 |
+| **Fast 池** | `onRequest` / `onResponse` | `200 ms`（`50..30000 ms`） | 默认按 CPU 核数 `2..6` 线程（可配 `0=自动` 或 `1..32`）；需要主动探测请用 `floatsuite.task.spawn` |
+| **Fast 池** | `render(ctx)` / `onSearch(query, ctx)` | `500 ms` / `250 ms`（可配） | **纯视图/只读计算**：禁止网络发包、`exec`/`shell`/`sleep`、写文件及工作台副作用 |
+| **Interactive 池** | `onEvent` / `onAction` | `30 s`（`500..600000 ms`） | 默认 `2` 线程（可配 `1..16`）；支持同步/`async` 发包、轻量外部命令与工作台交互 |
+| **Background Task 池** | `onTask(name, payload, task)` | 默认 `600 s` / 上限 `1800 s`（最高 `86400 s`） | 默认 `4` 线程（可配 `1..64`），单插件上限 `8`（可配 `1..256`），全局上限 `64`（可配 `1..1024`）；停用/重载/切换工作区自动取消 |
 
-其他硬上限：单 VM 内存 `128 MiB`（栈 `1 MiB`）；`state` / `bundle` `16 MiB`；`file` 单文件 `64 MiB`；`records` `50,000` 条；`db` 单插件 `32` 张表、单次查询 `20,000` 行 / `5 s`。
+其他上限：单 VM 内存默认 `128 MiB`（可在 `plugins.toml` 配 `16..2048 MiB`，栈 `1 MiB`）；`http.batch` 最大并发默认 `64`（可配 `1..512`）；`state` / `bundle` `16 MiB`；`file` 单文件 `64 MiB`；`records` `50,000` 条；`db` 单插件 `32` 张表、单次查询 `20,000` 行 / `5 s`。
 
 ---
 
