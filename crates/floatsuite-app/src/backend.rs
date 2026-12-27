@@ -61,6 +61,12 @@ pub struct AiChatConfig {
     pub max_tokens: u64,
     /// Empty omits `reasoning_effort` from the request.
     pub reasoning_effort: String,
+    /// Maximum consecutive Agent tool-calling rounds (`1..=200`, default `40`).
+    pub max_tool_rounds: usize,
+    /// Automatic context compaction trigger percentage (`0` = disabled, `1..=95`, default `80`).
+    pub auto_compact_percent: u8,
+    /// Known model context window limit (for in-loop auto-compaction fallback to 128k).
+    pub context_limit_tokens: Option<u64>,
 }
 
 /// Compact metadata matched from the models.dev catalog for the selected model.
@@ -198,12 +204,34 @@ pub enum BackendEvent {
         request_id: u64,
         total_tokens: u64,
     },
+    /// Emitted when an active multi-round Agent loop auto-compacted older tool turns mid-flight.
+    AiChatInLoopCompacted {
+        request_id: u64,
+        freed_tokens: u64,
+    },
     /// A chat completion request to the configured OpenAI-compatible AI endpoint finished.
     AiChatFinished {
         request_id: u64,
         cancelled: bool,
+        /// True when the Agent loop exhausted `max_tool_rounds` while still executing tool calls
+        /// without producing a final non-tool assistant answer.
+        hit_tool_round_limit: bool,
+        /// True when the final completion round reported `finish_reason == "length"`.
+        truncated_by_length: bool,
+        /// Number of completion rounds executed in this turn.
+        rounds_used: usize,
         /// `Ok(())` on success (content delivered via [`Self::AiChatDelta`]), or a user-facing error.
         result: Result<(), String>,
+    },
+    /// Async AI context compaction (manual `/compact` / button or auto-compaction) finished.
+    AiContextCompacted {
+        request_id: u64,
+        session_gen: u64,
+        auto: bool,
+        compacted_count: usize,
+        keep_tail: usize,
+        tokens_before: u64,
+        result: Result<String, String>,
     },
     /// Explicit connection test from Settings (`GET {base_url}/models` + wall-clock latency in ms).
     AiConnectionTested {
@@ -676,10 +704,11 @@ struct SseParsedFrame {
     reasoning: String,
     usage: Option<u64>,
     tool_calls: Vec<SseToolCallDelta>,
+    finish_reason: Option<String>,
 }
 
 /// Parses one SSE `data: ...` line from an OpenAI-compatible streaming response, including
-/// incremental `delta.tool_calls` fragments.
+/// incremental `delta.tool_calls` fragments and `finish_reason`.
 fn parse_sse_event_line(line: &str) -> Result<Option<SseParsedFrame>, String> {
     let trimmed = line.trim();
     let Some(payload) = trimmed.strip_prefix("data:") else {
@@ -701,10 +730,16 @@ fn parse_sse_event_line(line: &str) -> Result<Option<SseParsedFrame>, String> {
         return Err(msg.to_owned());
     }
     let usage = extract_usage_tokens(&json);
-    let delta = json
+    let first_choice = json
         .get("choices")
         .and_then(|c| c.as_array())
-        .and_then(|arr| arr.first())
+        .and_then(|arr| arr.first());
+    let finish_reason = first_choice
+        .and_then(|choice| choice.get("finish_reason"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let delta = first_choice
         .and_then(|choice| choice.get("delta").or_else(|| choice.get("message")));
     let content = delta
         .and_then(|d| d.get("content"))
@@ -754,7 +789,12 @@ fn parse_sse_event_line(line: &str) -> Result<Option<SseParsedFrame>, String> {
             }
         }
     }
-    if content.is_empty() && reasoning.is_empty() && usage.is_none() && tool_calls.is_empty() {
+    if content.is_empty()
+        && reasoning.is_empty()
+        && usage.is_none()
+        && tool_calls.is_empty()
+        && finish_reason.is_none()
+    {
         Ok(None)
     } else {
         Ok(Some(SseParsedFrame {
@@ -762,6 +802,7 @@ fn parse_sse_event_line(line: &str) -> Result<Option<SseParsedFrame>, String> {
             reasoning,
             usage,
             tool_calls,
+            finish_reason,
         }))
     }
 }
@@ -813,13 +854,15 @@ fn finalize_tool_calls(acc: BTreeMap<usize, AiToolCallRequest>) -> Vec<AiToolCal
 struct AiSingleRoundOutcome {
     content: String,
     tool_calls: Vec<AiToolCallRequest>,
+    finish_reason: Option<String>,
 }
 
 /// Parses a non-streaming OpenAI-compatible JSON completion body into
-/// `(content, reasoning, usage, tool_calls)`.
+/// `(content, reasoning, usage, tool_calls, finish_reason)`.
+#[allow(clippy::type_complexity)]
 fn parse_non_streaming_chat_round(
     text: &str,
-) -> Result<(String, String, Option<u64>, Vec<AiToolCallRequest>), String> {
+) -> Result<(String, String, Option<u64>, Vec<AiToolCallRequest>, Option<String>), String> {
     let json: serde_json::Value = serde_json::from_str(text).map_err(|err| {
         format!(
             "解析 AI 响应 JSON 失败: {err}; 响应: {}",
@@ -827,17 +870,27 @@ fn parse_non_streaming_chat_round(
         )
     })?;
     let usage = extract_usage_tokens(&json);
-    let msg = json
+    let first_choice = json
         .get("choices")
         .and_then(|c| c.as_array())
         .and_then(|arr| arr.first())
-        .and_then(|choice| choice.get("message"))
         .ok_or_else(|| {
             format!(
                 "AI 响应缺少 choices[0].message: {}",
                 truncate_chars(text, 300)
             )
         })?;
+    let finish_reason = first_choice
+        .get("finish_reason")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let msg = first_choice.get("message").ok_or_else(|| {
+        format!(
+            "AI 响应缺少 choices[0].message: {}",
+            truncate_chars(text, 300)
+        )
+    })?;
     let content = msg
         .get("content")
         .map(extract_text_from_value)
@@ -888,13 +941,14 @@ fn parse_non_streaming_chat_round(
         reasoning.trim().to_owned(),
         usage,
         tool_calls,
+        finish_reason,
     ))
 }
 
 /// Legacy helper kept for existing unit tests.
 #[cfg(test)]
 fn parse_non_streaming_chat_json(text: &str) -> Result<(String, String, Option<u64>), String> {
-    let (c, r, u, _) = parse_non_streaming_chat_round(text)?;
+    let (c, r, u, _, _) = parse_non_streaming_chat_round(text)?;
     Ok((c, r, u))
 }
 
@@ -942,8 +996,66 @@ impl AiWireMessage {
     }
 }
 
-const MAX_AI_TOOL_ROUNDS: usize = 12;
 const MAX_AI_NON_SSE_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Final outcome of a multi-round AI Agent execution turn.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AiAgentLoopOutcome {
+    hit_tool_round_limit: bool,
+    truncated_by_length: bool,
+    rounds_used: usize,
+}
+
+fn estimate_json_values_tokens(values: &[serde_json::Value]) -> u64 {
+    values
+        .iter()
+        .map(|v| {
+            let s = v.to_string();
+            let bytes = s.len() as u64;
+            (bytes / 3).max(4)
+        })
+        .sum()
+}
+
+fn build_local_wire_summary(slice: &[serde_json::Value]) -> String {
+    let mut lines = vec![
+        "## 对话与工具执行摘要（自动本地压缩）".to_owned(),
+        format!("- 已压缩较早的 {} 条工具/对话记录。", slice.len()),
+    ];
+    let mut kept = 0usize;
+    for item in slice {
+        if kept >= 10 {
+            break;
+        }
+        let role = item
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("message");
+        let text = item
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if text.is_empty() {
+            if let Some(tcs) = item.get("tool_calls").and_then(|v| v.as_array()) {
+                let names: Vec<&str> = tcs
+                    .iter()
+                    .filter_map(|tc| tc.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()))
+                    .collect();
+                if !names.is_empty() {
+                    lines.push(format!("- [{role}] 调用工具: {}", names.join(", ")));
+                    kept += 1;
+                }
+            }
+            continue;
+        }
+        let first_line = text.lines().next().unwrap_or(text).trim();
+        let snippet: String = first_line.chars().take(160).collect();
+        lines.push(format!("- [{role}] {snippet}"));
+        kept += 1;
+    }
+    lines.join("\n")
+}
 
 fn looks_like_tools_unsupported_400(status: u16, detail: &str) -> bool {
     if status != 400 {
@@ -1008,6 +1120,7 @@ where
     let mut non_sse_overflow = false;
     let mut round_content = String::new();
     let mut tool_acc: BTreeMap<usize, AiToolCallRequest> = BTreeMap::new();
+    let mut finish_reason: Option<String> = None;
 
     // Bridge external `cancel_rx` with a local abort signal so an oversized non-SSE payload
     // (> 16 MiB) aborts immediately without buffering unbounded memory.
@@ -1046,6 +1159,9 @@ where
                         Ok(Some(frame)) => {
                             if let Some(total) = frame.usage {
                                 on_usage(total);
+                            }
+                            if let Some(fr) = frame.finish_reason {
+                                finish_reason = Some(fr);
                             }
                             if !frame.tool_calls.is_empty() {
                                 saw_any_delta = true;
@@ -1122,6 +1238,9 @@ where
                     if let Some(total) = frame.usage {
                         on_usage(total);
                     }
+                    if let Some(fr) = frame.finish_reason {
+                        finish_reason = Some(fr);
+                    }
                     if !frame.tool_calls.is_empty() {
                         saw_any_delta = true;
                         merge_tool_call_deltas(&mut tool_acc, frame.tool_calls);
@@ -1143,6 +1262,7 @@ where
         return Ok(AiSingleRoundOutcome {
             content: round_content,
             tool_calls,
+            finish_reason,
         });
     }
 
@@ -1161,6 +1281,9 @@ where
                 Ok(Some(frame)) => {
                     if let Some(total) = frame.usage {
                         on_usage(total);
+                    }
+                    if let Some(fr) = frame.finish_reason {
+                        finish_reason = Some(fr);
                     }
                     if !frame.tool_calls.is_empty() {
                         any = true;
@@ -1181,10 +1304,11 @@ where
             return Ok(AiSingleRoundOutcome {
                 content: round_content,
                 tool_calls,
+                finish_reason,
             });
         }
     }
-    let (content, reasoning, usage, tool_calls) =
+    let (content, reasoning, usage, tool_calls, non_sse_finish) =
         parse_non_streaming_chat_round(&text).map_err(|err| (false, None, err))?;
     if let Some(total) = usage {
         on_usage(total);
@@ -1195,11 +1319,12 @@ where
     Ok(AiSingleRoundOutcome {
         content,
         tool_calls,
+        finish_reason: non_sse_finish.or(finish_reason),
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_ai_chat_agent_loop_async<F, U, T, M>(
+async fn send_ai_chat_agent_loop_async<F, U, T, M, C>(
     cfg: &AiChatConfig,
     messages: &[AiWireMessage],
     workspace_ctx: Option<AiWorkspaceContext>,
@@ -1209,19 +1334,23 @@ async fn send_ai_chat_agent_loop_async<F, U, T, M>(
     mut on_usage: U,
     mut on_tool: T,
     mut on_mutated: M,
-) -> Result<(), (bool, String)>
+    mut on_in_loop_compact: C,
+) -> Result<AiAgentLoopOutcome, (bool, String)>
 where
     F: FnMut(String, String),
     U: FnMut(u64),
     T: FnMut(String, String, String, String, bool, bool),
     M: FnMut(PathBuf),
+    C: FnMut(u64),
 {
     let mut wire_messages: Vec<serde_json::Value> =
         messages.iter().map(AiWireMessage::to_json).collect();
     let mut tools_enabled = workspace_ctx.is_some();
     let mut emitted_content_before = false;
+    let max_rounds = cfg.max_tool_rounds.clamp(1, 200);
+    let mut last_reported_tokens: Option<u64> = None;
 
-    for round in 0..MAX_AI_TOOL_ROUNDS {
+    for round in 0..max_rounds {
         if *cancel_rx.borrow() {
             return Err((true, String::new()));
         }
@@ -1238,6 +1367,10 @@ where
             }
             on_delta(out_content, reasoning);
         };
+        let mut wrapped_usage = |tokens: u64| {
+            last_reported_tokens = Some(tokens);
+            on_usage(tokens);
+        };
 
         let round_res = send_ai_chat_round_async(
             cfg,
@@ -1246,7 +1379,7 @@ where
             upstream_rules.clone(),
             cancel_rx.clone(),
             &mut wrapped_delta,
-            &mut on_usage,
+            &mut wrapped_usage,
         )
         .await;
 
@@ -1264,7 +1397,7 @@ where
                     upstream_rules.clone(),
                     cancel_rx.clone(),
                     &mut wrapped_delta,
-                    &mut on_usage,
+                    &mut wrapped_usage,
                 )
                 .await
                 .map_err(|(c, _, e)| (c, e))?
@@ -1273,10 +1406,18 @@ where
         };
 
         if outcome.tool_calls.is_empty() {
-            return Ok(());
+            return Ok(AiAgentLoopOutcome {
+                hit_tool_round_limit: false,
+                truncated_by_length: outcome.finish_reason.as_deref() == Some("length"),
+                rounds_used: round + 1,
+            });
         }
         let Some(ws_ctx) = workspace_ctx.as_ref() else {
-            return Ok(());
+            return Ok(AiAgentLoopOutcome {
+                hit_tool_round_limit: false,
+                truncated_by_length: outcome.finish_reason.as_deref() == Some("length"),
+                rounds_used: round + 1,
+            });
         };
 
         // Append assistant tool-call turn to conversation history for the next round.
@@ -1365,9 +1506,88 @@ where
                 "content": tool_out.tool_result,
             }));
         }
+
+        // Mid-loop auto-compaction: if tool outputs push context above auto_compact_percent,
+        // summarize older middle entries while keeping system prompt + latest tool exchange intact.
+        if round + 1 < max_rounds
+            && cfg.auto_compact_percent > 0
+            && wire_messages.len() > 6
+        {
+            let limit = cfg.context_limit_tokens.unwrap_or(128_000).max(1);
+            let threshold =
+                limit.saturating_mul(u64::from(cfg.auto_compact_percent.min(95))) / 100;
+            let est_tokens = estimate_json_values_tokens(&wire_messages);
+            let current_tokens = last_reported_tokens.unwrap_or(0).max(est_tokens);
+            if current_tokens >= threshold {
+                // Keep index 0 (system) and a safe tail (never start tail on a `role: "tool"` row).
+                let mut keep_start = wire_messages.len().saturating_sub(4).max(2);
+                while keep_start > 2
+                    && wire_messages
+                        .get(keep_start)
+                        .and_then(|v| v.get("role"))
+                        .and_then(|r| r.as_str())
+                        == Some("tool")
+                {
+                    keep_start -= 1;
+                }
+                if keep_start > 2 {
+                    let middle = &wire_messages[1..keep_start];
+                    let before_tok = estimate_json_values_tokens(middle);
+                    let fallback = build_local_wire_summary(middle);
+                    let compact_prompt = vec![
+                        serde_json::json!({
+                            "role": "system",
+                            "content": "你是上下文压缩助手。请将下方较早的对话与工具执行记录压缩为简洁、结构化的中文工作记忆摘要，保留：目标、已修改文件/插件路径、关键决策、遇到的错误与下一步。不要编造内容。",
+                        }),
+                        serde_json::json!({
+                            "role": "user",
+                            "content": format!("请压缩以下较早的对话与工具记录：\n\n{}", fallback),
+                        }),
+                    ];
+                    let mut compact_cfg = cfg.clone();
+                    compact_cfg.reasoning_effort.clear();
+                    if compact_cfg.max_tokens == 0 || compact_cfg.max_tokens > 2048 {
+                        compact_cfg.max_tokens = 2048;
+                    }
+                    let mut noop_delta = |_: String, _: String| {};
+                    let mut noop_usage = |_: u64| {};
+                    let summary = match send_ai_chat_round_async(
+                        &compact_cfg,
+                        &compact_prompt,
+                        false,
+                        upstream_rules.clone(),
+                        cancel_rx.clone(),
+                        &mut noop_delta,
+                        &mut noop_usage,
+                    )
+                    .await
+                    {
+                        Ok(o) if !o.content.trim().is_empty() => o.content.trim().to_owned(),
+                        _ => fallback,
+                    };
+                    let summary_msg = serde_json::json!({
+                        "role": "system",
+                        "content": format!("[自动压缩的较早对话与工具执行摘要]\n\n{summary}"),
+                    });
+                    let after_tok = estimate_json_values_tokens(std::slice::from_ref(&summary_msg));
+                    let freed = before_tok.saturating_sub(after_tok);
+                    let mut next_wire = Vec::with_capacity(wire_messages.len() - middle.len() + 1);
+                    next_wire.push(wire_messages[0].clone());
+                    next_wire.push(summary_msg);
+                    next_wire.extend_from_slice(&wire_messages[keep_start..]);
+                    wire_messages = next_wire;
+                    last_reported_tokens = None;
+                    on_in_loop_compact(freed);
+                }
+            }
+        }
     }
 
-    Ok(())
+    Ok(AiAgentLoopOutcome {
+        hit_tool_round_limit: true,
+        truncated_by_length: false,
+        rounds_used: max_rounds,
+    })
 }
 
 async fn fetch_ai_models_async(
@@ -2650,6 +2870,8 @@ impl BackendBridge {
             let tool_wake = Arc::clone(&wake);
             let mut_tx = event_tx.clone();
             let mut_wake = Arc::clone(&wake);
+            let compact_tx = event_tx.clone();
+            let compact_wake = Arc::clone(&wake);
             let outcome = send_ai_chat_agent_loop_async(
                 &cfg,
                 &messages,
@@ -2690,16 +2912,96 @@ impl BackendBridge {
                     }));
                     mut_wake();
                 },
+                move |freed_tokens| {
+                    let _ = compact_tx.send(RawBackendEvent::Other(
+                        BackendEvent::AiChatInLoopCompacted {
+                            request_id,
+                            freed_tokens,
+                        },
+                    ));
+                    compact_wake();
+                },
             )
             .await;
-            let (cancelled, result) = match outcome {
-                Ok(()) => (false, Ok(())),
-                Err((true, _)) => (true, Ok(())),
-                Err((false, err)) => (false, Err(err)),
-            };
+            let (cancelled, hit_tool_round_limit, truncated_by_length, rounds_used, result) =
+                match outcome {
+                    Ok(meta) => (
+                        false,
+                        meta.hit_tool_round_limit,
+                        meta.truncated_by_length,
+                        meta.rounds_used,
+                        Ok(()),
+                    ),
+                    Err((true, _)) => (true, false, false, 0, Ok(())),
+                    Err((false, err)) => (false, false, false, 0, Err(err)),
+                };
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiChatFinished {
                 request_id,
                 cancelled,
+                hit_tool_round_limit,
+                truncated_by_length,
+                rounds_used,
+                result,
+            }));
+            wake();
+        });
+    }
+
+    /// Asynchronously summarizes earlier AI conversation turns via the configured OpenAI-compatible
+    /// endpoint (with graceful deterministic fallback for auto-compaction).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compact_ai_context(
+        &self,
+        request_id: u64,
+        session_gen: u64,
+        cfg: AiChatConfig,
+        summarize_messages: Vec<AiWireMessage>,
+        fallback_summary: String,
+        auto: bool,
+        compacted_count: usize,
+        keep_tail: usize,
+        tokens_before: u64,
+    ) {
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        let upstream_rules = Some(self.desired_proxy_rules.clone());
+        self.runtime.spawn(async move {
+            let mut compact_cfg = cfg;
+            compact_cfg.reasoning_effort.clear();
+            if compact_cfg.max_tokens == 0 || compact_cfg.max_tokens > 3072 {
+                compact_cfg.max_tokens = 3072;
+            }
+            let wire_values: Vec<serde_json::Value> = summarize_messages
+                .iter()
+                .map(AiWireMessage::to_json)
+                .collect();
+            let mut noop_delta = |_: String, _: String| {};
+            let mut noop_usage = |_: u64| {};
+            let res = send_ai_chat_round_async(
+                &compact_cfg,
+                &wire_values,
+                false,
+                upstream_rules,
+                cancel_rx,
+                &mut noop_delta,
+                &mut noop_usage,
+            )
+            .await;
+            let result = match res {
+                Ok(out) if !out.content.trim().is_empty() => Ok(out.content.trim().to_owned()),
+                Ok(_) if auto => Ok(fallback_summary),
+                Ok(_) => Err("上下文压缩未返回有效摘要".to_owned()),
+                Err((_, _, _)) if auto => Ok(fallback_summary),
+                Err((_, _, err)) => Err(format!("压缩上下文失败: {err}")),
+            };
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiContextCompacted {
+                request_id,
+                session_gen,
+                auto,
+                compacted_count,
+                keep_tail,
+                tokens_before,
                 result,
             }));
             wake();
@@ -4094,6 +4396,8 @@ fn chat_messages_to_persisted(msgs: Vec<ChatFileMessage>) -> Vec<PersistedAiMess
                 images,
                 tool_calls,
                 interrupted: m.interrupted,
+                compacted_count: m.compacted_count,
+                created_at: m.created_at,
             }
         })
         .collect()
@@ -4111,6 +4415,8 @@ fn persisted_to_chat_messages(msgs: Vec<PersistedAiMessage>) -> Vec<ChatFileMess
             images_json: serde_json::to_string(&m.images).unwrap_or_else(|_| "[]".to_owned()),
             tools_json: serde_json::to_string(&m.tool_calls).unwrap_or_else(|_| "[]".to_owned()),
             interrupted: m.interrupted,
+            compacted_count: m.compacted_count,
+            created_at: m.created_at,
         })
         .collect()
 }
@@ -4649,6 +4955,8 @@ mod tests {
                 images: Vec::new(),
                 tool_calls: Vec::new(),
                 interrupted: false,
+                compacted_count: 0,
+                created_at: None,
             }],
         );
         let deadline = Instant::now() + Duration::from_secs(5);

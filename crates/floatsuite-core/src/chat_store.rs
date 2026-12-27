@@ -37,7 +37,7 @@ pub struct ChatFileMeta {
     pub reasoning_effort: Option<String>,
 }
 
-/// Single message line stored in a `.chat` JSONL file.
+/// Single message or compaction checkpoint line stored in a `.chat` JSONL file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatFileMessage {
     pub role: String,
@@ -57,6 +57,12 @@ pub struct ChatFileMessage {
     pub tools_json: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub interrupted: bool,
+    /// Number of earlier user/assistant messages summarized by a `role == "compact"` checkpoint.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub compacted_count: usize,
+    /// Optional creation timestamp (UNIX ms) for a `role == "compact"` checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
 }
 
 fn default_empty_json_array() -> String {
@@ -70,6 +76,10 @@ fn is_empty_json_array(s: &str) -> bool {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Full parsed `.chat` conversation document.
@@ -116,6 +126,15 @@ struct MessageLineOut<'a> {
     msg: &'a ChatFileMessage,
 }
 
+#[derive(Serialize)]
+struct CompactLineOut<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    summary: &'a str,
+    compacted_count: usize,
+    created_at: i64,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum ChatJsonlLine {
@@ -134,6 +153,14 @@ enum ChatJsonlLine {
         reasoning_effort: Option<String>,
     },
     Message(ChatFileMessage),
+    Compact {
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        compacted_count: usize,
+        #[serde(default)]
+        created_at: i64,
+    },
 }
 
 /// Returns a strictly monotonic UNIX timestamp in milliseconds so rapid consecutive saves
@@ -307,6 +334,23 @@ pub fn read_chat_file_checked(path: &Path) -> Result<ChatFileReadResult, String>
                 });
             }
             Ok(ChatJsonlLine::Message(m)) => messages.push(m),
+            Ok(ChatJsonlLine::Compact {
+                summary,
+                compacted_count,
+                created_at,
+            }) => messages.push(ChatFileMessage {
+                role: "compact".to_owned(),
+                content: summary,
+                reasoning: String::new(),
+                thinking_secs: None,
+                context_label: None,
+                wire_content: String::new(),
+                images_json: "[]".to_owned(),
+                tools_json: "[]".to_owned(),
+                interrupted: false,
+                compacted_count,
+                created_at: (created_at > 0).then_some(created_at),
+            }),
             Err(_) => {
                 corrupt_lines += 1;
             }
@@ -418,11 +462,21 @@ fn serialize_chat_document(doc: &ChatFileDocument) -> Result<String, String> {
     out.push('\n');
 
     for msg in &doc.messages {
-        let line = serde_json::to_string(&MessageLineOut {
-            kind: "message",
-            msg,
-        })
-        .map_err(|e| format!("序列化对话消息失败: {e}"))?;
+        let line = if msg.role.eq_ignore_ascii_case("compact") {
+            serde_json::to_string(&CompactLineOut {
+                kind: "compact",
+                summary: &msg.content,
+                compacted_count: msg.compacted_count,
+                created_at: msg.created_at.unwrap_or_else(now_unix_secs),
+            })
+            .map_err(|e| format!("序列化上下文压缩记录失败: {e}"))?
+        } else {
+            serde_json::to_string(&MessageLineOut {
+                kind: "message",
+                msg,
+            })
+            .map_err(|e| format!("序列化对话消息失败: {e}"))?
+        };
         out.push_str(&line);
         out.push('\n');
     }
@@ -579,6 +633,8 @@ mod tests {
                     images_json: "[]".to_owned(),
                     tools_json: "[]".to_owned(),
                     interrupted: false,
+                    compacted_count: 0,
+                    created_at: None,
                 },
                 ChatFileMessage {
                     role: "assistant".to_owned(),
@@ -590,6 +646,8 @@ mod tests {
                     images_json: "[]".to_owned(),
                     tools_json: "[]".to_owned(),
                     interrupted: false,
+                    compacted_count: 0,
+                    created_at: None,
                 },
             ],
         };
@@ -674,5 +732,100 @@ mod tests {
             p2.file_name().and_then(|s| s.to_str()),
             Some("并发对话 (2).chat")
         );
+    }
+
+    #[test]
+    fn lossless_compact_checkpoint_jsonl_roundtrip_and_legacy_compat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("compact-demo.chat");
+
+        let doc = ChatFileDocument {
+            meta: ChatFileMeta {
+                id: "chat-compact-1".to_owned(),
+                title: "长对话压缩测试".to_owned(),
+                created_at: 1000,
+                updated_at: 2000,
+                model: Some("gpt-4.1-mini".to_owned()),
+                reasoning_effort: None,
+            },
+            messages: vec![
+                ChatFileMessage {
+                    role: "user".to_owned(),
+                    content: "较早问题 1".to_owned(),
+                    reasoning: String::new(),
+                    thinking_secs: None,
+                    context_label: None,
+                    wire_content: "较早问题 1".to_owned(),
+                    images_json: "[]".to_owned(),
+                    tools_json: "[]".to_owned(),
+                    interrupted: false,
+                    compacted_count: 0,
+                    created_at: None,
+                },
+                ChatFileMessage {
+                    role: "assistant".to_owned(),
+                    content: "较早回答 1".to_owned(),
+                    reasoning: String::new(),
+                    thinking_secs: None,
+                    context_label: None,
+                    wire_content: String::new(),
+                    images_json: "[]".to_owned(),
+                    tools_json: "[]".to_owned(),
+                    interrupted: false,
+                    compacted_count: 0,
+                    created_at: None,
+                },
+                ChatFileMessage {
+                    role: "compact".to_owned(),
+                    content: "## 目标\n排查 401 鉴权\n## 进展\n已定位 Cookie 缺失".to_owned(),
+                    reasoning: String::new(),
+                    thinking_secs: None,
+                    context_label: None,
+                    wire_content: String::new(),
+                    images_json: "[]".to_owned(),
+                    tools_json: "[]".to_owned(),
+                    interrupted: false,
+                    compacted_count: 2,
+                    created_at: Some(1500),
+                },
+                ChatFileMessage {
+                    role: "user".to_owned(),
+                    content: "继续修复插件".to_owned(),
+                    reasoning: String::new(),
+                    thinking_secs: None,
+                    context_label: None,
+                    wire_content: "继续修复插件".to_owned(),
+                    images_json: "[]".to_owned(),
+                    tools_json: "[]".to_owned(),
+                    interrupted: false,
+                    compacted_count: 0,
+                    created_at: None,
+                },
+            ],
+        };
+
+        write_chat_file(&path, &doc).expect("write compact chat");
+        let raw = fs::read_to_string(&path).expect("read raw");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 5, "1 meta + 2 earlier + 1 compact + 1 tail");
+        assert!(lines[3].contains("\"type\":\"compact\""));
+        assert!(lines[3].contains("\"compacted_count\":2"));
+        assert!(lines[1].contains("较早问题 1"), "earlier messages preserved losslessly");
+        assert!(lines[2].contains("较早回答 1"), "earlier messages preserved losslessly");
+
+        let checked = read_chat_file_checked(&path).expect("read checked");
+        assert_eq!(checked.corrupt_lines, 0);
+        assert_eq!(checked.doc.messages.len(), 4);
+        assert_eq!(checked.doc.messages[0].content, "较早问题 1");
+        assert_eq!(checked.doc.messages[1].content, "较早回答 1");
+        assert_eq!(checked.doc.messages[2].role, "compact");
+        assert_eq!(checked.doc.messages[2].compacted_count, 2);
+        assert_eq!(checked.doc.messages[2].created_at, Some(1500));
+        assert!(checked.doc.messages[2].content.contains("排查 401 鉴权"));
+        assert_eq!(checked.doc.messages[3].content, "继续修复插件");
+
+        // Summary counts actual user/assistant messages (3), not compact checkpoints.
+        let summary = read_chat_summary(&path).expect("summary");
+        assert_eq!(summary.message_count, 3);
     }
 }

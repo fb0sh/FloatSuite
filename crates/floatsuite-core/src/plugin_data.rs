@@ -250,6 +250,10 @@ pub struct PersistedAiMessage {
     pub tool_calls: Vec<PersistedAiToolCall>,
     #[serde(default)]
     pub interrupted: bool,
+    #[serde(default)]
+    pub compacted_count: usize,
+    #[serde(default)]
+    pub created_at: Option<i64>,
 }
 
 /// Sort order for `plugin_records` queries.

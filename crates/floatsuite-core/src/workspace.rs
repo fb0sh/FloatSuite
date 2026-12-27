@@ -320,7 +320,7 @@ auto_save = false
 
 [layout]
 columns = 1
-group_order = ["connection", "generation", "advanced"]
+group_order = ["connection", "generation", "agent_context", "advanced"]
 
 [layout.groups.connection]
 title = "服务商与连接"
@@ -338,6 +338,16 @@ items = [
   "@slot:ai.model_info",
   "reasoning_effort",
   "max_tokens",
+]
+
+[layout.groups.agent_context]
+title = "Agent 与上下文"
+description = "控制单次回复的最大工具调用轮数与上下文自动压缩阈值"
+collapsible = true
+collapsed = false
+items = [
+  "max_tool_rounds",
+  "auto_compact_percent",
 ]
 
 [layout.groups.advanced]
@@ -399,6 +409,24 @@ min = 0
 locked = true
 default = 0
 
+[layout.fields.max_tool_rounds]
+label = "最大工具调用轮数"
+description = "单次回复最多连续执行的 Agent 工具轮数（1–200），达到上限后可一键继续执行"
+unit = "轮"
+min = 1
+max = 200
+locked = true
+default = 40
+
+[layout.fields.auto_compact_percent]
+label = "自动压缩上下文阈值"
+description = "上下文占用达到模型上限百分比时自动压缩较早消息（0 表示关闭，最大 95%）"
+unit = "%"
+min = 0
+max = 95
+locked = true
+default = 80
+
 [layout.fields.models_dev_url]
 label = "models.dev 目录地址"
 description = "用于自动匹配上下文/输出上限与推理档位；留空可关闭 models.dev 查询"
@@ -450,6 +478,14 @@ fn default_ai_model() -> String {
 
 fn default_models_dev_url() -> String {
     "https://models.dev/api.json".to_string()
+}
+
+fn default_ai_max_tool_rounds() -> usize {
+    40
+}
+
+fn default_ai_auto_compact_percent() -> u8 {
+    80
 }
 
 /// Substitutes the live export command and Root CA path into raw `stream.proxy` content.
@@ -658,6 +694,13 @@ pub struct AiFileConfig {
     /// set to an empty string to disable.
     #[serde(default = "default_models_dev_url")]
     pub models_dev_url: String,
+    /// Maximum consecutive Agent tool-calling rounds per assistant turn (`1..=200`, default `40`).
+    #[serde(default = "default_ai_max_tool_rounds")]
+    pub max_tool_rounds: usize,
+    /// Automatic context compaction trigger threshold in percent of model context limit
+    /// (`0` = disabled, `1..=95`, default `80`).
+    #[serde(default = "default_ai_auto_compact_percent")]
+    pub auto_compact_percent: u8,
 }
 
 impl Default for AiFileConfig {
@@ -669,6 +712,8 @@ impl Default for AiFileConfig {
             max_tokens: 0,
             reasoning_effort: String::new(),
             models_dev_url: default_models_dev_url(),
+            max_tool_rounds: default_ai_max_tool_rounds(),
+            auto_compact_percent: default_ai_auto_compact_percent(),
         }
     }
 }
@@ -701,6 +746,10 @@ pub struct WorkspaceConfig {
     pub ai_reasoning_effort: String,
     #[serde(default = "default_models_dev_url")]
     pub ai_models_dev_url: String,
+    #[serde(default = "default_ai_max_tool_rounds")]
+    pub ai_max_tool_rounds: usize,
+    #[serde(default = "default_ai_auto_compact_percent")]
+    pub ai_auto_compact_percent: u8,
 }
 
 impl Default for WorkspaceConfig {
@@ -720,6 +769,8 @@ impl Default for WorkspaceConfig {
             ai_max_tokens: 0,
             ai_reasoning_effort: String::new(),
             ai_models_dev_url: default_models_dev_url(),
+            ai_max_tool_rounds: default_ai_max_tool_rounds(),
+            ai_auto_compact_percent: default_ai_auto_compact_percent(),
         }
     }
 }
@@ -756,6 +807,8 @@ impl WorkspaceConfig {
             max_tokens: self.ai_max_tokens,
             reasoning_effort: self.ai_reasoning_effort.clone(),
             models_dev_url: self.ai_models_dev_url.clone(),
+            max_tool_rounds: self.ai_max_tool_rounds.clamp(1, 200),
+            auto_compact_percent: self.ai_auto_compact_percent.min(95),
         }
     }
 
@@ -780,6 +833,8 @@ impl WorkspaceConfig {
             ai_max_tokens: ai.max_tokens,
             ai_reasoning_effort: ai.reasoning_effort,
             ai_models_dev_url: ai.models_dev_url,
+            ai_max_tool_rounds: ai.max_tool_rounds.clamp(1, 200),
+            ai_auto_compact_percent: ai.auto_compact_percent.min(95),
         }
     }
 
@@ -845,6 +900,18 @@ impl WorkspaceConfig {
                 global.ai_models_dev_url.clone()
             } else {
                 workspace.ai_models_dev_url.clone()
+            },
+            ai_max_tool_rounds: if workspace.ai_max_tool_rounds == def.ai_max_tool_rounds {
+                global.ai_max_tool_rounds.clamp(1, 200)
+            } else {
+                workspace.ai_max_tool_rounds.clamp(1, 200)
+            },
+            ai_auto_compact_percent: if workspace.ai_auto_compact_percent
+                == def.ai_auto_compact_percent
+            {
+                global.ai_auto_compact_percent.min(95)
+            } else {
+                workspace.ai_auto_compact_percent.min(95)
             },
         }
     }
@@ -2219,14 +2286,38 @@ where
                     .is_some_and(|g| g.contains_key("runtime_pools"));
             let is_missing_runtime_plugins =
                 is_plugins_file && !raw_tbl.get("runtime").is_some_and(toml::Value::is_table);
+            // Also upgrade earlier built-in ai.toml files that lacked the `agent_context` group
+            // or `max_tool_rounds` / `auto_compact_percent` keys without touching user credentials.
+            let is_ai_file = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == AI_CONFIG_FILENAME);
+            let is_pre_agent_ai_builtin = is_ai_file
+                && raw_tbl
+                    .get("meta")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|m| m.get("title"))
+                    .and_then(toml::Value::as_str)
+                    .is_some_and(|t| matches!(t, "AI 助手" | "AI 助手配置"))
+                && !raw_tbl
+                    .get("layout")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|l| l.get("groups"))
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|g| g.contains_key("agent_context"));
+            let is_missing_ai_agent_keys = is_ai_file
+                && (!raw_tbl.contains_key("max_tool_rounds")
+                    || !raw_tbl.contains_key("auto_compact_percent"));
             let needs_builtin_upgrade = is_pre_groups_builtin
                 || is_pre_burp_proxy_builtin
-                || is_pre_runtime_plugins_builtin;
+                || is_pre_runtime_plugins_builtin
+                || is_pre_agent_ai_builtin;
             if (has_legacy
                 || !has_meta
                 || !has_layout
                 || needs_builtin_upgrade
-                || is_missing_runtime_plugins)
+                || is_missing_runtime_plugins
+                || is_missing_ai_agent_keys)
                 && let Ok(mut default_doc) = toml::from_str::<toml::Table>(default_meta_toml)
             {
                 if (!has_meta || needs_builtin_upgrade)
@@ -2254,6 +2345,18 @@ where
                         }
                         _ => {
                             raw_tbl.insert("runtime".to_owned(), runtime_val.clone());
+                        }
+                    }
+                }
+                if is_ai_file
+                    && let Ok(toml::Value::Table(default_val_tbl)) =
+                        toml::Value::try_from(T::default())
+                {
+                    for key in ["max_tool_rounds", "auto_compact_percent"] {
+                        if let Some(val) = default_val_tbl.get(key) {
+                            raw_tbl
+                                .entry(key.to_owned())
+                                .or_insert_with(|| val.clone());
                         }
                     }
                 }
@@ -3547,6 +3650,8 @@ mod tests {
         assert_eq!(global.config.ai_max_tokens, 0);
         assert!(global.config.ai_reasoning_effort.is_empty());
         assert_eq!(global.config.ai_models_dev_url, "https://models.dev/api.json");
+        assert_eq!(global.config.ai_max_tool_rounds, 40);
+        assert_eq!(global.config.ai_auto_compact_percent, 80);
 
         global.config.ai_base_url = "http://127.0.0.1:9000/v1".to_string();
         global.config.ai_api_key = "sk-test".to_string();
@@ -3554,6 +3659,8 @@ mod tests {
         global.config.ai_max_tokens = 65536;
         global.config.ai_reasoning_effort = "high".to_string();
         global.config.ai_models_dev_url = "http://127.0.0.1:9000/api.json".to_string();
+        global.config.ai_max_tool_rounds = 75;
+        global.config.ai_auto_compact_percent = 65;
         global.save_ai_config().expect("save ai config");
 
         let mut reopened = GlobalConfigDir::open(gdir.path().to_path_buf()).expect("reopen");
@@ -3562,6 +3669,8 @@ mod tests {
         assert_eq!(reopened.config.ai_model, "local-model");
         assert_eq!(reopened.config.ai_max_tokens, 65536);
         assert_eq!(reopened.config.ai_reasoning_effort, "high");
+        assert_eq!(reopened.config.ai_max_tool_rounds, 75);
+        assert_eq!(reopened.config.ai_auto_compact_percent, 65);
         assert_eq!(
             reopened.config.ai_models_dev_url,
             "http://127.0.0.1:9000/api.json"
@@ -3570,6 +3679,80 @@ mod tests {
         assert_eq!(reloaded.ai_model, "local-model");
         assert_eq!(reloaded.ai_max_tokens, 65536);
         assert_eq!(reloaded.ai_reasoning_effort, "high");
+        assert_eq!(reloaded.ai_max_tool_rounds, 75);
+        assert_eq!(reloaded.ai_auto_compact_percent, 65);
+
+        // Legacy ai.toml without max_tool_rounds / auto_compact_percent backfills cleanly
+        // without clobbering user base_url / api_key / model.
+        let legacy_dir = tempfile::tempdir().expect("legacy tempdir");
+        let legacy_cfg_dir = legacy_dir.path().join("config");
+        fs::create_dir_all(&legacy_cfg_dir).expect("mkdir config");
+        let legacy_ai_path = legacy_cfg_dir.join("ai.toml");
+        fs::write(
+            &legacy_ai_path,
+            r#"
+base_url = "https://custom.gateway.example/v1"
+api_key = "sk-keep-me"
+model = "custom-model-v2"
+max_tokens = 4096
+reasoning_effort = "medium"
+
+[meta]
+title = "AI 助手"
+locked = true
+
+[layout]
+columns = 1
+group_order = ["connection", "generation", "advanced"]
+
+[layout.groups.connection]
+title = "服务商与连接"
+items = ["base_url", "api_key"]
+"#,
+        )
+        .expect("write legacy ai.toml");
+
+        let upgraded = GlobalConfigDir::open(legacy_dir.path().to_path_buf()).expect("upgrade");
+        assert_eq!(upgraded.config.ai_base_url, "https://custom.gateway.example/v1");
+        assert_eq!(upgraded.config.ai_api_key, "sk-keep-me");
+        assert_eq!(upgraded.config.ai_model, "custom-model-v2");
+        assert_eq!(upgraded.config.ai_max_tokens, 4096);
+        assert_eq!(upgraded.config.ai_max_tool_rounds, 40);
+        assert_eq!(upgraded.config.ai_auto_compact_percent, 80);
+
+        let disk_raw = fs::read_to_string(&legacy_ai_path).expect("read upgraded ai.toml");
+        let disk_tbl: toml::Table = toml::from_str(&disk_raw).expect("parse upgraded ai.toml");
+        assert_eq!(
+            disk_tbl.get("base_url").and_then(toml::Value::as_str),
+            Some("https://custom.gateway.example/v1")
+        );
+        assert_eq!(
+            disk_tbl.get("api_key").and_then(toml::Value::as_str),
+            Some("sk-keep-me")
+        );
+        assert_eq!(
+            disk_tbl.get("model").and_then(toml::Value::as_str),
+            Some("custom-model-v2")
+        );
+        assert_eq!(
+            disk_tbl.get("max_tool_rounds").and_then(toml::Value::as_integer),
+            Some(40)
+        );
+        assert_eq!(
+            disk_tbl
+                .get("auto_compact_percent")
+                .and_then(toml::Value::as_integer),
+            Some(80)
+        );
+        assert!(
+            disk_tbl
+                .get("layout")
+                .and_then(toml::Value::as_table)
+                .and_then(|l| l.get("groups"))
+                .and_then(toml::Value::as_table)
+                .is_some_and(|g| g.contains_key("agent_context")),
+            "upgraded ai.toml layout must include agent_context group"
+        );
 
         let dir = tempfile::tempdir().expect("tempdir");
         let ws = Workspace::open(dir.path().to_path_buf()).expect("open");
@@ -3807,6 +3990,8 @@ mod tests {
             ai_max_tokens: 8192,
             ai_reasoning_effort: "high".to_owned(),
             ai_models_dev_url: "https://models.dev/api.json".to_owned(),
+            ai_max_tool_rounds: 60,
+            ai_auto_compact_percent: 70,
         };
 
         // 1) Fresh workspace with factory defaults inherits all global fields (except open_tabs).
@@ -3821,6 +4006,8 @@ mod tests {
         assert_eq!(merged_default.ai_model, "deepseek-reasoner");
         assert_eq!(merged_default.ai_max_tokens, 8192);
         assert_eq!(merged_default.ai_reasoning_effort, "high");
+        assert_eq!(merged_default.ai_max_tool_rounds, 60);
+        assert_eq!(merged_default.ai_auto_compact_percent, 70);
         assert!(merged_default.open_tabs.is_empty());
 
         // 2) Workspace overriding only `ai_model`, `listen_addr`, `disabled_plugins`, and disabling

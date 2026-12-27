@@ -41,6 +41,11 @@ pub enum AiSidebarAction {
     SavePluginCode { file_name: String, source: String },
     CopyText(String),
     ToggleReasoning(u64),
+    CompactContext(Option<String>),
+    ToggleCompactSummary(u64),
+    ToggleCompactEarlier,
+    ContinueAfterLimit,
+    DismissCompactNotice,
     OpenSettings(SettingsSection),
     OpenAgentsMd,
     PromoteToMainTab,
@@ -225,12 +230,30 @@ fn show_ai_surface(
     let mut model_popover_rendered = false;
 
     let sending = ai.sending;
+    let compacting = ai.compacting;
+    let compact_earlier_expanded = ai.compact_earlier_expanded;
+    let compact_notice = ai.compact_notice.as_deref();
+    let hit_tool_round_limit = ai.hit_tool_round_limit;
+    let last_rounds_used = ai.last_rounds_used;
+    let truncated_by_length = ai.truncated_by_length;
     let active_session_id = ai.active_session_id;
     let input_ready = !ai.input.trim().is_empty() || !ai.pending_images.is_empty();
     let models_loading = ai.models_loading;
     let model_info_loading = ai.model_info_loading;
     let model_info_not_found = ai.model_info_not_found;
     let messages = &ai.messages;
+    let latest_compact_idx = messages.iter().rposition(|m| m.role == AiRole::Compact);
+    let visible_msg_count = messages
+        .iter()
+        .filter(|m| m.role != AiRole::Compact)
+        .count();
+    let uncompacted_count = {
+        let start = latest_compact_idx.map_or(0, |i| i + 1);
+        messages[start..]
+            .iter()
+            .filter(|m| m.role != AiRole::Compact)
+            .count()
+    };
     let pending_images = &ai.pending_images;
     let queued_prompts = &ai.queued_prompts;
     let sessions = &ai.sessions;
@@ -307,8 +330,8 @@ fn show_ai_surface(
                             ui.text(header_title)
                                 .text_size(if is_main_tab { 13.0 } else { 12.5 })
                                 .truncate();
-                            if is_main_tab && !messages.is_empty() {
-                                ui.text(format_args!("{} 条消息", messages.len()))
+                            if is_main_tab && visible_msg_count > 0 {
+                                ui.text(format_args!("{visible_msg_count} 条消息"))
                                     .text_size(11.0)
                                     .muted();
                             }
@@ -653,8 +676,120 @@ fn show_ai_surface(
                         .gap(if is_main_tab { 20 } else { 16 })
                         .children(|ui| {
                         for (idx, msg) in messages.iter().enumerate() {
+                            if latest_compact_idx.is_some_and(|cidx| idx < cidx)
+                                && !compact_earlier_expanded
+                            {
+                                continue;
+                            }
+                            if latest_compact_idx == Some(idx) && idx > 0 {
+                                let earlier_count = messages[..idx]
+                                    .iter()
+                                    .filter(|m| m.role != AiRole::Compact)
+                                    .count();
+                                if earlier_count > 0 {
+                                    let (chev, label) = if compact_earlier_expanded {
+                                        (
+                                            IconName::ChevronDown,
+                                            format!("收起较早消息（{earlier_count} 条）"),
+                                        )
+                                    } else {
+                                        (
+                                            IconName::ChevronRight,
+                                            format!("已压缩 {earlier_count} 条较早消息 · 展开查看"),
+                                        )
+                                    };
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .gap(8)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.row().w_fill().h(1).bg(t.border);
+                                            if ui
+                                                .button(format_args!("{label}"))
+                                                .icon(chev)
+                                                .small()
+                                                .ghost()
+                                                .aria_label("切换已压缩较早消息")
+                                                .clicked()
+                                            {
+                                                action =
+                                                    Some(AiSidebarAction::ToggleCompactEarlier);
+                                            }
+                                            ui.row().w_fill().h(1).bg(t.border);
+                                        });
+                                }
+                            }
                             let is_last = idx + 1 == msg_count;
                             ui.key(("ai_msg", msg.id), |ui| match msg.role {
+                                AiRole::Compact => {
+                                    let chev = if msg.compact_expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    };
+                                    let toggle_label = if msg.compact_expanded {
+                                        format!(
+                                            "上下文摘要（已压缩 {} 条） · 收起",
+                                            msg.compacted_count
+                                        )
+                                    } else {
+                                        format!(
+                                            "上下文摘要（已压缩 {} 条） · 点击展开",
+                                            msg.compacted_count
+                                        )
+                                    };
+                                    ui.column()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .px(10)
+                                        .py(7)
+                                        .gap(6)
+                                        .rounded(8)
+                                        .border(1, t.border)
+                                        .children(|ui| {
+                                            ui.row()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .gap(6)
+                                                .items_center()
+                                                .children(|ui| {
+                                                    ui.icon(IconName::History)
+                                                        .size(12)
+                                                        .text_color(t.accent);
+                                                    if ui
+                                                        .button(format_args!("{toggle_label}"))
+                                                        .icon(chev)
+                                                        .small()
+                                                        .ghost()
+                                                        .aria_label("切换上下文摘要")
+                                                        .clicked()
+                                                    {
+                                                        action = Some(
+                                                            AiSidebarAction::ToggleCompactSummary(
+                                                                msg.id,
+                                                            ),
+                                                        );
+                                                    }
+                                                });
+                                            if msg.compact_expanded && !msg.content.is_empty() {
+                                                ui.separator();
+                                                let mut md_act: Option<MarkdownAction> = None;
+                                                show_markdown_streaming(
+                                                    ui,
+                                                    msg.id,
+                                                    &msg.content,
+                                                    false,
+                                                    &mut md_act,
+                                                );
+                                                if let Some(MarkdownAction::CopyCode(code)) = md_act
+                                                {
+                                                    action =
+                                                        Some(AiSidebarAction::CopyText(code));
+                                                }
+                                            }
+                                        });
+                                }
                                 AiRole::User => {
                                     let bubble_bg =
                                         t.accent.alpha(if is_dark { 0.22 } else { 0.10 });
@@ -953,6 +1088,125 @@ fn show_ai_surface(
                     });
             }
 
+            // 4.1) Inline tool-round / output-length cutoff notice strip with one-click Continue
+            if !sending && !compacting && (hit_tool_round_limit || truncated_by_length) {
+                let notice_text = if hit_tool_round_limit {
+                    format!(
+                        "已达到最大工具调用轮数上限（{last_rounds_used} 轮），可在 AI 设置中调高 max_tool_rounds"
+                    )
+                } else {
+                    "本次回复因达到输出长度上限（length）而被截断".to_owned()
+                };
+                ui.column()
+                    .w_fill()
+                    .min_w(0)
+                    .px(if is_main_tab { 24 } else { 10 })
+                    .pb(4)
+                    .when(is_main_tab, |c| c.items_center())
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .when(is_main_tab, |r| r.max_w(main_col_max_w))
+                            .px(9)
+                            .py(6)
+                            .gap(6)
+                            .rounded(8)
+                            .bg(t.warning.alpha(if is_dark { 0.16 } else { 0.09 }))
+                            .border(1, t.warning.alpha(if is_dark { 0.30 } else { 0.24 }))
+                            .items_center()
+                            .children(|ui| {
+                                ui.text(format_args!("{notice_text}"))
+                                    .text_size(11.5)
+                                    .w_fill();
+                                if ui
+                                    .button("AI 设置")
+                                    .small()
+                                    .ghost()
+                                    .aria_label("打开 AI 设置调整轮数")
+                                    .clicked()
+                                {
+                                    action =
+                                        Some(AiSidebarAction::OpenSettings(SettingsSection::Ai));
+                                }
+                                if ui
+                                    .button("继续执行")
+                                    .small()
+                                    .primary()
+                                    .aria_label("继续执行")
+                                    .clicked()
+                                {
+                                    action = Some(AiSidebarAction::ContinueAfterLimit);
+                                }
+                            });
+                    });
+            }
+
+            // 4.2) Context compaction spinner / completion status pill (no grey bar)
+            if compacting {
+                ui.column()
+                    .w_fill()
+                    .min_w(0)
+                    .px(if is_main_tab { 24 } else { 12 })
+                    .pb(4)
+                    .when(is_main_tab, |c| c.items_center())
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .when(is_main_tab, |r| r.max_w(main_col_max_w))
+                            .gap(6)
+                            .items_center()
+                            .children(|ui| {
+                                ui.spinner();
+                                ui.text("正在压缩上下文…").text_size(11.5).muted();
+                            });
+                    });
+            } else if let Some(notice) = compact_notice {
+                ui.column()
+                    .w_fill()
+                    .min_w(0)
+                    .px(if is_main_tab { 24 } else { 10 })
+                    .pb(4)
+                    .when(is_main_tab, |c| c.items_center())
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .min_w(0)
+                            .when(is_main_tab, |r| r.max_w(main_col_max_w))
+                            .px(9)
+                            .py(5)
+                            .gap(6)
+                            .rounded(8)
+                            .bg(t.accent.alpha(if is_dark { 0.14 } else { 0.08 }))
+                            .items_center()
+                            .children(|ui| {
+                                ui.icon(IconName::History)
+                                    .size(12)
+                                    .text_color(t.accent);
+                                ui.text(format_args!("{notice}"))
+                                    .text_size(11.5)
+                                    .text_color(t.accent)
+                                    .w_fill()
+                                    .truncate();
+                                with_chrome_icons(ui, |ui| {
+                                    if ui
+                                        .button("关闭压缩提示")
+                                        .icon(IconName::Close)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .aria_label("关闭压缩提示")
+                                        .tooltip("关闭提示")
+                                        .clicked()
+                                    {
+                                        action = Some(AiSidebarAction::DismissCompactNotice);
+                                    }
+                                });
+                            });
+                    });
+            }
+
             // 4.5) Pending Steer / Follow-up Queue strip (auto-sends when current reply finishes)
             if !queued_prompts.is_empty() {
                 ui.column()
@@ -1076,7 +1330,7 @@ fn show_ai_surface(
                         //       (or next queued item if composer is empty);
                         //     * Esc stops current generation.
                         // Never intercept Enter during IME preedit composition.
-                        if was_focused && has_workspace && ui.input().preedit.is_empty() {
+                        if was_focused && has_workspace && !compacting && ui.input().preedit.is_empty() {
                             let is_mod_enter = ui.input().command && !ui.input().shift;
                             let is_plain_enter = !ui.input().shift && !ui.input().command;
                             if sending
@@ -1411,10 +1665,14 @@ fn show_ai_surface(
                                                     ui,
                                                     ctx_usage,
                                                     &ctx_tip,
-                                                    messages.len(),
+                                                    visible_msg_count,
+                                                    uncompacted_count,
+                                                    sending,
+                                                    compacting,
                                                     ratio,
                                                     ring_color,
                                                     confirm_clear,
+                                                    action,
                                                 );
                                             });
                                         });
@@ -1539,9 +1797,9 @@ fn show_ai_surface(
                                     .icon_only()
                                     .small()
                                     .primary()
-                                    .disabled(!input_ready || !has_workspace)
+                                    .disabled(!input_ready || !has_workspace || compacting)
                                     .aria_label("发送 AI 消息")
-                                    .tooltip("发送 (Enter 发送，Shift+Enter 换行)")
+                                    .tooltip("发送 (Enter 发送，Shift+Enter 换行，输入 /compact 压缩上下文)")
                                     .clicked()
                                 {
                                     *action = Some(AiSidebarAction::Send);
@@ -1837,18 +2095,23 @@ fn show_model_picker_popover(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_context_usage_popover(
     ui: &mut Ui<'_>,
     usage: crate::state::AiContextUsage,
     summary_tip: &str,
     msg_count: usize,
+    uncompacted_count: usize,
+    sending: bool,
+    compacting: bool,
     ratio: f32,
     bar_color: Color,
     confirm_clear: &mut bool,
+    action: &mut Option<AiSidebarAction>,
 ) {
     let t = ui.theme();
     let track_bg = t.muted;
-    ui.column().w(232).p(10).gap(8).children(|ui| {
+    ui.column().w(236).p(10).gap(8).children(|ui| {
         ui.row().w_fill().items_center().justify_between().children(|ui| {
             ui.text("上下文占用").text_size(12.0);
             ui.text(if usage.from_api { "接口上报" } else { "实时估算" })
@@ -1898,6 +2161,25 @@ fn show_context_usage_popover(
 
         if msg_count > 0 {
             ui.separator();
+            let compact_label = if compacting {
+                "正在压缩上下文…"
+            } else {
+                "压缩上下文"
+            };
+            if ui
+                .button(compact_label)
+                .icon(IconName::History)
+                .small()
+                .ghost()
+                .w_fill()
+                .disabled(sending || compacting || uncompacted_count < 2)
+                .aria_label("压缩上下文")
+                .tooltip("摘要较早消息并释放上下文窗口（也可直接输入 /compact）")
+                .clicked()
+            {
+                *action = Some(AiSidebarAction::CompactContext(None));
+                ui.close_popover();
+            }
             if ui
                 .button(format_args!("清空上下文 ({msg_count} 条消息)"))
                 .icon(IconName::Trash)

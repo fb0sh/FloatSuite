@@ -3940,6 +3940,9 @@ fn ai_sidebar_auto_scrolls_to_bottom_and_bounds_reasoning_in_compact_scroll_box(
             images: Vec::new(),
             tool_calls: Vec::new(),
             interrupted: false,
+            compacted_count: 0,
+            compact_expanded: false,
+            created_at: None,
         });
         h.app.ai.messages.push(AiChatMessage {
             id: i * 2,
@@ -3955,6 +3958,9 @@ fn ai_sidebar_auto_scrolls_to_bottom_and_bounds_reasoning_in_compact_scroll_box(
             images: Vec::new(),
             tool_calls: Vec::new(),
             interrupted: false,
+            compacted_count: 0,
+            compact_expanded: false,
+            created_at: None,
         });
     }
     h.app.ai.next_msg_id = 13;
@@ -3976,6 +3982,9 @@ fn ai_sidebar_auto_scrolls_to_bottom_and_bounds_reasoning_in_compact_scroll_box(
         images: Vec::new(),
         tool_calls: Vec::new(),
         interrupted: false,
+        compacted_count: 0,
+        compact_expanded: false,
+        created_at: None,
     });
     h.app.ai.sending = true;
     h.app.ai.scroll_to_bottom_requested = true;

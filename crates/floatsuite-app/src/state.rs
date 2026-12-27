@@ -2050,6 +2050,7 @@ pub struct PendingHistoryPluginAction {
 pub enum AiRole {
     User,
     Assistant,
+    Compact,
 }
 
 /// Optional HTTP flow or Repeater snapshot attached to the next AI prompt.
@@ -2146,6 +2147,20 @@ pub struct AiChatMessage {
     pub tool_calls: Vec<AiToolCallStep>,
     /// Whether this assistant reply was manually stopped or interrupted by a steer message.
     pub interrupted: bool,
+    /// Number of earlier user/assistant messages summarized when `role == AiRole::Compact`.
+    pub compacted_count: usize,
+    /// Whether an `AiRole::Compact` summary card is expanded in the conversation UI.
+    pub compact_expanded: bool,
+    /// Optional creation timestamp (UNIX ms) for an `AiRole::Compact` checkpoint.
+    pub created_at: Option<i64>,
+}
+
+/// Pending user turn stashed while automatic pre-send context compaction runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingAiTurnAfterCompact {
+    pub prompt: String,
+    pub attached_context: Option<AiAttachedContext>,
+    pub images: Vec<AiImageAttachment>,
 }
 
 /// A ready-to-save single-file plugin extracted from an AI assistant reply.
@@ -2259,6 +2274,22 @@ pub struct AiState {
     pub write_approval_dialog_open_pending: bool,
     /// Whether the user approved global plugin writes for the rest of the current chat session.
     pub global_write_approved_for_session: bool,
+    /// Whether an async context compaction call (`/compact`, button, or auto-compact) is running.
+    pub compacting: bool,
+    /// Correlation ID for the active async context compaction request.
+    pub compact_request_id: u64,
+    /// Whether messages strictly before the latest compact checkpoint are expanded in the UI.
+    pub compact_earlier_expanded: bool,
+    /// Subtle status pill shown after context compaction (e.g. freed tokens summary).
+    pub compact_notice: Option<String>,
+    /// True when the latest assistant turn stopped because it exhausted `max_tool_rounds`.
+    pub hit_tool_round_limit: bool,
+    /// Number of tool rounds executed in the latest turn that hit the limit.
+    pub last_rounds_used: usize,
+    /// True when the latest assistant turn ended with `finish_reason == "length"`.
+    pub truncated_by_length: bool,
+    /// Pending user turn waiting for auto-compaction to finish before dispatching.
+    pub pending_after_compact: Option<PendingAiTurnAfterCompact>,
     token_cache: RefCell<AiTokenCache>,
 }
 
@@ -2298,6 +2329,18 @@ pub fn estimate_tokens(text: &str) -> u64 {
     }
     let est = ascii.div_ceil(4) + (non_ascii * 2).div_ceil(3);
     est.max(1)
+}
+
+fn format_compact_tokens_short(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 10_000 {
+        format!("{}K", tokens / 1_000)
+    } else if tokens >= 1_000 {
+        format!("{:.1}K", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
 }
 
 /// Built-in default AI assistant rules (seeded to `~/.floatsuite/AGENTS.md` on first launch;
@@ -2890,6 +2933,18 @@ impl FloatSuiteApp {
             }
             if let Some(v) = tbl.get("reasoning_effort").and_then(toml::Value::as_str) {
                 dir.config.ai_reasoning_effort = v.to_owned();
+            }
+            if let Some(v) = tbl.get("max_tool_rounds").and_then(toml::Value::as_integer)
+                && v >= 1
+            {
+                dir.config.ai_max_tool_rounds = (v as usize).clamp(1, 200);
+            }
+            if let Some(v) = tbl
+                .get("auto_compact_percent")
+                .and_then(toml::Value::as_integer)
+                && v >= 0
+            {
+                dir.config.ai_auto_compact_percent = (v as u64).min(95) as u8;
             }
         }
     }
@@ -4532,6 +4587,13 @@ impl FloatSuiteApp {
         self.ai.thinking_started_at = None;
         self.ai.last_usage_tokens = None;
         self.ai.last_usage_msg_count = 0;
+        self.ai.compacting = false;
+        self.ai.compact_earlier_expanded = false;
+        self.ai.compact_notice = None;
+        self.ai.hit_tool_round_limit = false;
+        self.ai.last_rounds_used = 0;
+        self.ai.truncated_by_length = false;
+        self.ai.pending_after_compact = None;
         self.next_ai_request_id();
         self.backend
             .load_ai_session_messages(self.ai.session_gen, sid, path);
@@ -5631,16 +5693,23 @@ impl FloatSuiteApp {
         Ok(())
     }
 
-    /// Fetches the selectable model ids from `GET {base_url}/models`.
-    pub fn refresh_ai_models(&mut self) {
+    fn build_ai_chat_config(&self) -> AiChatConfig {
         let eff = self.effective_config();
-        let cfg = AiChatConfig {
+        AiChatConfig {
             base_url: eff.ai_base_url,
             api_key: eff.ai_api_key,
             model: eff.ai_model,
             max_tokens: eff.ai_max_tokens,
             reasoning_effort: eff.ai_reasoning_effort,
-        };
+            max_tool_rounds: eff.ai_max_tool_rounds.clamp(1, 200),
+            auto_compact_percent: eff.ai_auto_compact_percent.min(95),
+            context_limit_tokens: self.ai.model_info.as_ref().and_then(|i| i.limit_context),
+        }
+    }
+
+    /// Fetches the selectable model ids from `GET {base_url}/models`.
+    pub fn refresh_ai_models(&mut self) {
+        let cfg = self.build_ai_chat_config();
         let key = format!("{}|{}", cfg.base_url.trim(), cfg.api_key.trim());
         self.ai.models_key = Some(key);
         self.ai.models_loading = true;
@@ -5843,14 +5912,9 @@ impl FloatSuiteApp {
     /// Tests connectivity using the current Settings form draft (`base_url` + `api_key`) without
     /// mutating `ai.toml` until the test succeeds.
     pub fn test_ai_connection_from_draft(&mut self) {
-        let eff = self.effective_config();
-        let cfg = AiChatConfig {
-            base_url: self.ai.settings_draft.base_url.trim().to_owned(),
-            api_key: self.ai.settings_draft.api_key.trim().to_owned(),
-            model: eff.ai_model,
-            max_tokens: eff.ai_max_tokens,
-            reasoning_effort: eff.ai_reasoning_effort,
-        };
+        let mut cfg = self.build_ai_chat_config();
+        cfg.base_url = self.ai.settings_draft.base_url.trim().to_owned();
+        cfg.api_key = self.ai.settings_draft.api_key.trim().to_owned();
         self.ai.settings_draft.test_request_id =
             self.ai.settings_draft.test_request_id.saturating_add(1);
         self.ai.settings_draft.test_status = AiConnectionTestStatus::Testing;
@@ -5891,9 +5955,30 @@ impl FloatSuiteApp {
         })
     }
 
+    /// Returns the index of the latest `AiRole::Compact` checkpoint in `self.ai.messages`, if any.
+    pub fn latest_compact_index(&self) -> Option<usize> {
+        self.ai
+            .messages
+            .iter()
+            .rposition(|m| m.role == AiRole::Compact)
+    }
+
+    /// Returns the number of uncompacted user/assistant messages strictly after the latest
+    /// compact checkpoint (or all user/assistant messages when no checkpoint exists).
+    pub fn ai_uncompacted_message_count(&self) -> usize {
+        let start = self.latest_compact_index().map_or(0, |idx| idx + 1);
+        self.ai.messages[start..]
+            .iter()
+            .filter(|m| m.role != AiRole::Compact)
+            .count()
+    }
+
     /// Computes current context token usage in O(1) cached time (using API-reported
     /// `usage.total_tokens` when available for the latest turn, plus cached live estimates for
     /// draft input and attached context).
+    ///
+    /// When a compact checkpoint exists, only the latest compact summary and messages AFTER it
+    /// contribute to `history_tokens` so token counts and the context ring drop immediately.
     pub fn ai_context_usage(&self) -> AiContextUsage {
         static AI_SYSTEM_PROMPT_TOKENS: OnceLock<u64> = OnceLock::new();
         let system_tokens = if self.ai.cached_system_tokens > 0 {
@@ -5903,9 +5988,26 @@ impl FloatSuiteApp {
         };
         let mut cache = self.ai.token_cache.borrow_mut();
 
-        let start = self.ai.messages.len().saturating_sub(24);
+        let active_indices: Vec<usize> = match self.latest_compact_index() {
+            Some(cidx) => {
+                let tail_start = (cidx + 1).max(self.ai.messages.len().saturating_sub(24));
+                let mut indices = Vec::with_capacity(1 + self.ai.messages.len() - tail_start);
+                indices.push(cidx);
+                for idx in tail_start..self.ai.messages.len() {
+                    if self.ai.messages[idx].role != AiRole::Compact {
+                        indices.push(idx);
+                    }
+                }
+                indices
+            }
+            None => {
+                let start = self.ai.messages.len().saturating_sub(24);
+                (start..self.ai.messages.len()).collect()
+            }
+        };
         let mut history_tokens = 0u64;
-        for msg in &self.ai.messages[start..] {
+        for idx in active_indices {
+            let msg = &self.ai.messages[idx];
             let body = if msg.role == AiRole::User && !msg.wire_content.is_empty() {
                 msg.wire_content.as_str()
             } else {
@@ -6246,14 +6348,32 @@ impl FloatSuiteApp {
 
     /// Sends the current AI sidebar input (with optional attached HTTP context and images).
     ///
-    /// While a reply is actively streaming, this queues the follow-up prompt so the current turn
-    /// finishes cleanly before automatically sending the queued prompt.
+    /// Supports the `/compact [focus hint]` slash command when idle. While a reply is actively
+    /// streaming, this queues the follow-up prompt so the current turn finishes cleanly before
+    /// automatically sending the queued prompt.
     pub fn send_ai_message(&mut self) {
+        if self.ai.compacting {
+            self.set_status_message("正在压缩上下文，请稍候…");
+            return;
+        }
         if self.ai.sending {
             self.queue_ai_message();
             return;
         }
         let prompt = self.ai.input.trim().to_owned();
+        if self.ai.pending_images.is_empty()
+            && self.ai.attached_context.is_none()
+            && (prompt == "/compact" || prompt.starts_with("/compact "))
+        {
+            let focus_hint = prompt
+                .strip_prefix("/compact")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            self.ai.input.clear();
+            self.compact_ai_context(focus_hint);
+            return;
+        }
         let images = std::mem::take(&mut self.ai.pending_images);
         if prompt.is_empty() && images.is_empty() {
             return;
@@ -6530,6 +6650,13 @@ impl FloatSuiteApp {
         self.ai.thinking_started_at = None;
         self.ai.last_usage_tokens = None;
         self.ai.last_usage_msg_count = 0;
+        self.ai.compacting = false;
+        self.ai.compact_earlier_expanded = false;
+        self.ai.compact_notice = None;
+        self.ai.hit_tool_round_limit = false;
+        self.ai.last_rounds_used = 0;
+        self.ai.truncated_by_length = false;
+        self.ai.pending_after_compact = None;
         self.ai.focus_input_requested = true;
         self.next_ai_request_id();
         // If the active main tab is an AiChat tab, reset it to a fresh unsaved slot.
@@ -6612,6 +6739,7 @@ impl FloatSuiteApp {
             .iter()
             .filter(|m| {
                 m.role == AiRole::User
+                    || m.role == AiRole::Compact
                     || !m.content.trim().is_empty()
                     || !m.reasoning.trim().is_empty()
                     || !m.tool_calls.is_empty()
@@ -6620,6 +6748,7 @@ impl FloatSuiteApp {
                 role: match m.role {
                     AiRole::User => "user".to_owned(),
                     AiRole::Assistant => "assistant".to_owned(),
+                    AiRole::Compact => "compact".to_owned(),
                 },
                 content: m.content.clone(),
                 reasoning: m.reasoning.clone(),
@@ -6652,6 +6781,8 @@ impl FloatSuiteApp {
                     })
                     .collect(),
                 interrupted: m.interrupted,
+                compacted_count: m.compacted_count,
+                created_at: m.created_at,
             })
             .collect();
         if persisted.is_empty() {
@@ -6710,6 +6841,8 @@ impl FloatSuiteApp {
             next_id = next_id.saturating_add(1);
             let role = if row.role.eq_ignore_ascii_case("user") {
                 AiRole::User
+            } else if row.role.eq_ignore_ascii_case("compact") {
+                AiRole::Compact
             } else {
                 AiRole::Assistant
             };
@@ -6776,15 +6909,58 @@ impl FloatSuiteApp {
                 images,
                 tool_calls,
                 interrupted: row.interrupted,
+                compacted_count: row.compacted_count,
+                compact_expanded: false,
+                created_at: row.created_at,
             });
         }
         self.ai.next_msg_id = next_id;
         self.ai.next_attachment_id = next_att;
+        self.ai.compact_earlier_expanded = false;
         self.ai.scroll_to_bottom_requested = true;
     }
 
     /// Sends an explicit prompt with optional attached HTTP context and image attachments.
+    ///
+    /// If `auto_compact_percent > 0` and the projected context usage reaches the configured
+    /// threshold with at least 6 uncompacted messages, automatically compacts earlier turns
+    /// first and then seamlessly dispatches the pending user turn.
     pub fn send_ai_prompt_with_images(
+        &mut self,
+        prompt: String,
+        attached: Option<AiAttachedContext>,
+        images: Vec<AiImageAttachment>,
+    ) {
+        if self.ai.sending || self.ai.compacting {
+            return;
+        }
+        let eff = self.effective_config();
+        let auto_pct = eff.ai_auto_compact_percent.min(95);
+        if auto_pct > 0 && self.ai_uncompacted_message_count() >= 6 {
+            let usage = self.ai_context_usage();
+            let limit = usage.limit_tokens.unwrap_or(128_000).max(1);
+            let threshold = limit.saturating_mul(u64::from(auto_pct)) / 100;
+            let extra_tokens = estimate_tokens(&prompt)
+                + attached
+                    .as_ref()
+                    .map_or(0, |c| estimate_tokens(&c.payload))
+                + (images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE;
+            let projected = usage.total_tokens.saturating_add(extra_tokens);
+            if projected >= threshold {
+                self.ai.input.clear();
+                self.ai.pending_after_compact = Some(PendingAiTurnAfterCompact {
+                    prompt,
+                    attached_context: attached,
+                    images,
+                });
+                self.start_ai_compaction(None, true);
+                return;
+            }
+        }
+        self.send_ai_prompt_with_images_inner(prompt, attached, images);
+    }
+
+    fn send_ai_prompt_with_images_inner(
         &mut self,
         prompt: String,
         attached: Option<AiAttachedContext>,
@@ -6793,14 +6969,7 @@ impl FloatSuiteApp {
         if self.ai.sending {
             return;
         }
-        let eff = self.effective_config();
-        let cfg = AiChatConfig {
-            base_url: eff.ai_base_url,
-            api_key: eff.ai_api_key,
-            model: eff.ai_model,
-            max_tokens: eff.ai_max_tokens,
-            reasoning_effort: eff.ai_reasoning_effort,
-        };
+        let cfg = self.build_ai_chat_config();
         let (context_label, wire_content) = match attached {
             Some(ctx) => {
                 let wire = if prompt.is_empty() {
@@ -6826,15 +6995,238 @@ impl FloatSuiteApp {
             images,
             tool_calls: Vec::new(),
             interrupted: false,
+            compacted_count: 0,
+            compact_expanded: false,
+            created_at: None,
         });
         self.ai.input.clear();
+        self.ai.hit_tool_round_limit = false;
+        self.ai.last_rounds_used = 0;
+        self.ai.truncated_by_length = false;
         self.persist_current_ai_session();
         self.dispatch_ai_stream(cfg);
     }
 
+    /// Sends a concise follow-up turn to continue work after hitting `max_tool_rounds` or
+    /// `finish_reason == "length"`.
+    pub fn continue_ai_after_limit(&mut self) {
+        if self.ai.sending || self.ai.compacting {
+            return;
+        }
+        self.ai.hit_tool_round_limit = false;
+        self.ai.last_rounds_used = 0;
+        self.ai.truncated_by_length = false;
+        self.send_ai_prompt(
+            "请继续执行未完成的步骤，直到任务完成并给出简洁总结。".to_owned(),
+            None,
+        );
+    }
+
+    /// Manually triggers AI context compaction (`/compact` command or context popover button).
+    pub fn compact_ai_context(&mut self, focus_hint: Option<String>) {
+        if self.ai.sending || self.ai.compacting {
+            return;
+        }
+        if self.workspace.is_none() {
+            self.ai.last_error = Some("请先打开一个工作区，再压缩对话上下文".to_owned());
+            return;
+        }
+        if self.ai_uncompacted_message_count() < 2 {
+            self.set_status_message("当前未压缩消息不足 2 条，无需压缩上下文");
+            return;
+        }
+        self.start_ai_compaction(focus_hint, false);
+    }
+
+    /// Toggles expand/collapse of a specific `AiRole::Compact` summary card.
+    pub fn toggle_ai_compact_summary(&mut self, msg_id: u64) {
+        if let Some(msg) = self
+            .ai
+            .messages
+            .iter_mut()
+            .find(|m| m.id == msg_id && m.role == AiRole::Compact)
+        {
+            msg.compact_expanded = !msg.compact_expanded;
+        }
+    }
+
+    /// Toggles visibility of messages strictly before the latest compact checkpoint.
+    pub fn toggle_ai_compact_earlier(&mut self) {
+        self.ai.compact_earlier_expanded = !self.ai.compact_earlier_expanded;
+    }
+
+    fn start_ai_compaction(&mut self, focus_hint: Option<String>, auto: bool) {
+        let uncompacted = self.ai_uncompacted_message_count();
+        if uncompacted < 2 {
+            if let Some(pending) = self.ai.pending_after_compact.take() {
+                self.send_ai_prompt_with_images_inner(
+                    pending.prompt,
+                    pending.attached_context,
+                    pending.images,
+                );
+            }
+            return;
+        }
+
+        // Keep 2–4 recent tail messages when >= 6 uncompacted messages exist; when manually
+        // compacting a shorter conversation (2..6 messages), compact all of them cleanly.
+        let mut keep_tail = if uncompacted >= 8 {
+            4
+        } else if uncompacted >= 6 || auto {
+            2
+        } else {
+            0
+        };
+        if keep_tail > 0 {
+            let cut = self.ai.messages.len().saturating_sub(keep_tail);
+            // Prefer starting the kept tail on a User message when adjacent.
+            if cut > 0
+                && self.ai.messages.get(cut).is_some_and(|m| m.role == AiRole::Assistant)
+                && self.ai.messages.get(cut - 1).is_some_and(|m| m.role == AiRole::User)
+                && keep_tail + 1 < uncompacted
+            {
+                keep_tail += 1;
+            }
+        }
+        let cut_idx = self.ai.messages.len().saturating_sub(keep_tail);
+        let slice_start = self.latest_compact_index().unwrap_or(0);
+        if cut_idx <= slice_start {
+            if let Some(pending) = self.ai.pending_after_compact.take() {
+                self.send_ai_prompt_with_images_inner(
+                    pending.prompt,
+                    pending.attached_context,
+                    pending.images,
+                );
+            }
+            return;
+        }
+
+        let to_summarize = &self.ai.messages[slice_start..cut_idx];
+        let compacted_total_count = self.ai.messages[..cut_idx]
+            .iter()
+            .filter(|m| m.role != AiRole::Compact)
+            .count();
+
+        let mut transcript = String::new();
+        let mut tokens_before = 0u64;
+        for msg in to_summarize {
+            let body = if msg.role == AiRole::User && !msg.wire_content.is_empty() {
+                msg.wire_content.as_str()
+            } else {
+                msg.content.as_str()
+            };
+            tokens_before += estimate_tokens(body) + (msg.images.len() as u64) * ESTIMATED_TOKENS_PER_IMAGE + 4;
+            let role_tag = match msg.role {
+                AiRole::User => "用户",
+                AiRole::Assistant => "助手",
+                AiRole::Compact => "先前上下文摘要",
+            };
+            transcript.push_str(&format!("### {role_tag}\n"));
+            if !msg.tool_calls.is_empty() {
+                let tools: Vec<String> = msg
+                    .tool_calls
+                    .iter()
+                    .map(|tc| {
+                        let status = if tc.ok { "ok" } else { "err" };
+                        format!("{} ({status})", tc.summary)
+                    })
+                    .collect();
+                transcript.push_str(&format!("工具调用: {}\n", tools.join("; ")));
+            }
+            let snippet: String = body.chars().take(4_000).collect();
+            transcript.push_str(&snippet);
+            if body.chars().count() > 4_000 {
+                transcript.push_str("\n...(已截断)");
+            }
+            transcript.push_str("\n\n");
+        }
+
+        let fallback_summary = Self::build_local_compact_summary(to_summarize, compacted_total_count);
+        let mut user_prompt = String::from(
+            "请将以下较早的对话内容压缩为一份精炼、结构化的中文上下文摘要，供后续对话无损续接：\n\
+             必须保留：\n\
+             1. 用户核心目标与约束\n\
+             2. 已修改或创建的文件/插件路径与关键改动\n\
+             3. 已做出的技术决策与发现的根因/报错\n\
+             4. 尚未完成的下一步事项\n\
+             请直接输出 Markdown 摘要正文，不要寒暄。",
+        );
+        if let Some(hint) = focus_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            user_prompt.push_str(&format!("\n\n额外重点关注：{hint}"));
+        }
+        user_prompt.push_str("\n\n---\n\n");
+        user_prompt.push_str(&transcript);
+
+        let summarize_messages = vec![
+            AiWireMessage {
+                role: "system".to_owned(),
+                text: "你是 FloatSuite 的上下文压缩专家。输出紧凑、准确、可直接用于续接工程与抓包调试任务的结构化中文摘要。".to_owned(),
+                images: Vec::new(),
+            },
+            AiWireMessage {
+                role: "user".to_owned(),
+                text: user_prompt,
+                images: Vec::new(),
+            },
+        ];
+
+        self.ai.compact_request_id = self.ai.compact_request_id.saturating_add(1);
+        let req_id = self.ai.compact_request_id;
+        let session_gen = self.ai.session_gen;
+        let cfg = self.build_ai_chat_config();
+        self.ai.compacting = true;
+        self.ai.last_error = None;
+        self.backend.compact_ai_context(
+            req_id,
+            session_gen,
+            cfg,
+            summarize_messages,
+            fallback_summary,
+            auto,
+            compacted_total_count,
+            keep_tail,
+            tokens_before,
+        );
+    }
+
+    fn build_local_compact_summary(slice: &[AiChatMessage], compacted_count: usize) -> String {
+        let mut lines = vec![
+            format!("### 上下文摘要（本地整理 · 覆盖 {compacted_count} 条消息）"),
+        ];
+        for msg in slice {
+            let tag = match msg.role {
+                AiRole::User => "用户",
+                AiRole::Assistant => "助手",
+                AiRole::Compact => "先前摘要",
+            };
+            let first = msg
+                .content
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            if !first.is_empty() {
+                let snippet: String = first.chars().take(140).collect();
+                lines.push(format!("- **{tag}**: {snippet}"));
+            }
+            for tc in msg.tool_calls.iter().take(4) {
+                lines.push(format!(
+                    "  - 工具 `{}`: {} ({})",
+                    tc.name,
+                    tc.summary,
+                    if tc.ok { "成功" } else { "失败" }
+                ));
+            }
+            if lines.len() >= 18 {
+                break;
+            }
+        }
+        lines.join("\n")
+    }
+
     /// Regenerates the last assistant turn using the preceding conversation history.
     pub fn regenerate_last_ai_message(&mut self) {
-        if self.ai.sending {
+        if self.ai.sending || self.ai.compacting {
             return;
         }
         if matches!(self.ai.messages.last(), Some(m) if m.role == AiRole::Assistant) {
@@ -6843,18 +7235,19 @@ impl FloatSuiteApp {
         if !matches!(self.ai.messages.last(), Some(m) if m.role == AiRole::User) {
             return;
         }
-        let eff = self.effective_config();
-        let cfg = AiChatConfig {
-            base_url: eff.ai_base_url,
-            api_key: eff.ai_api_key,
-            model: eff.ai_model,
-            max_tokens: eff.ai_max_tokens,
-            reasoning_effort: eff.ai_reasoning_effort,
-        };
+        let cfg = self.build_ai_chat_config();
+        self.ai.hit_tool_round_limit = false;
+        self.ai.last_rounds_used = 0;
+        self.ai.truncated_by_length = false;
         self.dispatch_ai_stream(cfg);
     }
 
-    fn dispatch_ai_stream(&mut self, cfg: AiChatConfig) {
+    /// Builds the OpenAI-compatible wire message list for the current conversation.
+    ///
+    /// When a compact checkpoint exists, includes ONLY the latest compact summary (as a
+    /// structured context handoff message) plus messages AFTER it — never resending messages
+    /// prior to the checkpoint.
+    pub fn build_ai_wire_messages(&mut self) -> Vec<AiWireMessage> {
         let system_prompt = self.active_ai_system_prompt();
         let mut api_messages: Vec<AiWireMessage> = Vec::new();
         api_messages.push(AiWireMessage {
@@ -6862,11 +7255,32 @@ impl FloatSuiteApp {
             text: system_prompt,
             images: Vec::new(),
         });
-        let start = self.ai.messages.len().saturating_sub(24);
-        for msg in &self.ai.messages[start..] {
+
+        let tail_slice: &[AiChatMessage] = match self.latest_compact_index() {
+            Some(cidx) => {
+                let compact_msg = &self.ai.messages[cidx];
+                api_messages.push(AiWireMessage {
+                    role: "system".to_owned(),
+                    text: format!(
+                        "[较早对话上下文压缩摘要（已压缩 {} 条消息，请基于此上下文继续）]\n\n{}",
+                        compact_msg.compacted_count, compact_msg.content
+                    ),
+                    images: Vec::new(),
+                });
+                let tail_start = (cidx + 1).max(self.ai.messages.len().saturating_sub(24));
+                &self.ai.messages[tail_start..]
+            }
+            None => {
+                let start = self.ai.messages.len().saturating_sub(24);
+                &self.ai.messages[start..]
+            }
+        };
+
+        for msg in tail_slice {
             let role = match msg.role {
                 AiRole::User => "user",
                 AiRole::Assistant => "assistant",
+                AiRole::Compact => continue,
             };
             let text = if msg.role == AiRole::User && !msg.wire_content.is_empty() {
                 msg.wire_content.clone()
@@ -6886,6 +7300,11 @@ impl FloatSuiteApp {
                 images,
             });
         }
+        api_messages
+    }
+
+    fn dispatch_ai_stream(&mut self, cfg: AiChatConfig) {
+        let api_messages = self.build_ai_wire_messages();
         self.ai.next_msg_id = self.ai.next_msg_id.saturating_add(1);
         let assistant_id = self.ai.next_msg_id;
         self.ai.messages.push(AiChatMessage {
@@ -6900,6 +7319,9 @@ impl FloatSuiteApp {
             images: Vec::new(),
             tool_calls: Vec::new(),
             interrupted: false,
+            compacted_count: 0,
+            compact_expanded: false,
+            created_at: None,
         });
         self.ai.last_error = None;
         self.ai.plugin_draft = None;
@@ -12033,9 +12455,23 @@ impl FloatSuiteApp {
                         self.ai.last_usage_msg_count = self.ai.messages.len();
                     }
                 }
+                BackendEvent::AiChatInLoopCompacted {
+                    request_id,
+                    freed_tokens,
+                } => {
+                    if request_id == self.ai.request_id {
+                        let freed_label = format_compact_tokens_short(freed_tokens);
+                        let notice = format!("上下文已自动压缩（释放 ~{freed_label} tokens）");
+                        self.ai.compact_notice = Some(notice.clone());
+                        self.set_status_message(notice);
+                    }
+                }
                 BackendEvent::AiChatFinished {
                     request_id,
                     cancelled,
+                    hit_tool_round_limit,
+                    truncated_by_length,
+                    rounds_used,
                     result,
                 } => {
                     if request_id == self.ai.request_id {
@@ -12071,8 +12507,18 @@ impl FloatSuiteApp {
                                         finished_cleanly = !cancelled;
                                     }
                                 }
+                                self.ai.hit_tool_round_limit = !cancelled && hit_tool_round_limit;
+                                self.ai.last_rounds_used = if self.ai.hit_tool_round_limit {
+                                    rounds_used
+                                } else {
+                                    0
+                                };
+                                self.ai.truncated_by_length = !cancelled && truncated_by_length;
                                 self.persist_current_ai_session();
-                                if finished_cleanly && !self.ai.queued_prompts.is_empty() {
+                                if finished_cleanly
+                                    && !self.ai.hit_tool_round_limit
+                                    && !self.ai.queued_prompts.is_empty()
+                                {
                                     let next = self.ai.queued_prompts.remove(0);
                                     self.send_ai_prompt_with_images(
                                         next.prompt,
@@ -12090,9 +12536,78 @@ impl FloatSuiteApp {
                                 {
                                     self.ai.messages.pop();
                                 }
+                                self.ai.hit_tool_round_limit = false;
+                                self.ai.last_rounds_used = 0;
+                                self.ai.truncated_by_length = false;
                                 self.ai.last_error = Some(err);
                                 self.persist_current_ai_session();
                             }
+                        }
+                    }
+                }
+                BackendEvent::AiContextCompacted {
+                    request_id,
+                    session_gen,
+                    auto,
+                    compacted_count,
+                    keep_tail,
+                    tokens_before,
+                    result,
+                } => {
+                    if request_id == self.ai.compact_request_id
+                        && session_gen == self.ai.session_gen
+                    {
+                        self.ai.compacting = false;
+                        match result {
+                            Ok(summary) => {
+                                let insert_pos = self.ai.messages.len().saturating_sub(keep_tail);
+                                self.ai.next_msg_id = self.ai.next_msg_id.saturating_add(1);
+                                let compact_id = self.ai.next_msg_id;
+                                let summary_tokens = estimate_tokens(&summary);
+                                let freed = tokens_before.saturating_sub(summary_tokens);
+                                self.ai.messages.insert(
+                                    insert_pos,
+                                    AiChatMessage {
+                                        id: compact_id,
+                                        role: AiRole::Compact,
+                                        content: summary,
+                                        reasoning: String::new(),
+                                        thinking_secs: None,
+                                        reasoning_expanded: false,
+                                        context_label: None,
+                                        wire_content: String::new(),
+                                        images: Vec::new(),
+                                        tool_calls: Vec::new(),
+                                        interrupted: false,
+                                        compacted_count,
+                                        compact_expanded: false,
+                                        created_at: Some(floatsuite_core::chat_store::now_unix_secs()),
+                                    },
+                                );
+                                self.ai.compact_earlier_expanded = false;
+                                self.ai.last_usage_tokens = None;
+                                self.ai.last_usage_msg_count = 0;
+                                let freed_label = format_compact_tokens_short(freed);
+                                let notice = if auto {
+                                    format!("上下文已自动压缩（释放 ~{freed_label} tokens）")
+                                } else {
+                                    format!("上下文已压缩（释放 ~{freed_label} tokens）")
+                                };
+                                self.ai.compact_notice = Some(notice.clone());
+                                self.set_status_message(notice);
+                                self.ai.scroll_to_bottom_requested = true;
+                                self.persist_current_ai_session();
+                            }
+                            Err(err) => {
+                                self.ai.last_error = Some(err);
+                            }
+                        }
+                        if let Some(pending) = self.ai.pending_after_compact.take() {
+                            self.send_ai_prompt_with_images_inner(
+                                pending.prompt,
+                                pending.attached_context,
+                                pending.images,
+                            );
                         }
                     }
                 }
@@ -14426,6 +14941,8 @@ mod tests {
                     images: Vec::new(),
                     tool_calls: Vec::new(),
                     interrupted: false,
+                    compacted_count: 0,
+                    created_at: None,
                 }],
                 corrupt_lines: 0,
             });
@@ -14510,6 +15027,96 @@ mod tests {
         assert_eq!(
             fs::read_to_string(cfg_subdir.join("proxy.toml")).unwrap(),
             broken_proxy
+        );
+    }
+
+    #[test]
+    fn ai_compact_checkpoint_reduces_context_usage_and_slices_wire_messages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+
+        let long_body = "排查 HTTP 401 鉴权失败的详细报文分析与插件调试记录。".repeat(80);
+        for i in 1..=6u64 {
+            let role = if i % 2 == 1 {
+                AiRole::User
+            } else {
+                AiRole::Assistant
+            };
+            app.ai.messages.push(AiChatMessage {
+                id: i,
+                role,
+                content: format!("第 {i} 条长消息：{long_body}"),
+                reasoning: String::new(),
+                thinking_secs: None,
+                reasoning_expanded: false,
+                context_label: None,
+                wire_content: if role == AiRole::User {
+                    format!("第 {i} 条长消息：{long_body}")
+                } else {
+                    String::new()
+                },
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                interrupted: false,
+                compacted_count: 0,
+                compact_expanded: false,
+                created_at: None,
+            });
+        }
+        app.ai.next_msg_id = 6;
+
+        let before_usage = app.ai_context_usage();
+        let before_wire = app.build_ai_wire_messages();
+        assert_eq!(before_wire.len(), 7, "1 system + 6 messages");
+        assert!(before_usage.history_tokens > 3_000);
+
+        // Insert a compact checkpoint before the last 2 messages (keeping all 6 originals intact).
+        app.ai.messages.insert(
+            4,
+            AiChatMessage {
+                id: 7,
+                role: AiRole::Compact,
+                content: "摘要：已完成前 4 条 401 排查，准备修复插件。".to_owned(),
+                reasoning: String::new(),
+                thinking_secs: None,
+                reasoning_expanded: false,
+                context_label: None,
+                wire_content: String::new(),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                interrupted: false,
+                compacted_count: 4,
+                compact_expanded: false,
+                created_at: Some(123456),
+            },
+        );
+        app.ai.last_usage_tokens = None;
+
+        let after_usage = app.ai_context_usage();
+        assert!(
+            after_usage.history_tokens < before_usage.history_tokens / 2,
+            "history_tokens must drop sharply after compact checkpoint: before={}, after={}",
+            before_usage.history_tokens,
+            after_usage.history_tokens
+        );
+        assert_eq!(app.latest_compact_index(), Some(4));
+        assert_eq!(app.ai_uncompacted_message_count(), 2);
+
+        let after_wire = app.build_ai_wire_messages();
+        assert_eq!(
+            after_wire.len(),
+            4,
+            "1 system + 1 compact handoff + 2 tail messages"
+        );
+        assert_eq!(after_wire[0].role, "system");
+        assert_eq!(after_wire[1].role, "system");
+        assert!(after_wire[1].text.contains("已压缩 4 条消息"));
+        assert!(after_wire[1].text.contains("已完成前 4 条 401 排查"));
+        assert!(after_wire[2].text.contains("第 5 条长消息"));
+        assert!(after_wire[3].text.contains("第 6 条长消息"));
+        assert!(
+            !after_wire.iter().any(|m| m.text.contains("第 1 条长消息")),
+            "messages before compact checkpoint must not be sent on the wire"
         );
     }
 }

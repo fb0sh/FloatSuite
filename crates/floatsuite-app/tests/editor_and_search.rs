@@ -806,6 +806,8 @@ fn unified_multi_source_search_hits_files_history_proxy_sqlite_plugins_and_quick
                 images_json: "[]".to_owned(),
                 tools_json: "[]".to_owned(),
                 interrupted: false,
+                compacted_count: 0,
+                created_at: None,
             }],
         },
     )
@@ -1550,5 +1552,417 @@ fn quick_open_backdrop_nav_and_global_search_empty_utf8_replace_enter() {
                 .is_some_and(|n| n.contains("「needle_00」 → 「beacon_00」"))
         }),
         "Global Replace confirmation dialog must show query → replacement preview"
+    );
+}
+
+#[test]
+fn ai_compact_ui_slash_command_collapsed_earlier_and_tool_round_limit_continue() {
+    use floatsuite_app::state::{AiChatMessage, AiRole};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Local OpenAI-compatible mock server:
+    // - Compaction requests (system prompt mentions "上下文压缩专家") return a compact summary.
+    // - Tool-enabled chat requests return `list_files` tool calls for the first 2 calls (so
+    //   `max_tool_rounds = 2` hits the round limit), and return a final answer on call 3+.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ai server");
+    let addr = listener.local_addr().expect("local addr");
+    let tool_rounds_served = Arc::new(AtomicUsize::new(0));
+    let tool_rounds_bg = Arc::clone(&tool_rounds_served);
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut content_len = None;
+            let mut header_end = None;
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                        if let (Some(he), Some(cl)) = (header_end, content_len)
+                            && buf.len() >= he + cl
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let body_str = header_end
+                .map(|he| String::from_utf8_lossy(&buf[he..]).into_owned())
+                .unwrap_or_default();
+
+            let resp_json = if body_str.contains("上下文压缩专家") {
+                serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "## 压缩摘要\n- 目标：修复 auth 插件\n- 下一步：校验插件"
+                        },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string()
+            } else if body_str.contains("\"tools\"") {
+                let n = tool_rounds_bg.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": format!("call_r{n}"),
+                                    "type": "function",
+                                    "function": {
+                                        "name": "list_files",
+                                        "arguments": "{}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "已继续执行并完成所有检查。"
+                            },
+                            "finish_reason": "stop"
+                        }]
+                    })
+                    .to_string()
+                }
+            } else {
+                serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "默认回复"
+                        },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string()
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_json.len(),
+                resp_json
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+    app.global_dir.config.ai_base_url = format!("http://{addr}/v1");
+    app.global_dir.config.ai_api_key = "sk-local-test".to_owned();
+    app.global_dir.config.ai_model = "mock-model".to_owned();
+    app.global_dir.config.ai_max_tool_rounds = 2;
+    app.global_dir.config.ai_auto_compact_percent = 0;
+    app.ai_panel_visible = true;
+
+    // Seed 6 messages (4 verbose earlier messages + 2 concise tail messages) so manual
+    // compaction keeps the 2 tail messages and collapses the 4 verbose earlier messages.
+    let pad = "详细抓包分析内容与插件排查记录。".repeat(40);
+    for i in 1..=6u64 {
+        let role = if i % 2 == 1 {
+            AiRole::User
+        } else {
+            AiRole::Assistant
+        };
+        let text = if i <= 4 {
+            format!("历史消息 #{i}：{pad}")
+        } else {
+            format!("最近消息 #{i}：简短跟进")
+        };
+        app.ai.messages.push(AiChatMessage {
+            id: i,
+            role,
+            content: text.clone(),
+            reasoning: String::new(),
+            thinking_secs: None,
+            reasoning_expanded: false,
+            context_label: None,
+            wire_content: if role == AiRole::User {
+                text
+            } else {
+                String::new()
+            },
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            interrupted: false,
+            compacted_count: 0,
+            compact_expanded: false,
+            created_at: None,
+        });
+    }
+    app.ai.next_msg_id = 6;
+
+    let mut h = Harness::with(Setup::new().size(1280, 780), app);
+    h.frame();
+    h.frame();
+
+    let usage_before = h.app.ai_context_usage();
+
+    // 1) Open context ring popover and click "压缩上下文" button.
+    let ring_el = h
+        .all(Role::Canvas)
+        .into_iter()
+        .chain(h.all(Role::Image))
+        .find(|el| {
+            el.name()
+                .is_some_and(|n| n.contains("上下文") && n.contains("tokens"))
+        })
+        .expect("context usage ring must be rendered");
+    let ring_rect = ring_el.rect();
+    h.click_at((
+        ring_rect.x + ring_rect.w * 0.5,
+        ring_rect.y + ring_rect.h * 0.5,
+    ));
+    h.frame();
+    assert!(
+        h.find(Role::Button, "压缩上下文").is_some(),
+        "context usage popover must expose 压缩上下文 button"
+    );
+    h.click(Role::Button, "压缩上下文");
+    h.frame();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.app.ai.compacting {
+        assert!(Instant::now() < deadline, "compaction timed out");
+        h.app.poll_backend();
+        h.frame();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    h.app.poll_backend();
+    h.frame();
+
+    assert!(
+        h.app.latest_compact_index().is_some(),
+        "compact checkpoint must be inserted into ai.messages"
+    );
+    let usage_after = h.app.ai_context_usage();
+    assert!(
+        usage_after.history_tokens < usage_before.history_tokens,
+        "history_tokens must drop after compaction: before={}, after={}",
+        usage_before.history_tokens,
+        usage_after.history_tokens
+    );
+
+    // 2) Verify collapsed earlier messages divider button & summary card toggle work.
+    assert!(
+        h.find(Role::Button, "切换已压缩较早消息").is_some(),
+        "collapsed earlier messages toggle button must render"
+    );
+    assert!(!h.app.ai.compact_earlier_expanded);
+    h.click(Role::Button, "切换已压缩较早消息");
+    h.frame();
+    assert!(
+        h.app.ai.compact_earlier_expanded,
+        "clicking earlier-messages toggle must expand earlier messages"
+    );
+    h.click(Role::Button, "切换已压缩较早消息");
+    h.frame();
+    assert!(!h.app.ai.compact_earlier_expanded);
+
+    assert!(
+        h.find(Role::Button, "切换上下文摘要").is_some(),
+        "compact summary card toggle must render"
+    );
+    h.click(Role::Button, "切换上下文摘要");
+    h.frame();
+    let cidx = h.app.latest_compact_index().unwrap();
+    assert!(
+        h.app.ai.messages[cidx].compact_expanded,
+        "clicking summary toggle must expand compact summary"
+    );
+
+    // 3) Type `/compact 重点保留插件` in AI composer and press Enter -> triggers compaction cleanly.
+    let compact_count_before_slash = h
+        .app
+        .ai
+        .messages
+        .iter()
+        .filter(|m| m.role == AiRole::Compact)
+        .count();
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    h.app.ai.input = "/compact 重点保留插件".to_owned();
+    h.frame();
+    h.key(Key::Enter);
+    h.frame();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.app.ai.compacting {
+        assert!(Instant::now() < deadline, "/compact timed out");
+        h.app.poll_backend();
+        h.frame();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    h.app.poll_backend();
+    h.frame();
+    let compact_count_after_slash = h
+        .app
+        .ai
+        .messages
+        .iter()
+        .filter(|m| m.role == AiRole::Compact)
+        .count();
+    assert_eq!(
+        compact_count_after_slash,
+        compact_count_before_slash + 1,
+        "/compact slash command must insert a new compact checkpoint instead of sending a chat message"
+    );
+    assert!(
+        !h.app
+            .ai
+            .messages
+            .iter()
+            .any(|m| m.role == AiRole::User && m.content.starts_with("/compact")),
+        "/compact must not be stored as a user chat message"
+    );
+
+    // 4) Exhaust max_tool_rounds (= 2) -> verify inline notice strip + one-click "继续执行" button.
+    h.app.send_ai_prompt("请递归检查工作区文件".to_owned(), None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.app.ai.sending {
+        assert!(Instant::now() < deadline, "tool round limit turn timed out");
+        h.app.poll_backend();
+        h.frame();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    h.app.poll_backend();
+    h.frame();
+    assert!(
+        h.app.ai.hit_tool_round_limit,
+        "exhausting max_tool_rounds=2 must set hit_tool_round_limit"
+    );
+    assert_eq!(h.app.ai.last_rounds_used, 2);
+    assert!(
+        h.find(Role::Button, "继续执行").is_some(),
+        "hitting tool round limit must show one-click 继续执行 button"
+    );
+
+    // Click "继续执行" -> clears limit flag and completes cleanly on round 3.
+    h.click(Role::Button, "继续执行");
+    h.frame();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.app.ai.sending {
+        assert!(Instant::now() < deadline, "continue turn timed out");
+        h.app.poll_backend();
+        h.frame();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    h.app.poll_backend();
+    h.frame();
+    assert!(!h.app.ai.hit_tool_round_limit);
+    assert!(
+        h.app
+            .ai
+            .messages
+            .last()
+            .is_some_and(|m| m.content.contains("已继续执行并完成所有检查")),
+        "clicking 继续执行 must dispatch follow-up turn and receive final answer"
+    );
+
+    // 5) Auto-compaction before sending a user turn when context exceeds auto_compact_percent.
+    h.app.new_ai_session();
+    h.app.global_dir.config.ai_auto_compact_percent = 50;
+    h.app.ai.model_info = Some(floatsuite_app::backend::AiModelInfo {
+        provider: "mock".to_owned(),
+        id: "mock-model".to_owned(),
+        name: "Mock".to_owned(),
+        reasoning: false,
+        reasoning_options: Vec::new(),
+        temperature: true,
+        tool_call: true,
+        limit_context: Some(2_000),
+        limit_output: Some(1_000),
+        cost_input: None,
+        cost_output: None,
+        modalities_input: Vec::new(),
+        modalities_output: Vec::new(),
+    });
+    for i in 1..=6u64 {
+        let role = if i % 2 == 1 {
+            AiRole::User
+        } else {
+            AiRole::Assistant
+        };
+        let text = format!("长记录 #{i}：{}", "抓包分析详情。".repeat(30));
+        h.app.ai.messages.push(AiChatMessage {
+            id: 100 + i,
+            role,
+            content: text.clone(),
+            reasoning: String::new(),
+            thinking_secs: None,
+            reasoning_expanded: false,
+            context_label: None,
+            wire_content: if role == AiRole::User { text } else { String::new() },
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            interrupted: false,
+            compacted_count: 0,
+            compact_expanded: false,
+            created_at: None,
+        });
+    }
+    h.app.ai.next_msg_id = 110;
+    h.app.send_ai_prompt("继续排查下一个接口".to_owned(), None);
+    assert!(
+        h.app.ai.compacting,
+        "sending above auto_compact_percent threshold with >=6 messages must auto-compact first"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.app.ai.compacting || h.app.ai.sending {
+        assert!(Instant::now() < deadline, "auto-compact + send timed out");
+        h.app.poll_backend();
+        h.frame();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    h.app.poll_backend();
+    h.frame();
+    assert!(
+        h.app.latest_compact_index().is_some(),
+        "auto-compaction must insert compact checkpoint"
+    );
+    assert!(
+        h.app
+            .ai
+            .compact_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("上下文已自动压缩")),
+        "auto-compaction must display auto-compact notice pill, got {:?}",
+        h.app.ai.compact_notice
+    );
+    assert!(
+        h.app
+            .ai
+            .messages
+            .iter()
+            .any(|m| m.role == AiRole::User && m.content == "继续排查下一个接口"),
+        "pending user message must be dispatched seamlessly after auto-compaction"
     );
 }

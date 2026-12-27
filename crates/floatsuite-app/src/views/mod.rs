@@ -681,6 +681,21 @@ fn dispatch_ai_sidebar_action(
                 msg.reasoning_expanded = !msg.reasoning_expanded;
             }
         }
+        ai_sidebar::AiSidebarAction::CompactContext(focus_hint) => {
+            app.compact_ai_context(focus_hint);
+        }
+        ai_sidebar::AiSidebarAction::ToggleCompactSummary(msg_id) => {
+            app.toggle_ai_compact_summary(msg_id);
+        }
+        ai_sidebar::AiSidebarAction::ToggleCompactEarlier => {
+            app.toggle_ai_compact_earlier();
+        }
+        ai_sidebar::AiSidebarAction::ContinueAfterLimit => {
+            app.continue_ai_after_limit();
+        }
+        ai_sidebar::AiSidebarAction::DismissCompactNotice => {
+            app.ai.compact_notice = None;
+        }
         ai_sidebar::AiSidebarAction::OpenSettings(section) => {
             app.open_settings_tab(section);
         }

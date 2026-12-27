@@ -385,6 +385,9 @@ fn ai_workspace_switch_monotonic_ids_and_tool_call_finalization() {
         images: Vec::new(),
         tool_calls: Vec::new(),
         interrupted: false,
+        compacted_count: 0,
+        compact_expanded: false,
+        created_at: None,
     });
     app.ai.messages.push(AiChatMessage {
         id: 2,
@@ -405,6 +408,9 @@ fn ai_workspace_switch_monotonic_ids_and_tool_call_finalization() {
             done: false,
         }],
         interrupted: false,
+        compacted_count: 0,
+        compact_expanded: false,
+        created_at: None,
     });
 
     app.stop_ai_chat();
@@ -814,6 +820,9 @@ fn bench_proxy_10mb_and_ai_sidebar_50_msgs() {
             },
             tool_calls: Vec::new(),
             interrupted: false,
+            compacted_count: 0,
+            compact_expanded: false,
+            created_at: None,
         });
     }
     h_ai.frame(); // warm up
