@@ -266,6 +266,7 @@ enum TabBarAction {
 
 /// Renders the entire Winc-style FloatSuite workbench (floating sidebar + main card + shell footer).
 pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    app.tick_status_message_timeout();
     app.preview_webview_slot = None;
     app.preview_webview_obscured = false;
     if let Some(curl) = app.history.pending_curl_clipboard.take() {
@@ -605,6 +606,20 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
     if let Some(act) = ai_action {
         dispatch_ai_sidebar_action(app, ui, act);
+    }
+
+    // Sync any status_message written directly by views during this frame and schedule an exact
+    // repaint to auto-clear it after 4 seconds (zero idle repaint when no status message is shown).
+    app.tick_status_message_timeout();
+    if app.status_message.is_some()
+        && let Some(set_at) = app.status_message_set_at
+    {
+        let remaining = crate::state::STATUS_MESSAGE_AUTO_CLEAR.saturating_sub(set_at.elapsed());
+        if remaining.is_zero() {
+            app.tick_status_message_timeout();
+        } else {
+            ui.request_repaint_after(remaining);
+        }
     }
 }
 

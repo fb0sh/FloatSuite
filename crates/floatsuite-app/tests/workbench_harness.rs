@@ -953,8 +953,25 @@ fn terminal_caches_snapshot_renders_ime_preedit_and_shows_exited_banner_with_res
     h.click(Role::Document, "终端画布");
     h.compose("nihao");
     h.compose("");
+    // With an empty selection, Ctrl+Shift+C is intentionally a no-op so it never clobbers clipboard.
+    let empty_copy_out = h.shortcut(Shortcut::parse("ctrl-shift-c").expect("parse ctrl-shift-c"));
+    assert!(empty_copy_out.clipboard.is_none());
+    // With an active selection, Ctrl+Shift+C copies the selected text and clears selection.
+    if let Some(term) = h.app.active_bottom_terminal_mut() {
+        term.selection = Some(floatsuite_app::state::TerminalSelection {
+            anchor: (0, 0),
+            head: (0, 6),
+            dragging: false,
+        });
+    }
+    h.frame();
     let copy_out = h.shortcut(Shortcut::parse("ctrl-shift-c").expect("parse ctrl-shift-c"));
     assert!(copy_out.clipboard.is_some());
+    assert!(
+        h.app
+            .active_bottom_terminal()
+            .is_some_and(|t| t.selection.is_none())
+    );
 
     // Exit the shell process -> exited banner + "重启终端" button must appear.
     h.type_text("exit");
@@ -2743,8 +2760,14 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
             .is_some_and(|m| m.contains("已保存 AI 插件"))
     );
 
-    // 8) Clearing the chat resets messages/input.
+    // 8) Clearing the chat arms inline confirmation first, then resets messages/input on confirm.
     h.click(Role::Button, "清空 AI 对话");
+    h.frame();
+    assert!(
+        !h.app.ai.messages.is_empty(),
+        "first click on 清空 AI 对话 should arm inline confirmation before clearing"
+    );
+    h.click(Role::Button, "确认清空对话");
     h.frame();
     assert!(h.app.ai.messages.is_empty());
     assert!(h.app.ai.plugin_draft.is_none());
@@ -7763,20 +7786,22 @@ Rust 桌面 GUI 项目，采用 `cpui`（`0.4.3`）构建 Winc 风格轻量级 H
     );
 
     // 4) Clicking the floating TOC bars opens the floating outline card ("目录大纲").
-    let toc_center = h
-        .all(Role::GenericContainer)
-        .into_iter()
-        .chain(h.all(Role::Image))
-        .find(|el| el.name() == Some("展开目录大纲"))
-        .expect("floating TOC bars")
-        .center();
-    h.click_at(toc_center);
+    h.click(Role::Button, "展开目录大纲");
     h.frame();
     assert!(
         h.all(Role::Label)
             .into_iter()
             .any(|el| el.name() == Some("目录大纲")),
         "clicking floating TOC bars should expand the outline card"
+    );
+    // Dismiss the floating outline card via Escape before clicking links underneath its backdrop.
+    h.key(Key::Escape);
+    h.frame();
+    assert!(
+        h.all(Role::Label)
+            .into_iter()
+            .all(|el| el.name() != Some("目录大纲")),
+        "Escape should dismiss the floating TOC outline card"
     );
 
     // 5) Clicking the `.agents/ARCHITECTURE.md` code-link pill opens that file directly in FloatSuite.

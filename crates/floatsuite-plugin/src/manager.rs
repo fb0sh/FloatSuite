@@ -241,6 +241,16 @@ impl PluginManager {
         self.state_store.set_proxy_addr(addr);
     }
 
+    /// Sets (or clears) the per-session CSPRNG token attached to plugin internal proxy requests.
+    pub fn set_plugin_internal_token(&self, token: Option<String>) {
+        self.state_store.set_plugin_internal_token(token);
+    }
+
+    /// Returns the currently configured per-session plugin internal proxy token, if any.
+    pub fn plugin_internal_token(&self) -> Option<String> {
+        self.state_store.plugin_internal_token()
+    }
+
     /// Updates FloatSuite-wide upstream proxy & hostname resolution rules from `proxy.toml` so
     /// plugin `fs.http.*` / `fetch()` / `fs.net.tcp*` calls route through the same global upstream.
     pub fn set_network_rules(&self, rules: floatsuite_core::proxy_rules::ProxyRuntimeRules) {

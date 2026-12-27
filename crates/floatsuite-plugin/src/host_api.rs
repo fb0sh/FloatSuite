@@ -2086,9 +2086,8 @@ fn build_history_obj<'js>(
 ) -> Result<Object<'js>> {
     let history = Object::new(ctx.clone())?;
 
-    let parse_filter = |val: Opt<Value<'js>>| -> Result<(HistoryFilter, Option<String>, usize, usize)> {
+    let parse_filter = |val: Opt<Value<'js>>| -> Result<(HistoryFilter, usize, usize)> {
         let mut filter = HistoryFilter::default();
-        let mut host_filter: Option<String> = None;
         let mut limit = 100usize;
         let mut offset = 0usize;
         if let Some(v) = val.0
@@ -2128,7 +2127,7 @@ fn build_history_obj<'js>(
             {
                 let h = st.to_string()?;
                 if !h.trim().is_empty() {
-                    host_filter = Some(h.trim().to_ascii_lowercase());
+                    filter.host = Some(h.trim().to_ascii_lowercase());
                 }
             }
             if let Ok(v) = obj.get::<_, Value>("limit")
@@ -2144,7 +2143,7 @@ fn build_history_obj<'js>(
                 offset = n as usize;
             }
         }
-        Ok((filter, host_filter, limit, offset))
+        Ok((filter, limit, offset))
     };
 
     // fs.history.query(filter?)
@@ -2158,20 +2157,12 @@ fn build_history_obj<'js>(
                     let Some(store) = state.history_store() else {
                         return Ok(Array::new(ctx)?.into_value());
                     };
-                    let (filter, host_filter, limit, offset) = parse_filter(filter_val)?;
+                    let (filter, limit, offset) = parse_filter(filter_val)?;
                     let rows = store
-                        .query_summaries(&filter, None)
+                        .query_summaries_page(&filter, limit, offset, None)
                         .map_err(|e| throw_err(&ctx, format!("fs.history.query failed: {e}")))?;
-                    let filtered = rows
-                        .into_iter()
-                        .filter(|r| match &host_filter {
-                            Some(h) => r.host.to_ascii_lowercase().contains(h),
-                            None => true,
-                        })
-                        .skip(offset)
-                        .take(limit);
                     let arr = Array::new(ctx.clone())?;
-                    for (idx, row) in filtered.enumerate() {
+                    for (idx, row) in rows.into_iter().enumerate() {
                         arr.set(idx, history_summary_to_js(&ctx, &row)?)?;
                     }
                     Ok(arr.into_value())
@@ -2191,24 +2182,17 @@ fn build_history_obj<'js>(
                     let Some(store) = state.history_store() else {
                         return Ok(0.0);
                     };
-                    let (filter, host_filter, _, _) = parse_filter(filter_val)?;
-                    if filter == HistoryFilter::default() && host_filter.is_none() {
-                        let n = store
+                    let (filter, _, _) = parse_filter(filter_val)?;
+                    let n = if filter == HistoryFilter::default() {
+                        store
                             .count()
-                            .map_err(|e| throw_err(&ctx, format!("fs.history.count failed: {e}")))?;
-                        return Ok(n as f64);
-                    }
-                    let rows = store
-                        .query_summaries(&filter, None)
-                        .map_err(|e| throw_err(&ctx, format!("fs.history.count failed: {e}")))?;
-                    let count = rows
-                        .into_iter()
-                        .filter(|r| match &host_filter {
-                            Some(h) => r.host.to_ascii_lowercase().contains(h),
-                            None => true,
-                        })
-                        .count();
-                    Ok(count as f64)
+                            .map_err(|e| throw_err(&ctx, format!("fs.history.count failed: {e}")))?
+                    } else {
+                        store
+                            .count_filtered(&filter, None)
+                            .map_err(|e| throw_err(&ctx, format!("fs.history.count failed: {e}")))?
+                    };
+                    Ok(n as f64)
                 },
             )?,
         )?;

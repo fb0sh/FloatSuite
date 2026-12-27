@@ -71,7 +71,7 @@ pub const MAX_OPEN_FILE_TAB_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum number of live History rows retained in memory for O(N) streaming ingest.
 const MAX_LIVE_HISTORY_ROWS: usize = 50_000;
 /// Auto-clear timeout for transient bottom status-bar messages.
-const STATUS_MESSAGE_AUTO_CLEAR: Duration = Duration::from_secs(4);
+pub(crate) const STATUS_MESSAGE_AUTO_CLEAR: Duration = Duration::from_secs(4);
 /// Minimum interval between live-ingest filtered history requeries / plugin stats refreshes.
 const LIVE_HISTORY_THROTTLE: Duration = Duration::from_millis(100);
 
@@ -2208,6 +2208,8 @@ pub struct AiState {
     pub session_paths: HashMap<i64, PathBuf>,
     pub active_session_id: Option<i64>,
     pub active_chat_path: Option<PathBuf>,
+    /// `.chat` files observed with `corrupt_lines > 0` on load; guarded against silent overwrite.
+    pub corrupt_chat_paths: HashSet<PathBuf>,
     pub cached_system_tokens: u64,
     /// Monotonic session generation bumped on `new_ai_session`, `select_ai_session`, and
     /// `open_workspace` so stale async `AiSessionSaved` events never hijack a newer session.
@@ -2923,7 +2925,7 @@ impl FloatSuiteApp {
 
     /// Synchronizes `status_message_set_at` (including direct writes from view code) and clears
     /// stale transient status messages after 4 seconds.
-    fn tick_status_message_timeout(&mut self) {
+    pub(crate) fn tick_status_message_timeout(&mut self) {
         if self.status_message != self.last_observed_status_message {
             self.last_observed_status_message = self.status_message.clone();
             if self.status_message.is_some() {
@@ -3820,6 +3822,9 @@ impl FloatSuiteApp {
                     .map_err(|err| format!("删除失败: {err}"))?;
             }
             self.close_tabs_under(target);
+            self.ai
+                .corrupt_chat_paths
+                .retain(|p| p != target && !p.starts_with(target));
             // Keep right-sidebar / shared `self.ai` in sync if the deleted path covers the
             // active `.chat` session (prevents resurrecting the deleted file on next send).
             if self
@@ -6652,6 +6657,14 @@ impl FloatSuiteApp {
         if persisted.is_empty() {
             return;
         }
+        if let Some(active_path) = self.ai.active_chat_path.as_ref()
+            && self.ai.corrupt_chat_paths.contains(active_path)
+        {
+            self.set_status_message(
+                "当前对话文件存在损坏行，已阻止自动覆写以防数据丢失，请新建对话或手动修复",
+            );
+            return;
+        }
         let title = self.derive_ai_session_title();
         self.ai.save_in_flight = true;
         self.ai.save_pending = false;
@@ -6660,6 +6673,32 @@ impl FloatSuiteApp {
             self.ai.session_gen,
             title,
             persisted,
+        );
+    }
+
+    fn warn_corrupt_chat_file(&mut self, path: &Path, corrupt_lines: usize) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let msg = format!(
+            "对话文件 {name} 存在 {corrupt_lines} 行损坏记录，已跳过损坏行并阻止自动覆写以防数据丢失"
+        );
+        self.set_status_message(msg.clone());
+        self.push_notice_item(
+            Some(format!("corrupt_chat:{}", path.display())),
+            None,
+            None,
+            "AI 对话".to_owned(),
+            "对话文件存在损坏行".to_owned(),
+            msg,
+            NoticeTone::Warning,
+            Some("AI".to_owned()),
+            None,
+            Vec::new(),
+            false,
+            Some(8_000),
+            true,
         );
     }
 
@@ -11855,12 +11894,18 @@ impl FloatSuiteApp {
                             .insert(chat_path_session_id(&cf.path), cf.path.clone());
                     }
                     self.ai.chat_files = chat_files;
-                    if let Some((sid, path, rows)) = auto_select
+                    if let Some((sid, path, rows, corrupt_lines)) = auto_select
                         && self.ai.messages.is_empty()
                         && !self.ai.sending
                         && self.ai.active_session_id.is_none()
-                        && !rows.is_empty()
+                        && (!rows.is_empty() || corrupt_lines > 0)
                     {
+                        if corrupt_lines > 0 {
+                            self.ai.corrupt_chat_paths.insert(path.clone());
+                            self.warn_corrupt_chat_file(&path, corrupt_lines);
+                        } else {
+                            self.ai.corrupt_chat_paths.remove(&path);
+                        }
                         self.ai.active_session_id = Some(sid);
                         self.ai.active_chat_path = Some(path);
                         self.hydrate_persisted_ai_messages(rows);
@@ -11873,6 +11918,7 @@ impl FloatSuiteApp {
                     session_id,
                     chat_path,
                     messages,
+                    corrupt_lines,
                 } => {
                     if workspace_gen != self.workspace_gen
                         || session_gen != self.ai.session_gen
@@ -11883,6 +11929,12 @@ impl FloatSuiteApp {
                     if self.ai.active_session_id == Some(session_id)
                         || self.ai.active_chat_path.as_deref() == Some(chat_path.as_path())
                     {
+                        if corrupt_lines > 0 {
+                            self.ai.corrupt_chat_paths.insert(chat_path.clone());
+                            self.warn_corrupt_chat_file(&chat_path, corrupt_lines);
+                        } else {
+                            self.ai.corrupt_chat_paths.remove(&chat_path);
+                        }
                         self.ai.active_session_id = Some(session_id);
                         self.ai.active_chat_path = Some(chat_path);
                         self.hydrate_persisted_ai_messages(messages);
@@ -14375,6 +14427,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     interrupted: false,
                 }],
+                corrupt_lines: 0,
             });
         app.poll_backend();
         assert!(app.ai.messages.is_empty());

@@ -12,7 +12,8 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use floatsuite_core::ca::{CA_CERT_FILENAME, CaAuthority};
 use floatsuite_core::chat_store::{
     ChatFileDocument, ChatFileMessage, ChatFileMeta, ChatFileSummary, list_chat_files, new_chat_id,
-    now_unix_secs, read_chat_file, sanitize_chat_filename, unique_chat_path, write_chat_file,
+    now_unix_secs, read_chat_file_checked, sanitize_chat_filename, unique_chat_path,
+    write_chat_file,
 };
 use floatsuite_core::http_wire::{TargetEndpoint, decompress_body};
 use floatsuite_core::plugin_data::{
@@ -165,13 +166,13 @@ pub enum BackendEvent {
         reply_tx: Sender<ai_tools::AiWriteApprovalDecision>,
     },
     /// Persisted AI session list loaded from `.floatsuite/chat/*.chat` (with optional newest
-    /// session messages for auto-resume).
+    /// session messages and corrupt-line count for auto-resume).
     AiSessionsLoaded {
         workspace_gen: u64,
         load_seq: u64,
         sessions: Vec<AiSessionSummary>,
         chat_files: Vec<ChatFileSummary>,
-        auto_select: Option<(i64, PathBuf, Vec<PersistedAiMessage>)>,
+        auto_select: Option<(i64, PathBuf, Vec<PersistedAiMessage>, usize)>,
     },
     /// Messages loaded for one selected historical `.chat` AI session.
     AiSessionMessagesLoaded {
@@ -180,6 +181,7 @@ pub enum BackendEvent {
         session_id: i64,
         chat_path: PathBuf,
         messages: Vec<PersistedAiMessage>,
+        corrupt_lines: usize,
     },
     /// Persisted `.chat` JSONL session save completed on the background pool.
     AiSessionSaved {
@@ -1834,6 +1836,7 @@ enum ProxyControlMsg {
         generation: u64,
         listen_addr: std::net::SocketAddr,
         intercept: InterceptController,
+        plugin_internal_token: String,
     },
     StartFailed {
         generation: u64,
@@ -1902,11 +1905,13 @@ async fn run_proxy_actor(
                         handle.update_rules(*desired_rules);
                         let listen_addr = handle.listen_addr;
                         let intercept = handle.intercept.clone();
+                        let plugin_internal_token = handle.plugin_internal_token().to_owned();
                         active = Some(handle);
                         let _ = ctl_tx.send(ProxyControlMsg::Started {
                             generation,
                             listen_addr,
                             intercept,
+                            plugin_internal_token,
                         });
                         wake_ctl();
                     }
@@ -2722,12 +2727,13 @@ impl BackendBridge {
                 && let Some(first) = chat_files.first()
             {
                 let sid = chat_path_session_id(&first.path);
-                match read_chat_file(&first.path) {
-                    Ok(doc) => {
+                match read_chat_file_checked(&first.path) {
+                    Ok(checked) => {
                         auto_select = Some((
                             sid,
                             first.path.clone(),
-                            chat_messages_to_persisted(doc.messages),
+                            chat_messages_to_persisted(checked.doc.messages),
+                            checked.corrupt_lines,
                         ));
                     }
                     Err(err) => {
@@ -2758,27 +2764,29 @@ impl BackendBridge {
         let workspace_gen = self.workspace_gen();
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
-        self.runtime.spawn_blocking(move || match read_chat_file(&chat_path) {
-            Ok(doc) => {
-                let messages = chat_messages_to_persisted(doc.messages);
-                let _ = event_tx.send(RawBackendEvent::Other(
-                    BackendEvent::AiSessionMessagesLoaded {
-                        workspace_gen,
-                        session_gen,
-                        session_id,
-                        chat_path,
-                        messages,
-                    },
-                ));
-                wake();
-            }
-            Err(err) => {
-                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::Error(format!(
-                    "读取对话文件失败: {err}"
-                ))));
-                wake();
-            }
-        });
+        self.runtime
+            .spawn_blocking(move || match read_chat_file_checked(&chat_path) {
+                Ok(checked) => {
+                    let messages = chat_messages_to_persisted(checked.doc.messages);
+                    let _ = event_tx.send(RawBackendEvent::Other(
+                        BackendEvent::AiSessionMessagesLoaded {
+                            workspace_gen,
+                            session_gen,
+                            session_id,
+                            chat_path,
+                            messages,
+                            corrupt_lines: checked.corrupt_lines,
+                        },
+                    ));
+                    wake();
+                }
+                Err(err) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::Error(format!(
+                        "读取对话文件失败: {err}"
+                    ))));
+                    wake();
+                }
+            });
     }
 
     /// Persists an AI session as JSONL to `<workspace>/.floatsuite/chat/<title>.chat` on the
@@ -2816,10 +2824,48 @@ impl BackendBridge {
                 title.trim().to_owned()
             };
 
-            let prev_meta = existing_path
-                .as_deref()
-                .and_then(|p| read_chat_file(p).ok())
-                .map(|d| d.meta);
+            let prev_meta = match existing_path.as_deref() {
+                Some(old) if old.exists() => match read_chat_file_checked(old) {
+                    Ok(checked) if checked.corrupt_lines > 0 => {
+                        let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::Error(
+                            format!(
+                                "对话文件包含 {} 行损坏记录，已阻止自动覆写以防数据丢失: {}",
+                                checked.corrupt_lines,
+                                old.display()
+                            ),
+                        )));
+                        let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionSaved {
+                            workspace_gen,
+                            session_gen,
+                            session_id: None,
+                            saved_path: None,
+                            old_path: existing_path,
+                            sessions: None,
+                            chat_files: None,
+                        }));
+                        wake();
+                        return;
+                    }
+                    Ok(checked) => Some(checked.doc.meta),
+                    Err(err) => {
+                        let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::Error(
+                            format!("读取对话文件失败，已阻止自动覆写以防数据丢失: {err}"),
+                        )));
+                        let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionSaved {
+                            workspace_gen,
+                            session_gen,
+                            session_id: None,
+                            saved_path: None,
+                            old_path: existing_path,
+                            sessions: None,
+                            chat_files: None,
+                        }));
+                        wake();
+                        return;
+                    }
+                },
+                _ => None,
+            };
 
             let (target_path, old_to_remove) = match existing_path.as_deref() {
                 Some(old) => {
@@ -3239,6 +3285,7 @@ impl BackendBridge {
         self.plugin_manager.set_history_store(None);
         self.plugin_manager.set_workspace_root(None);
         self.plugin_manager.set_proxy_addr(None);
+        self.plugin_manager.set_plugin_internal_token(None);
         self.workspace_data_store = None;
         self.workspace_chat_dir = None;
         self.workspace_data_db_path = None;
@@ -3267,6 +3314,7 @@ impl BackendBridge {
         self.proxy_running = false;
         self.proxy_intercept = None;
         self.plugin_manager.set_proxy_addr(None);
+        self.plugin_manager.set_plugin_internal_token(None);
         if cfg.plugin_hook.is_none() {
             cfg.plugin_hook = Some(Arc::new(ProxyPluginAdapter(Arc::clone(
                 &self.plugin_manager,
@@ -3313,6 +3361,7 @@ impl BackendBridge {
         self.proxy_running = false;
         self.proxy_intercept = None;
         self.plugin_manager.set_proxy_addr(None);
+        self.plugin_manager.set_plugin_internal_token(None);
         let _ = self
             .proxy_actor_tx
             .send(ProxyActorCmd::Stop { done: None });
@@ -3579,12 +3628,15 @@ impl BackendBridge {
                     generation,
                     listen_addr,
                     intercept,
+                    plugin_internal_token,
                 } => {
                     if generation == self.proxy_gen {
                         self.proxy_starting = false;
                         self.proxy_running = true;
                         intercept.set_enabled(self.desired_intercept);
                         self.proxy_intercept = Some(intercept);
+                        self.plugin_manager
+                            .set_plugin_internal_token(Some(plugin_internal_token));
                         self.plugin_manager
                             .set_proxy_addr(Some(format!("http://{listen_addr}")));
                         // `floatsuite-proxy` is the single source of truth for `ProxyEvent::Started`.
@@ -3594,6 +3646,8 @@ impl BackendBridge {
                     if generation == self.proxy_gen {
                         self.proxy_starting = false;
                         self.proxy_running = false;
+                        self.plugin_manager.set_proxy_addr(None);
+                        self.plugin_manager.set_plugin_internal_token(None);
                         events.push(BackendEvent::Proxy(ProxyEvent::Error(error)));
                     }
                 }
@@ -3608,6 +3662,7 @@ impl BackendBridge {
                             self.proxy_running = false;
                             self.proxy_intercept = None;
                             self.plugin_manager.set_proxy_addr(None);
+                            self.plugin_manager.set_plugin_internal_token(None);
                         }
                         events.push(BackendEvent::Proxy(event));
                     }
@@ -4524,6 +4579,100 @@ mod tests {
             "rapid proxy restart must not produce EADDRINUSE errors: {errors:?}"
         );
         assert_eq!(started_addr.unwrap().to_string(), fixed_addr);
+        assert!(
+            bridge
+                .plugin_manager()
+                .plugin_internal_token()
+                .as_deref()
+                .is_some_and(|t| t.len() >= 16),
+            "starting proxy must wire CSPRNG plugin_internal_token into PluginManager"
+        );
         bridge.stop_proxy();
+        assert!(
+            bridge.plugin_manager().plugin_internal_token().is_none(),
+            "stopping proxy must clear plugin_internal_token from PluginManager"
+        );
+    }
+
+    #[test]
+    fn corrupt_chat_file_reports_corrupt_lines_and_blocks_silent_overwrite() {
+        let cfg_dir = tempfile::tempdir().expect("temp config dir");
+        let ws_dir = tempfile::tempdir().expect("temp ws dir");
+        let ws = Workspace::open(ws_dir.path().to_path_buf()).expect("open workspace");
+        let mut bridge = BackendBridge::new(cfg_dir.path().to_path_buf());
+        bridge.open_workspace_store(&ws).expect("open store");
+
+        let chat_dir = ws.root.join(".floatsuite/chat");
+        std::fs::create_dir_all(&chat_dir).expect("mkdir chat");
+        let chat_path = chat_dir.join("broken.chat");
+        let original = concat!(
+            r#"{"type":"meta","v":1,"id":"c1","title":"broken","created_at":1,"updated_at":1}"#,
+            "\n",
+            r#"{"type":"message","role":"user","content":"hello"}"#,
+            "\n",
+            "{this-is-corrupt-json\n",
+        );
+        std::fs::write(&chat_path, original).expect("write corrupt chat");
+
+        bridge.load_ai_session_messages(7, 42, chat_path.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut loaded_corrupt = None;
+        while loaded_corrupt.is_none() {
+            assert!(Instant::now() < deadline, "timed out loading corrupt chat");
+            for ev in bridge.drain_events() {
+                if let BackendEvent::AiSessionMessagesLoaded {
+                    corrupt_lines,
+                    messages,
+                    ..
+                } = ev
+                {
+                    assert_eq!(messages.len(), 1);
+                    loaded_corrupt = Some(corrupt_lines);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(loaded_corrupt, Some(1));
+
+        // Attempting to save over the corrupt file must emit an error and leave disk untouched.
+        bridge.save_ai_session(
+            Some(chat_path.clone()),
+            7,
+            "broken".to_owned(),
+            vec![PersistedAiMessage {
+                role: "user".to_owned(),
+                content: "replacement".to_owned(),
+                reasoning: String::new(),
+                thinking_secs: None,
+                context_label: None,
+                wire_content: String::new(),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                interrupted: false,
+            }],
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_error = false;
+        let mut saw_saved = false;
+        while !saw_saved {
+            assert!(Instant::now() < deadline, "timed out saving corrupt chat");
+            for ev in bridge.drain_events() {
+                match ev {
+                    BackendEvent::Error(msg) if msg.contains("损坏记录") => saw_error = true,
+                    BackendEvent::AiSessionSaved { saved_path, .. } => {
+                        assert!(saved_path.is_none(), "corrupt file must not be overwritten");
+                        saw_saved = true;
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_error, "saving over corrupt .chat must emit warning error");
+        assert_eq!(
+            std::fs::read_to_string(&chat_path).expect("read back"),
+            original,
+            "original corrupt .chat file must remain intact on disk"
+        );
     }
 }
