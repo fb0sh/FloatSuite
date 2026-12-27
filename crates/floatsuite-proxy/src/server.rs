@@ -368,32 +368,24 @@ enum ConnError {
     Wire(#[from] WireError),
     #[error("CA signing error: {0}")]
     Ca(String),
+    #[error("client TLS handshake error: {0}")]
+    ClientTls(String),
     #[error("invalid request: {0}")]
     BadRequest(String),
-    #[error("upstream connect/TLS error: {0}")]
+    #[error("target/upstream connect/TLS error: {0}")]
     Upstream(String),
 }
 
 impl ConnError {
-    fn is_benign_disconnect(&self) -> bool {
-        match self {
-            Self::Io(e) => matches!(
-                e.kind(),
-                io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionAborted
-            ),
-            Self::Wire(WireError::UnexpectedEof) => true,
-            Self::Wire(WireError::Io(e)) => matches!(
-                e.kind(),
-                io::ErrorKind::UnexpectedEof
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionAborted
-            ),
-            _ => false,
-        }
+    /// Returns `true` only for genuine local proxy server malfunctions (such as local CA signing
+    /// failures) that should surface as a `ProxyEvent::Error` banner.
+    ///
+    /// Per-request/per-connection network errors (target server refused/timed out, client TLS
+    /// certificate rejection, malformed client requests, or remote drops) are handled directly on
+    /// the connection (e.g. `502 Bad Gateway` / `400 Bad Request`) and must NOT alarm the user
+    /// with a "代理运行异常" toast.
+    fn is_proxy_runtime_error(&self) -> bool {
+        matches!(self, Self::Ca(_))
     }
 }
 
@@ -498,7 +490,7 @@ pub async fn start_proxy(
                                 biased;
                                 () = wait_shutdown(&mut conn_shutdown) => {}
                                 res = handle_connection(stream, conn_ctx.clone()) => {
-                                    if let Err(err) = res && !err.is_benign_disconnect() {
+                                    if let Err(err) = res && err.is_proxy_runtime_error() {
                                         conn_ctx.emit_error(err.to_string());
                                     }
                                 }
@@ -607,8 +599,8 @@ async fn handle_connection(stream: TcpStream, ctx: Arc<ProxyContext>) -> Result<
             TlsAcceptor::from(server_cfg).accept(client),
         )
         .await
-        .map_err(|_| ConnError::Ca(format!("client TLS accept timed out for {host}")))?
-        .map_err(|e| ConnError::Ca(format!("client TLS accept failed for {host}: {e}")))?;
+        .map_err(|_| ConnError::ClientTls(format!("client TLS accept timed out for {host}")))?
+        .map_err(|e| ConnError::ClientTls(format!("client TLS accept failed for {host}: {e}")))?;
         let mut tls_client = BufReader::with_capacity(IO_BUF_BYTES, tls_stream);
         let tunnel_target = TargetEndpoint {
             scheme: "https".to_string(),

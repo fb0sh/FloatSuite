@@ -3381,3 +3381,45 @@ async fn oversized_request_still_executes_response_hooks_with_prefix() {
     .await
     .expect("timeout");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_target_returns_502_without_emitting_proxy_runtime_error() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        // Reserve and immediately release a localhost port so connecting to it yields ECONNREFUSED.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed_port = closed_listener.local_addr().expect("addr").port();
+        drop(closed_listener);
+
+        let env = setup_proxy().await;
+        let sock = TcpStream::connect(env.proxy.listen_addr)
+            .await
+            .expect("connect proxy");
+        let mut client = BufReader::new(sock);
+        let req = format!(
+            "GET http://127.0.0.1:{closed_port}/probe HTTP/1.1\r\n\
+             Host: 127.0.0.1:{closed_port}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        client.get_mut().write_all(req.as_bytes()).await.unwrap();
+        client.get_mut().flush().await.unwrap();
+
+        let resp = read_raw_response(&mut client, "GET", MAX_CAPTURE_BODY_BYTES)
+            .await
+            .expect("read 502 response");
+        assert_eq!(resp.status_code, 502);
+
+        env.proxy.stop().await;
+        let mut proxy_errors = Vec::new();
+        while let Ok(ev) = env.events.try_recv() {
+            if let ProxyEvent::Error(msg) = ev {
+                proxy_errors.push(msg);
+            }
+        }
+        assert!(
+            proxy_errors.is_empty(),
+            "per-request target connection refusal must not emit ProxyEvent::Error, got: {proxy_errors:?}"
+        );
+    })
+    .await
+    .expect("timeout");
+}
