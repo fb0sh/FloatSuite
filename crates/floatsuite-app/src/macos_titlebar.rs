@@ -2,7 +2,52 @@
 //! sit cleanly centered inside FloatSuite's floating Winc-style top bar without attaching an
 //! `NSToolbar` (which would intercept clicks on custom top-bar controls).
 
+use std::cell::Cell;
+
 use cpui::Ui;
+
+thread_local! {
+    static ALT_MODIFIER_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Overrides live Alt/Option modifier detection on the current thread (used by headless UI tests).
+pub fn set_alt_modifier_override_for_test(value: Option<bool>) {
+    ALT_MODIFIER_TEST_OVERRIDE.with(|cell| cell.set(value));
+}
+
+#[cfg(target_os = "macos")]
+fn platform_alt_modifier_held() -> bool {
+    use objc2::{class, msg_send};
+    /// `NSEventModifierFlagOption` (`1 << 19`).
+    const MOD_OPTION: usize = 1 << 19;
+    // SAFETY: `+[NSEvent modifierFlags]` is an AppKit class getter returning the current modifier
+    // bitmask (`NSUInteger`) without allocating or requesting system privacy permissions.
+    let flags: usize = unsafe { msg_send![class!(NSEvent), modifierFlags] };
+    (flags & MOD_OPTION) != 0
+}
+
+#[cfg(target_os = "windows")]
+fn platform_alt_modifier_held() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_MENU};
+    // SAFETY: `GetKeyState` queries the thread's input queue state with no side effects.
+    unsafe { (GetKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn platform_alt_modifier_held() -> bool {
+    false
+}
+
+/// Returns `true` when Alt (Option on macOS) is currently held.
+pub fn is_alt_modifier_held(ui: &Ui<'_>) -> bool {
+    if let Some(ov) = ALT_MODIFIER_TEST_OVERRIDE.with(Cell::get) {
+        return ov;
+    }
+    if ui.input().shortcuts.iter().any(|s| s.mods.alt) {
+        return true;
+    }
+    platform_alt_modifier_held()
+}
 
 /// Measured macOS traffic-light geometry in logical window coordinates (origin at top-left).
 #[derive(Debug, Clone, Copy)]

@@ -539,6 +539,55 @@ pub fn toggle_checkbox_line(content: &str, line_no: usize) -> Option<String> {
     Some(out)
 }
 
+/// Alt+Click fold/unfold all: folds or unfolds the clicked heading together with all nested
+/// subheadings beneath it, or (when the clicked heading has no subheadings) all headings in the
+/// document.
+fn toggle_fold_all_headings(
+    blocks: &[MdDocBlock],
+    clicked_line: usize,
+    collapsing: bool,
+    folded: &mut HashSet<usize>,
+) {
+    let mut subtree_lines: Vec<usize> = Vec::new();
+    let mut clicked_level: Option<u8> = None;
+    for b in blocks {
+        if let MdDocBlock::Heading {
+            level, start_line, ..
+        } = b
+        {
+            if let Some(base_lvl) = clicked_level {
+                if *level <= base_lvl {
+                    break;
+                }
+                subtree_lines.push(*start_line);
+            } else if *start_line == clicked_line {
+                clicked_level = Some(*level);
+                subtree_lines.push(*start_line);
+            }
+        }
+    }
+    let targets: Vec<usize> = if subtree_lines.len() > 1 {
+        subtree_lines
+    } else {
+        blocks
+            .iter()
+            .filter_map(|b| match b {
+                MdDocBlock::Heading { start_line, .. } => Some(*start_line),
+                _ => None,
+            })
+            .collect()
+    };
+    if collapsing {
+        for line in targets {
+            folded.insert(line);
+        }
+    } else {
+        for line in targets {
+            folded.remove(&line);
+        }
+    }
+}
+
 /// Unfolds any ancestor headings in `folded` that currently cover `target_line`.
 pub fn unfold_ancestors_for_line(
     blocks: &[MdDocBlock],
@@ -1105,10 +1154,13 @@ fn show_markdown_preview(
     }
 
     // Apply interactions after UI pass
-    if let Some(line) = toggle_fold
-        && !file.md_folded_headings.remove(&line)
-    {
-        file.md_folded_headings.insert(line);
+    if let Some(line) = toggle_fold {
+        if crate::macos_titlebar::is_alt_modifier_held(ui) {
+            let collapsing = !file.md_folded_headings.contains(&line);
+            toggle_fold_all_headings(blocks, line, collapsing, &mut file.md_folded_headings);
+        } else if !file.md_folded_headings.remove(&line) {
+            file.md_folded_headings.insert(line);
+        }
     }
 
     if let Some(line) = toggle_checkbox
@@ -1491,7 +1543,11 @@ fn render_heading_block(
                                 .small()
                                 .ghost()
                                 .aria_label(label.as_str())
-                                .tooltip(if folded { "展开此节" } else { "折叠此节" });
+                                .tooltip(if folded {
+                                    "展开此节（Alt+点击 全展开）"
+                                } else {
+                                    "折叠此节（Alt+点击 全折叠）"
+                                });
                             if btn.clicked() {
                                 *toggle_fold = Some(start_line);
                             }

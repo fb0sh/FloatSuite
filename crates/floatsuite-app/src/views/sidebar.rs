@@ -205,6 +205,11 @@ enum SidebarAction {
         delta: isize,
     },
     TogglePinnedDir(PathBuf),
+    SetDirExpandedRecursive {
+        path: PathBuf,
+        expanded: bool,
+        in_pinned: bool,
+    },
     RestoreDirExpanded(PathBuf, bool),
     RestorePinnedDirExpanded(PathBuf, bool),
     OpenProxy,
@@ -687,42 +692,16 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     let primary_selected_snapshot = app.tree_selected.clone();
                     let multi_selected_snapshot: Option<BTreeSet<PathBuf>> =
                         (app.tree_selection.len() > 1).then(|| app.tree_selection.clone());
-                    let expanded_renderable: Vec<PathBuf> = app
-                        .tree_expanded
-                        .iter()
-                        .filter(|p| {
-                            resolve_renderable_dir(
-                                p,
-                                ws_plugins_dir,
-                                ws_chat_dir,
-                                Some(global_config_dir),
-                                Some(global_plugins_dir),
-                            )
-                            .is_some()
-                        })
-                        .cloned()
-                        .collect();
-                    let pinned_expanded_renderable: Vec<PathBuf> = if ws_root.is_some()
+                    let expanded_snapshot = app.tree_expanded.clone();
+                    let pinned_expanded_snapshot = if ws_root.is_some()
                         && !app.tree_pinned.is_empty()
                         && !app.pinned_tree_expanded.is_empty()
                     {
-                        app.pinned_tree_expanded
-                            .iter()
-                            .filter(|p| {
-                                resolve_renderable_dir(
-                                    p,
-                                    ws_plugins_dir,
-                                    ws_chat_dir,
-                                    Some(global_config_dir),
-                                    Some(global_plugins_dir),
-                                )
-                                .is_some()
-                            })
-                            .cloned()
-                            .collect()
+                        app.pinned_tree_expanded.clone()
                     } else {
-                        Vec::new()
+                        BTreeSet::new()
                     };
+                    let alt_held = crate::macos_titlebar::is_alt_modifier_held(ui);
                     let ctx = TreeRenderCtx {
                         ws_root,
                         plugins_dir: ws_plugins_dir,
@@ -735,9 +714,10 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         history_db: ws_history_db,
                         protected_paths: &paths_cache.protected_paths,
                         has_clipboard,
+                        alt_held,
                         primary_selected: primary_selected_snapshot.as_deref(),
                         selected_paths: multi_selected_snapshot.as_ref(),
-                        expanded_renderable: &expanded_renderable,
+                        expanded_paths: &expanded_snapshot,
                         pinned_items: &app.tree_pinned,
                         global_catalog: &app.plugins.global_catalog,
                         plugin_manager: app.backend.plugin_manager(),
@@ -813,7 +793,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         let needs_scroll =
                             !app.pinned_tree_expanded.is_empty() || pinned_nodes.len() > 6;
                         let pinned_ctx = TreeRenderCtx {
-                            expanded_renderable: &pinned_expanded_renderable,
+                            expanded_paths: &pinned_expanded_snapshot,
                             badge_section: BadgeSection::Pinned,
                             in_pinned_section: true,
                             ..ctx
@@ -1488,6 +1468,41 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     app.pinned_tree_expanded.insert(dir);
                 }
             }
+            SidebarAction::SetDirExpandedRecursive {
+                path,
+                expanded,
+                in_pinned,
+            } => {
+                let ws_fs = app.workspace.as_ref().map(|ws| ws.floatsuite_dir());
+                let global_root = app.global_dir.root.as_path();
+                let mut dirs = Vec::new();
+                if let Some(node) = find_node_in_all_trees(
+                    &app.floatsuite_tree,
+                    &app.global_tree,
+                    &app.file_tree,
+                    ws_fs.as_deref(),
+                    global_root,
+                    &path,
+                ) {
+                    collect_dir_paths_recursive(node, &mut dirs);
+                } else {
+                    dirs.push(path);
+                }
+                let set = if in_pinned {
+                    &mut app.pinned_tree_expanded
+                } else {
+                    &mut app.tree_expanded
+                };
+                if expanded {
+                    for d in dirs {
+                        set.insert(d);
+                    }
+                } else {
+                    for d in dirs {
+                        set.remove(&d);
+                    }
+                }
+            }
             SidebarAction::RestoreDirExpanded(dir_path, was_open) => {
                 if was_open {
                     app.tree_expanded.insert(dir_path);
@@ -1806,9 +1821,10 @@ struct TreeRenderCtx<'a> {
     history_db: Option<&'a Path>,
     protected_paths: &'a HashSet<PathBuf>,
     has_clipboard: bool,
+    alt_held: bool,
     primary_selected: Option<&'a Path>,
     selected_paths: Option<&'a BTreeSet<PathBuf>>,
-    expanded_renderable: &'a [PathBuf],
+    expanded_paths: &'a BTreeSet<PathBuf>,
     pinned_items: &'a [PinnedTreeItem],
     global_catalog: &'a [GlobalPluginCatalogItem],
     plugin_manager: &'a PluginManager,
@@ -2240,8 +2256,7 @@ fn render_tree_node(
     if node.is_dir {
         let dir_path = path;
         let renderable_kind = ctx.renderable_kind(dir_path);
-        let was_expanded = renderable_kind.is_some()
-            && ctx.expanded_renderable.iter().any(|p| p.as_path() == dir_path);
+        let was_expanded = ctx.expanded_paths.contains(dir_path);
         let icon = icon_for_dir(
             dir_path,
             ctx.global_root,
@@ -2266,7 +2281,26 @@ fn render_tree_node(
             });
         let ui = tree.ui();
         let mods = ui.input().shift || ui.input().command;
-        if renderable_kind.is_some() {
+        // Winc-style Alt+Click (Option+Click on macOS) on either the folder row or its leading
+        // chevron arrow recursively expands or collapses the entire directory subtree.
+        let arrow_alt_clicked = ctx.alt_held
+            && !mods
+            && ui.input().released
+            && !ui.input().cancel
+            && !resp.clicked()
+            && ui.input().pointer.is_some_and(|(px, py)| {
+                let r = resp.rect();
+                let arrow_right = r.x + 8.0 + (depth as f32) * 16.0 + 20.0;
+                px >= r.x && px <= arrow_right && py >= r.y && py <= r.y + r.h
+            });
+        let alt_recursive_click = (ctx.alt_held && !mods && resp.clicked()) || arrow_alt_clicked;
+        if alt_recursive_click {
+            *action = Some(SidebarAction::SetDirExpandedRecursive {
+                path: dir_path.to_path_buf(),
+                expanded: !was_expanded,
+                in_pinned: ctx.in_pinned_section,
+            });
+        } else if renderable_kind.is_some() {
             // Undo any pending double-click/Enter auto-toggle scheduled by cpui::Tree on the
             // previous frame so ONLY the leading chevron arrow (or Left/Right) expands a
             // renderable directory (`.floatsuite/config`, `.floatsuite/plugins`, `*.plugin/`).
@@ -2503,6 +2537,31 @@ fn render_dir_context_menu(
             *action = Some(SidebarAction::PromptNewFolder {
                 parent_dir: dir_buf.clone(),
             });
+        }
+        if node.children.iter().any(|c| c.is_dir) {
+            ui.menu_separator();
+            if ui
+                .menu_item("全部展开")
+                .icon(IconName::ChevronDown)
+                .clicked()
+            {
+                *action = Some(SidebarAction::SetDirExpandedRecursive {
+                    path: dir_buf.clone(),
+                    expanded: true,
+                    in_pinned: ctx.in_pinned_section,
+                });
+            }
+            if ui
+                .menu_item("全部折叠")
+                .icon(IconName::ChevronRight)
+                .clicked()
+            {
+                *action = Some(SidebarAction::SetDirExpandedRecursive {
+                    path: dir_buf.clone(),
+                    expanded: false,
+                    in_pinned: ctx.in_pinned_section,
+                });
+            }
         }
         if ctx.ws_root.is_some() {
             let is_pinned = ctx.is_pinned(dir_path);
@@ -2931,6 +2990,18 @@ fn icon_for_dir(
         renderable_kind
             .map(renderable_dir_icon)
             .unwrap_or(IconName::Folder)
+    }
+}
+
+fn collect_dir_paths_recursive(node: &FileTreeNode, out: &mut Vec<PathBuf>) {
+    if !node.is_dir {
+        return;
+    }
+    out.push(node.path.clone());
+    for child in &node.children {
+        if child.is_dir {
+            collect_dir_paths_recursive(child, out);
+        }
     }
 }
 

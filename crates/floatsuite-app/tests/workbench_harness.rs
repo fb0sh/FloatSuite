@@ -8644,4 +8644,121 @@ fn ai_custom_model_profiles_configure_limits_reasoning_map_vision_and_context_br
     );
 }
 
+#[test]
+fn winc_alt_click_expands_and_collapses_entire_directory_subtree_and_markdown_headings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let deep_a = dir.path().join("pkg/a/b/c");
+    let deep_d = dir.path().join("pkg/d/e");
+    fs::create_dir_all(&deep_a).expect("mkdir deep_a");
+    fs::create_dir_all(&deep_d).expect("mkdir deep_d");
+    fs::write(deep_a.join("leaf.txt"), "leaf").expect("write leaf");
+    fs::write(deep_d.join("other.txt"), "other").expect("write other");
+    let md_path = dir.path().join("guide.md");
+    fs::write(
+        &md_path,
+        "# Top\n\nintro\n\n## Sub A\n\nbody A\n\n### Leaf A1\n\ndeep A1\n\n## Sub B\n\nbody B\n",
+    )
+    .expect("write md");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+    h.frame();
+
+    let pkg_dir = dir.path().join("pkg");
+    let a_dir = dir.path().join("pkg/a");
+    let b_dir = dir.path().join("pkg/a/b");
+    let c_dir = dir.path().join("pkg/a/b/c");
+    let d_dir = dir.path().join("pkg/d");
+    let e_dir = dir.path().join("pkg/d/e");
+
+    assert!(!h.app.tree_expanded.contains(&pkg_dir));
+
+    // 1) Alt+Click on collapsed `pkg` folder row -> recursively expands ALL nested folders!
+    floatsuite_app::macos_titlebar::set_alt_modifier_override_for_test(Some(true));
+    h.click(Role::TreeItem, "pkg");
+    floatsuite_app::macos_titlebar::set_alt_modifier_override_for_test(None);
+    h.frame();
+    h.frame();
+
+    for p in [&pkg_dir, &a_dir, &b_dir, &c_dir, &d_dir, &e_dir] {
+        assert!(
+            h.app.tree_expanded.contains(p),
+            "Alt+Click on collapsed folder must expand descendant {}",
+            p.display()
+        );
+    }
+
+    // 2) Alt+Click on expanded `pkg` folder row -> recursively collapses ALL nested folders!
+    floatsuite_app::macos_titlebar::set_alt_modifier_override_for_test(Some(true));
+    h.click(Role::TreeItem, "pkg");
+    floatsuite_app::macos_titlebar::set_alt_modifier_override_for_test(None);
+    h.frame();
+    h.frame();
+
+    for p in [&pkg_dir, &a_dir, &b_dir, &c_dir, &d_dir, &e_dir] {
+        assert!(
+            !h.app.tree_expanded.contains(p),
+            "Alt+Click on expanded folder must collapse descendant {}",
+            p.display()
+        );
+    }
+
+    // 3) Alt+Click directly on the leading chevron arrow of `pkg` -> also expands ALL descendants!
+    let pkg_rect = h.get(Role::TreeItem, "pkg").rect();
+    floatsuite_app::macos_titlebar::set_alt_modifier_override_for_test(Some(true));
+    h.click_at((pkg_rect.x + 14.0, pkg_rect.y + pkg_rect.h * 0.5));
+    floatsuite_app::macos_titlebar::set_alt_modifier_override_for_test(None);
+    h.frame();
+    h.frame();
+
+    for p in [&pkg_dir, &a_dir, &b_dir, &c_dir, &d_dir, &e_dir] {
+        assert!(
+            h.app.tree_expanded.contains(p),
+            "Alt+Click on folder chevron arrow must expand descendant {}",
+            p.display()
+        );
+    }
+
+    // 4) Markdown preview: Alt+Click on `# Top` fold chevron folds ALL descendant headings,
+    //    and Alt+Click again unfolds ALL of them!
+    h.app.open_file_tab(md_path);
+    h.frame();
+    h.frame();
+    let file_id = match h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::File(fid)) => fid,
+        other => panic!("expected markdown file tab, got {other:?}"),
+    };
+    let fold_btn = h.get(Role::Button, "折叠标题第 1 行").rect();
+    floatsuite_app::macos_titlebar::set_alt_modifier_override_for_test(Some(true));
+    h.click_at((fold_btn.x + fold_btn.w * 0.5, fold_btn.y + fold_btn.h * 0.5));
+    floatsuite_app::macos_titlebar::set_alt_modifier_override_for_test(None);
+    h.frame();
+    let folded_count = h.app.files[&file_id].md_folded_headings.len();
+    assert!(
+        folded_count >= 4,
+        "Alt+Click on top Markdown heading must fold all nested headings, got {folded_count}"
+    );
+
+    let unfold_btn = h.get(Role::Button, "展开标题第 1 行").rect();
+    floatsuite_app::macos_titlebar::set_alt_modifier_override_for_test(Some(true));
+    h.click_at((
+        unfold_btn.x + unfold_btn.w * 0.5,
+        unfold_btn.y + unfold_btn.h * 0.5,
+    ));
+    floatsuite_app::macos_titlebar::set_alt_modifier_override_for_test(None);
+    h.frame();
+    assert!(
+        h.app.files[&file_id].md_folded_headings.is_empty(),
+        "Alt+Click on folded top Markdown heading must unfold all nested headings"
+    );
+}
+
 
