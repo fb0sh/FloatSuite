@@ -2334,7 +2334,7 @@ pub struct BackendBridge {
     workspace_watch_cancel: Option<Arc<AtomicBool>>,
     global_watch_cancel: Option<Arc<AtomicBool>>,
     models_dev_cache: ModelsDevCache,
-    ai_cancel_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    ai_cancel_txs: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
 }
 
 impl BackendBridge {
@@ -2447,7 +2447,7 @@ impl BackendBridge {
             workspace_watch_cancel: None,
             global_watch_cancel: None,
             models_dev_cache: Arc::new(Mutex::new(None)),
-            ai_cancel_tx: Arc::new(Mutex::new(None)),
+            ai_cancel_txs: Arc::new(Mutex::new(HashMap::new())),
         };
         bridge.start_global_watch(&global_root);
         bridge
@@ -2816,13 +2816,14 @@ impl BackendBridge {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
             let mut guard = self
-                .ai_cancel_tx
+                .ai_cancel_txs
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(prev) = guard.replace(cancel_tx) {
+            if let Some(prev) = guard.insert(request_id, cancel_tx) {
                 let _ = prev.send(true);
             }
         }
+        let cancel_map = Arc::clone(&self.ai_cancel_txs);
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         let workspace_gen = self.workspace_gen();
@@ -2923,6 +2924,12 @@ impl BackendBridge {
                 },
             )
             .await;
+            {
+                let mut guard = cancel_map
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard.remove(&request_id);
+            }
             let (cancelled, hit_tool_round_limit, truncated_by_length, rounds_used, result) =
                 match outcome {
                     Ok(meta) => (
@@ -3091,6 +3098,112 @@ impl BackendBridge {
             });
     }
 
+    /// Persists an AI session synchronously to `<chat_dir>/<title>.chat`, renaming placeholder
+    /// `新对话.chat` files once a real title is derived. Used by both [`Self::save_ai_session`]
+    /// and shutdown/workspace-switch flushes so in-flight agent progress is never lost.
+    pub fn save_ai_session_to_disk(
+        chat_dir: &Path,
+        existing_path: Option<&Path>,
+        title: &str,
+        messages: Vec<PersistedAiMessage>,
+    ) -> Result<(PathBuf, Option<PathBuf>), String> {
+        let now = now_unix_secs();
+        let clean_title = if title.trim().is_empty() {
+            "新对话".to_owned()
+        } else {
+            title.trim().to_owned()
+        };
+
+        let prev_meta = match existing_path {
+            Some(old) if old.exists() => match read_chat_file_checked(old) {
+                Ok(checked) if checked.corrupt_lines > 0 => {
+                    return Err(format!(
+                        "对话文件包含 {} 行损坏记录，已阻止自动覆写以防数据丢失: {}",
+                        checked.corrupt_lines,
+                        old.display()
+                    ));
+                }
+                Ok(checked) => Some(checked.doc.meta),
+                Err(err) => {
+                    return Err(format!(
+                        "读取对话文件失败，已阻止自动覆写以防数据丢失: {err}"
+                    ));
+                }
+            },
+            _ => None,
+        };
+
+        let (target_path, old_to_remove) = match existing_path {
+            Some(old) => {
+                let old_stem = old.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let is_placeholder = old_stem == "新对话"
+                    || old_stem == "新会话"
+                    || old_stem.starts_with("新对话 (")
+                    || old_stem.starts_with("新会话 (");
+                let has_real_title = clean_title != "新对话" && clean_title != "新会话";
+                if is_placeholder && has_real_title {
+                    let renamed = unique_chat_path(chat_dir, &clean_title, Some(old));
+                    let remove = (renamed != old).then(|| old.to_path_buf());
+                    (renamed, remove)
+                } else {
+                    (old.to_path_buf(), None)
+                }
+            }
+            None => (unique_chat_path(chat_dir, &clean_title, None), None),
+        };
+
+        let effective_title = match &prev_meta {
+            Some(m) if old_to_remove.is_none() && existing_path.is_some() => {
+                let stem = target_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&m.title);
+                if stem.is_empty() {
+                    m.title.clone()
+                } else {
+                    stem.to_owned()
+                }
+            }
+            _ => {
+                let sanitized = sanitize_chat_filename(&clean_title);
+                if sanitized.is_empty() {
+                    clean_title
+                } else {
+                    sanitized
+                }
+            }
+        };
+
+        let meta = ChatFileMeta {
+            id: prev_meta
+                .as_ref()
+                .map(|m| m.id.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(new_chat_id),
+            title: effective_title,
+            created_at: prev_meta
+                .as_ref()
+                .map(|m| m.created_at)
+                .filter(|&c| c > 0)
+                .unwrap_or(now),
+            updated_at: now,
+            model: prev_meta.as_ref().and_then(|m| m.model.clone()),
+            reasoning_effort: prev_meta.as_ref().and_then(|m| m.reasoning_effort.clone()),
+        };
+        let doc = ChatFileDocument {
+            meta,
+            messages: persisted_to_chat_messages(messages),
+        };
+
+        write_chat_file(&target_path, &doc).map_err(|err| format!("保存对话文件失败: {err}"))?;
+        if let Some(old_rm) = &old_to_remove
+            && old_rm.exists()
+        {
+            let _ = std::fs::remove_file(old_rm);
+        }
+        Ok((target_path, old_to_remove))
+    }
+
     /// Persists an AI session as JSONL to `<workspace>/.floatsuite/chat/<title>.chat` on the
     /// background pool. Renames placeholder `新对话.chat` files once a real title is derived.
     pub fn save_ai_session(
@@ -3119,151 +3232,37 @@ impl BackendBridge {
         let event_tx = self.event_tx.clone();
         let wake = self.wake_callback();
         self.runtime.spawn_blocking(move || {
-            let now = now_unix_secs();
-            let clean_title = if title.trim().is_empty() {
-                "新对话".to_owned()
-            } else {
-                title.trim().to_owned()
-            };
-
-            let prev_meta = match existing_path.as_deref() {
-                Some(old) if old.exists() => match read_chat_file_checked(old) {
-                    Ok(checked) if checked.corrupt_lines > 0 => {
-                        let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::Error(
-                            format!(
-                                "对话文件包含 {} 行损坏记录，已阻止自动覆写以防数据丢失: {}",
-                                checked.corrupt_lines,
-                                old.display()
-                            ),
-                        )));
-                        let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionSaved {
-                            workspace_gen,
-                            session_gen,
-                            session_id: None,
-                            saved_path: None,
-                            old_path: existing_path,
-                            sessions: None,
-                            chat_files: None,
-                        }));
-                        wake();
-                        return;
+            let (saved_id, saved_path, old_path_out, sessions, chat_files) =
+                match Self::save_ai_session_to_disk(
+                    &chat_dir,
+                    existing_path.as_deref(),
+                    &title,
+                    messages,
+                ) {
+                    Ok((target_path, old_to_remove)) => {
+                        let list = list_chat_files(&chat_dir);
+                        let sess = chat_summaries_to_ai_sessions(&list);
+                        let sid = chat_path_session_id(&target_path);
+                        (
+                            Some(sid),
+                            Some(target_path),
+                            old_to_remove.or(existing_path),
+                            Some(sess),
+                            Some(list),
+                        )
                     }
-                    Ok(checked) => Some(checked.doc.meta),
                     Err(err) => {
-                        let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::Error(
-                            format!("读取对话文件失败，已阻止自动覆写以防数据丢失: {err}"),
-                        )));
-                        let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionSaved {
-                            workspace_gen,
-                            session_gen,
-                            session_id: None,
-                            saved_path: None,
-                            old_path: existing_path,
-                            sessions: None,
-                            chat_files: None,
-                        }));
-                        wake();
-                        return;
+                        let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::Error(err)));
+                        (None, None, existing_path, None, None)
                     }
-                },
-                _ => None,
-            };
-
-            let (target_path, old_to_remove) = match existing_path.as_deref() {
-                Some(old) => {
-                    let old_stem = old.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                    let is_placeholder = old_stem == "新对话"
-                        || old_stem == "新会话"
-                        || old_stem.starts_with("新对话 (")
-                        || old_stem.starts_with("新会话 (");
-                    let has_real_title = clean_title != "新对话" && clean_title != "新会话";
-                    if is_placeholder && has_real_title {
-                        let renamed = unique_chat_path(&chat_dir, &clean_title, Some(old));
-                        let remove = (renamed != old).then(|| old.to_path_buf());
-                        (renamed, remove)
-                    } else {
-                        (old.to_path_buf(), None)
-                    }
-                }
-                None => (unique_chat_path(&chat_dir, &clean_title, None), None),
-            };
-
-            let effective_title = match &prev_meta {
-                Some(m) if old_to_remove.is_none() && existing_path.is_some() => {
-                    // Keep user-renamed filename stem if the file wasn't a placeholder.
-                    let stem = target_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&m.title);
-                    if stem.is_empty() {
-                        m.title.clone()
-                    } else {
-                        stem.to_owned()
-                    }
-                }
-                _ => {
-                    let sanitized = sanitize_chat_filename(&clean_title);
-                    if sanitized.is_empty() {
-                        clean_title
-                    } else {
-                        sanitized
-                    }
-                }
-            };
-
-            let meta = ChatFileMeta {
-                id: prev_meta
-                    .as_ref()
-                    .map(|m| m.id.clone())
-                    .filter(|id| !id.is_empty())
-                    .unwrap_or_else(new_chat_id),
-                title: effective_title,
-                created_at: prev_meta
-                    .as_ref()
-                    .map(|m| m.created_at)
-                    .filter(|&c| c > 0)
-                    .unwrap_or(now),
-                updated_at: now,
-                model: prev_meta.as_ref().and_then(|m| m.model.clone()),
-                reasoning_effort: prev_meta.as_ref().and_then(|m| m.reasoning_effort.clone()),
-            };
-            let doc = ChatFileDocument {
-                meta,
-                messages: persisted_to_chat_messages(messages),
-            };
-
-            let write_res = write_chat_file(&target_path, &doc);
-            let saved = match &write_res {
-                Ok(()) => true,
-                Err(err) => {
-                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::Error(format!(
-                        "保存对话文件失败: {err}"
-                    ))));
-                    false
-                }
-            };
-            if saved
-                && let Some(old_rm) = &old_to_remove
-                && old_rm.exists()
-            {
-                let _ = std::fs::remove_file(old_rm);
-            }
-
-            let (saved_id, saved_path, sessions, chat_files) = if saved {
-                let list = list_chat_files(&chat_dir);
-                let sess = chat_summaries_to_ai_sessions(&list);
-                let sid = chat_path_session_id(&target_path);
-                (Some(sid), Some(target_path), Some(sess), Some(list))
-            } else {
-                (None, None, None, None)
-            };
+                };
 
             let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::AiSessionSaved {
                 workspace_gen,
                 session_gen,
                 session_id: saved_id,
                 saved_path,
-                old_path: old_to_remove.or(existing_path),
+                old_path: old_path_out,
                 sessions,
                 chat_files,
             }));
@@ -3298,13 +3297,24 @@ impl BackendBridge {
         });
     }
 
-    /// Cancels the currently active AI chat completion request, if any.
-    pub fn cancel_ai_chat(&self) {
+    /// Cancels a specific in-flight AI chat completion request by `request_id`.
+    pub fn cancel_ai_chat_request(&self, request_id: u64) {
         let mut guard = self
-            .ai_cancel_tx
+            .ai_cancel_txs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(tx) = guard.take() {
+        if let Some(tx) = guard.remove(&request_id) {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Cancels all currently active AI chat completion requests (used on workspace close/switch).
+    pub fn cancel_ai_chat(&self) {
+        let mut guard = self
+            .ai_cancel_txs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (_, tx) in guard.drain() {
             let _ = tx.send(true);
         }
     }

@@ -1023,3 +1023,85 @@ fn demo() {}
         "clicking outside floating TOC must dismiss it"
     );
 }
+
+#[test]
+fn harness_ai_agent_activity_preserved_across_tab_switch_and_reopen() {
+    use floatsuite_app::TabKind;
+    use floatsuite_app::state::AiToolCallStep;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    let history_tab_id = h.app.active_tab_id.expect("history tab");
+
+    // Open a main-area AiChat tab with a live streaming agent turn + tool call.
+    h.app.open_ai_chat_tab(None);
+    let chat_tab_id = h.app.active_tab_id.expect("chat tab");
+    let mut assistant = make_assistant_msg(2, "正在按新版 SDK 重写插件核心模块…");
+    assistant.tool_calls.push(AiToolCallStep {
+        id: "tc-live-1".to_owned(),
+        name: "read_file".to_owned(),
+        summary: "读取 framework-fingerprint.plugin/index.js".to_owned(),
+        output_preview: "320 行".to_owned(),
+        ok: true,
+        done: true,
+    });
+    h.app.ai.messages = vec![make_user_msg(1, "升级了SDK 你重写吧"), assistant];
+    h.app.ai.sending = true;
+    h.frame();
+    h.frame();
+
+    assert!(
+        h.find(Role::Button, "停止 AI 生成").is_some(),
+        "active AiChat tab must show live Stop button while agent is running"
+    );
+
+    // Switch away to History tab -> AiChat tab pill shows live running dot (`●`).
+    h.app.activate_tab(history_tab_id);
+    h.frame();
+    assert!(
+        h.find(Role::Button, "AI 对话 ●").is_some(),
+        "AiChat tab must show live running indicator while viewing another tab"
+    );
+
+    // Click the AiChat tab pill to return -> agent activity & Stop button must still be visible!
+    h.click(Role::Button, "AI 对话 ●");
+    h.frame();
+    h.frame();
+    assert!(h.app.ai.sending, "returning to AiChat tab must not cancel running agent");
+    assert!(
+        h.find(Role::Button, "停止 AI 生成").is_some(),
+        "returning to AiChat tab must still render live Stop button"
+    );
+    assert!(
+        h.app
+            .ai
+            .messages
+            .last()
+            .is_some_and(|m| m.tool_calls.len() == 1 && m.content.contains("重写插件核心模块")),
+        "returning to AiChat tab must preserve tool calls and streamed text"
+    );
+
+    // Close the AiChat tab while running, then reopen via `open_latest_ai_chat_tab` -> still live!
+    h.app.close_tab(chat_tab_id);
+    h.frame();
+    assert!(
+        h.app.has_any_ai_busy(),
+        "closing AiChat tab must keep agent running in the background"
+    );
+    h.app.open_latest_ai_chat_tab();
+    h.frame();
+    h.frame();
+    let reopened_is_ai = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .is_some_and(|t| matches!(t.kind, TabKind::AiChat(_)));
+    assert!(reopened_is_ai, "open_latest_ai_chat_tab must reopen the running AI tab");
+    assert!(
+        h.find(Role::Button, "停止 AI 生成").is_some(),
+        "reopened AiChat tab must still show live running agent UI"
+    );
+}

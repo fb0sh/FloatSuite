@@ -1277,6 +1277,10 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                             };
                             let label_text = if matches!(kind, TabKind::Proxy) && queue_len > 0 {
                                 format!("{title} •{queue_len}")
+                            } else if let TabKind::AiChat(cid) = kind
+                                && app.is_ai_chat_tab_busy(cid)
+                            {
+                                format!("{title} ●")
                             } else {
                                 title.clone()
                             };
@@ -2986,10 +2990,16 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     });
                 });
 
-                let ai_theme = if ai_visible {
+                let ai_busy = app.has_any_ai_busy();
+                let ai_theme = if ai_visible || ai_busy {
                     active_footer_theme
                 } else {
                     footer_theme
+                };
+                let ai_tooltip = if ai_busy {
+                    format!("AI 助手 · Agent 正在后台运行 ({toggle_ai_key})")
+                } else {
+                    format!("AI 助手 ({toggle_ai_key})")
                 };
                 let ai_btn = ui
                     .row()
@@ -3005,7 +3015,7 @@ fn show_status_bar(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 .small()
                                 .ghost()
                                 .aria_label("切换 AI 面板")
-                                .tooltip(format_args!("AI 助手 ({toggle_ai_key})"))
+                                .tooltip(ai_tooltip.as_str())
                                 .response()
                         })
                     });

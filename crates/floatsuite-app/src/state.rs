@@ -2213,6 +2213,53 @@ struct AiTokenCache {
     draft_tokens: u64,
 }
 
+/// Interval between incremental disk checkpoints while an AI agent is actively streaming text.
+const AI_LIVE_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(2_500);
+/// Maximum number of already-finished idle sessions retained in `background_sessions` so
+/// switching back shortly after completion preserves banners without unbounded memory growth.
+const MAX_IDLE_BACKGROUND_AI_SESSIONS: usize = 8;
+
+/// Snapshot of a background AI conversation session that was parked when the user switched to
+/// another `.chat` file or opened a fresh chat, allowing its in-flight agent loop (and pending
+/// disk saves) to keep running uninterrupted without losing tool calls or streaming replies.
+#[derive(Debug, Clone)]
+pub struct ParkedAiSession {
+    pub session_gen: u64,
+    pub request_id: u64,
+    pub compact_request_id: u64,
+    pub active_session_id: Option<i64>,
+    pub active_chat_path: Option<PathBuf>,
+    pub messages: Vec<AiChatMessage>,
+    pub sending: bool,
+    pub compacting: bool,
+    pub thinking_started_at: Option<std::time::Instant>,
+    pub last_usage_tokens: Option<u64>,
+    pub last_usage_msg_count: usize,
+    pub queued_prompts: Vec<AiQueuedPrompt>,
+    pub last_error: Option<String>,
+    pub plugin_draft: Option<AiPluginDraft>,
+    pub global_write_approved_for_session: bool,
+    pub compact_earlier_expanded: bool,
+    pub compact_notice: Option<String>,
+    pub hit_tool_round_limit: bool,
+    pub last_rounds_used: usize,
+    pub truncated_by_length: bool,
+    pub pending_after_compact: Option<PendingAiTurnAfterCompact>,
+    pub save_in_flight: bool,
+    pub save_pending: bool,
+    pub last_checkpoint_at: Option<std::time::Instant>,
+}
+
+impl ParkedAiSession {
+    pub fn is_busy(&self) -> bool {
+        self.sending || self.compacting
+    }
+
+    pub fn has_pending_io(&self) -> bool {
+        self.save_in_flight || self.save_pending
+    }
+}
+
 /// State for the AI assistant (persisted per workspace as JSONL files in `.floatsuite/chat/*.chat`).
 #[derive(Debug, Clone, Default)]
 pub struct AiState {
@@ -2223,6 +2270,10 @@ pub struct AiState {
     pub session_paths: HashMap<i64, PathBuf>,
     pub active_session_id: Option<i64>,
     pub active_chat_path: Option<PathBuf>,
+    /// Background AI sessions parked when switching away while an agent turn is in flight.
+    pub background_sessions: Vec<ParkedAiSession>,
+    /// Timestamp of the last incremental `.chat` checkpoint written while streaming.
+    pub last_checkpoint_at: Option<std::time::Instant>,
     /// `.chat` files observed with `corrupt_lines > 0` on load; guarded against silent overwrite.
     pub corrupt_chat_paths: HashSet<PathBuf>,
     pub cached_system_tokens: u64,
@@ -2553,6 +2604,9 @@ pub struct FloatSuiteApp {
     pub sqlite_req_seq: u64,
     pub terminals: HashMap<u64, TerminalTabState>,
     pub ai_chat_tabs: HashMap<u64, Option<PathBuf>>,
+    /// Maps each open `TabKind::AiChat(tab_id)` to the `session_gen` of the session it belongs to,
+    /// so unsaved tabs bind cleanly even after switching away and never reset their own running turn.
+    pub ai_chat_tab_gens: HashMap<u64, u64>,
     pub bottom_terminal_open: bool,
     pub bottom_terminal_height: f32,
     pub bottom_terminal_maximized: bool,
@@ -2815,6 +2869,7 @@ impl FloatSuiteApp {
             sqlite_req_seq: 0,
             terminals: HashMap::new(),
             ai_chat_tabs: HashMap::new(),
+            ai_chat_tab_gens: HashMap::new(),
             bottom_terminal_open: false,
             bottom_terminal_height: DEFAULT_BOTTOM_TERMINAL_HEIGHT,
             bottom_terminal_maximized: false,
@@ -3024,6 +3079,9 @@ impl FloatSuiteApp {
         let tree = ws
             .scan_tree()
             .map_err(|err| format!("扫描文件树失败: {err}"))?;
+        // Flush any in-flight active/background AI agent turns in the previous workspace before
+        // tearing down its store so tool calls and partial replies are persisted to `.chat`.
+        self.flush_all_running_ai_sessions_sync();
         let next_workspace_gen = self.workspace_gen.saturating_add(1);
         let (_, plugin_db_warning) = self
             .backend
@@ -3093,6 +3151,7 @@ impl FloatSuiteApp {
         self.databases.clear();
         self.terminals.clear();
         self.ai_chat_tabs.clear();
+        self.ai_chat_tab_gens.clear();
         self.tabs.clear();
         self.active_tab_id = None;
         self.rename_tab_id = None;
@@ -3880,6 +3939,33 @@ impl FloatSuiteApp {
             self.ai
                 .corrupt_chat_paths
                 .retain(|p| p != target && !p.starts_with(target));
+            // Cancel and prune any parked background AI session whose `.chat` file was deleted.
+            let mut removed_bg_reqs = Vec::new();
+            self.ai.background_sessions.retain(|bg| {
+                let matches = bg
+                    .active_chat_path
+                    .as_deref()
+                    .is_some_and(|p| p == target || p.starts_with(target));
+                if matches {
+                    removed_bg_reqs.push(bg.request_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            for req_id in removed_bg_reqs {
+                self.backend.cancel_ai_chat_request(req_id);
+                if self
+                    .ai
+                    .pending_write_approval
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == req_id)
+                {
+                    self.resolve_ai_write_approval(
+                        crate::ai_tools::AiWriteApprovalDecision::Deny,
+                    );
+                }
+            }
             // Keep right-sidebar / shared `self.ai` in sync if the deleted path covers the
             // active `.chat` session (prevents resurrecting the deleted file on next send).
             if self
@@ -3888,8 +3974,18 @@ impl FloatSuiteApp {
                 .as_deref()
                 .is_some_and(|p| p == target || p.starts_with(target))
             {
-                self.backend.cancel_ai_chat();
-                self.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::Deny);
+                let active_req_id = self.ai.request_id;
+                self.backend.cancel_ai_chat_request(active_req_id);
+                if self
+                    .ai
+                    .pending_write_approval
+                    .as_ref()
+                    .is_some_and(|p| p.request_id == active_req_id)
+                {
+                    self.resolve_ai_write_approval(
+                        crate::ai_tools::AiWriteApprovalDecision::Deny,
+                    );
+                }
                 self.ai.global_write_approved_for_session = false;
                 self.ai.active_chat_path = None;
                 self.ai.active_session_id = None;
@@ -4150,6 +4246,14 @@ impl FloatSuiteApp {
         {
             self.ai.active_session_id = Some(chat_path_session_id(&next));
             self.ai.active_chat_path = Some(next);
+        }
+        for bg in &mut self.ai.background_sessions {
+            if let Some(old_p) = bg.active_chat_path.as_deref()
+                && let Some(next) = remap(old_p)
+            {
+                bg.active_session_id = Some(chat_path_session_id(&next));
+                bg.active_chat_path = Some(next);
+            }
         }
         let mut next_session_paths = HashMap::with_capacity(self.ai.session_paths.len());
         let mut remapped_sids: HashMap<i64, (i64, String)> = HashMap::new();
@@ -4435,12 +4539,212 @@ impl FloatSuiteApp {
         prompt
     }
 
+    /// Returns `true` when any AI session (active or parked in background) is currently running
+    /// an agent turn or compacting context.
+    pub fn has_any_ai_busy(&self) -> bool {
+        self.ai.sending
+            || self.ai.compacting
+            || self.ai.background_sessions.iter().any(|b| b.is_busy())
+    }
+
+    /// Returns `true` when the given main-area `TabKind::AiChat(tab_id)` owns a live running
+    /// AI agent turn (either currently displayed in `self.ai` or parked in `background_sessions`).
+    pub fn is_ai_chat_tab_busy(&self, tab_id: u64) -> bool {
+        let tab_path = self.ai_chat_tabs.get(&tab_id).and_then(|p| p.as_deref());
+        let tab_gen = self.ai_chat_tab_gens.get(&tab_id).copied();
+        if self.ai.sending || self.ai.compacting {
+            let path_match = tab_path.is_some()
+                && self.ai.active_chat_path.as_deref() == tab_path;
+            let gen_match = tab_gen == Some(self.ai.session_gen);
+            if path_match || (tab_path.is_none() && gen_match) {
+                return true;
+            }
+        }
+        self.ai.background_sessions.iter().any(|bg| {
+            if !bg.is_busy() {
+                return false;
+            }
+            let path_match =
+                tab_path.is_some() && bg.active_chat_path.as_deref() == tab_path;
+            let gen_match = tab_gen == Some(bg.session_gen);
+            path_match || (tab_path.is_none() && gen_match)
+        })
+    }
+
+    fn find_parked_ai_session_by_path(&self, path: &Path) -> Option<usize> {
+        let sid = chat_path_session_id(path);
+        self.ai.background_sessions.iter().position(|bg| {
+            bg.active_chat_path.as_deref() == Some(path) || bg.active_session_id == Some(sid)
+        })
+    }
+
+    fn find_parked_ai_session_by_gen(&self, session_gen: u64) -> Option<usize> {
+        self.ai
+            .background_sessions
+            .iter()
+            .position(|bg| bg.session_gen == session_gen)
+    }
+
+    fn prune_idle_background_ai_sessions(&mut self) {
+        let idle_count = self
+            .ai
+            .background_sessions
+            .iter()
+            .filter(|bg| !bg.is_busy() && !bg.has_pending_io())
+            .count();
+        if idle_count <= MAX_IDLE_BACKGROUND_AI_SESSIONS {
+            return;
+        }
+        let mut to_drop = idle_count - MAX_IDLE_BACKGROUND_AI_SESSIONS;
+        self.ai.background_sessions.retain(|bg| {
+            if to_drop > 0 && !bg.is_busy() && !bg.has_pending_io() {
+                to_drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Parks the currently active AI session into `self.ai.background_sessions` when it is
+    /// actively running an agent turn / compaction or has an in-flight save, so switching tabs
+    /// or opening another `.chat` file never kills or discards live agent activity.
+    fn park_active_ai_session_if_busy(&mut self) {
+        if !self.ai.sending
+            && !self.ai.compacting
+            && !self.ai.save_in_flight
+            && !self.ai.save_pending
+        {
+            return;
+        }
+        if self.ai.messages.is_empty() && !self.ai.sending && !self.ai.compacting {
+            return;
+        }
+        let active_gen = self.ai.session_gen;
+        let active_path = self.ai.active_chat_path.clone();
+        self.ai.background_sessions.retain(|bg| {
+            bg.session_gen != active_gen
+                && (active_path.is_none() || bg.active_chat_path != active_path)
+        });
+        let parked = ParkedAiSession {
+            session_gen: self.ai.session_gen,
+            request_id: self.ai.request_id,
+            compact_request_id: self.ai.compact_request_id,
+            active_session_id: self.ai.active_session_id,
+            active_chat_path: self.ai.active_chat_path.clone(),
+            messages: std::mem::take(&mut self.ai.messages),
+            sending: self.ai.sending,
+            compacting: self.ai.compacting,
+            thinking_started_at: self.ai.thinking_started_at.take(),
+            last_usage_tokens: self.ai.last_usage_tokens.take(),
+            last_usage_msg_count: self.ai.last_usage_msg_count,
+            queued_prompts: std::mem::take(&mut self.ai.queued_prompts),
+            last_error: self.ai.last_error.take(),
+            plugin_draft: self.ai.plugin_draft.take(),
+            global_write_approved_for_session: self.ai.global_write_approved_for_session,
+            compact_earlier_expanded: self.ai.compact_earlier_expanded,
+            compact_notice: self.ai.compact_notice.take(),
+            hit_tool_round_limit: self.ai.hit_tool_round_limit,
+            last_rounds_used: self.ai.last_rounds_used,
+            truncated_by_length: self.ai.truncated_by_length,
+            pending_after_compact: self.ai.pending_after_compact.take(),
+            save_in_flight: self.ai.save_in_flight,
+            save_pending: self.ai.save_pending,
+            last_checkpoint_at: self.ai.last_checkpoint_at.take(),
+        };
+        self.ai.background_sessions.push(parked);
+        self.ai.sending = false;
+        self.ai.compacting = false;
+        self.ai.save_in_flight = false;
+        self.ai.save_pending = false;
+        self.ai.global_write_approved_for_session = false;
+        self.ai.last_usage_msg_count = 0;
+        self.ai.hit_tool_round_limit = false;
+        self.ai.last_rounds_used = 0;
+        self.ai.truncated_by_length = false;
+        self.prune_idle_background_ai_sessions();
+    }
+
+    /// Swaps a parked background AI session back into `self.ai` without cancelling it or
+    /// reloading stale data from disk.
+    fn restore_parked_ai_session(&mut self, idx: usize) {
+        if idx >= self.ai.background_sessions.len() {
+            return;
+        }
+        let parked = self.ai.background_sessions.remove(idx);
+        self.park_active_ai_session_if_busy();
+        self.ai.session_gen = parked.session_gen;
+        self.ai.request_id = parked.request_id;
+        self.ai.compact_request_id = parked.compact_request_id;
+        self.ai.active_session_id = parked.active_session_id;
+        self.ai.active_chat_path = parked.active_chat_path;
+        self.ai.messages = parked.messages;
+        self.ai.sending = parked.sending;
+        self.ai.compacting = parked.compacting;
+        self.ai.thinking_started_at = parked.thinking_started_at;
+        self.ai.last_usage_tokens = parked.last_usage_tokens;
+        self.ai.last_usage_msg_count = parked.last_usage_msg_count;
+        self.ai.queued_prompts = parked.queued_prompts;
+        self.ai.last_error = parked.last_error;
+        self.ai.plugin_draft = parked.plugin_draft;
+        self.ai.global_write_approved_for_session = parked.global_write_approved_for_session;
+        self.ai.compact_earlier_expanded = parked.compact_earlier_expanded;
+        self.ai.compact_notice = parked.compact_notice;
+        self.ai.hit_tool_round_limit = parked.hit_tool_round_limit;
+        self.ai.last_rounds_used = parked.last_rounds_used;
+        self.ai.truncated_by_length = parked.truncated_by_length;
+        self.ai.pending_after_compact = parked.pending_after_compact;
+        self.ai.save_in_flight = parked.save_in_flight;
+        self.ai.save_pending = parked.save_pending;
+        self.ai.last_checkpoint_at = parked.last_checkpoint_at;
+        self.ai.attached_context = None;
+        self.ai.pending_images.clear();
+        self.ai.scroll_to_bottom_requested = true;
+    }
+
     /// Opens or focuses the most recent / active AI Chat conversation in the main editor tab
     /// area (triggered when clicking `.floatsuite/chat` directly in the sidebar).
     pub fn open_latest_ai_chat_tab(&mut self) {
+        // 1) If the currently active session is actively running, always focus/promote IT first
+        //    so clicking `.floatsuite/chat` never switches away from a live agent turn.
+        if self.ai.sending || self.ai.compacting {
+            if let Some(p) = self.ai.active_chat_path.clone() {
+                self.ai_panel_visible = false;
+                self.open_ai_chat_tab(Some(p));
+                return;
+            }
+            self.promote_ai_to_main_tab();
+            return;
+        }
+        // 2) If a parked background session is actively running, bring it back to focus.
+        if let Some(bg_idx) = self.ai.background_sessions.iter().position(|b| b.is_busy()) {
+            let bg_path = self.ai.background_sessions[bg_idx].active_chat_path.clone();
+            let bg_gen = self.ai.background_sessions[bg_idx].session_gen;
+            self.restore_parked_ai_session(bg_idx);
+            self.ai_panel_visible = false;
+            if let Some(p) = bg_path {
+                self.open_ai_chat_tab(Some(p));
+                return;
+            }
+            if let Some((&tab_id, _)) = self
+                .ai_chat_tab_gens
+                .iter()
+                .find(|(_, g)| **g == bg_gen)
+            {
+                self.activate_tab(tab_id);
+                self.ai.focus_input_requested = true;
+                return;
+            }
+            self.promote_ai_to_main_tab();
+            return;
+        }
         if let Some(p) = self.ai.active_chat_path.clone() {
             self.ai_panel_visible = false;
             self.open_ai_chat_tab(Some(p));
+            return;
+        }
+        if !self.ai.messages.is_empty() {
+            self.promote_ai_to_main_tab();
             return;
         }
         if let Some(latest) = self.ai.chat_files.first().map(|f| f.path.clone()) {
@@ -4452,10 +4756,6 @@ impl FloatSuiteApp {
             self.ai_panel_visible = false;
             self.activate_tab(tab_id);
             self.ai.focus_input_requested = true;
-            return;
-        }
-        if !self.ai.messages.is_empty() {
-            self.promote_ai_to_main_tab();
             return;
         }
         self.ai_panel_visible = false;
@@ -4489,6 +4789,7 @@ impl FloatSuiteApp {
             Some(p) => self.select_ai_chat_file(p),
             None => self.new_ai_session(),
         }
+        self.ai_chat_tab_gens.insert(id, self.ai.session_gen);
         self.ai.focus_input_requested = true;
     }
 
@@ -4502,8 +4803,22 @@ impl FloatSuiteApp {
                 .iter()
                 .find(|(_, opt)| opt.as_deref() == Some(p.as_path()))
         {
+            self.ai_chat_tab_gens.insert(tab_id, self.ai.session_gen);
             self.active_tab_id = Some(tab_id);
             self.ai_panel_visible = false;
+            self.ai.scroll_to_bottom_requested = true;
+            self.ai.focus_input_requested = true;
+            return;
+        }
+        if cur_path.is_none()
+            && let Some((&tab_id, _)) = self
+                .ai_chat_tab_gens
+                .iter()
+                .find(|(_, g)| **g == self.ai.session_gen)
+        {
+            self.active_tab_id = Some(tab_id);
+            self.ai_panel_visible = false;
+            self.ai.scroll_to_bottom_requested = true;
             self.ai.focus_input_requested = true;
             return;
         }
@@ -4516,10 +4831,12 @@ impl FloatSuiteApp {
             .unwrap_or_else(|| "AI 对话".to_owned());
         let id = self.alloc_tab_id();
         self.ai_chat_tabs.insert(id, cur_path);
+        self.ai_chat_tab_gens.insert(id, self.ai.session_gen);
         self.tabs
             .push(TabEntry::new(id, TabKind::AiChat(id), title, false));
         self.active_tab_id = Some(id);
         self.ai_panel_visible = false;
+        self.ai.scroll_to_bottom_requested = true;
         self.ai.focus_input_requested = true;
     }
 
@@ -4561,17 +4878,33 @@ impl FloatSuiteApp {
         self.open_ai_chat_tab(Some(path));
     }
 
-    /// Loads a specific `.chat` JSONL file into `self.ai`.
+    /// Loads a specific `.chat` JSONL file into `self.ai`, preserving any live active or
+    /// background agent run instead of cancelling it.
     pub fn select_ai_chat_file(&mut self, path: PathBuf) {
         let sid = chat_path_session_id(&path);
-        if self.ai.active_chat_path.as_deref() == Some(path.as_path())
-            && self.ai.active_session_id == Some(sid)
-            && !self.ai.messages.is_empty()
+        // 1) Already loaded/live in `self.ai`: keep live messages & running agent intact!
+        if (self.ai.active_chat_path.as_deref() == Some(path.as_path())
+            || self.ai.active_session_id == Some(sid))
+            && (!self.ai.messages.is_empty() || self.ai.sending || self.ai.compacting)
         {
+            self.ai.active_session_id = Some(sid);
+            self.ai.active_chat_path = Some(path);
+            if self.ai.sending || self.ai.compacting {
+                self.ai.scroll_to_bottom_requested = true;
+            }
             return;
         }
-        self.backend.cancel_ai_chat();
-        self.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::Deny);
+        // 2) Live or recently finished in `background_sessions`: swap straight back without
+        //    cancelling or reloading stale disk state!
+        if let Some(bg_idx) = self.find_parked_ai_session_by_path(&path) {
+            self.restore_parked_ai_session(bg_idx);
+            self.ai.active_session_id = Some(sid);
+            self.ai.active_chat_path = Some(path);
+            return;
+        }
+        // 3) Switching to a cold `.chat` file: park any currently busy session so its agent
+        //    continues running and checkpointing in the background.
+        self.park_active_ai_session_if_busy();
         self.ai.global_write_approved_for_session = false;
         self.ai.active_session_id = Some(sid);
         self.ai.active_chat_path = Some(path.clone());
@@ -4594,6 +4927,7 @@ impl FloatSuiteApp {
         self.ai.last_rounds_used = 0;
         self.ai.truncated_by_length = false;
         self.ai.pending_after_compact = None;
+        self.ai.last_checkpoint_at = None;
         self.next_ai_request_id();
         self.backend
             .load_ai_session_messages(self.ai.session_gen, sid, path);
@@ -6631,10 +6965,10 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Starts a fresh empty AI conversation session while preserving all previous sessions.
+    /// Starts a fresh empty AI conversation session while preserving any running agent turn
+    /// in `background_sessions` (so opening a new chat never cancels live work).
     pub fn new_ai_session(&mut self) {
-        self.backend.cancel_ai_chat();
-        self.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::Deny);
+        self.park_active_ai_session_if_busy();
         self.ai.global_write_approved_for_session = false;
         self.ai.active_session_id = None;
         self.ai.active_chat_path = None;
@@ -6657,13 +6991,16 @@ impl FloatSuiteApp {
         self.ai.last_rounds_used = 0;
         self.ai.truncated_by_length = false;
         self.ai.pending_after_compact = None;
+        self.ai.last_checkpoint_at = None;
         self.ai.focus_input_requested = true;
         self.next_ai_request_id();
-        // If the active main tab is an AiChat tab, reset it to a fresh unsaved slot.
+        // If the active main tab is an AiChat tab, reset it to a fresh unsaved slot bound to
+        // this new session_gen.
         if let Some(tid) = self.active_tab_id
             && let Some(slot) = self.ai_chat_tabs.get_mut(&tid)
         {
             *slot = None;
+            self.ai_chat_tab_gens.insert(tid, self.ai.session_gen);
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid) {
                 tab.title = "AI 对话".to_owned();
             }
@@ -6671,26 +7008,65 @@ impl FloatSuiteApp {
     }
 
     /// Switches to a persisted historical AI session by ID, loading its `.chat` JSONL messages
-    /// asynchronously.
+    /// asynchronously (or restoring it live from `background_sessions` if running).
     pub fn select_ai_session(&mut self, session_id: i64) {
         let Some(path) = self.ai.session_paths.get(&session_id).cloned() else {
             return;
         };
+        self.select_ai_chat_file(path.clone());
         if let Some(tid) = self.active_tab_id
             && let Some(slot) = self.ai_chat_tabs.get_mut(&tid)
         {
             *slot = Some(path.clone());
+            self.ai_chat_tab_gens.insert(tid, self.ai.session_gen);
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid) {
                 tab.title = title_from_chat_path(&path);
             }
         }
-        self.select_ai_chat_file(path);
     }
 
     /// Deletes a persisted `.chat` JSONL AI session file from `<workspace>/.floatsuite/chat/`.
     pub fn delete_ai_session(&mut self, session_id: i64) {
         let path = self.ai.session_paths.remove(&session_id);
+        let mut cancel_reqs = Vec::new();
+        self.ai.background_sessions.retain(|bg| {
+            let matches = bg.active_session_id == Some(session_id)
+                || path
+                    .as_deref()
+                    .is_some_and(|p| bg.active_chat_path.as_deref() == Some(p));
+            if matches {
+                cancel_reqs.push(bg.request_id);
+                false
+            } else {
+                true
+            }
+        });
+        for req_id in cancel_reqs {
+            self.backend.cancel_ai_chat_request(req_id);
+            if self
+                .ai
+                .pending_write_approval
+                .as_ref()
+                .is_some_and(|p| p.request_id == req_id)
+            {
+                self.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::Deny);
+            }
+        }
         if self.ai.active_session_id == Some(session_id) {
+            let active_req = self.ai.request_id;
+            self.backend.cancel_ai_chat_request(active_req);
+            if self
+                .ai
+                .pending_write_approval
+                .as_ref()
+                .is_some_and(|p| p.request_id == active_req)
+            {
+                self.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::Deny);
+            }
+            self.ai.sending = false;
+            self.ai.compacting = false;
+            self.ai.save_in_flight = false;
+            self.ai.save_pending = false;
             self.new_ai_session();
         }
         self.ai.sessions.retain(|s| s.id != session_id);
@@ -6701,8 +7077,8 @@ impl FloatSuiteApp {
         }
     }
 
-    fn derive_ai_session_title(&self) -> String {
-        if let Some(first_user) = self.ai.messages.iter().find(|m| m.role == AiRole::User) {
+    fn derive_ai_session_title_from(messages: &[AiChatMessage]) -> String {
+        if let Some(first_user) = messages.iter().find(|m| m.role == AiRole::User) {
             let clean = first_user
                 .content
                 .lines()
@@ -6723,28 +7099,26 @@ impl FloatSuiteApp {
         "新会话".to_owned()
     }
 
-    fn persist_current_ai_session(&mut self) {
-        if self.workspace.is_none() || self.ai.messages.is_empty() {
-            return;
-        }
-        if self.ai.save_in_flight {
-            // Coalesce overlapping saves until the active create/save returns with its `session_id`
-            // so rapid calls never create duplicate DB rows for the same fresh session.
-            self.ai.save_pending = true;
-            return;
-        }
-        let persisted: Vec<PersistedAiMessage> = self
-            .ai
-            .messages
+    fn derive_ai_session_title(&self) -> String {
+        Self::derive_ai_session_title_from(&self.ai.messages)
+    }
+
+    fn serialize_persisted_ai_messages(
+        messages: &[AiChatMessage],
+        mark_in_flight_interrupted: bool,
+    ) -> Vec<PersistedAiMessage> {
+        let last_idx = messages.len().saturating_sub(1);
+        messages
             .iter()
-            .filter(|m| {
+            .enumerate()
+            .filter(|(_, m)| {
                 m.role == AiRole::User
                     || m.role == AiRole::Compact
                     || !m.content.trim().is_empty()
                     || !m.reasoning.trim().is_empty()
                     || !m.tool_calls.is_empty()
             })
-            .map(|m| PersistedAiMessage {
+            .map(|(idx, m)| PersistedAiMessage {
                 role: match m.role {
                     AiRole::User => "user".to_owned(),
                     AiRole::Assistant => "assistant".to_owned(),
@@ -6771,20 +7145,49 @@ impl FloatSuiteApp {
                 tool_calls: m
                     .tool_calls
                     .iter()
-                    .map(|tc| PersistedAiToolCall {
-                        id: tc.id.clone(),
-                        name: tc.name.clone(),
-                        summary: tc.summary.clone(),
-                        output_preview: tc.output_preview.clone(),
-                        ok: tc.ok,
-                        done: tc.done,
+                    .map(|tc| {
+                        let done = if mark_in_flight_interrupted { true } else { tc.done };
+                        let ok = if mark_in_flight_interrupted && !tc.done {
+                            false
+                        } else {
+                            tc.ok
+                        };
+                        let output_preview =
+                            if mark_in_flight_interrupted && !tc.done && tc.output_preview.is_empty()
+                            {
+                                "已中断".to_owned()
+                            } else {
+                                tc.output_preview.clone()
+                            };
+                        PersistedAiToolCall {
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            summary: tc.summary.clone(),
+                            output_preview,
+                            ok,
+                            done,
+                        }
                     })
                     .collect(),
-                interrupted: m.interrupted,
+                interrupted: m.interrupted
+                    || (mark_in_flight_interrupted && idx == last_idx && m.role == AiRole::Assistant),
                 compacted_count: m.compacted_count,
                 created_at: m.created_at,
             })
-            .collect();
+            .collect()
+    }
+
+    fn persist_current_ai_session(&mut self) {
+        if self.workspace.is_none() || self.ai.messages.is_empty() {
+            return;
+        }
+        if self.ai.save_in_flight {
+            // Coalesce overlapping saves until the active create/save returns with its `session_id`
+            // so rapid calls never create duplicate files for the same fresh session.
+            self.ai.save_pending = true;
+            return;
+        }
+        let persisted = Self::serialize_persisted_ai_messages(&self.ai.messages, false);
         if persisted.is_empty() {
             return;
         }
@@ -6799,12 +7202,124 @@ impl FloatSuiteApp {
         let title = self.derive_ai_session_title();
         self.ai.save_in_flight = true;
         self.ai.save_pending = false;
+        self.ai.last_checkpoint_at = Some(Instant::now());
         self.backend.save_ai_session(
             self.ai.active_chat_path.clone(),
             self.ai.session_gen,
             title,
             persisted,
         );
+    }
+
+    fn persist_parked_ai_session(&mut self, idx: usize) {
+        if self.workspace.is_none() {
+            return;
+        }
+        let Some(bg) = self.ai.background_sessions.get_mut(idx) else {
+            return;
+        };
+        if bg.messages.is_empty() {
+            return;
+        }
+        if bg.save_in_flight {
+            bg.save_pending = true;
+            return;
+        }
+        if let Some(active_path) = bg.active_chat_path.as_ref()
+            && self.ai.corrupt_chat_paths.contains(active_path)
+        {
+            return;
+        }
+        let persisted = Self::serialize_persisted_ai_messages(&bg.messages, false);
+        if persisted.is_empty() {
+            return;
+        }
+        let title = Self::derive_ai_session_title_from(&bg.messages);
+        let existing_path = bg.active_chat_path.clone();
+        let session_gen = bg.session_gen;
+        bg.save_in_flight = true;
+        bg.save_pending = false;
+        bg.last_checkpoint_at = Some(Instant::now());
+        self.backend
+            .save_ai_session(existing_path, session_gen, title, persisted);
+    }
+
+    /// Writes a throttled incremental `.chat` checkpoint during live streaming so closing the
+    /// window/app mid-turn preserves tool calls, thinking, and partial assistant output.
+    fn maybe_checkpoint_active_ai_session(&mut self, force: bool) {
+        if !force
+            && self
+                .ai
+                .last_checkpoint_at
+                .is_some_and(|t| t.elapsed() < AI_LIVE_CHECKPOINT_INTERVAL)
+        {
+            return;
+        }
+        self.persist_current_ai_session();
+    }
+
+    fn maybe_checkpoint_parked_ai_session(&mut self, idx: usize, force: bool) {
+        let due = force
+            || self
+                .ai
+                .background_sessions
+                .get(idx)
+                .and_then(|bg| bg.last_checkpoint_at)
+                .is_none_or(|t| t.elapsed() >= AI_LIVE_CHECKPOINT_INTERVAL);
+        if due {
+            self.persist_parked_ai_session(idx);
+        }
+    }
+
+    /// Synchronously flushes any active or background running AI session to disk right before
+    /// app shutdown (`Drop`) or workspace switch (`open_workspace`).
+    pub fn flush_all_running_ai_sessions_sync(&mut self) {
+        let Some(chat_dir) = self.workspace.as_ref().map(|ws| ws.chat_dir()) else {
+            return;
+        };
+        if (self.ai.sending || self.ai.compacting || self.ai.save_in_flight || self.ai.save_pending)
+            && !self.ai.messages.is_empty()
+            && self
+                .ai
+                .active_chat_path
+                .as_ref()
+                .is_none_or(|p| !self.ai.corrupt_chat_paths.contains(p))
+        {
+            let persisted = Self::serialize_persisted_ai_messages(
+                &self.ai.messages,
+                self.ai.sending,
+            );
+            if !persisted.is_empty() {
+                let title = self.derive_ai_session_title();
+                let _ = BackendBridge::save_ai_session_to_disk(
+                    &chat_dir,
+                    self.ai.active_chat_path.as_deref(),
+                    &title,
+                    persisted,
+                );
+            }
+        }
+        for bg in &self.ai.background_sessions {
+            if (bg.is_busy() || bg.has_pending_io())
+                && !bg.messages.is_empty()
+                && bg
+                    .active_chat_path
+                    .as_ref()
+                    .is_none_or(|p| !self.ai.corrupt_chat_paths.contains(p))
+            {
+                let persisted =
+                    Self::serialize_persisted_ai_messages(&bg.messages, bg.sending);
+                if !persisted.is_empty() {
+                    let title = Self::derive_ai_session_title_from(&bg.messages);
+                    let _ = BackendBridge::save_ai_session_to_disk(
+                        &chat_dir,
+                        bg.active_chat_path.as_deref(),
+                        &title,
+                        persisted,
+                    );
+                }
+            }
+        }
     }
 
     fn warn_corrupt_chat_file(&mut self, path: &Path, corrupt_lines: usize) {
@@ -7340,21 +7855,38 @@ impl FloatSuiteApp {
         decision: crate::ai_tools::AiWriteApprovalDecision,
     ) {
         self.ai.write_approval_dialog_open_pending = false;
-        if decision == crate::ai_tools::AiWriteApprovalDecision::AllowSession {
-            self.ai.global_write_approved_for_session = true;
-        }
         if let Some(pending) = self.ai.pending_write_approval.take() {
+            if decision == crate::ai_tools::AiWriteApprovalDecision::AllowSession {
+                if pending.request_id == self.ai.request_id {
+                    self.ai.global_write_approved_for_session = true;
+                } else if let Some(bg) = self
+                    .ai
+                    .background_sessions
+                    .iter_mut()
+                    .find(|b| b.request_id == pending.request_id)
+                {
+                    bg.global_write_approved_for_session = true;
+                }
+            }
             let _ = pending.reply_tx.send(decision);
         }
     }
 
     /// Stops an in-flight AI streaming response immediately, keeping any partial output received.
     pub fn stop_ai_chat(&mut self) {
-        self.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::Deny);
+        let active_req_id = self.ai.request_id;
+        if self
+            .ai
+            .pending_write_approval
+            .as_ref()
+            .is_some_and(|p| p.request_id == active_req_id)
+        {
+            self.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::Deny);
+        }
         if !self.ai.sending {
             return;
         }
-        self.backend.cancel_ai_chat();
+        self.backend.cancel_ai_chat_request(active_req_id);
         self.ai.sending = false;
         let thinking_elapsed = self
             .ai
@@ -9204,17 +9736,42 @@ impl FloatSuiteApp {
                 }
             }
             Some(TabKind::AiChat(id)) => {
+                let tab_gen = self.ai_chat_tab_gens.get(&id).copied();
                 match self.ai_chat_tabs.get(&id).cloned() {
                     Some(Some(chat_path)) => {
                         self.tree_selected = Some(chat_path.clone());
                         if self.ai.active_chat_path.as_deref() != Some(chat_path.as_path()) {
                             self.select_ai_chat_file(chat_path);
+                        } else if self.ai.sending || self.ai.compacting {
+                            self.ai.scroll_to_bottom_requested = true;
+                        }
+                        self.ai_chat_tab_gens.insert(id, self.ai.session_gen);
+                    }
+                    Some(None) => {
+                        if tab_gen == Some(self.ai.session_gen) {
+                            // This unsaved tab already owns the currently active session — never
+                            // reset or cancel it when returning from another tab!
+                            if self.ai.sending || self.ai.compacting {
+                                self.ai.scroll_to_bottom_requested = true;
+                            }
+                        } else if let Some(sgen) = tab_gen
+                            && let Some(bg_idx) = self.find_parked_ai_session_by_gen(sgen)
+                        {
+                            self.restore_parked_ai_session(bg_idx);
+                            if let Some(p) = self.ai.active_chat_path.clone() {
+                                self.ai_chat_tabs.insert(id, Some(p));
+                            }
+                        } else if self.ai.active_chat_path.is_some()
+                            || self.ai.sending
+                            || !self.ai.messages.is_empty()
+                        {
+                            self.new_ai_session();
+                            self.ai_chat_tab_gens.insert(id, self.ai.session_gen);
+                        } else {
+                            self.ai_chat_tab_gens.insert(id, self.ai.session_gen);
                         }
                     }
-                    Some(None) if self.ai.active_chat_path.is_some() || self.ai.sending => {
-                        self.new_ai_session();
-                    }
-                    Some(None) | None => {}
+                    None => {}
                 }
             }
             _ => {}
@@ -9431,6 +9988,7 @@ impl FloatSuiteApp {
             }
             TabKind::AiChat(id) => {
                 self.ai_chat_tabs.remove(&id);
+                self.ai_chat_tab_gens.remove(&id);
             }
             TabKind::History | TabKind::Proxy | TabKind::Plugins | TabKind::Settings => {}
         }
@@ -12205,25 +12763,65 @@ impl FloatSuiteApp {
                     content,
                     reasoning,
                 } => {
-                    if request_id == self.ai.request_id
-                        && let Some(msg) = self.ai.messages.last_mut()
-                        && msg.role == AiRole::Assistant
-                    {
-                        if !reasoning.is_empty() {
-                            msg.reasoning.push_str(&reasoning);
-                            if self.ai.thinking_started_at.is_none() {
-                                self.ai.thinking_started_at = Some(std::time::Instant::now());
+                    if request_id == self.ai.request_id {
+                        let mut changed = false;
+                        if let Some(msg) = self.ai.messages.last_mut()
+                            && msg.role == AiRole::Assistant
+                        {
+                            if !reasoning.is_empty() {
+                                msg.reasoning.push_str(&reasoning);
+                                changed = true;
+                                if self.ai.thinking_started_at.is_none() {
+                                    self.ai.thinking_started_at = Some(std::time::Instant::now());
+                                }
+                            }
+                            if !content.is_empty() {
+                                if msg.content.is_empty()
+                                    && !msg.reasoning.is_empty()
+                                    && let Some(started) = self.ai.thinking_started_at.take()
+                                {
+                                    msg.thinking_secs = Some(started.elapsed().as_secs_f32());
+                                    msg.reasoning_expanded = false;
+                                }
+                                msg.content.push_str(&content);
+                                changed = true;
                             }
                         }
-                        if !content.is_empty() {
-                            if msg.content.is_empty()
-                                && !msg.reasoning.is_empty()
-                                && let Some(started) = self.ai.thinking_started_at.take()
-                            {
-                                msg.thinking_secs = Some(started.elapsed().as_secs_f32());
-                                msg.reasoning_expanded = false;
+                        if changed {
+                            self.maybe_checkpoint_active_ai_session(false);
+                        }
+                    } else if let Some(bg_idx) = self
+                        .ai
+                        .background_sessions
+                        .iter()
+                        .position(|b| b.request_id == request_id)
+                    {
+                        let mut changed = false;
+                        if let Some(bg) = self.ai.background_sessions.get_mut(bg_idx)
+                            && let Some(msg) = bg.messages.last_mut()
+                            && msg.role == AiRole::Assistant
+                        {
+                            if !reasoning.is_empty() {
+                                msg.reasoning.push_str(&reasoning);
+                                changed = true;
+                                if bg.thinking_started_at.is_none() {
+                                    bg.thinking_started_at = Some(std::time::Instant::now());
+                                }
                             }
-                            msg.content.push_str(&content);
+                            if !content.is_empty() {
+                                if msg.content.is_empty()
+                                    && !msg.reasoning.is_empty()
+                                    && let Some(started) = bg.thinking_started_at.take()
+                                {
+                                    msg.thinking_secs = Some(started.elapsed().as_secs_f32());
+                                    msg.reasoning_expanded = false;
+                                }
+                                msg.content.push_str(&content);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            self.maybe_checkpoint_parked_ai_session(bg_idx, false);
                         }
                     }
                 }
@@ -12236,32 +12834,79 @@ impl FloatSuiteApp {
                     ok,
                     done,
                 } => {
-                    if request_id == self.ai.request_id
-                        && let Some(msg) = self.ai.messages.last_mut()
-                        && msg.role == AiRole::Assistant
-                    {
-                        if let Some(started) = self.ai.thinking_started_at.take()
-                            && !msg.reasoning.is_empty()
-                            && msg.thinking_secs.is_none()
+                    if request_id == self.ai.request_id {
+                        let mut checkpoint = false;
+                        if let Some(msg) = self.ai.messages.last_mut()
+                            && msg.role == AiRole::Assistant
                         {
-                            msg.thinking_secs = Some(started.elapsed().as_secs_f32());
-                            msg.reasoning_expanded = false;
+                            if let Some(started) = self.ai.thinking_started_at.take()
+                                && !msg.reasoning.is_empty()
+                                && msg.thinking_secs.is_none()
+                            {
+                                msg.thinking_secs = Some(started.elapsed().as_secs_f32());
+                                msg.reasoning_expanded = false;
+                            }
+                            if let Some(existing) =
+                                msg.tool_calls.iter_mut().find(|c| c.id == call_id)
+                            {
+                                existing.summary = summary;
+                                existing.output_preview = output_preview;
+                                existing.ok = ok;
+                                existing.done = done;
+                            } else {
+                                msg.tool_calls.push(AiToolCallStep {
+                                    id: call_id,
+                                    name,
+                                    summary,
+                                    output_preview,
+                                    ok,
+                                    done,
+                                });
+                            }
+                            checkpoint = done || msg.tool_calls.len() == 1;
                         }
-                        if let Some(existing) = msg.tool_calls.iter_mut().find(|c| c.id == call_id)
+                        if checkpoint {
+                            self.maybe_checkpoint_active_ai_session(true);
+                        }
+                    } else if let Some(bg_idx) = self
+                        .ai
+                        .background_sessions
+                        .iter()
+                        .position(|b| b.request_id == request_id)
+                    {
+                        let mut checkpoint = false;
+                        if let Some(bg) = self.ai.background_sessions.get_mut(bg_idx)
+                            && let Some(msg) = bg.messages.last_mut()
+                            && msg.role == AiRole::Assistant
                         {
-                            existing.summary = summary;
-                            existing.output_preview = output_preview;
-                            existing.ok = ok;
-                            existing.done = done;
-                        } else {
-                            msg.tool_calls.push(AiToolCallStep {
-                                id: call_id,
-                                name,
-                                summary,
-                                output_preview,
-                                ok,
-                                done,
-                            });
+                            if let Some(started) = bg.thinking_started_at.take()
+                                && !msg.reasoning.is_empty()
+                                && msg.thinking_secs.is_none()
+                            {
+                                msg.thinking_secs = Some(started.elapsed().as_secs_f32());
+                                msg.reasoning_expanded = false;
+                            }
+                            if let Some(existing) =
+                                msg.tool_calls.iter_mut().find(|c| c.id == call_id)
+                            {
+                                existing.summary = summary;
+                                existing.output_preview = output_preview;
+                                existing.ok = ok;
+                                existing.done = done;
+                            } else {
+                                msg.tool_calls.push(AiToolCallStep {
+                                    id: call_id,
+                                    name,
+                                    summary,
+                                    output_preview,
+                                    ok,
+                                    done,
+                                });
+                            }
+                            checkpoint = done || msg.tool_calls.len() == 1;
+                        }
+                        if checkpoint {
+                            self.maybe_checkpoint_parked_ai_session(bg_idx, true);
                         }
                     }
                 }
@@ -12278,9 +12923,18 @@ impl FloatSuiteApp {
                     request,
                     reply_tx,
                 } => {
-                    if request_id != self.ai.request_id || !self.ai.sending {
+                    let active_matches = request_id == self.ai.request_id && self.ai.sending;
+                    let bg_approved = self
+                        .ai
+                        .background_sessions
+                        .iter()
+                        .find(|b| b.request_id == request_id && b.sending)
+                        .map(|b| b.global_write_approved_for_session);
+                    if !active_matches && bg_approved.is_none() {
                         let _ = reply_tx.send(crate::ai_tools::AiWriteApprovalDecision::Deny);
-                    } else if self.ai.global_write_approved_for_session {
+                    } else if (active_matches && self.ai.global_write_approved_for_session)
+                        || bg_approved == Some(true)
+                    {
                         let _ =
                             reply_tx.send(crate::ai_tools::AiWriteApprovalDecision::AllowSession);
                     } else {
@@ -12383,13 +13037,17 @@ impl FloatSuiteApp {
                         }
                         self.ai.chat_files = files;
                     }
-                    // Always remap any open `AiChat` tab whose existing path matches `old_path`.
-                    if let Some(new_p) = &saved_path
-                        && let Some(op) = old_path.as_deref()
-                    {
+                    // Always remap any open `AiChat` tab whose existing path matches `old_path`,
+                    // OR whose bound `session_gen` matches `session_gen` (even when the user has
+                    // already switched to another tab before this save completed!).
+                    if let Some(new_p) = &saved_path {
                         let new_title = title_from_chat_path(new_p);
                         for (tid, slot) in &mut self.ai_chat_tabs {
-                            if slot.as_deref() == Some(op) {
+                            let matched_old =
+                                old_path.as_deref().is_some_and(|op| slot.as_deref() == Some(op));
+                            let matched_gen = slot.is_none()
+                                && self.ai_chat_tab_gens.get(tid).copied() == Some(session_gen);
+                            if matched_old || matched_gen {
                                 *slot = Some(new_p.clone());
                                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == *tid)
                                     && !tab.custom_title
@@ -12421,6 +13079,7 @@ impl FloatSuiteApp {
                                 && slot.is_none()
                             {
                                 *slot = Some(p.clone());
+                                self.ai_chat_tab_gens.insert(active_tid, session_gen);
                                 if let Some(tab) =
                                     self.tabs.iter_mut().find(|t| t.id == active_tid)
                                     && !tab.custom_title
@@ -12433,6 +13092,38 @@ impl FloatSuiteApp {
                         if self.ai.save_pending {
                             self.ai.save_pending = false;
                             self.persist_current_ai_session();
+                        }
+                    } else if let Some(bg_idx) = self.find_parked_ai_session_by_gen(session_gen) {
+                        if let Some(list) = sessions {
+                            self.ai.sessions = list;
+                        }
+                        let need_resave = if let Some(bg) =
+                            self.ai.background_sessions.get_mut(bg_idx)
+                        {
+                            bg.save_in_flight = false;
+                            if let Some(sid) = session_id
+                                && !bg.messages.is_empty()
+                            {
+                                bg.active_session_id = Some(sid);
+                            }
+                            if let Some(p) = saved_path
+                                && !bg.messages.is_empty()
+                            {
+                                bg.active_chat_path = Some(p);
+                            }
+                            if bg.save_pending {
+                                bg.save_pending = false;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if need_resave {
+                            self.persist_parked_ai_session(bg_idx);
+                        } else {
+                            self.prune_idle_background_ai_sessions();
                         }
                     } else if let Some(list) = sessions
                         && session_gen > 0
@@ -12453,17 +13144,32 @@ impl FloatSuiteApp {
                     if request_id == self.ai.request_id {
                         self.ai.last_usage_tokens = Some(total_tokens);
                         self.ai.last_usage_msg_count = self.ai.messages.len();
+                    } else if let Some(bg) = self
+                        .ai
+                        .background_sessions
+                        .iter_mut()
+                        .find(|b| b.request_id == request_id)
+                    {
+                        bg.last_usage_tokens = Some(total_tokens);
+                        bg.last_usage_msg_count = bg.messages.len();
                     }
                 }
                 BackendEvent::AiChatInLoopCompacted {
                     request_id,
                     freed_tokens,
                 } => {
+                    let freed_label = format_compact_tokens_short(freed_tokens);
+                    let notice = format!("上下文已自动压缩（释放 ~{freed_label} tokens）");
                     if request_id == self.ai.request_id {
-                        let freed_label = format_compact_tokens_short(freed_tokens);
-                        let notice = format!("上下文已自动压缩（释放 ~{freed_label} tokens）");
                         self.ai.compact_notice = Some(notice.clone());
                         self.set_status_message(notice);
+                    } else if let Some(bg) = self
+                        .ai
+                        .background_sessions
+                        .iter_mut()
+                        .find(|b| b.request_id == request_id)
+                    {
+                        bg.compact_notice = Some(notice);
                     }
                 }
                 BackendEvent::AiChatFinished {
@@ -12543,6 +13249,69 @@ impl FloatSuiteApp {
                                 self.persist_current_ai_session();
                             }
                         }
+                    } else if let Some(bg_idx) = self
+                        .ai
+                        .background_sessions
+                        .iter()
+                        .position(|b| b.request_id == request_id)
+                    {
+                        if let Some(bg) = self.ai.background_sessions.get_mut(bg_idx) {
+                            bg.sending = false;
+                            Self::finalize_incomplete_ai_tool_calls(&mut bg.messages);
+                            if let Some(started) = bg.thinking_started_at.take()
+                                && let Some(msg) = bg.messages.last_mut()
+                                && msg.role == AiRole::Assistant
+                                && !msg.reasoning.is_empty()
+                                && msg.thinking_secs.is_none()
+                            {
+                                msg.thinking_secs = Some(started.elapsed().as_secs_f32());
+                                msg.reasoning_expanded = false;
+                            }
+                            match result {
+                                Ok(()) => {
+                                    if let Some(msg) = bg.messages.last()
+                                        && msg.role == AiRole::Assistant
+                                    {
+                                        if msg.content.trim().is_empty()
+                                            && msg.reasoning.trim().is_empty()
+                                            && msg.tool_calls.is_empty()
+                                        {
+                                            bg.messages.pop();
+                                            if !cancelled {
+                                                bg.last_error =
+                                                    Some("AI 返回了空回复".to_owned());
+                                            }
+                                        } else {
+                                            bg.plugin_draft =
+                                                extract_ai_plugin_draft(&msg.content);
+                                        }
+                                    }
+                                    bg.hit_tool_round_limit =
+                                        !cancelled && hit_tool_round_limit;
+                                    bg.last_rounds_used = if bg.hit_tool_round_limit {
+                                        rounds_used
+                                    } else {
+                                        0
+                                    };
+                                    bg.truncated_by_length = !cancelled && truncated_by_length;
+                                }
+                                Err(err) => {
+                                    if let Some(msg) = bg.messages.last()
+                                        && msg.role == AiRole::Assistant
+                                        && msg.content.trim().is_empty()
+                                        && msg.reasoning.trim().is_empty()
+                                        && msg.tool_calls.is_empty()
+                                    {
+                                        bg.messages.pop();
+                                    }
+                                    bg.hit_tool_round_limit = false;
+                                    bg.last_rounds_used = 0;
+                                    bg.truncated_by_length = false;
+                                    bg.last_error = Some(err);
+                                }
+                            }
+                        }
+                        self.persist_parked_ai_session(bg_idx);
                     }
                 }
                 BackendEvent::AiContextCompacted {
@@ -12581,7 +13350,9 @@ impl FloatSuiteApp {
                                         interrupted: false,
                                         compacted_count,
                                         compact_expanded: false,
-                                        created_at: Some(floatsuite_core::chat_store::now_unix_secs()),
+                                        created_at: Some(
+                                            floatsuite_core::chat_store::now_unix_secs(),
+                                        ),
                                     },
                                 );
                                 self.ai.compact_earlier_expanded = false;
@@ -12609,6 +13380,56 @@ impl FloatSuiteApp {
                                 pending.images,
                             );
                         }
+                    } else if let Some(bg_idx) = self.ai.background_sessions.iter().position(|b| {
+                        b.compact_request_id == request_id && b.session_gen == session_gen
+                    }) {
+                        self.ai.next_msg_id = self.ai.next_msg_id.saturating_add(1);
+                        let compact_id = self.ai.next_msg_id;
+                        if let Some(bg) = self.ai.background_sessions.get_mut(bg_idx) {
+                            bg.compacting = false;
+                            match result {
+                                Ok(summary) => {
+                                    let insert_pos = bg.messages.len().saturating_sub(keep_tail);
+                                    let summary_tokens = estimate_tokens(&summary);
+                                    let freed = tokens_before.saturating_sub(summary_tokens);
+                                    bg.messages.insert(
+                                        insert_pos,
+                                        AiChatMessage {
+                                            id: compact_id,
+                                            role: AiRole::Compact,
+                                            content: summary,
+                                            reasoning: String::new(),
+                                            thinking_secs: None,
+                                            reasoning_expanded: false,
+                                            context_label: None,
+                                            wire_content: String::new(),
+                                            images: Vec::new(),
+                                            tool_calls: Vec::new(),
+                                            interrupted: false,
+                                            compacted_count,
+                                            compact_expanded: false,
+                                            created_at: Some(
+                                                floatsuite_core::chat_store::now_unix_secs(),
+                                            ),
+                                        },
+                                    );
+                                    bg.compact_earlier_expanded = false;
+                                    bg.last_usage_tokens = None;
+                                    bg.last_usage_msg_count = 0;
+                                    let freed_label = format_compact_tokens_short(freed);
+                                    bg.compact_notice = Some(if auto {
+                                        format!("上下文已自动压缩（释放 ~{freed_label} tokens）")
+                                    } else {
+                                        format!("上下文已压缩（释放 ~{freed_label} tokens）")
+                                    });
+                                }
+                                Err(err) => {
+                                    bg.last_error = Some(err);
+                                }
+                            }
+                            bg.pending_after_compact = None;
+                        }
+                        self.persist_parked_ai_session(bg_idx);
                     }
                 }
                 BackendEvent::AiConnectionTested { request_id, result } => {
@@ -13196,6 +14017,7 @@ impl FloatSuiteApp {
 
 impl Drop for FloatSuiteApp {
     fn drop(&mut self) {
+        self.flush_all_running_ai_sessions_sync();
         self.terminals.clear();
         self.bottom_terminals.clear();
         self.backend.close_workspace();
@@ -15118,5 +15940,170 @@ mod tests {
             !after_wire.iter().any(|m| m.text.contains("第 1 条长消息")),
             "messages before compact checkpoint must not be sent on the wire"
         );
+    }
+
+    #[test]
+    fn ai_running_agent_survives_tab_switch_close_reopen_and_background_chat_switch() {
+        use floatsuite_core::chat_store::read_chat_file;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf()));
+        let ws = app.workspace.clone().expect("workspace");
+        let chat_dir = ws.chat_dir();
+        fs::create_dir_all(&chat_dir).expect("mkdir chat");
+
+        // 1) Open an unsaved AiChat tab and simulate an in-flight agent turn.
+        let history_tid = app.active_tab_id.expect("history tab");
+        app.open_ai_chat_tab(None);
+        let chat_a_tid = app.active_tab_id.expect("chat A tab");
+        let chat_a_gen = app.ai.session_gen;
+        let chat_a_req = app.next_ai_request_id();
+        app.ai.messages.push(AiChatMessage {
+            id: 1,
+            role: AiRole::User,
+            content: "升级了SDK 你重写吧".to_owned(),
+            reasoning: String::new(),
+            thinking_secs: None,
+            reasoning_expanded: false,
+            context_label: None,
+            wire_content: "升级了SDK 你重写吧".to_owned(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            interrupted: false,
+            compacted_count: 0,
+            compact_expanded: false,
+            created_at: None,
+        });
+        app.ai.messages.push(AiChatMessage {
+            id: 2,
+            role: AiRole::Assistant,
+            content: String::new(),
+            reasoning: String::new(),
+            thinking_secs: None,
+            reasoning_expanded: true,
+            context_label: None,
+            wire_content: String::new(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            interrupted: false,
+            compacted_count: 0,
+            compact_expanded: false,
+            created_at: None,
+        });
+        app.ai.sending = true;
+        app.ai.save_in_flight = true;
+
+        // 2) Switch to History tab BEFORE AiSessionSaved returns, then switch back to the
+        //    unsaved AiChat tab — MUST NOT call new_ai_session() or wipe the running agent!
+        app.activate_tab(history_tid);
+        assert!(app.is_ai_chat_tab_busy(chat_a_tid));
+        app.activate_tab(chat_a_tid);
+        assert!(app.ai.sending, "returning to unsaved running AiChat tab must keep sending=true");
+        assert_eq!(app.ai.messages.len(), 2);
+
+        // 3) Switch to History again and receive AiSessionSaved while History is active —
+        //    the background unsaved AiChat tab MUST bind to `saved_path` automatically!
+        app.activate_tab(history_tid);
+        let chat_a_path = chat_dir.join("升级了SDK 你重写吧.chat");
+        app.backend
+            .inject_event_for_test(BackendEvent::AiSessionSaved {
+                workspace_gen: app.workspace_gen,
+                session_gen: chat_a_gen,
+                session_id: Some(chat_path_session_id(&chat_a_path)),
+                saved_path: Some(chat_a_path.clone()),
+                old_path: None,
+                sessions: None,
+                chat_files: None,
+            });
+        app.backend
+            .inject_event_for_test(BackendEvent::AiToolCallEvent {
+                request_id: chat_a_req,
+                call_id: "tc-1".to_owned(),
+                name: "read_file".to_owned(),
+                summary: "读取 framework-fingerprint.plugin/index.js".to_owned(),
+                output_preview: "200 行".to_owned(),
+                ok: true,
+                done: true,
+            });
+        app.poll_backend();
+        assert_eq!(
+            app.ai_chat_tabs.get(&chat_a_tid).and_then(|p| p.as_deref()),
+            Some(chat_a_path.as_path()),
+            "AiSessionSaved must bind its owning AiChat tab even when another tab is active"
+        );
+        assert_eq!(app.ai.messages[1].tool_calls.len(), 1);
+
+        // 4) Close the AiChat tab while agent is STILL running, then reopen via
+        //    `open_latest_ai_chat_tab` — live agent & tool calls MUST survive!
+        app.close_tab(chat_a_tid);
+        assert!(app.ai.sending);
+        app.open_latest_ai_chat_tab();
+        assert!(app.ai.sending);
+        assert_eq!(app.ai.active_chat_path.as_deref(), Some(chat_a_path.as_path()));
+        assert_eq!(app.ai.messages[1].tool_calls.len(), 1);
+
+        // 5) Open a DIFFERENT `.chat` file while Chat A is still running — Chat A must park
+        //    into `background_sessions` and keep receiving tool calls + deltas!
+        let chat_b_path = chat_dir.join("另一个会话.chat");
+        write_chat_file(
+            &chat_b_path,
+            &ChatFileDocument {
+                meta: ChatFileMeta {
+                    id: "chat-b".to_owned(),
+                    title: "另一个会话".to_owned(),
+                    created_at: 1,
+                    updated_at: 1,
+                    model: None,
+                    reasoning_effort: None,
+                },
+                messages: Vec::new(),
+            },
+        )
+        .expect("write chat B");
+        app.open_ai_chat_tab(Some(chat_b_path.clone()));
+        assert!(!app.ai.sending, "chat B itself is idle");
+        assert!(app.has_any_ai_busy(), "chat A must still be running in background");
+        assert_eq!(app.ai.background_sessions.len(), 1);
+
+        // Background agent A receives another tool call and streaming reply while user views B.
+        app.backend
+            .inject_event_for_test(BackendEvent::AiToolCallEvent {
+                request_id: chat_a_req,
+                call_id: "tc-2".to_owned(),
+                name: "edit_file".to_owned(),
+                summary: "编辑 framework-fingerprint.plugin/index.js".to_owned(),
+                output_preview: String::new(),
+                ok: true,
+                done: false,
+            });
+        app.backend
+            .inject_event_for_test(BackendEvent::AiChatDelta {
+                request_id: chat_a_req,
+                content: "已完成第一阶段重构，正在继续校验。".to_owned(),
+                reasoning: "先迁移 ctx.tasks.ref".to_owned(),
+            });
+        app.poll_backend();
+
+        // 6) Switch back to Chat A — all background tool calls, reasoning, and live stream
+        //    must restore immediately with zero cancellation!
+        app.open_ai_chat_tab(Some(chat_a_path.clone()));
+        assert!(app.ai.sending, "restored Chat A must still be actively streaming");
+        assert_eq!(app.ai.messages.len(), 2);
+        assert_eq!(app.ai.messages[1].tool_calls.len(), 2);
+        assert_eq!(app.ai.messages[1].reasoning, "先迁移 ctx.tasks.ref");
+        assert!(app.ai.messages[1].content.contains("已完成第一阶段重构"));
+
+        // 7) Synchronous flush on app close / workspace switch writes all tool calls + partial
+        //    text to disk (marking unfinished tool calls as 已中断) so reopening never loses them.
+        app.flush_all_running_ai_sessions_sync();
+        let disk_doc = read_chat_file(&chat_a_path).expect("read flushed chat A");
+        assert_eq!(disk_doc.messages.len(), 2);
+        assert_eq!(disk_doc.messages[1].role, "assistant");
+        assert!(disk_doc.messages[1].interrupted);
+        assert!(disk_doc.messages[1].content.contains("已完成第一阶段重构"));
+        assert!(disk_doc.messages[1].reasoning.contains("ctx.tasks.ref"));
+        assert!(disk_doc.messages[1].tools_json.contains("tc-1"));
+        assert!(disk_doc.messages[1].tools_json.contains("tc-2"));
+        assert!(disk_doc.messages[1].tools_json.contains("已中断"));
     }
 }
