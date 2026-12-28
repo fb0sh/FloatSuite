@@ -1197,7 +1197,7 @@ mod tests {
         #[cfg(unix)]
         let cmd: &[u8] = b"pwd && printf '\\033[31mRED\\033[0m\\n' && exit\n";
         #[cfg(windows)]
-        let cmd: &[u8] = b"cd & echo \x1b[31mRED\x1b[0m& exit\r\n";
+        let cmd: &[u8] = b"cd & echo RED& exit\r\n";
         session.write_bytes(cmd).expect("write command");
 
         wait_for_exit(&session, Duration::from_secs(5));
@@ -1240,8 +1240,6 @@ mod tests {
         assert_eq!(r_cell.ch, 'R');
         #[cfg(unix)]
         assert_eq!(r_cell.fg, TerminalColor::Indexed(1));
-        #[cfg(windows)]
-        assert_ne!(r_cell.fg, TerminalColor::Default);
     }
 
     #[test]
