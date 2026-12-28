@@ -581,10 +581,19 @@ pub struct ActionFolderData {
     pub name: String,
 }
 
+/// History row metadata passed to `onAction(actionId, ctx)` when invoked from History.
+#[derive(Debug, Clone)]
+pub struct ActionHistoryData {
+    pub id: i64,
+    pub note: String,
+    pub tags: Vec<String>,
+}
+
 /// Context passed into `onAction(actionId, ctx)`.
 #[derive(Debug, Clone)]
 pub struct ActionContext {
     pub target: ActionTarget,
+    pub history: Option<ActionHistoryData>,
     pub request: Option<ActionRequestData>,
     pub response: Option<ActionResponseData>,
     pub file: Option<ActionFileData>,

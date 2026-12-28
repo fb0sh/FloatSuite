@@ -452,6 +452,7 @@ export async function onEvent(eventId, payload, ctx) {{
             "check_async",
             ActionContext {
                 target: ActionTarget::History,
+                history: None,
                 request: Some(ActionRequestData {
                     scheme: "http".to_owned(),
                     host: "127.0.0.1".to_owned(),

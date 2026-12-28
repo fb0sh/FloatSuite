@@ -16,7 +16,7 @@ use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::file_dialog::DialogPurpose;
 use crate::state::{
     CaExportFormat, FloatSuiteApp, NoticeTone, PinnedTreeItem, RenderableDirKind, SidebarBadge,
-    SidebarModal, SidebarMode, TabKind, resolve_renderable_dir,
+    SidebarModal, SidebarMode, resolve_renderable_dir,
 };
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::{
@@ -181,11 +181,9 @@ pub struct DraggedTreePaths(pub Vec<PathBuf>);
 pub struct DraggedPinnedItem(pub PathBuf);
 
 enum SidebarAction {
-    Collapse,
     SetMode(SidebarMode),
     OpenWorkspace(PathBuf),
     OpenFolderDialog,
-    NewRepeater,
     NewChat,
     OpenPathAsSource(PathBuf),
     SendHttpFileToRepeater(PathBuf),
@@ -213,6 +211,7 @@ enum SidebarAction {
     OpenInTerminal(PathBuf),
     FindInFolder(PathBuf),
     RevealInFileManager(PathBuf),
+    OpenWithDefaultApp(PathBuf),
     RefreshTree,
     ExportCa(CaExportFormat),
     OpenPath(PathBuf),
@@ -234,9 +233,6 @@ enum SidebarAction {
     },
     RestoreDirExpanded(PathBuf, bool),
     RestorePinnedDirExpanded(PathBuf, bool),
-    OpenProxy,
-    OpenHistory,
-    OpenPlugins,
     EnableGlobalPlugin(PathBuf),
     DisableGlobalPlugin(String),
     RunFilePluginAction {
@@ -258,15 +254,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let sb_bg = sidebar_bg(is_dark);
     let mut action: Option<SidebarAction> = None;
     let mut menu_open = false;
-
-    let active_tab_kind = app
-        .active_tab_id
-        .and_then(|id| app.tabs.iter().find(|tab| tab.id == id))
-        .map(|tab| tab.kind);
-    let active_repeater_path: Option<PathBuf> = match active_tab_kind {
-        Some(TabKind::Repeater(rep_id)) => app.repeaters.get(&rep_id).and_then(|r| r.path.clone()),
-        _ => None,
-    };
 
     let paths_cache: Rc<SidebarPathsCache> = ui.local_mut(
         "sb_paths_cache",
@@ -400,7 +387,8 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
         .when(is_dark, |c| c.border(1.0, border))
         .overflow_hidden()
         .children(|ui| {
-            // Top bar: macOS traffic lights aligned + collapse icon + Winc pill mode switcher.
+            // Top bar: macOS traffic lights aligned + reserved slot for the stationary sidebar
+            // toggle overlay button + Winc 2-segment pill mode switcher (`[Files | Search]`).
             // Capturing its response also gives the sidebar card's exact `(x, y)` origin on the
             // same layout pass as the tree rows (zero padding/margin between card and top bar).
             let (_, top_bar_resp) = ui
@@ -413,23 +401,14 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 .items_center()
                 .drag_window()
                 .children_with_response(|ui| {
-                    let toggle_key = cmd_shortcut_label(ui, Cmd::ToggleSidebar);
-                    with_top_chrome_icons(ui, |ui| {
-                        let collapse = ui
-                            .button("折叠侧栏")
-                            .icon(IconName::Sidebar)
-                            .icon_only()
-                            .ghost()
-                            .aria_label("折叠侧栏")
-                            .tooltip(format_args!("折叠侧栏 ({toggle_key})"));
-                        if collapse.clicked() {
-                            action = Some(SidebarAction::Collapse);
-                        }
-                    });
+                    // Reserve 28pt for the stationary top-left sidebar toggle icon overlay so
+                    // collapsing/expanding slides the sidebar cleanly without moving or duplicating
+                    // the toggle button.
+                    ui.row().w(28).h(28).children(|_| {});
 
                     ui.spacer();
 
-                    // Winc-style 3-segment pill switcher (`[Files | Search | Modules]`)
+                    // Winc-style 2-segment pill switcher (`[Files | Search]`)
                     with_top_chrome_icons(ui, |ui| {
                         let search_key = cmd_shortcut_label(ui, Cmd::FindInFiles);
                         ui.row()
@@ -486,31 +465,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         if search_btn.clicked() {
                                             action =
                                                 Some(SidebarAction::SetMode(SidebarMode::Search));
-                                        }
-                                    });
-
-                                let modules_active = app.sidebar_mode == SidebarMode::Modules;
-                                ui.row()
-                                    .rounded(6)
-                                    .when(modules_active, |r| {
-                                        if is_dark {
-                                            r.bg(t.background).border(1.0, border)
-                                        } else {
-                                            r.bg(t.background).shadow_sm()
-                                        }
-                                    })
-                                    .children(|ui| {
-                                        let modules_btn = ui
-                                            .button("功能模块模式")
-                                            .icon(IconName::Modules)
-                                            .icon_only()
-                                            .small()
-                                            .ghost()
-                                            .aria_label("功能模块模式")
-                                            .tooltip("功能模块模式");
-                                        if modules_btn.clicked() {
-                                            action =
-                                                Some(SidebarAction::SetMode(SidebarMode::Modules));
                                         }
                                     });
                             });
@@ -1324,90 +1278,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 SidebarMode::Search => {
                     crate::views::global_search::show_global_search(app, ui);
                 }
-                SidebarMode::Modules => {
-                    ui.scroll().w_fill().h_fill().px(6).py(4).children(|ui| {
-                        // Selection mirrors the active tab so the left list stays in sync with
-                        // the workspace, just like the Files tree tracks the active file.
-                        let mut selected_module: Option<String> = match active_tab_kind {
-                            Some(TabKind::Proxy) => Some("module:proxy".to_owned()),
-                            Some(TabKind::History) => Some("module:history".to_owned()),
-                            Some(TabKind::Plugins) => Some("module:plugins".to_owned()),
-                            _ => None,
-                        };
-
-                        ui.column().w_fill().gap(4).children(|ui| {
-                            // Flat Winc-style left-aligned rows (same visual language as the file
-                            // tree): icon + label, hover/selection fill, full-row hit target.
-                            ui.key("sidebar_modules_tree", |ui| {
-                                ui.tree(&mut selected_module).children(|tree| {
-                                    let resp = tree
-                                        .item("module:proxy".to_owned(), "Proxy")
-                                        .icon(IconName::Zap)
-                                        .show();
-                                    if resp.clicked() || resp.submitted() {
-                                        action = Some(SidebarAction::OpenProxy);
-                                    }
-
-                                    let resp = tree
-                                        .item("module:history".to_owned(), "History")
-                                        .icon(IconName::History)
-                                        .show();
-                                    if resp.clicked() || resp.submitted() {
-                                        action = Some(SidebarAction::OpenHistory);
-                                    }
-
-                                    let resp = tree
-                                        .item("module:plugins".to_owned(), "Plugins")
-                                        .icon(IconName::Plug)
-                                        .show();
-                                    if resp.clicked() || resp.submitted() {
-                                        action = Some(SidebarAction::OpenPlugins);
-                                    }
-                                });
-                            });
-
-                            ui.separator();
-                            ui.row().w_fill().px(8).py(2).items_center().children(|ui| {
-                                ui.text("Requests 请求").text_size(11.5).muted();
-                                ui.spacer();
-                                ui.text(format_args!("{}", app.http_files_cache.len()))
-                                    .text_size(11.5)
-                                    .muted()
-                                    .tabular_nums(true);
-                            });
-                            if app.http_files_cache.is_empty() {
-                                ui.column().w_fill().px(8).py(4).gap(6).children(|ui| {
-                                    ui.text("暂无 .http 请求文件").text_size(11.5).muted();
-                                    if ui
-                                        .button("新建 Repeater")
-                                        .icon(IconName::Plus)
-                                        .small()
-                                        .outline()
-                                        .clicked()
-                                    {
-                                        action = Some(SidebarAction::NewRepeater);
-                                    }
-                                });
-                            } else {
-                                let mut selected_http: Option<PathBuf> = active_repeater_path;
-                                ui.key("sidebar_http_tree", |ui| {
-                                    ui.tree(&mut selected_http).children(|tree| {
-                                        for path in &app.http_files_cache {
-                                            let label = path_name_cow(path);
-                                            let resp = tree
-                                                .item(path.clone(), format_args!("{label}"))
-                                                .icon(IconName::Send)
-                                                .show();
-                                            if resp.clicked() || resp.submitted() {
-                                                action = Some(SidebarAction::OpenPath(path.clone()));
-                                            }
-                                        }
-                                    });
-                                });
-                            }
-                        });
-                    });
-                }
             }
         });
 
@@ -1470,7 +1340,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
 
     if let Some(act) = action {
         match act {
-            SidebarAction::Collapse => app.sidebar_visible = false,
             SidebarAction::SetMode(mode) => {
                 app.sidebar_mode = mode;
                 if mode == SidebarMode::Search {
@@ -1489,7 +1358,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     FileDialog::open_folder().title("打开目录"),
                 );
             }
-            SidebarAction::NewRepeater => app.new_repeater_tab(),
             SidebarAction::NewChat => app.new_chat_file_in_workspace(),
             SidebarAction::OpenPathAsSource(path) => app.open_file_tab(path),
             SidebarAction::ToggleDir(dir_path) => {
@@ -1574,6 +1442,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             SidebarAction::OpenInTerminal(dir) => app.open_terminal_in_dir(dir),
             SidebarAction::FindInFolder(dir) => app.find_in_folder(dir),
             SidebarAction::RevealInFileManager(path) => app.reveal_in_file_manager(path),
+            SidebarAction::OpenWithDefaultApp(path) => app.open_with_default_app(path),
             SidebarAction::RefreshTree => app.refresh_file_tree(),
             SidebarAction::ExportCa(fmt) => {
                 app.pending_ca_export_format = Some(fmt);
@@ -1662,9 +1531,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     app.pinned_tree_expanded.remove(&dir_path);
                 }
             }
-            SidebarAction::OpenProxy => app.open_proxy_tab(),
-            SidebarAction::OpenHistory => app.open_history_tab(),
-            SidebarAction::OpenPlugins => app.open_plugins_tab(),
             SidebarAction::EnableGlobalPlugin(bundle_dir) => {
                 if let Err(err) = app.enable_global_plugin_in_workspace(&bundle_dir) {
                     app.status_message = Some(err);
@@ -3164,6 +3030,13 @@ fn render_dir_context_menu(
             *action = Some(SidebarAction::RevealInFileManager(dir_buf.clone()));
         }
         if ui
+            .menu_item("使用默认程序打开")
+            .icon(IconName::ExternalLink)
+            .clicked()
+        {
+            *action = Some(SidebarAction::OpenWithDefaultApp(dir_buf.clone()));
+        }
+        if ui
             .menu_item("在终端中打开")
             .icon(IconName::Terminal)
             .clicked()
@@ -3479,6 +3352,13 @@ fn render_file_context_menu(
             .clicked()
         {
             *action = Some(SidebarAction::RevealInFileManager(file_buf.clone()));
+        }
+        if ui
+            .menu_item("使用默认程序打开")
+            .icon(IconName::ExternalLink)
+            .clicked()
+        {
+            *action = Some(SidebarAction::OpenWithDefaultApp(file_buf.clone()));
         }
         if let Some(parent) = parent_dir
             && ui

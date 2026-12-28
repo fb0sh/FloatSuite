@@ -52,7 +52,6 @@ cpui::actions! {
         ToggleSidebar = "toggle_sidebar",
         ShowSidebarFiles = "show_sidebar_files",
         ShowSidebarSearch = "show_sidebar_search",
-        ShowSidebarModules = "show_sidebar_modules",
         FindInFile = "find_in_file",
         ReplaceInFile = "replace_in_file",
         FindNext = "find_next",
@@ -88,11 +87,10 @@ cpui::actions! {
 
 impl Cmd {
     /// All commands polled by the workbench dispatcher each frame.
-    pub const DISPATCH_ALL: [Cmd; 34] = [
+    pub const DISPATCH_ALL: [Cmd; 33] = [
         Cmd::ToggleSidebar,
         Cmd::ShowSidebarFiles,
         Cmd::ShowSidebarSearch,
-        Cmd::ShowSidebarModules,
         Cmd::FindInFile,
         Cmd::ReplaceInFile,
         Cmd::FindNext,
@@ -207,9 +205,6 @@ fn keymap_bindings(preset: KeymapPreset, is_macos: bool) -> Vec<(&'static str, C
             bindings.extend_from_slice(&[
                 ("mod-b", Cmd::ToggleSidebar),
                 ("mod-shift-e", Cmd::ShowSidebarFiles),
-                // Matches VS Code: `Ctrl+Shift+G` on both macOS (`⌃⇧G`) and PC (`Ctrl+Shift+G`),
-                // avoiding a collision with macOS's standard `⇧⌘G` (`FindPrev`).
-                ("ctrl-shift-g", Cmd::ShowSidebarModules),
                 ("ctrl-`", Cmd::ToggleBottomTerminal),
                 ("mod-j", Cmd::ToggleBottomTerminal),
                 ("mod-n", Cmd::NewRepeater),
@@ -257,7 +252,6 @@ fn keymap_bindings(preset: KeymapPreset, is_macos: bool) -> Vec<(&'static str, C
             if is_macos {
                 bindings.extend_from_slice(&[
                     ("cmd-1", Cmd::ShowSidebarFiles),
-                    ("cmd-2", Cmd::ShowSidebarModules),
                     ("cmd-3", Cmd::ShowSidebarSearch),
                     ("cmd-l", Cmd::GoToLine),
                     ("cmd-n", Cmd::NewRepeater),
@@ -270,7 +264,6 @@ fn keymap_bindings(preset: KeymapPreset, is_macos: bool) -> Vec<(&'static str, C
             } else {
                 bindings.extend_from_slice(&[
                     ("alt-1", Cmd::ShowSidebarFiles),
-                    ("alt-2", Cmd::ShowSidebarModules),
                     ("alt-3", Cmd::ShowSidebarSearch),
                     ("alt-insert", Cmd::NewRepeater),
                     ("mod-n", Cmd::NewRepeater),

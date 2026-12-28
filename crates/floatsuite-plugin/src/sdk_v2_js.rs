@@ -360,6 +360,36 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
       this.__fs_replace_selection = String(text);
       return true;
     },
+    setNote(note) {
+      if (this.historyId == null) return false;
+      const text = String(note == null ? "" : note);
+      const ok = fs.history.setNote(this.historyId, text);
+      if (ok) this.note = text;
+      return ok;
+    },
+    appendNote(text, sep) {
+      if (this.historyId == null) return false;
+      const ok = fs.history.appendNote(
+        this.historyId,
+        String(text == null ? "" : text),
+        sep === undefined ? undefined : String(sep)
+      );
+      if (ok) {
+        const latest = fs.history.get(this.historyId);
+        if (latest) this.note = latest.note || "";
+      }
+      return ok;
+    },
+    addTag(tag) {
+      if (this.historyId == null) return false;
+      const t = String(tag == null ? "" : tag).trim();
+      if (!t) return false;
+      const ok = fs.history.addTag(this.historyId, t);
+      if (ok && Array.isArray(this.tags) && !this.tags.includes(t)) {
+        this.tags.push(t);
+      }
+      return ok;
+    },
   };
 
   Object.defineProperties(globalThis, {

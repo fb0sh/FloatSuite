@@ -52,7 +52,8 @@ use floatsuite_core::workspace::{
     TrustedWorkspaces, Workspace, WorkspaceConfig, is_path_symlink, remove_symlink_only,
 };
 use floatsuite_plugin::{
-    ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionRequestData,
+    ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionHistoryData,
+    ActionRequestData,
     ActionResponseData, ActionTarget, BUILTIN_TEMPLATES, GlobalPluginCatalogItem,
     MemoryClipboardProvider, NewRepeaterSpec, OpenDatabaseSpec, OpenHistorySpec, OpenPluginSpec,
     PluginHostEvent, PluginInfo, PluginLogEntry, PluginNoticePatch, PluginNoticeSpec,
@@ -136,7 +137,19 @@ impl TerminalSelection {
 pub enum SidebarMode {
     Files,
     Search,
-    Modules,
+}
+
+/// Pending confirmation modal before closing one or more running Terminal / Fuzz / active tabs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingTabCloseConfirm {
+    MainTabs {
+        tab_ids: Vec<u64>,
+        reasons: Vec<String>,
+    },
+    BottomTerminal {
+        idx: usize,
+        reason: String,
+    },
 }
 
 /// Per-editor floating Find & Replace state (embedded in every [`FileTabState`], so code tabs,
@@ -2119,6 +2132,14 @@ pub struct TerminalTabState {
     pub session: Option<TerminalSession>,
     pub error: Option<String>,
     pub scrollback_offset: usize,
+    /// Continuous scrollback distance from the live bottom in logical pixels (for silky sub-row scrolling).
+    pub scroll_px: f32,
+    /// Target continuous scrollback distance in logical pixels (smoothed for notched mouse wheels).
+    pub scroll_target_px: f32,
+    /// Timestamp (`ui.elapsed()`) of the previous smooth-scroll animation frame.
+    pub scroll_last_frame: Option<Duration>,
+    /// Previous frame's terminal canvas rect (used for zero-latency same-frame scroll hover detection).
+    pub last_canvas_rect: Option<cpui::Rect>,
     pub scroll_accum: f32,
     pub last_grid_size: (u16, u16),
     pub last_cell_metrics: (f32, f32),
@@ -2126,6 +2147,8 @@ pub struct TerminalTabState {
     pub scrollbar_drag: bool,
     pub cached_snapshot: Option<TerminalSnapshot>,
     pub cached_revision: u64,
+    pub live_title: String,
+    pub live_title_rev: u64,
     pub snapshot_builds: u64,
     pub pending_focus: bool,
 }
@@ -2165,8 +2188,26 @@ impl TerminalTabState {
         }
     }
 
+    /// Syncs `live_title` from the session's OSC 0/1/2 callback in O(1) (single atomic check).
+    pub fn sync_live_title(&mut self) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        let rev = session.title_revision();
+        if rev != self.live_title_rev {
+            self.live_title = session.title();
+            self.live_title_rev = rev;
+            return true;
+        }
+        false
+    }
+
     /// Returns the clean display label for a terminal tab pill (live OSC title or shell name).
     pub fn display_label(&self) -> &str {
+        let live = self.live_title.trim();
+        if !live.is_empty() {
+            return live;
+        }
         if let Some(snap) = &self.cached_snapshot {
             let t = snap.title.trim();
             if !t.is_empty() {
@@ -2611,6 +2652,10 @@ pub struct HistoryState {
     cached_resp_key: Option<(i64, PayloadViewMode)>,
     pub preview_format_count: u64,
     pub search_due_at: Option<Duration>,
+    /// Debounced async save `(row_id, note, due_at)` for inline History note edits.
+    pub pending_note_save: Option<(i64, String, Duration)>,
+    /// User-dragged column widths for the History table (negative = declared default).
+    pub table_column_widths: Vec<f32>,
     pub pending_send_repeater_id: Option<i64>,
     pub pending_copy_curl_id: Option<i64>,
     pub pending_curl_clipboard: Option<String>,
@@ -2701,6 +2746,8 @@ impl Default for HistoryState {
             cached_resp_key: None,
             preview_format_count: 0,
             search_due_at: None,
+            pending_note_save: None,
+            table_column_widths: Vec::new(),
             pending_send_repeater_id: None,
             pending_copy_curl_id: None,
             pending_curl_clipboard: None,
@@ -3344,6 +3391,8 @@ pub struct FloatSuiteApp {
     pub active_tab_id: Option<u64>,
     pub rename_tab_id: Option<u64>,
     pub rename_tab_input: String,
+    /// Pending confirmation dialog before force-closing running Terminal / Fuzz / active tabs.
+    pub pending_tab_close: Option<PendingTabCloseConfirm>,
     next_tab_id: u64,
     pub files: HashMap<u64, FileTabState>,
     pub plugin_tabs: HashMap<u64, PluginTabState>,
@@ -3617,6 +3666,7 @@ impl FloatSuiteApp {
             active_tab_id: None,
             rename_tab_id: None,
             rename_tab_input: String::new(),
+            pending_tab_close: None,
             next_tab_id: 1,
             files: HashMap::new(),
             plugin_tabs: HashMap::new(),
@@ -4048,6 +4098,10 @@ impl FloatSuiteApp {
         self.history.status_filter.hash(&mut h);
         self.history.filter.hide_static.hash(&mut h);
         self.history.split_size.to_bits().hash(&mut h);
+        self.history.table_column_widths.len().hash(&mut h);
+        for &w in &self.history.table_column_widths {
+            w.to_bits().hash(&mut h);
+        }
         (self.history.req_view as u8).hash(&mut h);
         (self.history.resp_view as u8).hash(&mut h);
         self.proxy.queue_split_size.to_bits().hash(&mut h);
@@ -4185,7 +4239,6 @@ impl FloatSuiteApp {
         let sidebar_mode = match self.sidebar_mode {
             SidebarMode::Files => "files",
             SidebarMode::Search => "search",
-            SidebarMode::Modules => "modules",
         }
         .to_owned();
 
@@ -4439,6 +4492,7 @@ impl FloatSuiteApp {
                 split_size: Some(self.history.split_size),
                 req_view_mode: Some(payload_mode_to_str(self.history.req_view).to_owned()),
                 resp_view_mode: Some(payload_mode_to_str(self.history.resp_view).to_owned()),
+                table_column_widths: self.history.table_column_widths.clone(),
             },
             proxy: PersistedProxyState {
                 split_size: Some(self.proxy.queue_split_size),
@@ -4500,6 +4554,7 @@ impl FloatSuiteApp {
     /// Persists the current workspace session synchronously (used on workspace switch, window
     /// close, and app drop so Hot-Exit text buffers and Fuzz results are never lost).
     pub fn save_workspace_session_sync(&mut self) {
+        self.flush_pending_history_note(true);
         let rep_ids: Vec<u64> = self.repeaters.keys().copied().collect();
         for rid in rep_ids {
             self.persist_fuzz_results_for_tab(rid, true);
@@ -4551,7 +4606,6 @@ impl FloatSuiteApp {
         }
         self.sidebar_mode = match session.sidebar_mode.as_str() {
             "search" => SidebarMode::Search,
-            "modules" => SidebarMode::Modules,
             _ => SidebarMode::Files,
         };
         self.ai_panel_visible = session.ai_panel_visible;
@@ -4596,6 +4650,7 @@ impl FloatSuiteApp {
         if let Some(m) = session.history.resp_view_mode.as_deref() {
             self.history.resp_view = payload_mode_from_str(m);
         }
+        self.history.table_column_widths = session.history.table_column_widths;
         if let Some(sz) = session.proxy.split_size
             && sz.is_finite()
             && sz >= 120.0
@@ -10602,6 +10657,11 @@ impl FloatSuiteApp {
 
         let ctx = ActionContext {
             target: pending.target,
+            history: Some(ActionHistoryData {
+                id: detail.summary.id,
+                note: detail.summary.note.clone(),
+                tags: detail.summary.tags.clone(),
+            }),
             request: Some(ActionRequestData {
                 scheme: detail.summary.scheme.clone(),
                 host: detail.summary.host.clone(),
@@ -10695,6 +10755,7 @@ impl FloatSuiteApp {
 
         let ctx = ActionContext {
             target,
+            history: None,
             request: Some(ActionRequestData {
                 scheme: doc.target.scheme,
                 host: doc.target.host,
@@ -10837,6 +10898,7 @@ impl FloatSuiteApp {
         });
         let ctx = ActionContext {
             target,
+            history: None,
             request,
             response,
             file: None,
@@ -10903,6 +10965,7 @@ impl FloatSuiteApp {
 
         let ctx = ActionContext {
             target,
+            history: None,
             request,
             response,
             file: None,
@@ -10984,6 +11047,7 @@ impl FloatSuiteApp {
         };
         let ctx = ActionContext {
             target,
+            history: None,
             request: Some(ActionRequestData {
                 scheme,
                 host: ep.host,
@@ -11205,6 +11269,7 @@ impl FloatSuiteApp {
         let name = file_label(&path);
         let ctx = ActionContext {
             target: ActionTarget::Folder,
+            history: None,
             request: None,
             response: None,
             file: None,
@@ -11288,6 +11353,7 @@ impl FloatSuiteApp {
         });
         let ctx = ActionContext {
             target,
+            history: None,
             request,
             response,
             file: Some(ActionFileData {
@@ -12623,6 +12689,7 @@ impl FloatSuiteApp {
         });
         let action_ctx = ActionContext {
             target,
+            history: None,
             request,
             response,
             file: None,
@@ -12908,6 +12975,36 @@ impl FloatSuiteApp {
         }
     }
 
+    /// Opens a file or directory using the operating system's default registered application
+    /// (`open` on macOS, `cmd /C start` on Windows, `xdg-open` on Linux).
+    pub fn open_with_default_app(&mut self, path: PathBuf) {
+        if self.temp_config_dir.is_some() {
+            // Never launch external desktop apps during headless tests.
+            self.set_status_message(format!("已使用默认程序打开 {}", path.display()));
+            return;
+        }
+        let spawn_res = {
+            #[cfg(target_os = "macos")]
+            {
+                std::process::Command::new("open").arg(&path).spawn()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", ""])
+                    .arg(&path)
+                    .spawn()
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                std::process::Command::new("xdg-open").arg(&path).spawn()
+            }
+        };
+        if let Err(err) = spawn_res {
+            self.set_status_message(format!("无法使用默认程序打开: {err}"));
+        }
+    }
+
     /// Respawns a terminal session in place, clearing stale selection and scrollback.
     pub fn respawn_terminal(&mut self, term: &mut TerminalTabState) {
         let cwd = term.cwd.clone();
@@ -12954,6 +13051,10 @@ impl FloatSuiteApp {
             session,
             error,
             scrollback_offset: 0,
+            scroll_px: 0.0,
+            scroll_target_px: 0.0,
+            scroll_last_frame: None,
+            last_canvas_rect: None,
             scroll_accum: 0.0,
             last_grid_size: (24, 80),
             last_cell_metrics: (7.8, 20.0),
@@ -12961,6 +13062,8 @@ impl FloatSuiteApp {
             scrollbar_drag: false,
             cached_snapshot: None,
             cached_revision: 0,
+            live_title: String::new(),
+            live_title_rev: 0,
             snapshot_builds: 0,
             pending_focus: true,
         }
@@ -13225,6 +13328,123 @@ impl FloatSuiteApp {
             | TabKind::SiteNode(_)
             | TabKind::Terminal(_)
             | TabKind::AiChat(_) => {}
+        }
+    }
+
+    /// Returns a human-readable warning reason if closing `tab_id` would terminate a live running
+    /// terminal shell, active Fuzz run, or in-flight request.
+    pub fn running_tab_close_reason(&self, tab_id: u64) -> Option<String> {
+        let tab = self.tabs.iter().find(|t| t.id == tab_id)?;
+        match tab.kind {
+            TabKind::Terminal(term_id) => {
+                let term = self.terminals.get(&term_id)?;
+                let exited = term.cached_snapshot.as_ref().is_some_and(|s| s.exited);
+                if term.session.is_some() && !exited {
+                    Some(format!("终端「{}」仍在运行", term.display_label()))
+                } else {
+                    None
+                }
+            }
+            TabKind::Repeater(rep_id) => {
+                let rep = self.repeaters.get(&rep_id)?;
+                if matches!(rep.fuzz.status, FuzzRunStatus::Running | FuzzRunStatus::Paused) {
+                    Some(format!("Fuzz 任务「{}」正在运行", tab.title))
+                } else if rep.sending {
+                    Some(format!("请求「{}」正在发送中", tab.title))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Requests closing one unpinned tab; opens a confirmation dialog when the tab is a live
+    /// terminal or has an active running task, otherwise closes immediately.
+    pub fn request_close_tab(&mut self, tab_id: u64) {
+        if self.tabs.iter().any(|t| t.id == tab_id && t.pinned) {
+            self.status_message = Some("标签页已固定，请先取消固定后再关闭".to_owned());
+            return;
+        }
+        if let Some(reason) = self.running_tab_close_reason(tab_id) {
+            self.pending_tab_close = Some(PendingTabCloseConfirm::MainTabs {
+                tab_ids: vec![tab_id],
+                reasons: vec![reason],
+            });
+            return;
+        }
+        self.force_close_tab(tab_id);
+    }
+
+    /// Requests closing all unpinned tabs except `keep_id`, prompting if any are running.
+    pub fn request_close_other_tabs(&mut self, keep_id: u64) {
+        let to_close: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id && !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        self.request_close_tabs_batch(to_close);
+    }
+
+    /// Requests closing all unpinned tabs, prompting if any are running.
+    pub fn request_close_unpinned_tabs(&mut self) {
+        let to_close: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        self.request_close_tabs_batch(to_close);
+    }
+
+    fn request_close_tabs_batch(&mut self, tab_ids: Vec<u64>) {
+        if tab_ids.is_empty() {
+            return;
+        }
+        let reasons: Vec<String> = tab_ids
+            .iter()
+            .filter_map(|&id| self.running_tab_close_reason(id))
+            .collect();
+        if !reasons.is_empty() {
+            self.pending_tab_close = Some(PendingTabCloseConfirm::MainTabs { tab_ids, reasons });
+            return;
+        }
+        for id in tab_ids {
+            self.force_close_tab(id);
+        }
+    }
+
+    /// Requests closing a bottom terminal drawer tab, prompting when its shell process is still live.
+    pub fn request_close_bottom_terminal(&mut self, idx: usize) {
+        let Some(term) = self.bottom_terminals.get(idx) else {
+            return;
+        };
+        let exited = term.cached_snapshot.as_ref().is_some_and(|s| s.exited);
+        if term.session.is_some() && !exited {
+            self.pending_tab_close = Some(PendingTabCloseConfirm::BottomTerminal {
+                idx,
+                reason: format!("底部终端「{}」仍在运行", term.display_label()),
+            });
+            return;
+        }
+        self.close_bottom_terminal(idx);
+    }
+
+    /// Executes a confirmed [`PendingTabCloseConfirm`] action.
+    pub fn confirm_pending_tab_close(&mut self) {
+        let Some(pending) = self.pending_tab_close.take() else {
+            return;
+        };
+        match pending {
+            PendingTabCloseConfirm::MainTabs { tab_ids, .. } => {
+                for id in tab_ids {
+                    self.force_close_tab(id);
+                }
+            }
+            PendingTabCloseConfirm::BottomTerminal { idx, .. } => {
+                self.close_bottom_terminal(idx);
+            }
         }
     }
 
@@ -14387,9 +14607,24 @@ impl FloatSuiteApp {
         self.refresh_history_query();
     }
 
+    /// Flushes any pending debounced History note edit to SQLite (synchronously on exit/switch,
+    /// asynchronously during normal interaction).
+    pub fn flush_pending_history_note(&mut self, sync: bool) {
+        if let Some((id, note, _)) = self.history.pending_note_save.take() {
+            if sync {
+                self.backend.update_history_note_sync(id, &note);
+            } else {
+                self.backend.update_history_note(id, note);
+            }
+        }
+    }
+
     /// Selects a History row and lazily loads its raw request/response payload.
     pub fn select_history_row(&mut self, id: i64) {
         let changed = self.history.selected_id != Some(id);
+        if changed {
+            self.flush_pending_history_note(false);
+        }
         self.history.selected_id = Some(id);
         if changed {
             self.history.selected_detail = None;
@@ -16486,10 +16721,6 @@ impl FloatSuiteApp {
             Cmd::ShowSidebarSearch => {
                 self.open_global_search(false);
             }
-            Cmd::ShowSidebarModules => {
-                self.sidebar_visible = true;
-                self.sidebar_mode = SidebarMode::Modules;
-            }
             Cmd::FindInFile => self.trigger_find_in_active_pane(false),
             Cmd::ReplaceInFile => self.trigger_find_in_active_pane(true),
             Cmd::FindNext => self.trigger_find_step_in_active_pane(1),
@@ -16504,7 +16735,7 @@ impl FloatSuiteApp {
             Cmd::SaveActiveTab => self.save_active_tab(),
             Cmd::CloseActiveTab => {
                 if let Some(id) = self.active_tab_id {
-                    self.close_tab(id);
+                    self.request_close_tab(id);
                 }
             }
             Cmd::NextTab => self.activate_next_tab(),
@@ -16582,8 +16813,24 @@ impl FloatSuiteApp {
         }
     }
 
+    fn sync_live_terminal_titles(&mut self) {
+        for term in self.bottom_terminals.iter_mut() {
+            term.sync_live_title();
+        }
+        for tab in &mut self.tabs {
+            if let TabKind::Terminal(tid) = tab.kind
+                && let Some(term) = self.terminals.get_mut(&tid)
+                && term.sync_live_title()
+                && !tab.custom_title
+            {
+                tab.title = term.display_label().to_owned();
+            }
+        }
+    }
+
     fn process_backend_events(&mut self) {
         self.tick_status_message_timeout();
+        self.sync_live_terminal_titles();
 
         // Flush any previously throttled live History requery / plugin stats refresh once the
         // throttle window has elapsed.
@@ -16639,6 +16886,23 @@ impl FloatSuiteApp {
                     if workspace_gen == self.workspace_gen
                         && request_id == self.active_history_req_id
                     {
+                        // Keep currently selected inspector's note & tags in sync when a plugin
+                        // calls `floatsuite.history.setNote` / `appendNote` / `addTag`.
+                        if let Some(detail) = self.history.selected_detail.as_mut() {
+                            let editing_this = self
+                                .history
+                                .pending_note_save
+                                .as_ref()
+                                .is_some_and(|(pid, _, _)| *pid == detail.summary.id);
+                            if let Some(updated) =
+                                rows.iter().find(|r| r.id == detail.summary.id)
+                            {
+                                if !editing_this {
+                                    detail.summary.note = updated.note.clone();
+                                }
+                                detail.summary.tags = updated.tags.clone();
+                            }
+                        }
                         self.history.rows = rows;
                     }
                 }

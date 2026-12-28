@@ -113,6 +113,8 @@ pub struct PersistedHistoryState {
     pub req_view_mode: Option<String>,
     #[serde(default)]
     pub resp_view_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_column_widths: Vec<f32>,
 }
 
 /// Persisted Proxy tab layout & view mode.

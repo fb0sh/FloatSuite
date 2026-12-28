@@ -257,6 +257,9 @@ pub struct TerminalSnapshot {
     pub rows: u16,
     pub cols: u16,
     pub cells: Vec<TerminalCell>,
+    /// One scrollback line immediately above row 0 (populated when `scrollback_offset < scrollback_len`
+    /// on the primary screen) so the UI canvas can render pixel-smooth sub-row scrolling with zero jump.
+    pub peek_top_row: Vec<TerminalCell>,
     pub cursor: (u16, u16),
     pub cursor_visible: bool,
     pub scrollback_len: usize,
@@ -264,6 +267,8 @@ pub struct TerminalSnapshot {
     pub alternate_screen: bool,
     pub bracketed_paste: bool,
     pub application_cursor: bool,
+    pub mouse_reporting: bool,
+    pub mouse_sgr: bool,
     pub title: String,
     pub exited: bool,
 }
@@ -281,6 +286,70 @@ pub enum TerminalError {
     Poisoned,
 }
 
+/// VT100 callback state capturing live OSC 0/1/2 dynamic terminal titles (e.g. from zsh, bash,
+/// fish, oh-my-zsh, starship, vim, ssh, claude, pi).
+#[derive(Default)]
+struct TerminalCallbacks {
+    window_title: String,
+    icon_name: String,
+    shared_title: Arc<Mutex<String>>,
+    title_revision: Arc<AtomicU64>,
+}
+
+impl TerminalCallbacks {
+    fn new(shared_title: Arc<Mutex<String>>, title_revision: Arc<AtomicU64>) -> Self {
+        Self {
+            window_title: String::new(),
+            icon_name: String::new(),
+            shared_title,
+            title_revision,
+        }
+    }
+
+    fn sanitize(raw: &[u8]) -> String {
+        let lossy = String::from_utf8_lossy(raw);
+        let mut clean = String::with_capacity(lossy.len().min(256));
+        for ch in lossy.trim().chars() {
+            if !ch.is_control() {
+                if clean.len() + ch.len_utf8() > 256 {
+                    break;
+                }
+                clean.push(ch);
+            }
+        }
+        clean
+    }
+
+    fn publish(&self) {
+        let next = if !self.window_title.is_empty() {
+            self.window_title.as_str()
+        } else {
+            self.icon_name.as_str()
+        };
+        let mut guard = self
+            .shared_title
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.as_str() != next {
+            guard.clear();
+            guard.push_str(next);
+            self.title_revision.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+impl vt100::Callbacks for TerminalCallbacks {
+    fn set_window_title(&mut self, _screen: &mut vt100::Screen, title: &[u8]) {
+        self.window_title = Self::sanitize(title);
+        self.publish();
+    }
+
+    fn set_window_icon_name(&mut self, _screen: &mut vt100::Screen, icon_name: &[u8]) {
+        self.icon_name = Self::sanitize(icon_name);
+        self.publish();
+    }
+}
+
 /// Headless interactive PTY terminal session.
 ///
 /// All PTY handles are synchronized behind mutexes so `TerminalSession` is
@@ -295,7 +364,9 @@ pub struct TerminalSession {
     reader: Mutex<Option<JoinHandle<()>>>,
     reader_done: Arc<(Mutex<bool>, Condvar)>,
     wake_shared: Arc<(Mutex<WakeState>, Condvar)>,
-    parser: Arc<Mutex<vt100::Parser>>,
+    parser: Arc<Mutex<vt100::Parser<TerminalCallbacks>>>,
+    live_title: Arc<Mutex<String>>,
+    title_revision: Arc<AtomicU64>,
     revision: Arc<AtomicU64>,
     exited: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
@@ -360,10 +431,13 @@ impl TerminalSession {
             }
         };
 
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(
+        let live_title = Arc::new(Mutex::new(String::new()));
+        let title_revision = Arc::new(AtomicU64::new(0));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             nz_rows,
             nz_cols,
             cfg.scrollback,
+            TerminalCallbacks::new(Arc::clone(&live_title), Arc::clone(&title_revision)),
         )));
         let revision = Arc::new(AtomicU64::new(1));
         let exited = Arc::new(AtomicBool::new(false));
@@ -457,6 +531,8 @@ impl TerminalSession {
             reader_done,
             wake_shared,
             parser,
+            live_title,
+            title_revision,
             revision,
             exited,
             dropped,
@@ -466,6 +542,19 @@ impl TerminalSession {
     /// Returns the short display name of the spawned shell (e.g. `"zsh"`, `"bash"`).
     pub fn shell_name(&self) -> &str {
         &self.shell_name
+    }
+
+    /// Monotonic counter incremented whenever the terminal's OSC 0/1/2 dynamic title changes.
+    pub fn title_revision(&self) -> u64 {
+        self.title_revision.load(Ordering::Acquire)
+    }
+
+    /// Returns the latest OSC 0/1/2 dynamic title emitted by the shell/program (empty if unset).
+    pub fn title(&self) -> String {
+        self.live_title
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Returns a monotonic revision counter (starting at `1`) that increments
@@ -561,7 +650,7 @@ impl TerminalSession {
     /// Captures a snapshot of the currently visible grid into `dst`, reusing `dst.cells`
     /// capacity across PTY bursts to avoid repeated heap allocations.
     pub fn snapshot_into(&self, dst: &mut TerminalSnapshot) {
-        let parser = self.parser.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut parser = self.parser.lock().unwrap_or_else(PoisonError::into_inner);
         let screen = parser.screen();
         let (nz_rows, nz_cols) = screen.size();
         let rows = nz_rows.get();
@@ -583,6 +672,24 @@ impl TerminalSession {
         let alternate_screen = screen.alternate_screen();
         let bracketed_paste = screen.bracketed_paste();
         let application_cursor = screen.application_cursor();
+        let mouse_reporting = screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None;
+        let mouse_sgr = screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr;
+
+        // Capture 1 extra line immediately above row 0 when more scrollback exists so the UI
+        // can slide sub-row offsets pixel-by-pixel smoothly without snapping whole rows.
+        dst.peek_top_row.clear();
+        if !alternate_screen && scrollback_offset < scrollback_len {
+            parser.screen_mut().set_scrollback(scrollback_offset + 1);
+            let peek_screen = parser.screen();
+            let cols_u = usize::from(cols);
+            if dst.peek_top_row.capacity() < cols_u {
+                dst.peek_top_row.reserve(cols_u - dst.peek_top_row.capacity());
+            }
+            for col in 0..cols {
+                dst.peek_top_row.push(convert_cell(peek_screen.cell(0, col)));
+            }
+            parser.screen_mut().set_scrollback(scrollback_offset);
+        }
         drop(parser);
 
         dst.rows = rows;
@@ -594,7 +701,16 @@ impl TerminalSession {
         dst.alternate_screen = alternate_screen;
         dst.bracketed_paste = bracketed_paste;
         dst.application_cursor = application_cursor;
-        dst.title.clear();
+        dst.mouse_reporting = mouse_reporting;
+        dst.mouse_sgr = mouse_sgr;
+        {
+            let title_guard = self
+                .live_title
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            dst.title.clear();
+            dst.title.push_str(&title_guard);
+        }
         dst.exited = self.exited.load(Ordering::Acquire);
     }
 
@@ -1515,5 +1631,32 @@ mod tests {
             .writer_tx
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = old_tx;
+    }
+
+    #[test]
+    fn osc_window_title_updates_live_title_and_snapshot() {
+        let shared_title = Arc::new(Mutex::new(String::new()));
+        let title_rev = Arc::new(AtomicU64::new(0));
+        let mut parser = vt100::Parser::new_with_callbacks(
+            NonZeroU16::new(10).unwrap(),
+            NonZeroU16::new(80).unwrap(),
+            100,
+            TerminalCallbacks::new(Arc::clone(&shared_title), Arc::clone(&title_rev)),
+        );
+
+        // OSC 0 with BEL terminator
+        parser.process(b"\x1b]0;~/Projects/FloatSuite\x07");
+        assert_eq!(shared_title.lock().unwrap().as_str(), "~/Projects/FloatSuite");
+        assert_eq!(title_rev.load(Ordering::Acquire), 1);
+
+        // OSC 2 with ST terminator
+        parser.process(b"\x1b]2;vim Cargo.toml\x1b\\");
+        assert_eq!(shared_title.lock().unwrap().as_str(), "vim Cargo.toml");
+        assert_eq!(title_rev.load(Ordering::Acquire), 2);
+
+        // Clearing title falls back to empty (or icon name)
+        parser.process(b"\x1b]0;\x07");
+        assert!(shared_title.lock().unwrap().is_empty());
+        assert_eq!(title_rev.load(Ordering::Acquire), 3);
     }
 }

@@ -726,6 +726,7 @@ mod tests {
                     "slow",
                     &ActionContext {
                         target: ActionTarget::History,
+                        history: None,
                         request: None,
                         response: None,
                         file: None,
@@ -873,6 +874,7 @@ mod tests {
                 action_id: "spin".to_owned(),
                 ctx: ActionContext {
                     target: ActionTarget::History,
+                    history: None,
                     request: None,
                     response: None,
                     file: None,

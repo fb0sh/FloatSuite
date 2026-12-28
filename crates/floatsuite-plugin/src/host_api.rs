@@ -2346,6 +2346,42 @@ fn build_history_obj<'js>(
         )?;
     }
 
+    // fs.history.appendNote(id, text, sep?)
+    {
+        let inv = inv.clone();
+        let state = state.clone();
+        history.set(
+            "appendNote",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: f64,
+                      text: String,
+                      sep: Opt<String>|
+                      -> Result<bool> {
+                    inv.ensure_not_render("fs.history.appendNote")
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    if state.is_dry_run() {
+                        return Ok(true);
+                    }
+                    let Some(store) = state.history_store() else {
+                        return Err(throw_err(&ctx, "fs.history requires an open workspace"));
+                    };
+                    let sep_str = sep.0.unwrap_or_else(|| "; ".to_owned());
+                    let ok = store
+                        .append_note(id as i64, &text, &sep_str)
+                        .map_err(|e| {
+                            throw_err(&ctx, format!("fs.history.appendNote failed: {e}"))
+                        })?;
+                    if ok {
+                        state.emit_host_event(PluginHostEvent::HistoryChanged);
+                    }
+                    Ok(ok)
+                },
+            )?,
+        )?;
+    }
+
     Ok(history)
 }
 

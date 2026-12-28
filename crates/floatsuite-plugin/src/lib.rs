@@ -38,7 +38,8 @@ pub use verify::{
     SearchCheckSummary, TaskCheckSummary, check_plugin_source,
 };
 pub use types::{
-    ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionPlacement,
+    ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionHistoryData,
+    ActionPlacement,
     ActionRequestData, ActionResponseData, ActionTarget, ActionTargetBinding,
     DEFAULT_ACTION_ORDER, DEFAULT_MAX_BODY_BYTES, DEFAULT_PRIORITY, GlobalPluginCatalogItem,
     HARD_MAX_BODY_BYTES,

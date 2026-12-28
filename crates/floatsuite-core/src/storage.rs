@@ -811,6 +811,41 @@ impl HistoryStore {
         tx.commit()?;
         Ok(changed > 0)
     }
+
+    /// Atomically appends `text` to the free-form note attached to history row `id`, joining with
+    /// `sep` when an existing note is non-empty. Returns `Ok(true)` if the row existed.
+    pub fn append_note(&self, id: i64, text: &str, sep: &str) -> Result<bool, StorageError> {
+        let piece = text.trim();
+        let mut conn = self
+            .write_conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let existing: Option<String> = {
+            let mut stmt = tx.prepare_cached("SELECT note FROM history WHERE id = ?1")?;
+            stmt.query_row(params![id], |row| row.get(0)).optional()?
+        };
+        let Some(existing) = existing else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        if piece.is_empty() {
+            tx.commit()?;
+            return Ok(true);
+        }
+        let next = if existing.trim().is_empty() {
+            piece.to_owned()
+        } else {
+            format!("{existing}{sep}{piece}")
+        };
+        {
+            let mut stmt = tx.prepare_cached("UPDATE history SET note = ?1 WHERE id = ?2")?;
+            stmt.execute(params![next, id])?;
+        }
+        refresh_fts_row(&tx, id)?;
+        tx.commit()?;
+        Ok(true)
+    }
 }
 
 fn map_query_sqlite_err(err: rusqlite::Error) -> StorageError {

@@ -439,6 +439,22 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     let ai_clamped_w = app.ai_panel_width.clamp(ai_min_w, ai_max_w).round();
     let mut ai_action: Option<ai_sidebar::AiSidebarAction> = None;
 
+    let sidebar_visible_w = if app.sidebar_visible && sidebar_progress >= 0.999 {
+        clamped_w
+    } else if sidebar_progress > 0.001 {
+        (clamped_w * sidebar_progress).round().max(1.0)
+    } else {
+        0.0
+    };
+    let sidebar_gap_w = if app.sidebar_visible && sidebar_progress >= 0.999 {
+        ISLAND_GAP
+    } else if sidebar_progress > 0.001 {
+        (ISLAND_GAP * sidebar_progress).round()
+    } else {
+        0.0
+    };
+    let right_card_left_x = ISLAND_MARGIN + sidebar_visible_w + sidebar_gap_w;
+
     let linux_border = cfg!(target_os = "linux") && !ui.window_maximized();
     ui.stack().fill().children(|ui| {
     ui.column()
@@ -485,13 +501,14 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         }
                     } else if sidebar_progress > 0.001 {
                         // Winc-style horizontal slide: full-width sidebar card translates out
-                        // to the left (`side_x = visible_w - full_w`) inside a clipping slot,
-                        // avoiding any text reflow or squishing during collapse/expand.
+                        // to the left (`slide_x = visible_w - full_w`) inside a clipping slot,
+                        // fading smoothly so its header controls never clash with the stationary
+                        // top-left sidebar toggle icon.
                         let full_w = clamped_w;
-                        let visible_w = (full_w * sidebar_progress).round().max(1.0);
+                        let visible_w = sidebar_visible_w;
                         let slide_x = visible_w - full_w;
-                        let card_gap = (ISLAND_GAP * sidebar_progress).round();
-                        let card_alpha = (sidebar_progress * 1.15).clamp(0.0, 1.0);
+                        let card_gap = sidebar_gap_w;
+                        let card_alpha = (sidebar_progress * sidebar_progress).clamp(0.0, 1.0);
                         ui.row()
                             .w(visible_w)
                             .h_fill()
@@ -513,7 +530,7 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     // tab bars) shrinks inside the middle pane instead of pushing the right AI
                     // panel past the window edge.
                     ui.column().fill().min_w(0).children(|ui| {
-                        show_right_pane(app, chrome, ui);
+                        show_right_pane(app, chrome, right_card_left_x, ui);
                     });
 
                     let ai_full = app.ai_panel_visible && ai_progress >= 0.999;
@@ -593,11 +610,50 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             notice::show_notice_overlay(app, ui);
         });
 
+    // Stationary Winc-style top-left sidebar toggle icon: stays locked at the exact same pixel
+    // coordinate beside macOS traffic lights across expanded, sliding, and collapsed states —
+    // flipping icon cleanly in-place with zero jumping, duplication, or traffic-light overlap.
+    let toggle_sb_key = cmd_shortcut_label(ui, Cmd::ToggleSidebar);
+    ui.row()
+        .pt(ISLAND_MARGIN)
+        .pl(ISLAND_MARGIN + chrome.left_pad)
+        .children(|ui| {
+            ui.row().h(chrome.height).items_center().children(|ui| {
+                with_top_chrome_icons(ui, |ui| {
+                    let (label, icon, tip) = if app.sidebar_visible {
+                        (
+                            "折叠侧栏",
+                            IconName::Sidebar,
+                            format!("折叠侧栏 ({toggle_sb_key})"),
+                        )
+                    } else {
+                        (
+                            "展开侧栏",
+                            IconName::SidebarCollapsed,
+                            format!("展开侧栏 ({toggle_sb_key})"),
+                        )
+                    };
+                    if ui
+                        .button(label)
+                        .icon(icon)
+                        .icon_only()
+                        .ghost()
+                        .aria_label(label)
+                        .tooltip(tip)
+                        .clicked()
+                    {
+                        app.sidebar_visible = !app.sidebar_visible;
+                    }
+                });
+            });
+        });
+
     quick_open::show_navigation_overlays(app, ui);
     });
 
     show_workspace_trust_modal(app, ui);
     show_ai_write_approval_modal(app, ui);
+    show_close_running_tab_modal(app, ui);
 
     let webview_obscured = app.preview_webview_obscured
         || app.quick_open.open
@@ -607,6 +663,8 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         || ui.is_dialog_open("workspace_trust_modal")
         || app.ai.pending_write_approval.is_some()
         || ui.is_dialog_open("ai_global_write_approval_modal")
+        || app.pending_tab_close.is_some()
+        || ui.is_dialog_open("confirm_close_running_tab")
         || ui.is_dialog_open("rename_tab_modal")
         || ui.is_dialog_open("delete_tree_entry")
         || ui.is_dialog_open("reset_settings_section_confirm")
@@ -810,7 +868,12 @@ fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) {
+fn show_right_pane(
+    app: &mut FloatSuiteApp,
+    chrome: TopBarChrome,
+    right_card_left_x: f32,
+    ui: &mut Ui<'_>,
+) {
     let t = ui.theme();
     let is_dark = t.is_dark();
     let border = card_border(is_dark);
@@ -850,11 +913,14 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
     let term_full = app.bottom_terminal_open && term_progress >= 0.999;
     let term_anim = !term_full && term_progress > 0.001;
 
+    let min_tab_screen_x = ISLAND_MARGIN + chrome.left_pad + 28.0 + 6.0;
+    let tab_left_pad = (min_tab_screen_x - right_card_left_x).max(8.0);
+
     // Right column hosts either a single full-height floating card, a maximized floating terminal
     // card, or two stacked Winc floating cards separated by a clean 6px ISLAND_GAP drag bar.
     ui.column().fill().min_w(0).children(|ui| {
         if app.bottom_terminal_open && app.bottom_terminal_maximized {
-            show_bottom_terminal_card(app, true, ui);
+            show_bottom_terminal_card(app, true, tab_left_pad, ui);
             return;
         }
 
@@ -868,7 +934,7 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
             .when(is_dark, |c| c.border(1.0, border))
             .overflow_hidden()
             .children_with_response(|ui| {
-                show_tab_bar(app, chrome, ui);
+                show_tab_bar(app, chrome, tab_left_pad, ui);
                 if has_tabs {
                     ui.separator();
                 }
@@ -944,7 +1010,7 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
                             .w_fill()
                             .h(clamped_term_h)
                             .children(|ui| {
-                                show_bottom_terminal_card(app, false, ui);
+                                show_bottom_terminal_card(app, false, 8.0, ui);
                             });
                     });
             });
@@ -953,6 +1019,43 @@ fn show_right_pane(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_
 
     for path in dropped_to_open {
         app.open_path(path);
+    }
+}
+
+fn show_close_running_tab_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    if app.pending_tab_close.is_some() && !ui.is_dialog_open("confirm_close_running_tab") {
+        ui.open_dialog("confirm_close_running_tab");
+    }
+    let Some(pending) = app.pending_tab_close.as_ref() else {
+        return;
+    };
+    let description = match pending {
+        crate::state::PendingTabCloseConfirm::MainTabs { reasons, .. } => {
+            if reasons.len() == 1 {
+                format!("{}，关闭后将立即终止该进程或任务。", reasons[0])
+            } else {
+                format!(
+                    "以下 {} 个标签页仍在运行，关闭后将立即终止：\n{}",
+                    reasons.len(),
+                    reasons.join("\n")
+                )
+            }
+        }
+        crate::state::PendingTabCloseConfirm::BottomTerminal { reason, .. } => {
+            format!("{reason}，关闭后将立即终止该终端进程。")
+        }
+    };
+    let confirmed = ui
+        .alert_dialog("confirm_close_running_tab", "关闭正在运行的标签页？")
+        .description(description)
+        .cancel("取消")
+        .confirm("强制关闭")
+        .danger()
+        .confirmed();
+    if confirmed {
+        app.confirm_pending_tab_close();
+    } else if !ui.is_dialog_open("confirm_close_running_tab") {
+        app.pending_tab_close = None;
     }
 }
 
@@ -1226,13 +1329,17 @@ fn show_restricted_workspace_banner(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) {
+fn show_tab_bar(
+    app: &mut FloatSuiteApp,
+    chrome: TopBarChrome,
+    tab_left_pad: f32,
+    ui: &mut Ui<'_>,
+) {
     let t = ui.theme();
     let is_dark = t.is_dark();
     let tab_active_fill = active_tab_bg(is_dark);
     let active_id = app.active_tab_id;
     let queue_len = app.proxy.queue.len();
-    let sidebar_visible = app.sidebar_visible;
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
     let mut action: Option<TabBarAction> = None;
     let mut menu_open = false;
@@ -1240,29 +1347,13 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
     ui.row()
         .w_fill()
         .h(chrome.height)
-        .pl(if sidebar_visible { 8.0 } else { chrome.left_pad })
+        .pl(tab_left_pad)
         .pr(8)
         .gap(4)
         .items_center()
         .bg(t.background)
         .drag_window()
         .children(|ui| {
-            let toggle_sb_key = cmd_shortcut_label(ui, Cmd::ToggleSidebar);
-            if !sidebar_visible {
-                with_top_chrome_icons(ui, |ui| {
-                    let expand = ui
-                        .button("展开侧栏")
-                        .icon(IconName::SidebarCollapsed)
-                        .icon_only()
-                        .ghost()
-                        .aria_label("展开侧栏")
-                        .tooltip(format_args!("展开侧栏 ({toggle_sb_key})"));
-                    if expand.clicked() {
-                        app.sidebar_visible = true;
-                    }
-                });
-            }
-
             // Winc-style flat tab strip: active tab is a solid rounded pill, inactive tabs are
             // transparent with a thin hairline divider between adjacent plain tabs. Overflow
             // scrolls horizontally with NO visible scrollbar; a ``⌄`` menu lists every tab.
@@ -1716,9 +1807,9 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
     if let Some(act) = action {
         match act {
             TabBarAction::Activate(id) => app.activate_tab(id),
-            TabBarAction::Close(id) => app.close_tab(id),
-            TabBarAction::CloseOthers(id) => app.close_other_tabs(id),
-            TabBarAction::CloseUnpinned => app.close_unpinned_tabs(),
+            TabBarAction::Close(id) => app.request_close_tab(id),
+            TabBarAction::CloseOthers(id) => app.request_close_other_tabs(id),
+            TabBarAction::CloseUnpinned => app.request_close_unpinned_tabs(),
             TabBarAction::TogglePin(id) => app.toggle_pin_tab(id),
             TabBarAction::DemoteTerminalToPanel(id) => app.demote_terminal_tab_to_panel(id),
             TabBarAction::PromptRename(id) => {
@@ -2293,7 +2384,12 @@ enum BottomTermAction {
     HidePanel,
 }
 
-fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut Ui<'_>) {
+fn show_bottom_terminal_card(
+    app: &mut FloatSuiteApp,
+    maximized: bool,
+    left_pad: f32,
+    ui: &mut Ui<'_>,
+) {
     let t = ui.theme();
     let is_dark = t.is_dark();
     let border = card_border(is_dark);
@@ -2328,7 +2424,8 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
             ui.row()
                 .w_fill()
                 .h(36)
-                .px(8)
+                .pl(left_pad)
+                .pr(8)
                 .gap(4)
                 .items_center()
                 .bg(t.background)
@@ -2641,7 +2738,7 @@ fn show_bottom_terminal_card(app: &mut FloatSuiteApp, maximized: bool, ui: &mut 
                     }
                 }
             }
-            BottomTermAction::CloseTab(idx) => app.close_bottom_terminal(idx),
+            BottomTermAction::CloseTab(idx) => app.request_close_bottom_terminal(idx),
             BottomTermAction::AddTab => app.add_bottom_terminal(),
             BottomTermAction::PromoteToTab => app.promote_bottom_terminal_to_tab(),
             BottomTermAction::ToggleMaximize => {

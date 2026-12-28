@@ -2107,6 +2107,19 @@ fn build_js_action_context<'js>(
 ) -> rquickjs::Result<(Object<'js>, Option<(Object<'js>, BodyOverrideSlot)>)> {
     let obj = Object::new(ctx.clone())?;
     obj.set("target", action_ctx.target.as_js_str())?;
+    if let Some(hist) = &action_ctx.history {
+        obj.set("historyId", hist.id as f64)?;
+        obj.set("note", hist.note.as_str())?;
+        let tags_arr = Array::new(ctx.clone())?;
+        for (i, t) in hist.tags.iter().enumerate() {
+            tags_arr.set(i, t.as_str())?;
+        }
+        obj.set("tags", tags_arr)?;
+    } else {
+        obj.set("historyId", Value::new_null(ctx.clone()))?;
+        obj.set("note", Value::new_null(ctx.clone()))?;
+        obj.set("tags", Array::new(ctx.clone())?)?;
+    }
 
     let mut req_handle = None;
     if let Some(req) = &action_ctx.request {
@@ -3227,6 +3240,7 @@ mod tests {
                 "open",
                 &ActionContext {
                     target: ActionTarget::History,
+                    history: None,
                     request: Some(ActionRequestData {
                         scheme: "https".to_owned(),
                         host: "a.com".to_owned(),

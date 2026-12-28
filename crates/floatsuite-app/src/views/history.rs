@@ -20,6 +20,7 @@ use crate::views::{
 };
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
+const NOTE_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 
 const METHOD_OPTIONS: [(&str, &str); 8] = [
     ("ALL", "全部方法"),
@@ -94,15 +95,26 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
     }
 
+    // Flush debounced inline History note edits to SQLite once the quiet window elapses.
+    if let Some((_, _, due)) = app.history.pending_note_save {
+        let now = ui.elapsed();
+        if now >= due {
+            app.flush_pending_history_note(false);
+        } else {
+            ui.request_repaint_after(due - now);
+        }
+    }
+
     let columns = [
-        TableColumn::new("#").w(54).align(Align::End),
-        TableColumn::new("Host").w(180),
-        TableColumn::new("Method").w(76),
-        TableColumn::new("Path").w_fill(),
-        TableColumn::new("Status").w(68).align(Align::End),
-        TableColumn::new("Length").w(82).align(Align::End),
-        TableColumn::new("MIME").w(130),
-        TableColumn::new("Time").w(74).align(Align::End),
+        TableColumn::new("#").w(54).align(Align::End).resizable(),
+        TableColumn::new("Host").w(180).resizable(),
+        TableColumn::new("Method").w(76).resizable(),
+        TableColumn::new("Path").w_fill().resizable(),
+        TableColumn::new("Status").w(68).align(Align::End).resizable(),
+        TableColumn::new("Length").w(82).align(Align::End).resizable(),
+        TableColumn::new("MIME").w(130).resizable(),
+        TableColumn::new("Time").w(74).align(Align::End).resizable(),
+        TableColumn::new("Note").w(160).resizable(),
     ];
 
     ui.column().fill().bg(t.background).children(|ui| {
@@ -118,7 +130,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             .children(|ui| {
                 let search = ui
                     .text_input(&mut app.history.filter.search)
-                    .placeholder("搜索 Host / Path / Method / 状态码...")
+                    .placeholder("搜索 Host / Path / 状态码 / 备注...")
                     .icon(IconName::Search)
                     .small()
                     .w(220)
@@ -256,11 +268,13 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     let selected_ids_ref = &app.history.selected_ids;
 
                     let rows_ref = &app.history.rows;
+                    let col_widths = &mut app.history.table_column_widths;
                     let mut row_menu_open = false;
                     let table_resp = ui
                         .table(&columns, row_count)
                         .row_height(26)
                         .h_fill()
+                        .column_widths(col_widths)
                         .selected(&mut selected_row)
                         .selection(&mut selected_rows)
                         .show(|row, i| {
@@ -297,6 +311,21 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                             row.text(format_args!("{}ms", item.duration_ms))
                                 .tabular_nums(true)
                                 .muted();
+                            row.cell(|ui| {
+                                if !item.note.is_empty() {
+                                    ui.row()
+                                        .w_fill()
+                                        .min_w(0)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.text(item.note.as_str())
+                                                .text_size(11.5)
+                                                .muted()
+                                                .truncate()
+                                                .tooltip(item.note.as_str());
+                                        });
+                                }
+                            });
                         });
                     if row_menu_open {
                         app.preview_webview_obscured = true;
@@ -537,13 +566,13 @@ fn show_inspector(
     let status_code = detail.summary.status_code;
     let duration_ms = detail.summary.duration_ms;
     let tags = detail.summary.tags.clone();
-    let note = detail.summary.note.clone();
     let req_bytes = detail.request_raw.len();
     let resp_bytes = detail.response_raw.len();
     let base_url = app.history.selected_url_display.clone();
     let native_webview_available = app.preview_webview.is_available(ui);
     let allow_external = app.preview_allow_external;
     let mut webview_slot = None;
+    let mut note_edited_text: Option<String> = None;
 
     let clipboard = &app.clipboard;
     let history = &mut app.history;
@@ -553,24 +582,32 @@ fn show_inspector(
     let before_w = split_w;
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-        if !tags.is_empty() || !note.is_empty() {
-            ui.row()
-                .w_fill()
-                .px(10)
-                .py(4)
-                .gap(6)
-                .items_center()
-                .bg(t.background)
-                .children(|ui| {
-                    for tag in &tags {
-                        ui.badge(format_args!("{tag}")).tone(Tone::Warning);
-                    }
-                    if !note.is_empty() {
-                        ui.text(format_args!("{note}")).text_size(11.5).muted().truncate();
-                    }
-                });
-            ui.separator();
-        }
+        ui.row()
+            .w_fill()
+            .min_w(0)
+            .px(10)
+            .py(4)
+            .gap(8)
+            .items_center()
+            .bg(t.background)
+            .children(|ui| {
+                ui.text("Note").text_size(11.5).muted();
+                if let Some(detail_mut) = history.selected_detail.as_mut()
+                    && ui
+                        .text_input(&mut detail_mut.summary.note)
+                        .placeholder("添加 Note 备注…（插件可通过 floatsuite.history.setNote 读写）")
+                        .small()
+                        .w(320)
+                        .aria_label("History 报文 Note 备注")
+                        .changed()
+                {
+                    note_edited_text = Some(detail_mut.summary.note.clone());
+                }
+                for tag in &tags {
+                    ui.badge(format_args!("{tag}")).tone(Tone::Warning);
+                }
+            });
+        ui.separator();
 
         // Flush borderless proportional 50/50 split matching Repeater (`Request` left | `Response` right)
         ui.resizable(&mut split_w)
@@ -842,6 +879,16 @@ fn show_inspector(
                 });
             });
     });
+
+    if let Some(new_note) = note_edited_text {
+        if let Some(idx) = history.row_index_for_id(selected_id)
+            && let Some(row) = history.rows.get_mut(idx)
+        {
+            row.note = new_note.clone();
+        }
+        history.pending_note_save = Some((selected_id, new_note, ui.elapsed() + NOTE_SAVE_DEBOUNCE));
+        ui.request_repaint_after(NOTE_SAVE_DEBOUNCE);
+    }
 
     if (split_w - before_w).abs() > 0.5 && avail_w > 1.0 {
         history.inspector_split_ratio = (split_w / avail_w).clamp(0.25, 0.75);

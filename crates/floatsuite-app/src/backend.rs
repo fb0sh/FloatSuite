@@ -2968,23 +2968,30 @@ impl WorkspaceWatchState {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if file_type.is_symlink() {
-                // Track `.plugin` directory symlinks inside `.floatsuite/plugins` so external
-                // symlink creation/removal triggers tree refresh and plugin hot-reload.
+                // Track symlinks (including `.plugin` bundles and general workspace symlinks) so
+                // external creation/removal triggers tree refresh and plugin hot-reload.
                 let is_plugin_link = Path::new(&name)
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("plugin"));
-                if is_plugin_link {
-                    self.path_buf.push(&name);
-                    let target_stamp = std::fs::canonicalize(&self.path_buf)
+                self.path_buf.push(&name);
+                let stamp = if is_plugin_link {
+                    std::fs::canonicalize(&self.path_buf)
                         .ok()
                         .and_then(|canon| std::fs::metadata(canon).ok())
                         .and_then(|m| m.modified().ok())
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_nanos())
-                        .unwrap_or(1);
-                    self.record_stamp(target_stamp, 1, cur_tick, changed, record_changes);
-                    self.path_buf.pop();
-                }
+                        .unwrap_or(1)
+                } else {
+                    std::fs::symlink_metadata(&self.path_buf)
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(1)
+                };
+                self.record_stamp(stamp, 1, cur_tick, changed, record_changes);
+                self.path_buf.pop();
                 continue;
             }
             if file_type.is_dir() {
@@ -3015,6 +3022,16 @@ impl WorkspaceWatchState {
                     continue;
                 }
                 self.path_buf.push(&name);
+                // Record a stamp for every directory itself (including empty directories) so
+                // `mkdir` / `rmdir` / rename of empty folders immediately refreshes the sidebar tree.
+                let dir_mtime = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(1);
+                self.record_stamp(dir_mtime, 0, cur_tick, changed, record_changes);
                 self.scan_dir_in_place(changed, record_changes);
                 self.path_buf.pop();
             } else if file_type.is_file() {
@@ -3432,6 +3449,7 @@ impl BackendBridge {
                         };
                         let ctx = ActionContext {
                             target,
+                            history: None,
                             request,
                             response,
                             file: Some(ActionFileData {
@@ -4932,6 +4950,32 @@ impl BackendBridge {
         });
     }
 
+    /// Updates the free-form note attached to History row `id` asynchronously on the background pool.
+    pub fn update_history_note(&self, id: i64, note: String) {
+        let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let workspace_gen = self.workspace_gen();
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            if let Err(err) = store.update_note(id, &note) {
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::HistoryError {
+                    workspace_gen,
+                    error: err.to_string(),
+                }));
+                wake();
+            }
+        });
+    }
+
+    /// Synchronously flushes a pending History note edit (used on workspace switch / app drop).
+    pub fn update_history_note_sync(&self, id: i64, note: &str) {
+        if let Some(store) = self.history_store.as_ref() {
+            let _ = store.update_note(id, note);
+        }
+    }
+
     /// Deletes one History row asynchronously and refreshes count.
     pub fn delete_history(&self, id: i64) {
         let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
@@ -6216,6 +6260,29 @@ mod tests {
         let mut state = WorkspaceWatchState::new(dir.path().to_path_buf());
         let changes = state.poll_changes();
         assert!(changes.is_empty());
+    }
+
+    #[test]
+    fn workspace_watch_detects_empty_directory_creation_and_removal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = WorkspaceWatchState::new(dir.path().to_path_buf());
+        assert!(state.poll_changes().is_empty());
+
+        let empty_sub = dir.path().join("codec-extension");
+        std::fs::create_dir(&empty_sub).expect("mkdir empty_sub");
+        let added = state.poll_changes();
+        assert!(
+            added.contains(&empty_sub),
+            "creating an empty directory must trigger WorkspaceFilesChanged, got {added:?}"
+        );
+        assert!(state.poll_changes().is_empty());
+
+        std::fs::remove_dir(&empty_sub).expect("rmdir empty_sub");
+        let removed = state.poll_changes();
+        assert!(
+            removed.contains(&empty_sub),
+            "removing an empty directory must trigger WorkspaceFilesChanged, got {removed:?}"
+        );
     }
 
     #[test]

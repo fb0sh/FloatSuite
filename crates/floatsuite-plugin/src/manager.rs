@@ -1926,6 +1926,7 @@ mod tests {
                 "decode_b64_to_repeater",
                 ActionContext {
                     target: ActionTarget::History,
+                    history: None,
                     request: Some(ActionRequestData {
                         scheme: "https".to_string(),
                         host: "api.example.com".to_string(),
@@ -2195,6 +2196,7 @@ export function onAction(actionId, ctx) {
                 "sign_proxy",
                 ActionContext {
                     target: ActionTarget::ProxyRequest,
+                    history: None,
                     request: None,
                     response: None,
                     file: None,
@@ -2213,6 +2215,7 @@ export function onAction(actionId, ctx) {
                 "sign_proxy",
                 ActionContext {
                     target: ActionTarget::Folder,
+                    history: None,
                     request: None,
                     response: None,
                     file: None,
@@ -3214,6 +3217,7 @@ export function onRequest(req) {
                     "check_origin",
                     ActionContext {
                         target,
+                        history: None,
                         request: Some(crate::types::ActionRequestData {
                             scheme: "https".to_owned(),
                             host: "target.test".to_owned(),
@@ -3444,6 +3448,7 @@ export function render() {
                 "fp-probe",
                 ActionContext {
                     target: ActionTarget::Repeater,
+                    history: None,
                     request: Some(ActionRequestData {
                         scheme: "https".to_owned(),
                         host: "shiro.test".to_owned(),

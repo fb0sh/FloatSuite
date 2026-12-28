@@ -75,8 +75,17 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
     assert!(h.find(Role::MultilineTextInput, "Repeater 请求报文").is_some());
 
     // 2) Click Toggle Sidebar button -> sidebar hides; click again -> shows
+    // 2) Sidebar toggle button stays at the exact same fixed top-left coordinate across both
+    //    expanded and collapsed states (never jumps or duplicates during collapse/expand).
+    let collapse_rect = h.get(Role::Button, "折叠侧栏").rect();
     h.click(Role::Button, "折叠侧栏");
     assert!(h.find(Role::TreeItem, "notes.md").is_none());
+    let expand_rect = h.get(Role::Button, "展开侧栏").rect();
+    assert!(
+        (collapse_rect.x - expand_rect.x).abs() < 1.0
+            && (collapse_rect.y - expand_rect.y).abs() < 1.0,
+        "sidebar toggle icon must stay pinned at the same top-left position across collapse/expand"
+    );
     h.click(Role::Button, "展开侧栏");
     assert!(h.find(Role::TreeItem, "notes.md").is_some());
 
@@ -88,11 +97,12 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
     h.shortcut(Shortcut::parse("ctrl-`").expect("parse ctrl-`"));
     assert!(h.find(Role::Document, "终端画布").is_none());
 
-    // 4) Switch Sidebar to Modules mode -> Winc-style left-aligned Proxy/History rows visible
-    h.click(Role::Button, "功能模块模式");
-    assert!(h.find(Role::TreeItem, "Proxy").is_some());
-    assert!(h.find(Role::TreeItem, "History").is_some());
-    assert!(h.find(Role::TreeItem, "Plugins").is_some());
+    // 4) Sidebar pill switcher only exposes `[Files | Search]` (Modules tab was removed).
+    assert!(h.find(Role::Button, "功能模块模式").is_none());
+    h.click(Role::Button, "全局搜索模式");
+    assert_eq!(h.app.sidebar_mode, SidebarMode::Search);
+    h.click(Role::Button, "文件树模式");
+    assert_eq!(h.app.sidebar_mode, SidebarMode::Files);
 }
 
 #[test]
@@ -937,17 +947,9 @@ fn terminal_caches_snapshot_renders_ime_preedit_and_shows_exited_banner_with_res
     thread::sleep(Duration::from_millis(120));
     h.app.poll_backend();
     h.frame();
-    let builds_before = h
-        .app
-        .active_bottom_terminal()
-        .expect("bottom terminal")
-        .snapshot_builds;
-    let rev_before = h
-        .app
-        .active_bottom_terminal()
-        .and_then(|t| t.session.as_ref())
-        .expect("session")
-        .revision();
+    let term_before = h.app.active_bottom_terminal().expect("bottom terminal");
+    let builds_before = term_before.snapshot_builds;
+    let cached_rev_before = term_before.cached_revision;
     for _ in 0..5 {
         h.frame();
     }
@@ -962,7 +964,7 @@ fn terminal_caches_snapshot_renders_ime_preedit_and_shows_exited_banner_with_res
         .active_bottom_terminal()
         .expect("bottom terminal")
         .snapshot_builds;
-    if rev_before == rev_after {
+    if cached_rev_before == rev_after {
         assert_eq!(
             builds_before, builds_after,
             "unchanged frames must reuse cached TerminalSnapshot"
@@ -1519,10 +1521,8 @@ fn plugins_tab_creates_template_toggles_and_reloads() {
     });
     h.frame();
 
-    // Open Plugins tab via sidebar Modules view
-    h.click(Role::Button, "功能模块模式");
-    h.frame();
-    h.click(Role::TreeItem, "Plugins");
+    // Open Plugins tab by clicking the `.floatsuite/plugins` directory in the file tree.
+    h.app.open_plugins_tab();
     h.frame();
     assert!(
         h.app
@@ -1770,58 +1770,63 @@ fn frameless_window_controls_drive_minimize_maximize_restore_and_close() {
 
 #[test]
 fn sidebar_collapse_and_expand_animate_smoothly_on_welcome_and_workspace() {
-    // 1) Welcome shell (no workspace) animates sidebar collapse & expand when motion is enabled.
+    // 1) Welcome shell (no workspace) animates sidebar collapse & expand when motion is enabled,
+    //    while the pinned top-left sidebar toggle icon stays stationary at the exact same `(x, y)`.
     let mut welcome = Harness::with(
         Setup::new().size(1280, 800).motion(true),
         FloatSuiteApp::new_headless_for_test(None),
     );
-    let open_x = welcome.get(Role::Button, "折叠侧栏").rect().x;
+    let toggle_open_rect = welcome.get(Role::Button, "折叠侧栏").rect();
+    let files_open_x = welcome.get(Role::Button, "文件树模式").rect().x;
 
-    // Trigger collapse via shortcut; mid-animation the sidebar is still sliding out.
+    // Trigger collapse via shortcut; mid-animation the sidebar card slides left while the toggle
+    // icon stays pinned in place and switches cleanly to "展开侧栏".
     welcome.shortcut(Shortcut::parse("mod-b").expect("parse mod-b"));
     assert!(!welcome.app.sidebar_visible);
     welcome.advance(Duration::from_millis(80));
-    let mid = welcome.find(Role::Button, "折叠侧栏");
+    let mid_files = welcome.find(Role::Button, "文件树模式");
     assert!(
-        mid.is_some_and(|el| el.rect().x < open_x),
+        mid_files.is_some_and(|el| el.rect().x < files_open_x),
         "welcome sidebar should slide left mid-animation rather than snap immediately"
     );
+    let mid_toggle = welcome.get(Role::Button, "展开侧栏").rect();
+    assert!((mid_toggle.x - toggle_open_rect.x).abs() < 1.0);
 
     // After full 200ms duration, sidebar finishes sliding out and disappears.
     welcome.advance(Duration::from_millis(200));
-    assert!(welcome.find(Role::Button, "折叠侧栏").is_none());
+    assert!(welcome.find(Role::Button, "文件树模式").is_none());
     assert!(welcome.find(Role::Button, "展开侧栏").is_some());
 
     // Expand back and verify smooth slide-in.
     welcome.click(Role::Button, "展开侧栏");
     assert!(welcome.app.sidebar_visible);
     welcome.advance(Duration::from_millis(80));
-    let expanding = welcome.find(Role::Button, "折叠侧栏");
+    let expanding = welcome.find(Role::Button, "文件树模式");
     assert!(
-        expanding.is_some_and(|el| el.rect().x < open_x),
+        expanding.is_some_and(|el| el.rect().x < files_open_x),
         "welcome sidebar should slide in progressively"
     );
     welcome.advance(Duration::from_millis(200));
-    let settled_x = welcome.get(Role::Button, "折叠侧栏").rect().x;
-    assert!((settled_x - open_x).abs() < 1.5);
+    let settled_x = welcome.get(Role::Button, "文件树模式").rect().x;
+    assert!((settled_x - files_open_x).abs() < 1.5);
 
-    // 2) Open workspace also slides sidebar smoothly to the left (without squishing).
+    // 2) Open workspace also slides sidebar smoothly to the left (without squishing or jumping toggle).
     let dir = tempfile::tempdir().expect("create temp workspace");
     let mut ws = Harness::with(
         Setup::new().size(1280, 800).motion(true),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
-    let ws_open_x = ws.get(Role::Button, "折叠侧栏").rect().x;
+    let ws_files_x = ws.get(Role::Button, "文件树模式").rect().x;
     ws.click(Role::Button, "折叠侧栏");
     assert!(!ws.app.sidebar_visible);
     ws.advance(Duration::from_millis(80));
-    let ws_mid = ws.find(Role::Button, "折叠侧栏");
+    let ws_mid = ws.find(Role::Button, "文件树模式");
     assert!(
-        ws_mid.is_some_and(|el| el.rect().x < ws_open_x),
+        ws_mid.is_some_and(|el| el.rect().x < ws_files_x),
         "workspace sidebar should slide left during 200ms collapse"
     );
     ws.advance(Duration::from_millis(200));
-    assert!(ws.find(Role::Button, "折叠侧栏").is_none());
+    assert!(ws.find(Role::Button, "文件树模式").is_none());
 }
 
 #[test]
@@ -1859,9 +1864,9 @@ fn winc_keymap_presets_tab_switching_and_terminal_focus_arbitration() {
     h.shortcut(Shortcut::parse(focus_2).expect("parse focus_2"));
     assert_eq!(h.app.active_tab_id, Some(second_id));
 
-    // Ctrl+Shift+G switches sidebar to Modules; Mod+Shift+E switches back to Files.
-    h.shortcut(Shortcut::parse("ctrl-shift-g").expect("parse ctrl-shift-g"));
-    assert_eq!(h.app.sidebar_mode, SidebarMode::Modules);
+    // Mod+Shift+F switches sidebar to Search; Mod+Shift+E switches back to Files.
+    h.shortcut(Shortcut::parse("mod-shift-f").expect("parse mod-shift-f"));
+    assert_eq!(h.app.sidebar_mode, SidebarMode::Search);
     h.shortcut(Shortcut::parse("mod-shift-e").expect("parse mod-shift-e"));
     assert_eq!(h.app.sidebar_mode, SidebarMode::Files);
 
@@ -2892,29 +2897,28 @@ fn sidebar_modules_mode_uses_flat_winc_rows_syncs_active_tab_and_drops_export_ca
         Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
-    h.click(Role::Button, "功能模块模式");
     h.frame();
 
-    // Flat Winc-style left-aligned rows (TreeItem, full-row hit target) instead of centered buttons.
-    assert!(h.find(Role::TreeItem, "Proxy").is_some());
-    assert!(h.find(Role::TreeItem, "History").is_some());
-    assert!(h.find(Role::TreeItem, "Plugins").is_some());
+    // Modules mode button was removed; file tree directly lists workspace `.http` files and
+    // status bar keeps CA export cleanly.
+    assert!(h.find(Role::Button, "功能模块模式").is_none());
     assert!(h.find(Role::TreeItem, "demo.http").is_some());
-    let proxy_rect = h.get(Role::TreeItem, "Proxy").rect();
-    let history_rect = h.get(Role::TreeItem, "History").rect();
-    assert!((proxy_rect.x - history_rect.x).abs() < 1.0);
-    assert!(history_rect.y > proxy_rect.y);
-
-    // Export CA was removed from the sidebar Modules layout (status bar button remains).
     assert!(h.find(Role::Button, "导出 CA 证书 (PEM)").is_none());
     assert!(h.find(Role::Button, "导出 CA 证书").is_some());
 
-    // Rows open their corresponding workspace views.
+    // Clicking `demo.http` opens its Repeater tab cleanly, and pinned `history.flow` / `stream.proxy`
+    // open History & Proxy directly from the file tree.
     h.click(Role::TreeItem, "demo.http");
     h.frame();
     assert!(h.app.tabs.iter().any(|t| t.title == "demo.http"));
 
-    h.click(Role::TreeItem, "History");
+    let hist_rect = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .find(|e| e.name() == Some("history.flow"))
+        .expect("history.flow")
+        .rect();
+    h.click_at((hist_rect.x + hist_rect.w * 0.5, hist_rect.y + hist_rect.h * 0.5));
     h.frame();
     assert!(
         h.app
@@ -2923,7 +2927,13 @@ fn sidebar_modules_mode_uses_flat_winc_rows_syncs_active_tab_and_drops_export_ca
             .is_some_and(|t| t.kind == floatsuite_app::state::TabKind::History)
     );
 
-    h.click(Role::TreeItem, "Proxy");
+    let proxy_rect = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .find(|e| e.name() == Some("stream.proxy"))
+        .expect("stream.proxy")
+        .rect();
+    h.click_at((proxy_rect.x + proxy_rect.w * 0.5, proxy_rect.y + proxy_rect.h * 0.5));
     h.frame();
     assert!(
         h.app
@@ -10487,6 +10497,184 @@ fn reopening_same_workspace_restores_tabs_layout_unsaved_files_scratch_buffers_a
     assert_eq!(restored_rep.fuzz.payload_sets[0].list_text, "alpha\nbeta\ngamma");
     assert_eq!(restored_rep.fuzz.grep_pattern, "SECRET_FLAG");
     assert!(restored_rep.fuzz.hide_404);
+}
+
+#[test]
+fn history_note_ui_and_sdk_and_running_terminal_close_confirm_and_open_default_app() {
+    use floatsuite_core::storage::NewHistoryEntry;
+    use floatsuite_plugin::{ActionContext, ActionHistoryData, ActionTarget};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sample_html = dir.path().join("sample.html");
+    fs::write(&sample_html, "<h1>hello</h1>").expect("write sample.html");
+
+    // Install a workspace plugin that exercises `ctx.historyId`, `ctx.setNote`, and `fs.history.appendNote`.
+    let plugin_dir = dir.path().join(".floatsuite/plugins/note-helper.plugin");
+    fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
+    fs::write(
+        plugin_dir.join("package.json"),
+        r#"{
+  "name": "note-helper",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./index.js",
+  "floatsuite": {
+    "displayName": "备注助手",
+    "actions": [{ "id": "mark", "title": "写入备注", "targets": ["history"] }]
+  }
+}"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        plugin_dir.join("index.js"),
+        r#"
+export function onAction(actionId, ctx) {
+  if (actionId === "mark" && ctx.historyId != null) {
+    ctx.setNote("SDK初始备注");
+    floatsuite.history.appendNote(ctx.historyId, "二次追加");
+    return { notify: "note:" + ctx.note };
+  }
+}
+"#,
+    )
+    .expect("write index.js");
+
+    let mut h = Harness::with(
+        Setup::new().size(1440, 900),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "note-helper")
+    });
+
+    // 1) Insert a History row, select it, verify Note input works & persists to SQLite.
+    let store = h.app.backend.history_store().expect("history store");
+    let row = store
+        .insert(NewHistoryEntry {
+            timestamp_ms: 1_700_000_000_000,
+            scheme: "https".to_owned(),
+            host: "note.test".to_owned(),
+            port: 443,
+            method: "GET".to_owned(),
+            path: "/secret".to_owned(),
+            query: String::new(),
+            status_code: 200,
+            mime_type: "text/plain".to_owned(),
+            duration_ms: 12,
+            tls: true,
+            edited: false,
+            truncated: false,
+            tags: Vec::new(),
+            note: String::new(),
+            request_raw: b"GET /secret HTTP/1.1\r\nHost: note.test\r\n\r\n".to_vec(),
+            response_raw: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            response_content_encoding: None,
+        })
+        .expect("insert history row");
+    h.app.refresh_history_query();
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.history.rows.iter().any(|r| r.id == row.id)
+    });
+    h.app.select_history_row(row.id);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .history
+            .selected_detail
+            .as_ref()
+            .is_some_and(|d| d.summary.id == row.id)
+    });
+    h.frame();
+
+    h.click(Role::TextInput, "History 报文 Note 备注");
+    h.type_text("手动备注");
+    h.frame();
+    h.app.flush_pending_history_note(true);
+    let saved_detail = store.get_detail(row.id).expect("get_detail").expect("row");
+    assert_eq!(saved_detail.summary.note, "手动备注");
+
+    // 2) Plugin onAction receives `ctx.historyId` + `ctx.note` and updates Note via SDK `setNote` + `appendNote`.
+    let fx = h
+        .app
+        .backend
+        .plugin_manager()
+        .run_action(
+            "note-helper",
+            "mark",
+            ActionContext {
+                target: ActionTarget::History,
+                history: Some(ActionHistoryData {
+                    id: row.id,
+                    note: "手动备注".to_owned(),
+                    tags: Vec::new(),
+                }),
+                request: None,
+                response: None,
+                file: None,
+                folder: None,
+                selection: None,
+            },
+        )
+        .expect("run note-helper action");
+    assert_eq!(fx.notify.as_deref(), Some("note:SDK初始备注"));
+    let updated = store.get_detail(row.id).expect("get_detail").expect("row");
+    assert_eq!(updated.summary.note, "SDK初始备注; 二次追加");
+    // Refresh History query and verify inspector live-syncs the SDK-updated Note.
+    h.app.refresh_history_query();
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .history
+            .selected_detail
+            .as_ref()
+            .is_some_and(|d| d.summary.note == "SDK初始备注; 二次追加")
+    });
+
+    // 3) Right-click `sample.html` in sidebar -> "使用默认程序打开" exists & executes cleanly.
+    h.secondary_click(Role::TreeItem, "sample.html");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "使用默认程序打开").is_some(),
+        "sidebar file context menu must include '使用默认程序打开'"
+    );
+    h.click(Role::MenuItem, "使用默认程序打开");
+    h.frame();
+    assert!(
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("已使用默认程序打开")),
+        "clicking '使用默认程序打开' must dispatch open_with_default_app"
+    );
+
+    // 4) Closing a running Terminal tab opens a confirmation modal; Cancel keeps it, Confirm closes it.
+    let tabs_before_term = h.app.tabs.len();
+    h.app.open_terminal_tab();
+    h.frame();
+    assert_eq!(h.app.tabs.len(), tabs_before_term + 1);
+    let term_tab_id = h.app.active_tab_id.expect("terminal tab id");
+    h.app.request_close_tab(term_tab_id);
+    h.frame();
+    assert!(
+        h.find(Role::Button, "强制关闭").is_some(),
+        "closing a running terminal tab must open a confirmation dialog"
+    );
+    h.click(Role::Button, "取消");
+    h.frame();
+    assert!(
+        h.app.tabs.iter().any(|t| t.id == term_tab_id),
+        "cancelling the close dialog must preserve the running terminal tab"
+    );
+    h.app.request_close_tab(term_tab_id);
+    h.frame();
+    h.click(Role::Button, "强制关闭");
+    h.frame();
+    assert!(
+        !h.app.tabs.iter().any(|t| t.id == term_tab_id),
+        "confirming '强制关闭' must close the running terminal tab"
+    );
 }
 
 

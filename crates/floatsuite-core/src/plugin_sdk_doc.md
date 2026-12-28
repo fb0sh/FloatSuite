@@ -335,11 +335,11 @@ export function onSearch(query, ctx) {
   - 原有属性：`status`, `reason`, `bodyLen`, **`headerHash`**（SDK v2.6：Rust 原生 64 位规范化响应头摘要）, **`bodyHash`**（SDK v2.6：惰性 SHA-256 hex，不访问不触发解压）, `headers`, `getHeader(name)`, 自动解压懒加载 `body` / `bodyBytes`
   - **v2 便捷方法**：`res.header(name)`、`res.headersAll(name)`、`res.json(fallback?)`、`res.cookies`、`res.setCookies`
 - **`ctx`**（`onAction` / `onEvent`）：
-  - **v2 便捷方法**：`ctx.notify(msg, tone?)`、`ctx.copy(text)`、`ctx.setBadge(val, tone?)`、`ctx.openRepeater(overrides?)`、`ctx.sendToTerminal(cmd, opts?)`、`ctx.replaceSelection(text)`（仅 `onAction`，原地替换当前可编辑选区并记入撤销栈）
+  - **v2 便捷方法**：`ctx.notify(msg, tone?)`、`ctx.copy(text)`、`ctx.setBadge(val, tone?)`、`ctx.openRepeater(overrides?)`、`ctx.sendToTerminal(cmd, opts?)`、`ctx.replaceSelection(text)`（仅 `onAction`，原地替换当前可编辑选区并记入撤销栈）、**`ctx.setNote(note)` / `ctx.appendNote(text, sep?)` / `ctx.addTag(tag)`**（在 History 目标触发 `onAction` 时直接读写当前流量备注/标签并实时同步到 History 表格与检视面板）
 - **`onRequest(req)` 返回值**：返回 `undefined` 放行；`{ drop: true }` 丢弃；或返回 patch `{ method?, path?, query?, headers?: { "X-Add": "1", "X-Remove": null }, body?, bodyBytes?, autoContentLength? }`（`autoContentLength` 默认 `true`），也可直接改写 `req` 并 `return req`。
 - **`onResponse(req, res)` 返回值**：返回 `{ status?, reason?, headers?, body?, bodyBytes?, autoContentLength?, tags?: string[], tag?: string, note?: string }` 改写响应并附加 History 标签/备注。
 - **`onAction(actionId, ctx)` 与 `onEvent(eventId, payload, ctx)`**：
-  - `onAction` `ctx` 含 `{ target, request?, response?, file?: { path, relativePath, name, content, bytes }, folder?: { path, relativePath, name }, selection: string | null }`；
+  - `onAction` `ctx` 含 `{ target, historyId: number | null, note: string | null, tags: string[], request?, response?, file?: { path, relativePath, name, content, bytes }, folder?: { path, relativePath, name }, selection: string | null }`（从 History 列表/Request/Response 触发时自动附带 `historyId`/`note`/`tags`，可直接调用 `ctx.setNote(text)` / `ctx.appendNote(text)` / `ctx.addTag(tag)` 或 `floatsuite.history.setNote(ctx.historyId, text)`）；
   - 两者均支持返回跨模块动作对象：`{ notify?, copy?, notice?, openRepeater?, saveFile?, sendToAi?: { prompt?, context?, contextLabel?, autoSend? }, sendToTerminal?: { command, run?, newTab? }, openHistory?: { search?, method?, statusClass? }, openFile?: { relativePath }, openDatabase?: { table? }, openPlugin?: { pluginId, eventId?, payload? }, setValues?: { [id]: any } }`（右键 `actions` 支持 `targets`、`group`、`placement`、`order`、`danger`、`separatorBefore`、`requiresSelection`）；
   - **`onAction` 专属原地替换与新建 Repeater 字段结构**（精确契约）：
     - **`replaceSelection: string`**（推荐用于编解码/加解密/格式化选中内容）：按触发右键时的精确字节区间原地替换当前可编辑选区（支持 `repeater`、`proxy.request`、`proxy.response`、`editor`），自动入 Undo 栈可 `Cmd/Ctrl+Z` 撤销；若在只读面板（如 History/Site/Response 预览）或异步期间用户已修改原文，则安全跳过不破坏内容。等价于调用 `ctx.replaceSelection(text)`。
@@ -445,7 +445,7 @@ export function onSearch(query, ctx) {
   - `floatsuite.task.{cancel, cancelAll, clearFinished}`、`floatsuite.sleep(ms)`
 - **工作台联动**：
   - `floatsuite.repeater.open(spec)`：支持传 URL 字符串、`{ url, params?, cookies?, json?, form?, headers?, method? }`、`{ raw, scheme?, host?, port? }`、或 `req` / `history.get(id)` 对象（完整支持多值数组 Header）。
-  - `floatsuite.history.{query, get, count, addTag, setTags, setNote}`
+  - `floatsuite.history.{query, get, count, addTag, setTags, setNote, appendNote}`（`query`/`get` 均返回 `.note`；`setNote(id, note)` 与 `appendNote(id, text, sep = "; ")` 原子写入 SQLite + FTS5 全文索引并即时刷新 History 表格 `Note` 列与详情备注框）
   - `floatsuite.notice.push({ key?, title?, message, tone?, sticky?, durationMs?, progress?, badge?, countUnread?, actions? })`、`floatsuite.notice.update(key, patch)`、`floatsuite.notice.dismiss(key)`、`floatsuite.notice.clear()`、`floatsuite.notify(msg, tone?)`
   - `floatsuite.badge.set(count | text | { count?, text?, tone? }, tone?)`、`floatsuite.badge.clear()`、`floatsuite.clipboard.{read, write}`、`floatsuite.terminal.run(cmd, opts?)`
 - **本机命令、自由文件、环境与目录包资源**：

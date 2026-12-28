@@ -30,6 +30,9 @@ const SCROLLBAR_TRACK_W: f32 = 12.0;
 const FALLBACK_CHAR_W: f32 = 7.8;
 const SCROLL_PIXELS_PER_LINE: f32 = 20.0;
 const MAX_COALESCED_SPACES: usize = 4;
+/// Exponential smoothing time constant (seconds) for notched mouse-wheel easing, matching cpui's
+/// native smooth wheel glide feel instead of snapping whole lines like Up/Down arrow keys.
+const WHEEL_SMOOTH_TAU_SECS: f32 = 0.045;
 
 #[derive(Debug, Clone, Copy)]
 struct CachedBgSpan {
@@ -56,6 +59,9 @@ struct CachedTextRun {
 struct CachedTerminalPaint {
     bg_spans: Vec<CachedBgSpan>,
     text_runs: Vec<CachedTextRun>,
+    /// Pre-coalesced spans & runs for `snapshot.peek_top_row` (1 line above row 0 during sub-row scroll).
+    peek_bg_spans: Vec<CachedBgSpan>,
+    peek_text_runs: Vec<CachedTextRun>,
     text_arena: String,
 }
 
@@ -87,6 +93,8 @@ fn rebuild_terminal_paint_cache(
     let dst = if let Some(inner) = Arc::get_mut(&mut cache.paint) {
         inner.bg_spans.clear();
         inner.text_runs.clear();
+        inner.peek_bg_spans.clear();
+        inner.peek_text_runs.clear();
         inner.text_arena.clear();
         inner
     } else {
@@ -144,6 +152,46 @@ fn rebuild_terminal_paint_cache(
         );
     }
 
+    if !snapshot.peek_top_row.is_empty() {
+        emit_row_bg_spans(
+            &snapshot.peek_top_row,
+            default_fg,
+            default_bg,
+            is_dark,
+            |start_col, len, bg| {
+                dst.peek_bg_spans.push(CachedBgSpan {
+                    row: 0,
+                    start_col,
+                    len,
+                    bg,
+                });
+            },
+        );
+        emit_row_text_runs(
+            &snapshot.peek_top_row,
+            default_fg,
+            default_bg,
+            is_dark,
+            &mut cache.run_buf,
+            |start_col, span_cols, fg, bold, italic, underline, text| {
+                let text_start = dst.text_arena.len() as u32;
+                dst.text_arena.push_str(text);
+                let text_end = dst.text_arena.len() as u32;
+                dst.peek_text_runs.push(CachedTextRun {
+                    row: 0,
+                    start_col,
+                    span_cols,
+                    fg,
+                    bold,
+                    italic,
+                    underline,
+                    text_start,
+                    text_end,
+                });
+            },
+        );
+    }
+
     cache.key = key;
 }
 
@@ -187,6 +235,145 @@ pub fn show_terminal_pane(
 
     // Reuse `TerminalSnapshot`'s `cells` Vec in-place via `snapshot_into` when PTY revision advances.
     term.refresh_snapshot();
+
+    // Advance pixel-smooth scrollback & mouse-wheel easing BEFORE building the paint cache so
+    // `scroll_px`, `frac_px`, `scrollback_offset`, and `peek_top_row` stay 100% frame-coherent
+    // with zero 1-frame snap or row-boundary flicker.
+    let pointer_now = ui.pointer();
+    let line_h_now = term.last_cell_metrics.1.max(1.0);
+    let now_elapsed = ui.elapsed();
+    let prev_scroll_frame = term.scroll_last_frame.replace(now_elapsed);
+    let dt_secs = prev_scroll_frame
+        .map(|prev| now_elapsed.saturating_sub(prev).as_secs_f32())
+        .unwrap_or(1.0 / 60.0);
+
+    let (init_sb_len, init_alt, init_mouse_rep, init_mouse_sgr, init_app_cursor, init_exited, init_rows, init_cols) =
+        term.cached_snapshot
+            .as_ref()
+            .map(|s| {
+                (
+                    s.scrollback_len,
+                    s.alternate_screen,
+                    s.mouse_reporting,
+                    s.mouse_sgr,
+                    s.application_cursor,
+                    s.exited,
+                    s.rows,
+                    s.cols,
+                )
+            })
+            .unwrap_or((0, false, false, false, false, false, 24, 80));
+
+    let max_scroll_px = (init_sb_len as f32) * line_h_now;
+    let hovered_canvas = term.last_canvas_rect.is_some_and(|r| {
+        pointer_now
+            .is_some_and(|(px, py)| px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h)
+    });
+
+    if hovered_canvas && ui.input().scroll.abs() > f32::EPSILON {
+        let raw_scroll = ui.input().scroll;
+        let is_notched = ui.input().scroll_notches;
+        if (init_mouse_rep || init_alt) && !init_exited {
+            // TUI apps with mouse reporting enabled (vim, tmux, htop, pi, claude, lazygit) receive
+            // native SGR/X10 wheel events at the hovered cell; non-mouse alternate-screen apps
+            // (less, man) fall back to Up/Down arrows.
+            let lines = accumulate_scroll_lines(&mut term.scroll_accum, raw_scroll);
+            if lines != 0 {
+                let count = lines.unsigned_abs().min(8);
+                let mut buf = Vec::with_capacity(count * 16);
+                if init_mouse_rep {
+                    let (cell_r, cell_c) = term
+                        .last_canvas_rect
+                        .zip(pointer_now)
+                        .map(|(r, (px, py))| {
+                            let cw = term.last_cell_metrics.0.max(1.0);
+                            let col = ((px - r.x - PADDING_X).max(0.0) / cw)
+                                .floor()
+                                .clamp(0.0, f32::from(init_cols.saturating_sub(1)))
+                                as u16;
+                            let row = ((py - r.y - PADDING_Y).max(0.0) / line_h_now)
+                                .floor()
+                                .clamp(0.0, f32::from(init_rows.saturating_sub(1)))
+                                as u16;
+                            (row, col)
+                        })
+                        .unwrap_or((0, 0));
+                    encode_mouse_wheel_sequence(
+                        &mut buf,
+                        lines < 0,
+                        count,
+                        cell_r,
+                        cell_c,
+                        init_mouse_sgr,
+                    );
+                } else {
+                    let seq = if lines < 0 {
+                        if init_app_cursor { b"\x1bOA" } else { b"\x1b[A" }
+                    } else if init_app_cursor {
+                        b"\x1bOB"
+                    } else {
+                        b"\x1b[B"
+                    };
+                    for _ in 0..count {
+                        buf.extend_from_slice(seq);
+                    }
+                }
+                if let Some(session) = &term.session {
+                    let _ = session.write_bytes(&buf);
+                }
+            }
+        } else if max_scroll_px > 0.0 {
+            // Primary screen: continuous sub-pixel scrollback.
+            // Trackpad gestures track 1:1 with zero latency; notched mouse wheels ease smoothly
+            // toward `scroll_target_px` matching cpui/Winc's native wheel glide.
+            let delta_up = -raw_scroll;
+            term.scroll_target_px = (term.scroll_target_px + delta_up).clamp(0.0, max_scroll_px);
+            if !is_notched || !ui.theme().motion_effects.scroll {
+                term.scroll_px = term.scroll_target_px;
+            } else {
+                step_smooth_scroll(&mut term.scroll_px, term.scroll_target_px, dt_secs);
+                if (term.scroll_target_px - term.scroll_px).abs() > 0.25 {
+                    ui.request_repaint();
+                }
+            }
+            if term.scroll_px > 0.0 {
+                term.selection = None;
+            }
+        } else {
+            term.scroll_px = 0.0;
+            term.scroll_target_px = 0.0;
+        }
+    } else if !init_alt && max_scroll_px > 0.0 {
+        term.scroll_target_px = term.scroll_target_px.clamp(0.0, max_scroll_px);
+        term.scroll_px = term.scroll_px.clamp(0.0, max_scroll_px);
+        if (term.scroll_target_px - term.scroll_px).abs() > 0.25 {
+            step_smooth_scroll(&mut term.scroll_px, term.scroll_target_px, dt_secs);
+            if (term.scroll_target_px - term.scroll_px).abs() > 0.25 {
+                ui.request_repaint();
+            }
+        }
+    } else {
+        term.scroll_px = 0.0;
+        term.scroll_target_px = 0.0;
+    }
+
+    // Sync integer base row into vt100 immediately before painting so `snapshot` + `peek_top_row`
+    // match `frac_px` on this exact frame.
+    let target_base_offset = if init_alt || max_scroll_px <= 0.0 {
+        0
+    } else {
+        ((term.scroll_px / line_h_now).floor().max(0.0) as usize).min(init_sb_len)
+    };
+    if target_base_offset != term.scrollback_offset {
+        set_scrollback(term, target_base_offset);
+        term.refresh_snapshot();
+    }
+    let scroll_frac_px = if init_alt || max_scroll_px <= 0.0 {
+        0.0
+    } else {
+        (term.scroll_px - (term.scrollback_offset as f32) * line_h_now).clamp(0.0, line_h_now)
+    };
+    let scroll_px_for_bar = term.scroll_px.clamp(0.0, max_scroll_px);
 
     let t = ui.theme();
     let is_dark = t.is_dark();
@@ -252,7 +439,6 @@ pub fn show_terminal_pane(
     let mut measured_metrics: Option<(f32, f32)> = None;
     let mut scroll_bottom = false;
     let mut canvas_res: Option<cpui::Response> = None;
-    let pointer_now = ui.pointer();
 
     ui.column().fill().bg(default_bg).children(|ui| {
         ui.stack().fill().children(|ui| {
@@ -315,10 +501,19 @@ pub fn show_terminal_pane(
                     let snap_cols_u = usize::from(snapshot.cols);
                     let sel_range = selection.filter(|s| !s.is_empty()).map(|s| s.normalized());
                     let text_y_offset = ((line_h - TERMINAL_FONT_SIZE) * 0.42).floor();
+                    let y_shift = scroll_frac_px;
 
-                    // 1) Coalesced cell backgrounds (precomputed)
+                    // 1) Coalesced cell backgrounds (peek row above row 0 + visible grid shifted by +y_shift)
+                    if y_shift > 0.01 {
+                        let peek_y = PADDING_Y - line_h + y_shift;
+                        for span in &paint_cache.peek_bg_spans {
+                            let x = PADDING_X + f32::from(span.start_col) * char_w;
+                            let span_w = f32::from(span.len) * char_w + 0.5;
+                            p.rect(Rect::new(x, peek_y, span_w, line_h), span.bg);
+                        }
+                    }
                     for span in &paint_cache.bg_spans {
-                        let y = PADDING_Y + f32::from(span.row) * line_h;
+                        let y = PADDING_Y + f32::from(span.row) * line_h + y_shift;
                         let x = PADDING_X + f32::from(span.start_col) * char_w;
                         let span_w = f32::from(span.len) * char_w + 0.5;
                         p.rect(Rect::new(x, y, span_w, line_h), span.bg);
@@ -339,7 +534,7 @@ pub fn show_terminal_pane(
                                 snapshot.cols
                             };
                             if c1 > c0 {
-                                let y = PADDING_Y + f32::from(row) * line_h;
+                                let y = PADDING_Y + f32::from(row) * line_h + y_shift;
                                 let x = PADDING_X + f32::from(c0) * char_w;
                                 let sel_w = f32::from(c1 - c0) * char_w;
                                 p.rect(Rect::new(x, y, sel_w, line_h), selection_fill);
@@ -347,9 +542,34 @@ pub fn show_terminal_pane(
                         }
                     }
 
-                    // 3) Coalesced styled text runs + underlines (precomputed)
+                    // 3) Coalesced styled text runs + underlines (peek row + visible grid)
+                    if y_shift > 0.01 {
+                        let peek_y = PADDING_Y - line_h + y_shift;
+                        for run in &paint_cache.peek_text_runs {
+                            let x = PADDING_X + f32::from(run.start_col) * char_w;
+                            let mut font = base_font;
+                            if run.bold {
+                                font.weight = FontWeight::BOLD;
+                            }
+                            if run.italic {
+                                font.italic = true;
+                            }
+                            let text = &paint_cache.text_arena
+                                [run.text_start as usize..run.text_end as usize];
+                            p.text(font, (x, peek_y + text_y_offset), text, run.fg);
+                            if run.underline {
+                                let uw = f32::from(run.span_cols) * char_w;
+                                p.line(
+                                    (x, peek_y + line_h - 2.0),
+                                    (x + uw, peek_y + line_h - 2.0),
+                                    1.0,
+                                    run.fg.alpha(0.85),
+                                );
+                            }
+                        }
+                    }
                     for run in &paint_cache.text_runs {
-                        let y = PADDING_Y + f32::from(run.row) * line_h;
+                        let y = PADDING_Y + f32::from(run.row) * line_h + y_shift;
                         let x = PADDING_X + f32::from(run.start_col) * char_w;
                         let mut font = base_font;
                         if run.bold {
@@ -372,10 +592,8 @@ pub fn show_terminal_pane(
                         }
                     }
 
-                    // 4) Winc-style cursor & IME preedit: solid caret-colored block with the
-                    // glyph redrawn in the terminal background when focused, dashed outline
-                    // block when unfocused (matching Winc's terminal caret in Light/Dark).
-                    if snapshot.cursor_visible && !snapshot.exited {
+                    // 4) Winc-style cursor & IME preedit (hidden while smoothly scrolled away from bottom)
+                    if snapshot.cursor_visible && !snapshot.exited && y_shift < 0.5 {
                         let (cur_row, cur_col) = snapshot.cursor;
                         let cx = PADDING_X + f32::from(cur_col) * char_w;
                         let cy = PADDING_Y + f32::from(cur_row) * line_h;
@@ -440,6 +658,15 @@ pub fn show_terminal_pane(
                         }
                     }
 
+                    // Mask top & bottom padding strips so sub-row scrolled lines glide cleanly
+                    // behind the viewport padding with zero visual bleed.
+                    if y_shift > 0.01 {
+                        p.rect(Rect::new(0.0, 0.0, w, PADDING_Y), default_bg);
+                        if h > PADDING_Y {
+                            p.rect(Rect::new(0.0, h - PADDING_Y, w, PADDING_Y), default_bg);
+                        }
+                    }
+
                     // 5) Sleek Winc overlay scrollbar when scrollback history exists
                     if scrollback_len > 0 && h > 24.0 && !alternate_screen {
                         let canvas_rect = p.response().rect();
@@ -454,7 +681,12 @@ pub fn show_terminal_pane(
                         let total_lines = (scrollback_len + usize::from(snapshot.rows)) as f32;
                         let visible_frac = (f32::from(snapshot.rows) / total_lines).clamp(0.08, 1.0);
                         let thumb_h = (track_h * visible_frac).max(24.0).min(track_h);
-                        let ratio = 1.0 - (scrollback_offset as f32 / scrollback_len as f32).clamp(0.0, 1.0);
+                        let max_px = (scrollback_len as f32) * line_h;
+                        let ratio = if max_px > 0.0 {
+                            1.0 - (scroll_px_for_bar / max_px).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
                         let thumb_y = track_top + ratio * (track_h - thumb_h);
                         let thumb_x = w - thumb_w - 3.0;
                         let thumb_color = if active_sb {
@@ -548,6 +780,7 @@ pub fn show_terminal_pane(
 
     // Pointer cursor, scrollbar dragging, and Winc-style mouse text selection.
     let rect = res.rect();
+    term.last_canvas_rect = Some(rect);
     let (char_w, line_h) = term.last_cell_metrics;
     let in_scrollbar = |px: f32| {
         scrollback_len > 0
@@ -566,8 +799,12 @@ pub fn show_terminal_pane(
             && rect.h > 12.0
         {
             let frac = ((py - rect.y - 6.0) / (rect.h - 12.0)).clamp(0.0, 1.0);
-            let next_offset = ((1.0 - frac) * scrollback_len as f32).round() as usize;
-            set_scrollback(term, next_offset.min(scrollback_len));
+            let next_px = ((1.0 - frac) * (scrollback_len as f32) * line_h)
+                .clamp(0.0, (scrollback_len as f32) * line_h);
+            term.scroll_px = next_px;
+            term.scroll_target_px = next_px;
+            let next_offset = ((next_px / line_h).floor().max(0.0) as usize).min(scrollback_len);
+            set_scrollback(term, next_offset);
         }
     } else if res.hovered()
         && let Some((px, _)) = ui.pointer()
@@ -603,8 +840,13 @@ pub fn show_terminal_pane(
             term.scrollbar_drag = true;
             if scrollback_len > 0 && rect.h > 12.0 {
                 let frac = ((py - rect.y - 6.0) / (rect.h - 12.0)).clamp(0.0, 1.0);
-                let next_offset = ((1.0 - frac) * scrollback_len as f32).round() as usize;
-                set_scrollback(term, next_offset.min(scrollback_len));
+                let next_px = ((1.0 - frac) * (scrollback_len as f32) * line_h)
+                    .clamp(0.0, (scrollback_len as f32) * line_h);
+                term.scroll_px = next_px;
+                term.scroll_target_px = next_px;
+                let next_offset =
+                    ((next_px / line_h).floor().max(0.0) as usize).min(scrollback_len);
+                set_scrollback(term, next_offset);
             }
         } else if ui.input().shift {
             let head = point_to_cell(px, py, true);
@@ -658,45 +900,6 @@ pub fn show_terminal_pane(
                 head: (row, c1),
                 dragging: false,
             });
-        }
-    }
-
-    // Handle smooth trackpad & mouse wheel scrollback (or Up/Down arrows on alternate screen).
-    if res.hovered() && ui.input().scroll.abs() > f32::EPSILON {
-        let lines = accumulate_scroll_lines(&mut term.scroll_accum, ui.input().scroll);
-        if lines != 0 {
-            if alternate_screen && !exited {
-                // Full-screen TUI apps (less, vim, man, git log) receive arrow key steps.
-                let seq = if lines < 0 {
-                    if application_cursor { b"\x1bOA" } else { b"\x1b[A" }
-                } else if application_cursor {
-                    b"\x1bOB"
-                } else {
-                    b"\x1b[B"
-                };
-                let count = lines.unsigned_abs().min(8);
-                let mut buf = Vec::with_capacity(count * seq.len());
-                for _ in 0..count {
-                    buf.extend_from_slice(seq);
-                }
-                if let Some(session) = &term.session {
-                    let _ = session.write_bytes(&buf);
-                }
-            } else {
-                let next = if lines < 0 {
-                    term.scrollback_offset
-                        .saturating_add(lines.unsigned_abs())
-                        .min(scrollback_len)
-                } else {
-                    term.scrollback_offset.saturating_sub(lines as usize)
-                };
-                if next != term.scrollback_offset {
-                    term.selection = None;
-                    set_scrollback(term, next);
-                } else {
-                    term.scroll_accum = 0.0;
-                }
-            }
         }
     }
 
@@ -1028,8 +1231,46 @@ fn set_scrollback(term: &mut TerminalTabState, offset: usize) {
 
 fn reset_scrollback(term: &mut TerminalTabState) {
     term.scroll_accum = 0.0;
+    term.scroll_px = 0.0;
+    term.scroll_target_px = 0.0;
     if term.scrollback_offset > 0 {
         set_scrollback(term, 0);
+    }
+}
+
+/// Exponentially eases `current` toward `target` over `dt_secs`, snapping cleanly once within 0.35px.
+fn step_smooth_scroll(current: &mut f32, target: f32, dt_secs: f32) {
+    let dt = dt_secs.clamp(0.001, 0.05);
+    let alpha = 1.0 - (-dt / WHEEL_SMOOTH_TAU_SECS).exp();
+    *current += (target - *current) * alpha;
+    if (target - *current).abs() <= 0.35 {
+        *current = target;
+    }
+}
+
+/// Encodes `count` terminal mouse wheel events (up/down) at 0-based `(row, col)` using either
+/// SGR (`\x1b[<64;col;rowM`) or legacy X10/VT200 (`\x1b[M...`) encoding.
+fn encode_mouse_wheel_sequence(
+    out: &mut Vec<u8>,
+    wheel_up: bool,
+    count: usize,
+    row: u16,
+    col: u16,
+    sgr: bool,
+) {
+    let btn: u8 = if wheel_up { 64 } else { 65 };
+    let col1 = usize::from(col) + 1;
+    let row1 = usize::from(row) + 1;
+    for _ in 0..count {
+        if sgr {
+            use std::io::Write as _;
+            let _ = write!(out, "\x1b[<{btn};{col1};{row1}M");
+        } else {
+            let cb = 32u8.saturating_add(btn);
+            let cx = 32u8.saturating_add(col1.min(223) as u8);
+            let cy = 32u8.saturating_add(row1.min(223) as u8);
+            out.extend_from_slice(&[0x1b, b'[', b'M', cb, cx, cy]);
+        }
     }
 }
 
@@ -1356,6 +1597,7 @@ mod tests {
             rows,
             cols,
             cells,
+            peek_top_row: Vec::new(),
             cursor: (20, 0),
             cursor_visible: true,
             scrollback_len: 0,
@@ -1363,6 +1605,8 @@ mod tests {
             alternate_screen: false,
             bracketed_paste: false,
             application_cursor: false,
+            mouse_reporting: false,
+            mouse_sgr: false,
             title: String::new(),
             exited: false,
         };
@@ -1445,6 +1689,7 @@ mod tests {
             rows: 1,
             cols,
             cells,
+            peek_top_row: Vec::new(),
             cursor: (0, 0),
             cursor_visible: true,
             scrollback_len: 0,
@@ -1452,11 +1697,36 @@ mod tests {
             alternate_screen: false,
             bracketed_paste: false,
             application_cursor: false,
+            mouse_reporting: false,
+            mouse_sgr: false,
             title: String::new(),
             exited: false,
         };
         assert_eq!(word_bounds_at(&snap, 0, 8), Some((5, 24)));
         assert_eq!(word_bounds_at(&snap, 0, 1), Some((0, 4)));
         assert_eq!(word_bounds_at(&snap, 0, 4), None);
+    }
+
+    #[test]
+    fn smooth_wheel_easing_converges_without_instant_row_snap() {
+        let mut cur = 0.0f32;
+        let target = 60.0f32;
+        step_smooth_scroll(&mut cur, target, 1.0 / 60.0);
+        assert!(cur > 10.0 && cur < 35.0, "first frame must ease smoothly, got {cur}");
+        for _ in 0..30 {
+            step_smooth_scroll(&mut cur, target, 1.0 / 60.0);
+        }
+        assert!((cur - target).abs() < 0.01, "must converge cleanly to target, got {cur}");
+    }
+
+    #[test]
+    fn mouse_wheel_encodes_sgr_and_x10_sequences() {
+        let mut sgr = Vec::new();
+        encode_mouse_wheel_sequence(&mut sgr, true, 2, 4, 9, true);
+        assert_eq!(sgr, b"\x1b[<64;10;5M\x1b[<64;10;5M");
+
+        let mut x10 = Vec::new();
+        encode_mouse_wheel_sequence(&mut x10, false, 1, 0, 0, false);
+        assert_eq!(x10, &[0x1b, b'[', b'M', 97, 33, 33]);
     }
 }
