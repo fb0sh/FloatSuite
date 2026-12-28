@@ -194,6 +194,8 @@ pub struct PersistedRepeaterFuzz {
     pub grep_regex: bool,
     #[serde(default)]
     pub hide_404: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_column_widths: Vec<f32>,
 }
 
 /// Tagged union describing each restorable workbench tab type.
@@ -427,6 +429,8 @@ pub struct PersistedFuzzResultItem {
     pub grep_matched: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
     pub request_raw_b64: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<PersistedFuzzResponse>,
@@ -486,6 +490,7 @@ impl PersistedFuzzRunCache {
                 duration_ms: item.duration_ms,
                 grep_matched: item.grep_matched,
                 error: item.error.clone(),
+                note: item.note.clone(),
                 request_raw_b64: BASE64_STANDARD.encode(req_slice),
                 response: resp,
             });
@@ -531,6 +536,7 @@ impl PersistedFuzzRunCache {
                 duration_ms: item.duration_ms,
                 grep_matched: item.grep_matched,
                 error: item.error,
+                note: item.note,
                 request_raw,
                 response,
             });

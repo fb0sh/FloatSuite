@@ -941,6 +941,8 @@ pub struct FuzzResultItem {
     pub grep_matched: bool,
     /// Transport/timeout error string if the request did not receive a response.
     pub error: Option<String>,
+    /// Free-form analyst or plugin/SDK note attached to this fuzz result row.
+    pub note: String,
     /// Exact raw wire request bytes sent.
     pub request_raw: Vec<u8>,
     /// Captured response (if received).
@@ -1126,6 +1128,7 @@ where
                         duration_ms: ok.duration_ms,
                         grep_matched,
                         error: None,
+                        note: String::new(),
                         request_raw: req.wire_bytes,
                         response: Some(resp),
                     }
@@ -1141,6 +1144,7 @@ where
                     duration_ms: 0,
                     grep_matched: false,
                     error: Some(err.to_string()),
+                    note: String::new(),
                     request_raw: req.wire_bytes,
                     response: None,
                 },

@@ -9984,6 +9984,11 @@ fn repeater_integrated_fuzzer_marks_payloads_runs_concurrently_filters_and_opens
     h.click(Role::RadioButton, "Fuzz");
     h.frame();
     assert_eq!(h.app.repeaters[&rep_id].mode, RepeaterMode::Fuzzer);
+    assert!(
+        h.find(Role::Label, "动态签名、加解密等复杂场景，可直接交给 AI 编写脚本")
+            .is_some(),
+        "Config pane should display the quiet AI-script hint at the bottom"
+    );
 
     // 2) Select `guest` in template and click "添加 §" -> wraps as `§guest§`.
     {
@@ -10054,6 +10059,49 @@ fn repeater_integrated_fuzzer_marks_payloads_runs_concurrently_filters_and_opens
     h.click(Role::Button, "全部 3");
     h.frame();
 
+    // 4b) Clickable column-header sorting + resizable column splitters work natively.
+    h.click(Role::ColumnHeader, "Status");
+    h.frame();
+    assert_eq!(
+        h.app.repeaters[&rep_id].fuzz.sort_col,
+        floatsuite_app::state::FuzzSortColumn::Status
+    );
+    assert!(!h.app.repeaters[&rep_id].fuzz.sort_desc);
+    let asc_first = h.app.repeaters[&rep_id].fuzz.filtered_sorted_indices()[0];
+    assert_eq!(
+        h.app.repeaters[&rep_id].fuzz.results[asc_first].status_code,
+        200,
+        "clicking Status header once must sort ascending (200 before 404)"
+    );
+    h.click(Role::ColumnHeader, "Status");
+    h.frame();
+    assert!(h.app.repeaters[&rep_id].fuzz.sort_desc);
+    let desc_first = h.app.repeaters[&rep_id].fuzz.filtered_sorted_indices()[0];
+    assert_eq!(
+        h.app.repeaters[&rep_id].fuzz.results[desc_first].status_code,
+        404,
+        "clicking Status header twice must flip to descending (404 before 200)"
+    );
+    // Dragging the Status column resize handle widens the column and persists in table_column_widths.
+    let status_splitter = h
+        .find(Role::Splitter, "Status")
+        .expect("Status column must expose a resize splitter");
+    let sb = status_splitter.rect();
+    let sx = sb.x + sb.w * 0.5;
+    let sy = sb.y + sb.h * 0.5;
+    h.drag_at((sx, sy), (sx + 48.0, sy));
+    h.frame();
+    let widened_status_col = h.app.repeaters[&rep_id]
+        .fuzz
+        .table_column_widths
+        .get(2)
+        .copied()
+        .unwrap_or(-1.0);
+    assert!(
+        widened_status_col > 100.0,
+        "dragging Status resize handle must widen column beyond default 74px, got {widened_status_col}"
+    );
+
     // Toggle "仅看异常 (1)" -> baseline is the two 404 responses, so only the 200 admin anomaly stays!
     h.click(Role::CheckBox, "仅看异常 (1)");
     h.frame();
@@ -10062,7 +10110,8 @@ fn repeater_integrated_fuzzer_marks_payloads_runs_concurrently_filters_and_opens
         vec![admin_idx]
     );
 
-    // 5) Select the admin hit: side-by-side Request AND Response panes both render simultaneously!
+    // 5) Select the admin hit: side-by-side Request AND Response panes both render simultaneously,
+    //    and editing its Note field persists cleanly through `.floatsuite/data/fuzz/` reload!
     h.app.repeaters.get_mut(&rep_id).unwrap().fuzz.selected_result_index = Some(admin_idx);
     h.app.repeaters.get_mut(&rep_id).unwrap().fuzz.sync_inspector();
     let tabs_before = h.app.tabs.len();
@@ -10071,6 +10120,13 @@ fn repeater_integrated_fuzzer_marks_payloads_runs_concurrently_filters_and_opens
         h.find(Role::MultilineTextInput, "Fuzzer 请求报文").is_some()
             && h.find(Role::MultilineTextInput, "Fuzzer 响应报文").is_some(),
         "Results stage must show Request and Response side-by-side simultaneously"
+    );
+    h.click(Role::TextInput, "Fuzzer 结果 Note 备注");
+    h.type_text("越权疑似命中");
+    h.frame();
+    assert_eq!(
+        h.app.repeaters[&rep_id].fuzz.results[admin_idx].note,
+        "越权疑似命中"
     );
     h.click(Role::Button, "发送到新请求");
     h.frame();
@@ -10126,6 +10182,17 @@ fn repeater_integrated_fuzzer_marks_payloads_runs_concurrently_filters_and_opens
         .expect("restored admin row");
     assert_eq!(restored_admin.status_code, 200);
     assert!(restored_admin.grep_matched);
+    assert_eq!(restored_admin.note, "越权疑似命中");
+    assert!(
+        restored_fuzzer
+            .fuzz
+            .table_column_widths
+            .get(2)
+            .copied()
+            .unwrap_or(-1.0)
+            > 100.0,
+        "custom resized Fuzz column widths must persist across workspace reopen"
+    );
     // Fuzz results cache must live inside `.floatsuite/data/fuzz/` cleanly alongside plugin data.
     let fuzz_data_dir = ws_root_check.join(".floatsuite/data/fuzz");
     assert!(

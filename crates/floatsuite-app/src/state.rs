@@ -1150,20 +1150,32 @@ pub enum FuzzRunStatus {
 pub enum FuzzSortColumn {
     #[default]
     Index,
+    Payload,
     Status,
     Length,
     Words,
+    Lines,
     Duration,
+    Flag,
+    Note,
 }
 
 impl FuzzSortColumn {
-    pub const OPTIONS: [(FuzzSortColumn, &'static str); 5] = [
-        (FuzzSortColumn::Index, "序号 #"),
-        (FuzzSortColumn::Status, "状态码"),
-        (FuzzSortColumn::Length, "响应长度"),
-        (FuzzSortColumn::Words, "词数"),
-        (FuzzSortColumn::Duration, "耗时"),
-    ];
+    /// Maps a 0-based `cpui::Table` column index to its [`FuzzSortColumn`].
+    pub const fn from_table_column(col: usize) -> Option<Self> {
+        match col {
+            0 => Some(Self::Index),
+            1 => Some(Self::Payload),
+            2 => Some(Self::Status),
+            3 => Some(Self::Length),
+            4 => Some(Self::Words),
+            5 => Some(Self::Lines),
+            6 => Some(Self::Duration),
+            7 => Some(Self::Flag),
+            8 => Some(Self::Note),
+            _ => None,
+        }
+    }
 }
 
 /// Active two-stage workflow view inside Fuzzer mode (`配置` ↔ `结果`, Caido Automate style).
@@ -1234,6 +1246,7 @@ pub struct RepeaterFuzzState {
     pub results: Vec<FuzzResultItem>,
     pub results_rev: u64,
     pub persisted_results_rev: u64,
+    pub note_save_due_at: Option<Duration>,
     pub selected_result_index: Option<usize>,
     pub filter_search: String,
     pub filter_status: String,
@@ -1242,6 +1255,10 @@ pub struct RepeaterFuzzState {
     pub only_anomalies: bool,
     pub sort_col: FuzzSortColumn,
     pub sort_desc: bool,
+    /// Native `cpui::Table` clickable column header sort state (synced to `sort_col`/`sort_desc`).
+    pub table_sort: Option<cpui::Sort>,
+    /// User-dragged column widths for the Fuzzer results table (negative = declared default).
+    pub table_column_widths: Vec<f32>,
     pub inspector_tab: FuzzInspectorTab,
     pub inspector_view_mode: PayloadViewMode,
     pub inspector_split_ratio: f32,
@@ -1284,6 +1301,7 @@ impl Default for RepeaterFuzzState {
             results: Vec::new(),
             results_rev: 0,
             persisted_results_rev: 0,
+            note_save_due_at: None,
             selected_result_index: None,
             filter_search: String::new(),
             filter_status: "ALL".to_owned(),
@@ -1292,6 +1310,8 @@ impl Default for RepeaterFuzzState {
             only_anomalies: false,
             sort_col: FuzzSortColumn::Index,
             sort_desc: false,
+            table_sort: Some(cpui::Sort::ascending(0)),
+            table_column_widths: Vec::new(),
             inspector_tab: FuzzInspectorTab::Response,
             inspector_view_mode: PayloadViewMode::Pretty,
             inspector_split_ratio: 0.48,
@@ -1341,6 +1361,18 @@ impl RepeaterFuzzState {
         self.cached_summary.clone()
     }
 
+    /// Synchronizes `sort_col` and `sort_desc` from the clickable `cpui::Table` header state.
+    pub fn sync_sort_from_table(&mut self) {
+        if let Some(s) = self.table_sort {
+            self.sort_col = FuzzSortColumn::from_table_column(s.column).unwrap_or_default();
+            self.sort_desc = s.direction == cpui::SortDirection::Descending;
+        } else {
+            self.sort_col = FuzzSortColumn::Index;
+            self.sort_desc = false;
+        }
+        self.cached_filter_key = None;
+    }
+
     /// Returns cached filtered & sorted indices in O(1) with zero allocations on steady frames.
     pub fn ensure_filtered_sorted_indices(&mut self) -> &[usize] {
         let key: FuzzFilterCacheKey = (
@@ -1355,7 +1387,7 @@ impl RepeaterFuzzState {
             self.sort_desc,
         );
         if self.cached_filter_key != Some(key) {
-            let baseline = if self.only_anomalies {
+            let baseline = if self.only_anomalies || self.sort_col == FuzzSortColumn::Flag {
                 self.cached_results_summary().baseline_len
             } else {
                 None
@@ -1431,10 +1463,24 @@ impl RepeaterFuzzState {
             || baseline_len.is_some_and(|base| item.response_len != base)
     }
 
+    /// Sort rank for the `标记` column: Grep (0) < Error (1) < Anomaly (2) < Normal position (3).
+    fn flag_sort_key(item: &FuzzResultItem, baseline_len: Option<usize>) -> (u8, usize) {
+        let rank = if item.grep_matched {
+            0
+        } else if item.error.is_some() || item.status_code == 0 {
+            1
+        } else if Self::is_item_anomaly(item, baseline_len) {
+            2
+        } else {
+            3
+        };
+        (rank, item.position_index.unwrap_or(usize::MAX))
+    }
+
     /// Returns indices into `self.results` matching active search/status/pill/404/anomaly filters,
     /// sorted by `self.sort_col` and `self.sort_desc`.
     pub fn filtered_sorted_indices(&self) -> Vec<usize> {
-        let baseline_len = if self.only_anomalies {
+        let baseline_len = if self.only_anomalies || self.sort_col == FuzzSortColumn::Flag {
             self.results_summary().baseline_len
         } else {
             None
@@ -1480,6 +1526,7 @@ impl RepeaterFuzzState {
                     .iter()
                     .any(|p| p.to_ascii_lowercase().contains(&needle))
                     || item.status_code.to_string().contains(&needle)
+                    || item.note.to_ascii_lowercase().contains(&needle)
                     || item
                         .error
                         .as_deref()
@@ -1493,6 +1540,10 @@ impl RepeaterFuzzState {
             let ib = &self.results[b];
             let ord = match self.sort_col {
                 FuzzSortColumn::Index => ia.index.cmp(&ib.index),
+                FuzzSortColumn::Payload => ia
+                    .payloads
+                    .cmp(&ib.payloads)
+                    .then_with(|| ia.index.cmp(&ib.index)),
                 FuzzSortColumn::Status => ia
                     .status_code
                     .cmp(&ib.status_code)
@@ -1505,10 +1556,23 @@ impl RepeaterFuzzState {
                     .word_count
                     .cmp(&ib.word_count)
                     .then_with(|| ia.index.cmp(&ib.index)),
+                FuzzSortColumn::Lines => ia
+                    .line_count
+                    .cmp(&ib.line_count)
+                    .then_with(|| ia.index.cmp(&ib.index)),
                 FuzzSortColumn::Duration => ia
                     .duration_ms
                     .cmp(&ib.duration_ms)
                     .then_with(|| ia.index.cmp(&ib.index)),
+                FuzzSortColumn::Flag => Self::flag_sort_key(ia, baseline_len)
+                    .cmp(&Self::flag_sort_key(ib, baseline_len))
+                    .then_with(|| ia.index.cmp(&ib.index)),
+                FuzzSortColumn::Note => match (ia.note.is_empty(), ib.note.is_empty()) {
+                    (true, true) => return ia.index.cmp(&ib.index),
+                    (true, false) => return std::cmp::Ordering::Greater,
+                    (false, true) => return std::cmp::Ordering::Less,
+                    (false, false) => ia.note.cmp(&ib.note).then_with(|| ia.index.cmp(&ib.index)),
+                },
             };
             if self.sort_desc { ord.reverse() } else { ord }
         });
@@ -4050,6 +4114,10 @@ impl FloatSuiteApp {
                         rep.fuzz.grep_pattern.hash(&mut h);
                         rep.fuzz.grep_regex.hash(&mut h);
                         rep.fuzz.hide_404.hash(&mut h);
+                        rep.fuzz.table_column_widths.len().hash(&mut h);
+                        for &w in &rep.fuzz.table_column_widths {
+                            w.to_bits().hash(&mut h);
+                        }
                         rep.fuzz.active_set_index.hash(&mut h);
                         for set in &rep.fuzz.payload_sets {
                             (set.kind as u8).hash(&mut h);
@@ -4261,6 +4329,7 @@ impl FloatSuiteApp {
                         grep_pattern: rep.fuzz.grep_pattern.clone(),
                         grep_regex: rep.fuzz.grep_regex,
                         hide_404: rep.fuzz.hide_404,
+                        table_column_widths: rep.fuzz.table_column_widths.clone(),
                     });
                     PersistedTabKind::Repeater {
                         path: rep.path.as_deref().map(|p| encode_session_path(root, p)),
@@ -4867,6 +4936,7 @@ impl FloatSuiteApp {
                             rep.fuzz.grep_pattern = pf.grep_pattern;
                             rep.fuzz.grep_regex = pf.grep_regex;
                             rep.fuzz.hide_404 = pf.hide_404;
+                            rep.fuzz.table_column_widths = pf.table_column_widths;
                         }
                         self.active_tab_id
                     } else {
