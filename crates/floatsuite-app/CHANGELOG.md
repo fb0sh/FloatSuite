@@ -1,5 +1,20 @@
 # Changelog
 
+<!-- semifold:release version=0.1.0-beta.1 -->
+## v0.1.0-beta.1
+
+### New Features
+
+- 内置出厂全局插件（Codec 编解码 codec.plugin 与框架主动识别 framework-fingerprint.plugin），支持首启自动播种至 ~/.floatsuite/plugins/、防覆盖无感升级与「恢复出厂插件」一键恢复，并替换原有内置插件模板。
+
+### Dependencies
+
+- Update floatsuite-core to 0.1.0-beta.1.
+- Update floatsuite-plugin to 0.1.0-beta.1.
+- Update floatsuite-proxy to 0.1.0-beta.1.
+- Update floatsuite-terminal to 0.1.0-beta.1.
+<!-- semifold:release:end -->
+
 <!-- semifold:release version=0.1.0-beta.0 -->
 ## v0.1.0-beta.0
 
