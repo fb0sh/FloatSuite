@@ -43,6 +43,8 @@ enum RepeaterAction {
     RunPluginAction {
         target: ActionTarget,
         selection: Option<String>,
+        selection_range: Option<std::ops::Range<usize>>,
+        inline_head_only: bool,
         inv: PluginMenuInvocation,
     },
 }
@@ -231,6 +233,8 @@ pub fn show_repeater_view(
                             action = Some(RepeaterAction::RunPluginAction {
                                 target: ActionTarget::Repeater,
                                 selection: None,
+                                selection_range: None,
+                                inline_head_only: false,
                                 inv,
                             });
                         }
@@ -371,6 +375,8 @@ pub fn show_repeater_view(
                             action = Some(RepeaterAction::RunPluginAction {
                                 target: ActionTarget::Repeater,
                                 selection,
+                                selection_range: out.plugin_selection_range,
+                                inline_head_only: false,
                                 inv,
                             });
                         }
@@ -412,6 +418,8 @@ pub fn show_repeater_view(
                                 action = Some(RepeaterAction::RunPluginAction {
                                     target: ActionTarget::Repeater,
                                     selection,
+                                    selection_range: out.plugin_selection_range,
+                                    inline_head_only: true,
                                     inv,
                                 });
                             }
@@ -446,6 +454,8 @@ pub fn show_repeater_view(
                                     action = Some(RepeaterAction::RunPluginAction {
                                         target: ActionTarget::Repeater,
                                         selection: None,
+                                        selection_range: None,
+                                        inline_head_only: false,
                                         inv,
                                     });
                                 }
@@ -553,6 +563,8 @@ pub fn show_repeater_view(
                                             action = Some(RepeaterAction::RunPluginAction {
                                                 target: ActionTarget::RepeaterResponse,
                                                 selection: None,
+                                                selection_range: None,
+                                                inline_head_only: false,
                                                 inv,
                                             });
                                         }
@@ -590,6 +602,8 @@ pub fn show_repeater_view(
                                 action = Some(RepeaterAction::RunPluginAction {
                                     target: ActionTarget::RepeaterResponse,
                                     selection,
+                                    selection_range: None,
+                                    inline_head_only: false,
                                     inv,
                                 });
                             }
@@ -672,12 +686,16 @@ pub fn show_repeater_view(
             RepeaterAction::RunPluginAction {
                 target,
                 selection,
+                selection_range,
+                inline_head_only,
                 inv,
             } => app.trigger_repeater_plugin_action(
                 tab_id,
                 rep_id,
                 target,
                 selection,
+                selection_range,
+                inline_head_only,
                 inv.plugin_id,
                 inv.plugin_name,
                 inv.action_id,

@@ -43,6 +43,8 @@ enum QueueRowAction {
         req_id: u64,
         target: ActionTarget,
         selection: Option<String>,
+        selection_range: Option<std::ops::Range<usize>>,
+        head_only: bool,
         inv: PluginMenuInvocation,
     },
     ForwardAll,
@@ -383,6 +385,8 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                     req_id: sel_id,
                                     target: act_target,
                                     selection: None,
+                                    selection_range: None,
+                                    head_only: false,
                                     inv,
                                 });
                             }
@@ -841,6 +845,8 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                                 req_id,
                                                 target: row_plugin_target,
                                                 selection: None,
+                                                selection_range: None,
+                                                head_only: false,
                                                 inv,
                                             });
                                         }
@@ -917,12 +923,16 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 req_id,
                 target,
                 selection,
+                selection_range,
+                head_only,
                 inv,
             } => {
                 app.trigger_proxy_plugin_action(
                     req_id,
                     target,
                     selection,
+                    selection_range,
+                    head_only,
                     inv.plugin_id,
                     inv.plugin_name,
                     inv.action_id,
@@ -2079,6 +2089,8 @@ fn show_intercept_request_pane(
                                 req_id,
                                 target: ActionTarget::ProxyRequest,
                                 selection,
+                                selection_range: None,
+                                head_only: false,
                                 inv,
                             });
                         }
@@ -2168,6 +2180,8 @@ fn show_intercept_request_pane(
                                         req_id,
                                         target: ActionTarget::ProxyResponse,
                                         selection,
+                                        selection_range: out.plugin_selection_range,
+                                        head_only: false,
                                         inv,
                                     });
                                 }
@@ -2210,6 +2224,8 @@ fn show_intercept_request_pane(
                                     req_id,
                                     target: ActionTarget::ProxyResponse,
                                     selection,
+                                    selection_range: None,
+                                    head_only: false,
                                     inv,
                                 });
                             }
@@ -2258,6 +2274,8 @@ fn show_intercept_request_pane(
                                                 req_id,
                                                 target: ActionTarget::ProxyResponse,
                                                 selection: None,
+                                                selection_range: None,
+                                                head_only: false,
                                                 inv,
                                             });
                                         }
@@ -2414,6 +2432,8 @@ fn show_intercept_request_pane(
                             req_id,
                             target: ActionTarget::ProxyRequest,
                             selection,
+                            selection_range: out.plugin_selection_range,
+                            head_only: false,
                             inv,
                         });
                     }
@@ -2456,6 +2476,8 @@ fn show_intercept_request_pane(
                         req_id,
                         target: ActionTarget::ProxyRequest,
                         selection,
+                        selection_range: None,
+                        head_only: false,
                         inv,
                     });
                 }
@@ -2492,6 +2514,8 @@ fn show_intercept_request_pane(
                                 req_id,
                                 target: ActionTarget::ProxyRequest,
                                 selection: None,
+                                selection_range: None,
+                                head_only: false,
                                 inv,
                             });
                         }
@@ -2574,6 +2598,8 @@ fn show_split_binary_editor(
                 req_id,
                 target: plugin_target,
                 selection,
+                selection_range: out.plugin_selection_range,
+                head_only: true,
                 inv,
             });
         }
@@ -2604,6 +2630,8 @@ fn show_split_binary_editor(
                     req_id,
                     target: plugin_target,
                     selection: None,
+                    selection_range: None,
+                    head_only: false,
                     inv,
                 });
             }

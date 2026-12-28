@@ -49,6 +49,7 @@ pub struct EditorCanvasOutcome {
     pub save_clicked: bool,
     pub send_to_repeater_clicked: bool,
     pub plugin_action: Option<(PluginMenuInvocation, Option<String>)>,
+    pub plugin_selection_range: Option<Range<usize>>,
     pub markdown_link: Option<String>,
 }
 
@@ -1663,6 +1664,7 @@ fn show_code_canvas_core(
     let can_undo = !read_only && !file.undo_stack.is_empty();
     let can_redo = !read_only && !file.redo_stack.is_empty();
     let mut plugin_action: Option<(PluginMenuInvocation, Option<String>)> = None;
+    let mut plugin_selection_range: Option<Range<usize>> = None;
     ui.context_menu(&res).children(|ui| {
         if read_only
             && let Some(rep_label) = send_to_repeater_label
@@ -1719,6 +1721,9 @@ fn show_code_canvas_core(
             true,
         ) {
             let sel_text = current_sel.clone().map(|r| file.content[r].to_owned());
+            if !read_only {
+                plugin_selection_range = current_sel.clone();
+            }
             plugin_action = Some((inv, sel_text));
         }
         if show_save_item {
@@ -1880,6 +1885,7 @@ fn show_code_canvas_core(
         save_clicked,
         send_to_repeater_clicked,
         plugin_action,
+        plugin_selection_range,
         markdown_link: None,
     }
 }

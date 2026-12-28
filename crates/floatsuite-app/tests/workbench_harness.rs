@@ -9513,6 +9513,182 @@ export function render() {
     }
 }
 
+#[test]
+fn plugin_replace_selection_and_raw_replace_work_in_repeater_proxy_and_editor() {
+    use floatsuite_core::http_wire::{RequestBody, TargetEndpoint};
+    use floatsuite_proxy::{InterceptDirection, InterceptedRequest};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws_root = dir.path().to_path_buf();
+    let plugins_dir = ws_root.join(".floatsuite/plugins");
+    std::fs::create_dir_all(&plugins_dir).expect("mkdir plugins");
+    std::fs::write(ws_root.join("notes.txt"), "prefix=hello&dup=hello\n").expect("write notes");
+
+    let codec_dir = plugins_dir.join("inline-codec.plugin");
+    std::fs::create_dir_all(&codec_dir).expect("mkdir inline-codec");
+    std::fs::write(
+        codec_dir.join("index.js"),
+        r#"
+export const manifest = {
+  id: "inline-codec",
+  name: "选区编解码",
+  version: "1.0.0",
+  actions: [
+    {
+      id: "upper-sel",
+      title: "选中转大写替换",
+      targets: ["repeater", "proxy.request", "proxy.response", "editor"],
+      requiresSelection: true,
+    },
+    {
+      id: "ctx-sel",
+      title: "ctx原地替换选区",
+      targets: ["editor"],
+      requiresSelection: true,
+    },
+    {
+      id: "raw-resp",
+      title: "整段替换响应",
+      targets: ["proxy.response"],
+    },
+  ],
+};
+export function onAction(actionId, ctx) {
+  if (actionId === "upper-sel") {
+    return { replaceSelection: String(ctx.selection || "").toUpperCase(), notify: "已替换" };
+  }
+  if (actionId === "ctx-sel") {
+    ctx.replaceSelection("[" + String(ctx.selection || "") + "]");
+    return { notify: "ctx替换完成" };
+  }
+  if (actionId === "raw-resp") {
+    return { replaceProxy: { raw: "HTTP/1.1 200 OK\nX-Patched: yes\n\npatched-body" } };
+  }
+}
+"#,
+    )
+    .expect("write inline-codec plugin");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(ws_root.clone())),
+    );
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "inline-codec")
+    });
+
+    // 1) Repeater Request: select second "hello" and right-click -> "选区编解码 · 选中转大写替换"
+    h.app.new_repeater_tab();
+    let rep_id = match h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::Repeater(rid)) => rid,
+        other => panic!("expected Repeater tab, got {other:?}"),
+    };
+    {
+        let rep = h.app.repeaters.get_mut(&rep_id).expect("rep");
+        rep.raw_editor = "POST /echo HTTP/1.1\nHost: a.test\n\na=hello&b=hello".to_owned();
+        let second = rep.raw_editor.rfind("hello").expect("second hello");
+        rep.req_canvas.anchor = second;
+        rep.req_canvas.cursor = second + 5;
+    }
+    h.frame();
+    h.secondary_click(Role::MultilineTextInput, "Repeater 请求报文");
+    h.frame();
+    h.click(Role::MenuItem, "选区编解码 · 选中转大写替换");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.repeaters[&rep_id]
+            .raw_editor
+            .ends_with("a=hello&b=HELLO")
+    });
+
+    // 2) Code Editor: test `ctx.replaceSelection(...)` imperative helper on exact selected range
+    h.app.open_file_tab(ws_root.join("notes.txt"));
+    let file_id = match h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::File(fid)) => fid,
+        other => panic!("expected File tab, got {other:?}"),
+    };
+    {
+        let file = h.app.files.get_mut(&file_id).expect("file");
+        let second = file.content.rfind("hello").expect("second hello");
+        file.anchor = second;
+        file.cursor = second + 5;
+    }
+    h.frame();
+    h.secondary_click(Role::MultilineTextInput, "文件内容 notes.txt");
+    h.frame();
+    h.click(Role::MenuItem, "插件");
+    h.frame();
+    h.click(Role::MenuItem, "选区编解码");
+    h.frame();
+    h.click(Role::MenuItem, "ctx原地替换选区");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.files[&file_id].content == "prefix=hello&dup=[hello]\n"
+    });
+    assert!(h.app.files[&file_id].dirty);
+    assert!(!h.app.files[&file_id].undo_stack.is_empty());
+
+    // 3) Proxy Intercepted Response: test BOTH `replaceSelection` AND `replaceProxy: { raw }`
+    h.app.open_proxy_tab();
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 88,
+        direction: InterceptDirection::Response,
+        received_at_ms: 1_700_000_002_000,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "resp.example.test".to_owned(),
+            port: 443,
+        },
+        head_text: "HTTP/1.1 200 OK\nContent-Type: text/plain".to_owned(),
+        body: RequestBody::Utf8("token=abc".to_owned()),
+        original_wire: b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\ntoken=abc".to_vec(),
+        was_chunked: false,
+        request_summary: Some("GET /tok".to_owned()),
+        associated_request: Some("GET /tok HTTP/1.1\nHost: resp.example.test".to_owned()),
+        status_code: Some(200),
+        body_decompressed: false,
+    });
+    h.app.select_intercept(88);
+    {
+        let pos = h.app.proxy.editor_unified.find("abc").expect("abc");
+        h.app.proxy.editor_canvas.anchor = pos;
+        h.app.proxy.editor_canvas.cursor = pos + 3;
+    }
+    h.frame();
+    h.secondary_click(Role::MultilineTextInput, "拦截响应报文");
+    h.frame();
+    h.click(Role::MenuItem, "选区编解码");
+    h.frame();
+    h.click(Role::MenuItem, "选中转大写替换");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.proxy.editor_unified.ends_with("token=ABC")
+    });
+    assert!(h.app.proxy.editor_dirty);
+
+    h.secondary_click(Role::MultilineTextInput, "拦截响应报文");
+    h.frame();
+    h.click(Role::MenuItem, "选区编解码");
+    h.frame();
+    h.click(Role::MenuItem, "整段替换响应");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.proxy.editor_head.contains("X-Patched: yes")
+            && h.app.proxy.editor_unified.ends_with("patched-body")
+    });
+}
+
+
 
 
 

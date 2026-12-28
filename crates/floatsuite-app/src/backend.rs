@@ -88,6 +88,25 @@ pub struct AiModelInfo {
     pub modalities_output: Vec<String>,
 }
 
+/// Exact editable buffer & byte selection captured when a plugin `onAction` is invoked,
+/// enabling safe, undoable `ActionEffects.replace_selection` without naive substring search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSelectionTarget {
+    pub kind: PluginSelectionTargetKind,
+    pub range: std::ops::Range<usize>,
+    pub expected_text: String,
+}
+
+/// Which editable buffer owns a [`PluginSelectionTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginSelectionTargetKind {
+    EditorFile { tab_id: u64, file_id: u64 },
+    RepeaterInline { tab_id: u64, rep_id: u64 },
+    RepeaterHead { tab_id: u64, rep_id: u64 },
+    ProxyInline { req_id: u64 },
+    ProxyHead { req_id: u64 },
+}
+
 /// Events delivered asynchronously from background tasks to [`crate::FloatSuiteApp`].
 #[derive(Debug)]
 pub enum BackendEvent {
@@ -269,6 +288,7 @@ pub enum BackendEvent {
         action_title: String,
         repeater_tab_id: Option<u64>,
         proxy_req_id: Option<u64>,
+        selection_target: Option<PluginSelectionTarget>,
         result: Result<Box<ActionEffects>, String>,
     },
     /// Async `render(ctx)` result for a `.plugin` declarative UI page.
@@ -3403,6 +3423,7 @@ impl BackendBridge {
                     action_title,
                     repeater_tab_id: None,
                     proxy_req_id: None,
+                    selection_target: None,
                     result,
                 },
             ));
@@ -3420,6 +3441,7 @@ impl BackendBridge {
         action_title: String,
         repeater_tab_id: Option<u64>,
         proxy_req_id: Option<u64>,
+        selection_target: Option<PluginSelectionTarget>,
         ctx: ActionContext,
     ) {
         let mgr = Arc::clone(&self.plugin_manager);
@@ -3435,6 +3457,7 @@ impl BackendBridge {
                     action_title,
                     repeater_tab_id,
                     proxy_req_id,
+                    selection_target,
                     result,
                 },
             ));

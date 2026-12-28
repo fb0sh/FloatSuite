@@ -335,12 +335,34 @@ export function onSearch(query, ctx) {
   - 原有属性：`status`, `reason`, `bodyLen`, **`headerHash`**（SDK v2.6：Rust 原生 64 位规范化响应头摘要）, **`bodyHash`**（SDK v2.6：惰性 SHA-256 hex，不访问不触发解压）, `headers`, `getHeader(name)`, 自动解压懒加载 `body` / `bodyBytes`
   - **v2 便捷方法**：`res.header(name)`、`res.headersAll(name)`、`res.json(fallback?)`、`res.cookies`、`res.setCookies`
 - **`ctx`**（`onAction` / `onEvent`）：
-  - **v2 便捷方法**：`ctx.notify(msg, tone?)`、`ctx.copy(text)`、`ctx.setBadge(val, tone?)`、`ctx.openRepeater(overrides?)`、`ctx.sendToTerminal(cmd, opts?)`
+  - **v2 便捷方法**：`ctx.notify(msg, tone?)`、`ctx.copy(text)`、`ctx.setBadge(val, tone?)`、`ctx.openRepeater(overrides?)`、`ctx.sendToTerminal(cmd, opts?)`、`ctx.replaceSelection(text)`（仅 `onAction`，原地替换当前可编辑选区并记入撤销栈）
 - **`onRequest(req)` 返回值**：返回 `undefined` 放行；`{ drop: true }` 丢弃；或返回 patch `{ method?, path?, query?, headers?: { "X-Add": "1", "X-Remove": null }, body?, bodyBytes?, autoContentLength? }`（`autoContentLength` 默认 `true`），也可直接改写 `req` 并 `return req`。
 - **`onResponse(req, res)` 返回值**：返回 `{ status?, reason?, headers?, body?, bodyBytes?, autoContentLength?, tags?: string[], tag?: string, note?: string }` 改写响应并附加 History 标签/备注。
 - **`onAction(actionId, ctx)` 与 `onEvent(eventId, payload, ctx)`**：
   - `onAction` `ctx` 含 `{ target, request?, response?, file?: { path, relativePath, name, content, bytes }, folder?: { path, relativePath, name }, selection: string | null }`；
-  - 两者均支持返回跨模块动作对象：`{ notify?, copy?, notice?, openRepeater?, saveFile?, sendToAi?: { prompt?, context?, contextLabel?, autoSend? }, sendToTerminal?: { command, run?, newTab? }, openHistory?: { search?, method?, statusClass? }, openFile?: { relativePath }, openDatabase?: { table? }, openPlugin?: { pluginId, eventId?, payload? }, setValues?: { [id]: any } }`；`onAction` 额外支持 `replaceRepeater` / `replaceProxy`（右键 `actions` 支持 `targets`、`group`、`placement`、`order`、`danger`、`separatorBefore`、`requiresSelection`）。
+  - 两者均支持返回跨模块动作对象：`{ notify?, copy?, notice?, openRepeater?, saveFile?, sendToAi?: { prompt?, context?, contextLabel?, autoSend? }, sendToTerminal?: { command, run?, newTab? }, openHistory?: { search?, method?, statusClass? }, openFile?: { relativePath }, openDatabase?: { table? }, openPlugin?: { pluginId, eventId?, payload? }, setValues?: { [id]: any } }`（右键 `actions` 支持 `targets`、`group`、`placement`、`order`、`danger`、`separatorBefore`、`requiresSelection`）；
+  - **`onAction` 专属原地替换与新建 Repeater 字段结构**（精确契约）：
+    - **`replaceSelection: string`**（推荐用于编解码/加解密/格式化选中内容）：按触发右键时的精确字节区间原地替换当前可编辑选区（支持 `repeater`、`proxy.request`、`proxy.response`、`editor`），自动入 Undo 栈可 `Cmd/Ctrl+Z` 撤销；若在只读面板（如 History/Site/Response 预览）或异步期间用户已修改原文，则安全跳过不破坏内容。等价于调用 `ctx.replaceSelection(text)`。
+    - **`replaceRepeater`** / **`replaceProxy`**（原地更新当前 Repeater 或 Proxy 拦截编辑框）：
+      ```js
+      {
+        raw?: string,                   // 可选：直接替换整段原始 HTTP 报文（支持请求与拦截响应，支持 .http target 头）
+        scheme?: "http" | "https",      // 仅请求目标覆盖（replaceRepeater）
+        host?: string,
+        port?: number,
+        method?: string,                // 未传 raw 时的结构化补丁字段
+        path?: string,
+        query?: string,
+        headers?: { "X-Add": "1", "X-Remove": null }, // 或 Array<[name, value]>
+        body?: string,
+        bodyBytes?: Uint8Array | number[],
+        autoContentLength?: boolean,
+      }
+      ```
+      （也可直接修改 `ctx.request` 后返回 `{ replaceRepeater: ctx.request }` / `{ replaceProxy: ctx.request }`。）
+    - **`openRepeater`**（新建并打开 `.http` Repeater 标签页，缺省字段自动继承 `ctx.request`）：
+      `{ scheme?, host?, port?, method?, path?, query?, headers?, body?, bodyBytes?, name? }`
+    - **`saveFile`**（写入工作区文件）：`{ path, content?, bytes?, overwrite?, open? }`
   - `render(ctx)` 表格行及 `card`/`box`/`code`/`httpView` 支持 `contextMenu`（多级子菜单）与 `context`（自动注入发送到 Repeater/AI/终端/History/cURL 及其他插件右键动作；其中 `httpView` 即使省略 `context` 也会自动从 `raw` / `method` / `path` / `status` / `headers` / `body` 合成报文上下文，右键即可发送到 Repeater 或交给其他插件处理）。
 - **`async` 钩子支持**：`onAction` / `onEvent` / `onTask`（及短耗时 `onRequest` / `onResponse`）均支持 `export async function ...` 与 `await fetch(...)`；QuickJS 会自动排空微任务队列并解包最终返回值。
 

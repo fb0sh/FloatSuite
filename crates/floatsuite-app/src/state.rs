@@ -60,7 +60,7 @@ use crate::actions::{Cmd, KeymapPreset, build_keymap_for};
 use crate::ai_tools::AiWorkspaceContext;
 use crate::backend::{
     AiChatConfig, AiModelInfo, AiWireImage, AiWireMessage, BackendBridge, BackendEvent,
-    chat_path_session_id,
+    PluginSelectionTarget, PluginSelectionTargetKind, chat_path_session_id,
 };
 use crate::clipboard::Clipboard;
 use crate::file_dialog::{DialogPurpose, FileDialogChannel};
@@ -8984,6 +8984,7 @@ impl FloatSuiteApp {
             pending.action_title,
             None,
             None,
+            None,
             ctx,
         );
     }
@@ -8996,6 +8997,8 @@ impl FloatSuiteApp {
         rep_id: u64,
         target: ActionTarget,
         selection: Option<String>,
+        selection_range: Option<std::ops::Range<usize>>,
+        inline_head_only: bool,
         plugin_id: String,
         plugin_name: String,
         action_id: String,
@@ -9028,6 +9031,22 @@ impl FloatSuiteApp {
                 content_encoding: r.content_encoding.clone(),
             });
 
+        let selection_target = if target == ActionTarget::Repeater {
+            selection_range.and_then(|range| {
+                selection.as_ref().map(|expected| PluginSelectionTarget {
+                    kind: if inline_head_only {
+                        PluginSelectionTargetKind::RepeaterHead { tab_id, rep_id }
+                    } else {
+                        PluginSelectionTargetKind::RepeaterInline { tab_id, rep_id }
+                    },
+                    range,
+                    expected_text: expected.clone(),
+                })
+            })
+        } else {
+            None
+        };
+
         let ctx = ActionContext {
             target,
             request: Some(ActionRequestData {
@@ -9052,6 +9071,7 @@ impl FloatSuiteApp {
             action_title,
             Some(tab_id),
             None,
+            selection_target,
             ctx,
         );
     }
@@ -9064,6 +9084,8 @@ impl FloatSuiteApp {
         req_id: u64,
         target: ActionTarget,
         selection: Option<String>,
+        selection_range: Option<std::ops::Range<usize>>,
+        head_only: bool,
         plugin_id: String,
         plugin_name: String,
         action_id: String,
@@ -9156,6 +9178,17 @@ impl FloatSuiteApp {
             (Some(req_data), None)
         };
 
+        let selection_target = selection_range.and_then(|range| {
+            selection.as_ref().map(|expected| PluginSelectionTarget {
+                kind: if head_only {
+                    PluginSelectionTargetKind::ProxyHead { req_id }
+                } else {
+                    PluginSelectionTargetKind::ProxyInline { req_id }
+                },
+                range,
+                expected_text: expected.clone(),
+            })
+        });
         let ctx = ActionContext {
             target,
             request,
@@ -9171,6 +9204,7 @@ impl FloatSuiteApp {
             action_title,
             None,
             Some(req_id),
+            selection_target,
             ctx,
         );
     }
@@ -9234,6 +9268,7 @@ impl FloatSuiteApp {
             plugin_name,
             action_id,
             action_title,
+            None,
             None,
             None,
             ctx,
@@ -9323,6 +9358,7 @@ impl FloatSuiteApp {
             plugin_name,
             action_id,
             action_title,
+            None,
             None,
             None,
             ctx,
@@ -9540,6 +9576,7 @@ impl FloatSuiteApp {
             action_title,
             None,
             None,
+            None,
             ctx,
         );
     }
@@ -9547,10 +9584,13 @@ impl FloatSuiteApp {
     /// Triggers a plugin right-click action from the Winc code editor canvas, passing the live
     /// in-memory buffer, optional selected text (`ctx.selection`), and parsed HTTP request/response
     /// payload whenever the buffer holds an HTTP message (`.http` / `.resp` / raw HTTP text).
+    #[allow(clippy::too_many_arguments)]
     pub fn trigger_editor_plugin_action(
         &mut self,
+        tab_id: u64,
         file_id: u64,
         selection: Option<String>,
+        selection_range: Option<std::ops::Range<usize>>,
         plugin_id: String,
         plugin_name: String,
         action_id: String,
@@ -9593,6 +9633,13 @@ impl FloatSuiteApp {
         } else {
             ActionTarget::Editor
         };
+        let selection_target = selection_range.and_then(|range| {
+            selection.as_ref().map(|expected| PluginSelectionTarget {
+                kind: PluginSelectionTargetKind::EditorFile { tab_id, file_id },
+                range,
+                expected_text: expected.clone(),
+            })
+        });
         let ctx = ActionContext {
             target,
             request,
@@ -9613,6 +9660,7 @@ impl FloatSuiteApp {
             action_title,
             None,
             None,
+            selection_target,
             ctx,
         );
     }
@@ -10103,6 +10151,27 @@ impl FloatSuiteApp {
         proxy_req_id: Option<u64>,
         effects: ActionEffects,
     ) {
+        self.apply_plugin_action_effects_with_selection(
+            plugin_name,
+            action_title,
+            repeater_tab_id,
+            proxy_req_id,
+            None,
+            effects,
+        );
+    }
+
+    /// Applies structured [`ActionEffects`] returned by a plugin action on the UI thread,
+    /// including optional exact-range in-place selection replacement (`replaceSelection`).
+    pub fn apply_plugin_action_effects_with_selection(
+        &mut self,
+        plugin_name: &str,
+        action_title: &str,
+        repeater_tab_id: Option<u64>,
+        proxy_req_id: Option<u64>,
+        selection_target: Option<PluginSelectionTarget>,
+        effects: ActionEffects,
+    ) {
         let mut summary_parts: Vec<String> = Vec::new();
 
         if let Some(copy_text) = effects.copy {
@@ -10110,89 +10179,267 @@ impl FloatSuiteApp {
             summary_parts.push("已复制到剪贴板".to_owned());
         }
 
+        if let Some(replacement) = effects.replace_selection {
+            match selection_target {
+                None => {
+                    summary_parts.push("当前视图为只读或无有效选区，已跳过替换".to_owned());
+                }
+                Some(target) => {
+                    let applied = match target.kind {
+                        PluginSelectionTargetKind::EditorFile { tab_id, file_id } => {
+                            let mut dirty_out: Option<bool> = None;
+                            let ok = if let Some(file) = self.files.get_mut(&file_id) {
+                                if file.content.get(target.range.clone())
+                                    == Some(target.expected_text.as_str())
+                                {
+                                    if file.undo_stack.len() >= 200 {
+                                        file.undo_stack.remove(0);
+                                    }
+                                    file.undo_stack.push(EditorSnapshot {
+                                        content: file.content.clone(),
+                                        cursor: file.cursor,
+                                        anchor: file.anchor,
+                                    });
+                                    file.redo_stack.clear();
+                                    let norm = replacement
+                                        .replace("\r\n", "\n")
+                                        .replace('\r', "\n");
+                                    file.content.replace_range(target.range.clone(), &norm);
+                                    file.anchor = target.range.start;
+                                    file.cursor = target.range.start + norm.len();
+                                    file.preferred_col = None;
+                                    file.find.cache_valid = false;
+                                    file.dirty = file.content != file.saved_content;
+                                    dirty_out = Some(file.dirty);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if let Some(dirty) = dirty_out {
+                                self.set_tab_dirty(tab_id, dirty);
+                            }
+                            ok
+                        }
+                        PluginSelectionTargetKind::RepeaterInline { tab_id, rep_id } => {
+                            let mut dirty_out: Option<bool> = None;
+                            let ok = if let Some(rep) = self.repeaters.get_mut(&rep_id) {
+                                if !rep.parse_failed
+                                    && apply_selection_replace_on_buffer(
+                                        &mut rep.raw_editor,
+                                        &mut rep.req_canvas,
+                                        &target.range,
+                                        &target.expected_text,
+                                        &replacement,
+                                    )
+                                {
+                                    rep.dirty = rep.compute_dirty();
+                                    dirty_out = Some(rep.dirty);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if let Some(dirty) = dirty_out {
+                                self.set_tab_dirty(tab_id, dirty);
+                            }
+                            ok
+                        }
+                        PluginSelectionTargetKind::RepeaterHead { tab_id, rep_id } => {
+                            let mut dirty_out: Option<bool> = None;
+                            let ok = if let Some(rep) = self.repeaters.get_mut(&rep_id) {
+                                if !rep.parse_failed
+                                    && apply_selection_replace_on_buffer(
+                                        &mut rep.head_text,
+                                        &mut rep.req_canvas,
+                                        &target.range,
+                                        &target.expected_text,
+                                        &replacement,
+                                    )
+                                {
+                                    rep.dirty = rep.compute_dirty();
+                                    dirty_out = Some(rep.dirty);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if let Some(dirty) = dirty_out {
+                                self.set_tab_dirty(tab_id, dirty);
+                            }
+                            ok
+                        }
+                        PluginSelectionTargetKind::ProxyInline { req_id } => {
+                            if self.proxy.editor_req_id == Some(req_id)
+                                && apply_selection_replace_on_buffer(
+                                    &mut self.proxy.editor_unified,
+                                    &mut self.proxy.editor_canvas,
+                                    &target.range,
+                                    &target.expected_text,
+                                    &replacement,
+                                )
+                            {
+                                self.proxy.editor_dirty = true;
+                                self.proxy.pretty_dirty = true;
+                                self.proxy.hex_dirty = true;
+                                self.proxy.resp_rendered_dirty = true;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        PluginSelectionTargetKind::ProxyHead { req_id } => {
+                            if self.proxy.editor_req_id == Some(req_id)
+                                && apply_selection_replace_on_buffer(
+                                    &mut self.proxy.editor_head,
+                                    &mut self.proxy.editor_canvas,
+                                    &target.range,
+                                    &target.expected_text,
+                                    &replacement,
+                                )
+                            {
+                                self.proxy.editor_dirty = true;
+                                self.proxy.pretty_dirty = true;
+                                self.proxy.hex_dirty = true;
+                                self.proxy.resp_rendered_dirty = true;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if applied {
+                        summary_parts.push("已原地替换选区".to_owned());
+                    } else {
+                        summary_parts.push("目标内容已变更，已跳过选区替换".to_owned());
+                    }
+                }
+            }
+        }
+
         if let Some(mutation) = effects.replace_proxy
             && let Some(req_id) = proxy_req_id
         {
-            let still_queued = self.proxy.queue.iter().any(|r| r.id == req_id);
-            if !still_queued {
-                summary_parts.push("目标拦截请求已放行或丢弃".to_owned());
-            } else if self.proxy.editor_req_id != Some(req_id) && self.proxy.editor_dirty {
-                summary_parts.push("当前拦截请求有未保存修改，已跳过 replaceProxy".to_owned());
+            let queued_dir = self
+                .proxy
+                .queue
+                .iter()
+                .find(|r| r.id == req_id)
+                .map(|r| r.direction);
+            if let Some(direction) = queued_dir {
+                let is_response = direction == InterceptDirection::Response;
+                if self.proxy.editor_req_id != Some(req_id) && self.proxy.editor_dirty {
+                    summary_parts.push("当前拦截请求有未保存修改，已跳过 replaceProxy".to_owned());
+                } else {
+                    if self.proxy.editor_req_id != Some(req_id) {
+                        self.select_intercept(req_id);
+                    }
+                    if self.proxy.editor_req_id == Some(req_id) {
+                        if let Some(auto_cl) = mutation.auto_content_length {
+                            self.proxy.auto_content_length = auto_cl;
+                        }
+                        if let Some(raw_text) = mutation.raw {
+                            let (new_head, new_body_text) = split_head_and_body_str(&raw_text);
+                            self.proxy.editor_head = new_head;
+                            self.proxy.editor_body = RequestBody::Utf8(new_body_text);
+                        } else {
+                            let (cur_head, cur_body) = if self.proxy.is_inline_editable() {
+                                let normalized = self.proxy.editor_unified.replace("\r\n", "\n");
+                                match normalized.split_once("\n\n") {
+                                    Some((h, b)) => {
+                                        (h.to_owned(), RequestBody::Utf8(b.to_owned()))
+                                    }
+                                    None => (normalized, RequestBody::Utf8(String::new())),
+                                }
+                            } else {
+                                (
+                                    self.proxy.editor_head.clone(),
+                                    self.proxy.editor_body.clone(),
+                                )
+                            };
+                            let mut headers = parse_raw_header_pairs(cur_head.as_bytes());
+                            if let Some(hdr_edit) = mutation.headers {
+                                apply_header_edit(&mut headers, hdr_edit);
+                            }
+                            let mut new_head = if is_response {
+                                cur_head
+                                    .lines()
+                                    .next()
+                                    .filter(|l| !l.trim().is_empty())
+                                    .unwrap_or("HTTP/1.1 200 OK")
+                                    .trim()
+                                    .to_owned()
+                            } else {
+                                let (cur_method, cur_target) = parse_request_start_line(&cur_head);
+                                let (cur_path, cur_query) = match cur_target.split_once('?') {
+                                    Some((p, q)) => (p.to_owned(), q.to_owned()),
+                                    None => (cur_target, String::new()),
+                                };
+                                let new_method = mutation.method.unwrap_or(cur_method);
+                                let (new_path, new_query) = resolve_updated_target(
+                                    &cur_path,
+                                    &cur_query,
+                                    mutation.path.as_deref(),
+                                    mutation.query.as_deref(),
+                                );
+                                let target_combined =
+                                    combine_path_and_query(&new_path, &new_query);
+                                format!("{new_method} {target_combined} HTTP/1.1")
+                            };
+                            for (k, v) in &headers {
+                                new_head.push_str("\r\n");
+                                new_head.push_str(k);
+                                new_head.push_str(": ");
+                                new_head.push_str(v);
+                            }
+                            self.proxy.editor_head = new_head;
+                            self.proxy.editor_body = if let Some(new_body_bytes) = mutation.body {
+                                match String::from_utf8(new_body_bytes) {
+                                    Ok(text) => RequestBody::Utf8(text),
+                                    Err(e) => RequestBody::RawBytes(e.into_bytes()),
+                                }
+                            } else {
+                                cur_body
+                            };
+                        }
+                        let inline = self.proxy.is_inline_editable();
+                        self.proxy.editor_unified = match &self.proxy.editor_body {
+                            RequestBody::Utf8(b) if inline && b.is_empty() => {
+                                self.proxy.editor_head.clone()
+                            }
+                            RequestBody::Utf8(b) if inline => {
+                                format!("{}\n\n{b}", self.proxy.editor_head)
+                            }
+                            _ => self.proxy.editor_head.clone(),
+                        };
+                        if !inline {
+                            let (preview, notice) =
+                                format_body_protection_preview(&self.proxy.editor_body);
+                            self.proxy.editor_body_preview = preview;
+                            self.proxy.editor_body_notice = notice;
+                        } else {
+                            self.proxy.editor_body_preview.clear();
+                            self.proxy.editor_body_notice = None;
+                        }
+                        self.proxy.editor_dirty = true;
+                        self.proxy.pretty_dirty = true;
+                        self.proxy.hex_dirty = true;
+                        self.proxy.resp_rendered_dirty = true;
+                        summary_parts.push(if is_response {
+                            "已更新拦截响应".to_owned()
+                        } else {
+                            "已更新拦截请求".to_owned()
+                        });
+                    }
+                }
             } else {
-                if self.proxy.editor_req_id != Some(req_id) {
-                    self.select_intercept(req_id);
-                }
-                if self.proxy.editor_req_id == Some(req_id) {
-                    if let Some(auto_cl) = mutation.auto_content_length {
-                        self.proxy.auto_content_length = auto_cl;
-                    }
-                    let (cur_head, cur_body) = if self.proxy.is_inline_editable() {
-                        let normalized = self.proxy.editor_unified.replace("\r\n", "\n");
-                        match normalized.split_once("\n\n") {
-                            Some((h, b)) => (h.to_owned(), RequestBody::Utf8(b.to_owned())),
-                            None => (normalized, RequestBody::Utf8(String::new())),
-                        }
-                    } else {
-                        (self.proxy.editor_head.clone(), self.proxy.editor_body.clone())
-                    };
-                    let (cur_method, cur_target) = parse_request_start_line(&cur_head);
-                    let (cur_path, cur_query) = match cur_target.split_once('?') {
-                        Some((p, q)) => (p.to_owned(), q.to_owned()),
-                        None => (cur_target, String::new()),
-                    };
-                    let new_method = mutation.method.unwrap_or(cur_method);
-                    let (new_path, new_query) = resolve_updated_target(
-                        &cur_path,
-                        &cur_query,
-                        mutation.path.as_deref(),
-                        mutation.query.as_deref(),
-                    );
-                    let mut headers = parse_raw_header_pairs(cur_head.as_bytes());
-                    if let Some(hdr_edit) = mutation.headers {
-                        apply_header_edit(&mut headers, hdr_edit);
-                    }
-                    let target_combined = combine_path_and_query(&new_path, &new_query);
-                    let mut new_head = format!("{new_method} {target_combined} HTTP/1.1");
-                    for (k, v) in &headers {
-                        new_head.push_str("\r\n");
-                        new_head.push_str(k);
-                        new_head.push_str(": ");
-                        new_head.push_str(v);
-                    }
-                    self.proxy.editor_head = new_head;
-                    self.proxy.editor_body = if let Some(new_body_bytes) = mutation.body {
-                        match String::from_utf8(new_body_bytes) {
-                            Ok(text) => RequestBody::Utf8(text),
-                            Err(e) => RequestBody::RawBytes(e.into_bytes()),
-                        }
-                    } else {
-                        cur_body
-                    };
-                    let inline = self.proxy.is_inline_editable();
-                    self.proxy.editor_unified = match &self.proxy.editor_body {
-                        RequestBody::Utf8(b) if inline && b.is_empty() => {
-                            self.proxy.editor_head.clone()
-                        }
-                        RequestBody::Utf8(b) if inline => {
-                            format!("{}\n\n{b}", self.proxy.editor_head)
-                        }
-                        _ => self.proxy.editor_head.clone(),
-                    };
-                    if !inline {
-                        let (preview, notice) =
-                            format_body_protection_preview(&self.proxy.editor_body);
-                        self.proxy.editor_body_preview = preview;
-                        self.proxy.editor_body_notice = notice;
-                    } else {
-                        self.proxy.editor_body_preview.clear();
-                        self.proxy.editor_body_notice = None;
-                    }
-                    self.proxy.editor_dirty = true;
-                    self.proxy.pretty_dirty = true;
-                    self.proxy.hex_dirty = true;
-                    self.proxy.resp_rendered_dirty = true;
-                    summary_parts.push("已更新拦截请求".to_owned());
-                }
+                summary_parts.push("目标拦截请求已放行或丢弃".to_owned());
             }
         }
 
@@ -10200,54 +10447,86 @@ impl FloatSuiteApp {
             && let Some(tab_id) = repeater_tab_id
             && let Some(rep) = self.repeaters.get_mut(&tab_id)
         {
-            if let Some(scheme) = mutation.scheme {
-                rep.scheme = scheme;
-            }
-            if let Some(host) = mutation.host {
-                rep.host = host;
-            }
-            if let Some(port) = mutation.port {
-                rep.port = port.to_string();
-            }
-            if let Some(auto_cl) = mutation.auto_content_length {
-                rep.auto_content_length = auto_cl;
-            }
-
-            let cur_doc = rep.to_doc();
-            let (cur_method, cur_target) = parse_request_start_line(&cur_doc.head_text);
-            let (cur_path, cur_query) = match cur_target.split_once('?') {
-                Some((p, q)) => (p.to_owned(), q.to_owned()),
-                None => (cur_target, String::new()),
-            };
-            let new_method = mutation.method.unwrap_or(cur_method);
-            let (new_path, new_query) = resolve_updated_target(
-                &cur_path,
-                &cur_query,
-                mutation.path.as_deref(),
-                mutation.query.as_deref(),
-            );
-            let mut headers = parse_raw_header_pairs(cur_doc.head_text.as_bytes());
-            if let Some(hdr_edit) = mutation.headers {
-                apply_header_edit(&mut headers, hdr_edit);
-            }
-            let target_combined = combine_path_and_query(&new_path, &new_query);
-            let mut new_head = format!("{new_method} {target_combined} HTTP/1.1");
-            for (k, v) in &headers {
-                new_head.push_str("\r\n");
-                new_head.push_str(k);
-                new_head.push_str(": ");
-                new_head.push_str(v);
-            }
-            rep.head_text = new_head;
-
-            if let Some(new_body_bytes) = mutation.body {
-                rep.body = match String::from_utf8(new_body_bytes) {
-                    Ok(text) => RequestBody::Utf8(text),
-                    Err(e) => RequestBody::RawBytes(e.into_bytes()),
-                };
+            if let Some(raw_text) = mutation.raw {
+                if let Ok(parsed_doc) = parse_http_file(&raw_text) {
+                    rep.scheme = mutation.scheme.unwrap_or(parsed_doc.target.scheme);
+                    rep.host = mutation.host.unwrap_or(parsed_doc.target.host);
+                    rep.port = mutation
+                        .port
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| parsed_doc.target.port.to_string());
+                    rep.auto_content_length = mutation
+                        .auto_content_length
+                        .unwrap_or(parsed_doc.auto_content_length);
+                    rep.head_text = parsed_doc.head_text;
+                    rep.body = parsed_doc.body;
+                } else {
+                    if let Some(scheme) = mutation.scheme {
+                        rep.scheme = scheme;
+                    }
+                    if let Some(host) = mutation.host {
+                        rep.host = host;
+                    }
+                    if let Some(port) = mutation.port {
+                        rep.port = port.to_string();
+                    }
+                    if let Some(auto_cl) = mutation.auto_content_length {
+                        rep.auto_content_length = auto_cl;
+                    }
+                    let (new_head, new_body_text) = split_head_and_body_str(&raw_text);
+                    rep.head_text = new_head;
+                    rep.body = RequestBody::Utf8(new_body_text);
+                }
             } else {
-                // Preserve unsaved live inline body edits parsed into `cur_doc.body`.
-                rep.body = cur_doc.body;
+                if let Some(scheme) = mutation.scheme {
+                    rep.scheme = scheme;
+                }
+                if let Some(host) = mutation.host {
+                    rep.host = host;
+                }
+                if let Some(port) = mutation.port {
+                    rep.port = port.to_string();
+                }
+                if let Some(auto_cl) = mutation.auto_content_length {
+                    rep.auto_content_length = auto_cl;
+                }
+
+                let cur_doc = rep.to_doc();
+                let (cur_method, cur_target) = parse_request_start_line(&cur_doc.head_text);
+                let (cur_path, cur_query) = match cur_target.split_once('?') {
+                    Some((p, q)) => (p.to_owned(), q.to_owned()),
+                    None => (cur_target, String::new()),
+                };
+                let new_method = mutation.method.unwrap_or(cur_method);
+                let (new_path, new_query) = resolve_updated_target(
+                    &cur_path,
+                    &cur_query,
+                    mutation.path.as_deref(),
+                    mutation.query.as_deref(),
+                );
+                let mut headers = parse_raw_header_pairs(cur_doc.head_text.as_bytes());
+                if let Some(hdr_edit) = mutation.headers {
+                    apply_header_edit(&mut headers, hdr_edit);
+                }
+                let target_combined = combine_path_and_query(&new_path, &new_query);
+                let mut new_head = format!("{new_method} {target_combined} HTTP/1.1");
+                for (k, v) in &headers {
+                    new_head.push_str("\r\n");
+                    new_head.push_str(k);
+                    new_head.push_str(": ");
+                    new_head.push_str(v);
+                }
+                rep.head_text = new_head;
+
+                if let Some(new_body_bytes) = mutation.body {
+                    rep.body = match String::from_utf8(new_body_bytes) {
+                        Ok(text) => RequestBody::Utf8(text),
+                        Err(e) => RequestBody::RawBytes(e.into_bytes()),
+                    };
+                } else {
+                    // Preserve unsaved live inline body edits parsed into `cur_doc.body`.
+                    rep.body = cur_doc.body;
+                }
             }
             let inline = rep.is_inline_editable();
             rep.raw_editor = match &rep.body {
@@ -10676,6 +10955,7 @@ impl FloatSuiteApp {
             plugin_name,
             action_id,
             action_title,
+            None,
             None,
             None,
             action_ctx,
@@ -14950,6 +15230,7 @@ impl FloatSuiteApp {
                     action_title,
                     repeater_tab_id,
                     proxy_req_id,
+                    selection_target,
                     result,
                 } => {
                     if workspace_gen != self.workspace_gen {
@@ -14959,11 +15240,12 @@ impl FloatSuiteApp {
                     self.refresh_selected_plugin_logs();
                     match result {
                         Ok(effects) => {
-                            self.apply_plugin_action_effects(
+                            self.apply_plugin_action_effects_with_selection(
                                 &plugin_name,
                                 &action_title,
                                 repeater_tab_id,
                                 proxy_req_id,
+                                selection_target,
                                 *effects,
                             );
                         }
@@ -16029,6 +16311,34 @@ fn parse_raw_header_pairs(raw_head: &[u8]) -> Vec<(String, String)> {
     out
 }
 
+fn apply_selection_replace_on_buffer(
+    buf: &mut String,
+    canvas: &mut FileTabState,
+    range: &std::ops::Range<usize>,
+    expected: &str,
+    replacement: &str,
+) -> bool {
+    if buf.get(range.clone()) != Some(expected) {
+        return false;
+    }
+    if canvas.undo_stack.len() >= 200 {
+        canvas.undo_stack.remove(0);
+    }
+    canvas.undo_stack.push(EditorSnapshot {
+        content: buf.clone(),
+        cursor: canvas.cursor,
+        anchor: canvas.anchor,
+    });
+    canvas.redo_stack.clear();
+    let norm = replacement.replace("\r\n", "\n").replace('\r', "\n");
+    buf.replace_range(range.clone(), &norm);
+    canvas.anchor = range.start;
+    canvas.cursor = range.start + norm.len();
+    canvas.preferred_col = None;
+    canvas.find.cache_valid = false;
+    true
+}
+
 fn parse_request_start_line(head_text: &str) -> (String, String) {
     let first = head_text.lines().next().unwrap_or("").trim();
     let mut parts = first.split_whitespace();
@@ -17009,18 +17319,12 @@ mod tests {
             None,
             ActionEffects {
                 replace_repeater: Some(floatsuite_plugin::RepeaterMutation {
-                    scheme: None,
-                    host: None,
-                    port: None,
-                    method: None,
-                    path: None,
                     query: Some("k=2".to_owned()),
                     headers: Some(floatsuite_plugin::HeaderEdit::Patch(vec![(
                         "X-Sign".to_owned(),
                         Some(vec!["abc".to_owned()]),
                     )])),
-                    body: None,
-                    auto_content_length: None,
+                    ..Default::default()
                 }),
                 ..ActionEffects::default()
             },
@@ -17070,6 +17374,83 @@ mod tests {
             },
         );
         assert!(dir.path().join("pocs/demo.py").is_file());
+
+        // 5) replaceSelection replaces exact byte range (not other identical occurrences),
+        //    pushes an Undo snapshot, and guards against stale edits.
+        {
+            let rep = app.repeaters.get_mut(&rep_tab_id).expect("rep mut");
+            rep.raw_editor = "POST /dup HTTP/1.1\nHost: a.test\n\ntoken=foo&other=foo".to_owned();
+        }
+        let first_foo = app.repeaters[&rep_tab_id]
+            .raw_editor
+            .find("foo")
+            .expect("first foo");
+        let second_foo = app.repeaters[&rep_tab_id]
+            .raw_editor
+            .rfind("foo")
+            .expect("second foo");
+        assert_ne!(first_foo, second_foo);
+        app.apply_plugin_action_effects_with_selection(
+            "demo",
+            "encode",
+            Some(rep_tab_id),
+            None,
+            Some(PluginSelectionTarget {
+                kind: PluginSelectionTargetKind::RepeaterInline {
+                    tab_id: rep_tab_id,
+                    rep_id: rep_tab_id,
+                },
+                range: second_foo..(second_foo + 3),
+                expected_text: "foo".to_owned(),
+            }),
+            ActionEffects {
+                replace_selection: Some("Zm9v".to_owned()),
+                ..Default::default()
+            },
+        );
+        let rep = &app.repeaters[&rep_tab_id];
+        assert!(rep.raw_editor.ends_with("token=foo&other=Zm9v"));
+        assert_eq!(rep.req_canvas.undo_stack.len(), 1);
+        assert_eq!(rep.req_canvas.anchor, second_foo);
+        assert_eq!(rep.req_canvas.cursor, second_foo + 4);
+
+        // Stale selection target must safely skip without corrupting edits.
+        app.apply_plugin_action_effects_with_selection(
+            "demo",
+            "stale",
+            Some(rep_tab_id),
+            None,
+            Some(PluginSelectionTarget {
+                kind: PluginSelectionTargetKind::RepeaterInline {
+                    tab_id: rep_tab_id,
+                    rep_id: rep_tab_id,
+                },
+                range: second_foo..(second_foo + 3),
+                expected_text: "foo".to_owned(),
+            }),
+            ActionEffects {
+                replace_selection: Some("WRONG".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert!(app.repeaters[&rep_tab_id].raw_editor.ends_with("token=foo&other=Zm9v"));
+
+        // 6) replaceRepeater.raw updates raw request in place
+        app.apply_plugin_action_effects(
+            "demo",
+            "raw-replace",
+            Some(rep_tab_id),
+            None,
+            ActionEffects {
+                replace_repeater: Some(floatsuite_plugin::RepeaterMutation {
+                    raw: Some("PUT /raw-path HTTP/1.1\nHost: b.test\n\nraw-body".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(app.repeaters[&rep_tab_id].head_text.starts_with("PUT /raw-path HTTP/1.1"));
+        assert!(app.repeaters[&rep_tab_id].raw_editor.ends_with("raw-body"));
     }
 
     #[test]
@@ -17123,6 +17504,7 @@ mod tests {
             "bodyHash",
             "bodyBytes",
             "autoContentLength",
+            "replaceSelection",
             "replaceRepeater",
             "replaceProxy",
             "openRepeater",

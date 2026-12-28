@@ -474,18 +474,26 @@ impl WorkerVm {
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
             let ret: Value = func
-                .call((action_id.to_string(), js_ctx))
+                .call((action_id.to_string(), js_ctx.clone()))
                 .catch(&ctx)
                 .map_err(|e| format_caught(&e))?;
             let ret = resolve_value_and_drain_jobs(&ctx, ret)?;
-            parse_action_effects(
+            let mut effects = parse_action_effects(
                 &ctx,
                 ret,
                 action_ctx.request.as_ref(),
                 action_req_handle.as_ref(),
             )
             .catch(&ctx)
-            .map_err(|e| format_caught(&e))
+            .map_err(|e| format_caught(&e))?;
+            if effects.replace_selection.is_none()
+                && let Some(ctx_obj) = js_ctx.as_object()
+            {
+                effects.replace_selection = get_opt_string(ctx_obj, "__fs_replace_selection")
+                    .catch(&ctx)
+                    .map_err(|e| format_caught(&e))?;
+            }
+            Ok::<ActionEffects, String>(effects)
         });
         let hit_timeout = self.timed_out.load(Ordering::Acquire);
         self.clear_timeout();
@@ -701,6 +709,7 @@ impl WorkerVm {
                     let mut parsed = parse_action_effects(&ctx, ret, None, None)
                         .catch(&ctx)
                         .map_err(|e| format_caught(&e))?;
+                    parsed.replace_selection = None;
                     parsed.replace_repeater = None;
                     parsed.replace_proxy = None;
                     effects = parsed;
@@ -2382,6 +2391,7 @@ fn parse_action_effects<'js>(
 
     let notify = get_opt_string(obj, "notify")?;
     let copy = get_opt_string(obj, "copy")?;
+    let replace_selection = get_opt_string(obj, "replaceSelection")?;
 
     let replace_repeater = extract_repeater_mutation(
         ctx,
@@ -2634,6 +2644,7 @@ fn parse_action_effects<'js>(
         notify,
         notice,
         copy,
+        replace_selection,
         replace_repeater,
         replace_proxy,
         open_repeater,
@@ -2673,6 +2684,7 @@ fn extract_repeater_mutation<'js>(
         query = None;
     }
     Ok(Some(RepeaterMutation {
+        raw: get_opt_string(robj, "raw")?,
         scheme: get_opt_string(robj, "scheme")?,
         host: get_opt_string(robj, "host")?,
         port: get_opt_i32(robj, "port")?.and_then(|p| u16::try_from(p).ok()),

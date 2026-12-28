@@ -2164,6 +2164,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 let mut editor_plugin_act: Option<(
                     plugin_menu::PluginMenuInvocation,
                     Option<String>,
+                    Option<std::ops::Range<usize>>,
                 )> = None;
                 let mut md_link: Option<(PathBuf, String)> = None;
                 if let Some(file) = app.files.get_mut(&file_id) {
@@ -2177,7 +2178,9 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     dirty_update = out.dirty_changed;
                     want_save = out.save_clicked;
                     want_send_to_repeater = out.send_to_repeater_clicked;
-                    editor_plugin_act = out.plugin_action;
+                    editor_plugin_act = out
+                        .plugin_action
+                        .map(|(inv, sel)| (inv, sel, out.plugin_selection_range));
                     if let Some(href) = out.markdown_link {
                         md_link = Some((file.path.clone(), href));
                     }
@@ -2194,10 +2197,12 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 if let Some((src_path, href)) = md_link {
                     app.open_markdown_link(&src_path, &href);
                 }
-                if let Some((inv, selection)) = editor_plugin_act {
+                if let Some((inv, selection, selection_range)) = editor_plugin_act {
                     app.trigger_editor_plugin_action(
+                        tab_id,
                         file_id,
                         selection,
+                        selection_range,
                         inv.plugin_id,
                         inv.plugin_name,
                         inv.action_id,

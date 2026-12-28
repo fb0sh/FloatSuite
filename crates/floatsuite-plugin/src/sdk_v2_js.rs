@@ -356,6 +356,10 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
     sendToTerminal(cmd, opts) {
       return fs.terminal.run(String(cmd), opts);
     },
+    replaceSelection(text) {
+      this.__fs_replace_selection = String(text);
+      return true;
+    },
   };
 
   Object.defineProperties(globalThis, {

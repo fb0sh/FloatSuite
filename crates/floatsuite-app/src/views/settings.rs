@@ -1575,8 +1575,10 @@ pub fn show_standalone_config_toml_tab(
 
     if let Some((inv, selection)) = outcome.canvas.plugin_action {
         app.trigger_editor_plugin_action(
+            tab_id,
             file_id,
             selection,
+            outcome.canvas.plugin_selection_range,
             inv.plugin_id,
             inv.plugin_name,
             inv.action_id,

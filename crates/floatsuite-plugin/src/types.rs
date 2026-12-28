@@ -592,9 +592,11 @@ pub struct ActionContext {
     pub selection: Option<String>,
 }
 
-/// In-place mutation applied to the active Repeater tab when `ActionEffects.replace_repeater` is set.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// In-place mutation applied to the active Repeater tab or Proxy Intercept editor when
+/// `ActionEffects.replace_repeater` / `ActionEffects.replace_proxy` is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepeaterMutation {
+    pub raw: Option<String>,
     pub scheme: Option<String>,
     pub host: Option<String>,
     pub port: Option<u16>,
@@ -789,6 +791,7 @@ pub struct ActionEffects {
     pub notify: Option<String>,
     pub notice: Option<PluginNoticeSpec>,
     pub copy: Option<String>,
+    pub replace_selection: Option<String>,
     pub replace_repeater: Option<RepeaterMutation>,
     pub replace_proxy: Option<RepeaterMutation>,
     pub open_repeater: Option<NewRepeaterSpec>,

@@ -295,15 +295,11 @@ fn proxy_pretty_decompresses_gzip_guards_large_and_binary_and_caches_live_hex() 
         Some(13),
         ActionEffects {
             replace_proxy: Some(RepeaterMutation {
-                scheme: None,
-                host: None,
-                port: None,
                 method: Some("POST".to_owned()),
                 path: Some("/mutated".to_owned()),
-                query: None,
-                headers: None,
                 body: Some(b"{\"k\":1}".to_vec()),
                 auto_content_length: Some(true),
+                ..Default::default()
             }),
             ..Default::default()
         },
