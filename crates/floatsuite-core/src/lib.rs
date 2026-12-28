@@ -6,6 +6,7 @@ pub mod plugin_storage;
 pub mod proxy_rules;
 pub mod repeater;
 pub mod search;
+pub mod site;
 pub mod sqlite_viewer;
 pub mod storage;
 pub mod upstream;

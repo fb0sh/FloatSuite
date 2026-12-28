@@ -31,6 +31,7 @@ struct SidebarPathsCache {
     ws_repeater_dir: Option<PathBuf>,
     ws_chat_dir: Option<PathBuf>,
     ws_data_dir: Option<PathBuf>,
+    ws_site_dir: Option<PathBuf>,
     ws_history_db: Option<PathBuf>,
     ws_stream_proxy: Option<PathBuf>,
     global_root: PathBuf,
@@ -50,6 +51,7 @@ impl SidebarPathsCache {
             ws_repeater_dir,
             ws_chat_dir,
             ws_data_dir,
+            ws_site_dir,
             ws_history_db,
             ws_stream_proxy,
         ) = if let Some(ws) = app.workspace.as_ref() {
@@ -58,6 +60,8 @@ impl SidebarPathsCache {
             let repeater_dir = ws.repeater_dir();
             let chat_dir = ws.chat_dir();
             let data_dir = ws.data_dir();
+            let site_dir = ws.site_dir();
+            let site_scope = ws.site_scope_path();
             let history_db = ws.history_db_path();
             let stream_proxy = ws.stream_proxy_path();
             protected_paths.extend([
@@ -68,6 +72,8 @@ impl SidebarPathsCache {
                 chat_dir.clone(),
                 history_db.clone(),
                 data_dir.clone(),
+                site_dir.clone(),
+                site_scope,
                 stream_proxy.clone(),
             ]);
             (
@@ -77,11 +83,12 @@ impl SidebarPathsCache {
                 Some(repeater_dir),
                 Some(chat_dir),
                 Some(data_dir),
+                Some(site_dir),
                 Some(history_db),
                 Some(stream_proxy),
             )
         } else {
-            (None, None, None, None, None, None, None, None)
+            (None, None, None, None, None, None, None, None, None)
         };
         Self {
             ws_root,
@@ -90,6 +97,7 @@ impl SidebarPathsCache {
             ws_repeater_dir,
             ws_chat_dir,
             ws_data_dir,
+            ws_site_dir,
             ws_history_db,
             ws_stream_proxy,
             global_root: app.global_dir.root.clone(),
@@ -200,7 +208,10 @@ enum SidebarAction {
     PasteInto { dest_dir: PathBuf },
     DuplicateEntry { path: PathBuf },
     MoveEntries { srcs: Vec<PathBuf>, dest_dir: PathBuf },
-    CopyPathText { text: String, relative: bool },
+    CopyPathText { text: String, label: &'static str },
+    OpenInTerminal(PathBuf),
+    FindInFolder(PathBuf),
+    RevealInFileManager(PathBuf),
     RefreshTree,
     ExportCa(CaExportFormat),
     OpenPath(PathBuf),
@@ -272,6 +283,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let ws_repeater_dir = paths_cache.ws_repeater_dir.as_deref();
     let ws_chat_dir = paths_cache.ws_chat_dir.as_deref();
     let ws_data_dir = paths_cache.ws_data_dir.as_deref();
+    let ws_site_dir = paths_cache.ws_site_dir.as_deref();
     let ws_history_db = paths_cache.ws_history_db.as_deref();
     let global_root = paths_cache.global_root.as_path();
     let global_config_dir = paths_cache.global_config_dir.as_path();
@@ -297,6 +309,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 &pinned_path,
                 ws_plugins_dir,
                 ws_chat_dir,
+                ws_site_dir,
                 Some(global_config_dir),
                 Some(global_plugins_dir),
             );
@@ -305,6 +318,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 global_root,
                 ws_chat_dir,
                 ws_data_dir,
+                ws_site_dir,
                 kind,
                 false,
             )
@@ -344,10 +358,19 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 first,
                 ws_plugins_dir,
                 ws_chat_dir,
+                ws_site_dir,
                 Some(global_config_dir),
                 Some(global_plugins_dir),
             );
-            icon_for_dir(first, global_root, ws_chat_dir, ws_data_dir, kind, false)
+            icon_for_dir(
+                first,
+                global_root,
+                ws_chat_dir,
+                ws_data_dir,
+                ws_site_dir,
+                kind,
+                false,
+            )
         } else {
             icon_for_file(first, ws_history_db)
         };
@@ -716,6 +739,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         repeater_dir: ws_repeater_dir,
                         chat_dir: ws_chat_dir,
                         data_dir: ws_data_dir,
+                        site_dir: ws_site_dir,
                         global_root,
                         global_config_dir,
                         global_plugins_dir,
@@ -1021,11 +1045,33 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 });
                             }
 
-                            // Invisible interactive empty canvas below the tree: double-click to
-                            // create a new file in the workspace root (matching Winc), or
-                            // right-click for workspace root actions.
+                            // Invisible interactive empty canvas below the tree: fills remaining
+                            // viewport height (with a 72pt floor when scrolled) so right-clicking
+                            // or double-clicking anywhere in the blank sidebar area works just
+                            // like Winc (`tree_menu(None)`).
                             if let Some(root) = ws_root {
-                                ui.stack().w_fill().h(72).children(|ui| {
+                                let main_tree_rows = count_visible_nodes(
+                                    &app.floatsuite_tree,
+                                    &app.tree_expanded,
+                                ) + count_visible_nodes(&app.file_tree, &app.tree_expanded);
+                                let pinned_est = if pinned_nodes.is_empty() {
+                                    0.0
+                                } else {
+                                    (pinned_visible_rows as f32 * 28.0 + 36.0).min(pinned_max_h + 36.0)
+                                };
+                                let global_est = if global_expanded {
+                                    (global_visible_rows as f32 * 28.0 + 16.0).min(global_max_h + 16.0)
+                                } else {
+                                    40.0
+                                };
+                                let blank_h = (win_h
+                                    - 120.0
+                                    - pinned_est
+                                    - global_est
+                                    - (main_tree_rows as f32) * 28.0)
+                                    .max(72.0);
+                                let reveal_label = reveal_in_file_manager_label();
+                                ui.stack().w_fill().h(blank_h).children(|ui| {
                                     let empty_resp = ui
                                         .canvas(Sizing::FILL, Sizing::FILL)
                                         .track_pointer()
@@ -1070,17 +1116,56 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                 in_pinned: false,
                                             });
                                         }
-                                        if has_clipboard
-                                            && ui
-                                                .menu_item("粘贴")
-                                                .icon(IconName::Clipboard)
-                                                .clicked()
+                                        ui.menu_separator();
+                                        if ui
+                                            .menu_item(reveal_label)
+                                            .icon(IconName::FolderOpen)
+                                            .clicked()
+                                        {
+                                            action = Some(SidebarAction::RevealInFileManager(
+                                                root.to_path_buf(),
+                                            ));
+                                        }
+                                        if ui
+                                            .menu_item("在终端中打开")
+                                            .icon(IconName::Terminal)
+                                            .clicked()
+                                        {
+                                            action = Some(SidebarAction::OpenInTerminal(
+                                                root.to_path_buf(),
+                                            ));
+                                        }
+                                        if ui
+                                            .menu_item("在目录中查找")
+                                            .icon(IconName::Search)
+                                            .clicked()
+                                        {
+                                            action = Some(SidebarAction::FindInFolder(
+                                                root.to_path_buf(),
+                                            ));
+                                        }
+                                        ui.menu_separator();
+                                        if ui
+                                            .menu_item("粘贴")
+                                            .icon(IconName::Clipboard)
+                                            .disabled(!has_clipboard)
+                                            .clicked()
                                         {
                                             action = Some(SidebarAction::PasteInto {
                                                 dest_dir: root.to_path_buf(),
                                             });
                                         }
                                         ui.menu_separator();
+                                        if ui
+                                            .menu_item("复制路径")
+                                            .icon(IconName::Link)
+                                            .clicked()
+                                        {
+                                            action = Some(SidebarAction::CopyPathText {
+                                                text: root.display().to_string(),
+                                                label: "已复制完整路径",
+                                            });
+                                        }
                                         if ui
                                             .menu_item("刷新文件树")
                                             .icon(IconName::Refresh)
@@ -1481,14 +1566,13 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     app.status_message = Some(err);
                 }
             }
-            SidebarAction::CopyPathText { text, relative } => {
+            SidebarAction::CopyPathText { text, label } => {
                 app.clipboard.write_text(ui, &text);
-                app.status_message = Some(if relative {
-                    "已复制相对路径".to_owned()
-                } else {
-                    "已复制完整路径".to_owned()
-                });
+                app.status_message = Some(label.to_owned());
             }
+            SidebarAction::OpenInTerminal(dir) => app.open_terminal_in_dir(dir),
+            SidebarAction::FindInFolder(dir) => app.find_in_folder(dir),
+            SidebarAction::RevealInFileManager(path) => app.reveal_in_file_manager(path),
             SidebarAction::RefreshTree => app.refresh_file_tree(),
             SidebarAction::ExportCa(fmt) => {
                 app.pending_ca_export_format = Some(fmt);
@@ -1857,6 +1941,8 @@ fn renderable_dir_icon(kind: RenderableDirKind) -> IconName {
         RenderableDirKind::Config => IconName::Settings,
         RenderableDirKind::PluginsRoot | RenderableDirKind::PluginBundle => IconName::Plug,
         RenderableDirKind::ChatRoot => IconName::MessageSquare,
+        RenderableDirKind::SiteRoot => IconName::Globe,
+        RenderableDirKind::SiteNode => IconName::Folder,
     }
 }
 
@@ -1866,6 +1952,8 @@ fn renderable_dir_open_label(kind: RenderableDirKind) -> &'static str {
         RenderableDirKind::PluginsRoot => "打开插件管理",
         RenderableDirKind::PluginBundle => "打开插件页面",
         RenderableDirKind::ChatRoot => "打开最近对话",
+        RenderableDirKind::SiteRoot => "打开站点总览",
+        RenderableDirKind::SiteNode => "打开站点视图",
     }
 }
 
@@ -1876,6 +1964,7 @@ struct TreeRenderCtx<'a> {
     repeater_dir: Option<&'a Path>,
     chat_dir: Option<&'a Path>,
     data_dir: Option<&'a Path>,
+    site_dir: Option<&'a Path>,
     global_root: &'a Path,
     global_config_dir: &'a Path,
     global_plugins_dir: &'a Path,
@@ -1900,6 +1989,7 @@ impl TreeRenderCtx<'_> {
             path,
             self.plugins_dir,
             self.chat_dir,
+            self.site_dir,
             Some(self.global_config_dir),
             Some(self.global_plugins_dir),
         )
@@ -1991,6 +2081,7 @@ struct SidebarBadges<'a> {
     stream_proxy: Option<(&'a Path, usize)>,
     history_db: Option<(&'a Path, usize)>,
     repeater_dir: Option<(&'a Path, usize)>,
+    site_dir: Option<(&'a Path, usize)>,
     plugin_badges: Vec<(PathBuf, &'a SidebarBadge)>,
 }
 
@@ -2000,6 +2091,7 @@ impl<'a> SidebarBadges<'a> {
             stream_proxy: None,
             history_db: None,
             repeater_dir: None,
+            site_dir: None,
             plugin_badges: Vec::new(),
         }
     }
@@ -2016,6 +2108,11 @@ impl<'a> SidebarBadges<'a> {
             return Some((BadgeText::Count(n), NoticeTone::Neutral));
         }
         if let Some((p, n)) = self.repeater_dir
+            && p == path
+        {
+            return Some((BadgeText::Count(n), NoticeTone::Neutral));
+        }
+        if let Some((p, n)) = self.site_dir
             && p == path
         {
             return Some((BadgeText::Count(n), NoticeTone::Neutral));
@@ -2058,6 +2155,11 @@ fn collect_sidebar_badges<'a>(
         let http_count = count_http_files_in_node(rep_node);
         (http_count > 0).then_some((rep_dir, http_count))
     });
+    let site_dir = paths.ws_site_dir.as_deref().and_then(|sd| {
+        let site_node = find_node_in_tree(floatsuite_tree, sd)?;
+        let host_count = site_node.children.iter().filter(|c| c.is_dir).count();
+        (host_count > 0).then_some((sd, host_count))
+    });
     let mut plugin_badges = Vec::new();
     if !plugin_badges_map.is_empty() {
         for plugin in plugins_list {
@@ -2082,6 +2184,7 @@ fn collect_sidebar_badges<'a>(
         stream_proxy,
         history_db,
         repeater_dir,
+        site_dir,
         plugin_badges,
     }
 }
@@ -2703,6 +2806,7 @@ fn render_tree_node(
             ctx.global_root,
             ctx.chat_dir,
             ctx.data_dir,
+            ctx.site_dir,
             renderable_kind,
             node.is_symlink,
         );
@@ -2972,6 +3076,16 @@ fn render_dir_context_menu(
             {
                 *action = Some(SidebarAction::OpenPath(dir_buf.clone()));
             }
+            if kind == RenderableDirKind::SiteRoot
+                && ui
+                    .menu_item("编辑 Scope 配置 (scope.toml)")
+                    .icon(IconName::FileConfig)
+                    .clicked()
+            {
+                *action = Some(SidebarAction::OpenPath(
+                    dir_buf.join(floatsuite_core::site::SITE_SCOPE_FILENAME),
+                ));
+            }
             if is_global_bundle && ctx.ws_root.is_some() {
                 if ctx.is_linked_global_bundle(dir_path) {
                     if ui
@@ -3038,6 +3152,29 @@ fn render_dir_context_menu(
                 parent_dir: dir_buf.clone(),
                 in_pinned: ctx.in_pinned_section,
             });
+        }
+        ui.menu_separator();
+        if ui
+            .menu_item(reveal_in_file_manager_label())
+            .icon(IconName::FolderOpen)
+            .clicked()
+        {
+            *action = Some(SidebarAction::RevealInFileManager(dir_buf.clone()));
+        }
+        if ui
+            .menu_item("在终端中打开")
+            .icon(IconName::Terminal)
+            .clicked()
+        {
+            *action = Some(SidebarAction::OpenInTerminal(dir_buf.clone()));
+        }
+        if ctx.ws_root.is_some_and(|r| dir_path.starts_with(r))
+            && ui
+                .menu_item("在目录中查找")
+                .icon(IconName::Search)
+                .clicked()
+        {
+            *action = Some(SidebarAction::FindInFolder(dir_buf.clone()));
         }
         if node.children.iter().any(|c| c.is_dir) {
             ui.menu_separator();
@@ -3161,13 +3298,19 @@ fn render_dir_context_menu(
         if ui.menu_item("复制路径").icon(IconName::Link).clicked() {
             *action = Some(SidebarAction::CopyPathText {
                 text: dir_path.display().to_string(),
-                relative: false,
+                label: "已复制完整路径",
             });
         }
         if ui.menu_item("复制相对路径").icon(IconName::Copy).clicked() {
             *action = Some(SidebarAction::CopyPathText {
                 text: ctx.relative_display(dir_path),
-                relative: true,
+                label: "已复制相对路径",
+            });
+        }
+        if ui.menu_item("复制文件名").icon(IconName::FileText).clicked() {
+            *action = Some(SidebarAction::CopyPathText {
+                text: path_name_cow(dir_path).into_owned(),
+                label: "已复制名称",
             });
         }
 
@@ -3299,6 +3442,32 @@ fn render_file_context_menu(
                     in_pinned: ctx.in_pinned_section,
                 });
             }
+            if ui
+                .menu_item("在此目录新建文件夹")
+                .icon(IconName::FolderPlus)
+                .clicked()
+            {
+                *action = Some(SidebarAction::PromptNewFolder {
+                    parent_dir: parent.to_path_buf(),
+                    in_pinned: ctx.in_pinned_section,
+                });
+            }
+        }
+        ui.menu_separator();
+        if ui
+            .menu_item(reveal_in_file_manager_label())
+            .icon(IconName::FolderOpen)
+            .clicked()
+        {
+            *action = Some(SidebarAction::RevealInFileManager(file_buf.clone()));
+        }
+        if let Some(parent) = parent_dir
+            && ui
+                .menu_item("在终端中打开")
+                .icon(IconName::Terminal)
+                .clicked()
+        {
+            *action = Some(SidebarAction::OpenInTerminal(parent.to_path_buf()));
         }
 
         ui.menu_separator();
@@ -3365,13 +3534,19 @@ fn render_file_context_menu(
         if ui.menu_item("复制路径").icon(IconName::Link).clicked() {
             *action = Some(SidebarAction::CopyPathText {
                 text: file_path.display().to_string(),
-                relative: false,
+                label: "已复制完整路径",
             });
         }
         if ui.menu_item("复制相对路径").icon(IconName::Copy).clicked() {
             *action = Some(SidebarAction::CopyPathText {
                 text: ctx.relative_display(file_path),
-                relative: true,
+                label: "已复制相对路径",
+            });
+        }
+        if ui.menu_item("复制文件名").icon(IconName::FileText).clicked() {
+            *action = Some(SidebarAction::CopyPathText {
+                text: path_name_cow(file_path).into_owned(),
+                label: "已复制文件名",
             });
         }
 
@@ -3403,6 +3578,16 @@ fn render_file_context_menu(
             }
         }
     });
+}
+
+fn reveal_in_file_manager_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "在访达中显示"
+    } else if cfg!(target_os = "windows") {
+        "在资源管理器中显示"
+    } else {
+        "在文件管理器中显示"
+    }
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
@@ -3480,6 +3665,7 @@ fn icon_for_dir(
     global_root: &Path,
     chat_dir: Option<&Path>,
     data_dir: Option<&Path>,
+    site_dir: Option<&Path>,
     renderable_kind: Option<RenderableDirKind>,
     is_symlink: bool,
 ) -> IconName {
@@ -3489,6 +3675,10 @@ fn icon_for_dir(
         IconName::MessageSquare
     } else if data_dir == Some(dir_path) {
         IconName::Database
+    } else if site_dir == Some(dir_path)
+        || (site_dir.is_some_and(|sd| dir_path.parent() == Some(sd)))
+    {
+        IconName::Globe
     } else if is_symlink && renderable_kind == Some(RenderableDirKind::PluginBundle) {
         IconName::Link
     } else {
@@ -3624,18 +3814,55 @@ mod tests {
         let global_root = Path::new("/home/user/.floatsuite");
         let chat_dir = Path::new("/ws/.floatsuite/chat");
         let data_dir = Path::new("/ws/.floatsuite/data");
+        let site_dir = Path::new("/ws/.floatsuite/site");
         let other_dir = Path::new("/ws/.floatsuite/repeater");
 
         assert_eq!(
-            icon_for_dir(data_dir, global_root, Some(chat_dir), Some(data_dir), None, false),
+            icon_for_dir(
+                data_dir,
+                global_root,
+                Some(chat_dir),
+                Some(data_dir),
+                Some(site_dir),
+                None,
+                false
+            ),
             IconName::Database
         );
         assert_eq!(
-            icon_for_dir(chat_dir, global_root, Some(chat_dir), Some(data_dir), None, false),
+            icon_for_dir(
+                chat_dir,
+                global_root,
+                Some(chat_dir),
+                Some(data_dir),
+                Some(site_dir),
+                None,
+                false
+            ),
             IconName::MessageSquare
         );
         assert_eq!(
-            icon_for_dir(other_dir, global_root, Some(chat_dir), Some(data_dir), None, false),
+            icon_for_dir(
+                site_dir,
+                global_root,
+                Some(chat_dir),
+                Some(data_dir),
+                Some(site_dir),
+                Some(RenderableDirKind::SiteRoot),
+                false
+            ),
+            IconName::Globe
+        );
+        assert_eq!(
+            icon_for_dir(
+                other_dir,
+                global_root,
+                Some(chat_dir),
+                Some(data_dir),
+                Some(site_dir),
+                None,
+                false
+            ),
             IconName::Folder
         );
     }

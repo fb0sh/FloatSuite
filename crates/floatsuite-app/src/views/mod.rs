@@ -17,6 +17,7 @@ pub mod repeater;
 pub mod response_render;
 pub mod settings;
 pub mod sidebar;
+pub mod site;
 pub mod sqlite_viewer;
 pub mod syntax;
 pub mod terminal;
@@ -410,6 +411,7 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     app.ai_panel_width = wanted.clamp(ai_min_w, ai_max_w).round();
                     if !app.ai_panel_visible {
                         app.ai_panel_visible = true;
+                        app.ai.focus_input_requested = true;
                     }
                 }
             }
@@ -515,6 +517,16 @@ pub fn show_workbench(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 
                     let ai_full = app.ai_panel_visible && ai_progress >= 0.999;
                     let ai_anim = !ai_full && ai_progress > 0.001;
+                    // Re-apply composer focus when the slide-in finishes transitioning from
+                    // `ai_anim` to `ai_full` (their outer containers differ, which changes widget ID).
+                    let ai_just_settled = ui.local_mut("ai_panel_was_full", || false, |was| {
+                        let settled = ai_full && !*was;
+                        *was = ai_full;
+                        settled
+                    });
+                    if ai_just_settled {
+                        app.ai.focus_input_requested = true;
+                    }
                     if ai_full {
                         // Clean invisible 6px splitter mirroring the left sidebar separator.
                         let splitter = ui
@@ -1288,6 +1300,7 @@ fn show_tab_bar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'_>) 
                                 TabKind::Plugin(_) => IconName::Plug,
                                 TabKind::Terminal(_) => IconName::Terminal,
                                 TabKind::Database(_) => IconName::Database,
+                                TabKind::SiteNode(_) => IconName::Globe,
                                 TabKind::AiChat(_) => IconName::MessageSquare,
                             };
                             let label_text = if matches!(kind, TabKind::Proxy) && queue_len > 0 {
@@ -2159,6 +2172,9 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         }
         TabKind::Database(db_id) => {
             sqlite_viewer::show_sqlite_viewer(app, tab_id, db_id, &title, ui);
+        }
+        TabKind::SiteNode(site_tab_id) => {
+            site::show_site_node_view(app, site_tab_id, ui);
         }
         TabKind::Terminal(term_id) => {
             let mut term_ev = terminal::TerminalPaneEvents::default();

@@ -8847,5 +8847,255 @@ fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
     h.key(Key::Escape);
 }
 
+#[test]
+fn site_folder_tree_renders_recursively_for_parent_and_leaf_with_extras_and_scope() {
+    use floatsuite_core::site::{
+        SiteCaptureMode, SiteIssue, SiteScopeConfig, append_site_issue,
+        materialize_record_to_site, write_site_notes,
+    };
+    use floatsuite_core::storage::{HistoryDetail, HistorySummary};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws = floatsuite_core::workspace::Workspace::open(dir.path().to_path_buf())
+        .expect("open workspace");
+    assert!(ws.site_dir().is_dir(), ".floatsuite/site must exist");
+    assert!(
+        ws.site_scope_path().is_file(),
+        ".floatsuite/site/scope.toml must be seeded"
+    );
+
+    // Seed URI-ordered site tree: api.example.com/443/v1/login (GET + POST) and /v1 (GET)
+    // plus notes.md, issues.jsonl, and an arbitrary user extra file `poc.py`.
+    let scope = SiteScopeConfig {
+        mode: SiteCaptureMode::All,
+        ..Default::default()
+    };
+    let make_detail = |id: i64, method: &str, path: &str, status: u16| HistoryDetail {
+        summary: HistorySummary {
+            id,
+            timestamp_ms: 1_700_000_000_000 + id,
+            scheme: "https".to_owned(),
+            host: "api.example.com".to_owned(),
+            port: 443,
+            method: method.to_owned(),
+            path: path.to_owned(),
+            query: String::new(),
+            status_code: status,
+            response_len: 64,
+            mime_type: "application/json".to_owned(),
+            duration_ms: 18,
+            tls: true,
+            edited: false,
+            truncated: false,
+            tags: Vec::new(),
+            note: String::new(),
+        },
+        request_raw: format!("{method} {path} HTTP/1.1\r\nHost: api.example.com\r\n\r\n")
+            .into_bytes(),
+        response_raw: format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n\r\n{{\"path\":\"{path}\"}}"
+        )
+        .into_bytes(),
+        response_content_encoding: None,
+    };
+
+    let v1_dir = materialize_record_to_site(
+        &ws.site_dir(),
+        &make_detail(1, "GET", "/v1", 200),
+        &scope,
+        false,
+    )
+    .unwrap()
+    .expect("v1 dir");
+    let login_dir = materialize_record_to_site(
+        &ws.site_dir(),
+        &make_detail(2, "POST", "/v1/login", 200),
+        &scope,
+        false,
+    )
+    .unwrap()
+    .expect("login dir");
+    assert_eq!(login_dir, ws.site_dir().join("api.example.com/443/v1/login"));
+
+    write_site_notes(&login_dir, "# Login Audit\nVerified token flow.").expect("notes");
+    append_site_issue(
+        &login_dir,
+        &SiteIssue {
+            title: "Weak Cookie Flag".to_owned(),
+            severity: "medium".to_owned(),
+            detail: "Missing HttpOnly".to_owned(),
+            source: "manual".to_owned(),
+            flow_id: Some(2),
+            created_at_ms: 1_700_000_000_100,
+        },
+    )
+    .expect("issue");
+    std::fs::write(login_dir.join("poc.py"), "print('hi')\n").expect("write poc.py");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+    h.frame();
+
+    // 1) Click `.floatsuite/site` in sidebar -> opens SiteNode root overview tab (renderable dir!)
+    h.click(Role::TreeItem, "site");
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        h.app.poll_backend();
+        h.frame();
+        if h.find(Role::Button, "进入站点目录 api.example.com").is_some() {
+            break;
+        }
+    }
+    assert!(
+        h.find(Role::Button, "进入站点目录 api.example.com").is_some(),
+        "clicking site root must render child host api.example.com"
+    );
+
+    // 2) Drill down parent folder `api.example.com` -> `443` -> `v1` -> `login`:
+    //    parent folders render their child summaries; leaf folder renders Request/Response + extras!
+    h.click(Role::Button, "进入站点目录 api.example.com");
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        h.app.poll_backend();
+        h.frame();
+        if h.find(Role::Button, "进入站点目录 443").is_some() {
+            break;
+        }
+    }
+    assert!(
+        h.find(Role::Button, "进入站点目录 443").is_some(),
+        "host folder must render port 443 child"
+    );
+
+    // Navigate directly to `/v1` (which is BOTH parent of `login` AND has its own `GET.http`)
+    h.app.open_path(v1_dir.clone());
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        h.app.poll_backend();
+        h.frame();
+        if h.find(Role::Button, "进入站点目录 login").is_some() {
+            break;
+        }
+    }
+    assert!(
+        h.find(Role::Button, "进入站点目录 login").is_some(),
+        "parent path /v1 must render child login folder"
+    );
+    assert!(
+        h.find(Role::Button, "请求与响应 (1)").is_some(),
+        "parent path /v1 with own GET.http must also offer 请求与响应 tab"
+    );
+
+    // 3) Click `login` leaf -> defaults to Endpoint Request/Response view, plus Issues / Notes / Extra files!
+    h.click(Role::Button, "进入站点目录 login");
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        h.app.poll_backend();
+        h.frame();
+        if h.find(Role::Button, "在 Repeater 中打开此端点").is_some() {
+            break;
+        }
+    }
+    assert!(
+        h.find(Role::Button, "在 Repeater 中打开此端点").is_some(),
+        "leaf endpoint folder must render Request/Response with Repeater open button"
+    );
+    assert!(h.find(Role::Button, "发现 (1)").is_some());
+    assert!(h.find(Role::Button, "其他文件 (1)").is_some());
+
+    // Switch to 其他文件 -> clicking `poc.py` opens it in the native editor tab!
+    h.click(Role::Button, "其他文件 (1)");
+    h.frame();
+    h.click(Role::Button, "打开附加文件 poc.py");
+    h.frame();
+    assert!(
+        h.app.tabs.iter().any(|t| t.title == "poc.py"),
+        "clicking extra file poc.py inside site leaf must open poc.py editor tab"
+    );
+}
+
+#[test]
+fn ai_window_switch_autofocuses_composer_and_winc_sidebar_context_menu_works() {
+    use cpui::Key;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+    std::fs::write(dir.path().join("src/app.rs"), "pub fn run() {}\n").expect("write app.rs");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+    h.frame();
+
+    // 1) Switching from a file tab back to an AI Chat main tab must auto-focus the AI composer.
+    h.app.open_ai_chat_tab(None);
+    let ai_tab_id = h.app.active_tab_id.expect("ai tab id");
+    h.frame();
+    h.app.open_file_tab(dir.path().join("src/app.rs"));
+    h.frame();
+    assert!(!h.app.ai.input_focused);
+
+    h.app.activate_tab(ai_tab_id);
+    h.frame();
+    h.frame();
+    assert!(
+        h.app.ai.input_focused,
+        "activating an AiChat main tab must auto-focus the AI composer input"
+    );
+    h.type_text("hello ai");
+    h.frame();
+    assert_eq!(h.app.ai.input, "hello ai");
+    h.app.ai.input.clear();
+
+    // 2) Opening the right AI panel must auto-focus the AI composer after slide-in settles.
+    h.app.open_file_tab(dir.path().join("src/app.rs"));
+    h.frame();
+    h.app.toggle_ai_panel();
+    for _ in 0..20 {
+        h.frame();
+    }
+    assert!(
+        h.app.ai.input_focused,
+        "opening the right AI panel must auto-focus the AI composer input after slide-in"
+    );
+
+    // 3) Winc-aligned sidebar context menus on blank area, directory, and file:
+    //    - Blank area right-click -> `新建文件` creates a file in workspace root.
+    h.secondary_click(Role::Canvas, "侧栏空白区");
+    h.click(Role::MenuItem, "新建文件");
+    h.frame();
+    h.type_text("blank_created.txt");
+    h.key(Key::Enter);
+    h.frame();
+    assert!(dir.path().join("blank_created.txt").is_file());
+
+    //    - Directory right-click -> `在终端中打开` opens bottom terminal rooted at `src/`,
+    //      and `在目录中查找` switches sidebar to Search scoped to `src/**`.
+    h.secondary_click(Role::TreeItem, "src");
+    h.click(Role::MenuItem, "在终端中打开");
+    h.frame();
+    assert!(h.app.bottom_terminal_open);
+    assert_eq!(
+        h.app
+            .bottom_terminals
+            .get(h.app.active_bottom_terminal)
+            .map(|t| t.cwd.clone()),
+        Some(dir.path().join("src"))
+    );
+
+    h.secondary_click(Role::TreeItem, "src");
+    h.click(Role::MenuItem, "在目录中查找");
+    h.frame();
+    assert_eq!(h.app.sidebar_mode, floatsuite_app::state::SidebarMode::Search);
+    assert_eq!(h.app.global_search.include_glob, "src/**");
+}
+
+
+
 
 

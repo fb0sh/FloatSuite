@@ -498,6 +498,7 @@ pub const DEFAULT_STREAM_PROXY_CONTENT: &str = "\
 const REPEATER_DIR: &str = "repeater";
 const CHAT_DIR: &str = "chat";
 const PLUGINS_DIR: &str = "plugins";
+const SITE_DIR: &str = "site";
 const RECENT_FILENAME: &str = "recent.json";
 const TRUSTED_WORKSPACES_FILENAME: &str = "trusted-workspaces.json";
 const SIDEBAR_PINS_FILENAME: &str = "sidebar-pins.json";
@@ -1756,7 +1757,16 @@ impl Workspace {
         fs::create_dir_all(meta_dir.join(CHAT_DIR))?;
         fs::create_dir_all(meta_dir.join(PLUGINS_DIR))?;
         fs::create_dir_all(meta_dir.join(DATA_DIR))?;
+        fs::create_dir_all(meta_dir.join(SITE_DIR))?;
         migrate_legacy_history_db(&meta_dir)?;
+
+        let site_scope_path = meta_dir.join(SITE_DIR).join(crate::site::SITE_SCOPE_FILENAME);
+        if !site_scope_path.exists() {
+            let _ = atomic_write(
+                &site_scope_path,
+                crate::site::DEFAULT_SITE_SCOPE_TOML.as_bytes(),
+            );
+        }
 
         let config = WorkspaceConfig::default();
 
@@ -1832,6 +1842,16 @@ impl Workspace {
     /// Returns the path to `<root>/.floatsuite/data` (per-plugin isolated storage folders).
     pub fn data_dir(&self) -> PathBuf {
         self.floatsuite_dir().join(DATA_DIR)
+    }
+
+    /// Returns the path to `<root>/.floatsuite/site` (URI-nested Site Map directory tree).
+    pub fn site_dir(&self) -> PathBuf {
+        self.floatsuite_dir().join(SITE_DIR)
+    }
+
+    /// Returns the path to `<root>/.floatsuite/site/scope.toml`.
+    pub fn site_scope_path(&self) -> PathBuf {
+        self.site_dir().join(crate::site::SITE_SCOPE_FILENAME)
     }
 
     /// Returns the path to `<root>/.floatsuite/stream.proxy`.
@@ -2483,6 +2503,8 @@ impl Workspace {
             self.repeater_dir(),
             self.chat_dir(),
             self.data_dir(),
+            self.site_dir(),
+            self.site_scope_path(),
             self.history_db_path(),
             self.stream_proxy_path(),
         ]
@@ -3076,7 +3098,7 @@ fn scan_floatsuite_dir_recursive(
     dir: &Path,
     depth: usize,
 ) -> Result<Vec<FileTreeNode>, WorkspaceError> {
-    if depth > 8 {
+    if depth > 14 {
         return Ok(Vec::new());
     }
     let mut nodes = Vec::new();
@@ -3708,7 +3730,7 @@ mod tests {
             .collect();
         assert_eq!(
             meta_names,
-            vec!["chat", "data", "plugins", "repeater", "stream.proxy"]
+            vec!["chat", "data", "plugins", "repeater", "site", "stream.proxy"]
         );
         assert_eq!(fs_tree[0].children[3].children.len(), 2);
 
@@ -3765,6 +3787,7 @@ mod tests {
                 DATA_DIR.to_string(),
                 PLUGINS_DIR.to_string(),
                 REPEATER_DIR.to_string(),
+                SITE_DIR.to_string(),
                 STREAM_PROXY_FILENAME.to_string(),
             ]
         );

@@ -41,6 +41,7 @@ enum HistoryAction {
     ResetFilters,
     SelectRow(i64),
     SendToRepeater(i64),
+    CaptureToSite(Vec<i64>),
     CopyCurl(i64),
     CopyUrlById(i64),
     DeleteRows(Vec<i64>),
@@ -354,6 +355,7 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             HistoryAction::ResetFilters => app.reset_history_filters(),
             HistoryAction::SelectRow(id) => app.select_history_row(id),
             HistoryAction::SendToRepeater(id) => app.send_history_to_repeater(id),
+            HistoryAction::CaptureToSite(ids) => app.capture_history_ids_to_site(ids),
             HistoryAction::CopyCurl(id) => app.copy_history_curl(id, ui),
             HistoryAction::CopyUrlById(id) => {
                 if let Some(summary) = app.history.rows.iter().find(|r| r.id == id) {
@@ -435,6 +437,18 @@ fn render_row_context_menu(
             .clicked()
         {
             *action = Some(HistoryAction::SendToRepeater(row_id));
+        }
+        let site_label = if delete_targets.len() > 1 {
+            format!("收录到 Site ({} 条)", delete_targets.len())
+        } else {
+            "收录到 Site".to_owned()
+        };
+        if ui
+            .menu_item(site_label)
+            .icon(IconName::Globe)
+            .clicked()
+        {
+            *action = Some(HistoryAction::CaptureToSite(delete_targets.clone()));
         }
         if ui
             .menu_item("复制为 curl")

@@ -397,8 +397,162 @@ pub enum TabKind {
     File(u64),
     Plugin(u64),
     Database(u64),
+    SiteNode(u64),
     Terminal(u64),
     AiChat(u64),
+}
+
+/// Active sub-view inside a recursive `.floatsuite/site/**` tab (`TabKind::SiteNode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SiteViewSection {
+    /// Child folders & descendant endpoints table (default for parent folders).
+    #[default]
+    Children,
+    /// This folder's own `{METHOD}.http` / `{METHOD}.resp` request/response inspector.
+    Endpoint,
+    /// Historical captures from `history.flow` matching this site/path.
+    History,
+    /// Per-node Markdown notes (`notes.md`).
+    Notes,
+    /// Per-node structured findings (`issues.jsonl`).
+    Issues,
+    /// Extra user/plugin files inside this folder.
+    Files,
+}
+
+/// State owned by one open `.floatsuite/site/**` recursive render tab (`TabKind::SiteNode`).
+#[derive(Debug, Clone)]
+pub struct SiteNodeTabState {
+    pub path: PathBuf,
+    pub snapshot: Option<floatsuite_core::site::SiteNodeSnapshot>,
+    pub loading: bool,
+    pub req_id: u64,
+    pub section: SiteViewSection,
+    pub section_initialized: bool,
+    pub group_by_apex: bool,
+    pub filter_query: String,
+    pub selected_method: String,
+    pub resp_mode: PayloadViewMode,
+    pub req_canvas: FileTabState,
+    pub resp_canvas: FileTabState,
+    pub resp_view_text: String,
+    pub resp_view_notice: Option<String>,
+    pub resp_rendered: Option<crate::views::response_render::RenderedResponse>,
+    pub cached_sample_key: Option<(String, usize)>,
+    pub split_ratio: f32,
+    pub notes_draft: String,
+    pub notes_dirty: bool,
+    pub add_target_open: bool,
+    pub add_target_input: String,
+    pub add_target_error: Option<String>,
+    pub add_issue_open: bool,
+    pub add_issue_severity: String,
+    pub add_issue_title: String,
+    pub add_issue_detail: String,
+}
+
+impl SiteNodeTabState {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            snapshot: None,
+            loading: true,
+            req_id: 0,
+            section: SiteViewSection::Children,
+            section_initialized: false,
+            group_by_apex: true,
+            filter_query: String::new(),
+            selected_method: String::new(),
+            resp_mode: PayloadViewMode::Pretty,
+            req_canvas: FileTabState::new(PathBuf::from("site.http"), String::new(), None, false),
+            resp_canvas: FileTabState::new(PathBuf::from("site.resp"), String::new(), None, false),
+            resp_view_text: String::new(),
+            resp_view_notice: None,
+            resp_rendered: None,
+            cached_sample_key: None,
+            split_ratio: 0.46,
+            notes_draft: String::new(),
+            notes_dirty: false,
+            add_target_open: false,
+            add_target_input: String::new(),
+            add_target_error: None,
+            add_issue_open: false,
+            add_issue_severity: "medium".to_owned(),
+            add_issue_title: String::new(),
+            add_issue_detail: String::new(),
+        }
+    }
+
+    pub fn sync_selected_method_views(&mut self) {
+        let Some(snap) = self.snapshot.as_ref() else {
+            return;
+        };
+        if snap.own_methods.is_empty() {
+            self.req_canvas.content.clear();
+            self.resp_view_text.clear();
+            self.resp_view_notice = None;
+            self.cached_sample_key = None;
+            return;
+        }
+        let sample = snap
+            .own_methods
+            .iter()
+            .find(|m| m.method == self.selected_method)
+            .unwrap_or(&snap.own_methods[0]);
+        if self.selected_method != sample.method {
+            self.selected_method = sample.method.clone();
+        }
+        let mode_id = match self.resp_mode {
+            PayloadViewMode::Raw => 0,
+            PayloadViewMode::Pretty => 1,
+            PayloadViewMode::Render => 2,
+        };
+        let key = (
+            format!("{}:{}", sample.method, sample.request_text.len()),
+            sample.response_raw.len() ^ (mode_id << 28),
+        );
+        if self.cached_sample_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.req_canvas.content = sample.request_text.clone();
+        self.req_canvas.bump_content_rev();
+        let (head_bytes, body_bytes) =
+            split_head_and_body(&sample.response_raw).unwrap_or((&sample.response_raw, &[]));
+        let head_str = String::from_utf8_lossy(head_bytes);
+        let find_hdr = |needle: &str| -> Option<String> {
+            head_str.lines().skip(1).find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case(needle)
+                    .then(|| v.trim().to_owned())
+            })
+        };
+        let ct = find_hdr("content-type")
+            .or_else(|| (!sample.meta.mime_type.is_empty()).then(|| sample.meta.mime_type.clone()));
+        let ce = find_hdr("content-encoding");
+        let (text, notice) = format_http_message_preview(
+            &sample.response_raw,
+            ct.as_deref(),
+            ce.as_deref(),
+            self.resp_mode,
+        );
+        self.resp_view_text = text;
+        self.resp_view_notice = notice;
+        self.resp_rendered = if self.resp_mode == PayloadViewMode::Render {
+            Some(
+                crate::views::response_render::build_rendered_response_from_parts(
+                    body_bytes,
+                    ct.as_deref(),
+                    ce.as_deref(),
+                ),
+            )
+        } else {
+            None
+        };
+        self.resp_canvas.scroll_y = 0.0;
+        self.resp_canvas.scroll_x = 0.0;
+        self.cached_sample_key = Some(key);
+    }
 }
 
 /// State owned by one open `.plugin/` bundle render tab (`TabKind::Plugin`).
@@ -548,14 +702,20 @@ pub enum RenderableDirKind {
     PluginBundle,
     /// `<workspace>/.floatsuite/chat` -> opens the latest / active AI Chat conversation in the main tab area.
     ChatRoot,
+    /// `<workspace>/.floatsuite/site` -> opens the global Site Map overview (`TabKind::SiteNode`).
+    SiteRoot,
+    /// Any directory inside `<workspace>/.floatsuite/site/**` -> recursive SiteNode view (`TabKind::SiteNode`).
+    SiteNode,
 }
 
 /// Resolves whether `path` is a designated renderable directory (`~/.floatsuite/config`,
-/// workspace/global `plugins`, `<workspace>/.floatsuite/chat`, or any `*.plugin/` bundle).
+/// workspace/global `plugins`, `<workspace>/.floatsuite/chat`, `<workspace>/.floatsuite/site/**`,
+/// or any `*.plugin/` bundle).
 pub fn resolve_renderable_dir(
     path: &Path,
     ws_plugins_dir: Option<&Path>,
     ws_chat_dir: Option<&Path>,
+    ws_site_dir: Option<&Path>,
     global_config_dir: Option<&Path>,
     global_plugins_dir: Option<&Path>,
 ) -> Option<RenderableDirKind> {
@@ -568,10 +728,34 @@ pub fn resolve_renderable_dir(
     if ws_chat_dir == Some(path) {
         return Some(RenderableDirKind::ChatRoot);
     }
+    if let Some(site_dir) = ws_site_dir {
+        if path == site_dir {
+            return Some(RenderableDirKind::SiteRoot);
+        }
+        if path.starts_with(site_dir) {
+            return Some(RenderableDirKind::SiteNode);
+        }
+    }
     if is_plugin_bundle_dir(path) {
         return Some(RenderableDirKind::PluginBundle);
     }
     None
+}
+
+fn site_tab_title(site_dir: &Path, dir_path: &Path) -> String {
+    match floatsuite_core::site::classify_site_node(site_dir, dir_path) {
+        floatsuite_core::site::SiteNodeKind::Root => "site".to_owned(),
+        floatsuite_core::site::SiteNodeKind::Host { host } => host,
+        floatsuite_core::site::SiteNodeKind::Port { host, port } => format!("{host}:{port}"),
+        floatsuite_core::site::SiteNodeKind::Path { rel_path, .. } => {
+            let short = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+            if short.is_empty() {
+                rel_path
+            } else {
+                format!("/{short}")
+            }
+        }
+    }
 }
 
 /// Active view mode for a Markdown (`.md` / `.markdown`) file tab (matching Winc's top-bar
@@ -2616,6 +2800,8 @@ pub struct FloatSuiteApp {
     pub repeaters: HashMap<u64, RepeaterTabState>,
     pub databases: HashMap<u64, DatabaseTabState>,
     pub sqlite_req_seq: u64,
+    pub site_tabs: HashMap<u64, SiteNodeTabState>,
+    pub site_req_seq: u64,
     pub terminals: HashMap<u64, TerminalTabState>,
     pub ai_chat_tabs: HashMap<u64, Option<PathBuf>>,
     /// Maps each open `TabKind::AiChat(tab_id)` to the `session_gen` of the session it belongs to,
@@ -2884,6 +3070,8 @@ impl FloatSuiteApp {
             repeaters: HashMap::new(),
             databases: HashMap::new(),
             sqlite_req_seq: 0,
+            site_tabs: HashMap::new(),
+            site_req_seq: 0,
             terminals: HashMap::new(),
             ai_chat_tabs: HashMap::new(),
             ai_chat_tab_gens: HashMap::new(),
@@ -3182,6 +3370,7 @@ impl FloatSuiteApp {
         self.plugin_tabs.clear();
         self.repeaters.clear();
         self.databases.clear();
+        self.site_tabs.clear();
         self.terminals.clear();
         self.ai_chat_tabs.clear();
         self.ai_chat_tab_gens.clear();
@@ -4262,6 +4451,17 @@ impl FloatSuiteApp {
                 }
             }
         }
+        let ws_site_dir_for_remap = self.workspace.as_ref().map(|ws| ws.site_dir());
+        for (&id, st) in &mut self.site_tabs {
+            if let Some(next) = remap(&st.path) {
+                st.path = next.clone();
+                let title = ws_site_dir_for_remap
+                    .as_deref()
+                    .map(|sd| site_tab_title(sd, &next))
+                    .unwrap_or_else(|| file_label(&next));
+                updated_titles.insert(TabKind::SiteNode(id), title);
+            }
+        }
         for (&id, slot) in &mut self.ai_chat_tabs {
             if let Some(old_p) = slot.as_deref()
                 && let Some(next) = remap(old_p)
@@ -4363,6 +4563,11 @@ impl FloatSuiteApp {
                     .get(&did)
                     .filter(|d| d.path == target || d.path.starts_with(target))
                     .map(|_| tab.id),
+                TabKind::SiteNode(sid) => self
+                    .site_tabs
+                    .get(&sid)
+                    .filter(|s| s.path == target || s.path.starts_with(target))
+                    .map(|_| tab.id),
                 TabKind::AiChat(cid) => self
                     .ai_chat_tabs
                     .get(&cid)
@@ -4422,12 +4627,18 @@ impl FloatSuiteApp {
     pub fn renderable_dir_kind(&self, path: &Path) -> Option<RenderableDirKind> {
         let plugins_dir = self.workspace.as_ref().map(|ws| ws.plugins_dir());
         let chat_dir = self.workspace.as_ref().map(|ws| ws.chat_dir());
+        let site_dir = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.site_dir())
+            .filter(|sd| path == sd.as_path() || path.is_dir());
         let global_config_dir = self.global_dir.config_dir();
         let global_plugins_dir = self.global_dir.plugins_dir();
         resolve_renderable_dir(
             path,
             plugins_dir.as_deref(),
             chat_dir.as_deref(),
+            site_dir.as_deref(),
             Some(global_config_dir.as_path()),
             Some(global_plugins_dir.as_path()),
         )
@@ -4492,6 +4703,9 @@ impl FloatSuiteApp {
                 RenderableDirKind::PluginsRoot => self.open_plugins_tab(),
                 RenderableDirKind::PluginBundle => self.open_plugin_bundle_tab(path),
                 RenderableDirKind::ChatRoot => self.open_latest_ai_chat_tab(),
+                RenderableDirKind::SiteRoot | RenderableDirKind::SiteNode => {
+                    self.open_site_node_tab(path);
+                }
             }
             return;
         }
@@ -4976,6 +5190,207 @@ impl FloatSuiteApp {
             .push(TabEntry::new(id, TabKind::Database(id), title, false));
         self.active_tab_id = Some(id);
         self.refresh_database_tab(id);
+    }
+
+    /// Opens or focuses a recursive `.floatsuite/site/**` view tab for `dir_path`.
+    pub fn open_site_node_tab(&mut self, dir_path: PathBuf) {
+        self.tree_selected = Some(dir_path.clone());
+        if let Some((&tab_id, _)) = self.site_tabs.iter().find(|(_, st)| st.path == dir_path) {
+            self.active_tab_id = Some(tab_id);
+            self.refresh_site_node_tab(tab_id);
+            return;
+        }
+        let title = self
+            .workspace
+            .as_ref()
+            .map(|ws| site_tab_title(&ws.site_dir(), &dir_path))
+            .unwrap_or_else(|| file_label(&dir_path));
+        let id = self.alloc_tab_id();
+        self.site_tabs.insert(id, SiteNodeTabState::new(dir_path));
+        self.tabs
+            .push(TabEntry::new(id, TabKind::SiteNode(id), title, false));
+        self.active_tab_id = Some(id);
+        self.refresh_site_node_tab(id);
+    }
+
+    /// Navigates an open `TabKind::SiteNode` tab in-place to a parent or child folder (breadcrumb / drill-down).
+    pub fn navigate_site_tab(&mut self, tab_id: u64, dir_path: PathBuf) {
+        self.tree_selected = Some(dir_path.clone());
+        let title = self
+            .workspace
+            .as_ref()
+            .map(|ws| site_tab_title(&ws.site_dir(), &dir_path))
+            .unwrap_or_else(|| file_label(&dir_path));
+        if let Some(st) = self.site_tabs.get_mut(&tab_id) {
+            st.path = dir_path;
+            st.snapshot = None;
+            st.section_initialized = false;
+            st.selected_method.clear();
+            st.cached_sample_key = None;
+            st.notes_draft.clear();
+            st.notes_dirty = false;
+            st.filter_query.clear();
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.title = title;
+        }
+        self.refresh_site_node_tab(tab_id);
+    }
+
+    /// Reloads a `TabKind::SiteNode` tab snapshot asynchronously on the background blocking pool.
+    pub fn refresh_site_node_tab(&mut self, tab_id: u64) {
+        let Some(site_dir) = self.workspace.as_ref().map(|ws| ws.site_dir()) else {
+            return;
+        };
+        self.site_req_seq = self.site_req_seq.saturating_add(1);
+        let req_id = self.site_req_seq;
+        let Some(st) = self.site_tabs.get_mut(&tab_id) else {
+            return;
+        };
+        st.loading = true;
+        st.req_id = req_id;
+        let node_dir = st.path.clone();
+        self.backend.load_site_node(tab_id, req_id, site_dir, node_dir);
+    }
+
+    /// Explicitly materializes selected `history.flow` records into `.floatsuite/site/` ("收录到 Site").
+    pub fn capture_history_ids_to_site(&mut self, ids: Vec<i64>) {
+        let Some(site_dir) = self.workspace.as_ref().map(|ws| ws.site_dir()) else {
+            self.set_status_message("请先打开一个工作区");
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        self.backend.sync_history_ids_to_site(site_dir, ids, true);
+    }
+
+    /// Imports recent non-static captured flows from `history.flow` into `.floatsuite/site/`.
+    pub fn import_history_to_site(&mut self, include_all_non_static: bool) {
+        let Some(site_dir) = self.workspace.as_ref().map(|ws| ws.site_dir()) else {
+            self.set_status_message("请先打开一个工作区");
+            return;
+        };
+        self.set_status_message("正在从 History 导入站点树…");
+        self.backend
+            .import_history_to_site(site_dir, include_all_non_static);
+    }
+
+    /// Creates a manual target folder inside `.floatsuite/site/` from a URL or `host[:port][/path]`.
+    pub fn add_manual_site_target(&mut self, tab_id: u64, raw: &str) {
+        let Some(site_dir) = self.workspace.as_ref().map(|ws| ws.site_dir()) else {
+            return;
+        };
+        match floatsuite_core::site::create_manual_site_target(&site_dir, raw) {
+            Ok(created_dir) => {
+                if let Some(st) = self.site_tabs.get_mut(&tab_id) {
+                    st.add_target_open = false;
+                    st.add_target_input.clear();
+                    st.add_target_error = None;
+                }
+                self.refresh_file_tree();
+                self.navigate_site_tab(tab_id, created_dir);
+                self.set_status_message("已添加到 .floatsuite/site");
+            }
+            Err(err) => {
+                if let Some(st) = self.site_tabs.get_mut(&tab_id) {
+                    st.add_target_error = Some(err);
+                }
+            }
+        }
+    }
+
+    /// Saves the inline Markdown notes draft (`notes.md`) for a site node folder.
+    pub fn save_site_node_notes(&mut self, tab_id: u64) {
+        let Some((node_dir, draft)) = self
+            .site_tabs
+            .get(&tab_id)
+            .map(|st| (st.path.clone(), st.notes_draft.clone()))
+        else {
+            return;
+        };
+        match floatsuite_core::site::write_site_notes(&node_dir, &draft) {
+            Ok(_) => {
+                if let Some(st) = self.site_tabs.get_mut(&tab_id) {
+                    st.notes_dirty = false;
+                }
+                self.set_status_message("已保存站点笔记 notes.md");
+                self.refresh_file_tree();
+                self.refresh_site_node_tab(tab_id);
+            }
+            Err(err) => {
+                self.set_status_message(format!("保存笔记失败: {err}"));
+            }
+        }
+    }
+
+    /// Appends a new finding to `<node_dir>/issues.jsonl` and refreshes the site tab.
+    pub fn add_site_node_issue(
+        &mut self,
+        tab_id: u64,
+        severity: String,
+        title: String,
+        detail: String,
+    ) {
+        let title_trimmed = title.trim();
+        if title_trimmed.is_empty() {
+            return;
+        }
+        let Some(node_dir) = self.site_tabs.get(&tab_id).map(|st| st.path.clone()) else {
+            return;
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let issue = floatsuite_core::site::SiteIssue {
+            title: title_trimmed.to_owned(),
+            severity,
+            detail: detail.trim().to_owned(),
+            source: "manual".to_owned(),
+            flow_id: None,
+            created_at_ms: now_ms,
+        };
+        match floatsuite_core::site::append_site_issue(&node_dir, &issue) {
+            Ok(_) => {
+                if let Some(st) = self.site_tabs.get_mut(&tab_id) {
+                    st.add_issue_open = false;
+                    st.add_issue_title.clear();
+                    st.add_issue_detail.clear();
+                }
+                self.set_status_message("已记录发现到 issues.jsonl");
+                self.refresh_file_tree();
+                self.refresh_site_node_tab(tab_id);
+            }
+            Err(err) => {
+                self.set_status_message(format!("写入发现失败: {err}"));
+            }
+        }
+    }
+
+    /// Opens a URL in the OS default browser (gated off during headless tests).
+    pub fn open_site_url_in_browser(&mut self, url: String) {
+        if url.trim().is_empty() {
+            return;
+        }
+        let launch_os_browser = self.temp_config_dir.is_none();
+        self.backend.open_url_in_browser(url, launch_os_browser);
+    }
+
+    /// Opens the AI assistant pre-populated with a `@` reference to this site node.
+    pub fn ask_ai_about_site_node(&mut self, node_dir: &Path) {
+        let rel = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| node_dir.strip_prefix(&ws.root).ok())
+            .unwrap_or(node_dir)
+            .to_string_lossy()
+            .replace('\\', "/");
+        self.ai_panel_visible = true;
+        self.ai.input = format!(
+            "请分析站点目录 `{rel}` 下的请求/响应与子路径，梳理攻击面与潜在安全风险："
+        );
+        self.ai.focus_input_requested = true;
     }
 
     /// Reloads the table/view schema (and currently selected table page) for a SQLite preview tab.
@@ -5958,6 +6373,17 @@ impl FloatSuiteApp {
                 is_global_plugin,
             )
         };
+
+        let site_changed = self.workspace.as_ref().is_some_and(|ws| {
+            let sd = ws.site_dir();
+            changed_paths.iter().any(|p| p == &sd || p.starts_with(&sd))
+        });
+        if site_changed && !self.site_tabs.is_empty() {
+            let ids: Vec<u64> = self.site_tabs.keys().copied().collect();
+            for sid in ids {
+                self.refresh_site_node_tab(sid);
+            }
+        }
 
         if streams_changed {
             self.refresh_stream_proxy_template();
@@ -7169,6 +7595,17 @@ impl FloatSuiteApp {
                         lines.push(format!("active_tab: sqlite ({rel}, table={tbl})"));
                     }
                 }
+                TabKind::SiteNode(sid) => {
+                    if let Some(st) = self.site_tabs.get(&sid) {
+                        let rel = st
+                            .path
+                            .strip_prefix(&ws.root)
+                            .unwrap_or(&st.path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        lines.push(format!("active_tab: site ({rel})"));
+                    }
+                }
                 TabKind::History => lines.push("active_tab: history.flow".to_owned()),
                 TabKind::Proxy => lines.push("active_tab: stream.proxy".to_owned()),
                 TabKind::Plugins => lines.push("active_tab: plugins".to_owned()),
@@ -7206,6 +7643,7 @@ impl FloatSuiteApp {
     /// (compile error or `render(ctx)` error) so the agent can read, edit, and `check_plugin` it.
     pub fn ask_ai_to_fix_plugin(&mut self, file_path: &Path, error: &str) {
         self.ai_panel_visible = true;
+        self.ai.focus_input_requested = true;
         let rel = self
             .workspace
             .as_ref()
@@ -9549,6 +9987,7 @@ impl FloatSuiteApp {
 
     fn apply_send_to_ai_spec(&mut self, spec: SendToAiSpec) {
         self.ai_panel_visible = true;
+        self.ai.focus_input_requested = true;
         let attached = spec
             .context
             .filter(|c| !c.trim().is_empty())
@@ -9984,6 +10423,88 @@ impl FloatSuiteApp {
         }
     }
 
+    /// Opens a new bottom terminal tab rooted at `dir` (matching Winc's "在终端中打开").
+    pub fn open_terminal_in_dir(&mut self, dir: PathBuf) {
+        let target_dir = if dir.is_dir() {
+            dir
+        } else {
+            dir.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.terminal_cwd())
+        };
+        self.bottom_terminal_open = true;
+        self.next_bottom_terminal_id = self.next_bottom_terminal_id.saturating_add(1);
+        let id = self.next_bottom_terminal_id;
+        let title = target_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "终端".to_owned());
+        let state = self.create_terminal_state(id, title, target_dir);
+        self.bottom_terminals.push(state);
+        self.active_bottom_terminal = self.bottom_terminals.len().saturating_sub(1);
+    }
+
+    /// Switches the left sidebar to Global Search scoped to `dir` (matching Winc's "在目录中查找").
+    pub fn find_in_folder(&mut self, dir: PathBuf) {
+        self.sidebar_visible = true;
+        self.sidebar_mode = SidebarMode::Search;
+        if let Some(ws) = self.workspace.as_ref() {
+            if dir == ws.root {
+                self.global_search.include_glob.clear();
+            } else if let Ok(rel) = dir.strip_prefix(&ws.root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if rel_str.is_empty() {
+                    self.global_search.include_glob.clear();
+                } else {
+                    self.global_search.include_glob = format!("{rel_str}/**");
+                    self.global_search.filters_open = true;
+                }
+            }
+        }
+        self.global_search.pending_focus_query = true;
+    }
+
+    /// Reveals `path` in the OS file manager (Finder / Explorer / xdg-open), matching Winc.
+    pub fn reveal_in_file_manager(&mut self, path: PathBuf) {
+        if self.temp_config_dir.is_some() {
+            // Never launch OS desktop file managers during headless tests.
+            self.set_status_message(format!("已在文件管理器中定位 {}", path.display()));
+            return;
+        }
+        let spawn_res = {
+            #[cfg(target_os = "macos")]
+            {
+                std::process::Command::new("open")
+                    .arg("-R")
+                    .arg(&path)
+                    .spawn()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if path.is_dir() {
+                    std::process::Command::new("explorer").arg(&path).spawn()
+                } else {
+                    std::process::Command::new("explorer")
+                        .arg(format!("/select,{}", path.display()))
+                        .spawn()
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                let target = if path.is_dir() {
+                    path.as_path()
+                } else {
+                    path.parent().unwrap_or(path.as_path())
+                };
+                std::process::Command::new("xdg-open").arg(target).spawn()
+            }
+        };
+        if let Err(err) = spawn_res {
+            self.set_status_message(format!("无法打开系统文件管理器: {err}"));
+        }
+    }
+
     /// Respawns a terminal session in place, clearing stale selection and scrollback.
     pub fn respawn_terminal(&mut self, term: &mut TerminalTabState) {
         let cwd = term.cwd.clone();
@@ -10082,6 +10603,7 @@ impl FloatSuiteApp {
                 }
             }
             Some(TabKind::AiChat(id)) => {
+                self.ai.focus_input_requested = true;
                 let tab_gen = self.ai_chat_tab_gens.get(&id).copied();
                 match self.ai_chat_tabs.get(&id).cloned() {
                     Some(Some(chat_path)) => {
@@ -10297,6 +10819,7 @@ impl FloatSuiteApp {
             | TabKind::Plugin(_)
             | TabKind::Settings
             | TabKind::Database(_)
+            | TabKind::SiteNode(_)
             | TabKind::Terminal(_)
             | TabKind::AiChat(_) => {}
         }
@@ -10338,6 +10861,9 @@ impl FloatSuiteApp {
             }
             TabKind::Database(id) => {
                 self.databases.remove(&id);
+            }
+            TabKind::SiteNode(id) => {
+                self.site_tabs.remove(&id);
             }
             TabKind::Terminal(id) => {
                 self.terminals.remove(&id);
@@ -10798,6 +11324,7 @@ impl FloatSuiteApp {
             payload: content,
         });
         self.ai_panel_visible = true;
+        self.ai.focus_input_requested = true;
         self.status_message = Some("已将拦截报文附加到 AI 助手".to_owned());
     }
 
@@ -13893,6 +14420,65 @@ impl FloatSuiteApp {
                         self.refresh_sidebar_pins_meta();
                     }
                 }
+                BackendEvent::SiteNodeLoaded {
+                    workspace_gen,
+                    tab_id,
+                    req_id,
+                    snapshot,
+                } => {
+                    if workspace_gen == self.workspace_gen
+                        && let Some(st) = self.site_tabs.get_mut(&tab_id)
+                        && st.req_id == req_id
+                    {
+                        st.loading = false;
+                        if !st.notes_dirty {
+                            st.notes_draft = snapshot.notes_content.clone().unwrap_or_default();
+                        }
+                        if !st.section_initialized {
+                            st.section = if snapshot.direct_children.is_empty()
+                                && !snapshot.own_methods.is_empty()
+                            {
+                                SiteViewSection::Endpoint
+                            } else {
+                                SiteViewSection::Children
+                            };
+                            st.section_initialized = true;
+                        }
+                        st.snapshot = Some(*snapshot);
+                        st.cached_sample_key = None;
+                        st.sync_selected_method_views();
+                    }
+                }
+                BackendEvent::SiteSyncCompleted {
+                    workspace_gen,
+                    imported,
+                    manual,
+                    target_dir: _,
+                    error,
+                } => {
+                    if workspace_gen == self.workspace_gen {
+                        if let Some(err) = error {
+                            self.set_status_message(format!("收录到 Site 失败: {err}"));
+                        } else if manual {
+                            if imported > 0 {
+                                self.set_status_message(format!(
+                                    "已收录 {imported} 条请求到 .floatsuite/site"
+                                ));
+                            } else {
+                                self.set_status_message(
+                                    "没有符合条件的新请求可收录（可在 scope.toml 调整范围）",
+                                );
+                            }
+                        }
+                        if imported > 0 {
+                            self.refresh_file_tree();
+                            let ids: Vec<u64> = self.site_tabs.keys().copied().collect();
+                            for sid in ids {
+                                self.refresh_site_node_tab(sid);
+                            }
+                        }
+                    }
+                }
                 BackendEvent::PluginActionFinished {
                     workspace_gen,
                     plugin_name,
@@ -14328,12 +14914,17 @@ impl FloatSuiteApp {
                 );
             }
             ProxyEvent::HistoryAdded(summary) => {
+                let added_id = summary.id;
                 self.history.total_count = self.history.total_count.saturating_add(1);
                 if self.history.filter == HistoryFilter::default() {
                     self.history.rows.insert(0, summary);
                 } else {
                     self.active_history_req_id =
                         self.backend.query_history(self.history.filter.clone());
+                }
+                if let Some(site_dir) = self.workspace.as_ref().map(|ws| ws.site_dir()) {
+                    self.backend
+                        .sync_history_ids_to_site(site_dir, vec![added_id], false);
                 }
                 if !self.plugins.list.is_empty() {
                     self.plugins.list = self.backend.plugin_manager().list_plugins();

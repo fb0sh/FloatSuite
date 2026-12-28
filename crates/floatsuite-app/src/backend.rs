@@ -143,6 +143,21 @@ pub enum BackendEvent {
         file_tree: Option<Vec<FileTreeNode>>,
         stream_proxy_template: Option<String>,
     },
+    /// Background load of a `.floatsuite/site/**` directory snapshot completed.
+    SiteNodeLoaded {
+        workspace_gen: u64,
+        tab_id: u64,
+        req_id: u64,
+        snapshot: Box<floatsuite_core::site::SiteNodeSnapshot>,
+    },
+    /// Background site materialization (live auto-capture, manual capture, or History import) completed.
+    SiteSyncCompleted {
+        workspace_gen: u64,
+        imported: usize,
+        manual: bool,
+        target_dir: Option<PathBuf>,
+        error: Option<String>,
+    },
     /// Incremental streamed token/reasoning delta from an active AI chat completion.
     AiChatDelta {
         request_id: u64,
@@ -4475,6 +4490,193 @@ impl BackendBridge {
                 }));
                 wake();
             }
+        });
+    }
+
+    /// Loads a `.floatsuite/site/**` directory snapshot (and matching history rows) off the UI thread.
+    pub fn load_site_node(&self, tab_id: u64, req_id: u64, site_dir: PathBuf, node_dir: PathBuf) {
+        let store = self.history_store.as_ref().map(Arc::clone);
+        let workspace_gen = self.workspace_gen();
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+
+        self.runtime.spawn_blocking(move || {
+            let kind = floatsuite_core::site::classify_site_node(&site_dir, &node_dir);
+            let matching_history = match (&store, &kind) {
+                (Some(s), floatsuite_core::site::SiteNodeKind::Host { host }) => s
+                    .query_summaries(
+                        &HistoryFilter {
+                            host: Some(host.clone()),
+                            limit: Some(100),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .unwrap_or_default(),
+                (Some(s), floatsuite_core::site::SiteNodeKind::Port { host, port }) => s
+                    .query_summaries(
+                        &HistoryFilter {
+                            host: Some(host.clone()),
+                            limit: Some(200),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| r.port == *port)
+                    .take(100)
+                    .collect(),
+                (
+                    Some(s),
+                    floatsuite_core::site::SiteNodeKind::Path {
+                        host,
+                        port,
+                        rel_path,
+                    },
+                ) => {
+                    let prefix = rel_path.trim_end_matches('/');
+                    s.query_summaries(
+                        &HistoryFilter {
+                            host: Some(host.clone()),
+                            limit: Some(300),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| {
+                        (*port == 0 || r.port == *port)
+                            && (r.path == *rel_path
+                                || r.path.starts_with(&format!("{prefix}/"))
+                                || (rel_path.contains("{id}") && r.path.starts_with(prefix.split("/{id}").next().unwrap_or(""))))
+                    })
+                    .take(100)
+                    .collect()
+                }
+                _ => Vec::new(),
+            };
+
+            let snapshot =
+                floatsuite_core::site::load_site_node_snapshot(&site_dir, &node_dir, matching_history);
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::SiteNodeLoaded {
+                workspace_gen,
+                tab_id,
+                req_id,
+                snapshot: Box::new(snapshot),
+            }));
+            wake();
+        });
+    }
+
+    /// Materializes specific `history.flow` record IDs into `.floatsuite/site/` on the background pool.
+    ///
+    /// When `force == false`, applies `.floatsuite/site/scope.toml` auto-capture rules; when
+    /// `force == true` (explicit user "收录到 Site"), writes unconditionally.
+    pub fn sync_history_ids_to_site(&self, site_dir: PathBuf, ids: Vec<i64>, force: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let workspace_gen = self.workspace_gen();
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+
+        self.runtime.spawn_blocking(move || {
+            let scope = floatsuite_core::site::SiteScopeConfig::load_from_site_dir(&site_dir);
+            if !force && scope.mode == floatsuite_core::site::SiteCaptureMode::Manual {
+                return;
+            }
+            let mut imported = 0usize;
+            let mut last_dir: Option<PathBuf> = None;
+            let mut first_err: Option<String> = None;
+            for id in ids {
+                let Ok(Some(detail)) = store.get_detail(id) else {
+                    continue;
+                };
+                match floatsuite_core::site::materialize_record_to_site(
+                    &site_dir, &detail, &scope, force,
+                ) {
+                    Ok(Some(dir)) => {
+                        imported += 1;
+                        last_dir = Some(dir);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            if imported > 0 || force || first_err.is_some() {
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::SiteSyncCompleted {
+                    workspace_gen,
+                    imported,
+                    manual: force,
+                    target_dir: last_dir,
+                    error: first_err,
+                }));
+                wake();
+            }
+        });
+    }
+
+    /// Bulk-imports recent captured traffic from `history.flow` into `.floatsuite/site/`.
+    pub fn import_history_to_site(&self, site_dir: PathBuf, include_all_non_static: bool) {
+        let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let workspace_gen = self.workspace_gen();
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+
+        self.runtime.spawn_blocking(move || {
+            let mut scope = floatsuite_core::site::SiteScopeConfig::load_from_site_dir(&site_dir);
+            if include_all_non_static {
+                scope.mode = floatsuite_core::site::SiteCaptureMode::All;
+                scope.ignore_static = true;
+            }
+            let rows = store
+                .query_summaries(
+                    &HistoryFilter {
+                        hide_static: scope.ignore_static,
+                        limit: Some(500),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap_or_default();
+            let mut imported = 0usize;
+            let mut first_err: Option<String> = None;
+            // Import oldest first so latest responses win when `overwrite_existing == true`.
+            for row in rows.into_iter().rev() {
+                let Ok(Some(detail)) = store.get_detail(row.id) else {
+                    continue;
+                };
+                match floatsuite_core::site::materialize_record_to_site(
+                    &site_dir, &detail, &scope, false,
+                ) {
+                    Ok(Some(_)) => imported += 1,
+                    Ok(None) => {}
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::SiteSyncCompleted {
+                workspace_gen,
+                imported,
+                manual: true,
+                target_dir: Some(site_dir),
+                error: first_err,
+            }));
+            wake();
         });
     }
 
