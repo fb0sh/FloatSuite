@@ -575,6 +575,7 @@ fn is_write_protected_internal(rel: &Path) -> bool {
     let s = second.to_string_lossy().to_ascii_lowercase();
     s.starts_with("history.flow")
         || s.starts_with("history.db")
+        || s == "session.json"
         || s == "agents.md"
         || s == "stream.proxy"
         || s == "config"
@@ -1362,6 +1363,7 @@ fn is_mention_skipped_file_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     low == "history.flow"
         || low == "stream.proxy"
+        || low == "session.json"
         || low.ends_with(".db")
         || low.ends_with(".sqlite")
         || low.ends_with(".sqlite3")

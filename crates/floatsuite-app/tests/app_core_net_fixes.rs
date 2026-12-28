@@ -528,7 +528,7 @@ fn history_render_copy_fallback_and_open_history_filter_sync() {
 #[test]
 fn repeater_parse_failed_readonly_cancel_keeps_prior_response_and_ai_context_uses_live_buffer() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let bad_http = dir.path().join(".floatsuite/repeater/broken.http");
+    let bad_http = dir.path().join(".floatsuite/requests/broken.http");
     fs::create_dir_all(bad_http.parent().unwrap()).expect("mkdir repeater");
     fs::write(&bad_http, "NOT A VALID HTTP FILE").expect("write broken.http");
 
@@ -877,7 +877,7 @@ fn global_replace_skips_protected_global_symlinks_handles_repeaters_and_waits_fo
     let normal_file = ws_dir.path().join("notes.txt");
     fs::write(&normal_file, "TOKEN_OLD line 1\n").expect("write notes.txt");
 
-    let rep_path = ws_dir.path().join(".floatsuite/repeater/demo.http");
+    let rep_path = ws_dir.path().join(".floatsuite/requests/demo.http");
     fs::create_dir_all(rep_path.parent().unwrap()).expect("mkdir repeater");
     let rep_raw = "# @target https://example.com:443\nGET /TOKEN_OLD HTTP/1.1\nHost: example.com\n\n";
     fs::write(&rep_path, rep_raw).expect("write demo.http");

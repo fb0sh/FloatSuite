@@ -3013,6 +3013,7 @@ impl WorkspaceWatchState {
                 self.path_buf.pop();
             } else if file_type.is_file() {
                 if name_str.starts_with("history.flow")
+                    || name_str.eq_ignore_ascii_case("session.json")
                     || name_str.ends_with("-wal")
                     || name_str.ends_with("-shm")
                     || name_str.ends_with("-journal")
@@ -3462,6 +3463,17 @@ impl BackendBridge {
     pub fn write_text_file_async(&self, path: PathBuf, content: String) {
         self.runtime.spawn_blocking(move || {
             let _ = std::fs::write(&path, content);
+        });
+    }
+
+    /// Atomically persists `<workspace_root>/.floatsuite/session.json` on the background pool.
+    pub fn save_workspace_session_async(
+        &self,
+        workspace_root: PathBuf,
+        session: floatsuite_core::session::WorkspaceSession,
+    ) {
+        self.runtime.spawn_blocking(move || {
+            let _ = floatsuite_core::session::save_workspace_session(&workspace_root, &session);
         });
     }
 

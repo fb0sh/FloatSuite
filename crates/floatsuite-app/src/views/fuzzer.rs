@@ -238,10 +238,10 @@ pub fn show_repeater_fuzzer_view(
 
                 ui.segmented(&mut rep.mode)
                     .small()
-                    .aria_label("Repeater 工作模式")
+                    .aria_label("请求工作模式")
                     .children(|g| {
-                        g.item(RepeaterMode::Repeater, "Repeater");
-                        g.item(RepeaterMode::Fuzzer, "Fuzzer");
+                        g.item(RepeaterMode::Repeater, "重放");
+                        g.item(RepeaterMode::Fuzzer, "Fuzz");
                     });
 
                 match fuzz_status {
@@ -543,24 +543,24 @@ pub fn show_repeater_fuzzer_view(
                             ui.scroll()
                                 .fill()
                                 .min_h(0)
-                                .p(10)
-                                .gap(8)
+                                .p(12)
+                                .gap(10)
                                 .children(|ui| {
                                     // Row 1: Attack mode + Concurrency / Delay / Timeout
                                     ui.flow()
                                         .w_fill()
-                                        .gap_x(8)
+                                        .gap_x(10)
                                         .gap_y(6)
                                         .items_center()
                                         .children(|ui| {
-                                            ui.row().gap(4).items_center().children(|ui| {
+                                            ui.row().gap(6).items_center().children(|ui| {
                                                 ui.text("模式").text_size(11.5).muted();
                                                 ui.select(
                                                     &mut rep.fuzz.attack_mode,
                                                     &AttackMode::OPTIONS,
                                                 )
                                                 .small()
-                                                .w(168)
+                                                .w(196)
                                                 .disabled(is_active)
                                                 .aria_label("Fuzzer 攻击模式");
                                             });
@@ -830,8 +830,8 @@ pub fn show_repeater_fuzzer_view(
                                         // Compact payload transform row
                                         ui.flow()
                                             .w_fill()
-                                            .gap_x(8)
-                                            .gap_y(4)
+                                            .gap_x(10)
+                                            .gap_y(6)
                                             .items_center()
                                             .children(|ui| {
                                                 with_toolbar_controls(ui, |ui| {
@@ -857,7 +857,7 @@ pub fn show_repeater_fuzzer_view(
                                                         .text_input(&mut set.transform.prefix)
                                                         .mono()
                                                         .small()
-                                                        .w(68)
+                                                        .w(82)
                                                         .aria_label("载荷前缀");
                                                     if is_active {
                                                         inp = inp.read_only();
@@ -870,7 +870,7 @@ pub fn show_repeater_fuzzer_view(
                                                         .text_input(&mut set.transform.suffix)
                                                         .mono()
                                                         .small()
-                                                        .w(68)
+                                                        .w(82)
                                                         .aria_label("载荷后缀");
                                                     if is_active {
                                                         inp = inp.read_only();
@@ -906,104 +906,114 @@ pub fn show_repeater_fuzzer_view(
                     .min_rest(min_v)
                     .first(|ui| {
                         ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-                            // Results filter & sort toolbar
+                            // Airy two-zone Winc filter & sort toolbar
+                            let right_w = ui.available_width();
                             ui.flow()
                                 .w_fill()
                                 .min_w(0)
-                                .px(10)
-                                .py(4)
-                                .gap_x(6)
-                                .gap_y(4)
+                                .px(12)
+                                .py(6)
+                                .gap_x(8)
+                                .gap_y(6)
                                 .items_center()
                                 .bg(t.background)
                                 .children(|ui| {
+                                    let search_w = if right_w >= 620.0 { 188 } else { 150 };
                                     ui.text_input(&mut rep.fuzz.filter_search)
-                                        .placeholder("筛选 Payload / 状态码…")
+                                        .placeholder("筛选 Payload / 状态码")
                                         .icon(IconName::Search)
                                         .small()
-                                        .w(150)
+                                        .w(search_w)
                                         .aria_label("筛选 Fuzz 结果");
 
                                     let mut status_val = rep.fuzz.filter_status.as_str();
                                     if ui
                                         .select(&mut status_val, &FUZZ_STATUS_FILTER_OPTIONS)
                                         .small()
-                                        .w(96)
+                                        .w(94)
                                         .aria_label("Fuzzer 状态码筛选")
                                         .changed()
                                     {
                                         rep.fuzz.filter_status = status_val.to_owned();
                                     }
 
-                                    ui.select(&mut rep.fuzz.sort_col, &FuzzSortColumn::OPTIONS)
-                                        .small()
-                                        .w(88)
-                                        .aria_label("Fuzzer 结果排序字段");
-
-                                    with_chrome_icons(ui, |ui| {
-                                        if ui
-                                            .button(if rep.fuzz.sort_desc {
-                                                "降序"
-                                            } else {
-                                                "升序"
-                                            })
-                                            .icon(if rep.fuzz.sort_desc {
-                                                IconName::ArrowDown
-                                            } else {
-                                                IconName::ArrowUp
-                                            })
-                                            .icon_only()
+                                    ui.row().gap(4).items_center().children(|ui| {
+                                        ui.select(&mut rep.fuzz.sort_col, &FuzzSortColumn::OPTIONS)
                                             .small()
-                                            .ghost()
-                                            .tooltip("切换升序/降序")
-                                            .aria_label("切换 Fuzzer 排序方向")
-                                            .clicked()
-                                        {
-                                            rep.fuzz.sort_desc = !rep.fuzz.sort_desc;
-                                        }
+                                            .w(86)
+                                            .aria_label("Fuzzer 结果排序字段");
+
+                                        with_chrome_icons(ui, |ui| {
+                                            if ui
+                                                .button(if rep.fuzz.sort_desc {
+                                                    "降序"
+                                                } else {
+                                                    "升序"
+                                                })
+                                                .icon(if rep.fuzz.sort_desc {
+                                                    IconName::ArrowDown
+                                                } else {
+                                                    IconName::ArrowUp
+                                                })
+                                                .icon_only()
+                                                .small()
+                                                .ghost()
+                                                .tooltip("切换升序/降序")
+                                                .aria_label("切换 Fuzzer 排序方向")
+                                                .clicked()
+                                            {
+                                                rep.fuzz.sort_desc = !rep.fuzz.sort_desc;
+                                            }
+                                        });
                                     });
 
                                     with_toolbar_controls(ui, |ui| {
                                         ui.checkbox(&mut rep.fuzz.hide_404, "隐藏 404");
                                     });
 
-                                    ui.text(format_args!(
-                                        "{}/{}",
-                                        filtered_indices.len(),
-                                        total_results
-                                    ))
-                                    .text_size(11.0)
-                                    .muted()
-                                    .tabular_nums(true);
-
-                                    if total_results > 0 {
-                                        with_chrome_icons(ui, |ui| {
-                                            if ui
-                                                .button("复制 CSV")
-                                                .icon(IconName::Copy)
-                                                .icon_only()
-                                                .small()
-                                                .ghost()
-                                                .tooltip("复制当前筛选结果为 CSV")
-                                                .aria_label("复制 Fuzzer 结果 CSV")
-                                                .clicked()
-                                            {
-                                                action = Some(FuzzViewAction::CopyCsv);
-                                            }
-                                            if ui
-                                                .button("清空结果")
-                                                .icon(IconName::Trash)
-                                                .icon_only()
-                                                .small()
-                                                .ghost()
-                                                .tooltip("清空全部 Fuzz 结果")
-                                                .aria_label("清空 Fuzzer 结果")
-                                                .clicked()
-                                            {
-                                                action = Some(FuzzViewAction::ClearResults);
-                                            }
-                                        });
+                                    if right_w >= 660.0 {
+                                        ui.spacer();
                                     }
+
+                                    ui.row().gap(6).items_center().children(|ui| {
+                                        ui.text(format_args!(
+                                            "{} / {}",
+                                            filtered_indices.len(),
+                                            total_results
+                                        ))
+                                        .text_size(11.5)
+                                        .muted()
+                                        .tabular_nums(true);
+
+                                        if total_results > 0 {
+                                            with_chrome_icons(ui, |ui| {
+                                                if ui
+                                                    .button("复制 CSV")
+                                                    .icon(IconName::Copy)
+                                                    .icon_only()
+                                                    .small()
+                                                    .ghost()
+                                                    .tooltip("复制当前筛选结果为 CSV")
+                                                    .aria_label("复制 Fuzzer 结果 CSV")
+                                                    .clicked()
+                                                {
+                                                    action = Some(FuzzViewAction::CopyCsv);
+                                                }
+                                                if ui
+                                                    .button("清空结果")
+                                                    .icon(IconName::Trash)
+                                                    .icon_only()
+                                                    .small()
+                                                    .ghost()
+                                                    .tooltip("清空全部 Fuzz 结果")
+                                                    .aria_label("清空 Fuzzer 结果")
+                                                    .clicked()
+                                                {
+                                                    action = Some(FuzzViewAction::ClearResults);
+                                                }
+                                            });
+                                        }
+                                    });
                                 });
                             ui.separator();
 
@@ -1027,11 +1037,11 @@ pub fn show_repeater_fuzzer_view(
                                 let columns = [
                                     TableColumn::new("#").w(46).align(Align::End),
                                     TableColumn::new("Payload").w_fill(),
-                                    TableColumn::new("Status").w(60).align(Align::End),
-                                    TableColumn::new("Length").w(72).align(Align::End),
-                                    TableColumn::new("Words").w(56).align(Align::End),
-                                    TableColumn::new("Time").w(64).align(Align::End),
-                                    TableColumn::new("标记").w(74),
+                                    TableColumn::new("Status").w(66).align(Align::End),
+                                    TableColumn::new("Length").w(78).align(Align::End),
+                                    TableColumn::new("Words").w(66).align(Align::End),
+                                    TableColumn::new("Time").w(74).align(Align::End),
+                                    TableColumn::new("  标记").w(76),
                                 ];
                                 let mut selected_table_row = rep
                                     .fuzz
@@ -1041,7 +1051,7 @@ pub fn show_repeater_fuzzer_view(
                                     });
                                 let results_ref = &rep.fuzz.results;
                                 ui.table(&columns, filtered_indices.len())
-                                    .row_height(26)
+                                    .row_height(28)
                                     .h_fill()
                                     .selected(&mut selected_table_row)
                                     .show(|row, visible_i| {
@@ -1061,7 +1071,7 @@ pub fn show_repeater_fuzzer_view(
                                             ui.context_menu(&row_resp).children(|ui| {
                                                 dropdown_open = true;
                                                 if ui
-                                                    .menu_item("发送到新 Repeater")
+                                                    .menu_item("发送到新请求")
                                                     .icon(IconName::Send)
                                                     .clicked()
                                                 {
@@ -1110,17 +1120,19 @@ pub fn show_repeater_fuzzer_view(
                                             .tabular_nums(true)
                                             .muted();
                                         row.cell(|ui| {
-                                            if item.grep_matched {
-                                                ui.badge("Grep").tone(Tone::Success);
-                                            } else if let Some(err) = item.error.as_deref() {
-                                                ui.badge("错误")
-                                                    .tone(Tone::Danger)
-                                                    .tooltip(err);
-                                            } else if let Some(pos) = item.position_index {
-                                                ui.text(format_args!("§#{}", pos + 1))
-                                                    .text_size(11.0)
-                                                    .muted();
-                                            }
+                                            ui.row().pl(8).items_center().children(|ui| {
+                                                if item.grep_matched {
+                                                    ui.badge("Grep").tone(Tone::Success);
+                                                } else if let Some(err) = item.error.as_deref() {
+                                                    ui.badge("错误")
+                                                        .tone(Tone::Danger)
+                                                        .tooltip(err);
+                                                } else if let Some(pos) = item.position_index {
+                                                    ui.text(format_args!("§#{}", pos + 1))
+                                                        .text_size(11.0)
+                                                        .muted();
+                                                }
+                                            });
                                         });
                                     });
                                 let new_vec_idx =
@@ -1148,12 +1160,13 @@ pub fn show_repeater_fuzzer_view(
                                 })
                             });
 
+                            let insp_w = ui.available_width();
                             ui.flow()
                                 .w_fill()
                                 .min_w(0)
-                                .px(10)
-                                .py(4)
-                                .gap_x(6)
+                                .px(12)
+                                .py(6)
+                                .gap_x(10)
                                 .gap_y(4)
                                 .items_center()
                                 .bg(t.background)
@@ -1167,21 +1180,27 @@ pub fn show_repeater_fuzzer_view(
                                         });
 
                                     if let Some((num, status, dur, len, _)) = sel_meta {
-                                        ui.text(format_args!("#{num}"))
-                                            .text_size(11.5)
-                                            .muted()
-                                            .tabular_nums(true);
-                                        if status > 0 {
-                                            ui.badge(format_args!("{status}"))
-                                                .tone(status_tone(status));
-                                            ui.text(format_args!(
-                                                "{dur}ms · {}",
-                                                format_bytes(len)
-                                            ))
-                                            .text_size(11.0)
-                                            .muted()
-                                            .tabular_nums(true);
-                                        }
+                                        ui.row().gap(6).items_center().children(|ui| {
+                                            ui.text(format_args!("#{num}"))
+                                                .text_size(11.5)
+                                                .muted()
+                                                .tabular_nums(true);
+                                            if status > 0 {
+                                                ui.badge(format_args!("{status}"))
+                                                    .tone(status_tone(status));
+                                                ui.text(format_args!(
+                                                    "{dur}ms · {}",
+                                                    format_bytes(len)
+                                                ))
+                                                .text_size(11.0)
+                                                .muted()
+                                                .tabular_nums(true);
+                                            }
+                                        });
+                                    }
+
+                                    if insp_w >= 520.0 {
+                                        ui.spacer();
                                     }
 
                                     if rep.fuzz.inspector_tab == FuzzInspectorTab::Response
@@ -1198,19 +1217,17 @@ pub fn show_repeater_fuzzer_view(
                                         inspector_dirty = true;
                                     }
 
-                                    if let Some(vec_idx) = selected_vec_idx {
-                                        ui.spacer();
-                                        if ui
-                                            .button("发送到新 Repeater")
+                                    if let Some(vec_idx) = selected_vec_idx
+                                        && ui
+                                            .button("发送到新请求")
                                             .icon(IconName::Send)
                                             .small()
                                             .ghost()
+                                            .tooltip("以此结果新建 .http 请求标签页")
                                             .clicked()
-                                        {
-                                            action = Some(FuzzViewAction::OpenResultInRepeater(
-                                                vec_idx,
-                                            ));
-                                        }
+                                    {
+                                        action =
+                                            Some(FuzzViewAction::OpenResultInRepeater(vec_idx));
                                     }
                                 });
                             ui.separator();

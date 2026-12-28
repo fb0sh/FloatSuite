@@ -1368,7 +1368,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
 
                             ui.separator();
                             ui.row().w_fill().px(8).py(2).items_center().children(|ui| {
-                                ui.text("Repeater 请求").text_size(11.5).muted();
+                                ui.text("Requests 请求").text_size(11.5).muted();
                                 ui.spacer();
                                 ui.text(format_args!("{}", app.http_files_cache.len()))
                                     .text_size(11.5)

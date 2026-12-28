@@ -40,7 +40,7 @@ fn welcome_screen_shows_when_no_workspace_open() {
 #[test]
 fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
     let dir = tempfile::tempdir().expect("create temp workspace");
-    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
+    let repeater_dir = dir.path().join(".floatsuite").join("requests");
     fs::create_dir_all(&repeater_dir).expect("create repeater dir");
     let http_path = repeater_dir.join("login.http");
     fs::write(
@@ -325,7 +325,7 @@ fn history_filter_inspect_and_send_to_repeater_creates_http_file() {
 
     // Send to Repeater -> creates .http file in <workspace>/repeater/ and switches tab
     h.click(Role::Button, "发送到 Repeater");
-    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
+    let repeater_dir = dir.path().join(".floatsuite").join("requests");
     let created: Vec<_> = fs::read_dir(&repeater_dir)
         .expect("repeater dir exists")
         .filter_map(Result::ok)
@@ -553,7 +553,7 @@ fn repeater_sends_request_to_local_mock_server_and_steps_session_history() {
     });
 
     let dir = tempfile::tempdir().expect("create temp workspace");
-    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
+    let repeater_dir = dir.path().join(".floatsuite").join("requests");
     fs::create_dir_all(&repeater_dir).expect("create repeater dir");
     let http_path = repeater_dir.join("test.http");
     fs::write(
@@ -649,7 +649,7 @@ fn unreadable_file_shows_banner_and_repeater_rejects_invalid_port_in_ui() {
     let original = vec![0xFF, 0xFE, 0x00, 0x80];
     fs::write(&bin_path, &original).expect("write binary file");
 
-    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
+    let repeater_dir = dir.path().join(".floatsuite").join("requests");
     fs::create_dir_all(&repeater_dir).expect("create repeater dir");
     let http_path = repeater_dir.join("bad-port.http");
     fs::write(
@@ -1111,13 +1111,13 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_f
     assert!(h.find(Role::TreeItem, "config").is_none());
     assert!(h.find(Role::TreeItem, "plugins").is_some());
     assert!(h.find(Role::TreeItem, "proxy.toml").is_none());
-    assert!(!tree_item_centers(&h, "repeater").is_empty());
+    assert!(!tree_item_centers(&h, "requests").is_empty());
     assert!(!tree_item_centers(&h, "history.flow").is_empty());
-    // Project files appear below the horizontal divider, with zero top-level `repeater/` pollution.
+    // Project files appear below the horizontal divider, with zero top-level `requests/` pollution.
     assert!(h.find(Role::TreeItem, "README.md").is_some());
-    assert!(!dir.path().join("repeater").exists());
+    assert!(!dir.path().join("requests").exists());
 
-    // Only right-clicking `.floatsuite/repeater` offers `新建 Repeater (.http)`; ordinary folders
+    // Only right-clicking `.floatsuite/requests` offers `新建 Repeater (.http)`; ordinary folders
     // like `src` do not.
     h.secondary_click(Role::TreeItem, "src");
     assert!(
@@ -1125,13 +1125,13 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_f
         "ordinary folders must not expose 新建 Repeater (.http)"
     );
     h.key(cpui::Key::Escape);
-    let rep_center = tree_item_centers(&h, "repeater")[0];
+    let rep_center = tree_item_centers(&h, "requests")[0];
     h.secondary_click_at(rep_center);
     h.click(Role::MenuItem, "新建 Repeater (.http)");
     h.key(cpui::Key::Enter);
-    assert!(!dir.path().join("repeater").exists());
-    let created_count = fs::read_dir(dir.path().join(".floatsuite/repeater"))
-        .expect("read .floatsuite/repeater")
+    assert!(!dir.path().join("requests").exists());
+    let created_count = fs::read_dir(dir.path().join(".floatsuite/requests"))
+        .expect("read .floatsuite/requests")
         .count();
     assert_eq!(created_count, 1);
 
@@ -1243,7 +1243,7 @@ fn capture_visual_screenshots() {
     fs::create_dir_all(&out_dir).expect("create capture dir");
 
     let dir = tempfile::tempdir().expect("temp workspace");
-    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
+    let repeater_dir = dir.path().join(".floatsuite").join("requests");
     fs::create_dir_all(&repeater_dir).expect("create repeater dir");
     fs::write(
         repeater_dir.join("login.http"),
@@ -3012,9 +3012,9 @@ fn tab_bar_winc_style_hides_inactive_close_reveals_active_tab_and_overflow_menu(
 fn workspace_file_watcher_live_syncs_open_file_stream_proxy_repeater_and_tree() {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::write(dir.path().join("notes.md"), "v1").expect("write notes");
-    fs::create_dir_all(dir.path().join(".floatsuite/repeater")).expect("mkdir repeater");
+    fs::create_dir_all(dir.path().join(".floatsuite/requests")).expect("mkdir requests");
     fs::write(
-        dir.path().join(".floatsuite/repeater/demo.http"),
+        dir.path().join(".floatsuite/requests/demo.http"),
         "# @target https://api.example.com:443\n# @auto-content-length true\nGET /v1 HTTP/1.1\nHost: api.example.com\n\n",
     )
     .expect("write http");
@@ -3037,7 +3037,7 @@ fn workspace_file_watcher_live_syncs_open_file_stream_proxy_repeater_and_tree() 
     )
     .expect("rewrite stream.proxy");
     fs::write(
-        dir.path().join(".floatsuite/repeater/demo.http"),
+        dir.path().join(".floatsuite/requests/demo.http"),
         "# @target https://changed.example.com:8443\n# @auto-content-length true\nPOST /changed HTTP/1.1\nHost: changed.example.com\n\n",
     )
     .expect("rewrite http");
@@ -3096,7 +3096,7 @@ fn workspace_file_watcher_live_syncs_open_file_stream_proxy_repeater_and_tree() 
     }
     fs::write(dir.path().join("notes.md"), "v3-external").expect("rewrite notes v3");
     fs::write(
-        dir.path().join(".floatsuite/repeater/demo.http"),
+        dir.path().join(".floatsuite/requests/demo.http"),
         "# @target https://external.example.com:9443\n# @auto-content-length true\nGET /v3 HTTP/1.1\nHost: external.example.com\n\n",
     )
     .expect("rewrite http v3");
@@ -3306,7 +3306,7 @@ fn ai_sidebar_streams_sse_reasoning_markdown_stops_and_attaches_flow_context() {
     });
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let http_path = dir.path().join(".floatsuite/repeater/demo.http");
+    let http_path = dir.path().join(".floatsuite/requests/demo.http");
     fs::create_dir_all(http_path.parent().unwrap()).expect("rep dir");
     fs::write(
         &http_path,
@@ -7563,7 +7563,7 @@ fn repeater_render_mode_displays_html_and_opens_system_browser_preview() {
     });
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let http_path = dir.path().join(".floatsuite/repeater/portal.http");
+    let http_path = dir.path().join(".floatsuite/requests/portal.http");
     fs::create_dir_all(http_path.parent().unwrap()).expect("rep dir");
     fs::write(
         &http_path,
@@ -7638,7 +7638,7 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
     let fs_y = h.get(Role::TreeItem, ".floatsuite").center().1;
     let chat_pts = tree_item_centers(&h, "chat");
     let stream_pts = tree_item_centers(&h, "stream.proxy");
-    let repeater_pts = tree_item_centers(&h, "repeater");
+    let repeater_pts = tree_item_centers(&h, "requests");
     let site_pts = tree_item_centers(&h, "site");
     let hist_pts = tree_item_centers(&h, "history.flow");
     assert_eq!(chat_pts.len(), 2, "chat should appear in both pinned and .floatsuite trees");
@@ -7889,7 +7889,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     // drag & context-menu reordering.
     assert_eq!(
         pinned_names(&h.app),
-        vec!["chat", "stream.proxy", "repeater", "site", "history.flow"]
+        vec!["chat", "stream.proxy", "requests", "site", "history.flow"]
     );
     fs::write(dir.path().join("notes.md"), "# notes").expect("write notes.md");
     h.app.refresh_file_tree();
@@ -7903,7 +7903,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
         vec![
             "chat",
             "stream.proxy",
-            "repeater",
+            "requests",
             "site",
             "history.flow",
             "notes.md"
@@ -7927,7 +7927,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
             "notes.md",
             "chat",
             "stream.proxy",
-            "repeater",
+            "requests",
             "site",
             "history.flow"
         ]
@@ -7952,7 +7952,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
         vec![
             "chat",
             "stream.proxy",
-            "repeater",
+            "requests",
             "site",
             "history.flow",
             "notes.md"
@@ -7973,7 +7973,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
         vec![
             "stream.proxy",
             "chat",
-            "repeater",
+            "requests",
             "site",
             "history.flow",
             "notes.md"
@@ -7989,7 +7989,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
         vec![
             "stream.proxy",
             "chat",
-            "repeater",
+            "requests",
             "site",
             "history.flow",
             "notes.md"
@@ -8000,7 +8000,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
 #[test]
 fn sidebar_trailing_badges_and_winc_bottom_global_dock() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let repeater_dir = dir.path().join(".floatsuite/repeater");
+    let repeater_dir = dir.path().join(".floatsuite/requests");
     fs::create_dir_all(&repeater_dir).expect("create repeater dir");
     fs::write(
         repeater_dir.join("probe.http"),
@@ -8093,7 +8093,7 @@ export function onEvent(eventId) {
     };
     assert!(has_badge(&h, "角标 stream.proxy: 1"));
     assert!(has_badge(&h, "角标 history.flow: 12"));
-    assert!(has_badge(&h, "角标 repeater: 1"));
+    assert!(has_badge(&h, "角标 requests: 1"));
 
     // Bottom global dock matches Winc's single-row `> 大纲` (no redundant "全局" label row).
     assert!(
@@ -8147,7 +8147,7 @@ fn sidebar_trailing_badges_render_strictly_behind_open_context_menu() {
     use floatsuite_app::{ThemeMode, build_theme};
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let repeater_dir = dir.path().join(".floatsuite/repeater");
+    let repeater_dir = dir.path().join(".floatsuite/requests");
     fs::create_dir_all(&repeater_dir).expect("create repeater dir");
     fs::write(
         repeater_dir.join("login.http"),
@@ -8249,7 +8249,7 @@ export function render() {
         2,
         "expected history.flow badge in both 置顶 and .floatsuite/"
     );
-    let repeater_badges = badge_rects(&h, "角标 repeater: 2");
+    let repeater_badges = badge_rects(&h, "角标 requests: 2");
     assert_eq!(
         repeater_badges.len(),
         2,
@@ -8848,7 +8848,7 @@ fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
         Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
-    let repeater_dir = dir.path().join(".floatsuite/repeater");
+    let repeater_dir = dir.path().join(".floatsuite/requests");
     // Ensure `repeater` starts collapsed just like the reported screenshot.
     h.app.tree_expanded.remove(&repeater_dir);
     h.frame();
@@ -8862,7 +8862,7 @@ fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
     let main_rep_rect = h
         .all(Role::TreeItem)
         .into_iter()
-        .find(|el| el.name() == Some("repeater") && el.rect().y > fs_rect.y)
+        .find(|el| el.name() == Some("requests") && el.rect().y > fs_rect.y)
         .expect(".floatsuite/repeater row")
         .rect();
     h.secondary_click_at((
@@ -8881,7 +8881,7 @@ fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
     let rep_rect = h
         .all(Role::TreeItem)
         .into_iter()
-        .find(|el| el.name() == Some("repeater") && el.rect().y > fs_rect.y)
+        .find(|el| el.name() == Some("requests") && el.rect().y > fs_rect.y)
         .expect(".floatsuite/repeater row after expand")
         .rect();
     let input_rect = h.get(Role::TextInput, "侧栏名称输入").rect();
@@ -8935,7 +8935,7 @@ fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
     let rep_rect_after = h
         .all(Role::TreeItem)
         .into_iter()
-        .find(|el| el.name() == Some("repeater") && el.rect().y > fs_rect_after.y)
+        .find(|el| el.name() == Some("requests") && el.rect().y > fs_rect_after.y)
         .expect(".floatsuite/repeater row after")
         .rect();
     assert!(
@@ -9981,7 +9981,7 @@ fn repeater_integrated_fuzzer_marks_payloads_runs_concurrently_filters_and_opens
     h.frame();
 
     // 1) Switch Repeater tab into integrated Fuzzer mode via segmented button.
-    h.click(Role::RadioButton, "Fuzzer");
+    h.click(Role::RadioButton, "Fuzz");
     h.frame();
     assert_eq!(h.app.repeaters[&rep_id].mode, RepeaterMode::Fuzzer);
 
@@ -10036,7 +10036,7 @@ fn repeater_integrated_fuzzer_marks_payloads_runs_concurrently_filters_and_opens
     h.app.repeaters.get_mut(&rep_id).unwrap().fuzz.sync_inspector();
     let tabs_before = h.app.tabs.len();
     h.frame();
-    h.click(Role::Button, "发送到新 Repeater");
+    h.click(Role::Button, "发送到新请求");
     h.frame();
     assert_eq!(h.app.tabs.len(), tabs_before + 1);
     let new_rep_id = match h
@@ -10161,6 +10161,184 @@ fn ai_external_read_approval_modal_isolates_session_scope_and_tool_row_expands_r
         "approving external read MUST NOT silently approve global plugin writes"
     );
 }
+
+#[test]
+fn reopening_same_workspace_restores_tabs_layout_unsaved_files_scratch_buffers_and_fuzzer_state() {
+    use floatsuite_app::state::RepeaterMode;
+    use floatsuite_core::http_file::HttpFileDoc;
+    use floatsuite_core::http_wire::{RequestBody, TargetEndpoint};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws_a = tmp.path().join("ws-a");
+    let ws_b = tmp.path().join("ws-b");
+    std::fs::create_dir_all(ws_a.join("src")).expect("mkdir ws-a/src");
+    std::fs::create_dir_all(&ws_b).expect("mkdir ws-b");
+    let demo_rs = ws_a.join("src/demo.rs");
+    std::fs::write(&demo_rs, "fn main() {\n    println!(\"on disk\");\n}\n").expect("write demo.rs");
+
+    // --- Session 1: open ws-a, open multiple tabs, dirty file buffer, scratch buffer, Fuzzer, AI draft ---
+    {
+        let mut h = Harness::with(
+            Setup::new().size(1360, 860),
+            FloatSuiteApp::new_headless_for_test(Some(ws_a.clone())),
+        );
+        h.frame();
+
+        // 1) Open Proxy tab
+        h.app.open_proxy_tab();
+
+        // 2) Open `src/demo.rs` and leave unsaved edits + cursor + scroll
+        h.app.open_file_tab(demo_rs.clone());
+        let demo_fid = match h
+            .app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind)
+        {
+            Some(TabKind::File(fid)) => fid,
+            other => panic!("expected File tab, got {other:?}"),
+        };
+        {
+            let f = h.app.files.get_mut(&demo_fid).expect("demo file");
+            f.content = "fn main() {\n    println!(\"UNSAVED HOT-EXIT EDIT\");\n}\n".to_owned();
+            f.dirty = true;
+            f.bump_content_rev();
+            f.cursor = 20;
+            f.anchor = 12;
+            f.scroll_y = 64.0;
+        }
+        h.app.set_tab_dirty(demo_fid, true);
+
+        // 3) Open an untitled scratch text buffer, pin it, and custom-rename it
+        h.app
+            .open_scratch_editor_tab("草稿", "md", "# 临时笔记\n尚未保存到磁盘的内容".to_owned());
+        let scratch_tid = h.app.active_tab_id.expect("scratch tab");
+        if let Some(tab) = h.app.tabs.iter_mut().find(|t| t.id == scratch_tid) {
+            tab.pinned = true;
+            tab.title = "渗透思路草稿.md".to_owned();
+            tab.custom_title = true;
+        }
+
+        // 4) Open a Repeater tab, switch to Fuzzer mode, set payloads + grep + unsaved edit
+        h.app.create_and_open_repeater_doc(HttpFileDoc {
+            target: TargetEndpoint {
+                scheme: "https".to_owned(),
+                host: "api.target.test".to_owned(),
+                port: 443,
+            },
+            auto_content_length: true,
+            head_text: "GET /v1/items/§1§ HTTP/1.1\nHost: api.target.test".to_owned(),
+            body: RequestBody::Utf8(String::new()),
+        });
+        let rep_id = match h
+            .app
+            .active_tab_id
+            .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.kind)
+        {
+            Some(TabKind::Repeater(rid)) => rid,
+            other => panic!("expected Repeater tab, got {other:?}"),
+        };
+        {
+            let rep = h.app.repeaters.get_mut(&rep_id).expect("rep");
+            rep.mode = RepeaterMode::Fuzzer;
+            rep.raw_editor.push_str("\nX-Hot-Exit: 1");
+            rep.dirty = true;
+            rep.fuzz.payload_sets[0].list_text = "alpha\nbeta\ngamma".to_owned();
+            rep.fuzz.grep_pattern = "SECRET_FLAG".to_owned();
+            rep.fuzz.hide_404 = true;
+        }
+
+        // 5) Activate the scratch tab, open AI panel with unsent draft, adjust sidebar width
+        h.app.activate_tab(scratch_tid);
+        h.app.ai_panel_visible = true;
+        h.app.ai.input = "帮我继续分析这个未发送的草稿".to_owned();
+        h.app.sidebar_width = 292.0;
+        h.frame();
+
+        // Switch to ws-b -> triggers synchronous session save for ws-a!
+        h.app.open_workspace(ws_b.clone()).expect("switch to ws-b");
+        h.frame();
+    }
+
+    assert!(
+        ws_a.join(".floatsuite/session.json").is_file(),
+        "session.json must be persisted inside .floatsuite/"
+    );
+
+    // --- Session 2: fresh FloatSuiteApp reopens ws-a -> EVERYTHING restores cleanly! ---
+    let mut h2 = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(ws_a.clone())),
+    );
+    h2.frame();
+
+    // `session.json` must stay hidden from the `.floatsuite` sidebar tree.
+    let has_session_in_tree = h2
+        .app
+        .floatsuite_tree
+        .iter()
+        .flat_map(|n| &n.children)
+        .any(|c| c.name.eq_ignore_ascii_case("session.json"));
+    assert!(
+        !has_session_in_tree,
+        "internal .floatsuite/session.json must not clutter the sidebar tree"
+    );
+
+    // Layout & AI draft restored
+    assert!(h2.app.ai_panel_visible, "AI panel visibility must restore");
+    assert_eq!(h2.app.ai.input, "帮我继续分析这个未发送的草稿");
+    assert!((h2.app.sidebar_width - 292.0).abs() < 0.5);
+
+    // Exact 5 tabs restored: History, Proxy, demo.rs, scratch, Repeater(Fuzzer)
+    assert_eq!(h2.app.tabs.len(), 5, "all 5 tabs must restore in order");
+    assert!(matches!(h2.app.tabs[0].kind, TabKind::History));
+    assert!(matches!(h2.app.tabs[1].kind, TabKind::Proxy));
+    assert!(matches!(h2.app.tabs[2].kind, TabKind::File(_)));
+    assert!(matches!(h2.app.tabs[3].kind, TabKind::File(_)));
+    assert!(matches!(h2.app.tabs[4].kind, TabKind::Repeater(_)));
+
+    // Active tab is the pinned, custom-renamed scratch buffer with full text intact!
+    let active_tab = h2
+        .app
+        .active_tab_id
+        .and_then(|id| h2.app.tabs.iter().find(|t| t.id == id))
+        .expect("active tab");
+    assert_eq!(active_tab.title, "渗透思路草稿.md");
+    assert!(active_tab.pinned);
+    assert!(active_tab.custom_title);
+    let TabKind::File(scratch_fid2) = active_tab.kind else {
+        panic!("active tab must be restored scratch File tab");
+    };
+    let scratch_file = &h2.app.files[&scratch_fid2];
+    assert!(scratch_file.is_scratch);
+    assert_eq!(scratch_file.content, "# 临时笔记\n尚未保存到磁盘的内容");
+
+    // Unsaved edits to disk-backed `src/demo.rs` restored as dirty + cursor/scroll preserved!
+    let TabKind::File(demo_fid2) = h2.app.tabs[2].kind else {
+        panic!("expected demo.rs File tab");
+    };
+    let restored_demo = &h2.app.files[&demo_fid2];
+    assert!(restored_demo.dirty, "dirty flag must restore for Hot-Exit file");
+    assert!(h2.app.tabs[2].dirty);
+    assert!(restored_demo.content.contains("UNSAVED HOT-EXIT EDIT"));
+    assert!(restored_demo.saved_content.contains("on disk"));
+    assert_eq!(restored_demo.cursor, 20);
+    assert_eq!(restored_demo.anchor, 12);
+    assert!((restored_demo.scroll_y - 64.0).abs() < 0.5);
+
+    // Repeater + Fuzzer mode, unsaved template edit, payloads, grep, and hide_404 restored!
+    let TabKind::Repeater(rep_id2) = h2.app.tabs[4].kind else {
+        panic!("expected Repeater tab");
+    };
+    let restored_rep = &h2.app.repeaters[&rep_id2];
+    assert_eq!(restored_rep.mode, RepeaterMode::Fuzzer);
+    assert!(restored_rep.raw_editor.contains("X-Hot-Exit: 1"));
+    assert_eq!(restored_rep.fuzz.payload_sets[0].list_text, "alpha\nbeta\ngamma");
+    assert_eq!(restored_rep.fuzz.grep_pattern, "SECRET_FLAG");
+    assert!(restored_rep.fuzz.hide_404);
+}
+
 
 
 

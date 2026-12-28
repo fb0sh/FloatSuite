@@ -128,13 +128,13 @@ pub fn show_repeater_view(
         && rep.fuzz.total_requests > 0
     {
         format!(
-            "Fuzzer {}/{}",
+            "Fuzz {}/{}",
             rep.fuzz.completed_requests, rep.fuzz.total_requests
         )
     } else if !rep.fuzz.results.is_empty() {
-        format!("Fuzzer ({})", rep.fuzz.results.len())
+        format!("Fuzz ({})", rep.fuzz.results.len())
     } else {
-        "Fuzzer".to_owned()
+        "Fuzz".to_owned()
     };
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
@@ -214,9 +214,9 @@ pub fn show_repeater_view(
 
                 ui.segmented(&mut rep.mode)
                     .small()
-                    .aria_label("Repeater 工作模式")
+                    .aria_label("请求工作模式")
                     .children(|g| {
-                        g.item(RepeaterMode::Repeater, "Repeater");
+                        g.item(RepeaterMode::Repeater, "重放");
                         g.item(RepeaterMode::Fuzzer, fuzz_badge_label.as_str());
                     });
 

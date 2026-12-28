@@ -527,6 +527,7 @@ fn should_skip_internal_path(relative: &str) -> bool {
         let rest_lower = rest.to_ascii_lowercase();
         if rest_lower.starts_with("history.flow")
             || rest_lower.starts_with("history.db")
+            || rest_lower == "session.json"
             || rest_lower == "ca"
             || rest_lower.starts_with("ca/")
         {

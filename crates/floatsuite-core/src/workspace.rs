@@ -495,7 +495,8 @@ pub const DEFAULT_STREAM_PROXY_CONTENT: &str = "\
 # 抓取 HTTPS 流量前请先信任 Root CA 证书（可在底部状态栏「CA 证书」导出并安装）：
 #   Root CA: {{ROOT_CA_PATH}}
 ";
-const REPEATER_DIR: &str = "repeater";
+const REPEATER_DIR: &str = "requests";
+const LEGACY_REPEATER_DIR: &str = "repeater";
 const CHAT_DIR: &str = "chat";
 const PLUGINS_DIR: &str = "plugins";
 const SITE_DIR: &str = "site";
@@ -1753,7 +1754,12 @@ impl Workspace {
         }
 
         let meta_dir = root.join(WORKSPACE_META_DIR);
-        fs::create_dir_all(meta_dir.join(REPEATER_DIR))?;
+        let legacy_rep_dir = meta_dir.join(LEGACY_REPEATER_DIR);
+        let requests_dir = meta_dir.join(REPEATER_DIR);
+        if legacy_rep_dir.is_dir() && !requests_dir.exists() {
+            let _ = fs::rename(&legacy_rep_dir, &requests_dir);
+        }
+        fs::create_dir_all(&requests_dir)?;
         fs::create_dir_all(meta_dir.join(CHAT_DIR))?;
         fs::create_dir_all(meta_dir.join(PLUGINS_DIR))?;
         fs::create_dir_all(meta_dir.join(DATA_DIR))?;
@@ -3119,7 +3125,9 @@ fn scan_floatsuite_dir_recursive(
             continue;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_transient_meta_file(&name) {
+        if is_transient_meta_file(&name)
+            || (depth == 0 && name.eq_ignore_ascii_case(crate::session::SESSION_FILENAME))
+        {
             continue;
         }
 
@@ -3369,12 +3377,16 @@ impl SidebarPins {
         };
         let builtins = Self::default_paths_for(ws);
         let mut resolved = Vec::with_capacity(stored.len());
+        let legacy_rep_dir = ws.floatsuite_dir().join(LEGACY_REPEATER_DIR);
         for entry in stored {
-            let full = if entry.is_absolute() {
+            let mut full = if entry.is_absolute() {
                 entry.clone()
             } else {
                 ws.root.join(entry)
             };
+            if full == legacy_rep_dir && !full.exists() {
+                full = ws.repeater_dir();
+            }
             let valid = full.exists()
                 || is_path_symlink(&full)
                 || builtins.iter().any(|b| b == &full);
@@ -3716,11 +3728,11 @@ mod tests {
         assert_ne!(p1, p2);
         assert_eq!(
             p1.parent(),
-            Some(dir.path().join(".floatsuite/repeater").as_path())
+            Some(dir.path().join(".floatsuite/requests").as_path())
         );
         assert_eq!(
             p2.parent(),
-            Some(dir.path().join(".floatsuite/repeater").as_path())
+            Some(dir.path().join(".floatsuite/requests").as_path())
         );
         assert!(p1.file_name().unwrap().to_string_lossy().ends_with("POST-v1-login.http"));
         assert!(p2.file_name().unwrap().to_string_lossy().ends_with("POST-v1-login.http"));
@@ -3748,7 +3760,7 @@ mod tests {
             .collect();
         assert_eq!(
             meta_names,
-            vec!["chat", "data", "plugins", "repeater", "site", "stream.proxy"]
+            vec!["chat", "data", "plugins", "requests", "site", "stream.proxy"]
         );
         assert_eq!(fs_tree[0].children[3].children.len(), 2);
 

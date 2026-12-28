@@ -15,8 +15,8 @@ use floatsuite_core::chat_store::{
     title_from_chat_path, unique_chat_path, write_chat_file,
 };
 use floatsuite_core::fuzzer::{
-    AttackMode, DEFAULT_FUZZ_MAX_CAPTURE_BYTES, FuzzControl, FuzzResultItem, FuzzRunConfig,
-    FuzzTemplate, PayloadSetConfig,
+    AttackMode, BuiltInPreset, DEFAULT_FUZZ_MAX_CAPTURE_BYTES, FuzzControl, FuzzResultItem,
+    FuzzRunConfig, FuzzTemplate, PayloadSetConfig, PayloadSourceKind, PayloadTransform,
 };
 use floatsuite_core::http_file::{HttpFileDoc, parse_http_file, serialize_http_file};
 use floatsuite_core::http_wire::{
@@ -32,6 +32,11 @@ use floatsuite_core::repeater::SendOptions;
 use floatsuite_core::search::{
     CompiledMatcher, FileSearchResult, SearchQuery, extract_first_snippet, parse_goto_target,
     resolve_goto_line,
+};
+use floatsuite_core::session::{
+    MAX_HOT_EXIT_BUFFER_BYTES, PersistedFuzzPayloadSet, PersistedHistoryState, PersistedProxyState,
+    PersistedRepeaterFuzz, PersistedTab, PersistedTabKind, WorkspaceSession, decode_session_path,
+    encode_session_path, load_workspace_session, save_workspace_session,
 };
 use floatsuite_core::sqlite_viewer::{
     DEFAULT_SQLITE_PAGE_LIMIT, SqlitePageQuery, SqlitePageResult, SqliteSchemaSummary,
@@ -3154,6 +3159,8 @@ pub struct FloatSuiteApp {
     pub pending_save_scratch_tab_id: Option<u64>,
     pub pending_save_scratch_dialog: Option<(u64, String)>,
     pub pending_fuzz_wordlist_target: Option<(u64, usize)>,
+    last_session_fingerprint: u64,
+    session_dirty_since: Option<Instant>,
     scratch_seq: u64,
     pub ca_cert_display: String,
     pub backend: BackendBridge,
@@ -3425,6 +3432,8 @@ impl FloatSuiteApp {
             pending_save_scratch_tab_id: None,
             pending_save_scratch_dialog: None,
             pending_fuzz_wordlist_target: None,
+            last_session_fingerprint: 0,
+            session_dirty_since: None,
             scratch_seq: 0,
             ca_cert_display,
             backend,
@@ -3609,9 +3618,10 @@ impl FloatSuiteApp {
         let tree = ws
             .scan_tree()
             .map_err(|err| format!("扫描文件树失败: {err}"))?;
-        // Flush any in-flight active/background AI agent turns in the previous workspace before
-        // tearing down its store so tool calls and partial replies are persisted to `.chat`.
+        // Flush any in-flight active/background AI agent turns AND persist the previous
+        // workspace's open tabs, layout, and Hot-Exit unsaved buffers before switching.
         self.flush_all_running_ai_sessions_sync();
+        self.save_workspace_session_sync();
         let next_workspace_gen = self.workspace_gen.saturating_add(1);
         let _ = self
             .backend
@@ -3623,7 +3633,10 @@ impl FloatSuiteApp {
         expanded.insert(ws.floatsuite_dir());
         expanded.insert(ws.repeater_dir());
         for node in &tree {
-            if node.is_dir && node.name.eq_ignore_ascii_case("repeater") {
+            if node.is_dir
+                && (node.name.eq_ignore_ascii_case("requests")
+                    || node.name.eq_ignore_ascii_case("repeater"))
+            {
                 expanded.insert(node.path.clone());
             }
         }
@@ -3737,8 +3750,16 @@ impl FloatSuiteApp {
         self.pending_delete_paths.clear();
         self.refresh_config_meta();
 
-        self.open_history_tab();
-        self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
+        let ws_root_for_session = self
+            .workspace
+            .as_ref()
+            .map(|w| w.root.clone())
+            .expect("workspace set above");
+        let restored_session = self.restore_workspace_session(&ws_root_for_session);
+        if !restored_session {
+            self.open_history_tab();
+        }
+        self.refresh_history_query();
         self.backend.refresh_history_count();
         if let Some(site_dir) = self.workspace.as_ref().map(|ws| ws.site_dir()) {
             self.backend.backfill_site_from_history_if_empty(site_dir);
@@ -3748,12 +3769,996 @@ impl FloatSuiteApp {
             self.refresh_ai_models();
             self.lookup_ai_model_info();
         }
+        self.last_session_fingerprint = self.compute_workspace_session_fingerprint();
+        self.session_dirty_since = None;
         self.status_message = Some(if is_trusted {
             "工作区已打开".to_owned()
         } else {
             "工作区已打开（受限模式 · 插件未启用）".to_owned()
         });
         Ok(())
+    }
+
+    /// Computes a fast, allocation-free fingerprint of all persisted workspace session fields
+    /// (tabs, active tab, layout, cursor/scroll, unsaved buffer revisions, and AI draft).
+    fn compute_workspace_session_fingerprint(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let Some(ws) = self.workspace.as_ref() else {
+            return 0;
+        };
+        let mut h = DefaultHasher::new();
+        ws.root.hash(&mut h);
+        self.sidebar_visible.hash(&mut h);
+        self.sidebar_width.to_bits().hash(&mut h);
+        (self.sidebar_mode as u8).hash(&mut h);
+        self.ai_panel_visible.hash(&mut h);
+        self.ai_panel_width.to_bits().hash(&mut h);
+        self.bottom_terminal_open.hash(&mut h);
+        self.bottom_terminal_height.to_bits().hash(&mut h);
+        self.tree_expanded.len().hash(&mut h);
+        for p in &self.tree_expanded {
+            p.hash(&mut h);
+        }
+        self.ai.input.len().hash(&mut h);
+        fast_content_sample_hash(self.ai.input.as_bytes()).hash(&mut h);
+        self.active_tab_id.hash(&mut h);
+        self.history.filter.search.hash(&mut h);
+        self.history.filter.search_payload.hash(&mut h);
+        self.history.method_filter.hash(&mut h);
+        self.history.status_filter.hash(&mut h);
+        self.history.filter.hide_static.hash(&mut h);
+        self.history.split_size.to_bits().hash(&mut h);
+        (self.history.req_view as u8).hash(&mut h);
+        (self.history.resp_view as u8).hash(&mut h);
+        self.proxy.queue_split_size.to_bits().hash(&mut h);
+        (self.proxy.response_view as u8).hash(&mut h);
+        self.plugins.selected_id.hash(&mut h);
+        self.tabs.len().hash(&mut h);
+        for tab in &self.tabs {
+            tab.id.hash(&mut h);
+            tab.title.hash(&mut h);
+            tab.pinned.hash(&mut h);
+            tab.custom_title.hash(&mut h);
+            tab.dirty.hash(&mut h);
+            match tab.kind {
+                TabKind::History => 1u8.hash(&mut h),
+                TabKind::Proxy => 2u8.hash(&mut h),
+                TabKind::Plugins => 3u8.hash(&mut h),
+                TabKind::Settings => {
+                    4u8.hash(&mut h);
+                    (self.settings_section as u8).hash(&mut h);
+                }
+                TabKind::File(fid) => {
+                    5u8.hash(&mut h);
+                    if let Some(f) = self.files.get(&fid) {
+                        f.path.hash(&mut h);
+                        f.is_scratch.hash(&mut h);
+                        f.dirty.hash(&mut h);
+                        f.content_rev.hash(&mut h);
+                        f.content.len().hash(&mut h);
+                        fast_content_sample_hash(f.content.as_bytes()).hash(&mut h);
+                        f.cursor.hash(&mut h);
+                        f.anchor.hash(&mut h);
+                        f.scroll_x.to_bits().hash(&mut h);
+                        f.scroll_y.to_bits().hash(&mut h);
+                        (f.toml_mode as u8).hash(&mut h);
+                        (f.md_mode as u8).hash(&mut h);
+                        f.md_editing_block.hash(&mut h);
+                        f.md_editing_draft.len().hash(&mut h);
+                    }
+                }
+                TabKind::Repeater(rid) => {
+                    6u8.hash(&mut h);
+                    if let Some(rep) = self.repeaters.get(&rid) {
+                        rep.path.hash(&mut h);
+                        (rep.mode as u8).hash(&mut h);
+                        rep.scheme.hash(&mut h);
+                        rep.host.hash(&mut h);
+                        rep.port.hash(&mut h);
+                        rep.auto_content_length.hash(&mut h);
+                        rep.dirty.hash(&mut h);
+                        rep.raw_editor.len().hash(&mut h);
+                        fast_content_sample_hash(rep.raw_editor.as_bytes()).hash(&mut h);
+                        rep.split_ratio.to_bits().hash(&mut h);
+                        (rep.view_mode as u8).hash(&mut h);
+                        rep.req_canvas.cursor.hash(&mut h);
+                        rep.req_canvas.anchor.hash(&mut h);
+                        rep.req_canvas.scroll_y.to_bits().hash(&mut h);
+                        (rep.fuzz.attack_mode as u8).hash(&mut h);
+                        rep.fuzz.concurrency_text.hash(&mut h);
+                        rep.fuzz.delay_ms_text.hash(&mut h);
+                        rep.fuzz.timeout_secs_text.hash(&mut h);
+                        rep.fuzz.grep_pattern.hash(&mut h);
+                        rep.fuzz.grep_regex.hash(&mut h);
+                        rep.fuzz.hide_404.hash(&mut h);
+                        rep.fuzz.active_set_index.hash(&mut h);
+                        for set in &rep.fuzz.payload_sets {
+                            (set.kind as u8).hash(&mut h);
+                            set.list_text.len().hash(&mut h);
+                            fast_content_sample_hash(set.list_text.as_bytes()).hash(&mut h);
+                            set.num_start.hash(&mut h);
+                            set.num_end.hash(&mut h);
+                            set.num_step.hash(&mut h);
+                            set.num_pad.hash(&mut h);
+                            set.num_hex.hash(&mut h);
+                            (set.builtin as u8).hash(&mut h);
+                            set.file_path.hash(&mut h);
+                            set.transform.url_encode.hash(&mut h);
+                            set.transform.base64_encode.hash(&mut h);
+                            set.transform.prefix.hash(&mut h);
+                            set.transform.suffix.hash(&mut h);
+                            set.transform.skip_empty.hash(&mut h);
+                        }
+                    }
+                }
+                TabKind::Plugin(pid) => {
+                    7u8.hash(&mut h);
+                    if let Some(p) = self.plugin_tabs.get(&pid) {
+                        p.bundle_dir.hash(&mut h);
+                    }
+                }
+                TabKind::Database(did) => {
+                    8u8.hash(&mut h);
+                    if let Some(db) = self.databases.get(&did) {
+                        db.path.hash(&mut h);
+                        (db.mode as u8).hash(&mut h);
+                        db.selected_table.hash(&mut h);
+                        db.search_input.hash(&mut h);
+                    }
+                }
+                TabKind::SiteNode(sid) => {
+                    9u8.hash(&mut h);
+                    if let Some(st) = self.site_tabs.get(&sid) {
+                        st.path.hash(&mut h);
+                        (st.section as u8).hash(&mut h);
+                        st.group_by_apex.hash(&mut h);
+                        st.filter_query.hash(&mut h);
+                    }
+                }
+                TabKind::AiChat(cid) => {
+                    10u8.hash(&mut h);
+                    self.ai_chat_tabs.get(&cid).hash(&mut h);
+                }
+                TabKind::Terminal(tid) => {
+                    11u8.hash(&mut h);
+                    if let Some(term) = self.terminals.get(&tid) {
+                        term.cwd.hash(&mut h);
+                    }
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// Snapshots the active workspace's tabs, Hot-Exit buffers, layout, and panel state.
+    pub fn capture_workspace_session(&self) -> Option<WorkspaceSession> {
+        let ws = self.workspace.as_ref()?;
+        let root = &ws.root;
+
+        let sidebar_mode = match self.sidebar_mode {
+            SidebarMode::Files => "files",
+            SidebarMode::Search => "search",
+            SidebarMode::Modules => "modules",
+        }
+        .to_owned();
+
+        let tree_expanded: Vec<String> = self
+            .tree_expanded
+            .iter()
+            .filter(|p| p.starts_with(root))
+            .map(|p| encode_session_path(root, p))
+            .collect();
+
+        let active_tab_index = self
+            .active_tab_id
+            .and_then(|aid| self.tabs.iter().position(|t| t.id == aid));
+
+        let mut persisted_tabs = Vec::with_capacity(self.tabs.len());
+        for tab in &self.tabs {
+            let kind = match tab.kind {
+                TabKind::History => Some(PersistedTabKind::History),
+                TabKind::Proxy => Some(PersistedTabKind::Proxy),
+                TabKind::Plugins => Some(PersistedTabKind::Plugins),
+                TabKind::Settings => Some(PersistedTabKind::Settings {
+                    section: match self.settings_section {
+                        SettingsSection::Ai => "ai",
+                        SettingsSection::Proxy => "proxy",
+                        SettingsSection::Workbench => "workbench",
+                        SettingsSection::Plugins => "plugins",
+                    }
+                    .to_owned(),
+                }),
+                TabKind::File(fid) => self.files.get(&fid).map(|f| {
+                    let effective_content = if let Some((s, e)) = f.md_editing_block {
+                        replace_source_lines_for_save(&f.content, s, e, &f.md_editing_draft)
+                    } else {
+                        f.content.clone()
+                    };
+                    let unsaved_content = if f.is_scratch || f.dirty || effective_content != f.saved_content {
+                        (effective_content.len() <= MAX_HOT_EXIT_BUFFER_BYTES)
+                            .then_some(effective_content)
+                    } else {
+                        None
+                    };
+                    PersistedTabKind::File {
+                        path: if f.is_scratch {
+                            f.path.to_string_lossy().into_owned()
+                        } else {
+                            encode_session_path(root, &f.path)
+                        },
+                        is_scratch: f.is_scratch,
+                        unsaved_content,
+                        cursor: f.cursor,
+                        anchor: f.anchor,
+                        scroll_x: f.scroll_x,
+                        scroll_y: f.scroll_y,
+                        toml_mode: Some(match f.toml_mode {
+                            TomlEditMode::Visual => "visual".to_owned(),
+                            TomlEditMode::Source => "source".to_owned(),
+                        }),
+                        md_mode: Some(match f.md_mode {
+                            MarkdownViewMode::Preview => "preview".to_owned(),
+                            MarkdownViewMode::Source => "source".to_owned(),
+                            MarkdownViewMode::Split => "split".to_owned(),
+                        }),
+                    }
+                }),
+                TabKind::Repeater(rid) => self.repeaters.get(&rid).map(|rep| {
+                    let unsaved_raw_editor = if (rep.dirty || rep.path.is_none())
+                        && rep.is_inline_editable()
+                        && rep.raw_editor.len() <= MAX_HOT_EXIT_BUFFER_BYTES
+                    {
+                        Some(rep.raw_editor.clone())
+                    } else {
+                        None
+                    };
+                    let fuzz_has_state = rep.mode == RepeaterMode::Fuzzer
+                        || !rep.fuzz.grep_pattern.is_empty()
+                        || rep.fuzz.payload_sets.iter().any(|s| {
+                            !s.list_text.is_empty()
+                                || s.kind != PayloadSourceKind::List
+                                || !s.file_path.is_empty()
+                        });
+                    let fuzz = fuzz_has_state.then(|| PersistedRepeaterFuzz {
+                        attack_mode: match rep.fuzz.attack_mode {
+                            AttackMode::Sniper => "sniper",
+                            AttackMode::BatteringRam => "battering_ram",
+                            AttackMode::Pitchfork => "pitchfork",
+                            AttackMode::ClusterBomb => "cluster_bomb",
+                        }
+                        .to_owned(),
+                        payload_sets: rep
+                            .fuzz
+                            .payload_sets
+                            .iter()
+                            .map(|s| PersistedFuzzPayloadSet {
+                                kind: match s.kind {
+                                    PayloadSourceKind::List => "list",
+                                    PayloadSourceKind::Numbers => "numbers",
+                                    PayloadSourceKind::BuiltIn => "builtin",
+                                    PayloadSourceKind::WordlistFile => "wordlist_file",
+                                }
+                                .to_owned(),
+                                list_text: if s.list_text.len() <= MAX_HOT_EXIT_BUFFER_BYTES {
+                                    s.list_text.clone()
+                                } else {
+                                    String::new()
+                                },
+                                num_start: s.num_start.clone(),
+                                num_end: s.num_end.clone(),
+                                num_step: s.num_step.clone(),
+                                num_pad: s.num_pad.clone(),
+                                num_hex: s.num_hex,
+                                builtin: match s.builtin {
+                                    BuiltInPreset::CommonApiPaths => "common_api_paths",
+                                    BuiltInPreset::HttpMethods => "http_methods",
+                                    BuiltInPreset::CommonParams => "common_params",
+                                    BuiltInPreset::BoundaryValues => "boundary_values",
+                                    BuiltInPreset::CommonUserAgents => "common_user_agents",
+                                }
+                                .to_owned(),
+                                file_path: s.file_path.clone(),
+                                url_encode: s.transform.url_encode,
+                                base64_encode: s.transform.base64_encode,
+                                prefix: s.transform.prefix.clone(),
+                                suffix: s.transform.suffix.clone(),
+                                skip_empty: s.transform.skip_empty,
+                            })
+                            .collect(),
+                        active_set_index: rep.fuzz.active_set_index,
+                        concurrency_text: rep.fuzz.concurrency_text.clone(),
+                        delay_ms_text: rep.fuzz.delay_ms_text.clone(),
+                        timeout_secs_text: rep.fuzz.timeout_secs_text.clone(),
+                        grep_pattern: rep.fuzz.grep_pattern.clone(),
+                        grep_regex: rep.fuzz.grep_regex,
+                        hide_404: rep.fuzz.hide_404,
+                    });
+                    PersistedTabKind::Repeater {
+                        path: rep.path.as_deref().map(|p| encode_session_path(root, p)),
+                        mode: match rep.mode {
+                            RepeaterMode::Repeater => "repeater".to_owned(),
+                            RepeaterMode::Fuzzer => "fuzzer".to_owned(),
+                        },
+                        scheme: rep.scheme.clone(),
+                        host: rep.host.clone(),
+                        port: rep.port.clone(),
+                        auto_content_length: rep.auto_content_length,
+                        unsaved_raw_editor,
+                        split_ratio: Some(rep.split_ratio),
+                        view_mode: Some(payload_mode_to_str(rep.view_mode).to_owned()),
+                        cursor: rep.req_canvas.cursor,
+                        anchor: rep.req_canvas.anchor,
+                        scroll_y: rep.req_canvas.scroll_y,
+                        fuzz: fuzz.map(Box::new),
+                    }
+                }),
+                TabKind::Plugin(pid) => self.plugin_tabs.get(&pid).map(|p| {
+                    PersistedTabKind::Plugin {
+                        bundle_dir: encode_session_path(root, &p.bundle_dir),
+                    }
+                }),
+                TabKind::Database(did) => self.databases.get(&did).map(|db| {
+                    PersistedTabKind::Database {
+                        path: encode_session_path(root, &db.path),
+                        mode: match db.mode {
+                            SqliteViewMode::Data => "data".to_owned(),
+                            SqliteViewMode::Schema => "schema".to_owned(),
+                        },
+                        selected_table: db.selected_table.clone(),
+                        search_input: db.search_input.clone(),
+                    }
+                }),
+                TabKind::SiteNode(sid) => self.site_tabs.get(&sid).map(|st| {
+                    PersistedTabKind::SiteNode {
+                        path: encode_session_path(root, &st.path),
+                        section: match st.section {
+                            SiteViewSection::Children => "children",
+                            SiteViewSection::Endpoint => "endpoint",
+                            SiteViewSection::History => "history",
+                            SiteViewSection::Notes => "notes",
+                            SiteViewSection::Issues => "issues",
+                            SiteViewSection::Files => "files",
+                        }
+                        .to_owned(),
+                        group_by_apex: st.group_by_apex,
+                        filter_query: st.filter_query.clone(),
+                    }
+                }),
+                TabKind::AiChat(cid) => {
+                    let path = self
+                        .ai_chat_tabs
+                        .get(&cid)
+                        .and_then(|opt| opt.as_deref())
+                        .or_else(|| {
+                            self.ai_chat_tab_gens
+                                .get(&cid)
+                                .is_some_and(|&g| g == self.ai.session_gen)
+                                .then_some(self.ai.active_chat_path.as_deref())
+                                .flatten()
+                        })
+                        .map(|p| encode_session_path(root, p));
+                    Some(PersistedTabKind::AiChat { path })
+                }
+                TabKind::Terminal(tid) => self.terminals.get(&tid).map(|term| {
+                    PersistedTabKind::Terminal {
+                        cwd: Some(encode_session_path(root, &term.cwd)),
+                    }
+                }),
+            };
+            if let Some(kind) = kind {
+                persisted_tabs.push(PersistedTab {
+                    title: tab.title.clone(),
+                    custom_title: tab.custom_title,
+                    pinned: tab.pinned,
+                    kind,
+                });
+            }
+        }
+
+        Some(WorkspaceSession {
+            version: floatsuite_core::session::SESSION_SCHEMA_VERSION,
+            sidebar_visible: self.sidebar_visible,
+            sidebar_width: self.sidebar_width,
+            sidebar_mode,
+            ai_panel_visible: self.ai_panel_visible,
+            ai_panel_width: self.ai_panel_width,
+            bottom_terminal_open: self.bottom_terminal_open,
+            bottom_terminal_height: self.bottom_terminal_height,
+            tree_expanded,
+            ai_input_draft: if self.ai.input.len() <= MAX_HOT_EXIT_BUFFER_BYTES {
+                self.ai.input.clone()
+            } else {
+                String::new()
+            },
+            active_tab_index,
+            tabs: persisted_tabs,
+            history: PersistedHistoryState {
+                search: self.history.filter.search.clone(),
+                search_payload: self.history.filter.search_payload,
+                method_filter: self.history.method_filter.clone(),
+                status_filter: self.history.status_filter.clone(),
+                hide_static: self.history.filter.hide_static,
+                split_size: Some(self.history.split_size),
+                req_view_mode: Some(payload_mode_to_str(self.history.req_view).to_owned()),
+                resp_view_mode: Some(payload_mode_to_str(self.history.resp_view).to_owned()),
+            },
+            proxy: PersistedProxyState {
+                split_size: Some(self.proxy.queue_split_size),
+                view_mode: Some(payload_mode_to_str(self.proxy.response_view).to_owned()),
+            },
+            plugins_selected_id: self.plugins.selected_id.clone(),
+        })
+    }
+
+    /// Persists the current workspace session synchronously (used on workspace switch, window
+    /// close, and app drop so Hot-Exit text buffers are never lost).
+    pub fn save_workspace_session_sync(&mut self) {
+        let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else {
+            return;
+        };
+        if let Some(session) = self.capture_workspace_session() {
+            let _ = save_workspace_session(&root, &session);
+            self.last_session_fingerprint = self.compute_workspace_session_fingerprint();
+            self.session_dirty_since = None;
+        }
+    }
+
+    /// Debounced background session auto-save invoked from `App::ui` with zero UI-thread disk IO.
+    fn tick_workspace_session_autosave(&mut self, ui: &mut Ui<'_>) {
+        let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else {
+            return;
+        };
+        let fp = self.compute_workspace_session_fingerprint();
+        if fp != self.last_session_fingerprint {
+            self.last_session_fingerprint = fp;
+            self.session_dirty_since = Some(Instant::now());
+        }
+        if let Some(since) = self.session_dirty_since {
+            const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(800);
+            let elapsed = since.elapsed();
+            if elapsed >= AUTOSAVE_DEBOUNCE {
+                self.session_dirty_since = None;
+                if let Some(session) = self.capture_workspace_session() {
+                    self.backend.save_workspace_session_async(root, session);
+                }
+            } else {
+                ui.request_repaint_after(AUTOSAVE_DEBOUNCE - elapsed);
+            }
+        }
+    }
+
+    /// Restores saved workspace tabs, Hot-Exit unsaved buffers, layout, and panel state from
+    /// `<workspace_root>/.floatsuite/session.json`. Returns `true` when a valid session was loaded.
+    fn restore_workspace_session(&mut self, ws_root: &Path) -> bool {
+        let Ok(Some(session)) = load_workspace_session(ws_root) else {
+            return false;
+        };
+
+        self.sidebar_visible = session.sidebar_visible;
+        if session.sidebar_width.is_finite() && session.sidebar_width >= 140.0 {
+            self.sidebar_width = session.sidebar_width.clamp(160.0, 520.0);
+        }
+        self.sidebar_mode = match session.sidebar_mode.as_str() {
+            "search" => SidebarMode::Search,
+            "modules" => SidebarMode::Modules,
+            _ => SidebarMode::Files,
+        };
+        self.ai_panel_visible = session.ai_panel_visible;
+        if session.ai_panel_width.is_finite() && session.ai_panel_width >= 260.0 {
+            self.ai_panel_width = session.ai_panel_width.clamp(280.0, 720.0);
+        }
+        if session.bottom_terminal_height.is_finite() && session.bottom_terminal_height >= 120.0 {
+            self.bottom_terminal_height = session.bottom_terminal_height.clamp(140.0, 640.0);
+        }
+        if !session.tree_expanded.is_empty() {
+            let mut restored_expanded = BTreeSet::new();
+            for rel in &session.tree_expanded {
+                let p = decode_session_path(ws_root, rel);
+                if p.is_dir() {
+                    restored_expanded.insert(p);
+                }
+            }
+            if !restored_expanded.is_empty() {
+                self.tree_expanded = restored_expanded;
+            }
+        }
+
+        // Restore History / Proxy / Plugins panel preferences
+        self.history.filter.search = session.history.search;
+        self.history.filter.search_payload = session.history.search_payload;
+        if !session.history.method_filter.is_empty() {
+            self.history.method_filter = session.history.method_filter;
+        }
+        if !session.history.status_filter.is_empty() {
+            self.history.status_filter = session.history.status_filter;
+        }
+        self.history.filter.hide_static = session.history.hide_static;
+        if let Some(sz) = session.history.split_size
+            && sz.is_finite()
+            && sz >= 120.0
+        {
+            self.history.split_size = sz.clamp(150.0, 520.0);
+        }
+        if let Some(m) = session.history.req_view_mode.as_deref() {
+            self.history.req_view = payload_mode_from_str(m);
+        }
+        if let Some(m) = session.history.resp_view_mode.as_deref() {
+            self.history.resp_view = payload_mode_from_str(m);
+        }
+        if let Some(sz) = session.proxy.split_size
+            && sz.is_finite()
+            && sz >= 120.0
+        {
+            self.proxy.queue_split_size = sz.clamp(140.0, 560.0);
+        }
+        if let Some(m) = session.proxy.view_mode.as_deref() {
+            self.proxy.response_view = payload_mode_from_str(m);
+        }
+        self.plugins.selected_id = session.plugins_selected_id;
+
+        // Restore each persisted tab in order, tracking original index -> restored tab_id
+        let mut restored_tab_ids: Vec<Option<u64>> = Vec::with_capacity(session.tabs.len());
+        for pt in session.tabs {
+            let before_len = self.tabs.len();
+            let restored_id: Option<u64> = match pt.kind {
+                PersistedTabKind::History => {
+                    self.open_history_tab();
+                    self.active_tab_id
+                }
+                PersistedTabKind::Proxy => {
+                    self.open_proxy_tab();
+                    self.active_tab_id
+                }
+                PersistedTabKind::Plugins => {
+                    self.open_plugins_tab();
+                    self.active_tab_id
+                }
+                PersistedTabKind::Settings { section } => {
+                    let sec = match section.as_str() {
+                        "proxy" => SettingsSection::Proxy,
+                        "workbench" => SettingsSection::Workbench,
+                        "plugins" => SettingsSection::Plugins,
+                        _ => SettingsSection::Ai,
+                    };
+                    self.open_settings_tab(sec);
+                    self.active_tab_id
+                }
+                PersistedTabKind::File {
+                    path,
+                    is_scratch,
+                    unsaved_content,
+                    cursor,
+                    anchor,
+                    scroll_x,
+                    scroll_y,
+                    toml_mode,
+                    md_mode,
+                } => {
+                    if is_scratch {
+                        self.scratch_seq = self.scratch_seq.saturating_add(1);
+                        let id = self.alloc_tab_id();
+                        let vpath = if path.trim().is_empty() {
+                            PathBuf::from(format!("scratch-{id}.txt"))
+                        } else {
+                            PathBuf::from(&path)
+                        };
+                        let content = unsaved_content.unwrap_or_default();
+                        let mut st = FileTabState::new(vpath, content, None, false);
+                        st.is_scratch = true;
+                        if let Some(m) = md_mode.as_deref() {
+                            st.md_mode = match m {
+                                "preview" => MarkdownViewMode::Preview,
+                                "split" => MarkdownViewMode::Split,
+                                _ => MarkdownViewMode::Source,
+                            };
+                        } else {
+                            st.md_mode = MarkdownViewMode::Source;
+                        }
+                        if let Some(m) = toml_mode.as_deref() {
+                            st.toml_mode = match m {
+                                "visual" => TomlEditMode::Visual,
+                                _ => TomlEditMode::Source,
+                            };
+                        }
+                        st.cursor = cursor;
+                        st.anchor = anchor;
+                        st.clamp_offsets();
+                        st.scroll_x = if scroll_x.is_finite() { scroll_x.max(0.0) } else { 0.0 };
+                        st.scroll_y = if scroll_y.is_finite() { scroll_y.max(0.0) } else { 0.0 };
+                        let title = if pt.title.trim().is_empty() {
+                            format!("草稿 {}.txt", self.scratch_seq)
+                        } else {
+                            pt.title.clone()
+                        };
+                        self.files.insert(id, st);
+                        self.tabs
+                            .push(TabEntry::new(id, TabKind::File(id), title, false));
+                        self.active_tab_id = Some(id);
+                        Some(id)
+                    } else {
+                        let full = decode_session_path(ws_root, &path);
+                        let exists = full.is_file();
+                        if !exists && unsaved_content.is_none() {
+                            None
+                        } else {
+                            if exists {
+                                self.open_file_tab(full);
+                            } else {
+                                let id = self.alloc_tab_id();
+                                let title = file_label(&full);
+                                let mut st = FileTabState::new(full, String::new(), None, false);
+                                st.saved_content.clear();
+                                self.files.insert(id, st);
+                                self.tabs
+                                    .push(TabEntry::new(id, TabKind::File(id), title, true));
+                                self.active_tab_id = Some(id);
+                            }
+                            if let Some(tid) = self.active_tab_id
+                                && let Some(TabKind::File(fid)) = self
+                                    .tabs
+                                    .iter()
+                                    .find(|t| t.id == tid)
+                                    .map(|t| t.kind)
+                            {
+                                let mut mark_dirty = false;
+                                if let Some(f) = self.files.get_mut(&fid) {
+                                    if let Some(buf) = unsaved_content
+                                        && buf != f.saved_content
+                                    {
+                                        f.content = buf;
+                                        f.dirty = true;
+                                        f.bump_content_rev();
+                                        mark_dirty = true;
+                                    }
+                                    f.cursor = cursor;
+                                    f.anchor = anchor;
+                                    f.clamp_offsets();
+                                    f.scroll_x =
+                                        if scroll_x.is_finite() { scroll_x.max(0.0) } else { 0.0 };
+                                    f.scroll_y =
+                                        if scroll_y.is_finite() { scroll_y.max(0.0) } else { 0.0 };
+                                    if let Some(m) = toml_mode.as_deref() {
+                                        f.toml_mode = match m {
+                                            "source" => TomlEditMode::Source,
+                                            _ => TomlEditMode::Visual,
+                                        };
+                                    }
+                                    if let Some(m) = md_mode.as_deref() {
+                                        f.md_mode = match m {
+                                            "source" => MarkdownViewMode::Source,
+                                            "split" => MarkdownViewMode::Split,
+                                            _ => MarkdownViewMode::Preview,
+                                        };
+                                    }
+                                }
+                                if mark_dirty {
+                                    self.set_tab_dirty(tid, true);
+                                }
+                            }
+                            self.active_tab_id
+                        }
+                    }
+                }
+                PersistedTabKind::Repeater {
+                    path,
+                    mode,
+                    scheme,
+                    host,
+                    port,
+                    auto_content_length,
+                    unsaved_raw_editor,
+                    split_ratio,
+                    view_mode,
+                    cursor,
+                    anchor,
+                    scroll_y,
+                    fuzz,
+                } => {
+                    let mut opened_rep_id: Option<u64> = None;
+                    if let Some(p_str) = path.as_deref() {
+                        let full = decode_session_path(ws_root, p_str);
+                        if full.is_file() {
+                            self.open_repeater_file(full);
+                            if let Some(TabKind::Repeater(rid)) = self
+                                .active_tab_id
+                                .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+                                .map(|t| t.kind)
+                            {
+                                opened_rep_id = Some(rid);
+                            }
+                        }
+                    }
+                    if opened_rep_id.is_none()
+                        && let Some(raw) = unsaved_raw_editor.as_deref()
+                    {
+                        let target = TargetEndpoint {
+                            scheme: if scheme.eq_ignore_ascii_case("http") {
+                                "http".to_owned()
+                            } else {
+                                "https".to_owned()
+                            },
+                            host: host.clone(),
+                            port: port.parse::<u16>().unwrap_or(443),
+                        };
+                        let (head_text, body_text) = match split_head_and_body(raw.as_bytes()) {
+                            Some((h, b)) => (
+                                String::from_utf8_lossy(h).into_owned(),
+                                String::from_utf8_lossy(b).into_owned(),
+                            ),
+                            None => (raw.to_owned(), String::new()),
+                        };
+                        let doc = HttpFileDoc {
+                            target,
+                            auto_content_length,
+                            head_text,
+                            body: RequestBody::Utf8(body_text),
+                        };
+                        let id = self.alloc_tab_id();
+                        let rep_st = RepeaterTabState::from_doc(None, doc);
+                        let title = if pt.title.trim().is_empty() {
+                            "Repeater".to_owned()
+                        } else {
+                            pt.title.clone()
+                        };
+                        self.repeaters.insert(id, rep_st);
+                        self.tabs
+                            .push(TabEntry::new(id, TabKind::Repeater(id), title, false));
+                        self.active_tab_id = Some(id);
+                        opened_rep_id = Some(id);
+                    }
+                    if let Some(rid) = opened_rep_id
+                        && let Some(rep) = self.repeaters.get_mut(&rid)
+                    {
+                        rep.mode = match mode.as_str() {
+                            "fuzzer" => RepeaterMode::Fuzzer,
+                            _ => RepeaterMode::Repeater,
+                        };
+                        if let Some(r) = split_ratio
+                            && r.is_finite()
+                        {
+                            rep.split_ratio = r.clamp(0.25, 0.75);
+                        }
+                        if let Some(vm) = view_mode.as_deref() {
+                            rep.view_mode = payload_mode_from_str(vm);
+                        }
+                        if let Some(raw) = unsaved_raw_editor
+                            && rep.is_inline_editable()
+                            && !rep.parse_failed
+                        {
+                            if !scheme.is_empty() {
+                                rep.scheme = scheme;
+                            }
+                            if !host.is_empty() {
+                                rep.host = host;
+                            }
+                            if !port.is_empty() {
+                                rep.port = port;
+                            }
+                            rep.auto_content_length = auto_content_length;
+                            if raw != rep.raw_editor {
+                                rep.raw_editor = raw;
+                                rep.dirty = rep.compute_dirty();
+                            }
+                        }
+                        rep.req_canvas.cursor = cursor;
+                        rep.req_canvas.anchor = anchor;
+                        rep.req_canvas.scroll_y =
+                            if scroll_y.is_finite() { scroll_y.max(0.0) } else { 0.0 };
+                        if let Some(pf) = fuzz.map(|b| *b) {
+                            rep.fuzz.attack_mode = match pf.attack_mode.as_str() {
+                                "battering_ram" => AttackMode::BatteringRam,
+                                "pitchfork" => AttackMode::Pitchfork,
+                                "cluster_bomb" => AttackMode::ClusterBomb,
+                                _ => AttackMode::Sniper,
+                            };
+                            if !pf.payload_sets.is_empty() {
+                                rep.fuzz.payload_sets = pf
+                                    .payload_sets
+                                    .into_iter()
+                                    .map(|ps| PayloadSetConfig {
+                                        kind: match ps.kind.as_str() {
+                                            "numbers" => PayloadSourceKind::Numbers,
+                                            "builtin" => PayloadSourceKind::BuiltIn,
+                                            "wordlist_file" => PayloadSourceKind::WordlistFile,
+                                            _ => PayloadSourceKind::List,
+                                        },
+                                        list_text: ps.list_text,
+                                        num_start: if ps.num_start.is_empty() {
+                                            "1".to_owned()
+                                        } else {
+                                            ps.num_start
+                                        },
+                                        num_end: if ps.num_end.is_empty() {
+                                            "20".to_owned()
+                                        } else {
+                                            ps.num_end
+                                        },
+                                        num_step: if ps.num_step.is_empty() {
+                                            "1".to_owned()
+                                        } else {
+                                            ps.num_step
+                                        },
+                                        num_pad: if ps.num_pad.is_empty() {
+                                            "0".to_owned()
+                                        } else {
+                                            ps.num_pad
+                                        },
+                                        num_hex: ps.num_hex,
+                                        builtin: match ps.builtin.as_str() {
+                                            "http_methods" => BuiltInPreset::HttpMethods,
+                                            "common_params" => BuiltInPreset::CommonParams,
+                                            "boundary_values" => BuiltInPreset::BoundaryValues,
+                                            "common_user_agents" => BuiltInPreset::CommonUserAgents,
+                                            _ => BuiltInPreset::CommonApiPaths,
+                                        },
+                                        file_path: ps.file_path,
+                                        transform: PayloadTransform {
+                                            url_encode: ps.url_encode,
+                                            base64_encode: ps.base64_encode,
+                                            prefix: ps.prefix,
+                                            suffix: ps.suffix,
+                                            skip_empty: ps.skip_empty,
+                                        },
+                                    })
+                                    .collect();
+                            }
+                            rep.fuzz.active_set_index = pf
+                                .active_set_index
+                                .min(rep.fuzz.payload_sets.len().saturating_sub(1));
+                            if !pf.concurrency_text.is_empty() {
+                                rep.fuzz.concurrency_text = pf.concurrency_text;
+                            }
+                            if !pf.delay_ms_text.is_empty() {
+                                rep.fuzz.delay_ms_text = pf.delay_ms_text;
+                            }
+                            if !pf.timeout_secs_text.is_empty() {
+                                rep.fuzz.timeout_secs_text = pf.timeout_secs_text;
+                            }
+                            rep.fuzz.grep_pattern = pf.grep_pattern;
+                            rep.fuzz.grep_regex = pf.grep_regex;
+                            rep.fuzz.hide_404 = pf.hide_404;
+                        }
+                        self.active_tab_id
+                    } else {
+                        None
+                    }
+                }
+                PersistedTabKind::Plugin { bundle_dir } => {
+                    let full = decode_session_path(ws_root, &bundle_dir);
+                    if full.is_dir() {
+                        self.open_plugin_bundle_tab(full);
+                        self.active_tab_id
+                    } else {
+                        None
+                    }
+                }
+                PersistedTabKind::Database {
+                    path,
+                    mode,
+                    selected_table,
+                    search_input,
+                } => {
+                    let full = decode_session_path(ws_root, &path);
+                    if full.is_file() {
+                        self.open_database_tab(full);
+                        if let Some(tid) = self.active_tab_id
+                            && let Some(TabKind::Database(did)) = self
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tid)
+                                .map(|t| t.kind)
+                            && let Some(db) = self.databases.get_mut(&did)
+                        {
+                            db.mode = match mode.as_str() {
+                                "schema" => SqliteViewMode::Schema,
+                                _ => SqliteViewMode::Data,
+                            };
+                            db.selected_table = selected_table;
+                            db.search_input = search_input;
+                        }
+                        self.active_tab_id
+                    } else {
+                        None
+                    }
+                }
+                PersistedTabKind::SiteNode {
+                    path,
+                    section,
+                    group_by_apex,
+                    filter_query,
+                } => {
+                    let full = decode_session_path(ws_root, &path);
+                    if full.is_dir() {
+                        self.open_site_node_tab(full);
+                        if let Some(tid) = self.active_tab_id
+                            && let Some(TabKind::SiteNode(sid)) = self
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tid)
+                                .map(|t| t.kind)
+                            && let Some(st) = self.site_tabs.get_mut(&sid)
+                        {
+                            st.section = match section.as_str() {
+                                "endpoint" => SiteViewSection::Endpoint,
+                                "history" => SiteViewSection::History,
+                                "notes" => SiteViewSection::Notes,
+                                "issues" => SiteViewSection::Issues,
+                                "files" => SiteViewSection::Files,
+                                _ => SiteViewSection::Children,
+                            };
+                            st.section_initialized = true;
+                            st.group_by_apex = group_by_apex;
+                            st.filter_query = filter_query;
+                        }
+                        self.active_tab_id
+                    } else {
+                        None
+                    }
+                }
+                PersistedTabKind::AiChat { path } => {
+                    let target = path
+                        .as_deref()
+                        .map(|p| decode_session_path(ws_root, p))
+                        .filter(|p| p.is_file());
+                    self.open_ai_chat_tab(target);
+                    self.active_tab_id
+                }
+                PersistedTabKind::Terminal { cwd } => {
+                    let target_cwd = cwd
+                        .as_deref()
+                        .map(|p| decode_session_path(ws_root, p))
+                        .filter(|p| p.is_dir())
+                        .unwrap_or_else(|| ws_root.to_path_buf());
+                    let id = self.alloc_tab_id();
+                    let term = self.create_terminal_state(id, "Terminal".to_owned(), target_cwd);
+                    let title = term.display_label().to_owned();
+                    self.terminals.insert(id, term);
+                    self.tabs
+                        .push(TabEntry::new(id, TabKind::Terminal(id), title, false));
+                    self.active_tab_id = Some(id);
+                    Some(id)
+                }
+            };
+
+            if let Some(tid) = restored_id
+                && self.tabs.len() > before_len
+                && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tid)
+            {
+                tab.pinned = pt.pinned;
+                if pt.custom_title && !pt.title.trim().is_empty() {
+                    tab.title = pt.title;
+                    tab.custom_title = true;
+                }
+            }
+            restored_tab_ids.push(restored_id);
+        }
+
+        // Restore active tab selection
+        if let Some(target_idx) = session.active_tab_index {
+            if let Some(tid) = restored_tab_ids.get(target_idx).and_then(|opt| *opt) {
+                self.activate_tab(tid);
+            } else if let Some(first) = self.tabs.first().map(|t| t.id) {
+                self.activate_tab(first);
+            }
+        } else if let Some(first) = self.tabs.first().map(|t| t.id) {
+            self.activate_tab(first);
+        }
+
+        // Restore AI composer unsent draft text AFTER restoring any AiChat tab (which may call
+        // `new_ai_session()`).
+        self.ai.input = session.ai_input_draft;
+
+        // Restore floating bottom terminal panel if it was open
+        if session.bottom_terminal_open {
+            if self.bottom_terminals.is_empty() {
+                self.add_bottom_terminal();
+            }
+            self.bottom_terminal_open = true;
+        }
+
+        true
     }
 
     /// Marks the active workspace as trusted (persisted in `trusted-workspaces.json`) and
@@ -14432,6 +15437,7 @@ impl FloatSuiteApp {
                 let s = second.to_string_lossy().to_ascii_lowercase();
                 if s.starts_with("history.flow")
                     || s.starts_with("history.db")
+                    || s == "session.json"
                     || s == "agents.md"
                     || s == "stream.proxy"
                     || s == "config"
@@ -16866,6 +17872,7 @@ impl FloatSuiteApp {
 impl Drop for FloatSuiteApp {
     fn drop(&mut self) {
         self.flush_all_running_ai_sessions_sync();
+        self.save_workspace_session_sync();
         self.terminals.clear();
         self.bottom_terminals.clear();
         self.backend.close_workspace();
@@ -16876,6 +17883,12 @@ impl Drop for FloatSuiteApp {
 }
 
 impl App for FloatSuiteApp {
+    fn close_requested(&mut self, _window: cpui::Window) -> bool {
+        self.flush_all_running_ai_sessions_sync();
+        self.save_workspace_session_sync();
+        true
+    }
+
     fn update(&mut self, app: &mut AppControl<'_>) {
         if !self.waker_installed {
             self.backend.set_waker(app.waker());
@@ -16898,6 +17911,23 @@ impl App for FloatSuiteApp {
             self.keymap_needs_sync = false;
         }
         views::show_workbench(self, ui);
+        self.tick_workspace_session_autosave(ui);
+    }
+}
+
+fn payload_mode_to_str(mode: PayloadViewMode) -> &'static str {
+    match mode {
+        PayloadViewMode::Raw => "raw",
+        PayloadViewMode::Pretty => "pretty",
+        PayloadViewMode::Render => "render",
+    }
+}
+
+fn payload_mode_from_str(s: &str) -> PayloadViewMode {
+    match s {
+        "raw" => PayloadViewMode::Raw,
+        "render" => PayloadViewMode::Render,
+        _ => PayloadViewMode::Pretty,
     }
 }
 

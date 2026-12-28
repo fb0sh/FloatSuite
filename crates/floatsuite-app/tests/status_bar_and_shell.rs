@@ -359,7 +359,7 @@ fn mod_enter_in_focused_ai_input_never_triggers_send_repeater() {
     });
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
+    let repeater_dir = dir.path().join(".floatsuite").join("requests");
     fs::create_dir_all(&repeater_dir).expect("create repeater dir");
     fs::write(
         repeater_dir.join("danger.http"),
@@ -495,7 +495,7 @@ fn capture_status_bar_proxy_menu_screenshot() {
     }
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let repeater_dir = dir.path().join(".floatsuite").join("repeater");
+    let repeater_dir = dir.path().join(".floatsuite").join("requests");
     fs::create_dir_all(&repeater_dir).expect("create repeater dir");
     fs::write(
         repeater_dir.join("login.http"),
