@@ -334,7 +334,29 @@ struct EditorDocSnapshot {
     has_crlf: bool,
     lang: SyntaxLang,
     http_body_section: (usize, SyntaxLang),
+    fuzz_marker_ranges: Vec<Range<usize>>,
     line_spans: Mutex<HashMap<usize, Vec<HighlightSpan>>>,
+}
+
+fn find_fuzz_marker_ranges(content: &str) -> Vec<Range<usize>> {
+    const MARKER: &str = "§";
+    if !content.contains(MARKER) {
+        return Vec::new();
+    }
+    let mlen = MARKER.len();
+    let mut ranges = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_open) = content[cursor..].find(MARKER) {
+        let open = cursor + rel_open;
+        let after_open = open + mlen;
+        let Some(rel_close) = content[after_open..].find(MARKER) else {
+            break;
+        };
+        let end = after_open + rel_close + mlen;
+        ranges.push(open..end);
+        cursor = end;
+    }
+    ranges
 }
 
 #[derive(Default)]
@@ -642,6 +664,11 @@ fn show_code_canvas_core(
                 } else {
                     (usize::MAX, SyntaxLang::Plain)
                 };
+                let fuzz_marker_ranges = if is_http_message {
+                    find_fuzz_marker_ranges(&file.content)
+                } else {
+                    Vec::new()
+                };
                 slot.fp = fp;
                 slot.path_hash = path_hash;
                 slot.is_http_message = is_http_message;
@@ -653,6 +680,7 @@ fn show_code_canvas_core(
                     has_crlf,
                     lang,
                     http_body_section,
+                    fuzz_marker_ranges,
                     line_spans: Mutex::new(HashMap::with_capacity(64)),
                 }));
             }
@@ -714,6 +742,8 @@ fn show_code_canvas_core(
         Color::hex(0xf08c00).alpha(0.85)
     };
     let occurrence_bg = t.accent.alpha(if is_dark { 0.14 } else { 0.10 });
+    let fuzz_marker_bg = t.accent.alpha(if is_dark { 0.24 } else { 0.14 });
+    let fuzz_marker_border = t.accent.alpha(if is_dark { 0.45 } else { 0.34 });
     let ruler_occurrence_col = t.accent.alpha(if is_dark { 0.55 } else { 0.45 });
     let ruler_caret_col = if is_dark {
         Color::hex(0x94a3b8).alpha(0.75)
@@ -909,6 +939,46 @@ fn show_code_canvas_core(
                                         indent_guide_col
                                     },
                                 );
+                            }
+                        }
+                    }
+
+                    // 2a-bis) Fuzz `§...§` insertion-point soft accent highlight pills
+                    if !snap_for_paint.fuzz_marker_ranges.is_empty() {
+                        let start_fm = snap_for_paint
+                            .fuzz_marker_ranges
+                            .partition_point(|r| r.end <= ls);
+                        for fm in &snap_for_paint.fuzz_marker_ranges[start_fm..] {
+                            if fm.start > le {
+                                break;
+                            }
+                            let mut s_in = fm.start.saturating_sub(ls).min(line_str.len());
+                            let mut e_in = fm.end.saturating_sub(ls).min(line_str.len());
+                            while s_in > 0 && !line_str.is_char_boundary(s_in) {
+                                s_in -= 1;
+                            }
+                            while e_in < line_str.len() && !line_str.is_char_boundary(e_in) {
+                                e_in += 1;
+                            }
+                            if e_in > s_in {
+                                let x0 = text_origin_x
+                                    + measure_prefix(p, base_font, &line_str[..s_in])
+                                    - scroll_x;
+                                let x1 = text_origin_x
+                                    + measure_prefix(p, base_font, &line_str[..e_in])
+                                    - scroll_x;
+                                let dx0 = (x0 - 1.5).max(gutter_w);
+                                let dx1 = (x1 + 1.5).min(w);
+                                if dx1 > dx0 {
+                                    let pill = Rect::new(dx0, y + 1.0, dx1 - dx0, line_h - 2.0);
+                                    p.rounded(pill, 4.0, fuzz_marker_bg);
+                                    if dx1 - dx0 > 4.0 {
+                                        p.rect(
+                                            Rect::new(dx0 + 2.0, y + line_h - 2.0, dx1 - dx0 - 4.0, 1.5),
+                                            fuzz_marker_border,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }

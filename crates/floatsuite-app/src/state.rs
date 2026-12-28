@@ -1164,6 +1164,32 @@ impl FuzzSortColumn {
     ];
 }
 
+/// Active two-stage workflow view inside Fuzzer mode (`配置` ↔ `结果`, Caido Automate style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FuzzViewStage {
+    #[default]
+    Config,
+    Results,
+}
+
+/// Active sub-tab inside the Fuzzer configuration pane (`载荷` | `并发与匹配`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FuzzConfigTab {
+    #[default]
+    Payloads,
+    Options,
+}
+
+/// Aggregated status-code & anomaly counters for the Fuzzer results quick-filter pill bar.
+#[derive(Debug, Clone, Default)]
+pub struct FuzzResultsSummary {
+    pub baseline_len: Option<usize>,
+    pub status_counts: Vec<(u16, usize)>,
+    pub error_count: usize,
+    pub grep_count: usize,
+    pub anomaly_count: usize,
+}
+
 /// Active inspector tab for the currently selected Fuzzer result row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FuzzInspectorTab {
@@ -1175,6 +1201,8 @@ pub enum FuzzInspectorTab {
 /// Integrated Intruder/Fuzzer state owned by a [`RepeaterTabState`].
 #[derive(Debug, Clone)]
 pub struct RepeaterFuzzState {
+    pub stage: FuzzViewStage,
+    pub config_tab: FuzzConfigTab,
     pub attack_mode: AttackMode,
     pub payload_sets: Vec<PayloadSetConfig>,
     pub active_set_index: usize,
@@ -1194,11 +1222,14 @@ pub struct RepeaterFuzzState {
     pub selected_result_index: Option<usize>,
     pub filter_search: String,
     pub filter_status: String,
+    pub filter_status_code: Option<u16>,
     pub hide_404: bool,
+    pub only_anomalies: bool,
     pub sort_col: FuzzSortColumn,
     pub sort_desc: bool,
     pub inspector_tab: FuzzInspectorTab,
     pub inspector_view_mode: PayloadViewMode,
+    pub inspector_split_ratio: f32,
     pub inspector_req_text: String,
     pub inspector_resp_text: String,
     pub inspector_resp_notice: Option<String>,
@@ -1214,6 +1245,8 @@ pub struct RepeaterFuzzState {
 impl Default for RepeaterFuzzState {
     fn default() -> Self {
         Self {
+            stage: FuzzViewStage::Config,
+            config_tab: FuzzConfigTab::Payloads,
             attack_mode: AttackMode::Sniper,
             payload_sets: vec![PayloadSetConfig::default()],
             active_set_index: 0,
@@ -1233,11 +1266,14 @@ impl Default for RepeaterFuzzState {
             selected_result_index: None,
             filter_search: String::new(),
             filter_status: "ALL".to_owned(),
+            filter_status_code: None,
             hide_404: false,
+            only_anomalies: false,
             sort_col: FuzzSortColumn::Index,
             sort_desc: false,
             inspector_tab: FuzzInspectorTab::Response,
             inspector_view_mode: PayloadViewMode::Pretty,
+            inspector_split_ratio: 0.48,
             inspector_req_text: String::new(),
             inspector_resp_text: String::new(),
             inspector_resp_notice: None,
@@ -1275,9 +1311,68 @@ impl RepeaterFuzzState {
         needed
     }
 
-    /// Returns indices into `self.results` matching active search/status/404 filters, sorted by
-    /// `self.sort_col` and `self.sort_desc`.
+    /// Summarizes status-code distribution, modal baseline response length, and anomaly count.
+    pub fn results_summary(&self) -> FuzzResultsSummary {
+        let mut status_map: std::collections::BTreeMap<u16, usize> =
+            std::collections::BTreeMap::new();
+        let mut len_freq: HashMap<usize, usize> = HashMap::new();
+        let mut error_count = 0usize;
+        let mut grep_count = 0usize;
+        let mut valid_resp_count = 0usize;
+
+        for item in &self.results {
+            if item.status_code > 0 {
+                *status_map.entry(item.status_code).or_insert(0) += 1;
+                *len_freq.entry(item.response_len).or_insert(0) += 1;
+                valid_resp_count += 1;
+            } else {
+                error_count += 1;
+            }
+            if item.grep_matched {
+                grep_count += 1;
+            }
+        }
+
+        let baseline_len = if valid_resp_count >= 2 {
+            len_freq
+                .into_iter()
+                .max_by_key(|&(len, count)| (count, std::cmp::Reverse(len)))
+                .and_then(|(len, count)| (count >= 2).then_some(len))
+        } else {
+            None
+        };
+
+        let anomaly_count = self
+            .results
+            .iter()
+            .filter(|item| Self::is_item_anomaly(item, baseline_len))
+            .count();
+
+        FuzzResultsSummary {
+            baseline_len,
+            status_counts: status_map.into_iter().collect(),
+            error_count,
+            grep_count,
+            anomaly_count,
+        }
+    }
+
+    /// Returns `true` when `item` deviates from the modal response length, matched Grep, or errored.
+    pub fn is_item_anomaly(item: &FuzzResultItem, baseline_len: Option<usize>) -> bool {
+        item.grep_matched
+            || item.error.is_some()
+            || item.status_code == 0
+            || baseline_len.is_some_and(|base| item.response_len != base)
+    }
+
+    /// Returns indices into `self.results` matching active search/status/pill/404/anomaly filters,
+    /// sorted by `self.sort_col` and `self.sort_desc`.
     pub fn filtered_sorted_indices(&self) -> Vec<usize> {
+        let baseline_len = if self.only_anomalies {
+            self.results_summary().baseline_len
+        } else {
+            None
+        };
         let needle = self.filter_search.trim().to_ascii_lowercase();
         let mut indices: Vec<usize> = self
             .results
@@ -1287,17 +1382,26 @@ impl RepeaterFuzzState {
                 if self.hide_404 && item.status_code == 404 {
                     return false;
                 }
-                let status_ok = match self.filter_status.as_str() {
-                    "2xx" => (200..300).contains(&item.status_code),
-                    "3xx" => (300..400).contains(&item.status_code),
-                    "4xx" => (400..500).contains(&item.status_code),
-                    "5xx" => (500..600).contains(&item.status_code),
-                    "ERR" => item.error.is_some() || item.status_code == 0,
-                    "GREP" => item.grep_matched,
-                    _ => true,
-                };
-                if !status_ok {
+                if self.only_anomalies && !Self::is_item_anomaly(item, baseline_len) {
                     return false;
+                }
+                if let Some(code) = self.filter_status_code {
+                    if item.status_code != code {
+                        return false;
+                    }
+                } else {
+                    let status_ok = match self.filter_status.as_str() {
+                        "2xx" => (200..300).contains(&item.status_code),
+                        "3xx" => (300..400).contains(&item.status_code),
+                        "4xx" => (400..500).contains(&item.status_code),
+                        "5xx" => (500..600).contains(&item.status_code),
+                        "ERR" => item.error.is_some() || item.status_code == 0,
+                        "GREP" => item.grep_matched,
+                        _ => true,
+                    };
+                    if !status_ok {
+                        return false;
+                    }
                 }
                 if needle.is_empty() {
                     return true;
@@ -14603,6 +14707,9 @@ impl FloatSuiteApp {
             rep.fuzz.error = None;
             rep.fuzz.results.clear();
             rep.fuzz.selected_result_index = None;
+            rep.fuzz.filter_status = "ALL".to_owned();
+            rep.fuzz.filter_status_code = None;
+            rep.fuzz.only_anomalies = false;
             rep.fuzz.invalidate_inspector_cache();
             rep.fuzz.sync_inspector();
             rep.fuzz.total_requests = 0;
@@ -14610,6 +14717,7 @@ impl FloatSuiteApp {
             rep.fuzz.started_at = Some(Instant::now());
             rep.fuzz.elapsed_secs = 0.0;
             rep.fuzz.status = FuzzRunStatus::Running;
+            rep.fuzz.stage = FuzzViewStage::Results;
             (template_text, mode, sets, config)
         };
 

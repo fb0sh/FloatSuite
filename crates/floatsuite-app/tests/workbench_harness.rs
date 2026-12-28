@@ -10002,7 +10002,11 @@ fn repeater_integrated_fuzzer_marks_payloads_runs_concurrently_filters_and_opens
         "clicking '添加 §' must wrap selection with §...§"
     );
 
-    // 3) Configure payload list + grep pattern and click "开始 Fuzz".
+    // 3) Configure payload list + grep pattern and click "开始 Fuzz" -> auto-switches to Results stage!
+    assert_eq!(
+        h.app.repeaters[&rep_id].fuzz.stage,
+        floatsuite_app::state::FuzzViewStage::Config
+    );
     {
         let rep = h.app.repeaters.get_mut(&rep_id).expect("rep");
         rep.fuzz.payload_sets[0].list_text = "guest\nadmin\ntest".to_owned();
@@ -10014,6 +10018,13 @@ fn repeater_integrated_fuzzer_marks_payloads_runs_concurrently_filters_and_opens
         h.app.repeaters[&rep_id].fuzz.status == FuzzRunStatus::Completed
     });
     let _ = srv.join();
+    h.frame();
+
+    assert_eq!(
+        h.app.repeaters[&rep_id].fuzz.stage,
+        floatsuite_app::state::FuzzViewStage::Results,
+        "starting Fuzz must transition smoothly to the full-width Results stage"
+    );
 
     let fuzz = &h.app.repeaters[&rep_id].fuzz;
     assert_eq!(fuzz.results.len(), 3, "all 3 payloads must complete");
@@ -10025,17 +10036,42 @@ fn repeater_integrated_fuzzer_marks_payloads_runs_concurrently_filters_and_opens
     assert_eq!(fuzz.results[admin_idx].status_code, 200);
     assert!(fuzz.results[admin_idx].grep_matched);
 
-    // 4) Toggle "隐藏 404" -> only the 200 admin hit remains visible.
-    h.click(Role::CheckBox, "隐藏 404");
+    // 4) Status distribution pills & anomaly detection work in 1 click!
+    assert!(
+        h.find(Role::Button, "200 ×1").is_some() && h.find(Role::Button, "404 ×2").is_some(),
+        "Results bar must render clickable status distribution pills"
+    );
+    assert!(
+        h.find(Role::Button, "★ Grep ×1").is_some(),
+        "Results bar must render Grep match pill"
+    );
+    h.click(Role::Button, "200 ×1");
     h.frame();
-    let visible = h.app.repeaters[&rep_id].fuzz.filtered_sorted_indices();
-    assert_eq!(visible, vec![admin_idx]);
+    assert_eq!(
+        h.app.repeaters[&rep_id].fuzz.filtered_sorted_indices(),
+        vec![admin_idx]
+    );
+    h.click(Role::Button, "全部 3");
+    h.frame();
 
-    // 5) Select the admin hit and open it in a new Repeater tab with response pre-populated.
+    // Toggle "仅看异常 (1)" -> baseline is the two 404 responses, so only the 200 admin anomaly stays!
+    h.click(Role::CheckBox, "仅看异常 (1)");
+    h.frame();
+    assert_eq!(
+        h.app.repeaters[&rep_id].fuzz.filtered_sorted_indices(),
+        vec![admin_idx]
+    );
+
+    // 5) Select the admin hit: side-by-side Request AND Response panes both render simultaneously!
     h.app.repeaters.get_mut(&rep_id).unwrap().fuzz.selected_result_index = Some(admin_idx);
     h.app.repeaters.get_mut(&rep_id).unwrap().fuzz.sync_inspector();
     let tabs_before = h.app.tabs.len();
     h.frame();
+    assert!(
+        h.find(Role::MultilineTextInput, "Fuzzer 请求报文").is_some()
+            && h.find(Role::MultilineTextInput, "Fuzzer 响应报文").is_some(),
+        "Results stage must show Request and Response side-by-side simultaneously"
+    );
     h.click(Role::Button, "发送到新请求");
     h.frame();
     assert_eq!(h.app.tabs.len(), tabs_before + 1);
