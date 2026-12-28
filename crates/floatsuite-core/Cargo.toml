@@ -11,7 +11,6 @@ flate2.workspace = true
 globset.workspace = true
 httparse.workspace = true
 ignore.workspace = true
-lru.workspace = true
 rcgen.workspace = true
 regex.workspace = true
 rusqlite.workspace = true

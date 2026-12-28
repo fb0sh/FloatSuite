@@ -869,7 +869,7 @@ fn resolve_shell(override_shell: Option<&str>) -> String {
     let env_shell = std::env::var("SHELL")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| find_windows_preferred_shell())
+        .or_else(find_windows_preferred_shell)
         .or_else(|| std::env::var("COMSPEC").ok());
     #[cfg(not(any(unix, windows)))]
     let env_shell: Option<String> = None;

@@ -3467,18 +3467,16 @@ pub fn is_path_symlink(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        return (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
     {
-        false
+        meta.file_type().is_symlink()
     }
 }
 
@@ -4704,8 +4702,10 @@ default = 40
         let path_buf = &buf[16..];
         let decode = |off: usize, len: usize| -> String {
             let units: Vec<u16> = path_buf[off..off + len]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             String::from_utf16(&units).expect("valid utf16")
         };
@@ -4720,8 +4720,10 @@ default = 40
             .expect("extended path");
         let ext_subst_len = u16::from_le_bytes(ext[10..12].try_into().unwrap()) as usize;
         let ext_units: Vec<u16> = ext[16..16 + ext_subst_len]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         assert_eq!(
             String::from_utf16(&ext_units).unwrap(),
