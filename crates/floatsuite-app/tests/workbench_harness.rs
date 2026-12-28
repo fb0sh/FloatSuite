@@ -7254,7 +7254,15 @@ fn untrusted_workspace_prompts_trust_modal_blocks_plugins_and_global_plugins_req
     assert_eq!(linked_info.origin, PluginOrigin::Global);
     assert!(linked_info.is_symlink);
 
-    // Sidebar tree under `.floatsuite/plugins` now exposes the symlinked plugin node.
+    // Sidebar tree under `.floatsuite/plugins` asynchronously reloads via `FileTreeLoaded`
+    // and exposes the symlinked plugin node.
+    pump_until(&mut h, Duration::from_secs(2), |h| {
+        h.app
+            .floatsuite_tree
+            .first()
+            .and_then(|root| root.children.iter().find(|n| n.name == "plugins"))
+            .is_some_and(|p| p.children.iter().any(|n| n.name == "global-scanner.plugin"))
+    });
     let plugins_node = h.app.floatsuite_tree[0]
         .children
         .iter()

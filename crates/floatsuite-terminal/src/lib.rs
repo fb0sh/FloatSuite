@@ -404,6 +404,12 @@ impl vt100::Callbacks for TerminalCallbacks {
     }
 }
 
+#[cfg(windows)]
+struct WindowsChildKiller {
+    pid: Option<u32>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+}
+
 /// Headless interactive PTY terminal session.
 ///
 /// All PTY handles are synchronized behind mutexes so `TerminalSession` is
@@ -417,7 +423,7 @@ pub struct TerminalSession {
     #[cfg(not(windows))]
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
     #[cfg(windows)]
-    child_killer: Mutex<Option<(Option<u32>, Box<dyn ChildKiller + Send + Sync>)>>,
+    child_killer: Mutex<Option<WindowsChildKiller>>,
     reader: Mutex<Option<JoinHandle<()>>>,
     reader_done: Arc<(Mutex<bool>, Condvar)>,
     wake_shared: Arc<(Mutex<WakeState>, Condvar)>,
@@ -608,7 +614,7 @@ impl TerminalSession {
                         .take();
                     drop(master);
                 });
-            Mutex::new(Some((pid, killer)))
+            Mutex::new(Some(WindowsChildKiller { pid, killer }))
         };
 
         Ok(Self {
@@ -901,8 +907,8 @@ impl Drop for TerminalSession {
                     terminate_and_reap(&mut *child);
                 }
                 #[cfg(windows)]
-                if let Some((pid, mut killer)) = child_killer {
-                    terminate_windows_killer(pid, &mut *killer);
+                if let Some(mut child_killer) = child_killer {
+                    terminate_windows_killer(child_killer.pid, &mut *child_killer.killer);
                 }
                 drop(writer_tx);
                 if let Some(handle) = writer_thread {
