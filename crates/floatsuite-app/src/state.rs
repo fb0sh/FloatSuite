@@ -17072,6 +17072,7 @@ mod tests {
             "history.request",
             "history.response",
             "proxy.request",
+            "proxy.response",
             "repeater.response",
             "\"folder\"",
             "\"editor\"",

@@ -324,7 +324,7 @@ export function onSearch(query, ctx) {
 ### 5.1 `package.json` + `"floatsuite"`（推荐标准；兼容 `export const manifest`）
 推荐将插件清单统一声明在 `<name>.plugin/package.json` 中，避免 `name`/`version`/`description` 重复维护，也让全局插件库无需执行 JS 即可读取元数据：
 - 顶层字段：`name`（用作插件默认 `id`，自动去掉 `@scope/` 前缀）、`version`、`description`、`displayName`（可选）、`type: "module"`、`main` / `module`（入口路径，默认 `./index.js`）。
-- `"floatsuite"` 对象字段：`id`（可选覆盖 `name`）、`displayName`（UI 展示中文名，兼容 `name`）、`priority`（默认 `100`）、`scopes`（`[]` 不拦截，`"*"` 全部，`"*.example.com"`，`"host:8443/v1/*"`）、`methods`、`contentTypes`、`maxBodyBytes`（默认 `1 MiB`，上限 `10 MiB`）、`actions`（10 处右键目标：`"history"`, `"history.request"`, `"history.response"`, `"proxy"`, `"proxy.request"`, `"repeater"`, `"repeater.response"`, `"file"`, `"folder"`, `"editor"`）、**`ignoreSelfProxy`**（SDK v2.5，默认 `true`，自动跳过指向 FloatSuite 本机代理监听地址的回环流量）、**`observeOnly`**（SDK v2.5，默认 `false`；设为 `true` 时只读观察流量，不应用任何线缆改写、不拷贝修改后的 Body，响应钩子仍允许附加 History `tags`/`note`）。
+- `"floatsuite"` 对象字段：`id`（可选覆盖 `name`）、`displayName`（UI 展示中文名，兼容 `name`）、`priority`（默认 `100`）、`scopes`（`[]` 不拦截，`"*"` 全部，`"*.example.com"`，`"host:8443/v1/*"`）、`methods`、`contentTypes`、`maxBodyBytes`（默认 `1 MiB`，上限 `10 MiB`）、`actions`（11 处右键目标：`"history"`, `"history.request"`, `"history.response"`, `"proxy"`, `"proxy.request"`, `"proxy.response"`, `"repeater"`, `"repeater.response"`, `"file"`, `"folder"`, `"editor"`；HTTP 目标自动成对回退，如 `"history"` ↔ `"history.request"` / `"history.response"`、`"proxy"` ↔ `"proxy.request"` / `"proxy.response"`、`"repeater"` → `"repeater.response"`，并同时覆盖 Site 站点报文、插件页 `httpView` 及 `.http`/`.resp` 文件）、**`ignoreSelfProxy`**（SDK v2.5，默认 `true`，自动跳过指向 FloatSuite 本机代理监听地址的回环流量）、**`observeOnly`**（SDK v2.5，默认 `false`；设为 `true` 时只读观察流量，不应用任何线缆改写、不拷贝修改后的 Body，响应钩子仍允许附加 History `tags`/`note`）。
 - 向后兼容：若入口 JS 仍导出了 `export const manifest = { ... }`，其显式字段会覆盖 `package.json` 对应项；新插件**无需**在 JS 中重复写 `export const manifest`。
 
 ### 5.2 Hook 对象便捷方法（SDK v2 / v2.6）
@@ -341,7 +341,7 @@ export function onSearch(query, ctx) {
 - **`onAction(actionId, ctx)` 与 `onEvent(eventId, payload, ctx)`**：
   - `onAction` `ctx` 含 `{ target, request?, response?, file?: { path, relativePath, name, content, bytes }, folder?: { path, relativePath, name }, selection: string | null }`；
   - 两者均支持返回跨模块动作对象：`{ notify?, copy?, notice?, openRepeater?, saveFile?, sendToAi?: { prompt?, context?, contextLabel?, autoSend? }, sendToTerminal?: { command, run?, newTab? }, openHistory?: { search?, method?, statusClass? }, openFile?: { relativePath }, openDatabase?: { table? }, openPlugin?: { pluginId, eventId?, payload? }, setValues?: { [id]: any } }`；`onAction` 额外支持 `replaceRepeater` / `replaceProxy`（右键 `actions` 支持 `targets`、`group`、`placement`、`order`、`danger`、`separatorBefore`、`requiresSelection`）。
-  - `render(ctx)` 表格行及 `card`/`box`/`code`/`httpView` 支持 `contextMenu`（多级子菜单）与 `context`（自动注入发送到 Repeater/AI/终端/History/cURL 及其他插件右键动作）。
+  - `render(ctx)` 表格行及 `card`/`box`/`code`/`httpView` 支持 `contextMenu`（多级子菜单）与 `context`（自动注入发送到 Repeater/AI/终端/History/cURL 及其他插件右键动作；其中 `httpView` 即使省略 `context` 也会自动从 `raw` / `method` / `path` / `status` / `headers` / `body` 合成报文上下文，右键即可发送到 Repeater 或交给其他插件处理）。
 - **`async` 钩子支持**：`onAction` / `onEvent` / `onTask`（及短耗时 `onRequest` / `onResponse`）均支持 `export async function ...` 与 `await fetch(...)`；QuickJS 会自动排空微任务队列并解包最终返回值。
 
 ### 5.3 声明式页面与 `floatsuite.ui.*` DSL
