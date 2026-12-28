@@ -1,6 +1,7 @@
 //! Repeater view: target controls, send/cancel/save, session history stepper, and split editor.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use cpui::{IconName, Ui};
 use floatsuite_plugin::ActionTarget;
@@ -18,6 +19,7 @@ use crate::views::{
 };
 
 const SCHEME_OPTIONS: [(&str, &str); 2] = [("https", "https"), ("http", "http")];
+const REPEATER_AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 fn format_response_bytes(bytes: usize) -> String {
     if bytes >= 1024 * 1024 {
@@ -32,7 +34,6 @@ fn format_response_bytes(bytes: usize) -> String {
 enum RepeaterAction {
     Send,
     Cancel,
-    Save,
     SendToNewRepeater,
     OpenAsSource(PathBuf),
     StepPrev,
@@ -59,7 +60,7 @@ pub fn show_repeater_view(
 ) {
     let t = ui.theme();
     let mut action: Option<RepeaterAction> = None;
-    let mut dirty_update: Option<bool> = None;
+    let mut auto_save_due_fired = false;
     let repeater_plugin_actions = app.plugin_actions_for_target(ActionTarget::Repeater);
     let repeater_resp_plugin_actions =
         app.plugin_actions_for_target(ActionTarget::RepeaterResponse);
@@ -98,7 +99,21 @@ pub fn show_repeater_view(
     let mut view_changed = false;
 
     let send_key = cmd_shortcut_label(ui, Cmd::SendRepeater);
-    let save_key = cmd_shortcut_label(ui, Cmd::SaveActiveTab);
+
+    if let Some(due) = rep.auto_save_due_at {
+        let now = ui.elapsed();
+        if now >= due {
+            rep.auto_save_due_at = None;
+            auto_save_due_fired = true;
+        } else {
+            ui.request_repaint_after(due - now);
+        }
+    } else if rep.dirty && !parse_failed && rep.path.is_some() && rep.validated_target().is_ok() {
+        // Pick up asynchronous edits (e.g. plugin `replaceSelection` / `replaceRepeater`)
+        // and schedule silent auto-save cleanly.
+        rep.auto_save_due_at = Some(ui.elapsed() + REPEATER_AUTO_SAVE_DEBOUNCE);
+        ui.request_repaint_after(REPEATER_AUTO_SAVE_DEBOUNCE);
+    }
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Slim Winc-style target & action toolbar
@@ -196,22 +211,6 @@ pub fn show_repeater_view(
                 {
                     action = Some(RepeaterAction::Send);
                 }
-
-                with_chrome_icons(ui, |ui| {
-                    if ui
-                        .button("保存")
-                        .icon(IconName::Save)
-                        .icon_only()
-                        .small()
-                        .ghost()
-                        .disabled(parse_failed)
-                        .aria_label("保存")
-                        .tooltip(format_args!("保存 ({save_key})"))
-                        .clicked()
-                    {
-                        action = Some(RepeaterAction::Save);
-                    }
-                });
 
                 if !repeater_plugin_actions.is_empty() {
                     let plugin_btn = ui
@@ -335,9 +334,6 @@ pub fn show_repeater_view(
                         .bg(t.background)
                         .children(|ui| {
                             ui.text("Request").text_size(12.0);
-                            if rep.dirty {
-                                ui.badge("未保存").warning();
-                            }
                             ui.spacer();
                             with_toolbar_controls(ui, |ui| {
                                 if ui
@@ -630,7 +626,12 @@ pub fn show_repeater_view(
     if edited && !rep.parse_failed {
         let now_dirty = rep.compute_dirty();
         rep.dirty = now_dirty;
-        dirty_update = Some(now_dirty);
+        if now_dirty && rep.path.is_some() {
+            rep.auto_save_due_at = Some(ui.elapsed() + REPEATER_AUTO_SAVE_DEBOUNCE);
+            ui.request_repaint_after(REPEATER_AUTO_SAVE_DEBOUNCE);
+        } else {
+            rep.auto_save_due_at = None;
+        }
     }
     if view_changed {
         rep.sync_response_view();
@@ -641,7 +642,6 @@ pub fn show_repeater_view(
             RepeaterAction::StepNext => rep.step_history(1),
             RepeaterAction::Send
             | RepeaterAction::Cancel
-            | RepeaterAction::Save
             | RepeaterAction::SendToNewRepeater
             | RepeaterAction::OpenAsSource(_)
             | RepeaterAction::OpenInBrowser
@@ -658,17 +658,13 @@ pub fn show_repeater_view(
         app.preview_webview_slot = webview_slot;
     }
 
-    if let Some(dirty) = dirty_update {
-        app.set_tab_dirty(tab_id, dirty);
+    if auto_save_due_fired {
+        app.auto_save_repeater_tab(tab_id, rep_id, false);
     }
     if let Some(act) = action {
         match act {
             RepeaterAction::Send => app.send_repeater_tab(rep_id),
             RepeaterAction::Cancel => app.cancel_repeater_tab(rep_id),
-            RepeaterAction::Save => {
-                app.active_tab_id = Some(tab_id);
-                app.save_active_tab();
-            }
             RepeaterAction::SendToNewRepeater => app.duplicate_repeater_tab(rep_id),
             RepeaterAction::OpenAsSource(path) => {
                 app.open_file_tab(path);

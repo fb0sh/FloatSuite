@@ -1127,6 +1127,7 @@ pub struct RepeaterTabState {
     pub raw_editor: String,
     pub auto_content_length: bool,
     pub dirty: bool,
+    pub auto_save_due_at: Option<Duration>,
     pub saved_snapshot: String,
     pub saved_target: TargetEndpoint,
     pub saved_auto_content_length: bool,
@@ -1183,6 +1184,7 @@ impl RepeaterTabState {
             raw_editor,
             auto_content_length: doc.auto_content_length,
             dirty: false,
+            auto_save_due_at: None,
             saved_snapshot,
             saved_target: doc.target,
             saved_auto_content_length: doc.auto_content_length,
@@ -1228,6 +1230,7 @@ impl RepeaterTabState {
             raw_editor: raw_content.clone(),
             auto_content_length: true,
             dirty: false,
+            auto_save_due_at: None,
             saved_snapshot: raw_content.clone(),
             saved_target: TargetEndpoint {
                 scheme: String::new(),
@@ -11605,6 +11608,7 @@ impl FloatSuiteApp {
                 self.plugin_tabs.remove(&id);
             }
             TabKind::Repeater(id) => {
+                self.auto_save_repeater_tab(tab_id, id, true);
                 self.backend.cancel_repeater(id);
                 self.repeaters.remove(&id);
             }
@@ -12639,8 +12643,54 @@ impl FloatSuiteApp {
         self.send_repeater_tab(rep_id);
     }
 
+    /// Silently persists a valid, dirty `.http` Repeater tab to disk (debounced auto-save
+    /// during editing, or synchronous flush on tab close / Send). Never overwrites a corrupt
+    /// `.http` file (`parse_failed`) or an incomplete/invalid target while typing.
+    pub fn auto_save_repeater_tab(&mut self, tab_id: u64, rep_id: u64, sync_write: bool) {
+        let write_job: Option<(PathBuf, String)> = {
+            let Some(rep) = self.repeaters.get_mut(&rep_id) else {
+                return;
+            };
+            rep.auto_save_due_at = None;
+            if rep.parse_failed || !rep.dirty {
+                return;
+            }
+            if rep.validated_target().is_err() {
+                return;
+            }
+            let Some(path) = rep.path.clone() else {
+                return;
+            };
+            let doc = rep.to_doc();
+            let serialized = serialize_http_file(&doc);
+            if serialized == rep.saved_snapshot {
+                rep.dirty = false;
+                None
+            } else {
+                rep.mark_saved(&doc, serialized.clone());
+                Some((path, serialized))
+            }
+        };
+        if let Some((path, serialized)) = write_job {
+            if sync_write {
+                let _ = fs::write(&path, &serialized);
+            } else {
+                self.backend.write_text_file_async(path, serialized);
+            }
+        }
+        self.set_tab_dirty(tab_id, false);
+    }
+
     /// Dispatches the HTTP/HTTPS request for Repeater tab `rep_id`.
     pub fn send_repeater_tab(&mut self, rep_id: u64) {
+        if let Some(tab_id) = self
+            .tabs
+            .iter()
+            .find(|t| t.kind == TabKind::Repeater(rep_id))
+            .map(|t| t.id)
+        {
+            self.auto_save_repeater_tab(tab_id, rep_id, false);
+        }
         let strict_tls = self.proxy.strict_upstream_tls;
         let (target, raw_wire, method) = {
             let Some(rep) = self.repeaters.get_mut(&rep_id) else {

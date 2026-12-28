@@ -682,19 +682,39 @@ fn unreadable_file_shows_banner_and_repeater_rejects_invalid_port_in_ui() {
     h.shortcut(Shortcut::command('s'));
     assert_eq!(fs::read(&bin_path).expect("read raw.bin"), original);
 
-    // 2) Repeater refuses to send or save when port input is invalid ("+443" / "abc").
+    // 2) Repeater hides manual Save button & "未保存" badge (edits auto-save silently when valid),
+    //    while still refusing to send or overwrite disk when port input is invalid ("+443" / "abc").
     let orig_http = fs::read_to_string(&http_path).expect("read original bad-port.http");
     h.click(Role::TreeItem, "bad-port.http");
+    assert!(
+        h.find(Role::Button, "保存").is_none(),
+        "Repeater must not display a manual Save button"
+    );
     h.click(Role::TextInput, "目标 Port");
     h.shortcut(Shortcut::command('a'));
     h.type_text("+443");
-    assert!(h.find(Role::Label, "未保存").is_some());
+    assert!(
+        h.find(Role::Label, "未保存").is_none(),
+        "Repeater must not display a noisy '未保存' badge"
+    );
     h.shortcut(Shortcut::command('s'));
     assert_eq!(
         fs::read_to_string(&http_path).expect("read bad-port.http after blocked save"),
         orig_http
     );
     assert!(!h.all(Role::Alert).is_empty());
+
+    // Valid port edit auto-saves cleanly to disk without pressing Save!
+    h.click(Role::TextInput, "目标 Port");
+    h.shortcut(Shortcut::command('a'));
+    h.type_text("8443");
+    h.advance(Duration::from_millis(400));
+    h.frame();
+    pump_until(&mut h, Duration::from_secs(3), |_| {
+        fs::read_to_string(&http_path)
+            .map(|s| s.contains("8443"))
+            .unwrap_or(false)
+    });
 
     h.click(Role::TextInput, "目标 Port");
     h.shortcut(Shortcut::command('a'));

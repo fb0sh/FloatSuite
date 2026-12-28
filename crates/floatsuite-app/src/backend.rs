@@ -3431,6 +3431,14 @@ impl BackendBridge {
         });
     }
 
+    /// Persists a text file asynchronously on the background blocking pool (used by
+    /// debounced Repeater auto-save so `App::ui` never blocks on disk IO).
+    pub fn write_text_file_async(&self, path: PathBuf, content: String) {
+        self.runtime.spawn_blocking(move || {
+            let _ = std::fs::write(&path, content);
+        });
+    }
+
     /// Runs a plugin right-click `onAction` asynchronously on the background blocking pool.
     #[allow(clippy::too_many_arguments)]
     pub fn run_plugin_action(
