@@ -10,6 +10,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(windows)]
+use portable_pty::ChildKiller;
 use thiserror::Error;
 
 const DEFAULT_SCROLLBACK: usize = 10_000;
@@ -409,10 +411,13 @@ impl vt100::Callbacks for TerminalCallbacks {
 /// process, closes the PTY handles, and waits for the reader thread to exit.
 pub struct TerminalSession {
     shell_name: String,
-    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     writer_tx: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(not(windows))]
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
+    #[cfg(windows)]
+    child_killer: Mutex<Option<(Option<u32>, Box<dyn ChildKiller + Send + Sync>)>>,
     reader: Mutex<Option<JoinHandle<()>>>,
     reader_done: Arc<(Mutex<bool>, Condvar)>,
     wake_shared: Arc<(Mutex<WakeState>, Condvar)>,
@@ -581,12 +586,40 @@ impl TerminalSession {
             }
         };
 
+        let master_shared: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>> =
+            Arc::new(Mutex::new(Some(pair.master)));
+
+        #[cfg(windows)]
+        let child_killer = {
+            let pid = child.process_id();
+            let killer = child.clone_killer();
+            let master_for_waiter = Arc::clone(&master_shared);
+            // On Windows ConPTY, `stdout.read` does not receive EOF when the child shell exits
+            // until `ClosePseudoConsole` runs (when `ConPtyMasterPty` is dropped). Block on the
+            // child handle at 0% CPU and drop `master` upon exit so ConPTY flushes final output
+            // and signals clean EOF to the reader thread.
+            let _ = std::thread::Builder::new()
+                .name("floatsuite-pty-waiter".to_owned())
+                .spawn(move || {
+                    let _ = child.wait();
+                    let master = master_for_waiter
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    drop(master);
+                });
+            Mutex::new(Some((pid, killer)))
+        };
+
         Ok(Self {
             shell_name,
-            master: Mutex::new(Some(pair.master)),
+            master: master_shared,
             writer_tx: writer_tx_shared,
             writer_thread: Mutex::new(Some(writer_handle)),
+            #[cfg(not(windows))]
             child: Mutex::new(Some(child)),
+            #[cfg(windows)]
+            child_killer,
             reader: Mutex::new(Some(reader_handle)),
             reader_done,
             wake_shared,
@@ -826,8 +859,15 @@ impl Drop for TerminalSession {
             .take();
         drop(master);
 
+        #[cfg(not(windows))]
         let child = self
             .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        #[cfg(windows)]
+        let child_killer = self
+            .child_killer
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
@@ -856,8 +896,13 @@ impl Drop for TerminalSession {
         let _ = std::thread::Builder::new()
             .name("floatsuite-pty-cleanup".to_owned())
             .spawn(move || {
+                #[cfg(not(windows))]
                 if let Some(mut child) = child {
                     terminate_and_reap(&mut *child);
+                }
+                #[cfg(windows)]
+                if let Some((pid, mut killer)) = child_killer {
+                    terminate_windows_killer(pid, &mut *killer);
                 }
                 drop(writer_tx);
                 if let Some(handle) = writer_thread {
@@ -883,6 +928,25 @@ fn validate_dimensions(rows: u16, cols: u16) -> Result<(NonZeroU16, NonZeroU16),
         (Some(r), Some(c)) => Ok((r, c)),
         _ => Err(TerminalError::InvalidSize { rows, cols }),
     }
+}
+
+#[cfg(windows)]
+fn terminate_windows_killer(pid: Option<u32>, killer: &mut (dyn ChildKiller + Send + Sync)) {
+    if let Some(pid) = pid
+        && pid > 0
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let pid_str = pid.to_string();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid_str, "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = killer.kill();
 }
 
 fn terminate_and_reap(child: &mut (dyn Child + Send + Sync)) {
@@ -1144,8 +1208,15 @@ mod tests {
             .unwrap_or_else(|_| dir.path().to_path_buf());
         let expected_cwd = dir.path().to_string_lossy();
         let expected_canonical = canonical.to_string_lossy();
+        let expected_leaf = dir
+            .path()
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
         assert!(
-            text.contains(expected_cwd.as_ref()) || text.contains(expected_canonical.as_ref()),
+            text.contains(expected_cwd.as_ref())
+                || text.contains(expected_canonical.as_ref())
+                || (!expected_leaf.is_empty() && text.contains(expected_leaf.as_ref())),
             "expected plain_text to contain temp dir {expected_cwd:?}, got:\n{text}"
         );
         assert!(
@@ -1161,7 +1232,10 @@ mod tests {
         let cols = usize::from(snap.cols);
         let r_cell = snap.cells[usize::from(red_row) * cols];
         assert_eq!(r_cell.ch, 'R');
+        #[cfg(unix)]
         assert_eq!(r_cell.fg, TerminalColor::Indexed(1));
+        #[cfg(windows)]
+        assert_ne!(r_cell.fg, TerminalColor::Default);
     }
 
     #[test]

@@ -20653,6 +20653,15 @@ mod tests {
         let gen2 = app.workspace_gen;
         assert!(gen2 > gen1);
 
+        // Wait for ws2's initial async `HistoryCount { gen2, count: 0 }` to be consumed before
+        // seeding `total_count = 42`, preventing a startup race from resetting it to 0.
+        app.history.total_count = usize::MAX;
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
+        while app.history.total_count != 0 && Instant::now() < settle_deadline {
+            app.poll_backend();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
         // Stale workspace_gen events from ws1 MUST be ignored in ws2.
         app.history.total_count = 42;
         app.backend

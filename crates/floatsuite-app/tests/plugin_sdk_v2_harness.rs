@@ -924,13 +924,20 @@ fn sdk_v25_http_tasks_db_table_and_declarative_ui_ergonomics() {
                         if n == 0 {
                             return;
                         }
-                        // TLS ClientHello starts with 0x16 0x03 — reply with plain HTTP 400 so rustls
-                        // immediately receives ASCII 'H' (0x48) -> InvalidContentType!
+                        // TLS ClientHello starts with 0x16 0x03 — drain remaining ClientHello
+                        // bytes before replying with plain HTTP 400 + graceful shutdown so Windows
+                        // Winsock does not emit TCP RST (os error 10054) before rustls reads 'H'.
                         if peek[0] == 0x16 {
+                            let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
+                            let mut drain = [0u8; 4096];
+                            let _ = s.read(&mut drain);
                             let _ = s.write_all(
                                 b"HTTP/1.1 400 Bad Request\r\nContent-Length: 10\r\nConnection: close\r\n\r\nPLAIN-HTTP",
                             );
                             let _ = s.flush();
+                            let _ = s.shutdown(std::net::Shutdown::Write);
+                            let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                            let _ = s.read(&mut drain);
                             return;
                         }
                         let rest = read_http_req(&mut s);
