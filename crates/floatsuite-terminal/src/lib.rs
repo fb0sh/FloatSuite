@@ -958,7 +958,11 @@ mod tests {
         {
             Some("/bin/sh".to_owned())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Some("cmd.exe".to_owned())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             None
         }
@@ -1060,9 +1064,11 @@ mod tests {
         )
         .expect("spawn shell");
 
-        session
-            .write_bytes(b"pwd && printf '\\033[31mRED\\033[0m\\n' && exit\n")
-            .expect("write command");
+        #[cfg(unix)]
+        let cmd: &[u8] = b"pwd && printf '\\033[31mRED\\033[0m\\n' && exit\n";
+        #[cfg(windows)]
+        let cmd: &[u8] = b"cd & echo \x1b[31mRED\x1b[0m& exit\r\n";
+        session.write_bytes(cmd).expect("write command");
 
         wait_for_exit(&session, Duration::from_secs(5));
 
@@ -1160,7 +1166,7 @@ mod tests {
             TerminalConfig {
                 cwd: dir.path().to_path_buf(),
                 rows: 5,
-                cols: 40,
+                cols: 120,
                 shell: test_shell(),
                 scrollback: 100,
             },
@@ -1168,11 +1174,13 @@ mod tests {
         )
         .expect("spawn shell");
 
-        session
-            .write_bytes(
-                b"i=1; while [ $i -le 15 ]; do printf 'LINE-%02d\\n' $i; i=$((i+1)); done; exit\n",
-            )
-            .expect("write loop");
+        #[cfg(unix)]
+        let loop_cmd: &[u8] =
+            b"i=1; while [ $i -le 15 ]; do printf 'LINE-%02d\\n' $i; i=$((i+1)); done; exit\n";
+        #[cfg(windows)]
+        let loop_cmd: &[u8] =
+            b"for /L %i in (1,1,9) do @echo LINE-0%i\r\nfor /L %i in (10,1,15) do @echo LINE-%i\r\nexit\r\n";
+        session.write_bytes(loop_cmd).expect("write loop");
 
         wait_for_exit(&session, Duration::from_secs(5));
 
@@ -1184,13 +1192,26 @@ mod tests {
         );
         assert!(session.plain_text().contains("LINE-15"));
 
-        session.set_scrollback_offset(live.scrollback_len);
-        let scrolled = session.snapshot();
-        assert!(!scrolled.cursor_visible);
+        // Older output (LINE-01) must become visible once scrolled back into scrollback history.
+        // Check across offsets in case the shell's initial prompt/echo occupies top scrollback rows.
+        let mut found_line_01 = false;
+        let mut saw_hidden_cursor = false;
+        for offset in (1..=live.scrollback_len).rev() {
+            session.set_scrollback_offset(offset);
+            let scrolled = session.snapshot();
+            if !scrolled.cursor_visible {
+                saw_hidden_cursor = true;
+            }
+            if session.plain_text().contains("LINE-01") {
+                found_line_01 = true;
+                break;
+            }
+        }
+        assert!(saw_hidden_cursor, "scrolled viewport must hide live cursor");
         assert!(
-            session.plain_text().contains("LINE-01"),
-            "expected scrollback view to contain LINE-01, got:\n{}",
-            session.plain_text()
+            found_line_01,
+            "expected scrollback history (len={}) to contain LINE-01",
+            live.scrollback_len
         );
 
         session.set_scrollback_offset(0);
@@ -1343,11 +1364,12 @@ mod tests {
         assert_eq!(session.revision(), rev_after_resize);
 
         // Output and exit advance revision monotonically.
-        session
-            .write_bytes(
-                b"i=1; while [ $i -le 15 ]; do printf 'REV-%02d\\n' $i; i=$((i+1)); done; exit\n",
-            )
-            .expect("write loop");
+        #[cfg(unix)]
+        let rev_cmd: &[u8] =
+            b"i=1; while [ $i -le 15 ]; do printf 'REV-%02d\\n' $i; i=$((i+1)); done; exit\n";
+        #[cfg(windows)]
+        let rev_cmd: &[u8] = b"for /L %i in (1,1,15) do @echo REV-%i\r\nexit\r\n";
+        session.write_bytes(rev_cmd).expect("write loop");
         wait_for_exit(&session, Duration::from_secs(5));
         let rev_after_exit = session.revision();
         assert!(rev_after_exit > rev_after_resize);
@@ -1442,11 +1464,11 @@ mod tests {
         )
         .expect("spawn shell");
 
-        session
-            .write_bytes(
-                b"i=1; while [ $i -le 1500 ]; do printf 'FLOOD_%04d\\n' $i; i=$((i+1)); done; echo FLOOD_END; exit\n",
-            )
-            .expect("write flood");
+        #[cfg(unix)]
+        let flood_cmd: &[u8] = b"i=1; while [ $i -le 1500 ]; do printf 'FLOOD_%04d\\n' $i; i=$((i+1)); done; echo FLOOD_END; exit\n";
+        #[cfg(windows)]
+        let flood_cmd: &[u8] = b"for /L %i in (1,1,1500) do @echo FLOOD_%i\r\necho FLOOD_END\r\nexit\r\n";
+        session.write_bytes(flood_cmd).expect("write flood");
         wait_for_exit(&session, Duration::from_secs(10));
 
         let text = session.plain_text();
@@ -1502,9 +1524,13 @@ mod tests {
         )
         .expect("spawn shell");
 
-        session
-            .write_bytes(b"printf 'LINE_ONE_LONG_CONTENT\\nLINE_TWO_LONG_CONTENT\\nLINE_THREE\\n'\n")
-            .expect("write");
+        #[cfg(unix)]
+        let lines_cmd: &[u8] =
+            b"printf 'LINE_ONE_LONG_CONTENT\\nLINE_TWO_LONG_CONTENT\\nLINE_THREE\\n'\n";
+        #[cfg(windows)]
+        let lines_cmd: &[u8] =
+            b"echo LINE_ONE_LONG_CONTENT& echo LINE_TWO_LONG_CONTENT& echo LINE_THREE\r\n";
+        session.write_bytes(lines_cmd).expect("write");
         let deadline = Instant::now() + Duration::from_secs(2);
         while !session.plain_text().contains("LINE_THREE") {
             assert!(Instant::now() < deadline);

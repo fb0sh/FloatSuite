@@ -443,6 +443,7 @@ fn classify_http_error(msg: &str) -> HttpErrorKind {
     if low.contains("timed out")
         || low.contains("timeout")
         || low.contains("hook deadline exceeded")
+        || low.contains("os error 10060")
     {
         return HttpErrorKind::Timeout;
     }
@@ -474,7 +475,11 @@ fn classify_http_error(msg: &str) -> HttpErrorKind {
     {
         return HttpErrorKind::BodyLimit;
     }
-    if low.contains("connection refused") || low.contains("econnrefused") {
+    if low.contains("connection refused")
+        || low.contains("econnrefused")
+        || low.contains("actively refused")
+        || low.contains("os error 10061")
+    {
         return HttpErrorKind::ConnectRefused;
     }
     if low.contains("failed to lookup address")
@@ -483,6 +488,8 @@ fn classify_http_error(msg: &str) -> HttpErrorKind {
         || low.contains("no such host")
         || low.contains("dns")
         || low.contains("temporary failure in name resolution")
+        || low.contains("os error 11001")
+        || low.contains("os error 11002")
     {
         return HttpErrorKind::Dns;
     }
@@ -5289,5 +5296,23 @@ mod tests {
         assert!(!parsed.serial_hex.is_empty());
         assert!(!parsed.not_before.is_empty());
         assert!(!parsed.not_after.is_empty());
+    }
+
+    #[test]
+    fn classify_http_error_handles_windows_winsock_messages() {
+        assert_eq!(
+            classify_http_error(
+                "connect error: 127.0.0.1:59067: No connection could be made because the target machine actively refused it. (os error 10061)"
+            ),
+            HttpErrorKind::ConnectRefused
+        );
+        assert_eq!(
+            classify_http_error("connect error: A connection attempt failed (os error 10060)"),
+            HttpErrorKind::Timeout
+        );
+        assert_eq!(
+            classify_http_error("lookup failed: No such host is known. (os error 11001)"),
+            HttpErrorKind::Dns
+        );
     }
 }
