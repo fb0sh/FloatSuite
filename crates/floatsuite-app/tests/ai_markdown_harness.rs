@@ -1350,17 +1350,21 @@ fn ai_composer_at_mention_picks_workspace_file_and_injects_context() {
         "binary .db files must be excluded from text @ file mentions"
     );
 
-    // 2) Arrow Down / Up navigation works while composer stays focused, and Enter picks the
-    //    highlighted item WITHOUT prematurely sending, renders a confirmation pill, and keeps
-    //    composer focused so typing + Enter sends right away!
+    // 2) Arrow Down / Up navigation works while composer stays focused, and Enter attaches the
+    //    highlighted item as a top chip WITHOUT leaving duplicate `@path` text in the textarea!
     h.key(Key::Down);
     h.frame();
     h.key(Key::Enter);
     h.frame();
     assert!(
-        h.app.ai.input.starts_with('@') && h.app.ai.input.ends_with(' '),
-        "Down + Enter must pick highlighted mention with trailing space, got {:?}",
+        h.app.ai.input.is_empty(),
+        "Down + Enter must strip temporary @ query from input once attached as chip, got {:?}",
         h.app.ai.input
+    );
+    assert_eq!(
+        h.app.ai.attached_mentions.len(),
+        1,
+        "Down + Enter must attach the selected mention into ai.attached_mentions"
     );
     assert!(
         h.app.ai.input_focused,
@@ -1372,11 +1376,12 @@ fn ai_composer_at_mention_picks_workspace_file_and_injects_context() {
     );
     assert!(
         h.find(Role::Button, "引用文件 src/scanner.rs").is_none(),
-        "mention popup must close after inserting trailing space"
+        "mention popup must close after attaching chip"
     );
 
-    // Clear and also test typing `@scan` -> Enter -> confirmation chip -> Enter to send!
+    // Clear and also test typing `@scan` -> Enter -> chip only (clean textarea) -> type + Enter to send!
     h.app.ai.input.clear();
+    h.app.ai.attached_mentions.clear();
     h.frame();
     h.click(Role::MultilineTextInput, "AI 输入框");
     h.frame();
@@ -1392,12 +1397,13 @@ fn ai_composer_at_mention_picks_workspace_file_and_injects_context() {
     h.key(Key::Enter);
     h.frame();
     assert_eq!(
-        h.app.ai.input, "@src/scanner.rs ",
-        "pressing Enter on @ mention popup must insert '@src/scanner.rs ' instead of sending"
+        h.app.ai.input, "",
+        "pressing Enter on @ mention popup must remove '@scan' from textarea once attached as chip"
     );
+    assert_eq!(h.app.ai.attached_mentions, vec!["src/scanner.rs".to_owned()]);
     assert!(
         h.app.ai.input_focused,
-        "composer must KEEP focus after inserting @src/scanner.rs"
+        "composer must KEEP focus after attaching src/scanner.rs chip"
     );
     assert!(
         h.find(Role::Button, "移除引用文件 src/scanner.rs").is_some(),
@@ -1416,7 +1422,15 @@ fn ai_composer_at_mention_picks_workspace_file_and_injects_context() {
         .iter()
         .find(|m| m.role == AiRole::User)
         .expect("pressing Enter after @ mention must send user message");
-    assert_eq!(user_msg.content, "@src/scanner.rs 请审查实现");
+    assert_eq!(user_msg.content, "请审查实现");
+    assert!(
+        user_msg
+            .context_label
+            .as_deref()
+            .is_some_and(|l| l.contains("@scanner.rs")),
+        "sent user message should show attached mention label, got: {:?}",
+        user_msg.context_label
+    );
     assert!(
         user_msg
             .wire_content
@@ -1425,9 +1439,10 @@ fn ai_composer_at_mention_picks_workspace_file_and_injects_context() {
         user_msg.wire_content
     );
     assert!(user_msg.wire_content.contains("pub fn scan_target()"));
+    assert!(h.app.ai.attached_mentions.is_empty());
 
-    // 4) Folder @ mention: typing `@src` offers folder `src/`, clicking inserts `@src/ `,
-    //    renders removable chip, and sending expands `<folder path="src/">` with tree & files!
+    // 4) Folder @ mention: typing `@src` offers folder `src/`, clicking attaches chip with clean
+    //    textarea, and sending expands `<folder path="src/">` with tree & files!
     h.app.ai.sending = false;
     h.app.ai.messages.clear();
     h.app.ai.input.clear();
@@ -1442,7 +1457,8 @@ fn ai_composer_at_mention_picks_workspace_file_and_injects_context() {
     );
     h.click(Role::Button, "引用目录 src/");
     h.frame();
-    assert_eq!(h.app.ai.input, "@src/ ");
+    assert_eq!(h.app.ai.input, "");
+    assert_eq!(h.app.ai.attached_mentions, vec!["src/".to_owned()]);
     assert!(
         h.find(Role::Button, "移除引用文件 src/").is_some(),
         "accepted folder @ mention must show a removable confirmation chip"
@@ -1458,7 +1474,7 @@ fn ai_composer_at_mention_picks_workspace_file_and_injects_context() {
         .iter()
         .find(|m| m.role == AiRole::User)
         .expect("sending after @src/ must create user message");
-    assert_eq!(folder_msg.content, "@src/ 总结这个目录");
+    assert_eq!(folder_msg.content, "总结这个目录");
     assert!(
         folder_msg.wire_content.contains("<folder path=\"src/\">")
             && folder_msg.wire_content.contains("scanner.rs")

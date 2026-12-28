@@ -1376,7 +1376,35 @@ pub fn expand_prompt_file_mentions(
     global_root: Option<&Path>,
     prompt: &str,
 ) -> String {
-    let mentions = extract_file_mentions(prompt);
+    expand_prompt_file_mentions_with_attached(workspace_root, global_root, &[], prompt)
+}
+
+/// Expands explicitly attached `@` file/folder chips (`attached_mentions`) together with any
+/// inline `@path` tokens in `prompt` into a prepended `<referenced_files>` context block.
+pub fn expand_prompt_file_mentions_with_attached(
+    workspace_root: &Path,
+    global_root: Option<&Path>,
+    attached_mentions: &[String],
+    prompt: &str,
+) -> String {
+    let mut mentions: Vec<String> = Vec::new();
+    for m in attached_mentions {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() && !mentions.iter().any(|e| e == trimmed) {
+            mentions.push(trimmed.to_owned());
+            if mentions.len() >= MAX_MENTION_FILES {
+                break;
+            }
+        }
+    }
+    for m in extract_file_mentions(prompt) {
+        if mentions.len() >= MAX_MENTION_FILES {
+            break;
+        }
+        if !mentions.iter().any(|e| e == &m) {
+            mentions.push(m);
+        }
+    }
     if mentions.is_empty() {
         return prompt.to_owned();
     }

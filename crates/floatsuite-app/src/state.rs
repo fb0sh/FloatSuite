@@ -2312,6 +2312,7 @@ pub struct AiQueuedPrompt {
     pub id: u64,
     pub prompt: String,
     pub attached_context: Option<AiAttachedContext>,
+    pub attached_mentions: Vec<String>,
     pub images: Vec<AiImageAttachment>,
 }
 
@@ -2357,6 +2358,7 @@ pub struct AiChatMessage {
 pub struct PendingAiTurnAfterCompact {
     pub prompt: String,
     pub attached_context: Option<AiAttachedContext>,
+    pub attached_mentions: Vec<String>,
     pub images: Vec<AiImageAttachment>,
 }
 
@@ -2483,6 +2485,7 @@ pub struct AiState {
     pub sending: bool,
     pub thinking_started_at: Option<std::time::Instant>,
     pub attached_context: Option<AiAttachedContext>,
+    pub attached_mentions: Vec<String>,
     pub pending_images: Vec<AiImageAttachment>,
     pub queued_prompts: Vec<AiQueuedPrompt>,
     pub next_attachment_id: u64,
@@ -4215,7 +4218,8 @@ impl FloatSuiteApp {
                 self.bump_ai_session_gen();
                 self.ai.messages.clear();
                 self.ai.attached_context = None;
-                self.ai.pending_images.clear();
+                self.ai.attached_mentions.clear();
+        self.ai.pending_images.clear();
                 self.ai.queued_prompts.clear();
                 self.ai.last_error = None;
                 self.ai.plugin_draft = None;
@@ -4938,6 +4942,7 @@ impl FloatSuiteApp {
         self.ai.save_pending = parked.save_pending;
         self.ai.last_checkpoint_at = parked.last_checkpoint_at;
         self.ai.attached_context = None;
+        self.ai.attached_mentions.clear();
         self.ai.pending_images.clear();
         self.ai.scroll_to_bottom_requested = true;
     }
@@ -5154,6 +5159,7 @@ impl FloatSuiteApp {
         self.bump_ai_session_gen();
         self.ai.messages.clear();
         self.ai.attached_context = None;
+        self.ai.attached_mentions.clear();
         self.ai.pending_images.clear();
         self.ai.queued_prompts.clear();
         self.ai.last_error = None;
@@ -7425,11 +7431,13 @@ impl FloatSuiteApp {
             return;
         }
         let images = std::mem::take(&mut self.ai.pending_images);
+        let mentions = std::mem::take(&mut self.ai.attached_mentions);
         if prompt.is_empty() && images.is_empty() {
+            self.ai.attached_mentions = mentions;
             return;
         }
         let attached = self.ai.attached_context.take();
-        self.send_ai_prompt_with_images(prompt, attached, images);
+        self.send_ai_prompt_with_attachments(prompt, attached, mentions, images);
     }
 
     /// Queues the current composer input (text/images/context) to run automatically after the
@@ -7448,6 +7456,7 @@ impl FloatSuiteApp {
         }
         let prompt = self.ai.input.trim().to_owned();
         let attached = self.ai.attached_context.take();
+        let mentions = std::mem::take(&mut self.ai.attached_mentions);
         let images = std::mem::take(&mut self.ai.pending_images);
         self.ai.input.clear();
         self.ai.next_attachment_id = self.ai.next_attachment_id.saturating_add(1);
@@ -7456,6 +7465,7 @@ impl FloatSuiteApp {
             id,
             prompt,
             attached_context: attached,
+            attached_mentions: mentions,
             images,
         });
         self.ai.last_error = None;
@@ -7472,20 +7482,22 @@ impl FloatSuiteApp {
         if self.ai_composer_has_content() {
             let prompt = self.ai.input.trim().to_owned();
             let attached = self.ai.attached_context.take();
+            let mentions = std::mem::take(&mut self.ai.attached_mentions);
             let images = std::mem::take(&mut self.ai.pending_images);
             self.ai.input.clear();
             if self.ai.sending {
                 self.stop_ai_chat();
             }
-            self.send_ai_prompt_with_images(prompt, attached, images);
+            self.send_ai_prompt_with_attachments(prompt, attached, mentions, images);
         } else if !self.ai.queued_prompts.is_empty() {
             let queued = self.ai.queued_prompts.remove(0);
             if self.ai.sending {
                 self.stop_ai_chat();
             }
-            self.send_ai_prompt_with_images(
+            self.send_ai_prompt_with_attachments(
                 queued.prompt,
                 queued.attached_context,
+                queued.attached_mentions,
                 queued.images,
             );
         }
@@ -7500,7 +7512,12 @@ impl FloatSuiteApp {
         if self.ai.sending {
             self.stop_ai_chat();
         }
-        self.send_ai_prompt_with_images(queued.prompt, queued.attached_context, queued.images);
+        self.send_ai_prompt_with_attachments(
+            queued.prompt,
+            queued.attached_context,
+            queued.attached_mentions,
+            queued.images,
+        );
     }
 
     /// Removes a queued follow-up prompt without sending it.
@@ -7708,6 +7725,7 @@ impl FloatSuiteApp {
         self.ai.messages.clear();
         self.ai.input.clear();
         self.ai.attached_context = None;
+        self.ai.attached_mentions.clear();
         self.ai.pending_images.clear();
         self.ai.queued_prompts.clear();
         self.ai.last_error = None;
@@ -8178,6 +8196,18 @@ impl FloatSuiteApp {
         attached: Option<AiAttachedContext>,
         images: Vec<AiImageAttachment>,
     ) {
+        self.send_ai_prompt_with_attachments(prompt, attached, Vec::new(), images);
+    }
+
+    /// Sends an explicit prompt with optional attached HTTP context, `@` file/folder mentions,
+    /// and image attachments.
+    pub fn send_ai_prompt_with_attachments(
+        &mut self,
+        prompt: String,
+        attached: Option<AiAttachedContext>,
+        attached_mentions: Vec<String>,
+        images: Vec<AiImageAttachment>,
+    ) {
         if self.ai.sending || self.ai.compacting {
             return;
         }
@@ -8199,19 +8229,21 @@ impl FloatSuiteApp {
                 self.ai.pending_after_compact = Some(PendingAiTurnAfterCompact {
                     prompt,
                     attached_context: attached,
+                    attached_mentions,
                     images,
                 });
                 self.start_ai_compaction(None, true);
                 return;
             }
         }
-        self.send_ai_prompt_with_images_inner(prompt, attached, images);
+        self.send_ai_prompt_with_images_inner(prompt, attached, attached_mentions, images);
     }
 
     fn send_ai_prompt_with_images_inner(
         &mut self,
         prompt: String,
         attached: Option<AiAttachedContext>,
+        attached_mentions: Vec<String>,
         images: Vec<AiImageAttachment>,
     ) {
         if self.ai.sending {
@@ -8219,13 +8251,32 @@ impl FloatSuiteApp {
         }
         let cfg = self.build_ai_chat_config();
         let prompt_for_wire = match self.workspace.as_ref() {
-            Some(ws) if prompt.contains('@') => crate::ai_tools::expand_prompt_file_mentions(
-                &ws.root,
-                Some(&self.global_dir.root),
-                &prompt,
-            ),
+            Some(ws) if !attached_mentions.is_empty() || prompt.contains('@') => {
+                crate::ai_tools::expand_prompt_file_mentions_with_attached(
+                    &ws.root,
+                    Some(&self.global_dir.root),
+                    &attached_mentions,
+                    &prompt,
+                )
+            }
             _ => prompt.clone(),
         };
+        let mention_label = (!attached_mentions.is_empty()).then(|| {
+            attached_mentions
+                .iter()
+                .map(|m| {
+                    let is_dir = m.ends_with('/');
+                    let t = m.trim_end_matches('/');
+                    let base = t.rsplit('/').next().unwrap_or(t);
+                    if is_dir {
+                        format!("@{base}/")
+                    } else {
+                        format!("@{base}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("  ")
+        });
         let (context_label, wire_content) = match attached {
             Some(ctx) => {
                 let wire = if prompt_for_wire.is_empty() {
@@ -8233,9 +8284,13 @@ impl FloatSuiteApp {
                 } else {
                     format!("{}\n\n{}", ctx.payload, prompt_for_wire)
                 };
-                (Some(ctx.label), wire)
+                let label = match mention_label {
+                    Some(ml) => format!("{}  ·  {ml}", ctx.label),
+                    None => ctx.label,
+                };
+                (Some(label), wire)
             }
-            None => (None, prompt_for_wire),
+            None => (mention_label, prompt_for_wire),
         };
         self.ai.next_msg_id = self.ai.next_msg_id.saturating_add(1);
         let user_id = self.ai.next_msg_id;
@@ -8318,6 +8373,7 @@ impl FloatSuiteApp {
                 self.send_ai_prompt_with_images_inner(
                     pending.prompt,
                     pending.attached_context,
+                    pending.attached_mentions,
                     pending.images,
                 );
             }
@@ -8351,6 +8407,7 @@ impl FloatSuiteApp {
                 self.send_ai_prompt_with_images_inner(
                     pending.prompt,
                     pending.attached_context,
+                    pending.attached_mentions,
                     pending.images,
                 );
             }
@@ -14499,9 +14556,10 @@ impl FloatSuiteApp {
                                     && !self.ai.queued_prompts.is_empty()
                                 {
                                     let next = self.ai.queued_prompts.remove(0);
-                                    self.send_ai_prompt_with_images(
+                                    self.send_ai_prompt_with_attachments(
                                         next.prompt,
                                         next.attached_context,
+                                        next.attached_mentions,
                                         next.images,
                                     );
                                 }
@@ -14650,6 +14708,7 @@ impl FloatSuiteApp {
                             self.send_ai_prompt_with_images_inner(
                                 pending.prompt,
                                 pending.attached_context,
+                                pending.attached_mentions,
                                 pending.images,
                             );
                         }

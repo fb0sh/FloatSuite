@@ -283,6 +283,7 @@ fn show_ai_surface(
     let model_info_error = ai.model_info_error.as_deref();
     let attached_label = ai.attached_context.as_ref().map(|c| c.label.as_str());
     let ai_input = &mut ai.input;
+    let ai_attached_mentions = &mut ai.attached_mentions;
     let ai_model_filter = &mut ai.model_filter;
     let ai_scroll_to_bottom = &mut ai.scroll_to_bottom_requested;
     let ai_focus_input = &mut ai.focus_input_requested;
@@ -1552,27 +1553,30 @@ fn show_ai_surface(
                             });
                         }
 
-                        // Completed `@file` mention pills for immediate visual feedback + removal
-                        let completed_mentions: Vec<String> = if has_workspace
-                            && ai_input.contains('@')
-                        {
+                        // Attached `@file` / `@folder` chips (stored cleanly in `ai.attached_mentions`
+                        // without duplicating raw `@path` text inside the composer input, plus any
+                        // manually typed inline `@path` tokens).
+                        let mut display_mentions: Vec<String> = ai_attached_mentions.clone();
+                        if has_workspace && ai_input.contains('@') {
                             let prefix = match mention_active_info.as_ref() {
                                 Some((at_idx, _)) if mention_popup_open => &ai_input[..*at_idx],
                                 _ => ai_input.as_str(),
                             };
-                            crate::ai_tools::extract_file_mentions(prefix)
-                        } else {
-                            Vec::new()
-                        };
+                            for m in crate::ai_tools::extract_file_mentions(prefix) {
+                                if !display_mentions.iter().any(|e| e == &m) {
+                                    display_mentions.push(m);
+                                }
+                            }
+                        }
                         let mut remove_mention_path: Option<String> = None;
-                        if !completed_mentions.is_empty() {
+                        if !display_mentions.is_empty() {
                             ui.key("ai_mention_chips", |ui| {
                                 ui.flow()
                                     .w_fill()
                                     .gap_x(5)
                                     .gap_y(4)
                                     .children(|ui| {
-                                        for mpath in &completed_mentions {
+                                        for mpath in &display_mentions {
                                             let is_dir_mention = mpath.ends_with('/');
                                             let trimmed_m = mpath.trim_end_matches('/');
                                             let short_name = if is_dir_mention {
@@ -1642,6 +1646,7 @@ fn show_ai_surface(
                             });
                         }
                         if let Some(rm) = remove_mention_path {
+                            ai_attached_mentions.retain(|p| p != &rm);
                             remove_file_mention_from_input(ai_input, &rm);
                             *ai_focus_input = true;
                         }
@@ -1718,8 +1723,14 @@ fn show_ai_surface(
                             && at_idx <= ai_input.len()
                             && ai_input.is_char_boundary(at_idx)
                         {
-                            let formatted = format_mention_insertion(&insert_path);
-                            ai_input.replace_range(at_idx.., &formatted);
+                            // Remove the temporary `@query` token from the input text and attach
+                            // it cleanly as a top-bar chip (no redundant `@path` left in textarea).
+                            ai_input.truncate(at_idx);
+                            if !ai_attached_mentions.iter().any(|p| p == &insert_path)
+                                && ai_attached_mentions.len() < 8
+                            {
+                                ai_attached_mentions.push(insert_path);
+                            }
                             *ai_focus_input = true;
                             move_caret_to_end = true;
                             ui.local_mut(mention_state_key, MentionPopupState::default, |st| {
@@ -1731,11 +1742,11 @@ fn show_ai_surface(
 
                         let placeholder = if sending {
                             format!(
-                                "继续输入…（@ 引用文件，Enter 排队，{mod_key}Enter 立即打断，{mod_key}V 贴图）"
+                                "继续输入…（@ 引用文件或目录，Enter 排队，{mod_key}Enter 立即打断，{mod_key}V 贴图）"
                             )
                         } else {
                             format!(
-                                "问点什么…（@ 引用文件，Enter 发送，Shift+Enter 换行，{mod_key}V 贴图）"
+                                "问点什么…（@ 引用文件或目录，Enter 发送，Shift+Enter 换行，{mod_key}V 贴图）"
                             )
                         };
 
@@ -3529,14 +3540,6 @@ fn active_mention_query(input: &str) -> Option<(usize, &str)> {
         return None;
     }
     Some((at_idx, &input[at_idx + 1..]))
-}
-
-fn format_mention_insertion(insert_path: &str) -> String {
-    if insert_path.chars().any(char::is_whitespace) {
-        format!("@\"{insert_path}\" ")
-    } else {
-        format!("@{insert_path} ")
-    }
 }
 
 fn remove_file_mention_from_input(input: &mut String, target_path: &str) {
