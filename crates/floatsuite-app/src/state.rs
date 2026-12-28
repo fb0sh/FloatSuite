@@ -15715,6 +15715,39 @@ mod tests {
 
     #[test]
     fn ai_system_prompt_covers_all_plugin_hooks_and_host_apis() {
+        // 1) `AGENTS.md` (`AI_SYSTEM_PROMPT`) MUST stay a thin navigation + hard-rules layer
+        //    so every AI turn starts light (~1K tokens) and pulls full specs from `~/.floatsuite/docs/`.
+        let prompt_tokens = estimate_tokens(AI_SYSTEM_PROMPT);
+        assert!(
+            prompt_tokens < 1_800,
+            "DEFAULT_AGENTS_MD must stay a thin layer (< 1800 est tokens), got {prompt_tokens}"
+        );
+        for core_needle in [
+            "~/.floatsuite/docs/PLUGIN_SDK.md",
+            "~/.floatsuite/docs/AGENT_TOOLS.md",
+            "~/.floatsuite/docs/TOML_UI.md",
+            "package.json",
+            "get_active_context",
+            "check_plugin",
+            "floatsuite.cache",
+            "floatsuite.task.spawn",
+            "floatsuite.data",
+            "read_file",
+        ] {
+            assert!(
+                AI_SYSTEM_PROMPT.contains(core_needle),
+                "thin AI_SYSTEM_PROMPT is missing core reference: {core_needle}"
+            );
+        }
+
+        // 2) Detailed plugin hooks, host APIs, TOML UI schema, and tool workflows live in the
+        //    auto-synced `~/.floatsuite/docs/*.md` corpus.
+        let full_docs = format!(
+            "{}\n{}\n{}",
+            floatsuite_core::workspace::DEFAULT_PLUGIN_SDK_DOC_MD,
+            floatsuite_core::workspace::DEFAULT_AGENT_TOOLS_DOC_MD,
+            floatsuite_core::workspace::DEFAULT_TOML_UI_DOC_MD,
+        );
         for needle in [
             // Hooks & package.json manifest
             "package.json",
@@ -15727,6 +15760,8 @@ mod tests {
             "render(ctx)",
             "onEvent",
             "getHeader(name)",
+            "headerHash",
+            "bodyHash",
             "bodyBytes",
             "autoContentLength",
             "replaceRepeater",
@@ -15740,15 +15775,17 @@ mod tests {
             "repeater.response",
             "\"folder\"",
             "\"editor\"",
-            // Per-plugin workspace data directory & optional SQLite (project-level only)
+            // Cross-pool cache & per-plugin workspace data directory
             "globalThis.floatsuite",
+            "floatsuite.cache",
+            "setIfAbsent",
             "floatsuite.data",
             "floatsuite.data.sqlite",
             "writeJson",
             "appendJsonl",
             "readJsonl",
             "queryOne",
-            // Native crypto / encoding / compress / log
+            // Native crypto / encoding / compress / log / TLS
             "floatsuite.crypto",
             "md5Bytes",
             "hmacSha256",
@@ -15761,6 +15798,7 @@ mod tests {
             "floatsuite.compress",
             "gzipDecompress",
             "floatsuite.log",
+            "floatsuite.tls.certInfo",
             // Agent plugin check & diagnostics tools
             "check_plugin",
             "get_plugin_diagnostics",
@@ -15797,6 +15835,7 @@ mod tests {
             "floatsuite.repeater.open",
             "floatsuite.terminal.run",
             "floatsuite.httpUtil",
+            "faviconHash",
             "murmur3",
             // Plugin SDK v2 golden path
             "floatsuite.http.client",
@@ -15816,10 +15855,13 @@ mod tests {
             "actions?:",
             "confirm?",
             "changeEvent",
+            // Visual TOML metadata spec
+            "[layout.groups.",
+            "[layout.fields.",
         ] {
             assert!(
-                AI_SYSTEM_PROMPT.contains(needle),
-                "AI_SYSTEM_PROMPT is missing plugin capability: {needle}"
+                full_docs.contains(needle),
+                "~/.floatsuite/docs/ corpus is missing capability: {needle}"
             );
         }
     }

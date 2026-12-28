@@ -2729,7 +2729,8 @@ fn ai_sidebar_chats_with_openai_compatible_endpoint_and_saves_generated_plugin()
     assert!(raw.contains("\"max_tokens\":131072"));
     assert!(raw.contains("\"reasoning_effort\":\"high\""));
     assert!(raw.contains("帮我写一个给请求加时间戳头的插件"));
-    assert!(raw.contains("FloatSuite 插件契约"));
+    assert!(raw.contains("~/.floatsuite/docs/PLUGIN_SDK.md"));
+    assert!(raw.contains("核心硬规则"));
     assert_eq!(h.app.ai.messages[0].role, floatsuite_app::state::AiRole::User);
     assert_eq!(h.app.ai.messages[1].role, floatsuite_app::state::AiRole::Assistant);
     assert!(h.app.ai.last_error.is_none());

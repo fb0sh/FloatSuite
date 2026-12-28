@@ -1,0 +1,48 @@
+<!-- FloatSuite 内置维护文档：每次启动时自动与当前版本同步至 ~/.floatsuite/docs/AGENT_TOOLS.md -->
+
+# FloatSuite AI 助手工具与插件开发闭环指南
+
+## 1. 工作区内置工具（8 个）
+
+所有工具均受工作区沙箱保护，严禁逃逸工作区或覆写 `history.flow` / `stream.proxy` / `chat/` / `config/`：
+
+1. **`get_active_context()`**：获取当前打开的标签页/文件/插件路径、报错摘要及选中流量。用户提到「当前插件 / 这个脚本 / 这个文件」时，**先调用此工具定位路径，不要向用户索要源码**。
+2. **`list_files(path?, max_depth?)`**：列出工作区目录或 `~/.floatsuite/plugins` 下的文件树。
+3. **`search_files(query, path?)`**：在工作区或全局插件目录内全文检索代码与文本。
+4. **`read_file(path, start_line?, end_line?)`**：按行分页读取工作区文件、全局插件 `~/.floatsuite/plugins/<name>.plugin/...`，以及只读文档 `~/.floatsuite/docs/*.md`、`~/.floatsuite/AGENTS.md`。
+5. **`edit_file(path, target, replacement, replace_all?)`**：对已有文件执行精确查找替换。
+6. **`write_file(path, content, overwrite?)`**：新建或覆写文件（自动创建父目录并触发插件热重载）。
+7. **`check_plugin(path, test_request?, test_response?, test_event?, test_task?)`**：在独立隔离的 QuickJS + 临时 `.floatsuite/data/` 沙箱中编译并 dry-run `.plugin/` 目录包（支持传目录、入口或包内任意子模块路径），校验语法、`package.json` / `manifest`、`render(ctx)` 页面 Schema（报错附出错列附近 JSON 片段），以及模拟流量/事件/`test_task`（自动同步试跑被 `spawn` 的 `onTask`）写入后的 `render(ctx)` 复测；报告显式列出 `unreached_hooks` 与捕获的 `logs`（零副作用，不污染磁盘）。
+8. **`get_plugin_diagnostics(plugin?)`**：读取工作台已加载插件的实时状态、命中次数、编译/渲染错误及最近 `floatsuite.log` 日志。
+
+---
+
+## 2. 权限与信任边界
+
+- **工作区信任**：只有用户手动信任的工作区才会加载插件并允许 AI 写入工作区文件。
+- **全局插件库 `~/.floatsuite/plugins/`**：
+  - 默认**只读**（`list_files` / `read_file` / `search_files` / `check_plugin` 无需确认）。
+  - 用户明确要求新建或修改全局插件（含工作区软链指向的全局插件）时，可调用 `edit_file` / `write_file`，系统会先弹出授权确认框；若用户拒绝，必须尊重决定、不得擅自重试。
+  - `~/.floatsuite/config/` 等敏感配置目录严格禁止访问。
+
+---
+
+## 3. 插件创建 / 修改 / 修复闭环
+
+1. **目录包格式**：新建插件必须写入 `.floatsuite/plugins/<name>.plugin/package.json` + `index.js`（可拆分 `./lib/*.js` 与 `./rules.json` / 字典资源），严禁单文件 `.plugin` 或 `.js`。
+2. **必跑验证**：每次修改或新建 `.plugin/` 内任意文件后，**必须**调用 `check_plugin` 验证；若插件导出了 `onRequest` / `onResponse`，应传入贴近场景的 `test_request` / `test_response` 触发数据写入后的 `render(ctx)` 复测；若导出了 `onTask`，应传入 `test_task` 覆盖任务逻辑。
+3. **修到绿灯**：若 `check_plugin` 返回 `ok: false`，立即按报错与 JSON 片段调用 `edit_file` 修复并重跑，直到 `ok: true` 后再回复用户。
+4. **大字典与静态资源**：直接用 `write_file` 写入 `.floatsuite/plugins/<name>.plugin/<resource>` 并通过 `floatsuite.bundle.readText` / `readJson` 读取。
+
+---
+
+## 4. 仅展示插件代码时的回复格式
+
+当无需直接改盘、仅在聊天回复中展示插件代码时，只输出一个 ```` ```js ```` 代码块，第一行写包名注释（`.plugin` 后缀，点击「保存插件」会自动保存为 `.floatsuite/plugins/<name>.plugin/` 目录包）：
+
+```js
+// plugin: request-header-note.plugin
+export const manifest = { ... };
+```
+
+其余说明放在代码块外，简短即可。

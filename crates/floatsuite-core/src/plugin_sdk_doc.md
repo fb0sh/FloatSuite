@@ -336,6 +336,12 @@ export function onSearch(query, ctx) {
   - **v2 便捷方法**：`res.header(name)`、`res.headersAll(name)`、`res.json(fallback?)`、`res.cookies`、`res.setCookies`
 - **`ctx`**（`onAction` / `onEvent`）：
   - **v2 便捷方法**：`ctx.notify(msg, tone?)`、`ctx.copy(text)`、`ctx.setBadge(val, tone?)`、`ctx.openRepeater(overrides?)`、`ctx.sendToTerminal(cmd, opts?)`
+- **`onRequest(req)` 返回值**：返回 `undefined` 放行；`{ drop: true }` 丢弃；或返回 patch `{ method?, path?, query?, headers?: { "X-Add": "1", "X-Remove": null }, body?, bodyBytes?, autoContentLength? }`（`autoContentLength` 默认 `true`），也可直接改写 `req` 并 `return req`。
+- **`onResponse(req, res)` 返回值**：返回 `{ status?, reason?, headers?, body?, bodyBytes?, autoContentLength?, tags?: string[], tag?: string, note?: string }` 改写响应并附加 History 标签/备注。
+- **`onAction(actionId, ctx)` 与 `onEvent(eventId, payload, ctx)`**：
+  - `onAction` `ctx` 含 `{ target, request?, response?, file?: { path, relativePath, name, content, bytes }, folder?: { path, relativePath, name }, selection: string | null }`；
+  - 两者均支持返回跨模块动作对象：`{ notify?, copy?, notice?, openRepeater?, saveFile?, sendToAi?: { prompt?, context?, contextLabel?, autoSend? }, sendToTerminal?: { command, run?, newTab? }, openHistory?: { search?, method?, statusClass? }, openFile?: { relativePath }, openDatabase?: { table? }, openPlugin?: { pluginId, eventId?, payload? }, setValues?: { [id]: any } }`；`onAction` 额外支持 `replaceRepeater` / `replaceProxy`（右键 `actions` 支持 `targets`、`group`、`placement`、`order`、`danger`、`separatorBefore`、`requiresSelection`）。
+  - `render(ctx)` 表格行及 `card`/`box`/`code`/`httpView` 支持 `contextMenu`（多级子菜单）与 `context`（自动注入发送到 Repeater/AI/终端/History/cURL 及其他插件右键动作）。
 - **`async` 钩子支持**：`onAction` / `onEvent` / `onTask`（及短耗时 `onRequest` / `onResponse`）均支持 `export async function ...` 与 `await fetch(...)`；QuickJS 会自动排空微任务队列并解包最终返回值。
 
 ### 5.3 声明式页面与 `floatsuite.ui.*` DSL
@@ -418,7 +424,16 @@ export function onSearch(query, ctx) {
 - **工作台联动**：
   - `floatsuite.repeater.open(spec)`：支持传 URL 字符串、`{ url, params?, cookies?, json?, form?, headers?, method? }`、`{ raw, scheme?, host?, port? }`、或 `req` / `history.get(id)` 对象（完整支持多值数组 Header）。
   - `floatsuite.history.{query, get, count, addTag, setTags, setNote}`
-  - `floatsuite.notice.{push, update, dismiss, clear}`、`floatsuite.notify(msg, tone?)`
-  - `floatsuite.badge.{set, clear}`、`floatsuite.clipboard.{read, write}`、`floatsuite.terminal.run(cmd, opts?)`
-- **本机命令与文件**：`floatsuite.exec`、`floatsuite.shell`、`floatsuite.file.*`、`floatsuite.env.*`、`floatsuite.bundle.*`
-- **渗透工具库**：`floatsuite.crypto.*`、`floatsuite.encoding.*`、`floatsuite.compress.*`、`floatsuite.httpUtil.*`（含 SDK v2.6 新增 **`faviconHash(bytes)`**，计算 Shodan / FOFA 标准有符号 MurmurHash3 图标指纹）、`floatsuite.log.{info, warn, error}`
+  - `floatsuite.notice.push({ key?, title?, message, tone?, sticky?, durationMs?, progress?, badge?, countUnread?, actions? })`、`floatsuite.notice.update(key, patch)`、`floatsuite.notice.dismiss(key)`、`floatsuite.notice.clear()`、`floatsuite.notify(msg, tone?)`
+  - `floatsuite.badge.set(count | text | { count?, text?, tone? }, tone?)`、`floatsuite.badge.clear()`、`floatsuite.clipboard.{read, write}`、`floatsuite.terminal.run(cmd, opts?)`
+- **本机命令、自由文件、环境与目录包资源**：
+  - `floatsuite.exec(program, args?, { cwd?, env?, stdin?, timeoutMs?, maxOutputBytes? })`、`floatsuite.shell(command, opts?)`
+  - `floatsuite.file.{readText, readBytes, readLines, readJson, writeText, writeBytes, appendText, exists, stat, list, mkdir, remove}`（单文件上限 `64 MiB`）
+  - `floatsuite.env.{get, all, workspaceDir, pluginDir, proxyAddr, os, arch}`
+  - `floatsuite.bundle.{readText, readBytes, readJson, exists, list, writeText, writeBytes}`（沙箱限当前 `.plugin/` 内，单文件上限 `16 MiB`，禁止覆写入口 `index.js`）
+- **加解密、编解码、压缩、HTTP 工具与日志**（输入均支持 `string | Uint8Array | ArrayBuffer`）：
+  - `floatsuite.crypto`：`md5` / `sha1` / `sha256` / `sha512`（hex）、`md5Bytes` / `sha1Bytes` / `sha256Bytes` / `sha512Bytes`（`Uint8Array`）、`murmur3(data, seed?)`、`hmacSha1` / `hmacSha256` / `hmacSha512(key, data)`、`pbkdf2Sha256(password, salt, iterations, keyLen)`、`aesCbcEncrypt` / `aesCbcDecrypt`、`aesEcbEncrypt` / `aesEcbDecrypt`、`aesGcmEncrypt` / `aesGcmDecrypt`、`randomBytes(n)`、`uuid()`、`randomString(len, charset?)`
+  - `floatsuite.encoding`：`base64Encode` / `base64UrlEncode` / `hexEncode`、`base64Decode` / `base64UrlDecode` / `hexDecode`、`utf8Encode` / `utf8Decode`、`urlEncode` / `urlDecode`、`htmlEncode` / `htmlDecode`、`unicodeEncode` / `unicodeDecode`、`jwtDecode(token)`
+  - `floatsuite.compress`：`gzipCompress` / `gzipDecompress`、`deflate` / `inflate`、`brotliCompress` / `brotliDecompress`（解压上限 `32 MiB`）
+  - `floatsuite.httpUtil`：`parseUrl`、`parseQuery`、`buildQuery`、`parseCookies`、`parseSetCookie`、`parseRawHttp`、`buildRawHttp`、**`faviconHash(bytes)`**（SDK v2.6，Shodan / FOFA 标准有符号 MurmurHash3 图标指纹）
+  - `floatsuite.log.{info, warn, error}`

@@ -20,6 +20,8 @@ const WORKSPACE_META_DIR: &str = ".floatsuite";
 const CONFIG_DIR: &str = "config";
 const DOCS_DIR: &str = "docs";
 const PLUGIN_SDK_DOC_FILENAME: &str = "PLUGIN_SDK.md";
+const TOML_UI_DOC_FILENAME: &str = "TOML_UI.md";
+const AGENT_TOOLS_DOC_FILENAME: &str = "AGENT_TOOLS.md";
 const AGENTS_MD_FILENAME: &str = "AGENTS.md";
 const PROXY_CONFIG_FILENAME: &str = "proxy.toml";
 const PLUGINS_CONFIG_FILENAME: &str = "plugins.toml";
@@ -29,9 +31,16 @@ const AI_CONFIG_FILENAME: &str = "ai.toml";
 /// Built-in human- and AI-readable plugin SDK reference synced to `~/.floatsuite/docs/PLUGIN_SDK.md`.
 pub const DEFAULT_PLUGIN_SDK_DOC_MD: &str = include_str!("plugin_sdk_doc.md");
 
+/// Built-in visual `.toml` UI metadata reference synced to `~/.floatsuite/docs/TOML_UI.md`.
+pub const DEFAULT_TOML_UI_DOC_MD: &str = include_str!("toml_ui_doc.md");
+
+/// Built-in workspace AI tools & plugin verification guide synced to `~/.floatsuite/docs/AGENT_TOOLS.md`.
+pub const DEFAULT_AGENT_TOOLS_DOC_MD: &str = include_str!("agent_tools_doc.md");
+
 /// Built-in default AI assistant rules seeded to `~/.floatsuite/AGENTS.md` on first launch.
 ///
-/// Never overwrites an existing `~/.floatsuite/AGENTS.md` so users can customize their own rules.
+/// Thin navigation & core-rules layer referencing `~/.floatsuite/docs/*.md`; never overwrites an
+/// existing `~/.floatsuite/AGENTS.md` so users can customize their own rules.
 pub const DEFAULT_AGENTS_MD: &str = include_str!("default_agents.md");
 
 const DEFAULT_PROXY_META_TOML: &str = r#"
@@ -1191,13 +1200,19 @@ impl GlobalConfigDir {
         fs::create_dir_all(root.join(PLUGINS_DIR))?;
         fs::create_dir_all(&docs_dir)?;
 
-        let sdk_doc_path = docs_dir.join(PLUGIN_SDK_DOC_FILENAME);
-        let needs_doc_sync = match fs::read(&sdk_doc_path) {
-            Ok(existing) => existing != DEFAULT_PLUGIN_SDK_DOC_MD.as_bytes(),
-            Err(_) => true,
-        };
-        if needs_doc_sync {
-            atomic_write(&sdk_doc_path, DEFAULT_PLUGIN_SDK_DOC_MD.as_bytes())?;
+        for (filename, content) in [
+            (PLUGIN_SDK_DOC_FILENAME, DEFAULT_PLUGIN_SDK_DOC_MD),
+            (TOML_UI_DOC_FILENAME, DEFAULT_TOML_UI_DOC_MD),
+            (AGENT_TOOLS_DOC_FILENAME, DEFAULT_AGENT_TOOLS_DOC_MD),
+        ] {
+            let doc_path = docs_dir.join(filename);
+            let needs_doc_sync = match fs::read(&doc_path) {
+                Ok(existing) => existing != content.as_bytes(),
+                Err(_) => true,
+            };
+            if needs_doc_sync {
+                atomic_write(&doc_path, content.as_bytes())?;
+            }
         }
 
         // Seed `~/.floatsuite/AGENTS.md` only when absent so user rules are never overwritten.
@@ -1246,6 +1261,16 @@ impl GlobalConfigDir {
     /// Returns the path to `<global_root>/docs/PLUGIN_SDK.md`.
     pub fn plugin_sdk_doc_path(&self) -> PathBuf {
         self.docs_dir().join(PLUGIN_SDK_DOC_FILENAME)
+    }
+
+    /// Returns the path to `<global_root>/docs/TOML_UI.md`.
+    pub fn toml_ui_doc_path(&self) -> PathBuf {
+        self.docs_dir().join(TOML_UI_DOC_FILENAME)
+    }
+
+    /// Returns the path to `<global_root>/docs/AGENT_TOOLS.md`.
+    pub fn agent_tools_doc_path(&self) -> PathBuf {
+        self.docs_dir().join(AGENT_TOOLS_DOC_FILENAME)
     }
 
     /// Returns the path to `<global_root>/AGENTS.md` (user-editable AI system rules).
@@ -1300,6 +1325,8 @@ impl GlobalConfigDir {
             self.plugins_dir(),
             self.docs_dir(),
             self.plugin_sdk_doc_path(),
+            self.toml_ui_doc_path(),
+            self.agent_tools_doc_path(),
             self.proxy_config_path(),
             self.plugins_config_path(),
             self.workbench_config_path(),
@@ -4373,6 +4400,10 @@ default = 40
             .find(|n| n.name == "docs")
             .expect("docs node in ~/.floatsuite tree");
         assert!(docs_node.children.iter().any(|n| n.name == "PLUGIN_SDK.md"));
+        assert!(docs_node.children.iter().any(|n| n.name == "TOML_UI.md"));
+        assert!(docs_node.children.iter().any(|n| n.name == "AGENT_TOOLS.md"));
+        assert!(global.is_protected_path(&global.toml_ui_doc_path()));
+        assert!(global.is_protected_path(&global.agent_tools_doc_path()));
 
         global.delete_entry(&renamed).expect("delete custom toml");
         assert!(!renamed.exists());

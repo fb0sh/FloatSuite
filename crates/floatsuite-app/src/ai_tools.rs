@@ -136,7 +136,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "读取当前工作区内指定相对路径的文本文件内容（带行号），支持按行范围分页读取；也支持读取全局插件 `~/.floatsuite/plugins/<name>.plugin/...` 以及只读文档 `~/.floatsuite/docs/PLUGIN_SDK.md`、`~/.floatsuite/AGENTS.md`。",
+                "description": "读取当前工作区内指定相对路径的文本文件内容（带行号），支持按行范围分页读取；也支持读取全局插件 `~/.floatsuite/plugins/<name>.plugin/...` 以及只读文档 `~/.floatsuite/docs/*.md`（如 `PLUGIN_SDK.md`、`AGENT_TOOLS.md`、`TOML_UI.md`）、`~/.floatsuite/AGENTS.md`。",
                 "parameters": {
                     "type": "object",
                     "properties": {
