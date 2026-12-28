@@ -32,31 +32,26 @@ changeset-template = """
 path = "crates/floatsuite-app"
 resolver = "rust"
 channel = "beta"
-channel-bump = "preserve"
 
 [packages.floatsuite-core]
 path = "crates/floatsuite-core"
 resolver = "rust"
 channel = "beta"
-channel-bump = "preserve"
 
 [packages.floatsuite-plugin]
 path = "crates/floatsuite-plugin"
 resolver = "rust"
 channel = "beta"
-channel-bump = "preserve"
 
 [packages.floatsuite-proxy]
 path = "crates/floatsuite-proxy"
 resolver = "rust"
 channel = "beta"
-channel-bump = "preserve"
 
 [packages.floatsuite-terminal]
 path = "crates/floatsuite-terminal"
 resolver = "rust"
 channel = "beta"
-channel-bump = "preserve"
 
 [[resolver.rust.post-version]]
 command = "cargo"
