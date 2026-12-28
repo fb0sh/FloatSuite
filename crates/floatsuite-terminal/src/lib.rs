@@ -5,7 +5,7 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -287,22 +287,38 @@ pub enum TerminalError {
 }
 
 /// VT100 callback state capturing live OSC 0/1/2 dynamic terminal titles (e.g. from zsh, bash,
-/// fish, oh-my-zsh, starship, vim, ssh, claude, pi).
+/// fish, oh-my-zsh, starship, vim, ssh, claude, pi) and answering standard terminal queries
+/// (DSR `\x1b[6n` / `\x1b[5n`, DA1 `\x1b[c`, DA2 `\x1b[>c`) required by Windows ConPTY
+/// (`PSEUDOCONSOLE_INHERIT_CURSOR`) and interactive Unix TUIs.
 #[derive(Default)]
 struct TerminalCallbacks {
     window_title: String,
     icon_name: String,
     shared_title: Arc<Mutex<String>>,
     title_revision: Arc<AtomicU64>,
+    reply_tx: Weak<Mutex<Option<SyncSender<Vec<u8>>>>>,
 }
 
 impl TerminalCallbacks {
-    fn new(shared_title: Arc<Mutex<String>>, title_revision: Arc<AtomicU64>) -> Self {
+    fn new(
+        shared_title: Arc<Mutex<String>>,
+        title_revision: Arc<AtomicU64>,
+        reply_tx: Weak<Mutex<Option<SyncSender<Vec<u8>>>>>,
+    ) -> Self {
         Self {
             window_title: String::new(),
             icon_name: String::new(),
             shared_title,
             title_revision,
+            reply_tx,
+        }
+    }
+
+    fn send_reply(&self, bytes: Vec<u8>) {
+        if let Some(arc) = self.reply_tx.upgrade()
+            && let Some(tx) = arc.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+        {
+            let _ = tx.try_send(bytes);
         }
     }
 
@@ -348,6 +364,42 @@ impl vt100::Callbacks for TerminalCallbacks {
         self.icon_name = Self::sanitize(icon_name);
         self.publish();
     }
+
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        if i2.is_some() {
+            return;
+        }
+        let first_param = params.first().and_then(|p| p.first().copied()).unwrap_or(0);
+        match (i1, c) {
+            // DSR — Device Status Report (`CSI 5 n`: operating status, `CSI 6 n`: cursor position).
+            // Windows ConPTY (`PSEUDOCONSOLE_INHERIT_CURSOR`) blocks all output until `CSI 6 n`
+            // receives a `CSI <row>;<col> R` reply.
+            (None, 'n') => match first_param {
+                5 => self.send_reply(b"\x1b[0n".to_vec()),
+                6 => {
+                    let (row, col) = screen.cursor_position();
+                    self.send_reply(format!("\x1b[{};{}R", row + 1, col + 1).into_bytes());
+                }
+                _ => {}
+            },
+            // DA1 — Primary Device Attributes (`CSI c` or `CSI 0 c`): report VT220 compatible.
+            (None, 'c') if first_param == 0 => {
+                self.send_reply(b"\x1b[?62;c".to_vec());
+            }
+            // DA2 — Secondary Device Attributes (`CSI > c` or `CSI > 0 c`).
+            (Some(b'>'), 'c') if first_param == 0 => {
+                self.send_reply(b"\x1b[>0;10;1c".to_vec());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Headless interactive PTY terminal session.
@@ -358,7 +410,7 @@ impl vt100::Callbacks for TerminalCallbacks {
 pub struct TerminalSession {
     shell_name: String,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    writer_tx: Mutex<Option<SyncSender<Vec<u8>>>>,
+    writer_tx: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
     reader: Mutex<Option<JoinHandle<()>>>,
@@ -431,13 +483,19 @@ impl TerminalSession {
             }
         };
 
+        let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(WRITER_CHANNEL_CAP);
+        let writer_tx_shared = Arc::new(Mutex::new(Some(writer_tx)));
         let live_title = Arc::new(Mutex::new(String::new()));
         let title_revision = Arc::new(AtomicU64::new(0));
         let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             nz_rows,
             nz_cols,
             cfg.scrollback,
-            TerminalCallbacks::new(Arc::clone(&live_title), Arc::clone(&title_revision)),
+            TerminalCallbacks::new(
+                Arc::clone(&live_title),
+                Arc::clone(&title_revision),
+                Arc::downgrade(&writer_tx_shared),
+            ),
         )));
         let revision = Arc::new(AtomicU64::new(1));
         let exited = Arc::new(AtomicBool::new(false));
@@ -452,7 +510,6 @@ impl TerminalSession {
             Condvar::new(),
         ));
 
-        let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(WRITER_CHANNEL_CAP);
         let writer_dropped = Arc::clone(&dropped);
         let writer_handle = match std::thread::Builder::new()
             .name("floatsuite-pty-writer".to_owned())
@@ -515,7 +572,10 @@ impl TerminalSession {
             Err(err) => {
                 dropped.store(true, Ordering::Release);
                 terminate_and_reap(&mut *child);
-                drop(writer_tx);
+                writer_tx_shared
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
                 let _ = writer_handle.join();
                 return Err(TerminalError::Io(err));
             }
@@ -524,7 +584,7 @@ impl TerminalSession {
         Ok(Self {
             shell_name,
             master: Mutex::new(Some(pair.master)),
-            writer_tx: Mutex::new(Some(writer_tx)),
+            writer_tx: writer_tx_shared,
             writer_thread: Mutex::new(Some(writer_handle)),
             child: Mutex::new(Some(child)),
             reader: Mutex::new(Some(reader_handle)),
@@ -1696,11 +1756,17 @@ mod tests {
     fn osc_window_title_updates_live_title_and_snapshot() {
         let shared_title = Arc::new(Mutex::new(String::new()));
         let title_rev = Arc::new(AtomicU64::new(0));
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Vec<u8>>(8);
+        let reply_tx_shared = Arc::new(Mutex::new(Some(reply_tx)));
         let mut parser = vt100::Parser::new_with_callbacks(
             NonZeroU16::new(10).unwrap(),
             NonZeroU16::new(80).unwrap(),
             100,
-            TerminalCallbacks::new(Arc::clone(&shared_title), Arc::clone(&title_rev)),
+            TerminalCallbacks::new(
+                Arc::clone(&shared_title),
+                Arc::clone(&title_rev),
+                Arc::downgrade(&reply_tx_shared),
+            ),
         );
 
         // OSC 0 with BEL terminator
@@ -1717,5 +1783,11 @@ mod tests {
         parser.process(b"\x1b]0;\x07");
         assert!(shared_title.lock().unwrap().is_empty());
         assert_eq!(title_rev.load(Ordering::Acquire), 3);
+
+        // DSR Cursor Position Report (`CSI 6 n`) required by Windows ConPTY
+        parser.process(b"\x1b[3;6H\x1b[6n\x1b[5n\x1b[c");
+        assert_eq!(reply_rx.try_recv().unwrap(), b"\x1b[3;6R");
+        assert_eq!(reply_rx.try_recv().unwrap(), b"\x1b[0n");
+        assert_eq!(reply_rx.try_recv().unwrap(), b"\x1b[?62;c");
     }
 }

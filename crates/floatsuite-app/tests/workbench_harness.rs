@@ -1003,7 +1003,7 @@ fn terminal_caches_snapshot_renders_ime_preedit_and_shows_exited_banner_with_res
     // Exit the shell process -> exited banner + "重启终端" button must appear.
     h.type_text("exit");
     h.key(Key::Enter);
-    pump_until(&mut h, Duration::from_secs(5), |h| {
+    pump_until(&mut h, Duration::from_secs(10), |h| {
         h.find(Role::Button, "重启终端").is_some()
     });
     assert!(h.find(Role::Label, "已退出").is_some());

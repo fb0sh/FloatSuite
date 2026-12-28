@@ -1022,9 +1022,10 @@ export function onEvent(eventId, payload, ctx) {{
     }}
 
     // 2) proxy: "auto" tries broken upstream proxy first, then automatically falls back to direct!
+    // Give enough budget for Windows loopback TCP SYN retries (~2s) before the direct fallback.
     const rAutoProxy = floatsuite.http.tryGet("http://127.0.0.1:{port}/ok", {{
       proxy: "auto",
-      timeoutMs: 2000
+      timeoutMs: 8000
     }});
     if (!rAutoProxy.ok || !rAutoProxy.reached || rAutoProxy.body !== "V25-OK!") {{
       throw new Error("proxy:auto failed: " + JSON.stringify(rAutoProxy.errorDetail));
