@@ -747,7 +747,7 @@ max = 100
         "文件内替换",
         "跳转到行",
         "切换 Proxy 拦截",
-        "新建 Repeater 请求",
+        "新建 Request",
     ] {
         assert!(
             labels.iter().any(|l| l == expected),

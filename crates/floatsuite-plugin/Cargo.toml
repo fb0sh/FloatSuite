@@ -31,5 +31,8 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
 tokio-rustls.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { workspace = true, features = ["wayland-data-control"] }
+
 [dev-dependencies]
 tempfile.workspace = true

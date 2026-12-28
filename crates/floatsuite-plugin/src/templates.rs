@@ -16,7 +16,7 @@ pub const BUILTIN_TEMPLATES: &[PluginTemplate] = &[
         id: "api-signer",
         file_name: "api-signer.plugin",
         title: "API 自动签名助手 (页面 + onRequest + 右键)",
-        description: "为匹配域名的请求自动计算 HMAC-SHA256 签名，提供在线调试页面与 Repeater 右键一键重签",
+        description: "为匹配域名的请求自动计算 HMAC-SHA256 签名，提供在线调试页面与 Request 右键一键重签",
         package_json: r#"{
   "name": "api-signer",
   "version": "0.2.0",
@@ -36,7 +36,7 @@ pub const BUILTIN_TEMPLATES: &[PluginTemplate] = &[
         "group": ["签名"],
         "order": 10,
         "targets": [
-          { "target": "repeater", "title": "重新计算 HMAC 签名 (Repeater)" },
+          { "target": "repeater", "title": "重新计算 HMAC 签名 (Request)" },
           { "target": "proxy", "title": "重新计算 HMAC 签名 (Proxy)" }
         ]
       },
@@ -269,7 +269,7 @@ export function render(ctx) {
                 },
                 action: { id: "copy_row_sign", label: "复制", payload: item.sign, variant: "ghost" },
               })),
-            emptyText: "暂无签名记录；点击上方「计算测试签名」或在 Repeater 中触发右键签名",
+            emptyText: "暂无签名记录；点击上方「计算测试签名」或在 Request 中触发右键签名",
           },
         ],
       },
@@ -350,7 +350,7 @@ export function onEvent(eventId, payload, ctx) {
     "actions": [
       {
         "id": "decode_b64_to_repeater",
-        "title": "Base64 解码 Body 并打开到 Repeater",
+        "title": "Base64 解码 Body 并保存为 Request",
         "group": ["编解码"],
         "order": 10,
         "targets": ["history", "repeater"]
@@ -461,7 +461,7 @@ export function onAction(actionId, ctx) {
         body: decoded,
         name: "decoded-request",
       },
-      notify: "已将 Base64 解码后的请求打开到新 Repeater",
+      notify: "已将 Base64 解码后的请求保存为新 Request",
     };
   }
 

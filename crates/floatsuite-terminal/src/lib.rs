@@ -842,6 +842,21 @@ fn terminate_and_reap(child: &mut (dyn Child + Send + Sync)) {
                 .stderr(std::process::Stdio::null())
                 .status();
         }
+        #[cfg(windows)]
+        if let Some(pid) = child.process_id()
+            && pid > 0
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let pid_str = pid.to_string();
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid_str, "/T", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -851,11 +866,29 @@ fn resolve_shell(override_shell: Option<&str>) -> String {
     #[cfg(unix)]
     let env_shell = std::env::var("SHELL").ok();
     #[cfg(windows)]
-    let env_shell = std::env::var("COMSPEC").ok();
+    let env_shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| find_windows_preferred_shell())
+        .or_else(|| std::env::var("COMSPEC").ok());
     #[cfg(not(any(unix, windows)))]
     let env_shell: Option<String> = None;
 
     resolve_shell_from(override_shell, env_shell.as_deref())
+}
+
+#[cfg(windows)]
+fn find_windows_preferred_shell() -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for candidate in ["pwsh.exe", "powershell.exe"] {
+        for dir in std::env::split_paths(&path_var) {
+            let full = dir.join(candidate);
+            if full.is_file() {
+                return Some(full.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
 }
 
 fn resolve_shell_from(override_shell: Option<&str>, env_shell: Option<&str>) -> String {

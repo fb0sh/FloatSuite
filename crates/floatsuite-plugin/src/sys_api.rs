@@ -199,6 +199,13 @@ fn run_command_impl<'js>(
         use std::os::unix::process::CommandExt as _;
         cmd.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // `CREATE_NO_WINDOW`: prevent flashing a black console window when GUI plugins run CLIs.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -243,6 +250,19 @@ fn run_command_impl<'js>(
             let pgid = format!("-{}", child.id());
             let _ = Command::new("kill")
                 .args(["-9", &pgid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let pid = child.id().to_string();
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid, "/T", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

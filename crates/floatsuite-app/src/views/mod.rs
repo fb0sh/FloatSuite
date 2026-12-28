@@ -1102,7 +1102,7 @@ fn show_workspace_trust_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     });
 
                 ui.text(
-                    "FloatSuite 插件可读写本地文件、执行本机命令并发起网络请求。仅在确认此目录来源可信时启用插件；受限模式下仍可正常抓包、使用 Repeater 与查看源码。",
+                    "FloatSuite 插件可读写本地文件、执行本机命令并发起网络请求。仅在确认此目录来源可信时启用插件；受限模式下仍可正常抓包、使用 Request 与查看源码。",
                 )
                 .text_size(12.5)
                 .muted();
@@ -1677,7 +1677,7 @@ fn show_tab_bar(
                     }
                     ui.menu_separator();
                     if ui
-                        .menu_item("新建 Repeater 请求")
+                        .menu_item("新建 Request")
                         .icon(IconName::Send)
                         .clicked()
                     {
@@ -2071,7 +2071,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 ui.row().w_fill().items_center().children(|ui| {
                     with_chrome_icons(ui, |ui| {
                         if ui
-                            .button("新建 Repeater 请求")
+                            .button("新建 Request")
                             .ghost()
                             .icon(IconName::Send)
                             .small()

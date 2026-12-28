@@ -5675,22 +5675,61 @@ impl BackendBridge {
                 }
                 if launch_os_browser {
                     #[cfg(target_os = "macos")]
-                    let status = std::process::Command::new("open").arg(trimmed).status();
+                    let open_res: Result<(), String> = std::process::Command::new("open")
+                        .arg(trimmed)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .map_err(|e| format!("调用系统浏览器失败: {e}"))
+                        .and_then(|s| {
+                            if s.success() {
+                                Ok(())
+                            } else {
+                                Err(format!("系统浏览器打开失败 (exit={s})"))
+                            }
+                        });
                     #[cfg(target_os = "windows")]
-                    let status = std::process::Command::new("rundll32")
-                        .args(["url.dll,FileProtocolHandler", trimmed])
-                        .status();
+                    let open_res: Result<(), String> = {
+                        use std::ptr::{null, null_mut};
+                        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+                        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+                        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+                        let target: Vec<u16> = trimmed.encode_utf16().chain([0]).collect();
+                        // SAFETY: `verb` and `target` are NUL-terminated UTF-16 buffers valid for the call.
+                        let rc = unsafe {
+                            ShellExecuteW(
+                                null_mut(),
+                                verb.as_ptr(),
+                                target.as_ptr(),
+                                null(),
+                                null(),
+                                SW_SHOWNORMAL,
+                            )
+                        } as usize;
+                        if rc > 32 {
+                            Ok(())
+                        } else {
+                            Err(format!("系统浏览器打开失败 (ShellExecuteW={rc})"))
+                        }
+                    };
                     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-                    let status = std::process::Command::new("xdg-open").arg(trimmed).status();
-                    match status {
-                        Ok(s) if s.success() => {}
-                        Ok(s) => {
-                            return Err(format!("系统浏览器打开失败 (exit={s})"));
-                        }
-                        Err(e) => {
-                            return Err(format!("调用系统浏览器失败: {e}"));
-                        }
-                    }
+                    let open_res: Result<(), String> = std::process::Command::new("xdg-open")
+                        .arg(trimmed)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .map_err(|e| format!("调用系统浏览器失败: {e}"))
+                        .and_then(|s| {
+                            if s.success() {
+                                Ok(())
+                            } else {
+                                Err(format!("系统浏览器打开失败 (exit={s})"))
+                            }
+                        });
+                    open_res?;
                 }
                 Ok(trimmed.to_owned())
             })();

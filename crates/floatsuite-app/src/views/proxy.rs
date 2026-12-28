@@ -1291,7 +1291,7 @@ pub(crate) fn show_proxy_upstream_slot(
     let upstream_rules = proxy.rules.upstream_proxies.clone();
 
     ui.column().w_fill().gap(10).children(|ui| {
-        ui.text("全局生效：Proxy、Repeater、AI 助手与插件的所有出站请求均按顺序首条命中路由（可配 Direct 放行本机/内网直连，即时生效）。")
+        ui.text("全局生效：Proxy、Request、AI 助手与插件的所有出站请求均按顺序首条命中路由（可配 Direct 放行本机/内网直连，即时生效）。")
             .text_size(11.5)
             .muted();
 
@@ -1812,7 +1812,7 @@ pub(crate) fn show_proxy_host_overrides_slot(
     let host_overrides = proxy.rules.host_overrides.clone();
 
     ui.column().w_fill().gap(8).children(|ui| {
-        ui.text("全局生效：不修改系统 /etc/hosts，Proxy、Repeater、AI 与插件直连均解析到指定 IP（保留 TLS SNI）")
+        ui.text("全局生效：不修改系统 /etc/hosts，Proxy、Request、AI 与插件直连均解析到指定 IP（保留 TLS SNI）")
             .text_size(11.5)
             .muted();
         for (idx, rule) in host_overrides.iter().enumerate() {

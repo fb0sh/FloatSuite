@@ -1146,11 +1146,11 @@ fn show_endpoint_section(
             ui.spacer();
             if let Some(http_path) = sample.http_path.as_ref()
                 && ui
-                    .button("在 Repeater 中打开")
+                    .button("在 Request 中打开")
                     .icon(IconName::Send)
                     .small()
                     .outline()
-                    .aria_label("在 Repeater 中打开此端点")
+                    .aria_label("在 Request 中打开此端点")
                     .clicked()
             {
                 *action = Some(SiteAction::OpenHttpInRepeater(http_path.clone()));

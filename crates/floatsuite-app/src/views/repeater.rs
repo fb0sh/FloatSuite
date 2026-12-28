@@ -179,7 +179,7 @@ pub fn show_repeater_view(
     let clipboard = &app.clipboard;
     let Some(rep) = app.repeaters.get_mut(&rep_id) else {
         ui.column().fill().center().children(|ui| {
-            ui.empty(format_args!("未找到 Repeater 标签页: {title}"));
+            ui.empty(format_args!("未找到 Request 标签页: {title}"));
         });
         return;
     };
@@ -338,7 +338,7 @@ pub fn show_repeater_view(
                         .icon(IconName::Plug)
                         .small()
                         .ghost()
-                        .aria_label("Repeater 插件动作")
+                        .aria_label("Request 插件动作")
                         .response();
                     ui.dropdown_menu(&plugin_btn).children(|ui| {
                         dropdown_open = true;
@@ -443,7 +443,7 @@ pub fn show_repeater_view(
                                 if ui
                                     .checkbox(&mut rep.auto_content_length, "Auto CL")
                                     .disabled(parse_failed)
-                                    .aria_label("Repeater Auto Content-Length")
+                                    .aria_label("Request Auto Content-Length")
                                     .changed()
                                 {
                                     edited = true;
@@ -456,10 +456,10 @@ pub fn show_repeater_view(
                         let out = show_http_pane_canvas(
                             &mut rep.req_canvas,
                             &mut rep.raw_editor,
-                            "Repeater 请求报文",
+                            "Request 请求报文",
                             parse_failed,
                             "复制请求报文",
-                            (!parse_failed).then_some("发送到新 Repeater"),
+                            (!parse_failed).then_some("保存为新 Request"),
                             ActionTarget::Repeater,
                             &repeater_plugin_actions,
                             clipboard,
@@ -502,10 +502,10 @@ pub fn show_repeater_view(
                             let out = show_http_pane_canvas(
                                 &mut rep.req_canvas,
                                 &mut rep.head_text,
-                                "Repeater 请求头",
+                                "Request 请求头",
                                 parse_failed,
                                 "复制请求头",
-                                (!parse_failed).then_some("发送到新 Repeater"),
+                                (!parse_failed).then_some("保存为新 Request"),
                                 ActionTarget::Repeater,
                                 &repeater_plugin_actions,
                                 clipboard,
@@ -539,12 +539,12 @@ pub fn show_repeater_view(
                                 .read_only()
                                 .w_fill()
                                 .h(140)
-                                .aria_label("Repeater 只读原始 Body 预览")
+                                .aria_label("Request 只读原始 Body 预览")
                                 .response();
                             ui.context_menu(&body_resp).children(|ui| {
                                 if !parse_failed
                                     && ui
-                                        .menu_item("发送到新 Repeater")
+                                        .menu_item("保存为新 Request")
                                         .icon(IconName::Send)
                                         .clicked()
                                 {
@@ -605,7 +605,7 @@ pub fn show_repeater_view(
                             if ui
                                 .segmented(&mut rep.view_mode)
                                 .small()
-                                .aria_label("Repeater 响应视图模式")
+                                .aria_label("Request 响应视图模式")
                                 .children(|g| {
                                     g.item(PayloadViewMode::Raw, "Raw");
                                     g.item(PayloadViewMode::Pretty, "Pretty");
@@ -642,7 +642,7 @@ pub fn show_repeater_view(
                                             ^ rep_id
                                             ^ ((hist_idx.unwrap_or(0) as u64) << 32),
                                         context_menu: Some(RenderContextMenu {
-                                            send_to_repeater_label: "发送到新 Repeater",
+                                            send_to_repeater_label: "保存为新 Request",
                                             plugin_target: ActionTarget::RepeaterResponse,
                                             plugin_actions: &repeater_resp_plugin_actions,
                                         }),
@@ -698,10 +698,10 @@ pub fn show_repeater_view(
                             let out = show_http_pane_canvas(
                                 &mut rep.resp_canvas,
                                 &mut rep.resp_view_text,
-                                "Repeater 响应报文",
+                                "Request 响应报文",
                                 true,
                                 "复制响应报文",
-                                (!parse_failed).then_some("发送到新 Repeater"),
+                                (!parse_failed).then_some("保存为新 Request"),
                                 ActionTarget::RepeaterResponse,
                                 &repeater_resp_plugin_actions,
                                 clipboard,

@@ -3606,7 +3606,7 @@ impl FloatSuiteApp {
         } else {
             backend
                 .plugin_manager()
-                .set_clipboard_provider(Arc::new(SystemClipboardProvider));
+                .set_clipboard_provider(Arc::new(SystemClipboardProvider::default()));
         }
         let global_tree = global_dir.scan_tree().unwrap_or_default();
         let global_config_fingerprint = global_dir.config_mtime_fingerprint();
@@ -4862,7 +4862,7 @@ impl FloatSuiteApp {
                         let id = self.alloc_tab_id();
                         let rep_st = RepeaterTabState::from_doc(None, doc);
                         let title = if pt.title.trim().is_empty() {
-                            "Repeater".to_owned()
+                            "Request".to_owned()
                         } else {
                             pt.title.clone()
                         };
@@ -8889,9 +8889,9 @@ impl FloatSuiteApp {
                 rep.head_text.as_str()
             };
             let first_line = req_src.lines().next().unwrap_or("REQUEST").trim();
-            let label = format!("Repeater · {} {}", rep.host, first_line);
+            let label = format!("Request · {} {}", rep.host, first_line);
             let mut payload = format!(
-                "[当前 Repeater 请求]\nTarget: {}://{}:{}\n\n{}\n",
+                "[当前 Request 请求]\nTarget: {}://{}:{}\n\n{}\n",
                 rep.scheme, rep.host, rep.port, req_src
             );
             if !inline && !rep.body_preview_text.is_empty() {
@@ -8973,7 +8973,7 @@ impl FloatSuiteApp {
         if let Some(ctx) = self.capture_active_ai_context() {
             self.ai.attached_context = Some(ctx);
         } else {
-            self.status_message = Some("请先在 History / Proxy / Repeater 中选中一条请求".to_owned());
+            self.status_message = Some("请先在 History / Proxy / Request 中选中一条请求".to_owned());
         }
     }
 
@@ -11827,7 +11827,7 @@ impl FloatSuiteApp {
             PluginHostEvent::OpenRepeater(spec) => {
                 self.apply_plugin_action_effects(
                     "插件",
-                    "打开 Repeater",
+                    "保存为 Request",
                     None,
                     None,
                     ActionEffects {
@@ -12291,7 +12291,7 @@ impl FloatSuiteApp {
             let dirty = rep.compute_dirty();
             rep.dirty = dirty;
             self.set_tab_dirty(tab_id, dirty);
-            summary_parts.push("已更新 Repeater".to_owned());
+            summary_parts.push("已更新 Request".to_owned());
         }
 
         if let Some(spec) = effects.open_repeater {
@@ -12343,7 +12343,7 @@ impl FloatSuiteApp {
             if path.is_some() {
                 self.refresh_file_tree();
             }
-            summary_parts.push("已打开新 Repeater".to_owned());
+            summary_parts.push("已打开新 Request".to_owned());
         }
 
         if let Some(save_spec) = effects.save_file {
@@ -12948,16 +12948,34 @@ impl FloatSuiteApp {
                 std::process::Command::new("open")
                     .arg("-R")
                     .arg(&path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
                     .spawn()
+                    .map(|_| ())
             }
             #[cfg(target_os = "windows")]
             {
+                use std::os::windows::process::CommandExt as _;
+                let clean = strip_windows_verbatim_prefix(&path);
                 if path.is_dir() {
-                    std::process::Command::new("explorer").arg(&path).spawn()
-                } else {
-                    std::process::Command::new("explorer")
-                        .arg(format!("/select,{}", path.display()))
+                    std::process::Command::new("explorer.exe")
+                        .arg(&clean)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
                         .spawn()
+                        .map(|_| ())
+                } else {
+                    // `explorer.exe` expects `/select,"C:\path with spaces\file"` verbatim.
+                    let quoted = clean.replace('"', "");
+                    std::process::Command::new("explorer.exe")
+                        .raw_arg(format!("/select,\"{quoted}\""))
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .map(|_| ())
                 }
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -12967,7 +12985,13 @@ impl FloatSuiteApp {
                 } else {
                     path.parent().unwrap_or(path.as_path())
                 };
-                std::process::Command::new("xdg-open").arg(target).spawn()
+                std::process::Command::new("xdg-open")
+                    .arg(target)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map(|_| ())
             }
         };
         if let Err(err) = spawn_res {
@@ -12976,31 +13000,43 @@ impl FloatSuiteApp {
     }
 
     /// Opens a file or directory using the operating system's default registered application
-    /// (`open` on macOS, `cmd /C start` on Windows, `xdg-open` on Linux).
+    /// (`open` on macOS, `ShellExecuteW` on Windows, `xdg-open` on Linux).
     pub fn open_with_default_app(&mut self, path: PathBuf) {
         if self.temp_config_dir.is_some() {
             // Never launch external desktop apps during headless tests.
             self.set_status_message(format!("已使用默认程序打开 {}", path.display()));
             return;
         }
-        let spawn_res = {
+        let open_res: Result<(), String> = {
             #[cfg(target_os = "macos")]
             {
-                std::process::Command::new("open").arg(&path).spawn()
+                std::process::Command::new("open")
+                    .arg(&path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
             }
             #[cfg(target_os = "windows")]
             {
-                std::process::Command::new("cmd")
-                    .args(["/C", "start", ""])
-                    .arg(&path)
-                    .spawn()
+                let clean = strip_windows_verbatim_prefix(&path);
+                win32_shell_open(&clean)
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
-                std::process::Command::new("xdg-open").arg(&path).spawn()
+                std::process::Command::new("xdg-open")
+                    .arg(&path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
             }
         };
-        if let Err(err) = spawn_res {
+        if let Err(err) = open_res {
             self.set_status_message(format!("无法使用默认程序打开: {err}"));
         }
     }
@@ -14145,7 +14181,7 @@ impl FloatSuiteApp {
                     .map(|r| format_raw_response_preview(r, PayloadViewMode::Pretty).0)
             };
             let (method, target_path) = parse_request_start_line(&doc.head_text);
-            let label = format!("Repeater {method} {}{}", doc.target.host, target_path);
+            let label = format!("Request {method} {}{}", doc.target.host, target_path);
             (label, req_text, resp_text)
         }) else {
             return;
@@ -14860,7 +14896,7 @@ impl FloatSuiteApp {
                     return;
                 }
                 Err(err) => {
-                    self.status_message = Some(format!("创建 Repeater 文件失败: {err}"));
+                    self.status_message = Some(format!("创建 Request 文件失败: {err}"));
                 }
             }
         }
@@ -19668,10 +19704,66 @@ fn format_plugin_item_context_for_ai(ctx: &PluginUiItemContext) -> (String, Stri
     (label, payload)
 }
 
+/// Strips the Win32 extended-length verbatim path prefix (`\\?\` or `\\?\UNC\`) before passing a
+/// canonicalized path to `explorer.exe` or `ShellExecuteW`, which reject verbatim prefixes.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn strip_windows_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win32_shell_open(target: &str) -> Result<(), String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = target.encode_utf16().chain([0]).collect();
+    // SAFETY: `verb` and `file` are NUL-terminated UTF-16 buffers valid for the duration of the call.
+    let rc = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    } as usize;
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW failed (code={rc})"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use floatsuite_core::storage::HistorySummary;
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_plain_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\demo\my file.http")),
+            r"C:\Users\demo\my file.http"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\a.txt")),
+            r"\\server\share\a.txt"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/tmp/plain.txt")),
+            "/tmp/plain.txt"
+        );
+    }
 
     #[test]
     fn extract_ai_plugin_draft_reads_js_fence_and_plugin_filename_directive() {

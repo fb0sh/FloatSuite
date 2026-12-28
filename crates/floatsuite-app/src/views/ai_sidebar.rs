@@ -2103,7 +2103,7 @@ fn show_ai_surface(
                                                     .small()
                                                     .ghost()
                                                     .aria_label("引用当前流量")
-                                                    .tooltip("附带当前 History / Proxy / Repeater 请求上下文")
+                                                    .tooltip("附带当前 History / Proxy / Request 请求上下文")
                                                     .clicked()
                                                 {
                                                     *action = Some(AiSidebarAction::ToggleContext);

@@ -3006,7 +3006,7 @@ fn render_dir_context_menu(
         }
         if ctx.is_in_repeater_dir(dir_path)
             && ui
-                .menu_item("新建 Repeater (.http)")
+                .menu_item("新建 Request (.http)")
                 .icon(IconName::Send)
                 .clicked()
         {
@@ -3325,7 +3325,7 @@ fn render_file_context_menu(
         if let Some(parent) = parent_dir {
             if ctx.is_in_repeater_dir(parent)
                 && ui
-                    .menu_item("在此目录新建 Repeater (.http)")
+                    .menu_item("在此目录新建 Request (.http)")
                     .icon(IconName::Send)
                     .clicked()
             {

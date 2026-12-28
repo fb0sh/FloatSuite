@@ -72,7 +72,7 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
     assert!(h.find(Role::TreeItem, "login.http").is_some());
     h.click(Role::TreeItem, "login.http");
     assert!(h.find(Role::Button, "发送").is_some());
-    assert!(h.find(Role::MultilineTextInput, "Repeater 请求报文").is_some());
+    assert!(h.find(Role::MultilineTextInput, "Request 请求报文").is_some());
 
     // 2) Click Toggle Sidebar button -> sidebar hides; click again -> shows
     // 2) Sidebar toggle button stays at the exact same fixed top-left coordinate across both
@@ -638,7 +638,7 @@ fn repeater_sends_request_to_local_mock_server_and_steps_session_history() {
     let host_line = format!("Host: 127.0.0.1:{mock_port}");
     replace_multiline_text(
         &mut h,
-        "Repeater 请求报文",
+        "Request 请求报文",
         &[
             "GET /step-updated HTTP/1.1",
             &host_line,
@@ -1119,17 +1119,17 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_f
     assert!(h.find(Role::TreeItem, "README.md").is_some());
     assert!(!dir.path().join("requests").exists());
 
-    // Only right-clicking `.floatsuite/requests` offers `新建 Repeater (.http)`; ordinary folders
+    // Only right-clicking `.floatsuite/requests` offers `新建 Request (.http)`; ordinary folders
     // like `src` do not.
     h.secondary_click(Role::TreeItem, "src");
     assert!(
-        h.find(Role::MenuItem, "新建 Repeater (.http)").is_none(),
-        "ordinary folders must not expose 新建 Repeater (.http)"
+        h.find(Role::MenuItem, "新建 Request (.http)").is_none(),
+        "ordinary folders must not expose 新建 Request (.http)"
     );
     h.key(cpui::Key::Escape);
     let rep_center = tree_item_centers(&h, "requests")[0];
     h.secondary_click_at(rep_center);
-    h.click(Role::MenuItem, "新建 Repeater (.http)");
+    h.click(Role::MenuItem, "新建 Request (.http)");
     h.key(cpui::Key::Enter);
     assert!(!dir.path().join("requests").exists());
     let created_count = fs::read_dir(dir.path().join(".floatsuite/requests"))
@@ -1711,7 +1711,7 @@ fn history_and_repeater_right_click_plugin_actions_execute_and_apply_effects() {
     }
 
     // Invoke Repeater plugin action from toolbar dropdown (debug pane omits outer `插件 ▸` wrapper).
-    h.click(Role::Button, "Repeater 插件动作");
+    h.click(Role::Button, "Request 插件动作");
     h.frame();
     h.click(Role::MenuItem, "Demo Actions · 一键加签");
 
@@ -1923,8 +1923,8 @@ fn winc_welcome_actions_work_without_folder_and_open_folder_dialog_roundtrips() 
     assert!(h.find(Role::Button, "侧栏打开目录").is_some());
     assert!(h.find(Role::Button, "打开文件夹").is_some());
 
-    // Clicking "新建 Repeater 请求" works immediately even with no folder open (matching Winc).
-    h.click(Role::Button, "新建 Repeater 请求");
+    // Clicking "新建 Request" works immediately even with no folder open (matching Winc).
+    h.click(Role::Button, "新建 Request");
     assert!(h.app.workspace.is_none());
     assert_eq!(h.app.tabs.len(), 1);
     assert!(h.find(Role::Button, "发送").is_some());
@@ -8892,7 +8892,7 @@ fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
         main_rep_rect.x + main_rep_rect.w * 0.5,
         main_rep_rect.y + main_rep_rect.h * 0.5,
     ));
-    h.click(Role::MenuItem, "新建 Repeater (.http)");
+    h.click(Role::MenuItem, "新建 Request (.http)");
     for _ in 0..8 {
         h.frame();
     }
@@ -9116,12 +9116,12 @@ fn site_folder_tree_renders_recursively_for_parent_and_leaf_with_extras_and_scop
         std::thread::sleep(std::time::Duration::from_millis(15));
         h.app.poll_backend();
         h.frame();
-        if h.find(Role::Button, "在 Repeater 中打开此端点").is_some() {
+        if h.find(Role::Button, "在 Request 中打开此端点").is_some() {
             break;
         }
     }
     assert!(
-        h.find(Role::Button, "在 Repeater 中打开此端点").is_some(),
+        h.find(Role::Button, "在 Request 中打开此端点").is_some(),
         "leaf endpoint folder must render Request/Response with Repeater open button"
     );
     assert!(h.find(Role::Button, "发现 (1)").is_some());
@@ -9370,24 +9370,24 @@ export function render() {
         "History Request right-click '发送到 Repeater' must open a Repeater tab"
     );
 
-    // Also verify Repeater Request canvas right-click "发送到新 Repeater" forks a second Repeater tab!
+    // Also verify Request canvas right-click "保存为新 Request" forks a second Request tab!
     let rep_count_before = h.app.repeaters.len();
-    h.secondary_click(Role::MultilineTextInput, "Repeater 请求报文");
+    h.secondary_click(Role::MultilineTextInput, "Request 请求报文");
     h.frame();
     assert!(
-        h.find(Role::MenuItem, "发送到新 Repeater").is_some(),
-        "Repeater Request canvas must offer '发送到新 Repeater'"
+        h.find(Role::MenuItem, "保存为新 Request").is_some(),
+        "Request canvas must offer '保存为新 Request'"
     );
     assert!(
         h.find(Role::MenuItem, "报文探测 · 报文插件处理").is_some(),
-        "Repeater Request canvas must offer plugin action"
+        "Request canvas must offer plugin action"
     );
-    h.click(Role::MenuItem, "发送到新 Repeater");
+    h.click(Role::MenuItem, "保存为新 Request");
     h.frame();
     assert_eq!(
         h.app.repeaters.len(),
         rep_count_before + 1,
-        "Repeater Request right-click '发送到新 Repeater' must duplicate into a new Repeater tab"
+        "Request right-click '保存为新 Request' must duplicate into a new Request tab"
     );
 
     // Return to History and verify Response canvas right-click plugin action + Send to Repeater
@@ -9650,7 +9650,7 @@ export function onAction(actionId, ctx) {
         rep.req_canvas.cursor = second + 5;
     }
     h.frame();
-    h.secondary_click(Role::MultilineTextInput, "Repeater 请求报文");
+    h.secondary_click(Role::MultilineTextInput, "Request 请求报文");
     h.frame();
     h.click(Role::MenuItem, "选区编解码 · 选中转大写替换");
     pump_until(&mut h, Duration::from_secs(3), |h| {

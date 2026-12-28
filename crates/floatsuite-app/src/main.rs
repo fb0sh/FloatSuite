@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use cpui::Options;
 use floatsuite_app::{FloatSuiteApp, ThemeMode, build_keymap, build_theme};
 

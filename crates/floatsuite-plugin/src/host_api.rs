@@ -125,13 +125,43 @@ pub trait ClipboardProvider: Send + Sync {
 }
 
 /// Desktop clipboard provider backed by `arboard` (safe from worker threads on macOS/Win/Linux).
+///
+/// Keeps a persistent `arboard::Clipboard` handle across calls so Linux X11/Wayland clipboard
+/// ownership is not immediately revoked when `write_text` returns.
 #[derive(Default)]
-pub struct SystemClipboardProvider;
+pub struct SystemClipboardProvider {
+    handle: Mutex<Option<arboard::Clipboard>>,
+}
+
+impl SystemClipboardProvider {
+    fn should_drop_handle(err: &arboard::Error) -> bool {
+        !matches!(
+            err,
+            arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure
+        )
+    }
+
+    fn with_clipboard<R>(
+        &self,
+        f: impl FnOnce(&mut arboard::Clipboard) -> std::result::Result<R, arboard::Error>,
+    ) -> std::result::Result<R, arboard::Error> {
+        let mut slot = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(arboard::Clipboard::new()?);
+        }
+        let res = f(slot.as_mut().expect("clipboard initialized"));
+        if let Err(ref err) = res
+            && Self::should_drop_handle(err)
+        {
+            *slot = None;
+        }
+        res
+    }
+}
 
 impl ClipboardProvider for SystemClipboardProvider {
     fn read_text(&self) -> std::result::Result<Option<String>, String> {
-        let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?;
-        match cb.get_text() {
+        match self.with_clipboard(arboard::Clipboard::get_text) {
             Ok(text) => Ok(Some(text)),
             Err(arboard::Error::ContentNotAvailable) => Ok(None),
             Err(e) => Err(format!("clipboard read failed: {e}")),
@@ -139,8 +169,7 @@ impl ClipboardProvider for SystemClipboardProvider {
     }
 
     fn write_text(&self, text: &str) -> std::result::Result<(), String> {
-        let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?;
-        cb.set_text(text.to_owned())
+        self.with_clipboard(|cb| cb.set_text(text.to_owned()))
             .map_err(|e| format!("clipboard write failed: {e}"))
     }
 }
