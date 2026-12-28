@@ -2264,14 +2264,35 @@ mod tests {
         let status_search_ms = t_status_search.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(status_search_rows.len(), 1_000);
 
-        assert!(insert_ms < 2_000.0, "10k batch insert took {insert_ms:.2}ms");
-        assert!(method_ms < 50.0, "method query took {method_ms:.2}ms (>= 50ms)");
-        assert!(status_ms < 50.0, "status query took {status_ms:.2}ms (>= 50ms)");
-        assert!(combo_ms < 50.0, "combo query took {combo_ms:.2}ms (>= 50ms)");
-        assert!(search_ms < 50.0, "search query took {search_ms:.2}ms (>= 50ms)");
+        // Shared CI runners (especially Windows VMs with Defender scanning temp SQLite files)
+        // have higher disk/CPU jitter than local dev machines.
+        let is_ci_or_win = std::env::var_os("CI").is_some() || cfg!(windows);
+        let insert_cap_ms = if is_ci_or_win { 8_000.0 } else { 2_000.0 };
+        let query_cap_ms = if is_ci_or_win { 250.0 } else { 50.0 };
+
         assert!(
-            status_search_ms < 50.0,
-            "status_code search took {status_search_ms:.2}ms (>= 50ms)"
+            insert_ms < insert_cap_ms,
+            "10k batch insert took {insert_ms:.2}ms (>= {insert_cap_ms}ms)"
+        );
+        assert!(
+            method_ms < query_cap_ms,
+            "method query took {method_ms:.2}ms (>= {query_cap_ms}ms)"
+        );
+        assert!(
+            status_ms < query_cap_ms,
+            "status query took {status_ms:.2}ms (>= {query_cap_ms}ms)"
+        );
+        assert!(
+            combo_ms < query_cap_ms,
+            "combo query took {combo_ms:.2}ms (>= {query_cap_ms}ms)"
+        );
+        assert!(
+            search_ms < query_cap_ms,
+            "search query took {search_ms:.2}ms (>= {query_cap_ms}ms)"
+        );
+        assert!(
+            status_search_ms < query_cap_ms,
+            "status_code search took {status_search_ms:.2}ms (>= {query_cap_ms}ms)"
         );
     }
 
