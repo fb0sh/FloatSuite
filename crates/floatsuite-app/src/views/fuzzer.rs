@@ -18,6 +18,7 @@ use crate::state::{
 use crate::views::file_editor::{
     AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
 };
+use crate::views::repeater::{show_bar_divider, show_target_address_group};
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
 };
@@ -26,7 +27,23 @@ use crate::views::{
     with_toolbar_controls,
 };
 
-const SCHEME_OPTIONS: [(&str, &str); 2] = [("https", "https"), ("http", "http")];
+/// Minimal accent-tinted stage tab used in the right zone of the Fuzz bar so it never competes
+/// visually with the left `[重放 | Fuzz]` mode segmented control.
+fn show_stage_tab_button(ui: &mut Ui<'_>, label: &str, active: bool, aria: &str) -> bool {
+    let t = ui.theme();
+    let is_dark = t.is_dark();
+    let active_bg = t.accent.alpha(if is_dark { 0.16 } else { 0.10 });
+    let mut clicked = false;
+    ui.row()
+        .rounded(6)
+        .when(active, |r| r.bg(active_bg).text_color(t.accent))
+        .children(|ui| {
+            if ui.button(label).small().ghost().aria_label(aria).clicked() {
+                clicked = true;
+            }
+        });
+    clicked
+}
 
 enum FuzzViewAction {
     Start,
@@ -218,71 +235,19 @@ pub fn show_repeater_fuzzer_view(
     };
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-        // Slim Winc top bar: Target + Mode (重放 | Fuzz) + Stage (配置 | 结果) + Primary run controls
+        // Balanced 3-zone Winc bar:
+        // Left: [重放|Fuzz] | [Target Capsule]   <spacer>   Right: [Progress] [配置 / 结果] | [开始 Fuzz]
+        let bar_w = ui.available_width();
         ui.flow()
             .w_fill()
             .min_w(0)
             .px(12)
-            .py(6)
-            .gap_x(8)
+            .py(7)
+            .gap_x(10)
             .gap_y(6)
             .items_center()
             .bg(t.background)
             .children(|ui| {
-                ui.row().gap(4).items_center().children(|ui| {
-                    let mut scheme_val = if rep.scheme.eq_ignore_ascii_case("http") {
-                        "http"
-                    } else {
-                        "https"
-                    };
-                    if ui
-                        .select(&mut scheme_val, &SCHEME_OPTIONS)
-                        .small()
-                        .w(72)
-                        .disabled(parse_failed || is_active)
-                        .aria_label("目标 Scheme")
-                        .changed()
-                    {
-                        rep.scheme = scheme_val.to_owned();
-                        edited = true;
-                        target_edited = true;
-                    }
-
-                    let host_w = if ui.available_width() < 760.0 { 120 } else { 164 };
-                    let mut host_inp = ui
-                        .text_input(&mut rep.host)
-                        .placeholder("api.example.com")
-                        .mono()
-                        .small()
-                        .w(host_w)
-                        .aria_label("目标 Host");
-                    if parse_failed || is_active {
-                        host_inp = host_inp.read_only();
-                    }
-                    if host_inp.response().changed() {
-                        edited = true;
-                        target_edited = true;
-                    }
-
-                    ui.text(":").text_sm().muted();
-
-                    let port_placeholder = if scheme_val == "http" { "80" } else { "443" };
-                    let mut port_inp = ui
-                        .text_input(&mut rep.port)
-                        .placeholder(port_placeholder)
-                        .mono()
-                        .small()
-                        .w(52)
-                        .aria_label("目标 Port");
-                    if parse_failed || is_active {
-                        port_inp = port_inp.read_only();
-                    }
-                    if port_inp.response().changed() {
-                        edited = true;
-                        target_edited = true;
-                    }
-                });
-
                 ui.segmented(&mut rep.mode)
                     .small()
                     .aria_label("请求工作模式")
@@ -291,13 +256,85 @@ pub fn show_repeater_fuzzer_view(
                         g.item(RepeaterMode::Fuzzer, "Fuzz");
                     });
 
-                ui.segmented(&mut rep.fuzz.stage)
-                    .small()
-                    .aria_label("Fuzz 视图阶段")
-                    .children(|g| {
-                        g.item(FuzzViewStage::Config, "配置");
-                        g.item(FuzzViewStage::Results, results_stage_label.as_str());
+                show_bar_divider(ui);
+
+                let host_w = if bar_w < 740.0 {
+                    120.0
+                } else if bar_w < 980.0 {
+                    168.0
+                } else {
+                    216.0
+                };
+                let target_out = show_target_address_group(
+                    &mut rep.scheme,
+                    &mut rep.host,
+                    &mut rep.port,
+                    parse_failed || is_active,
+                    host_w,
+                    ui,
+                );
+                if target_out.edited {
+                    edited = true;
+                    target_edited = true;
+                }
+
+                if bar_w >= 680.0 {
+                    ui.spacer();
+                }
+
+                // Live progress & throughput pill (right-aligned, quiet)
+                if rep.fuzz.total_requests > 0 || !rep.fuzz.results.is_empty() {
+                    let total = rep.fuzz.total_requests.max(rep.fuzz.results.len());
+                    let done = rep.fuzz.completed_requests.min(total);
+                    let ratio = if total > 0 {
+                        Some((done as f64 / total as f64).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    };
+                    ui.row().gap(6).items_center().children(|ui| {
+                        if is_active {
+                            ui.progress(ratio).w(64);
+                        }
+                        let rps = if rep.fuzz.elapsed_secs > 0.05 && done > 0 {
+                            format!(" · {:.0} req/s", done as f64 / rep.fuzz.elapsed_secs)
+                        } else {
+                            String::new()
+                        };
+                        let state_tag = match fuzz_status {
+                            FuzzRunStatus::Running => "运行中",
+                            FuzzRunStatus::Paused => "已暂停",
+                            FuzzRunStatus::Completed => "已完成",
+                            FuzzRunStatus::Stopped => "已停止",
+                            FuzzRunStatus::Idle => "",
+                        };
+                        ui.text(format_args!("{state_tag} {done}/{total}{rps}"))
+                            .text_size(11.5)
+                            .muted()
+                            .tabular_nums(true);
                     });
+                }
+
+                // Clean subtle stage switch (no twin grey segmented box!)
+                ui.row().gap(2).items_center().children(|ui| {
+                    if show_stage_tab_button(
+                        ui,
+                        "配置",
+                        rep.fuzz.stage == FuzzViewStage::Config,
+                        "Fuzz 配置视图",
+                    ) {
+                        rep.fuzz.stage = FuzzViewStage::Config;
+                    }
+                    if show_stage_tab_button(
+                        ui,
+                        results_stage_label.as_str(),
+                        rep.fuzz.stage == FuzzViewStage::Results,
+                        "Fuzz 结果视图",
+                    ) {
+                        rep.fuzz.stage = FuzzViewStage::Results;
+                    }
+                });
+
+                show_bar_divider(ui);
 
                 match fuzz_status {
                     FuzzRunStatus::Running => {
@@ -357,38 +394,6 @@ pub fn show_repeater_fuzzer_view(
                             action = Some(FuzzViewAction::Start);
                         }
                     }
-                }
-
-                // Live progress & throughput pill
-                if rep.fuzz.total_requests > 0 || !rep.fuzz.results.is_empty() {
-                    let total = rep.fuzz.total_requests.max(rep.fuzz.results.len());
-                    let done = rep.fuzz.completed_requests.min(total);
-                    let ratio = if total > 0 {
-                        Some((done as f64 / total as f64).clamp(0.0, 1.0))
-                    } else {
-                        None
-                    };
-                    ui.row().gap(6).items_center().children(|ui| {
-                        if is_active {
-                            ui.progress(ratio).w(72);
-                        }
-                        let rps = if rep.fuzz.elapsed_secs > 0.05 && done > 0 {
-                            format!(" · {:.0} req/s", done as f64 / rep.fuzz.elapsed_secs)
-                        } else {
-                            String::new()
-                        };
-                        let state_tag = match fuzz_status {
-                            FuzzRunStatus::Running => "运行中",
-                            FuzzRunStatus::Paused => "已暂停",
-                            FuzzRunStatus::Completed => "已完成",
-                            FuzzRunStatus::Stopped => "已停止",
-                            FuzzRunStatus::Idle => "",
-                        };
-                        ui.text(format_args!("{state_tag} {done}/{total}{rps}"))
-                            .text_size(11.5)
-                            .muted()
-                            .tabular_nums(true);
-                    });
                 }
             });
 
@@ -1191,8 +1196,9 @@ pub fn show_repeater_fuzzer_view(
                 // =========================================================================
                 // STAGE 2: RESULTS — Full-width Table + Bottom Side-by-Side Request/Response
                 // =========================================================================
-                let summary = rep.fuzz.results_summary();
-                let filtered_indices = rep.fuzz.filtered_sorted_indices();
+                let summary = rep.fuzz.cached_results_summary();
+                let filtered_indices: Vec<usize> =
+                    rep.fuzz.ensure_filtered_sorted_indices().to_vec();
                 let total_results = rep.fuzz.results.len();
 
                 if total_results == 0 && !is_active {

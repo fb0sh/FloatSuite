@@ -528,6 +528,8 @@ fn should_skip_internal_path(relative: &str) -> bool {
         if rest_lower.starts_with("history.flow")
             || rest_lower.starts_with("history.db")
             || rest_lower == "session.json"
+            || rest_lower == "data/fuzz"
+            || rest_lower.starts_with("data/fuzz/")
             || rest_lower == "ca"
             || rest_lower.starts_with("ca/")
         {

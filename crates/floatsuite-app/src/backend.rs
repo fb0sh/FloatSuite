@@ -151,6 +151,12 @@ pub enum BackendEvent {
         finished: bool,
         error: Option<String>,
     },
+    /// Asynchronously hydrated per-request Fuzz results cache from `.floatsuite/.fuzz-cache/`.
+    FuzzResultsLoaded {
+        workspace_gen: u64,
+        rep_id: u64,
+        cache: floatsuite_core::session::PersistedFuzzRunCache,
+    },
     /// Completed writing a temporary response preview file and handing it off to the OS browser.
     BrowserPreviewOpened(Result<String, String>),
     PluginsReloaded {
@@ -3474,6 +3480,54 @@ impl BackendBridge {
     ) {
         self.runtime.spawn_blocking(move || {
             let _ = floatsuite_core::session::save_workspace_session(&workspace_root, &session);
+        });
+    }
+
+    /// Atomically persists a request's Fuzz results cache on the background blocking pool.
+    pub fn save_fuzz_results_async(
+        &self,
+        workspace_root: PathBuf,
+        req_path: PathBuf,
+        cache: floatsuite_core::session::PersistedFuzzRunCache,
+    ) {
+        self.runtime.spawn_blocking(move || {
+            let _ = floatsuite_core::session::save_fuzz_results_cache(
+                &workspace_root,
+                &req_path,
+                &cache,
+            );
+        });
+    }
+
+    /// Removes a request's persisted Fuzz results cache on the background blocking pool.
+    pub fn remove_fuzz_results_async(&self, workspace_root: PathBuf, req_path: PathBuf) {
+        self.runtime.spawn_blocking(move || {
+            floatsuite_core::session::remove_fuzz_results_cache(&workspace_root, &req_path);
+        });
+    }
+
+    /// Loads a request's persisted Fuzz results cache asynchronously without blocking the UI thread.
+    pub fn load_fuzz_results_async(
+        &self,
+        workspace_gen: u64,
+        rep_id: u64,
+        workspace_root: PathBuf,
+        req_path: PathBuf,
+    ) {
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn_blocking(move || {
+            if let Ok(Some(cache)) =
+                floatsuite_core::session::load_fuzz_results_cache(&workspace_root, &req_path)
+                && !cache.items.is_empty()
+            {
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FuzzResultsLoaded {
+                    workspace_gen,
+                    rep_id,
+                    cache,
+                }));
+                wake();
+            }
         });
     }
 

@@ -24,6 +24,109 @@ use crate::views::{
 const SCHEME_OPTIONS: [(&str, &str); 2] = [("https", "https"), ("http", "http")];
 const REPEATER_AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
+/// Outcome flags emitted by [`show_target_address_group`].
+pub(crate) struct TargetAddressOutcome {
+    pub edited: bool,
+    pub submitted: bool,
+}
+
+/// Renders the refined, unified `scheme` + `[ host : port ]` address capsule shared by both
+/// `重放` and `Fuzz` modes so switching modes produces zero horizontal jump.
+pub(crate) fn show_target_address_group(
+    scheme: &mut String,
+    host: &mut String,
+    port: &mut String,
+    read_only: bool,
+    host_w: f32,
+    ui: &mut Ui<'_>,
+) -> TargetAddressOutcome {
+    let t = ui.theme();
+    let mut edited = false;
+    let mut submitted = false;
+
+    ui.row().gap(6).items_center().children(|ui| {
+        let mut scheme_val = if scheme.eq_ignore_ascii_case("http") {
+            "http"
+        } else {
+            "https"
+        };
+        if ui
+            .select(&mut scheme_val, &SCHEME_OPTIONS)
+            .small()
+            .w(70)
+            .disabled(read_only)
+            .aria_label("目标 Scheme")
+            .changed()
+        {
+            *scheme = scheme_val.to_owned();
+            edited = true;
+        }
+
+        // Unified single-border `host : port` address capsule
+        ui.row()
+            .h(28)
+            .px(8)
+            .gap(2)
+            .items_center()
+            .rounded(7)
+            .bg(t.background)
+            .border(1.0, t.border)
+            .children(|ui| {
+                let mut host_inp = ui
+                    .text_input(host)
+                    .placeholder("api.example.com")
+                    .unframed()
+                    .mono()
+                    .small()
+                    .w(host_w)
+                    .aria_label("目标 Host");
+                if read_only {
+                    host_inp = host_inp.read_only();
+                }
+                let host_resp = host_inp.response();
+                if host_resp.changed() {
+                    edited = true;
+                }
+                if host_resp.submitted() && !read_only {
+                    submitted = true;
+                }
+
+                ui.text(":")
+                    .mono()
+                    .text_size(12.0)
+                    .text_color(t.muted_foreground.alpha(0.75));
+
+                let port_placeholder = if scheme_val == "http" { "80" } else { "443" };
+                let mut port_inp = ui
+                    .text_input(port)
+                    .placeholder(port_placeholder)
+                    .unframed()
+                    .mono()
+                    .small()
+                    .w(46)
+                    .aria_label("目标 Port");
+                if read_only {
+                    port_inp = port_inp.read_only();
+                }
+                let port_resp = port_inp.response();
+                if port_resp.changed() {
+                    edited = true;
+                }
+                if port_resp.submitted() && !read_only {
+                    submitted = true;
+                }
+            });
+    });
+
+    TargetAddressOutcome { edited, submitted }
+}
+
+/// Thin 1×16px vertical hairline divider used inside the unified request top bar.
+pub(crate) fn show_bar_divider(ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    ui.row().w(1).h(16).bg(t.border).children(|_| {});
+}
+
 fn format_response_bytes(bytes: usize) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
@@ -138,80 +241,18 @@ pub fn show_repeater_view(
     };
 
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
-        // Slim Winc-style target & action toolbar
+        // Balanced 3-zone Winc request bar: [重放|Fuzz] | [Target Capsule] <spacer> [Stepper/Plugins] [发送]
+        let bar_w = ui.available_width();
         ui.flow()
             .w_fill()
             .min_w(0)
             .px(12)
-            .py(6)
-            .gap_x(6)
+            .py(7)
+            .gap_x(10)
             .gap_y(6)
             .items_center()
             .bg(t.background)
             .children(|ui| {
-                // Compact grouped target address bar: scheme + host : port
-                ui.row().gap(4).items_center().children(|ui| {
-                    let mut scheme_val = if rep.scheme.eq_ignore_ascii_case("http") {
-                        "http"
-                    } else {
-                        "https"
-                    };
-                    if ui
-                        .select(&mut scheme_val, &SCHEME_OPTIONS)
-                        .small()
-                        .w(72)
-                        .disabled(parse_failed)
-                        .aria_label("目标 Scheme")
-                        .changed()
-                    {
-                        rep.scheme = scheme_val.to_owned();
-                        edited = true;
-                        target_edited = true;
-                    }
-
-                    let host_w = if ui.available_width() < 620.0 { 128 } else { 176 };
-                    let mut host_inp = ui
-                        .text_input(&mut rep.host)
-                        .placeholder("api.example.com")
-                        .mono()
-                        .small()
-                        .w(host_w)
-                        .aria_label("目标 Host");
-                    if parse_failed {
-                        host_inp = host_inp.read_only();
-                    }
-                    let host_resp = host_inp.response();
-                    if host_resp.changed() {
-                        edited = true;
-                        target_edited = true;
-                    }
-                    if host_resp.submitted() && !parse_failed && !sending {
-                        action = Some(RepeaterAction::Send);
-                    }
-
-                    ui.text(":").text_sm().muted();
-
-                    let port_placeholder = if scheme_val == "http" { "80" } else { "443" };
-                    let mut port_inp = ui
-                        .text_input(&mut rep.port)
-                        .placeholder(port_placeholder)
-                        .mono()
-                        .small()
-                        .w(54)
-                        .aria_label("目标 Port");
-                    if parse_failed {
-                        port_inp = port_inp.read_only();
-                    }
-                    let port_resp = port_inp.response();
-                    if port_resp.changed() {
-                        edited = true;
-                        target_edited = true;
-                    }
-                    if port_resp.submitted() && !parse_failed && !sending {
-                        action = Some(RepeaterAction::Send);
-                    }
-                });
-
                 ui.segmented(&mut rep.mode)
                     .small()
                     .aria_label("请求工作模式")
@@ -220,54 +261,33 @@ pub fn show_repeater_view(
                         g.item(RepeaterMode::Fuzzer, fuzz_badge_label.as_str());
                     });
 
-                if sending {
-                    if ui
-                        .button("取消")
-                        .icon(IconName::Close)
-                        .small()
-                        .outline()
-                        .clicked()
-                    {
-                        action = Some(RepeaterAction::Cancel);
-                    }
-                } else if ui
-                    .button("发送")
-                    .icon(IconName::Send)
-                    .small()
-                    .primary()
-                    .disabled(parse_failed)
-                    .tooltip(format_args!("发送请求 ({send_key})"))
-                    .clicked()
-                {
+                show_bar_divider(ui);
+
+                let host_w = if bar_w < 680.0 {
+                    120.0
+                } else if bar_w < 920.0 {
+                    172.0
+                } else {
+                    220.0
+                };
+                let target_out = show_target_address_group(
+                    &mut rep.scheme,
+                    &mut rep.host,
+                    &mut rep.port,
+                    parse_failed,
+                    host_w,
+                    ui,
+                );
+                if target_out.edited {
+                    edited = true;
+                    target_edited = true;
+                }
+                if target_out.submitted && !sending {
                     action = Some(RepeaterAction::Send);
                 }
 
-                if !repeater_plugin_actions.is_empty() {
-                    let plugin_btn = ui
-                        .button("插件")
-                        .icon(IconName::Plug)
-                        .small()
-                        .ghost()
-                        .aria_label("Repeater 插件动作")
-                        .response();
-                    ui.dropdown_menu(&plugin_btn).children(|ui| {
-                        dropdown_open = true;
-                        if let Some(inv) = show_plugin_menu_items(
-                            ui,
-                            ActionTarget::Repeater,
-                            &repeater_plugin_actions,
-                            false,
-                            false,
-                        ) {
-                            action = Some(RepeaterAction::RunPluginAction {
-                                target: ActionTarget::Repeater,
-                                selection: None,
-                                selection_range: None,
-                                inline_head_only: false,
-                                inv,
-                            });
-                        }
-                    });
+                if bar_w >= 620.0 {
+                    ui.spacer();
                 }
 
                 // Session history stepper — shown only once responses exist to keep idle view quiet
@@ -310,6 +330,60 @@ pub fn show_repeater_view(
                             }
                         });
                     });
+                }
+
+                if !repeater_plugin_actions.is_empty() {
+                    let plugin_btn = ui
+                        .button("插件")
+                        .icon(IconName::Plug)
+                        .small()
+                        .ghost()
+                        .aria_label("Repeater 插件动作")
+                        .response();
+                    ui.dropdown_menu(&plugin_btn).children(|ui| {
+                        dropdown_open = true;
+                        if let Some(inv) = show_plugin_menu_items(
+                            ui,
+                            ActionTarget::Repeater,
+                            &repeater_plugin_actions,
+                            false,
+                            false,
+                        ) {
+                            action = Some(RepeaterAction::RunPluginAction {
+                                target: ActionTarget::Repeater,
+                                selection: None,
+                                selection_range: None,
+                                inline_head_only: false,
+                                inv,
+                            });
+                        }
+                    });
+                }
+
+                if hist_len > 0 || !repeater_plugin_actions.is_empty() {
+                    show_bar_divider(ui);
+                }
+
+                if sending {
+                    if ui
+                        .button("取消")
+                        .icon(IconName::Close)
+                        .small()
+                        .outline()
+                        .clicked()
+                    {
+                        action = Some(RepeaterAction::Cancel);
+                    }
+                } else if ui
+                    .button("发送")
+                    .icon(IconName::Send)
+                    .small()
+                    .primary()
+                    .disabled(parse_failed)
+                    .tooltip(format_args!("发送请求 ({send_key})"))
+                    .clicked()
+                {
+                    action = Some(RepeaterAction::Send);
                 }
             });
 

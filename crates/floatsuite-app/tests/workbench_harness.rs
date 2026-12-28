@@ -10089,6 +10089,53 @@ fn repeater_integrated_fuzzer_marks_payloads_runs_concurrently_filters_and_opens
     assert_eq!(new_rep.history.len(), 1);
     assert_eq!(new_rep.history[0].status_code, 200);
     assert!(new_rep.resp_view_text.contains("FOUND_SECRET_USER"));
+
+    // 6) Close the workspace and reopen it in a fresh FloatSuiteApp -> Fuzz stage & ALL 3 results
+    //    must restore asynchronously from `.floatsuite/.fuzz-cache/` with zero data loss!
+    let ws_root = dir.path().to_path_buf();
+    let ws_root_check = ws_root.clone();
+    h.app.save_workspace_session_sync();
+    drop(h);
+
+    let mut h2 = Harness::with(
+        Setup::new().size(1440, 900),
+        FloatSuiteApp::new_headless_for_test(Some(ws_root)),
+    );
+    pump_until(&mut h2, Duration::from_secs(5), |h| {
+        h.app
+            .repeaters
+            .values()
+            .any(|r| r.mode == RepeaterMode::Fuzzer && r.fuzz.results.len() == 3)
+    });
+    let restored_fuzzer = h2
+        .app
+        .repeaters
+        .values()
+        .find(|r| r.mode == RepeaterMode::Fuzzer)
+        .expect("restored fuzzer tab");
+    assert_eq!(
+        restored_fuzzer.fuzz.stage,
+        floatsuite_app::state::FuzzViewStage::Results
+    );
+    assert_eq!(restored_fuzzer.fuzz.results.len(), 3);
+    let restored_admin = restored_fuzzer
+        .fuzz
+        .results
+        .iter()
+        .find(|r| r.payloads == vec!["admin".to_owned()])
+        .expect("restored admin row");
+    assert_eq!(restored_admin.status_code, 200);
+    assert!(restored_admin.grep_matched);
+    // Fuzz results cache must live inside `.floatsuite/data/fuzz/` cleanly alongside plugin data.
+    let fuzz_data_dir = ws_root_check.join(".floatsuite/data/fuzz");
+    assert!(
+        fuzz_data_dir.is_dir()
+            && std::fs::read_dir(&fuzz_data_dir)
+                .expect("read data/fuzz")
+                .count()
+                >= 1,
+        "Fuzz results must persist under .floatsuite/data/fuzz/"
+    );
 }
 
 #[test]

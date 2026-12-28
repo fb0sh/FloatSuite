@@ -34,9 +34,11 @@ use floatsuite_core::search::{
     resolve_goto_line,
 };
 use floatsuite_core::session::{
-    MAX_HOT_EXIT_BUFFER_BYTES, PersistedFuzzPayloadSet, PersistedHistoryState, PersistedProxyState,
-    PersistedRepeaterFuzz, PersistedTab, PersistedTabKind, WorkspaceSession, decode_session_path,
-    encode_session_path, load_workspace_session, save_workspace_session,
+    MAX_HOT_EXIT_BUFFER_BYTES, PersistedFuzzPayloadSet, PersistedFuzzRunCache,
+    PersistedHistoryState, PersistedProxyState, PersistedRepeaterFuzz, PersistedTab,
+    PersistedTabKind, WorkspaceSession, decode_session_path, encode_session_path,
+    load_workspace_session, remove_fuzz_results_cache, save_fuzz_results_cache,
+    save_workspace_session,
 };
 use floatsuite_core::sqlite_viewer::{
     DEFAULT_SQLITE_PAGE_LIMIT, SqlitePageQuery, SqlitePageResult, SqliteSchemaSummary,
@@ -1198,6 +1200,17 @@ pub enum FuzzInspectorTab {
     Request,
 }
 
+type FuzzFilterCacheKey = (
+    u64,
+    u64,
+    u64,
+    Option<u16>,
+    bool,
+    bool,
+    FuzzSortColumn,
+    bool,
+);
+
 /// Integrated Intruder/Fuzzer state owned by a [`RepeaterTabState`].
 #[derive(Debug, Clone)]
 pub struct RepeaterFuzzState {
@@ -1219,6 +1232,8 @@ pub struct RepeaterFuzzState {
     pub elapsed_secs: f64,
     pub error: Option<String>,
     pub results: Vec<FuzzResultItem>,
+    pub results_rev: u64,
+    pub persisted_results_rev: u64,
     pub selected_result_index: Option<usize>,
     pub filter_search: String,
     pub filter_status: String,
@@ -1236,6 +1251,10 @@ pub struct RepeaterFuzzState {
     pub inspector_rendered: Option<crate::views::response_render::RenderedResponse>,
     cached_inspector_key: Option<(usize, PayloadViewMode)>,
     cached_render_idx: Option<usize>,
+    cached_summary_rev: Option<u64>,
+    cached_summary: FuzzResultsSummary,
+    cached_filter_key: Option<FuzzFilterCacheKey>,
+    cached_filtered_indices: Vec<usize>,
     pub inspector_req_canvas: FileTabState,
     pub inspector_resp_canvas: FileTabState,
     pub left_vsplit_ratio: f32,
@@ -1263,6 +1282,8 @@ impl Default for RepeaterFuzzState {
             elapsed_secs: 0.0,
             error: None,
             results: Vec::new(),
+            results_rev: 0,
+            persisted_results_rev: 0,
             selected_result_index: None,
             filter_search: String::new(),
             filter_status: "ALL".to_owned(),
@@ -1280,6 +1301,10 @@ impl Default for RepeaterFuzzState {
             inspector_rendered: None,
             cached_inspector_key: None,
             cached_render_idx: None,
+            cached_summary_rev: None,
+            cached_summary: FuzzResultsSummary::default(),
+            cached_filter_key: None,
+            cached_filtered_indices: Vec::new(),
             inspector_req_canvas: FileTabState::new(
                 PathBuf::from("fuzz-request.http"),
                 String::new(),
@@ -1299,6 +1324,47 @@ impl Default for RepeaterFuzzState {
 }
 
 impl RepeaterFuzzState {
+    /// Marks `self.results` as modified, invalidating O(1) summary and filter/sort caches.
+    #[inline]
+    pub fn bump_results_rev(&mut self) {
+        self.results_rev = self.results_rev.wrapping_add(1);
+        self.cached_summary_rev = None;
+        self.cached_filter_key = None;
+    }
+
+    /// Returns cached status-code distribution & anomaly stats in O(1) on steady frames.
+    pub fn cached_results_summary(&mut self) -> FuzzResultsSummary {
+        if self.cached_summary_rev != Some(self.results_rev) {
+            self.cached_summary = self.results_summary();
+            self.cached_summary_rev = Some(self.results_rev);
+        }
+        self.cached_summary.clone()
+    }
+
+    /// Returns cached filtered & sorted indices in O(1) with zero allocations on steady frames.
+    pub fn ensure_filtered_sorted_indices(&mut self) -> &[usize] {
+        let key: FuzzFilterCacheKey = (
+            self.results_rev,
+            fast_content_sample_hash(self.filter_search.as_bytes())
+                ^ ((self.filter_search.len() as u64).rotate_left(13)),
+            fast_content_sample_hash(self.filter_status.as_bytes()),
+            self.filter_status_code,
+            self.hide_404,
+            self.only_anomalies,
+            self.sort_col,
+            self.sort_desc,
+        );
+        if self.cached_filter_key != Some(key) {
+            let baseline = if self.only_anomalies {
+                self.cached_results_summary().baseline_len
+            } else {
+                None
+            };
+            self.cached_filtered_indices = self.compute_filtered_sorted_indices(baseline);
+            self.cached_filter_key = Some(key);
+        }
+        &self.cached_filtered_indices
+    }
     /// Ensures `payload_sets` has at least `needed` entries and clamps `active_set_index`.
     pub fn ensure_sets(&mut self, position_count: usize) -> usize {
         let needed = self.attack_mode.required_sets(position_count).max(1);
@@ -1373,6 +1439,10 @@ impl RepeaterFuzzState {
         } else {
             None
         };
+        self.compute_filtered_sorted_indices(baseline_len)
+    }
+
+    fn compute_filtered_sorted_indices(&self, baseline_len: Option<usize>) -> Vec<usize> {
         let needle = self.filter_search.trim().to_ascii_lowercase();
         let mut indices: Vec<usize> = self
             .results
@@ -3970,6 +4040,9 @@ impl FloatSuiteApp {
                         rep.req_canvas.cursor.hash(&mut h);
                         rep.req_canvas.anchor.hash(&mut h);
                         rep.req_canvas.scroll_y.to_bits().hash(&mut h);
+                        (rep.fuzz.stage as u8).hash(&mut h);
+                        (rep.fuzz.config_tab as u8).hash(&mut h);
+                        rep.fuzz.results_rev.hash(&mut h);
                         (rep.fuzz.attack_mode as u8).hash(&mut h);
                         rep.fuzz.concurrency_text.hash(&mut h);
                         rep.fuzz.delay_ms_text.hash(&mut h);
@@ -4126,6 +4199,16 @@ impl FloatSuiteApp {
                                 || !s.file_path.is_empty()
                         });
                     let fuzz = fuzz_has_state.then(|| PersistedRepeaterFuzz {
+                        stage: match rep.fuzz.stage {
+                            FuzzViewStage::Results => "results",
+                            FuzzViewStage::Config => "config",
+                        }
+                        .to_owned(),
+                        config_tab: match rep.fuzz.config_tab {
+                            FuzzConfigTab::Options => "options",
+                            FuzzConfigTab::Payloads => "payloads",
+                        }
+                        .to_owned(),
                         attack_mode: match rep.fuzz.attack_mode {
                             AttackMode::Sniper => "sniper",
                             AttackMode::BatteringRam => "battering_ram",
@@ -4296,9 +4379,62 @@ impl FloatSuiteApp {
         })
     }
 
+    /// Persists a Repeater tab's Fuzz results cache to `.floatsuite/.fuzz-cache/` (sync or async)
+    /// only when its `results_rev` changed since last flush.
+    pub fn persist_fuzz_results_for_tab(&mut self, rep_id: u64, sync: bool) {
+        let Some(ws_root) = self.workspace.as_ref().map(|w| w.root.clone()) else {
+            return;
+        };
+        let job = {
+            let Some(rep) = self.repeaters.get_mut(&rep_id) else {
+                return;
+            };
+            if rep.fuzz.persisted_results_rev == rep.fuzz.results_rev {
+                return;
+            }
+            let Some(req_path) = rep.path.clone() else {
+                return;
+            };
+            rep.fuzz.persisted_results_rev = rep.fuzz.results_rev;
+            if rep.fuzz.results.is_empty() {
+                Some((req_path, None))
+            } else {
+                let cache = PersistedFuzzRunCache::from_items(
+                    &rep.fuzz.results,
+                    rep.fuzz.total_requests,
+                    rep.fuzz.completed_requests,
+                    rep.fuzz.elapsed_secs,
+                    rep.fuzz.selected_result_index,
+                );
+                Some((req_path, Some(cache)))
+            }
+        };
+        if let Some((req_path, cache_opt)) = job {
+            match (sync, cache_opt) {
+                (true, Some(cache)) => {
+                    let _ = save_fuzz_results_cache(&ws_root, &req_path, &cache);
+                }
+                (true, None) => {
+                    remove_fuzz_results_cache(&ws_root, &req_path);
+                }
+                (false, Some(cache)) => {
+                    self.backend
+                        .save_fuzz_results_async(ws_root, req_path, cache);
+                }
+                (false, None) => {
+                    self.backend.remove_fuzz_results_async(ws_root, req_path);
+                }
+            }
+        }
+    }
+
     /// Persists the current workspace session synchronously (used on workspace switch, window
-    /// close, and app drop so Hot-Exit text buffers are never lost).
+    /// close, and app drop so Hot-Exit text buffers and Fuzz results are never lost).
     pub fn save_workspace_session_sync(&mut self) {
+        let rep_ids: Vec<u64> = self.repeaters.keys().copied().collect();
+        for rid in rep_ids {
+            self.persist_fuzz_results_for_tab(rid, true);
+        }
         let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else {
             return;
         };
@@ -4651,6 +4787,14 @@ impl FloatSuiteApp {
                         rep.req_canvas.scroll_y =
                             if scroll_y.is_finite() { scroll_y.max(0.0) } else { 0.0 };
                         if let Some(pf) = fuzz.map(|b| *b) {
+                            rep.fuzz.stage = match pf.stage.as_str() {
+                                "results" => FuzzViewStage::Results,
+                                _ => FuzzViewStage::Config,
+                            };
+                            rep.fuzz.config_tab = match pf.config_tab.as_str() {
+                                "options" => FuzzConfigTab::Options,
+                                _ => FuzzConfigTab::Payloads,
+                            };
                             rep.fuzz.attack_mode = match pf.attack_mode.as_str() {
                                 "battering_ram" => AttackMode::BatteringRam,
                                 "pitchfork" => AttackMode::Pitchfork,
@@ -12451,10 +12595,18 @@ impl FloatSuiteApp {
             }
         };
         let id = self.alloc_tab_id();
+        let req_path_for_cache = state.path.clone();
         self.repeaters.insert(id, state);
         self.tabs
             .push(TabEntry::new(id, TabKind::Repeater(id), title, false));
         self.active_tab_id = Some(id);
+        if let (Some(ws_root), Some(req_path)) = (
+            self.workspace.as_ref().map(|w| w.root.clone()),
+            req_path_for_cache,
+        ) {
+            self.backend
+                .load_fuzz_results_async(self.workspace_gen, id, ws_root, req_path);
+        }
     }
 
     /// Creates a new `.http` Repeater request inside `<workspace>/repeater/` and opens it.
@@ -13040,6 +13192,7 @@ impl FloatSuiteApp {
                 self.auto_save_repeater_tab(tab_id, id, true);
                 self.backend.cancel_repeater(id);
                 self.backend.set_fuzz_control(id, FuzzControl::Stopped);
+                self.persist_fuzz_results_for_tab(id, false);
                 self.repeaters.remove(&id);
             }
             TabKind::Database(id) => {
@@ -14706,6 +14859,7 @@ impl FloatSuiteApp {
 
             rep.fuzz.error = None;
             rep.fuzz.results.clear();
+            rep.fuzz.bump_results_rev();
             rep.fuzz.selected_result_index = None;
             rep.fuzz.filter_status = "ALL".to_owned();
             rep.fuzz.filter_status_code = None;
@@ -14732,6 +14886,7 @@ impl FloatSuiteApp {
 
     /// Pauses an active Fuzzer run on `rep_id`.
     pub fn pause_repeater_fuzz(&mut self, rep_id: u64) {
+        let mut paused = false;
         if let Some(rep) = self.repeaters.get_mut(&rep_id)
             && rep.fuzz.status == FuzzRunStatus::Running
         {
@@ -14740,6 +14895,10 @@ impl FloatSuiteApp {
                 rep.fuzz.elapsed_secs = started.elapsed().as_secs_f64();
             }
             self.backend.set_fuzz_control(rep_id, FuzzControl::Paused);
+            paused = true;
+        }
+        if paused {
+            self.persist_fuzz_results_for_tab(rep_id, false);
         }
     }
 
@@ -14756,6 +14915,7 @@ impl FloatSuiteApp {
     /// Stops an active or paused Fuzzer run on `rep_id`, preserving all collected results.
     pub fn stop_repeater_fuzz(&mut self, rep_id: u64) {
         self.backend.set_fuzz_control(rep_id, FuzzControl::Stopped);
+        let mut stopped = false;
         if let Some(rep) = self.repeaters.get_mut(&rep_id)
             && matches!(rep.fuzz.status, FuzzRunStatus::Running | FuzzRunStatus::Paused)
         {
@@ -14763,6 +14923,10 @@ impl FloatSuiteApp {
             if let Some(started) = rep.fuzz.started_at {
                 rep.fuzz.elapsed_secs = started.elapsed().as_secs_f64();
             }
+            stopped = true;
+        }
+        if stopped {
+            self.persist_fuzz_results_for_tab(rep_id, false);
         }
     }
 
@@ -14771,6 +14935,7 @@ impl FloatSuiteApp {
         self.stop_repeater_fuzz(rep_id);
         if let Some(rep) = self.repeaters.get_mut(&rep_id) {
             rep.fuzz.results.clear();
+            rep.fuzz.bump_results_rev();
             rep.fuzz.selected_result_index = None;
             rep.fuzz.total_requests = 0;
             rep.fuzz.completed_requests = 0;
@@ -14781,6 +14946,7 @@ impl FloatSuiteApp {
             rep.fuzz.invalidate_inspector_cache();
             rep.fuzz.sync_inspector();
         }
+        self.persist_fuzz_results_for_tab(rep_id, false);
     }
 
     /// Updates a payload set's wordlist file path after picking a file via the OS file dialog.
@@ -16540,6 +16706,7 @@ impl FloatSuiteApp {
                     finished,
                     error,
                 } => {
+                    let mut should_persist = false;
                     if let Some(rep) = self.repeaters.get_mut(&rep_id)
                         && rep.fuzz.active_run_id == run_id
                     {
@@ -16551,6 +16718,7 @@ impl FloatSuiteApp {
                         }
                         if !items.is_empty() {
                             rep.fuzz.results.extend(items);
+                            rep.fuzz.bump_results_rev();
                             if rep.fuzz.selected_result_index.is_none()
                                 && !rep.fuzz.results.is_empty()
                             {
@@ -16564,8 +16732,41 @@ impl FloatSuiteApp {
                         if let Some(err) = error {
                             rep.fuzz.error = Some(err);
                         }
-                        if finished && rep.fuzz.status != FuzzRunStatus::Stopped {
+                        if finished {
+                            if rep.fuzz.status != FuzzRunStatus::Stopped {
+                                rep.fuzz.status = FuzzRunStatus::Completed;
+                            }
+                            should_persist = true;
+                        }
+                    }
+                    if should_persist {
+                        self.persist_fuzz_results_for_tab(rep_id, false);
+                    }
+                }
+                BackendEvent::FuzzResultsLoaded {
+                    workspace_gen,
+                    rep_id,
+                    cache,
+                } => {
+                    if workspace_gen != self.workspace_gen {
+                        continue;
+                    }
+                    if let Some(rep) = self.repeaters.get_mut(&rep_id)
+                        && rep.fuzz.status == FuzzRunStatus::Idle
+                        && rep.fuzz.results.is_empty()
+                    {
+                        let (items, total, completed, elapsed, sel) = cache.into_items();
+                        if !items.is_empty() {
+                            rep.fuzz.total_requests = total.max(items.len());
+                            rep.fuzz.completed_requests = completed.max(items.len());
+                            rep.fuzz.elapsed_secs = elapsed;
+                            rep.fuzz.results = items;
+                            rep.fuzz.bump_results_rev();
+                            rep.fuzz.persisted_results_rev = rep.fuzz.results_rev;
                             rep.fuzz.status = FuzzRunStatus::Completed;
+                            rep.fuzz.selected_result_index = sel.or(Some(0));
+                            rep.fuzz.invalidate_inspector_cache();
+                            rep.fuzz.sync_inspector();
                         }
                     }
                 }
