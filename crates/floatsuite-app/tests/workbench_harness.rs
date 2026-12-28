@@ -971,14 +971,19 @@ fn terminal_caches_snapshot_renders_ime_preedit_and_shows_exited_banner_with_res
         );
     }
 
-    // Focus terminal canvas, test IME preedit composition and Ctrl+Shift+C copy.
+    // Focus terminal canvas, test IME preedit composition and platform copy shortcut.
+    let copy_shortcut = if cfg!(target_os = "macos") {
+        Shortcut::parse("cmd-c").expect("parse cmd-c")
+    } else {
+        Shortcut::parse("ctrl-shift-c").expect("parse ctrl-shift-c")
+    };
     h.click(Role::Document, "终端画布");
     h.compose("nihao");
     h.compose("");
-    // With an empty selection, Ctrl+Shift+C is intentionally a no-op so it never clobbers clipboard.
-    let empty_copy_out = h.shortcut(Shortcut::parse("ctrl-shift-c").expect("parse ctrl-shift-c"));
+    // With an empty selection, copy shortcut is intentionally a no-op so it never clobbers clipboard.
+    let empty_copy_out = h.shortcut(copy_shortcut);
     assert!(empty_copy_out.clipboard.is_none());
-    // With an active selection, Ctrl+Shift+C copies the selected text and clears selection.
+    // With an active selection, copy shortcut copies the selected text and clears selection.
     if let Some(term) = h.app.active_bottom_terminal_mut() {
         term.selection = Some(floatsuite_app::state::TerminalSelection {
             anchor: (0, 0),
@@ -987,7 +992,7 @@ fn terminal_caches_snapshot_renders_ime_preedit_and_shows_exited_banner_with_res
         });
     }
     h.frame();
-    let copy_out = h.shortcut(Shortcut::parse("ctrl-shift-c").expect("parse ctrl-shift-c"));
+    let copy_out = h.shortcut(copy_shortcut);
     assert!(copy_out.clipboard.is_some());
     assert!(
         h.app

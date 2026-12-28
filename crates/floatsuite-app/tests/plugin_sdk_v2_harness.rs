@@ -1012,7 +1012,8 @@ export function onEvent(eventId, payload, ctx) {{
     const r500 = floatsuite.http.tryGet("http://127.0.0.1:{port}/s500", {{ proxy: "direct" }});
     if (r500.ok || !r500.reached || r500.statusClass !== "5xx") throw new Error("r500 failed");
 
-    const rErr = floatsuite.http.tryGet("http://127.0.0.1:{dead_port}/x", {{ proxy: "direct", timeoutMs: 500 }});
+    // Windows loopback TCP SYN retries take ~1-2s before WSAECONNREFUSED; give enough headroom.
+    const rErr = floatsuite.http.tryGet("http://127.0.0.1:{dead_port}/x", {{ proxy: "direct", timeoutMs: 5000 }});
     if (rErr.ok || rErr.reached || rErr.statusClass !== "error" || !rErr.error || !rErr.errorDetail) {{
       throw new Error("rErr failed");
     }}

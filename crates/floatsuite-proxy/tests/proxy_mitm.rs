@@ -257,6 +257,10 @@ async fn plain_http_capture_and_history_persistence() {
             assert_eq!(resp.body, br#"{"kind":"get"}"#);
         }
 
+        // Wait for Request 1's async history insert before issuing Request 2 so ordering is deterministic.
+        log.wait_count(1, |ev| matches!(ev, ProxyEvent::HistoryAdded(_)))
+            .await;
+
         // Request 2: POST with body.
         {
             let sock = TcpStream::connect(env.proxy.listen_addr)
