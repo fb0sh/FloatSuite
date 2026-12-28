@@ -1276,7 +1276,9 @@ items = ["disabled"]
 
 #[test]
 fn ai_global_plugin_write_approval_modal_handles_deny_allow_once_and_allow_session() {
-    use floatsuite_app::ai_tools::{AiWriteApprovalDecision, AiWriteApprovalRequest};
+    use floatsuite_app::ai_tools::{
+        AiApprovalKind, AiWriteApprovalDecision, AiWriteApprovalRequest,
+    };
     use floatsuite_app::state::PendingAiWriteApproval;
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1295,6 +1297,7 @@ fn ai_global_plugin_write_approval_modal_handles_deny_allow_once_and_allow_sessi
     h.app.ai.pending_write_approval = Some(PendingAiWriteApproval {
         request_id: h.app.ai.request_id,
         request: AiWriteApprovalRequest {
+            kind: AiApprovalKind::GlobalPluginWrite,
             tool_name: "edit_file".to_owned(),
             display_path: "~/.floatsuite/plugins/demo.plugin/index.js".to_owned(),
             via_workspace_symlink: true,
@@ -1321,6 +1324,7 @@ fn ai_global_plugin_write_approval_modal_handles_deny_allow_once_and_allow_sessi
     h.app.ai.pending_write_approval = Some(PendingAiWriteApproval {
         request_id: h.app.ai.request_id,
         request: AiWriteApprovalRequest {
+            kind: AiApprovalKind::GlobalPluginWrite,
             tool_name: "write_file".to_owned(),
             display_path: "~/.floatsuite/plugins/demo.plugin/index.js".to_owned(),
             via_workspace_symlink: false,

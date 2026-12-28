@@ -16,6 +16,10 @@ use floatsuite_core::chat_store::{
     now_unix_secs, read_chat_file_checked, sanitize_chat_filename, unique_chat_path,
     write_chat_file,
 };
+use floatsuite_core::fuzzer::{
+    AttackMode, FuzzControl, FuzzPlan, FuzzResultItem, FuzzRunConfig, PayloadSetConfig,
+    run_fuzz_plan,
+};
 use floatsuite_core::http_wire::{TargetEndpoint, decompress_body};
 use floatsuite_core::repeater::{
     RepeaterError, RepeaterOutcome, SendOptions, send_raw_request, send_raw_request_streaming,
@@ -137,6 +141,16 @@ pub enum BackendEvent {
         send_id: u64,
         result: Result<RepeaterOutcome, String>,
     },
+    /// Coalesced batch of completed Fuzzer items (flushed every ~50ms or 32 items) plus terminal state.
+    FuzzBatch {
+        rep_id: u64,
+        run_id: u64,
+        items: Vec<FuzzResultItem>,
+        total: usize,
+        completed: usize,
+        finished: bool,
+        error: Option<String>,
+    },
     /// Completed writing a temporary response preview file and handing it off to the OS browser.
     BrowserPreviewOpened(Result<String, String>),
     PluginsReloaded {
@@ -190,6 +204,7 @@ pub enum BackendEvent {
         name: String,
         summary: String,
         output_preview: String,
+        output_detail: String,
         ok: bool,
         done: bool,
     },
@@ -1791,7 +1806,7 @@ async fn send_ai_chat_agent_loop_async<F, U, T, M, C>(
 where
     F: FnMut(String, String),
     U: FnMut(u64),
-    T: FnMut(String, String, String, String, bool, bool),
+    T: FnMut(String, String, String, String, String, bool, bool),
     M: FnMut(PathBuf),
     C: FnMut(u64),
 {
@@ -2106,6 +2121,7 @@ where
                     call.name.clone(),
                     summary,
                     "输出达上限，参数被截断（未执行，将自动重试）".to_owned(),
+                    err_msg.to_owned(),
                     false,
                     true,
                 );
@@ -2145,6 +2161,7 @@ where
                             call.id.clone(),
                             call.name.clone(),
                             summary.clone(),
+                            String::new(),
                             String::new(),
                             true,
                             false,
@@ -2194,6 +2211,7 @@ where
                         return Err((true, String::new()));
                     }
                     for (call, tool_out) in outcomes {
+                        let detail = tool_out.detail_preview();
                         if let Some(mutated) = tool_out.mutated_path {
                             on_mutated(mutated);
                         }
@@ -2202,6 +2220,7 @@ where
                             call.name.clone(),
                             tool_out.summary,
                             tool_out.output_preview,
+                            detail,
                             tool_out.ok,
                             true,
                         );
@@ -2218,6 +2237,7 @@ where
                         call.id.clone(),
                         call.name.clone(),
                         summary.clone(),
+                        String::new(),
                         String::new(),
                         true,
                         false,
@@ -2253,6 +2273,7 @@ where
                         tool_result: format!("Error: tool execution panicked: {e}"),
                         mutated_path: None,
                     });
+                    let detail = tool_out.detail_preview();
                     if let Some(mutated) = tool_out.mutated_path {
                         on_mutated(mutated);
                     }
@@ -2261,6 +2282,7 @@ where
                         call.name.clone(),
                         tool_out.summary,
                         tool_out.output_preview,
+                        detail,
                         tool_out.ok,
                         true,
                     );
@@ -3076,6 +3098,8 @@ pub struct BackendBridge {
     history_req_id: u64,
     repeater_cancels: HashMap<u64, (u64, watch::Sender<bool>)>,
     next_repeater_send_id: u64,
+    fuzz_controls: HashMap<u64, (u64, watch::Sender<FuzzControl>)>,
+    next_fuzz_run_id: u64,
     plugin_manager: Arc<PluginManager>,
     plugin_reload_seq: std::sync::atomic::AtomicU64,
     workspace_watch_cancel: Option<Arc<AtomicBool>>,
@@ -3187,6 +3211,8 @@ impl BackendBridge {
             history_req_id: 0,
             repeater_cancels: HashMap::new(),
             next_repeater_send_id: 1,
+            fuzz_controls: HashMap::new(),
+            next_fuzz_run_id: 1,
             plugin_manager,
             plugin_reload_seq: std::sync::atomic::AtomicU64::new(0),
             workspace_watch_cancel: None,
@@ -3690,13 +3716,14 @@ impl BackendBridge {
                     }));
                     usage_wake();
                 },
-                move |call_id, name, summary, output_preview, ok, done| {
+                move |call_id, name, summary, output_preview, output_detail, ok, done| {
                     let _ = tool_tx.send(RawBackendEvent::Other(BackendEvent::AiToolCallEvent {
                         request_id,
                         call_id,
                         name,
                         summary,
                         output_preview,
+                        output_detail,
                         ok,
                         done,
                     }));
@@ -4377,6 +4404,9 @@ impl BackendBridge {
         for (_, (_, cancel_tx)) in self.repeater_cancels.drain() {
             let _ = cancel_tx.send(true);
         }
+        for (_, (_, ctrl_tx)) in self.fuzz_controls.drain() {
+            let _ = ctrl_tx.send(FuzzControl::Stopped);
+        }
         self.plugin_manager.cancel_all_tasks();
         self.plugin_manager.set_workspace_data_dir(None);
         self.plugin_manager.set_history_store(None);
@@ -4934,6 +4964,191 @@ impl BackendBridge {
         }
     }
 
+    /// Starts an asynchronous concurrent Fuzzer run for Repeater tab `rep_id`.
+    ///
+    /// Resolves payload sets (including wordlist disk files) on a blocking worker, builds a lazy
+    /// [`FuzzPlan`], and streams coalesced [`BackendEvent::FuzzBatch`] updates every 50ms or 32 items.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_fuzz(
+        &mut self,
+        rep_id: u64,
+        template_text: String,
+        mode: AttackMode,
+        payload_sets: Vec<PayloadSetConfig>,
+        workspace_root: Option<PathBuf>,
+        mut config: FuzzRunConfig,
+    ) -> u64 {
+        if config.upstream_rules.is_none() {
+            config.upstream_rules = Some(self.desired_proxy_rules.clone());
+        }
+        self.set_fuzz_control(rep_id, FuzzControl::Stopped);
+        let run_id = self.next_fuzz_run_id;
+        self.next_fuzz_run_id = self.next_fuzz_run_id.saturating_add(1);
+        let (ctrl_tx, ctrl_rx) = watch::channel(FuzzControl::Running);
+        self.fuzz_controls.insert(rep_id, (run_id, ctrl_tx));
+
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+        self.runtime.spawn(async move {
+            let resolve_res = tokio::task::spawn_blocking(move || {
+                let mut resolved = Vec::with_capacity(payload_sets.len());
+                for set in payload_sets {
+                    resolved.push(set.resolve(workspace_root.as_deref())?);
+                }
+                FuzzPlan::build(&template_text, mode, resolved)
+            })
+            .await;
+
+            let plan = match resolve_res {
+                Ok(Ok(plan)) => Arc::new(plan),
+                Ok(Err(err)) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
+                        rep_id,
+                        run_id,
+                        items: Vec::new(),
+                        total: 0,
+                        completed: 0,
+                        finished: true,
+                        error: Some(err.to_string()),
+                    }));
+                    wake();
+                    return;
+                }
+                Err(err) => {
+                    let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
+                        rep_id,
+                        run_id,
+                        items: Vec::new(),
+                        total: 0,
+                        completed: 0,
+                        finished: true,
+                        error: Some(format!("Fuzzer 初始化失败: {err}")),
+                    }));
+                    wake();
+                    return;
+                }
+            };
+
+            let total = plan.total_requests;
+            // Announce total immediately so UI displays `0 / total`.
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
+                rep_id,
+                run_id,
+                items: Vec::new(),
+                total,
+                completed: 0,
+                finished: false,
+                error: None,
+            }));
+            wake();
+
+            let pending: Arc<Mutex<Vec<FuzzResultItem>>> = Arc::new(Mutex::new(Vec::new()));
+            let completed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let flusher_done = Arc::new(AtomicBool::new(false));
+
+            // Periodic 50ms coalesced batch flusher keeps UI smooth under high req/s.
+            let flush_pending = Arc::clone(&pending);
+            let flush_completed = Arc::clone(&completed_count);
+            let flush_done = Arc::clone(&flusher_done);
+            let flush_tx = event_tx.clone();
+            let flush_wake = Arc::clone(&wake);
+            let flusher = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(50));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    if flush_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let batch = {
+                        let mut guard = flush_pending
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if guard.is_empty() {
+                            continue;
+                        }
+                        std::mem::take(&mut *guard)
+                    };
+                    let comp = flush_completed.load(Ordering::Relaxed);
+                    let _ = flush_tx.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
+                        rep_id,
+                        run_id,
+                        items: batch,
+                        total,
+                        completed: comp,
+                        finished: false,
+                        error: None,
+                    }));
+                    flush_wake();
+                }
+            });
+
+            let cb_pending = Arc::clone(&pending);
+            let cb_completed = Arc::clone(&completed_count);
+            let cb_tx = event_tx.clone();
+            let cb_wake = Arc::clone(&wake);
+            let run_res = run_fuzz_plan(plan, config, ctrl_rx, move |item| {
+                let comp = cb_completed.fetch_add(1, Ordering::Relaxed) + 1;
+                let immediate_batch = {
+                    let mut guard = cb_pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard.push(item);
+                    if guard.len() >= 32 {
+                        Some(std::mem::take(&mut *guard))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(batch) = immediate_batch {
+                    let _ = cb_tx.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
+                        rep_id,
+                        run_id,
+                        items: batch,
+                        total,
+                        completed: comp,
+                        finished: false,
+                        error: None,
+                    }));
+                    cb_wake();
+                }
+            })
+            .await;
+
+            flusher_done.store(true, Ordering::Release);
+            flusher.abort();
+
+            let remaining = {
+                let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                std::mem::take(&mut *guard)
+            };
+            let final_comp = completed_count.load(Ordering::Relaxed);
+            let error = run_res.err().map(|e| e.to_string());
+            let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::FuzzBatch {
+                rep_id,
+                run_id,
+                items: remaining,
+                total,
+                completed: final_comp,
+                finished: true,
+                error,
+            }));
+            wake();
+        });
+        run_id
+    }
+
+    /// Updates live Pause / Resume / Stop control for an active Fuzzer run on `rep_id`.
+    pub fn set_fuzz_control(&mut self, rep_id: u64, control: FuzzControl) {
+        if control == FuzzControl::Stopped {
+            if let Some((_, ctrl_tx)) = self.fuzz_controls.remove(&rep_id) {
+                let _ = ctrl_tx.send(FuzzControl::Stopped);
+            }
+        } else if let Some((_, ctrl_tx)) = self.fuzz_controls.get(&rep_id) {
+            let _ = ctrl_tx.send(control);
+        }
+    }
+
     /// Spawns a new interactive PTY shell in `cwd`, waking the UI on output/exit.
     pub fn spawn_terminal(
         &self,
@@ -5017,6 +5232,19 @@ impl BackendBridge {
                             .is_some_and(|(active, _)| active == send_id)
                     {
                         self.repeater_cancels.remove(tab_id);
+                    }
+                    if let BackendEvent::FuzzBatch {
+                        rep_id,
+                        run_id,
+                        finished: true,
+                        ..
+                    } = &ev
+                        && self
+                            .fuzz_controls
+                            .get(rep_id)
+                            .is_some_and(|(active, _)| active == run_id)
+                    {
+                        self.fuzz_controls.remove(rep_id);
                     }
                     events.push(ev);
                 }
@@ -5396,6 +5624,9 @@ impl Drop for BackendBridge {
         self.history_cancel.store(true, Ordering::Release);
         for (_, (_, cancel_tx)) in self.repeater_cancels.drain() {
             let _ = cancel_tx.send(true);
+        }
+        for (_, (_, ctrl_tx)) in self.fuzz_controls.drain() {
+            let _ = ctrl_tx.send(FuzzControl::Stopped);
         }
         let (done_tx, done_rx) = oneshot::channel();
         let _ = self
@@ -6273,7 +6504,7 @@ mod tests {
                 cancel_rx,
                 |c, _| final_content.push_str(&c),
                 |u| last_usage = u,
-                |_, _, _, _, _, _| {},
+                |_, _, _, _, _, _, _| {},
                 |_| {},
                 |_| {},
             ))
@@ -6485,7 +6716,7 @@ mod tests {
                 cancel_rx,
                 |c, _| final_text.push_str(&c),
                 |_| {},
-                |_, _, _, _, _, _| {},
+                |_, _, _, _, _, _, _| {},
                 |_| {},
                 |_| compact_events += 1,
             ))

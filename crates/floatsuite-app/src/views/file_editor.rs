@@ -1825,7 +1825,11 @@ fn show_code_canvas_core(
     let mut plugin_selection_range: Option<Range<usize>> = None;
     let sel_line_range = current_sel.as_ref().map(|r| {
         let (start_line, _) = byte_to_line_col(&file.content, line_starts, r.start);
-        let end_byte = r.end.saturating_sub(1).max(r.start);
+        let end_byte = if r.end > r.start {
+            prev_char_boundary(&file.content, r.end).max(r.start)
+        } else {
+            r.start
+        };
         let (end_line, _) = byte_to_line_col(&file.content, line_starts, end_byte);
         (start_line + 1, end_line + 1)
     });
@@ -2085,7 +2089,10 @@ fn line_byte_bounds(content: &str, starts: &[usize], line_idx: usize) -> (usize,
 }
 
 fn byte_to_line_col(content: &str, starts: &[usize], byte_pos: usize) -> (usize, usize) {
-    let pos = byte_pos.min(content.len());
+    let mut pos = byte_pos.min(content.len());
+    while pos > 0 && !content.is_char_boundary(pos) {
+        pos -= 1;
+    }
     let line_idx = match starts.binary_search(&pos) {
         Ok(i) => i,
         Err(i) => i.saturating_sub(1),

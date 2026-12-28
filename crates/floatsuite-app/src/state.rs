@@ -14,6 +14,10 @@ use floatsuite_core::chat_store::{
     PersistedAiMessage, PersistedAiToolCall, is_chat_file, new_chat_id, now_unix_secs,
     title_from_chat_path, unique_chat_path, write_chat_file,
 };
+use floatsuite_core::fuzzer::{
+    AttackMode, DEFAULT_FUZZ_MAX_CAPTURE_BYTES, FuzzControl, FuzzResultItem, FuzzRunConfig,
+    FuzzTemplate, PayloadSetConfig,
+};
 use floatsuite_core::http_file::{HttpFileDoc, parse_http_file, serialize_http_file};
 use floatsuite_core::http_wire::{
     MAX_INLINE_EDIT_BYTES, RawHttpRequest, RawHttpResponse, RequestBody, TargetEndpoint,
@@ -1115,10 +1119,295 @@ pub struct RepeaterHistoryItem {
     pub error: Option<String>,
 }
 
+/// Operating mode of a `.http` Repeater tab (single-shot Repeater vs concurrent Fuzzer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepeaterMode {
+    #[default]
+    Repeater,
+    Fuzzer,
+}
+
+/// Lifecycle status of a Repeater tab's integrated Fuzzer run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FuzzRunStatus {
+    #[default]
+    Idle,
+    Running,
+    Paused,
+    Completed,
+    Stopped,
+}
+
+/// Sortable column for the virtualized Fuzzer results table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FuzzSortColumn {
+    #[default]
+    Index,
+    Status,
+    Length,
+    Words,
+    Duration,
+}
+
+impl FuzzSortColumn {
+    pub const OPTIONS: [(FuzzSortColumn, &'static str); 5] = [
+        (FuzzSortColumn::Index, "序号 #"),
+        (FuzzSortColumn::Status, "状态码"),
+        (FuzzSortColumn::Length, "响应长度"),
+        (FuzzSortColumn::Words, "词数"),
+        (FuzzSortColumn::Duration, "耗时"),
+    ];
+}
+
+/// Active inspector tab for the currently selected Fuzzer result row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FuzzInspectorTab {
+    #[default]
+    Response,
+    Request,
+}
+
+/// Integrated Intruder/Fuzzer state owned by a [`RepeaterTabState`].
+#[derive(Debug, Clone)]
+pub struct RepeaterFuzzState {
+    pub attack_mode: AttackMode,
+    pub payload_sets: Vec<PayloadSetConfig>,
+    pub active_set_index: usize,
+    pub concurrency_text: String,
+    pub delay_ms_text: String,
+    pub timeout_secs_text: String,
+    pub grep_pattern: String,
+    pub grep_regex: bool,
+    pub status: FuzzRunStatus,
+    pub active_run_id: u64,
+    pub total_requests: usize,
+    pub completed_requests: usize,
+    pub started_at: Option<Instant>,
+    pub elapsed_secs: f64,
+    pub error: Option<String>,
+    pub results: Vec<FuzzResultItem>,
+    pub selected_result_index: Option<usize>,
+    pub filter_search: String,
+    pub filter_status: String,
+    pub hide_404: bool,
+    pub sort_col: FuzzSortColumn,
+    pub sort_desc: bool,
+    pub inspector_tab: FuzzInspectorTab,
+    pub inspector_view_mode: PayloadViewMode,
+    pub inspector_req_text: String,
+    pub inspector_resp_text: String,
+    pub inspector_resp_notice: Option<String>,
+    pub inspector_rendered: Option<crate::views::response_render::RenderedResponse>,
+    cached_inspector_key: Option<(usize, PayloadViewMode)>,
+    cached_render_idx: Option<usize>,
+    pub inspector_req_canvas: FileTabState,
+    pub inspector_resp_canvas: FileTabState,
+    pub left_vsplit_ratio: f32,
+    pub right_vsplit_ratio: f32,
+}
+
+impl Default for RepeaterFuzzState {
+    fn default() -> Self {
+        Self {
+            attack_mode: AttackMode::Sniper,
+            payload_sets: vec![PayloadSetConfig::default()],
+            active_set_index: 0,
+            concurrency_text: "10".to_owned(),
+            delay_ms_text: "0".to_owned(),
+            timeout_secs_text: "10".to_owned(),
+            grep_pattern: String::new(),
+            grep_regex: false,
+            status: FuzzRunStatus::Idle,
+            active_run_id: 0,
+            total_requests: 0,
+            completed_requests: 0,
+            started_at: None,
+            elapsed_secs: 0.0,
+            error: None,
+            results: Vec::new(),
+            selected_result_index: None,
+            filter_search: String::new(),
+            filter_status: "ALL".to_owned(),
+            hide_404: false,
+            sort_col: FuzzSortColumn::Index,
+            sort_desc: false,
+            inspector_tab: FuzzInspectorTab::Response,
+            inspector_view_mode: PayloadViewMode::Pretty,
+            inspector_req_text: String::new(),
+            inspector_resp_text: String::new(),
+            inspector_resp_notice: None,
+            inspector_rendered: None,
+            cached_inspector_key: None,
+            cached_render_idx: None,
+            inspector_req_canvas: FileTabState::new(
+                PathBuf::from("fuzz-request.http"),
+                String::new(),
+                None,
+                false,
+            ),
+            inspector_resp_canvas: FileTabState::new(
+                PathBuf::from("fuzz-response.http"),
+                String::new(),
+                None,
+                false,
+            ),
+            left_vsplit_ratio: 0.46,
+            right_vsplit_ratio: 0.56,
+        }
+    }
+}
+
+impl RepeaterFuzzState {
+    /// Ensures `payload_sets` has at least `needed` entries and clamps `active_set_index`.
+    pub fn ensure_sets(&mut self, position_count: usize) -> usize {
+        let needed = self.attack_mode.required_sets(position_count).max(1);
+        while self.payload_sets.len() < needed {
+            self.payload_sets.push(PayloadSetConfig::default());
+        }
+        if self.active_set_index >= needed {
+            self.active_set_index = needed - 1;
+        }
+        needed
+    }
+
+    /// Returns indices into `self.results` matching active search/status/404 filters, sorted by
+    /// `self.sort_col` and `self.sort_desc`.
+    pub fn filtered_sorted_indices(&self) -> Vec<usize> {
+        let needle = self.filter_search.trim().to_ascii_lowercase();
+        let mut indices: Vec<usize> = self
+            .results
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                if self.hide_404 && item.status_code == 404 {
+                    return false;
+                }
+                let status_ok = match self.filter_status.as_str() {
+                    "2xx" => (200..300).contains(&item.status_code),
+                    "3xx" => (300..400).contains(&item.status_code),
+                    "4xx" => (400..500).contains(&item.status_code),
+                    "5xx" => (500..600).contains(&item.status_code),
+                    "ERR" => item.error.is_some() || item.status_code == 0,
+                    "GREP" => item.grep_matched,
+                    _ => true,
+                };
+                if !status_ok {
+                    return false;
+                }
+                if needle.is_empty() {
+                    return true;
+                }
+                item.payloads
+                    .iter()
+                    .any(|p| p.to_ascii_lowercase().contains(&needle))
+                    || item.status_code.to_string().contains(&needle)
+                    || item
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.to_ascii_lowercase().contains(&needle))
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        indices.sort_by(|&a, &b| {
+            let ia = &self.results[a];
+            let ib = &self.results[b];
+            let ord = match self.sort_col {
+                FuzzSortColumn::Index => ia.index.cmp(&ib.index),
+                FuzzSortColumn::Status => ia
+                    .status_code
+                    .cmp(&ib.status_code)
+                    .then_with(|| ia.index.cmp(&ib.index)),
+                FuzzSortColumn::Length => ia
+                    .response_len
+                    .cmp(&ib.response_len)
+                    .then_with(|| ia.index.cmp(&ib.index)),
+                FuzzSortColumn::Words => ia
+                    .word_count
+                    .cmp(&ib.word_count)
+                    .then_with(|| ia.index.cmp(&ib.index)),
+                FuzzSortColumn::Duration => ia
+                    .duration_ms
+                    .cmp(&ib.duration_ms)
+                    .then_with(|| ia.index.cmp(&ib.index)),
+            };
+            if self.sort_desc { ord.reverse() } else { ord }
+        });
+        indices
+    }
+
+    /// Formats the selected fuzz result row's Request & Response into cached inspector buffers.
+    pub fn sync_inspector(&mut self) {
+        let Some(idx) = self.selected_result_index else {
+            self.inspector_req_text.clear();
+            self.inspector_resp_text.clear();
+            self.inspector_resp_notice = None;
+            self.inspector_rendered = None;
+            self.cached_inspector_key = None;
+            self.cached_render_idx = None;
+            return;
+        };
+        let Some(item) = self.results.get(idx) else {
+            self.selected_result_index = None;
+            self.cached_inspector_key = None;
+            self.cached_render_idx = None;
+            return;
+        };
+
+        if self.inspector_view_mode == PayloadViewMode::Render
+            && self.cached_render_idx != Some(idx)
+        {
+            self.inspector_rendered = item
+                .response
+                .as_ref()
+                .map(crate::views::response_render::build_rendered_response);
+            self.cached_render_idx = Some(idx);
+        }
+
+        let key = (idx, self.inspector_view_mode);
+        if self.cached_inspector_key == Some(key) {
+            return;
+        }
+        self.inspector_req_text = String::from_utf8_lossy(&item.request_raw).into_owned();
+        if let Some(resp) = item.response.as_ref() {
+            let mode = if self.inspector_view_mode == PayloadViewMode::Render {
+                PayloadViewMode::Pretty
+            } else {
+                self.inspector_view_mode
+            };
+            let (text, notice) = format_raw_response_preview(resp, mode);
+            self.inspector_resp_text = text;
+            self.inspector_resp_notice = notice;
+        } else if let Some(err) = item.error.as_deref() {
+            self.inspector_resp_text = format!("请求失败: {err}");
+            self.inspector_resp_notice = None;
+        } else {
+            self.inspector_resp_text.clear();
+            self.inspector_resp_notice = None;
+        }
+        self.inspector_req_canvas.scroll_y = 0.0;
+        self.inspector_req_canvas.scroll_x = 0.0;
+        self.inspector_req_canvas.cursor = 0;
+        self.inspector_req_canvas.anchor = 0;
+        self.inspector_resp_canvas.scroll_y = 0.0;
+        self.inspector_resp_canvas.scroll_x = 0.0;
+        self.inspector_resp_canvas.cursor = 0;
+        self.inspector_resp_canvas.anchor = 0;
+        self.cached_inspector_key = Some(key);
+    }
+
+    pub fn invalidate_inspector_cache(&mut self) {
+        self.cached_inspector_key = None;
+        self.cached_render_idx = None;
+    }
+}
+
 /// State for an open `.http` Repeater tab.
 #[derive(Debug, Clone)]
 pub struct RepeaterTabState {
     pub path: Option<PathBuf>,
+    pub mode: RepeaterMode,
+    pub fuzz: RepeaterFuzzState,
     pub scheme: String,
     pub host: String,
     pub port: String,
@@ -1176,6 +1465,8 @@ impl RepeaterTabState {
             .unwrap_or_else(|| PathBuf::from("request.http"));
         Self {
             path,
+            mode: RepeaterMode::Repeater,
+            fuzz: RepeaterFuzzState::default(),
             scheme: doc.target.scheme.clone(),
             host: doc.target.host.clone(),
             port: doc.target.port.to_string(),
@@ -1222,6 +1513,8 @@ impl RepeaterTabState {
         let req_path = path.clone();
         Self {
             path: Some(path),
+            mode: RepeaterMode::Repeater,
+            fuzz: RepeaterFuzzState::default(),
             scheme: String::new(),
             host: String::new(),
             port: String::new(),
@@ -2328,6 +2621,7 @@ pub struct AiToolCallStep {
     pub name: String,
     pub summary: String,
     pub output_preview: String,
+    pub output_detail: String,
     pub ok: bool,
     pub done: bool,
 }
@@ -2443,6 +2737,7 @@ pub struct ParkedAiSession {
     pub last_error: Option<String>,
     pub plugin_draft: Option<AiPluginDraft>,
     pub global_write_approved_for_session: bool,
+    pub external_read_approved_for_session: bool,
     pub compact_earlier_expanded: bool,
     pub compact_notice: Option<String>,
     pub hit_tool_round_limit: bool,
@@ -2530,6 +2825,8 @@ pub struct AiState {
     pub write_approval_dialog_open_pending: bool,
     /// Whether the user approved global plugin writes for the rest of the current chat session.
     pub global_write_approved_for_session: bool,
+    /// Whether the user approved external read-only path access for the rest of the current session.
+    pub external_read_approved_for_session: bool,
     /// Whether an async context compaction call (`/compact`, button, or auto-compact) is running.
     pub compacting: bool,
     /// Correlation ID for the active async context compaction request.
@@ -2856,6 +3153,7 @@ pub struct FloatSuiteApp {
     pub pending_ca_export_format: Option<CaExportFormat>,
     pub pending_save_scratch_tab_id: Option<u64>,
     pub pending_save_scratch_dialog: Option<(u64, String)>,
+    pub pending_fuzz_wordlist_target: Option<(u64, usize)>,
     scratch_seq: u64,
     pub ca_cert_display: String,
     pub backend: BackendBridge,
@@ -3126,6 +3424,7 @@ impl FloatSuiteApp {
             pending_ca_export_format: None,
             pending_save_scratch_tab_id: None,
             pending_save_scratch_dialog: None,
+            pending_fuzz_wordlist_target: None,
             scratch_seq: 0,
             ca_cert_display,
             backend,
@@ -4218,6 +4517,7 @@ impl FloatSuiteApp {
                     );
                 }
                 self.ai.global_write_approved_for_session = false;
+                self.ai.external_read_approved_for_session = false;
                 self.ai.active_chat_path = None;
                 self.ai.active_session_id = None;
                 self.bump_ai_session_gen();
@@ -4891,6 +5191,7 @@ impl FloatSuiteApp {
             last_error: self.ai.last_error.take(),
             plugin_draft: self.ai.plugin_draft.take(),
             global_write_approved_for_session: self.ai.global_write_approved_for_session,
+            external_read_approved_for_session: self.ai.external_read_approved_for_session,
             compact_earlier_expanded: self.ai.compact_earlier_expanded,
             compact_notice: self.ai.compact_notice.take(),
             hit_tool_round_limit: self.ai.hit_tool_round_limit,
@@ -4907,6 +5208,7 @@ impl FloatSuiteApp {
         self.ai.save_in_flight = false;
         self.ai.save_pending = false;
         self.ai.global_write_approved_for_session = false;
+        self.ai.external_read_approved_for_session = false;
         self.ai.last_usage_msg_count = 0;
         self.ai.hit_tool_round_limit = false;
         self.ai.last_rounds_used = 0;
@@ -4937,6 +5239,7 @@ impl FloatSuiteApp {
         self.ai.last_error = parked.last_error;
         self.ai.plugin_draft = parked.plugin_draft;
         self.ai.global_write_approved_for_session = parked.global_write_approved_for_session;
+        self.ai.external_read_approved_for_session = parked.external_read_approved_for_session;
         self.ai.compact_earlier_expanded = parked.compact_earlier_expanded;
         self.ai.compact_notice = parked.compact_notice;
         self.ai.hit_tool_round_limit = parked.hit_tool_round_limit;
@@ -5158,6 +5461,7 @@ impl FloatSuiteApp {
         //    continues running and checkpointing in the background.
         self.park_active_ai_session_if_busy();
         self.ai.global_write_approved_for_session = false;
+        self.ai.external_read_approved_for_session = false;
         self.ai.active_session_id = Some(sid);
         self.ai.active_chat_path = Some(path.clone());
         self.ai.session_paths.insert(sid, path.clone());
@@ -7724,6 +8028,7 @@ impl FloatSuiteApp {
     pub fn new_ai_session(&mut self) {
         self.park_active_ai_session_if_busy();
         self.ai.global_write_approved_for_session = false;
+        self.ai.external_read_approved_for_session = false;
         self.ai.active_session_id = None;
         self.ai.active_chat_path = None;
         self.bump_ai_session_gen();
@@ -7919,6 +8224,7 @@ impl FloatSuiteApp {
                             name: tc.name.clone(),
                             summary: tc.summary.clone(),
                             output_preview,
+                            output_detail: tc.output_detail.clone(),
                             ok,
                             done,
                         }
@@ -8162,6 +8468,7 @@ impl FloatSuiteApp {
                         name: tc.name,
                         summary: tc.summary,
                         output_preview,
+                        output_detail: tc.output_detail,
                         ok,
                         done: true,
                     }
@@ -8652,7 +8959,8 @@ impl FloatSuiteApp {
             .send_ai_chat(request_id, cfg, api_messages, workspace_ctx);
     }
 
-    /// Resolves any pending global-plugin write confirmation dialog, waking the waiting AI tool.
+    /// Resolves any pending global-plugin write or external-read confirmation dialog, waking the
+    /// waiting AI tool.
     pub fn resolve_ai_write_approval(
         &mut self,
         decision: crate::ai_tools::AiWriteApprovalDecision,
@@ -8660,15 +8968,25 @@ impl FloatSuiteApp {
         self.ai.write_approval_dialog_open_pending = false;
         if let Some(pending) = self.ai.pending_write_approval.take() {
             if decision == crate::ai_tools::AiWriteApprovalDecision::AllowSession {
+                let is_ext_read =
+                    pending.request.kind == crate::ai_tools::AiApprovalKind::ExternalRead;
                 if pending.request_id == self.ai.request_id {
-                    self.ai.global_write_approved_for_session = true;
+                    if is_ext_read {
+                        self.ai.external_read_approved_for_session = true;
+                    } else {
+                        self.ai.global_write_approved_for_session = true;
+                    }
                 } else if let Some(bg) = self
                     .ai
                     .background_sessions
                     .iter_mut()
                     .find(|b| b.request_id == pending.request_id)
                 {
-                    bg.global_write_approved_for_session = true;
+                    if is_ext_read {
+                        bg.external_read_approved_for_session = true;
+                    } else {
+                        bg.global_write_approved_for_session = true;
+                    }
                 }
             }
             let _ = pending.reply_tx.send(decision);
@@ -11612,6 +11930,7 @@ impl FloatSuiteApp {
             TabKind::Repeater(id) => {
                 self.auto_save_repeater_tab(tab_id, id, true);
                 self.backend.cancel_repeater(id);
+                self.backend.set_fuzz_control(id, FuzzControl::Stopped);
                 self.repeaters.remove(&id);
             }
             TabKind::Database(id) => {
@@ -12486,179 +12805,6 @@ impl FloatSuiteApp {
         }
     }
 
-    /// Cursor-style `Cmd+L` / `Ctrl+L` shortcut: attaches the active editor selection or active
-    /// HTTP packet (History / Proxy / Repeater / Site) to the AI composer and focuses it.
-    pub fn ask_ai_from_active_context(&mut self) {
-        use crate::views::file_editor::AiContextAction;
-
-        fn canvas_selection(
-            buf: &str,
-            canvas: &FileTabState,
-        ) -> (Option<String>, Option<(usize, usize)>) {
-            let (s, e) = if canvas.anchor <= canvas.cursor {
-                (canvas.anchor, canvas.cursor)
-            } else {
-                (canvas.cursor, canvas.anchor)
-            };
-            if s == e || e > buf.len() || !buf.is_char_boundary(s) || !buf.is_char_boundary(e) {
-                return (None, None);
-            }
-            let slice = &buf[s..e];
-            if slice.trim().is_empty() {
-                return (None, None);
-            }
-            let start_line = buf[..s].bytes().filter(|&b| b == b'\n').count() + 1;
-            let end_line = buf[..e.saturating_sub(1).max(s)]
-                .bytes()
-                .filter(|&b| b == b'\n')
-                .count()
-                + 1;
-            (Some(slice.to_owned()), Some((start_line, end_line)))
-        }
-
-        let active_kind = self
-            .active_tab_id
-            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
-            .map(|t| (t.id, t.kind));
-
-        match active_kind {
-            Some((_, TabKind::File(file_id))) => {
-                if let Some(file) = self.files.get(&file_id) {
-                    let (selection, line_range) = canvas_selection(&file.content, file);
-                    self.trigger_editor_ai_action(
-                        file_id,
-                        AiContextAction::Attach {
-                            selection,
-                            line_range,
-                        },
-                    );
-                    return;
-                }
-            }
-            Some((_, TabKind::Repeater(rep_id))) => {
-                if let Some(rep) = self.repeaters.get(&rep_id) {
-                    let (req_sel, req_lines) = if rep.is_inline_editable() {
-                        canvas_selection(&rep.raw_editor, &rep.req_canvas)
-                    } else {
-                        canvas_selection(&rep.head_text, &rep.req_canvas)
-                    };
-                    let (resp_sel, resp_lines) =
-                        canvas_selection(&rep.resp_view_text, &rep.resp_canvas);
-                    let (selection, line_range) = if resp_sel.is_some()
-                        && (req_sel.is_none()
-                            || rep.resp_canvas.last_focus_tick >= rep.req_canvas.last_focus_tick)
-                    {
-                        (resp_sel, resp_lines)
-                    } else {
-                        (req_sel, req_lines)
-                    };
-                    self.trigger_repeater_ai_action(
-                        rep_id,
-                        AiContextAction::Attach {
-                            selection,
-                            line_range,
-                        },
-                    );
-                    return;
-                }
-            }
-            Some((_, TabKind::History)) => {
-                if let Some(hist_id) = self.history.selected_id {
-                    let (req_sel, req_lines) =
-                        canvas_selection(&self.history.req_inspector_text, &self.history.req_canvas);
-                    let (resp_sel, resp_lines) = canvas_selection(
-                        &self.history.resp_inspector_text,
-                        &self.history.resp_canvas,
-                    );
-                    let (selection, line_range) = if resp_sel.is_some()
-                        && (req_sel.is_none()
-                            || self.history.resp_canvas.last_focus_tick
-                                >= self.history.req_canvas.last_focus_tick)
-                    {
-                        (resp_sel, resp_lines)
-                    } else {
-                        (req_sel, req_lines)
-                    };
-                    self.trigger_history_ai_action(
-                        hist_id,
-                        AiContextAction::Attach {
-                            selection,
-                            line_range,
-                        },
-                    );
-                    return;
-                }
-            }
-            Some((_, TabKind::Proxy)) => {
-                if let Some(req_id) = self.proxy.selected_request().map(|r| r.id) {
-                    let active_buf = if self.proxy.is_inline_editable() {
-                        &self.proxy.editor_unified
-                    } else {
-                        &self.proxy.editor_head
-                    };
-                    let (ed_sel, ed_lines) = canvas_selection(active_buf, &self.proxy.editor_canvas);
-                    let (assoc_sel, assoc_lines) =
-                        canvas_selection(&self.proxy.assoc_req_display, &self.proxy.assoc_req_canvas);
-                    let (selection, line_range) = if assoc_sel.is_some()
-                        && (ed_sel.is_none()
-                            || self.proxy.assoc_req_canvas.last_focus_tick
-                                >= self.proxy.editor_canvas.last_focus_tick)
-                    {
-                        (assoc_sel, assoc_lines)
-                    } else {
-                        (ed_sel, ed_lines)
-                    };
-                    self.trigger_proxy_ai_action(
-                        req_id,
-                        AiContextAction::Attach {
-                            selection,
-                            line_range,
-                        },
-                    );
-                    return;
-                }
-            }
-            Some((tab_id, TabKind::SiteNode(_))) => {
-                if let Some(st) = self.site_tabs.get(&tab_id) {
-                    if st
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|s| !s.own_methods.is_empty())
-                    {
-                        let (req_sel, req_lines) =
-                            canvas_selection(&st.req_canvas.content, &st.req_canvas);
-                        let (resp_sel, resp_lines) =
-                            canvas_selection(&st.resp_view_text, &st.resp_canvas);
-                        let (selection, line_range) = if resp_sel.is_some()
-                            && (req_sel.is_none()
-                                || st.resp_canvas.last_focus_tick >= st.req_canvas.last_focus_tick)
-                        {
-                            (resp_sel, resp_lines)
-                        } else {
-                            (req_sel, req_lines)
-                        };
-                        self.trigger_site_sample_ai_action(
-                            tab_id,
-                            AiContextAction::Attach {
-                                selection,
-                                line_range,
-                            },
-                        );
-                        return;
-                    }
-                    let node_path = st.path.clone();
-                    self.ask_ai_about_site_node(&node_path);
-                    return;
-                }
-            }
-            _ => {}
-        }
-
-        // Fallback when no packet or file is active: open AI panel & focus composer.
-        self.ai_panel_visible = true;
-        self.ai.focus_input_requested = true;
-    }
-
     /// Adds a new upstream proxy rule from the Proxy Settings draft inputs and persists/applies live.
     pub fn add_upstream_proxy_rule_from_draft(&mut self) {
         let dest = self.proxy.new_upstream_dest.trim().to_owned();
@@ -13130,7 +13276,7 @@ impl FloatSuiteApp {
         self.create_and_open_repeater_doc(doc);
     }
 
-    fn create_and_open_repeater_doc(&mut self, doc: HttpFileDoc) {
+    pub fn create_and_open_repeater_doc(&mut self, doc: HttpFileDoc) {
         let method = extract_request_method(&doc.head_text);
         let path = extract_request_path(&doc.head_text);
         let slug = format!("{method}-{path}");
@@ -13358,6 +13504,297 @@ impl FloatSuiteApp {
             // Keep prior response accessible in the response pane if one already exists.
             rep.error_is_send = !has_prior_resp;
         }
+    }
+
+    /// Starts an integrated concurrent Fuzzer run on Repeater tab `rep_id`.
+    pub fn start_repeater_fuzz(&mut self, rep_id: u64) {
+        if let Some(tab_id) = self
+            .tabs
+            .iter()
+            .find(|t| t.kind == TabKind::Repeater(rep_id))
+            .map(|t| t.id)
+        {
+            self.auto_save_repeater_tab(tab_id, rep_id, false);
+        }
+        let strict_tls = self.proxy.strict_upstream_tls;
+        let ws_root = self.workspace.as_ref().map(|w| w.root.clone());
+        let rules = Some(self.proxy.rules.clone());
+
+        let prepared = {
+            let Some(rep) = self.repeaters.get_mut(&rep_id) else {
+                return;
+            };
+            if rep.parse_failed {
+                rep.fuzz.error = Some("当前 .http 文件解析失败，请先修复后再 Fuzz".to_owned());
+                return;
+            }
+            let target = match rep.validated_target() {
+                Ok(t) => t,
+                Err(msg) => {
+                    rep.fuzz.error = Some(msg);
+                    return;
+                }
+            };
+            let template_text = if rep.is_inline_editable() {
+                rep.raw_editor.clone()
+            } else {
+                rep.head_text.clone()
+            };
+            let pos_count = match FuzzTemplate::parse(&template_text) {
+                Ok(tpl) => {
+                    if tpl.positions.is_empty() {
+                        rep.fuzz.error = Some(
+                            "未检测到 §...§ 注入点：请在左侧模板选中文本后点击「添加 §」或「自动标记」"
+                                .to_owned(),
+                        );
+                        return;
+                    }
+                    tpl.positions.len()
+                }
+                Err(err) => {
+                    rep.fuzz.error = Some(err.to_string());
+                    return;
+                }
+            };
+            let needed = rep.fuzz.ensure_sets(pos_count);
+            let concurrency = rep
+                .fuzz
+                .concurrency_text
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(10)
+                .clamp(1, 128);
+            let delay_ms = rep
+                .fuzz
+                .delay_ms_text
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0)
+                .min(60_000);
+            let timeout_secs = rep
+                .fuzz
+                .timeout_secs_text
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(10)
+                .clamp(1, 120);
+
+            let sets: Vec<PayloadSetConfig> =
+                rep.fuzz.payload_sets.iter().take(needed).cloned().collect();
+            let mode = rep.fuzz.attack_mode;
+            let config = FuzzRunConfig {
+                target,
+                auto_content_length: rep.auto_content_length,
+                concurrency,
+                delay_ms,
+                timeout_ms: timeout_secs.saturating_mul(1000),
+                strict_tls,
+                upstream_rules: rules,
+                grep_pattern: rep.fuzz.grep_pattern.clone(),
+                grep_regex: rep.fuzz.grep_regex,
+                max_capture_bytes: DEFAULT_FUZZ_MAX_CAPTURE_BYTES,
+            };
+
+            rep.fuzz.error = None;
+            rep.fuzz.results.clear();
+            rep.fuzz.selected_result_index = None;
+            rep.fuzz.invalidate_inspector_cache();
+            rep.fuzz.sync_inspector();
+            rep.fuzz.total_requests = 0;
+            rep.fuzz.completed_requests = 0;
+            rep.fuzz.started_at = Some(Instant::now());
+            rep.fuzz.elapsed_secs = 0.0;
+            rep.fuzz.status = FuzzRunStatus::Running;
+            (template_text, mode, sets, config)
+        };
+
+        let (template_text, mode, sets, config) = prepared;
+        let run_id =
+            self.backend
+                .start_fuzz(rep_id, template_text, mode, sets, ws_root, config);
+        if let Some(rep) = self.repeaters.get_mut(&rep_id) {
+            rep.fuzz.active_run_id = run_id;
+        }
+    }
+
+    /// Pauses an active Fuzzer run on `rep_id`.
+    pub fn pause_repeater_fuzz(&mut self, rep_id: u64) {
+        if let Some(rep) = self.repeaters.get_mut(&rep_id)
+            && rep.fuzz.status == FuzzRunStatus::Running
+        {
+            rep.fuzz.status = FuzzRunStatus::Paused;
+            if let Some(started) = rep.fuzz.started_at {
+                rep.fuzz.elapsed_secs = started.elapsed().as_secs_f64();
+            }
+            self.backend.set_fuzz_control(rep_id, FuzzControl::Paused);
+        }
+    }
+
+    /// Resumes a paused Fuzzer run on `rep_id`.
+    pub fn resume_repeater_fuzz(&mut self, rep_id: u64) {
+        if let Some(rep) = self.repeaters.get_mut(&rep_id)
+            && rep.fuzz.status == FuzzRunStatus::Paused
+        {
+            rep.fuzz.status = FuzzRunStatus::Running;
+            self.backend.set_fuzz_control(rep_id, FuzzControl::Running);
+        }
+    }
+
+    /// Stops an active or paused Fuzzer run on `rep_id`, preserving all collected results.
+    pub fn stop_repeater_fuzz(&mut self, rep_id: u64) {
+        self.backend.set_fuzz_control(rep_id, FuzzControl::Stopped);
+        if let Some(rep) = self.repeaters.get_mut(&rep_id)
+            && matches!(rep.fuzz.status, FuzzRunStatus::Running | FuzzRunStatus::Paused)
+        {
+            rep.fuzz.status = FuzzRunStatus::Stopped;
+            if let Some(started) = rep.fuzz.started_at {
+                rep.fuzz.elapsed_secs = started.elapsed().as_secs_f64();
+            }
+        }
+    }
+
+    /// Clears collected Fuzzer results on `rep_id` (stops first if active).
+    pub fn clear_repeater_fuzz_results(&mut self, rep_id: u64) {
+        self.stop_repeater_fuzz(rep_id);
+        if let Some(rep) = self.repeaters.get_mut(&rep_id) {
+            rep.fuzz.results.clear();
+            rep.fuzz.selected_result_index = None;
+            rep.fuzz.total_requests = 0;
+            rep.fuzz.completed_requests = 0;
+            rep.fuzz.elapsed_secs = 0.0;
+            rep.fuzz.started_at = None;
+            rep.fuzz.error = None;
+            rep.fuzz.status = FuzzRunStatus::Idle;
+            rep.fuzz.invalidate_inspector_cache();
+            rep.fuzz.sync_inspector();
+        }
+    }
+
+    /// Updates a payload set's wordlist file path after picking a file via the OS file dialog.
+    pub fn set_fuzz_wordlist_path(&mut self, rep_id: u64, set_idx: usize, path: PathBuf) {
+        let display = if let Some(ws) = self.workspace.as_ref()
+            && let Ok(rel) = path.strip_prefix(&ws.root)
+        {
+            rel.to_string_lossy().replace('\\', "/")
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        if let Some(rep) = self.repeaters.get_mut(&rep_id) {
+            while rep.fuzz.payload_sets.len() <= set_idx {
+                rep.fuzz.payload_sets.push(PayloadSetConfig::default());
+            }
+            rep.fuzz.payload_sets[set_idx].kind = floatsuite_core::fuzzer::PayloadSourceKind::WordlistFile;
+            rep.fuzz.payload_sets[set_idx].file_path = display;
+        }
+    }
+
+    /// Opens one Fuzzer result row in a brand-new Repeater `.http` tab (with its captured response
+    /// pre-populated in Repeater history).
+    pub fn open_fuzz_result_in_new_repeater(&mut self, rep_id: u64, result_vec_idx: usize) {
+        let extracted = self.repeaters.get(&rep_id).and_then(|rep| {
+            let item = rep.fuzz.results.get(result_vec_idx)?;
+            let target = rep.validated_target().ok().unwrap_or_else(|| TargetEndpoint {
+                scheme: if rep.scheme.eq_ignore_ascii_case("http") {
+                    "http".to_owned()
+                } else {
+                    "https".to_owned()
+                },
+                host: rep.host.clone(),
+                port: rep.port.parse::<u16>().unwrap_or(443),
+            });
+            let (head, body) = match split_head_and_body(&item.request_raw) {
+                Some((h, b)) => (
+                    String::from_utf8_lossy(h).into_owned(),
+                    match std::str::from_utf8(b) {
+                        Ok(s) => RequestBody::Utf8(s.to_owned()),
+                        Err(_) => RequestBody::RawBytes(b.to_vec()),
+                    },
+                ),
+                None => (
+                    String::from_utf8_lossy(&item.request_raw).into_owned(),
+                    RequestBody::Utf8(String::new()),
+                ),
+            };
+            let doc = HttpFileDoc {
+                target,
+                auto_content_length: rep.auto_content_length,
+                head_text: head,
+                body,
+            };
+            let hist_item = item.response.as_ref().map(|resp| RepeaterHistoryItem {
+                status_code: resp.status_code,
+                duration_ms: item.duration_ms,
+                response_len: item.response_len,
+                raw_response: Some(resp.clone()),
+                error: item.error.clone(),
+            });
+            Some((doc, hist_item))
+        });
+
+        if let Some((doc, hist_item)) = extracted {
+            self.create_and_open_repeater_doc(doc);
+            if let Some(hist) = hist_item
+                && let Some(TabKind::Repeater(new_rep_id)) = self
+                    .active_tab_id
+                    .and_then(|tid| self.tabs.iter().find(|t| t.id == tid))
+                    .map(|t| t.kind)
+                && let Some(new_rep) = self.repeaters.get_mut(&new_rep_id)
+            {
+                new_rep.history.push(hist);
+                new_rep.history_index = Some(0);
+                new_rep.sync_response_view();
+            }
+        }
+    }
+
+    /// Dispatches a right-click AI action on a specific Fuzzer result row.
+    pub fn trigger_fuzz_result_ai_action(
+        &mut self,
+        rep_id: u64,
+        result_vec_idx: usize,
+        action: crate::views::file_editor::AiContextAction,
+    ) {
+        let packet = self.repeaters.get(&rep_id).and_then(|rep| {
+            let item = rep.fuzz.results.get(result_vec_idx)?;
+            let payload_summary = item.payloads.join(" | ");
+            let label = format!("Fuzzer #{} ({payload_summary})", item.index + 1);
+            let req_text = String::from_utf8_lossy(&item.request_raw).into_owned();
+            let resp_text = item
+                .response
+                .as_ref()
+                .map(|r| format_raw_response_preview(r, PayloadViewMode::Pretty).0)
+                .or_else(|| item.error.clone());
+            Some((label, req_text, resp_text))
+        });
+        if let Some((label, req_text, resp_text)) = packet {
+            self.dispatch_http_ai_action(label, Some(&req_text), resp_text.as_deref(), action);
+        }
+    }
+
+    /// Attaches the current Fuzzer request template and marked `§...§` positions to the AI
+    /// composer and requests a targeted newline-separated payload list.
+    pub fn ask_ai_generate_fuzz_payloads(&mut self, rep_id: u64) {
+        let snippet = self.repeaters.get(&rep_id).map(|rep| {
+            let tpl = if rep.is_inline_editable() {
+                rep.raw_editor.clone()
+            } else {
+                rep.head_text.clone()
+            };
+            let mode = rep.fuzz.attack_mode.short_label();
+            let base = rep
+                .active_base_url()
+                .unwrap_or_else(|| format!("{}://{}:{}", rep.scheme, rep.host, rep.port));
+            (base, mode, tpl)
+        });
+        let Some((base, mode, tpl)) = snippet else {
+            return;
+        };
+        let label = format!("Fuzzer 模板 ({mode})");
+        let payload = format!("Target: {base}\nAttack Mode: {mode}\n\n```http\n{tpl}\n```");
+        self.ai_panel_visible = true;
+        self.ai.attached_context = Some(AiAttachedContext { label, payload });
+        self.ai.input = "请根据上述 HTTP 请求模板中 `§...§` 标记的测试点，为我生成一批有针对性的测试用例载荷（每行一条，纯文本代码块，方便我直接复制到 Fuzzer 载荷列表中）。".to_owned();
+        self.ai.focus_input_requested = true;
     }
 
     /// Saves workspace config settings (`listen_addr`, `strict_upstream_tls`) only when changed.
@@ -14713,7 +15150,6 @@ impl FloatSuiteApp {
             Cmd::GoToLine => self.open_goto_line(),
             Cmd::ToggleBottomTerminal => self.toggle_bottom_terminal(),
             Cmd::ToggleAiPanel => self.toggle_ai_panel(),
-            Cmd::AskAi => self.ask_ai_from_active_context(),
             Cmd::OpenSettings => self.open_settings_tab(self.settings_section),
             Cmd::SaveActiveTab => self.save_active_tab(),
             Cmd::CloseActiveTab => {
@@ -14981,6 +15417,44 @@ impl FloatSuiteApp {
                         rep.sync_response_view();
                     }
                 }
+                BackendEvent::FuzzBatch {
+                    rep_id,
+                    run_id,
+                    items,
+                    total,
+                    completed,
+                    finished,
+                    error,
+                } => {
+                    if let Some(rep) = self.repeaters.get_mut(&rep_id)
+                        && rep.fuzz.active_run_id == run_id
+                    {
+                        if total > 0 {
+                            rep.fuzz.total_requests = total;
+                        }
+                        if completed > rep.fuzz.completed_requests {
+                            rep.fuzz.completed_requests = completed;
+                        }
+                        if !items.is_empty() {
+                            rep.fuzz.results.extend(items);
+                            if rep.fuzz.selected_result_index.is_none()
+                                && !rep.fuzz.results.is_empty()
+                            {
+                                rep.fuzz.selected_result_index = Some(0);
+                                rep.fuzz.sync_inspector();
+                            }
+                        }
+                        if let Some(started) = rep.fuzz.started_at {
+                            rep.fuzz.elapsed_secs = started.elapsed().as_secs_f64();
+                        }
+                        if let Some(err) = error {
+                            rep.fuzz.error = Some(err);
+                        }
+                        if finished && rep.fuzz.status != FuzzRunStatus::Stopped {
+                            rep.fuzz.status = FuzzRunStatus::Completed;
+                        }
+                    }
+                }
                 BackendEvent::BrowserPreviewOpened(result) => match result {
                     Ok(url) => {
                         self.status_message = Some(format!("已在系统浏览器打开: {url}"));
@@ -15121,6 +15595,7 @@ impl FloatSuiteApp {
                     name,
                     summary,
                     output_preview,
+                    output_detail,
                     ok,
                     done,
                 } => {
@@ -15141,6 +15616,7 @@ impl FloatSuiteApp {
                             {
                                 existing.summary = summary;
                                 existing.output_preview = output_preview;
+                                existing.output_detail = output_detail;
                                 existing.ok = ok;
                                 existing.done = done;
                             } else {
@@ -15149,6 +15625,7 @@ impl FloatSuiteApp {
                                     name,
                                     summary,
                                     output_preview,
+                                    output_detail,
                                     ok,
                                     done,
                                 });
@@ -15181,6 +15658,7 @@ impl FloatSuiteApp {
                             {
                                 existing.summary = summary;
                                 existing.output_preview = output_preview;
+                                existing.output_detail = output_detail;
                                 existing.ok = ok;
                                 existing.done = done;
                             } else {
@@ -15189,6 +15667,7 @@ impl FloatSuiteApp {
                                     name,
                                     summary,
                                     output_preview,
+                                    output_detail,
                                     ok,
                                     done,
                                 });
@@ -15213,18 +15692,29 @@ impl FloatSuiteApp {
                     request,
                     reply_tx,
                 } => {
+                    let is_ext_read =
+                        request.kind == crate::ai_tools::AiApprovalKind::ExternalRead;
                     let active_matches = request_id == self.ai.request_id && self.ai.sending;
+                    let active_approved = if is_ext_read {
+                        self.ai.external_read_approved_for_session
+                    } else {
+                        self.ai.global_write_approved_for_session
+                    };
                     let bg_approved = self
                         .ai
                         .background_sessions
                         .iter()
                         .find(|b| b.request_id == request_id && b.sending)
-                        .map(|b| b.global_write_approved_for_session);
+                        .map(|b| {
+                            if is_ext_read {
+                                b.external_read_approved_for_session
+                            } else {
+                                b.global_write_approved_for_session
+                            }
+                        });
                     if !active_matches && bg_approved.is_none() {
                         let _ = reply_tx.send(crate::ai_tools::AiWriteApprovalDecision::Deny);
-                    } else if (active_matches && self.ai.global_write_approved_for_session)
-                        || bg_approved == Some(true)
-                    {
+                    } else if (active_matches && active_approved) || bg_approved == Some(true) {
                         let _ =
                             reply_tx.send(crate::ai_tools::AiWriteApprovalDecision::AllowSession);
                     } else {
@@ -18683,6 +19173,7 @@ mod tests {
                 name: "read_file".to_owned(),
                 summary: "读取 framework-fingerprint.plugin/index.js".to_owned(),
                 output_preview: "200 行".to_owned(),
+                output_detail: "File: framework-fingerprint.plugin/index.js (lines 1-200 of 200)\n1: export const manifest = {};".to_owned(),
                 ok: true,
                 done: true,
             });
@@ -18734,6 +19225,7 @@ mod tests {
                 name: "edit_file".to_owned(),
                 summary: "编辑 framework-fingerprint.plugin/index.js".to_owned(),
                 output_preview: String::new(),
+                output_detail: String::new(),
                 ok: true,
                 done: false,
             });

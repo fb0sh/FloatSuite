@@ -1,0 +1,1460 @@
+//! Integrated Fuzzer / Intruder view rendered inside a `.http` Repeater tab when
+//! `RepeaterMode::Fuzzer` is active.
+
+use std::fmt::Write as _;
+
+use cpui::{Align, FileDialog, IconName, TableColumn, Tone, Ui};
+use floatsuite_core::fuzzer::{
+    AttackMode, BuiltInPreset, FuzzPlan, FuzzTemplate, PayloadSourceKind, auto_mark_http_params,
+    clear_markers, wrap_range_with_markers,
+};
+use floatsuite_plugin::ActionTarget;
+
+use crate::file_dialog::DialogPurpose;
+use crate::state::{
+    FloatSuiteApp, FuzzInspectorTab, FuzzRunStatus, FuzzSortColumn, PayloadViewMode, RepeaterMode,
+    RepeaterTabState,
+};
+use crate::views::file_editor::{
+    AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
+};
+use crate::views::response_render::{
+    RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
+};
+use crate::views::{
+    responsive_split_bounds, show_quiet_empty, status_tone, with_chrome_icons,
+    with_toolbar_controls,
+};
+
+const SCHEME_OPTIONS: [(&str, &str); 2] = [("https", "https"), ("http", "http")];
+
+const FUZZ_STATUS_FILTER_OPTIONS: [(&str, &str); 7] = [
+    ("ALL", "全部状态"),
+    ("2xx", "2xx"),
+    ("3xx", "3xx"),
+    ("4xx", "4xx"),
+    ("5xx", "5xx"),
+    ("ERR", "仅错误"),
+    ("GREP", "Grep 命中"),
+];
+
+enum FuzzViewAction {
+    Start,
+    Pause,
+    Resume,
+    Stop,
+    ClearResults,
+    CopyCsv,
+    AskAiGeneratePayloads,
+    PickWordlistFile(usize),
+    OpenResultInRepeater(usize),
+    ResultAiAction(usize, AiContextAction),
+    CopyText(String, &'static str),
+    OpenInBrowser,
+    ToggleExternalResources(bool),
+    TemplateAiAction(AiContextAction),
+}
+
+fn format_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_owned()
+    }
+}
+
+fn build_results_csv(rep: &RepeaterTabState, filtered_indices: &[usize]) -> String {
+    let mut out = String::from("Index,Payload,Status,Length,Words,Lines,DurationMs,GrepMatch,Error\n");
+    for &idx in filtered_indices {
+        let Some(item) = rep.fuzz.results.get(idx) else {
+            continue;
+        };
+        let payload = csv_escape(&item.payloads.join(" | "));
+        let err = csv_escape(item.error.as_deref().unwrap_or(""));
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{},{}",
+            item.index + 1,
+            payload,
+            item.status_code,
+            item.response_len,
+            item.word_count,
+            item.line_count,
+            item.duration_ms,
+            item.grep_matched,
+            err
+        );
+    }
+    out
+}
+
+/// Renders the integrated Fuzzer view for a `.http` Repeater tab.
+pub fn show_repeater_fuzzer_view(
+    app: &mut FloatSuiteApp,
+    tab_id: u64,
+    rep_id: u64,
+    auto_save_due_fired: bool,
+    ui: &mut Ui<'_>,
+) {
+    let t = ui.theme();
+    let mut action: Option<FuzzViewAction> = None;
+    let native_webview_available = app.preview_webview.is_available(ui);
+    let allow_external = app.preview_allow_external;
+    let mut webview_slot = None;
+    let mut dropdown_open = false;
+    let clipboard = &app.clipboard;
+
+    let Some(rep) = app.repeaters.get_mut(&rep_id) else {
+        return;
+    };
+
+    let base_url = rep.active_base_url();
+    let parse_failed = rep.parse_failed;
+    let inline_editable = rep.is_inline_editable();
+    let mut edited = false;
+    let mut target_edited = false;
+    let mut inspector_dirty = false;
+
+    let template_ref = if inline_editable {
+        rep.raw_editor.as_str()
+    } else {
+        rep.head_text.as_str()
+    };
+    let parsed_template = FuzzTemplate::parse(template_ref);
+    let pos_count = parsed_template
+        .as_ref()
+        .map(|tpl| tpl.positions.len())
+        .unwrap_or(0);
+    let pos_previews: Vec<String> = parsed_template
+        .as_ref()
+        .map(|tpl| {
+            tpl.positions
+                .iter()
+                .map(|p| {
+                    let v = p.base_value.trim();
+                    if v.is_empty() {
+                        "(空)".to_owned()
+                    } else if v.chars().count() > 14 {
+                        let s: String = v.chars().take(14).collect();
+                        format!("{s}…")
+                    } else {
+                        v.to_owned()
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let template_err = parsed_template.as_ref().err().map(ToString::to_string);
+    let needed_sets = rep.fuzz.ensure_sets(pos_count);
+    let set_counts: Vec<Option<usize>> = rep
+        .fuzz
+        .payload_sets
+        .iter()
+        .take(needed_sets)
+        .map(|s| s.estimate_count())
+        .collect();
+    let est_total = FuzzPlan::estimate_total(pos_count, rep.fuzz.attack_mode, &set_counts);
+
+    let fuzz_status = rep.fuzz.status;
+    let is_running = fuzz_status == FuzzRunStatus::Running;
+    let is_paused = fuzz_status == FuzzRunStatus::Paused;
+    let is_active = is_running || is_paused;
+
+    ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+        // Slim Winc top toolbar (shares target bar + Repeater/Fuzzer mode switcher)
+        ui.flow()
+            .w_fill()
+            .min_w(0)
+            .px(12)
+            .py(6)
+            .gap_x(6)
+            .gap_y(6)
+            .items_center()
+            .bg(t.background)
+            .children(|ui| {
+                ui.row().gap(4).items_center().children(|ui| {
+                    let mut scheme_val = if rep.scheme.eq_ignore_ascii_case("http") {
+                        "http"
+                    } else {
+                        "https"
+                    };
+                    if ui
+                        .select(&mut scheme_val, &SCHEME_OPTIONS)
+                        .small()
+                        .w(72)
+                        .disabled(parse_failed || is_active)
+                        .aria_label("目标 Scheme")
+                        .changed()
+                    {
+                        rep.scheme = scheme_val.to_owned();
+                        edited = true;
+                        target_edited = true;
+                    }
+
+                    let host_w = if ui.available_width() < 680.0 { 120 } else { 164 };
+                    let mut host_inp = ui
+                        .text_input(&mut rep.host)
+                        .placeholder("api.example.com")
+                        .mono()
+                        .small()
+                        .w(host_w)
+                        .aria_label("目标 Host");
+                    if parse_failed || is_active {
+                        host_inp = host_inp.read_only();
+                    }
+                    if host_inp.response().changed() {
+                        edited = true;
+                        target_edited = true;
+                    }
+
+                    ui.text(":").text_sm().muted();
+
+                    let port_placeholder = if scheme_val == "http" { "80" } else { "443" };
+                    let mut port_inp = ui
+                        .text_input(&mut rep.port)
+                        .placeholder(port_placeholder)
+                        .mono()
+                        .small()
+                        .w(52)
+                        .aria_label("目标 Port");
+                    if parse_failed || is_active {
+                        port_inp = port_inp.read_only();
+                    }
+                    if port_inp.response().changed() {
+                        edited = true;
+                        target_edited = true;
+                    }
+                });
+
+                ui.segmented(&mut rep.mode)
+                    .small()
+                    .aria_label("Repeater 工作模式")
+                    .children(|g| {
+                        g.item(RepeaterMode::Repeater, "Repeater");
+                        g.item(RepeaterMode::Fuzzer, "Fuzzer");
+                    });
+
+                match fuzz_status {
+                    FuzzRunStatus::Running => {
+                        if ui
+                            .button("暂停")
+                            .icon(IconName::Pause)
+                            .small()
+                            .outline()
+                            .aria_label("暂停 Fuzz")
+                            .clicked()
+                        {
+                            action = Some(FuzzViewAction::Pause);
+                        }
+                        if ui
+                            .button("停止")
+                            .icon(IconName::Close)
+                            .small()
+                            .danger()
+                            .aria_label("停止 Fuzz")
+                            .clicked()
+                        {
+                            action = Some(FuzzViewAction::Stop);
+                        }
+                    }
+                    FuzzRunStatus::Paused => {
+                        if ui
+                            .button("继续")
+                            .icon(IconName::Play)
+                            .small()
+                            .primary()
+                            .aria_label("继续 Fuzz")
+                            .clicked()
+                        {
+                            action = Some(FuzzViewAction::Resume);
+                        }
+                        if ui
+                            .button("停止")
+                            .icon(IconName::Close)
+                            .small()
+                            .outline()
+                            .aria_label("停止 Fuzz")
+                            .clicked()
+                        {
+                            action = Some(FuzzViewAction::Stop);
+                        }
+                    }
+                    FuzzRunStatus::Idle | FuzzRunStatus::Completed | FuzzRunStatus::Stopped => {
+                        if ui
+                            .button("开始 Fuzz")
+                            .icon(IconName::Play)
+                            .small()
+                            .primary()
+                            .disabled(parse_failed)
+                            .aria_label("开始 Fuzz")
+                            .clicked()
+                        {
+                            action = Some(FuzzViewAction::Start);
+                        }
+                    }
+                }
+
+                // Live progress & throughput pill
+                if rep.fuzz.total_requests > 0 || !rep.fuzz.results.is_empty() {
+                    let total = rep.fuzz.total_requests.max(rep.fuzz.results.len());
+                    let done = rep.fuzz.completed_requests.min(total);
+                    let ratio = if total > 0 {
+                        Some((done as f64 / total as f64).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    };
+                    ui.row().gap(6).items_center().children(|ui| {
+                        if is_active {
+                            ui.progress(ratio).w(72);
+                        }
+                        let rps = if rep.fuzz.elapsed_secs > 0.05 && done > 0 {
+                            format!(" · {:.0} req/s", done as f64 / rep.fuzz.elapsed_secs)
+                        } else {
+                            String::new()
+                        };
+                        let state_tag = match fuzz_status {
+                            FuzzRunStatus::Running => "运行中",
+                            FuzzRunStatus::Paused => "已暂停",
+                            FuzzRunStatus::Completed => "已完成",
+                            FuzzRunStatus::Stopped => "已停止",
+                            FuzzRunStatus::Idle => "",
+                        };
+                        ui.text(format_args!("{state_tag} {done}/{total}{rps}"))
+                            .text_size(11.5)
+                            .muted()
+                            .tabular_nums(true);
+                    });
+                }
+            });
+
+        ui.separator();
+
+        if let Some(err) = rep.fuzz.error.as_deref() {
+            ui.row()
+                .w_fill()
+                .px(12)
+                .py(6)
+                .gap(8)
+                .items_center()
+                .children(|ui| {
+                    ui.row().w_fill().min_w(0).children(|ui| {
+                        ui.alert(format_args!("{err}")).danger();
+                    });
+                });
+        }
+
+        // Main left/right split: [Request Template + Payload Config] | [Results Table + Inspector]
+        let avail_w = ui.available_width();
+        let (mut split_w, min_pane, max_first) = responsive_split_bounds(avail_w, rep.split_ratio);
+        let before_w = split_w;
+        ui.resizable(&mut split_w)
+            .min(min_pane)
+            .max(max_first)
+            .min_rest(min_pane)
+            .first(|ui| {
+                let (_, win_h) = ui.window_size();
+                let avail_h = (win_h - 150.0).max(320.0);
+                let min_v = 130.0_f32;
+                let max_v = (avail_h - min_v).max(min_v);
+                let mut left_top_h = (avail_h * rep.fuzz.left_vsplit_ratio).clamp(min_v, max_v);
+                let before_top_h = left_top_h;
+
+                ui.resizable(&mut left_top_h)
+                    .vertical()
+                    .min(min_v)
+                    .max(max_v)
+                    .min_rest(min_v)
+                    .first(|ui| {
+                        // Top-left: Request template with § marker helpers
+                        ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                            ui.flow()
+                                .w_fill()
+                                .min_w(0)
+                                .px(10)
+                                .py(4)
+                                .gap_x(6)
+                                .gap_y(4)
+                                .items_center()
+                                .bg(t.background)
+                                .children(|ui| {
+                                    ui.text("请求模板").text_size(12.0);
+                                    if let Some(err_msg) = template_err.as_deref() {
+                                        ui.badge("§ 未闭合")
+                                            .tone(Tone::Danger)
+                                            .tooltip(err_msg);
+                                    } else {
+                                        ui.badge(format_args!("{pos_count} 位置")).tone(
+                                            if pos_count > 0 {
+                                                Tone::Accent
+                                            } else {
+                                                Tone::Neutral
+                                            },
+                                        );
+                                    }
+
+                                    if ui
+                                        .button("添加 §")
+                                        .small()
+                                        .outline()
+                                        .disabled(parse_failed || is_active)
+                                        .tooltip("将当前选中文本包裹为 §...§ 注入点")
+                                        .aria_label("添加 Fuzz 标记")
+                                        .clicked()
+                                    {
+                                        let buf = if inline_editable {
+                                            &mut rep.raw_editor
+                                        } else {
+                                            &mut rep.head_text
+                                        };
+                                        let (s, e) = if rep.req_canvas.anchor <= rep.req_canvas.cursor
+                                        {
+                                            (rep.req_canvas.anchor, rep.req_canvas.cursor)
+                                        } else {
+                                            (rep.req_canvas.cursor, rep.req_canvas.anchor)
+                                        };
+                                        let (next_text, inner) =
+                                            wrap_range_with_markers(buf, s..e);
+                                        *buf = next_text;
+                                        rep.req_canvas.anchor = inner.start;
+                                        rep.req_canvas.cursor = inner.end;
+                                        edited = true;
+                                    }
+
+                                    if ui
+                                        .button("自动标记")
+                                        .icon(IconName::Zap)
+                                        .small()
+                                        .ghost()
+                                        .disabled(parse_failed || is_active)
+                                        .tooltip("自动标记 Query / Cookie / Form / JSON 参数值")
+                                        .aria_label("自动标记 HTTP 参数")
+                                        .clicked()
+                                    {
+                                        let buf = if inline_editable {
+                                            &mut rep.raw_editor
+                                        } else {
+                                            &mut rep.head_text
+                                        };
+                                        *buf = auto_mark_http_params(buf);
+                                        edited = true;
+                                    }
+
+                                    if (pos_count > 0 || template_err.is_some())
+                                        && ui
+                                            .button("清除 §")
+                                            .small()
+                                            .ghost()
+                                            .disabled(parse_failed || is_active)
+                                            .aria_label("清除全部 Fuzz 标记")
+                                            .clicked()
+                                    {
+                                        let buf = if inline_editable {
+                                            &mut rep.raw_editor
+                                        } else {
+                                            &mut rep.head_text
+                                        };
+                                        *buf = clear_markers(buf);
+                                        edited = true;
+                                    }
+
+                                    ui.spacer();
+                                    with_toolbar_controls(ui, |ui| {
+                                        if ui
+                                            .checkbox(&mut rep.auto_content_length, "Auto CL")
+                                            .disabled(parse_failed || is_active)
+                                            .aria_label("Fuzzer Auto Content-Length")
+                                            .changed()
+                                        {
+                                            edited = true;
+                                        }
+                                    });
+                                });
+                            ui.separator();
+
+                            let buf = if inline_editable {
+                                &mut rep.raw_editor
+                            } else {
+                                &mut rep.head_text
+                            };
+                            let out = show_http_pane_canvas(
+                                &mut rep.req_canvas,
+                                buf,
+                                "Fuzzer 请求模板",
+                                parse_failed || is_active,
+                                "复制请求模板",
+                                None,
+                                ActionTarget::Repeater,
+                                &[],
+                                clipboard,
+                                ui,
+                            );
+                            if out.edited {
+                                edited = true;
+                            }
+                            if let Some(ai) = out.ai_action {
+                                action = Some(FuzzViewAction::TemplateAiAction(ai));
+                            }
+                        });
+                    })
+                    .second(|ui| {
+                        // Bottom-left: Attack mode, concurrency/grep, and Payload set configuration
+                        ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .min_w(0)
+                                .h(32)
+                                .px(10)
+                                .gap(6)
+                                .items_center()
+                                .bg(t.background)
+                                .children(|ui| {
+                                    ui.text("攻击与载荷配置").text_size(12.0);
+                                    if let Some(est) = est_total {
+                                        ui.badge(format_args!("预计 {est} 请求"))
+                                            .tone(Tone::Neutral);
+                                    } else {
+                                        ui.badge("字典文件").tone(Tone::Neutral);
+                                    }
+                                    ui.spacer();
+                                    if ui
+                                        .button("AI 生成载荷")
+                                        .icon(IconName::Sparkle)
+                                        .small()
+                                        .ghost()
+                                        .tooltip("将当前模板发给 AI 生成针对性测试载荷")
+                                        .aria_label("AI 生成 Fuzz 载荷")
+                                        .clicked()
+                                    {
+                                        action = Some(FuzzViewAction::AskAiGeneratePayloads);
+                                    }
+                                });
+                            ui.separator();
+
+                            ui.scroll()
+                                .fill()
+                                .min_h(0)
+                                .p(10)
+                                .gap(8)
+                                .children(|ui| {
+                                    // Row 1: Attack mode + Concurrency / Delay / Timeout
+                                    ui.flow()
+                                        .w_fill()
+                                        .gap_x(8)
+                                        .gap_y(6)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.row().gap(4).items_center().children(|ui| {
+                                                ui.text("模式").text_size(11.5).muted();
+                                                ui.select(
+                                                    &mut rep.fuzz.attack_mode,
+                                                    &AttackMode::OPTIONS,
+                                                )
+                                                .small()
+                                                .w(168)
+                                                .disabled(is_active)
+                                                .aria_label("Fuzzer 攻击模式");
+                                            });
+                                            ui.row().gap(4).items_center().children(|ui| {
+                                                ui.text("并发").text_size(11.5).muted();
+                                                let mut inp = ui
+                                                    .text_input(&mut rep.fuzz.concurrency_text)
+                                                    .mono()
+                                                    .small()
+                                                    .w(44)
+                                                    .aria_label("Fuzzer 并发数");
+                                                if is_active {
+                                                    inp = inp.read_only();
+                                                }
+                                                let _ = inp.response();
+                                            });
+                                            ui.row().gap(4).items_center().children(|ui| {
+                                                ui.text("延迟ms").text_size(11.5).muted();
+                                                let mut inp = ui
+                                                    .text_input(&mut rep.fuzz.delay_ms_text)
+                                                    .mono()
+                                                    .small()
+                                                    .w(50)
+                                                    .aria_label("Fuzzer 请求延迟毫秒");
+                                                if is_active {
+                                                    inp = inp.read_only();
+                                                }
+                                                let _ = inp.response();
+                                            });
+                                            ui.row().gap(4).items_center().children(|ui| {
+                                                ui.text("超时s").text_size(11.5).muted();
+                                                let mut inp = ui
+                                                    .text_input(&mut rep.fuzz.timeout_secs_text)
+                                                    .mono()
+                                                    .small()
+                                                    .w(42)
+                                                    .aria_label("Fuzzer 超时秒数");
+                                                if is_active {
+                                                    inp = inp.read_only();
+                                                }
+                                                let _ = inp.response();
+                                            });
+                                        });
+
+                                    // Row 2: Grep match rule
+                                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                        ui.text("Grep").text_size(11.5).muted();
+                                        let mut grep_inp = ui
+                                            .text_input(&mut rep.fuzz.grep_pattern)
+                                            .placeholder("响应包含关键字或正则时高亮标记…")
+                                            .mono()
+                                            .small()
+                                            .w_fill()
+                                            .aria_label("Fuzzer Grep 匹配关键字");
+                                        if is_active {
+                                            grep_inp = grep_inp.read_only();
+                                        }
+                                        let _ = grep_inp.response();
+                                        with_toolbar_controls(ui, |ui| {
+                                            ui.checkbox(&mut rep.fuzz.grep_regex, "正则")
+                                                .disabled(is_active)
+                                                .aria_label("Fuzzer Grep 正则模式");
+                                        });
+                                    });
+
+                                    // Row 3: Payload set selector when Pitchfork / Cluster Bomb has >1 set
+                                    if needed_sets > 1 {
+                                        ui.flow().w_fill().gap(4).items_center().children(|ui| {
+                                            for i in 0..needed_sets {
+                                                ui.key(i, |ui| {
+                                                    let active = rep.fuzz.active_set_index == i;
+                                                    let preview = pos_previews
+                                                        .get(i)
+                                                        .map(String::as_str)
+                                                        .unwrap_or("");
+                                                    let label = if preview.is_empty() {
+                                                        format!("载荷集 #{}", i + 1)
+                                                    } else {
+                                                        format!("#{} {preview}", i + 1)
+                                                    };
+                                                    let btn = ui.button(label).small();
+                                                    let resp = if active {
+                                                        btn.primary().response()
+                                                    } else {
+                                                        btn.outline().response()
+                                                    };
+                                                    if resp.clicked() {
+                                                        rep.fuzz.active_set_index = i;
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    }
+
+                                    let set_idx = rep
+                                        .fuzz
+                                        .active_set_index
+                                        .min(rep.fuzz.payload_sets.len().saturating_sub(1));
+                                    if let Some(set) = rep.fuzz.payload_sets.get_mut(set_idx) {
+                                        // Source selector + set count
+                                        ui.flow()
+                                            .w_fill()
+                                            .gap(6)
+                                            .items_center()
+                                            .children(|ui| {
+                                                ui.text("载荷来源").text_size(11.5).muted();
+                                                ui.select(
+                                                    &mut set.kind,
+                                                    &PayloadSourceKind::OPTIONS,
+                                                )
+                                                .small()
+                                                .w(116)
+                                                .disabled(is_active)
+                                                .aria_label("Fuzzer 载荷来源");
+
+                                                if let Some(cnt) = set.estimate_count() {
+                                                    ui.text(format_args!("当前集 {cnt} 条"))
+                                                        .text_size(11.0)
+                                                        .muted()
+                                                        .tabular_nums(true);
+                                                }
+                                            });
+
+                                        match set.kind {
+                                            PayloadSourceKind::List => {
+                                                let mut ta = ui
+                                                    .textarea(&mut set.list_text)
+                                                    .placeholder("每行一条载荷，例如:\nadmin\ntest\n1001")
+                                                    .mono()
+                                                    .h(108)
+                                                    .w_fill()
+                                                    .aria_label("Fuzzer 手动载荷列表");
+                                                if is_active {
+                                                    ta = ta.read_only();
+                                                }
+                                                let _ = ta.response();
+                                            }
+                                            PayloadSourceKind::Numbers => {
+                                                ui.flow()
+                                                    .w_fill()
+                                                    .gap_x(8)
+                                                    .gap_y(6)
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        ui.row().gap(4).items_center().children(|ui| {
+                                                            ui.text("起始").text_size(11.5).muted();
+                                                            let mut inp = ui
+                                                                .text_input(&mut set.num_start)
+                                                                .mono()
+                                                                .small()
+                                                                .w(64)
+                                                                .aria_label("数字序列起始");
+                                                            if is_active {
+                                                                inp = inp.read_only();
+                                                            }
+                                                            let _ = inp.response();
+                                                        });
+                                                        ui.row().gap(4).items_center().children(|ui| {
+                                                            ui.text("结束").text_size(11.5).muted();
+                                                            let mut inp = ui
+                                                                .text_input(&mut set.num_end)
+                                                                .mono()
+                                                                .small()
+                                                                .w(64)
+                                                                .aria_label("数字序列结束");
+                                                            if is_active {
+                                                                inp = inp.read_only();
+                                                            }
+                                                            let _ = inp.response();
+                                                        });
+                                                        ui.row().gap(4).items_center().children(|ui| {
+                                                            ui.text("步长").text_size(11.5).muted();
+                                                            let mut inp = ui
+                                                                .text_input(&mut set.num_step)
+                                                                .mono()
+                                                                .small()
+                                                                .w(48)
+                                                                .aria_label("数字序列步长");
+                                                            if is_active {
+                                                                inp = inp.read_only();
+                                                            }
+                                                            let _ = inp.response();
+                                                        });
+                                                        ui.row().gap(4).items_center().children(|ui| {
+                                                            ui.text("补零宽").text_size(11.5).muted();
+                                                            let mut inp = ui
+                                                                .text_input(&mut set.num_pad)
+                                                                .mono()
+                                                                .small()
+                                                                .w(42)
+                                                                .aria_label("数字序列补零宽度");
+                                                            if is_active {
+                                                                inp = inp.read_only();
+                                                            }
+                                                            let _ = inp.response();
+                                                        });
+                                                        with_toolbar_controls(ui, |ui| {
+                                                            ui.checkbox(&mut set.num_hex, "十六进制")
+                                                                .disabled(is_active)
+                                                                .aria_label("数字序列十六进制");
+                                                        });
+                                                    });
+                                            }
+                                            PayloadSourceKind::BuiltIn => {
+                                                ui.flow()
+                                                    .w_fill()
+                                                    .gap(6)
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        ui.select(
+                                                            &mut set.builtin,
+                                                            &BuiltInPreset::OPTIONS,
+                                                        )
+                                                        .small()
+                                                        .w(188)
+                                                        .disabled(is_active)
+                                                        .aria_label("Fuzzer 内置预设");
+                                                        if ui
+                                                            .button("复制到手动列表编辑")
+                                                            .small()
+                                                            .outline()
+                                                            .disabled(is_active)
+                                                            .clicked()
+                                                        {
+                                                            set.list_text =
+                                                                set.builtin.payloads().join("\n");
+                                                            set.kind = PayloadSourceKind::List;
+                                                        }
+                                                    });
+                                            }
+                                            PayloadSourceKind::WordlistFile => {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .gap(6)
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        let mut inp = ui
+                                                            .text_input(&mut set.file_path)
+                                                            .placeholder("相对工作区路径或本地字典绝对路径…")
+                                                            .mono()
+                                                            .small()
+                                                            .w_fill()
+                                                            .aria_label("Fuzzer 字典文件路径");
+                                                        if is_active {
+                                                            inp = inp.read_only();
+                                                        }
+                                                        let _ = inp.response();
+                                                        if ui
+                                                            .button("选择文件")
+                                                            .icon(IconName::FolderOpen)
+                                                            .small()
+                                                            .outline()
+                                                            .disabled(is_active)
+                                                            .aria_label("选择 Fuzzer 字典文件")
+                                                            .clicked()
+                                                        {
+                                                            action = Some(
+                                                                FuzzViewAction::PickWordlistFile(
+                                                                    set_idx,
+                                                                ),
+                                                            );
+                                                        }
+                                                    });
+                                            }
+                                        }
+
+                                        // Compact payload transform row
+                                        ui.flow()
+                                            .w_fill()
+                                            .gap_x(8)
+                                            .gap_y(4)
+                                            .items_center()
+                                            .children(|ui| {
+                                                with_toolbar_controls(ui, |ui| {
+                                                    ui.checkbox(
+                                                        &mut set.transform.url_encode,
+                                                        "URL 编码",
+                                                    )
+                                                    .disabled(is_active);
+                                                    ui.checkbox(
+                                                        &mut set.transform.base64_encode,
+                                                        "Base64",
+                                                    )
+                                                    .disabled(is_active);
+                                                    ui.checkbox(
+                                                        &mut set.transform.skip_empty,
+                                                        "忽略空行",
+                                                    )
+                                                    .disabled(is_active);
+                                                });
+                                                ui.row().gap(4).items_center().children(|ui| {
+                                                    ui.text("前缀").text_size(11.0).muted();
+                                                    let mut inp = ui
+                                                        .text_input(&mut set.transform.prefix)
+                                                        .mono()
+                                                        .small()
+                                                        .w(68)
+                                                        .aria_label("载荷前缀");
+                                                    if is_active {
+                                                        inp = inp.read_only();
+                                                    }
+                                                    let _ = inp.response();
+                                                });
+                                                ui.row().gap(4).items_center().children(|ui| {
+                                                    ui.text("后缀").text_size(11.0).muted();
+                                                    let mut inp = ui
+                                                        .text_input(&mut set.transform.suffix)
+                                                        .mono()
+                                                        .small()
+                                                        .w(68)
+                                                        .aria_label("载荷后缀");
+                                                    if is_active {
+                                                        inp = inp.read_only();
+                                                    }
+                                                    let _ = inp.response();
+                                                });
+                                            });
+                                    }
+                                });
+                        });
+                    });
+
+                if (left_top_h - before_top_h).abs() > 0.5 && avail_h > 1.0 {
+                    rep.fuzz.left_vsplit_ratio = (left_top_h / avail_h).clamp(0.22, 0.78);
+                }
+            })
+            .second(|ui| {
+                // Right Pane: Results table (top) + Selected result Request/Response inspector (bottom)
+                let (_, win_h) = ui.window_size();
+                let avail_h = (win_h - 150.0).max(320.0);
+                let min_v = 140.0_f32;
+                let max_v = (avail_h - min_v).max(min_v);
+                let mut right_top_h = (avail_h * rep.fuzz.right_vsplit_ratio).clamp(min_v, max_v);
+                let before_top_h = right_top_h;
+
+                let filtered_indices = rep.fuzz.filtered_sorted_indices();
+                let total_results = rep.fuzz.results.len();
+
+                ui.resizable(&mut right_top_h)
+                    .vertical()
+                    .min(min_v)
+                    .max(max_v)
+                    .min_rest(min_v)
+                    .first(|ui| {
+                        ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                            // Results filter & sort toolbar
+                            ui.flow()
+                                .w_fill()
+                                .min_w(0)
+                                .px(10)
+                                .py(4)
+                                .gap_x(6)
+                                .gap_y(4)
+                                .items_center()
+                                .bg(t.background)
+                                .children(|ui| {
+                                    ui.text_input(&mut rep.fuzz.filter_search)
+                                        .placeholder("筛选 Payload / 状态码…")
+                                        .icon(IconName::Search)
+                                        .small()
+                                        .w(150)
+                                        .aria_label("筛选 Fuzz 结果");
+
+                                    let mut status_val = rep.fuzz.filter_status.as_str();
+                                    if ui
+                                        .select(&mut status_val, &FUZZ_STATUS_FILTER_OPTIONS)
+                                        .small()
+                                        .w(96)
+                                        .aria_label("Fuzzer 状态码筛选")
+                                        .changed()
+                                    {
+                                        rep.fuzz.filter_status = status_val.to_owned();
+                                    }
+
+                                    ui.select(&mut rep.fuzz.sort_col, &FuzzSortColumn::OPTIONS)
+                                        .small()
+                                        .w(88)
+                                        .aria_label("Fuzzer 结果排序字段");
+
+                                    with_chrome_icons(ui, |ui| {
+                                        if ui
+                                            .button(if rep.fuzz.sort_desc {
+                                                "降序"
+                                            } else {
+                                                "升序"
+                                            })
+                                            .icon(if rep.fuzz.sort_desc {
+                                                IconName::ArrowDown
+                                            } else {
+                                                IconName::ArrowUp
+                                            })
+                                            .icon_only()
+                                            .small()
+                                            .ghost()
+                                            .tooltip("切换升序/降序")
+                                            .aria_label("切换 Fuzzer 排序方向")
+                                            .clicked()
+                                        {
+                                            rep.fuzz.sort_desc = !rep.fuzz.sort_desc;
+                                        }
+                                    });
+
+                                    with_toolbar_controls(ui, |ui| {
+                                        ui.checkbox(&mut rep.fuzz.hide_404, "隐藏 404");
+                                    });
+
+                                    ui.text(format_args!(
+                                        "{}/{}",
+                                        filtered_indices.len(),
+                                        total_results
+                                    ))
+                                    .text_size(11.0)
+                                    .muted()
+                                    .tabular_nums(true);
+
+                                    if total_results > 0 {
+                                        with_chrome_icons(ui, |ui| {
+                                            if ui
+                                                .button("复制 CSV")
+                                                .icon(IconName::Copy)
+                                                .icon_only()
+                                                .small()
+                                                .ghost()
+                                                .tooltip("复制当前筛选结果为 CSV")
+                                                .aria_label("复制 Fuzzer 结果 CSV")
+                                                .clicked()
+                                            {
+                                                action = Some(FuzzViewAction::CopyCsv);
+                                            }
+                                            if ui
+                                                .button("清空结果")
+                                                .icon(IconName::Trash)
+                                                .icon_only()
+                                                .small()
+                                                .ghost()
+                                                .tooltip("清空全部 Fuzz 结果")
+                                                .aria_label("清空 Fuzzer 结果")
+                                                .clicked()
+                                            {
+                                                action = Some(FuzzViewAction::ClearResults);
+                                            }
+                                        });
+                                    }
+                                });
+                            ui.separator();
+
+                            if filtered_indices.is_empty() {
+                                ui.column().fill().center().children(|ui| {
+                                    if total_results == 0 {
+                                        show_quiet_empty(
+                                            ui,
+                                            IconName::Zap,
+                                            "在左侧标记 §...§ 并配置载荷，点击「开始 Fuzz」并发测试",
+                                        );
+                                    } else {
+                                        show_quiet_empty(
+                                            ui,
+                                            IconName::Search,
+                                            "当前筛选条件下无匹配结果",
+                                        );
+                                    }
+                                });
+                            } else {
+                                let columns = [
+                                    TableColumn::new("#").w(46).align(Align::End),
+                                    TableColumn::new("Payload").w_fill(),
+                                    TableColumn::new("Status").w(60).align(Align::End),
+                                    TableColumn::new("Length").w(72).align(Align::End),
+                                    TableColumn::new("Words").w(56).align(Align::End),
+                                    TableColumn::new("Time").w(64).align(Align::End),
+                                    TableColumn::new("标记").w(74),
+                                ];
+                                let mut selected_table_row = rep
+                                    .fuzz
+                                    .selected_result_index
+                                    .and_then(|vec_idx| {
+                                        filtered_indices.iter().position(|&i| i == vec_idx)
+                                    });
+                                let results_ref = &rep.fuzz.results;
+                                ui.table(&columns, filtered_indices.len())
+                                    .row_height(26)
+                                    .h_fill()
+                                    .selected(&mut selected_table_row)
+                                    .show(|row, visible_i| {
+                                        let vec_idx = filtered_indices[visible_i];
+                                        let item = &results_ref[vec_idx];
+                                        let row_resp = row.response();
+                                        let payload_str = if item.payloads.len() == 1 {
+                                            item.payloads[0].clone()
+                                        } else {
+                                            item.payloads.join(" | ")
+                                        };
+                                        row.text(format_args!("{}", item.index + 1))
+                                            .tabular_nums(true)
+                                            .muted();
+                                        row.cell(|ui| {
+                                            ui.text(payload_str.as_str()).mono().truncate();
+                                            ui.context_menu(&row_resp).children(|ui| {
+                                                dropdown_open = true;
+                                                if ui
+                                                    .menu_item("发送到新 Repeater")
+                                                    .icon(IconName::Send)
+                                                    .clicked()
+                                                {
+                                                    action = Some(
+                                                        FuzzViewAction::OpenResultInRepeater(
+                                                            vec_idx,
+                                                        ),
+                                                    );
+                                                }
+                                                if ui
+                                                    .menu_item("复制 Payload")
+                                                    .icon(IconName::Copy)
+                                                    .clicked()
+                                                {
+                                                    action = Some(FuzzViewAction::CopyText(
+                                                        payload_str.clone(),
+                                                        "已复制 Payload",
+                                                    ));
+                                                }
+                                                if let Some(ai) = show_ai_context_submenu(
+                                                    ui, true, None, None, true,
+                                                ) {
+                                                    action = Some(FuzzViewAction::ResultAiAction(
+                                                        vec_idx, ai,
+                                                    ));
+                                                }
+                                            });
+                                        });
+                                        if item.status_code > 0 {
+                                            row.text(format_args!("{}", item.status_code))
+                                                .tabular_nums(true)
+                                                .text_color(status_color_for_fuzz(
+                                                    item.status_code,
+                                                    &t,
+                                                ));
+                                        } else {
+                                            row.text("ERR").text_color(t.danger);
+                                        }
+                                        row.text(format_args!("{}", item.response_len))
+                                            .tabular_nums(true)
+                                            .muted();
+                                        row.text(format_args!("{}", item.word_count))
+                                            .tabular_nums(true)
+                                            .muted();
+                                        row.text(format_args!("{}ms", item.duration_ms))
+                                            .tabular_nums(true)
+                                            .muted();
+                                        row.cell(|ui| {
+                                            if item.grep_matched {
+                                                ui.badge("Grep").tone(Tone::Success);
+                                            } else if let Some(err) = item.error.as_deref() {
+                                                ui.badge("错误")
+                                                    .tone(Tone::Danger)
+                                                    .tooltip(err);
+                                            } else if let Some(pos) = item.position_index {
+                                                ui.text(format_args!("§#{}", pos + 1))
+                                                    .text_size(11.0)
+                                                    .muted();
+                                            }
+                                        });
+                                    });
+                                let new_vec_idx =
+                                    selected_table_row.and_then(|vi| filtered_indices.get(vi).copied());
+                                if new_vec_idx != rep.fuzz.selected_result_index {
+                                    rep.fuzz.selected_result_index = new_vec_idx;
+                                    inspector_dirty = true;
+                                }
+                            }
+                        });
+                    })
+                    .second(|ui| {
+                        // Bottom-right: Selected result Request / Response inspector
+                        ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+                            let selected_vec_idx = rep.fuzz.selected_result_index;
+                            let sel_meta = selected_vec_idx.and_then(|idx| {
+                                rep.fuzz.results.get(idx).map(|item| {
+                                    (
+                                        item.index + 1,
+                                        item.status_code,
+                                        item.duration_ms,
+                                        item.response_len,
+                                        item.response.is_some(),
+                                    )
+                                })
+                            });
+
+                            ui.flow()
+                                .w_fill()
+                                .min_w(0)
+                                .px(10)
+                                .py(4)
+                                .gap_x(6)
+                                .gap_y(4)
+                                .items_center()
+                                .bg(t.background)
+                                .children(|ui| {
+                                    ui.segmented(&mut rep.fuzz.inspector_tab)
+                                        .small()
+                                        .aria_label("Fuzzer 报文详情视图")
+                                        .children(|g| {
+                                            g.item(FuzzInspectorTab::Response, "Response");
+                                            g.item(FuzzInspectorTab::Request, "Request");
+                                        });
+
+                                    if let Some((num, status, dur, len, _)) = sel_meta {
+                                        ui.text(format_args!("#{num}"))
+                                            .text_size(11.5)
+                                            .muted()
+                                            .tabular_nums(true);
+                                        if status > 0 {
+                                            ui.badge(format_args!("{status}"))
+                                                .tone(status_tone(status));
+                                            ui.text(format_args!(
+                                                "{dur}ms · {}",
+                                                format_bytes(len)
+                                            ))
+                                            .text_size(11.0)
+                                            .muted()
+                                            .tabular_nums(true);
+                                        }
+                                    }
+
+                                    if rep.fuzz.inspector_tab == FuzzInspectorTab::Response
+                                        && ui
+                                            .segmented(&mut rep.fuzz.inspector_view_mode)
+                                            .small()
+                                            .aria_label("Fuzzer 响应格式")
+                                            .children(|g| {
+                                                g.item(PayloadViewMode::Raw, "Raw");
+                                                g.item(PayloadViewMode::Pretty, "Pretty");
+                                                g.item(PayloadViewMode::Render, "Render");
+                                            })
+                                    {
+                                        inspector_dirty = true;
+                                    }
+
+                                    if let Some(vec_idx) = selected_vec_idx {
+                                        ui.spacer();
+                                        if ui
+                                            .button("发送到新 Repeater")
+                                            .icon(IconName::Send)
+                                            .small()
+                                            .ghost()
+                                            .clicked()
+                                        {
+                                            action = Some(FuzzViewAction::OpenResultInRepeater(
+                                                vec_idx,
+                                            ));
+                                        }
+                                    }
+                                });
+                            ui.separator();
+
+                            if let Some(vec_idx) = selected_vec_idx {
+                                match rep.fuzz.inspector_tab {
+                                    FuzzInspectorTab::Request => {
+                                        let out = show_http_pane_canvas(
+                                            &mut rep.fuzz.inspector_req_canvas,
+                                            &mut rep.fuzz.inspector_req_text,
+                                            "Fuzzer 请求报文",
+                                            true,
+                                            "复制请求报文",
+                                            Some("发送到新 Repeater"),
+                                            ActionTarget::Repeater,
+                                            &[],
+                                            clipboard,
+                                            ui,
+                                        );
+                                        if out.send_to_repeater_clicked {
+                                            action = Some(FuzzViewAction::OpenResultInRepeater(
+                                                vec_idx,
+                                            ));
+                                        }
+                                        if let Some(ai) = out.ai_action {
+                                            action = Some(FuzzViewAction::ResultAiAction(
+                                                vec_idx, ai,
+                                            ));
+                                        }
+                                    }
+                                    FuzzInspectorTab::Response => {
+                                        let has_resp = sel_meta.is_some_and(|m| m.4);
+                                        if rep.fuzz.inspector_view_mode == PayloadViewMode::Render
+                                            && has_resp
+                                        {
+                                            if let Some(rendered) =
+                                                rep.fuzz.inspector_rendered.as_ref()
+                                            {
+                                                let outcome = show_rendered_response(
+                                                    rendered,
+                                                    RenderViewConfig {
+                                                        base_url: base_url.as_deref(),
+                                                        allow_external,
+                                                        native_webview_available,
+                                                        content_key_salt: 0x4655_5A5A_u64
+                                                            ^ rep_id
+                                                            ^ ((vec_idx as u64) << 32),
+                                                        context_menu: Some(RenderContextMenu {
+                                                            send_to_repeater_label:
+                                                                "发送到新 Repeater",
+                                                            plugin_target:
+                                                                ActionTarget::RepeaterResponse,
+                                                            plugin_actions: &[],
+                                                        }),
+                                                    },
+                                                    ui,
+                                                );
+                                                webview_slot = outcome.webview_slot;
+                                                if outcome.menu_open {
+                                                    dropdown_open = true;
+                                                }
+                                                if let Some(ev) = outcome.action {
+                                                    match ev {
+                                                        RenderViewAction::OpenInBrowser => {
+                                                            action =
+                                                                Some(FuzzViewAction::OpenInBrowser);
+                                                        }
+                                                        RenderViewAction::CopyText(text, msg) => {
+                                                            action = Some(FuzzViewAction::CopyText(
+                                                                text, msg,
+                                                            ));
+                                                        }
+                                                        RenderViewAction::ToggleExternalResources(
+                                                            allow,
+                                                        ) => {
+                                                            action = Some(
+                                                                FuzzViewAction::ToggleExternalResources(
+                                                                    allow,
+                                                                ),
+                                                            );
+                                                        }
+                                                        RenderViewAction::SendToRepeater => {
+                                                            action = Some(
+                                                                FuzzViewAction::OpenResultInRepeater(
+                                                                    vec_idx,
+                                                                ),
+                                                            );
+                                                        }
+                                                        RenderViewAction::AiAction(ai) => {
+                                                            action = Some(
+                                                                FuzzViewAction::ResultAiAction(
+                                                                    vec_idx, ai,
+                                                                ),
+                                                            );
+                                                        }
+                                                        RenderViewAction::RunPluginAction(_) => {}
+                                                    }
+                                                }
+                                            } else {
+                                                ui.column().fill().center().children(|ui| {
+                                                    show_quiet_empty(
+                                                        ui,
+                                                        IconName::Eye,
+                                                        "正在准备渲染预览…",
+                                                    );
+                                                });
+                                            }
+                                        } else {
+                                            if let Some(notice) =
+                                                rep.fuzz.inspector_resp_notice.as_deref()
+                                            {
+                                                ui.row().w_fill().px(10).pt(6).children(|ui| {
+                                                    ui.alert(format_args!("{notice}"))
+                                                        .title("响应体安全预览")
+                                                        .warning();
+                                                });
+                                            }
+                                            let out = show_http_pane_canvas(
+                                                &mut rep.fuzz.inspector_resp_canvas,
+                                                &mut rep.fuzz.inspector_resp_text,
+                                                "Fuzzer 响应报文",
+                                                true,
+                                                "复制响应报文",
+                                                Some("发送到新 Repeater"),
+                                                ActionTarget::RepeaterResponse,
+                                                &[],
+                                                clipboard,
+                                                ui,
+                                            );
+                                            if out.send_to_repeater_clicked {
+                                                action = Some(
+                                                    FuzzViewAction::OpenResultInRepeater(vec_idx),
+                                                );
+                                            }
+                                            if let Some(ai) = out.ai_action {
+                                                action = Some(FuzzViewAction::ResultAiAction(
+                                                    vec_idx, ai,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                ui.column().fill().center().children(|ui| {
+                                    show_quiet_empty(
+                                        ui,
+                                        IconName::Eye,
+                                        "点击上方任意 Fuzz 结果行查看请求与响应详情",
+                                    );
+                                });
+                            }
+                        });
+                    });
+
+                if (right_top_h - before_top_h).abs() > 0.5 && avail_h > 1.0 {
+                    rep.fuzz.right_vsplit_ratio = (right_top_h / avail_h).clamp(0.22, 0.78);
+                }
+            });
+
+        if (split_w - before_w).abs() > 0.5 && avail_w > 1.0 {
+            rep.split_ratio = (split_w / avail_w).clamp(0.25, 0.75);
+        }
+    });
+
+    if target_edited && !rep.parse_failed && !rep.error_is_send && rep.validated_target().is_ok() {
+        rep.error = None;
+    }
+    if edited && !rep.parse_failed {
+        let now_dirty = rep.compute_dirty();
+        rep.dirty = now_dirty;
+        if now_dirty && rep.path.is_some() {
+            rep.auto_save_due_at = Some(ui.elapsed() + std::time::Duration::from_millis(300));
+            ui.request_repaint_after(std::time::Duration::from_millis(300));
+        } else {
+            rep.auto_save_due_at = None;
+        }
+    }
+    if inspector_dirty {
+        rep.fuzz.sync_inspector();
+    }
+
+    let csv_to_copy = if matches!(action, Some(FuzzViewAction::CopyCsv)) {
+        let filtered = rep.fuzz.filtered_sorted_indices();
+        Some(build_results_csv(rep, &filtered))
+    } else {
+        None
+    };
+
+    if dropdown_open {
+        app.preview_webview_obscured = true;
+    }
+    if webview_slot.is_some() {
+        app.preview_webview_slot = webview_slot;
+    }
+    if auto_save_due_fired {
+        app.auto_save_repeater_tab(tab_id, rep_id, false);
+    }
+
+    if let Some(act) = action {
+        match act {
+            FuzzViewAction::Start => app.start_repeater_fuzz(rep_id),
+            FuzzViewAction::Pause => app.pause_repeater_fuzz(rep_id),
+            FuzzViewAction::Resume => app.resume_repeater_fuzz(rep_id),
+            FuzzViewAction::Stop => app.stop_repeater_fuzz(rep_id),
+            FuzzViewAction::ClearResults => app.clear_repeater_fuzz_results(rep_id),
+            FuzzViewAction::CopyCsv => {
+                if let Some(csv) = csv_to_copy {
+                    app.clipboard.write_text(ui, &csv);
+                    app.status_message = Some("已复制 Fuzzer 结果 CSV".to_owned());
+                }
+            }
+            FuzzViewAction::AskAiGeneratePayloads => app.ask_ai_generate_fuzz_payloads(rep_id),
+            FuzzViewAction::PickWordlistFile(set_idx) => {
+                app.pending_fuzz_wordlist_target = Some((rep_id, set_idx));
+                let dialog = FileDialog::open_file()
+                    .title("选择 Fuzzer 字典文件")
+                    .filter("文本字典", &["txt", "dict", "lst", "csv", "json"]);
+                app.show_file_dialog(ui, DialogPurpose::PickFuzzWordlist, dialog);
+            }
+            FuzzViewAction::OpenResultInRepeater(vec_idx) => {
+                app.open_fuzz_result_in_new_repeater(rep_id, vec_idx);
+            }
+            FuzzViewAction::ResultAiAction(vec_idx, ai) => {
+                app.trigger_fuzz_result_ai_action(rep_id, vec_idx, ai);
+            }
+            FuzzViewAction::CopyText(text, msg) => {
+                app.clipboard.write_text(ui, &text);
+                app.status_message = Some(msg.to_owned());
+            }
+            FuzzViewAction::OpenInBrowser => app.open_repeater_response_in_browser(rep_id),
+            FuzzViewAction::ToggleExternalResources(allow) => {
+                app.preview_allow_external = allow;
+            }
+            FuzzViewAction::TemplateAiAction(ai) => app.trigger_repeater_ai_action(rep_id, ai),
+        }
+    }
+}
+
+fn status_color_for_fuzz(code: u16, t: &cpui::Theme) -> cpui::Color {
+    match code {
+        200..=299 => t.success,
+        300..=399 => t.accent,
+        400..=499 => t.warning,
+        500..=599 => t.danger,
+        _ => t.muted_foreground,
+    }
+}

@@ -29,9 +29,21 @@ pub enum AiWriteApprovalDecision {
     Deny,
 }
 
-/// Request metadata shown in the user confirmation modal before writing to `~/.floatsuite/plugins/`.
+/// Category of privileged AI tool action requiring explicit user confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiApprovalKind {
+    /// Writing or editing files inside global `~/.floatsuite/plugins/`.
+    #[default]
+    GlobalPluginWrite,
+    /// Reading, listing, or searching files/directories outside the active workspace.
+    ExternalRead,
+}
+
+/// Request metadata shown in the user confirmation modal before writing to `~/.floatsuite/plugins/`
+/// or reading files/directories outside the active workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AiWriteApprovalRequest {
+    pub kind: AiApprovalKind,
     pub tool_name: String,
     pub display_path: String,
     pub via_workspace_symlink: bool,
@@ -80,12 +92,58 @@ pub struct AiToolOutcome {
     pub ok: bool,
     /// Compact one-line summary for the UI tool-call badge (e.g. `read_file .floatsuite/plugins/a.plugin`).
     pub summary: String,
-    /// Short human-readable preview shown in the UI tool card.
+    /// Short human-readable preview shown on the right side of the collapsed UI tool row.
     pub output_preview: String,
     /// Full JSON/text payload returned to the LLM as the `tool` role message.
     pub tool_result: String,
     /// Workspace file path created or modified by `edit_file` / `write_file`.
     pub mutated_path: Option<PathBuf>,
+}
+
+impl AiToolOutcome {
+    /// Builds a bounded, human-readable detail block for the expandable AI tool-call drawer
+    /// (up to 45 lines / 4 KiB on UTF-8 char boundaries) from `self.tool_result`.
+    pub fn detail_preview(&self) -> String {
+        let trimmed = self.tool_result.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        const MAX_DETAIL_LINES: usize = 45;
+        const MAX_DETAIL_BYTES: usize = 4096;
+        let mut out = String::new();
+        let mut truncated = false;
+        for (line_count, line) in trimmed.lines().enumerate() {
+            if line_count >= MAX_DETAIL_LINES {
+                truncated = true;
+                break;
+            }
+            let sep = if line_count > 0 { 1 } else { 0 };
+            if out.len() + sep + line.len() > MAX_DETAIL_BYTES {
+                let budget = MAX_DETAIL_BYTES.saturating_sub(out.len() + sep);
+                if budget > 0 {
+                    if sep > 0 {
+                        out.push('\n');
+                    }
+                    let mut end = budget.min(line.len());
+                    while end > 0 && !line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    out.push_str(&line[..end]);
+                }
+                truncated = true;
+                break;
+            }
+            if sep > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        if truncated {
+            let total_lines = trimmed.lines().count();
+            out.push_str(&format!("\n… (共 {total_lines} 行，已截断预览)"));
+        }
+        out
+    }
 }
 
 const MAX_LIST_ENTRIES: usize = 200;
@@ -115,13 +173,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "list_files",
-                "description": "列出当前工作区目录、指定相对子目录、全局插件库 `~/.floatsuite/plugins` 或只读文档目录 `~/.floatsuite/docs` 中的文件和文件夹（包含 .floatsuite/plugins、已通过软链接启用的全局插件、.floatsuite/repeater 及用户项目文件）。",
+                "description": "列出当前工作区目录、指定相对子目录、全局插件库 `~/.floatsuite/plugins` 或只读文档目录 `~/.floatsuite/docs` 中的文件和文件夹；如需列出工作区之外的绝对路径或 `~/...` 目录，也可直接传入路径并会弹窗向用户申请只读授权（`~/.floatsuite/config` 等敏感目录除外）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的路径（留空或 '.' 表示根目录），或 `~/.floatsuite/plugins` / `~/.floatsuite/docs` 及其子目录"
+                            "description": "相对工作区根目录的路径（留空或 '.' 表示根目录），或 `~/.floatsuite/plugins` / `~/.floatsuite/docs`，或工作区外的绝对/`~/...` 路径（需用户确认）"
                         },
                         "max_depth": {
                             "type": "integer",
@@ -136,13 +194,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "读取当前工作区内指定相对路径的文本文件内容（带行号），支持按行范围分页读取；也支持读取全局插件 `~/.floatsuite/plugins/<name>.plugin/...` 以及只读文档 `~/.floatsuite/docs/*.md`（如 `PLUGIN_SDK.md`、`AGENT_TOOLS.md`、`TOML_UI.md`）、`~/.floatsuite/AGENTS.md`。",
+                "description": "读取当前工作区内指定相对路径的文本文件内容（带行号），支持按行范围分页读取；支持直接读取全局插件 `~/.floatsuite/plugins/<name>.plugin/...` 及只读文档 `~/.floatsuite/docs/*.md` / `~/.floatsuite/AGENTS.md`；如需读取工作区之外的绝对路径或 `~/...` 文件，也可传入路径并会弹窗向用户申请只读授权（`~/.floatsuite/config` 等敏感目录除外）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的文件路径（如 .floatsuite/plugins/shiro-detect.plugin/index.js），或全局插件路径 ~/.floatsuite/plugins/<name>.plugin/index.js，或只读文档 ~/.floatsuite/docs/PLUGIN_SDK.md"
+                            "description": "相对工作区根目录的文件路径、全局插件路径 `~/.floatsuite/plugins/...`、只读文档 `~/.floatsuite/docs/...`，或工作区外绝对/`~/...` 路径（需用户确认）"
                         },
                         "start_line": {
                             "type": "integer",
@@ -162,7 +220,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "search_files",
-                "description": "在当前工作区、全局插件库 `~/.floatsuite/plugins` 或只读文档 `~/.floatsuite/docs` / `~/.floatsuite/AGENTS.md` 的文本文件中按关键词搜索匹配行（不区分大小写）。",
+                "description": "在当前工作区、全局插件库 `~/.floatsuite/plugins` 或只读文档 `~/.floatsuite/docs` / `~/.floatsuite/AGENTS.md` 的文本文件中按关键词搜索匹配行（不区分大小写）；也可传入工作区外的绝对/`~/...` 路径并在用户确认后只读搜索。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -172,7 +230,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
                         },
                         "path": {
                             "type": "string",
-                            "description": "可选，限定搜索的相对子目录、文件路径，或 `~/.floatsuite/plugins` / `~/.floatsuite/docs` / `~/.floatsuite/AGENTS.md` 路径"
+                            "description": "可选，限定搜索的相对子目录、文件路径、`~/.floatsuite/plugins` / `~/.floatsuite/docs`，或工作区外绝对/`~/...` 路径（需用户确认）"
                         }
                     },
                     "required": ["query"],
@@ -441,18 +499,21 @@ pub fn execute_tool(
         "list_files" => tool_list_files(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
+            ctx.global_write_approver.as_ref(),
             &args,
             summary,
         ),
         "read_file" => tool_read_file(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
+            ctx.global_write_approver.as_ref(),
             &args,
             summary,
         ),
         "search_files" => tool_search_files(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
+            ctx.global_write_approver.as_ref(),
             &args,
             summary,
         ),
@@ -851,9 +912,110 @@ fn resolve_global_plugins_path(
     }
 }
 
+fn resolve_external_read_candidate(
+    workspace_root: &Path,
+    global_root: Option<&Path>,
+    raw_path: &str,
+) -> Option<Result<(PathBuf, PathBuf), String>> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed.contains('\0') {
+        return None;
+    }
+
+    let expanded = if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = global_root
+            .and_then(|gr| gr.parent().map(Path::to_path_buf))
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))?;
+        let rest = trimmed.trim_start_matches('~').trim_start_matches(['/', '\\']);
+        if rest.is_empty() {
+            home
+        } else {
+            home.join(rest)
+        }
+    } else {
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            workspace_root.join(p)
+        } else {
+            return None;
+        }
+    };
+
+    let Some(canon) = canonicalize_best_effort(&expanded) else {
+        return Some(Err(format!("failed to resolve external path '{raw_path}'")));
+    };
+
+    // Never allow reading sensitive FloatSuite global directories (`config/` with API keys or
+    // `ca/` with CA private keys), even via approval.
+    if let Some(canon_global) = global_root.and_then(canonicalize_best_effort)
+        && let Ok(rel) = canon.strip_prefix(&canon_global)
+        && let Some(Component::Normal(first)) = rel.components().next()
+    {
+        let seg = first.to_string_lossy().to_ascii_lowercase();
+        if matches!(seg.as_str(), "config" | "ca") {
+            return Some(Err(format!(
+                "path '{raw_path}' is inside protected global directory (~/.floatsuite/{seg}/) and cannot be read by AI"
+            )));
+        }
+    }
+
+    Some(Ok((canon, PathBuf::from(trimmed))))
+}
+
+fn resolve_readable_path_with_approval(
+    root: &Path,
+    global_root: Option<&Path>,
+    approver: Option<&AiWriteApprover>,
+    tool_name: &str,
+    action_summary: &str,
+    raw_path: &str,
+    allow_empty: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    if let Some(res) = global_root.and_then(|gr| {
+        resolve_global_plugins_path(gr, raw_path, allow_empty, false)
+            .or_else(|| resolve_global_docs_read_path(gr, raw_path, allow_empty))
+    }) {
+        return res;
+    }
+
+    match resolve_workspace_path(root, global_root, raw_path, allow_empty, false) {
+        Ok(r) => Ok((r.full_path, r.clean_rel)),
+        Err(ws_err) => {
+            let Some(ext_res) = resolve_external_read_candidate(root, global_root, raw_path) else {
+                return Err(ws_err);
+            };
+            let (full_path, display_path) = ext_res?;
+            let Some(approver) = approver else {
+                return Err(ws_err);
+            };
+            let req = AiWriteApprovalRequest {
+                kind: AiApprovalKind::ExternalRead,
+                tool_name: tool_name.to_owned(),
+                display_path: display_path.to_string_lossy().replace('\\', "/"),
+                via_workspace_symlink: false,
+                action_summary: action_summary.to_owned(),
+                preview: full_path.to_string_lossy().replace('\\', "/"),
+            };
+            match approver(req) {
+                AiWriteApprovalDecision::AllowOnce | AiWriteApprovalDecision::AllowSession => {
+                    Ok((full_path, display_path))
+                }
+                AiWriteApprovalDecision::Deny => Err(format!(
+                    "user denied reading external path '{}'",
+                    display_path.display()
+                )),
+            }
+        }
+    }
+}
+
 fn tool_list_files(
     root: &Path,
     global_root: Option<&Path>,
+    approver: Option<&AiWriteApprover>,
     args: &serde_json::Value,
     summary: String,
 ) -> AiToolOutcome {
@@ -864,15 +1026,15 @@ fn tool_list_files(
         .unwrap_or(3)
         .clamp(1, 6) as usize;
 
-    let resolved = global_root
-        .and_then(|gr| {
-            resolve_global_plugins_path(gr, rel, true, false)
-                .or_else(|| resolve_global_docs_read_path(gr, rel, true))
-        })
-        .unwrap_or_else(|| {
-            resolve_workspace_path(root, global_root, rel, true, false)
-                .map(|r| (r.full_path, r.clean_rel))
-        });
+    let resolved = resolve_readable_path_with_approval(
+        root,
+        global_root,
+        approver,
+        "list_files",
+        "列出工作区外目录",
+        rel,
+        true,
+    );
     let (target, clean_rel) = match resolved {
         Ok(v) => v,
         Err(err) => {
@@ -1450,19 +1612,20 @@ pub fn expand_prompt_file_mentions_with_attached(
 fn tool_read_file(
     root: &Path,
     global_root: Option<&Path>,
+    approver: Option<&AiWriteApprover>,
     args: &serde_json::Value,
     summary: String,
 ) -> AiToolOutcome {
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let resolved = global_root
-        .and_then(|gr| {
-            resolve_global_plugins_path(gr, rel, false, false)
-                .or_else(|| resolve_global_docs_read_path(gr, rel, false))
-        })
-        .unwrap_or_else(|| {
-            resolve_workspace_path(root, global_root, rel, false, false)
-                .map(|r| (r.full_path, r.clean_rel))
-        });
+    let resolved = resolve_readable_path_with_approval(
+        root,
+        global_root,
+        approver,
+        "read_file",
+        "读取工作区外文件",
+        rel,
+        false,
+    );
     let (target, clean_rel) = match resolved {
         Ok(v) => v,
         Err(err) => {
@@ -1586,6 +1749,7 @@ fn tool_read_file(
 fn tool_search_files(
     root: &Path,
     global_root: Option<&Path>,
+    approver: Option<&AiWriteApprover>,
     args: &serde_json::Value,
     summary: String,
 ) -> AiToolOutcome {
@@ -1604,15 +1768,15 @@ fn tool_search_files(
         };
     }
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let resolved = global_root
-        .and_then(|gr| {
-            resolve_global_plugins_path(gr, rel, true, false)
-                .or_else(|| resolve_global_docs_read_path(gr, rel, true))
-        })
-        .unwrap_or_else(|| {
-            resolve_workspace_path(root, global_root, rel, true, false)
-                .map(|r| (r.full_path, r.clean_rel))
-        });
+    let resolved = resolve_readable_path_with_approval(
+        root,
+        global_root,
+        approver,
+        "search_files",
+        "搜索工作区外内容",
+        rel,
+        true,
+    );
     let (target, clean_rel) = match resolved {
         Ok(v) => v,
         Err(err) => {
@@ -1951,6 +2115,7 @@ fn tool_edit_file(
         if let Err(err) = request_global_write_approval(
             global_write_approver,
             AiWriteApprovalRequest {
+                kind: AiApprovalKind::GlobalPluginWrite,
                 tool_name: "edit_file".to_owned(),
                 display_path,
                 via_workspace_symlink,
@@ -2117,6 +2282,7 @@ fn tool_write_file(
         if let Err(err) = request_global_write_approval(
             global_write_approver,
             AiWriteApprovalRequest {
+                kind: AiApprovalKind::GlobalPluginWrite,
                 tool_name: "write_file".to_owned(),
                 display_path,
                 via_workspace_symlink,
@@ -3367,6 +3533,77 @@ export function render(ctx) {
         assert!(
             !folder_expanded.contains("sk-secret") && !folder_expanded.contains("ai.toml"),
             "global config directory must NEVER be expanded via @ folder mention"
+        );
+    }
+
+    #[test]
+    fn external_read_requires_approval_blocks_global_config_and_populates_detail_preview() {
+        let base = tempfile::tempdir().expect("base");
+        let ws = base.path().join("ws");
+        let outside = base.path().join("outside");
+        let global = base.path().join(".floatsuite");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::create_dir_all(global.join("config")).expect("mkdir config");
+        let ext_file = outside.join("notes.txt");
+        fs::write(&ext_file, "line-one\nexternal-secret-word\n").expect("write ext");
+        fs::write(global.join("config/ai.toml"), "api_key = \"sk-never\"\n").expect("write cfg");
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<AiWriteApprovalRequest>::new()));
+        let seen_deny = Arc::clone(&seen);
+        let deny_ctx = AiWorkspaceContext {
+            workspace_root: ws.clone(),
+            global_root: Some(global.clone()),
+            active_tab_summary: String::new(),
+            plugin_manager: None,
+            plugin_render_errors: HashMap::new(),
+            global_write_approver: Some(Arc::new(move |req| {
+                seen_deny.lock().unwrap().push(req);
+                AiWriteApprovalDecision::Deny
+            })),
+            allow_workspace_writes: true,
+        };
+
+        let ext_arg = serde_json::json!({ "path": ext_file.to_string_lossy() }).to_string();
+        let denied = execute_tool(&deny_ctx, "read_file", &ext_arg);
+        assert!(!denied.ok, "external read must fail when user denies");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(seen.lock().unwrap()[0].kind, AiApprovalKind::ExternalRead);
+
+        let allow_ctx = AiWorkspaceContext {
+            global_write_approver: Some(Arc::new(|req| {
+                assert_eq!(req.kind, AiApprovalKind::ExternalRead);
+                AiWriteApprovalDecision::AllowOnce
+            })),
+            ..deny_ctx
+        };
+
+        // Approved external read_file, list_files, search_files all succeed AND expose detail_preview!
+        let allowed_read = execute_tool(&allow_ctx, "read_file", &ext_arg);
+        assert!(allowed_read.ok, "approved external read must succeed: {:?}", allowed_read);
+        assert!(allowed_read.detail_preview().contains("external-secret-word"));
+
+        let dir_arg = serde_json::json!({ "path": outside.to_string_lossy() }).to_string();
+        let allowed_list = execute_tool(&allow_ctx, "list_files", &dir_arg);
+        assert!(allowed_list.ok);
+        assert!(allowed_list.detail_preview().contains("notes.txt"));
+
+        let search_arg = serde_json::json!({
+            "query": "external-secret",
+            "path": outside.to_string_lossy()
+        })
+        .to_string();
+        let allowed_search = execute_tool(&allow_ctx, "search_files", &search_arg);
+        assert!(allowed_search.ok);
+        assert!(allowed_search.detail_preview().contains("notes.txt:2:"));
+
+        // `~/.floatsuite/config/ai.toml` stays strictly blocked even when approver approves all!
+        let cfg_arg = serde_json::json!({ "path": global.join("config/ai.toml").to_string_lossy() })
+            .to_string();
+        let blocked_cfg = execute_tool(&allow_ctx, "read_file", &cfg_arg);
+        assert!(
+            !blocked_cfg.ok,
+            "~/.floatsuite/config must NEVER be readable even with external-read approval"
         );
     }
 }

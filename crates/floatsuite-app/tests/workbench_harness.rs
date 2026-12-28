@@ -9744,7 +9744,7 @@ export function onAction(actionId, ctx) {
 }
 
 #[test]
-fn right_click_ask_ai_and_cmd_l_work_across_packets_and_code_editor() {
+fn right_click_ask_ai_works_across_packets_and_code_editor() {
     use floatsuite_core::storage::{HistoryStore, NewHistoryEntry};
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -9752,7 +9752,7 @@ fn right_click_ask_ai_and_cmd_l_work_across_packets_and_code_editor() {
     std::fs::create_dir_all(ws_root.join("src")).expect("mkdir src");
     std::fs::write(
         ws_root.join("src/auth.rs"),
-        "pub fn verify(tok: &str) -> bool {\n    tok == \"secret\"\n}\n",
+        "pub fn verify(tok: &str) -> bool {\n    tok == \"secret\" // 中文图\n}\n",
     )
     .expect("write auth.rs");
 
@@ -9855,7 +9855,7 @@ fn right_click_ask_ai_and_cmd_l_work_across_packets_and_code_editor() {
     assert!(sent.wire_content.contains("POST /api/transfer"));
     assert!(sent.wire_content.contains("\"status\": \"ok\""));
 
-    // 3) Code Editor selection + Cmd/Ctrl+L -> attaches exact `auth.rs:L2` selection to AI!
+    // 3) Code Editor selection -> right-click "咨询 AI（选中内容）" -> attaches exact `auth.rs:L2`!
     h.app.ai_panel_visible = false;
     h.app.ai.attached_context = None;
     h.app.ai.attached_mentions.clear();
@@ -9871,20 +9871,25 @@ fn right_click_ask_ai_and_cmd_l_work_across_packets_and_code_editor() {
     };
     {
         let file = h.app.files.get_mut(&file_id).expect("file");
-        let pos = file.content.find("tok == \"secret\"").expect("tok line");
+        let snippet = "tok == \"secret\" // 中文图";
+        let pos = file.content.find(snippet).expect("tok line");
         file.anchor = pos;
-        file.cursor = pos + "tok == \"secret\"".len();
+        file.cursor = pos + snippet.len();
     }
     h.frame();
-    h.shortcut(Shortcut::command('l'));
+    h.secondary_click(Role::MultilineTextInput, "文件内容 auth.rs");
     h.frame();
-    assert!(h.app.ai_panel_visible, "Cmd/Ctrl+L must open AI panel");
+    h.click(Role::MenuItem, "咨询 AI（选中内容）");
+    h.frame();
+    h.click(Role::MenuItem, "附带选中内容到对话");
+    h.frame();
+    assert!(h.app.ai_panel_visible, "right-click '咨询 AI（选中内容）' must open AI panel");
     let code_ctx = h
         .app
         .ai
         .attached_context
         .as_ref()
-        .expect("Cmd/Ctrl+L must attach selected code snippet");
+        .expect("right-click must attach selected code snippet");
     assert_eq!(code_ctx.label, "auth.rs:L2");
     assert!(code_ctx.payload.contains("tok == \"secret\""));
 
@@ -9911,6 +9916,252 @@ fn right_click_ask_ai_and_cmd_l_work_across_packets_and_code_editor() {
         h.app.ai.attached_mentions
     );
 }
+
+#[test]
+fn repeater_integrated_fuzzer_marks_payloads_runs_concurrently_filters_and_opens_result() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use floatsuite_app::state::{FuzzRunStatus, RepeaterMode};
+    use floatsuite_core::http_file::HttpFileDoc;
+    use floatsuite_core::http_wire::{RequestBody, TargetEndpoint};
+
+    // Start a real local HTTP server returning 200 for `/users/admin` and 404 otherwise.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local fuzz target");
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let (status, body) = if req.contains("GET /users/admin ") {
+                ("200 OK", "FOUND_SECRET_USER role=admin")
+            } else {
+                ("404 Not Found", "not found")
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1440, 900),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.frame();
+
+    let doc = HttpFileDoc {
+        target: TargetEndpoint {
+            scheme: "http".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+        },
+        auto_content_length: true,
+        head_text: format!("GET /users/guest HTTP/1.1\nHost: 127.0.0.1:{port}\nConnection: close"),
+        body: RequestBody::Utf8(String::new()),
+    };
+    h.app.create_and_open_repeater_doc(doc);
+    let rep_id = match h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::Repeater(rid)) => rid,
+        other => panic!("expected Repeater tab, got {other:?}"),
+    };
+    h.frame();
+
+    // 1) Switch Repeater tab into integrated Fuzzer mode via segmented button.
+    h.click(Role::RadioButton, "Fuzzer");
+    h.frame();
+    assert_eq!(h.app.repeaters[&rep_id].mode, RepeaterMode::Fuzzer);
+
+    // 2) Select `guest` in template and click "添加 §" -> wraps as `§guest§`.
+    {
+        let rep = h.app.repeaters.get_mut(&rep_id).expect("rep");
+        let pos = rep.raw_editor.find("guest").expect("guest");
+        rep.req_canvas.anchor = pos;
+        rep.req_canvas.cursor = pos + "guest".len();
+    }
+    h.frame();
+    h.click(Role::Button, "添加 Fuzz 标记");
+    h.frame();
+    assert!(
+        h.app.repeaters[&rep_id]
+            .raw_editor
+            .contains("GET /users/§guest§ HTTP/1.1"),
+        "clicking '添加 §' must wrap selection with §...§"
+    );
+
+    // 3) Configure payload list + grep pattern and click "开始 Fuzz".
+    {
+        let rep = h.app.repeaters.get_mut(&rep_id).expect("rep");
+        rep.fuzz.payload_sets[0].list_text = "guest\nadmin\ntest".to_owned();
+        rep.fuzz.grep_pattern = "FOUND_SECRET_USER".to_owned();
+    }
+    h.frame();
+    h.click(Role::Button, "开始 Fuzz");
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app.repeaters[&rep_id].fuzz.status == FuzzRunStatus::Completed
+    });
+    let _ = srv.join();
+
+    let fuzz = &h.app.repeaters[&rep_id].fuzz;
+    assert_eq!(fuzz.results.len(), 3, "all 3 payloads must complete");
+    let admin_idx = fuzz
+        .results
+        .iter()
+        .position(|r| r.payloads == vec!["admin".to_owned()])
+        .expect("admin result row");
+    assert_eq!(fuzz.results[admin_idx].status_code, 200);
+    assert!(fuzz.results[admin_idx].grep_matched);
+
+    // 4) Toggle "隐藏 404" -> only the 200 admin hit remains visible.
+    h.click(Role::CheckBox, "隐藏 404");
+    h.frame();
+    let visible = h.app.repeaters[&rep_id].fuzz.filtered_sorted_indices();
+    assert_eq!(visible, vec![admin_idx]);
+
+    // 5) Select the admin hit and open it in a new Repeater tab with response pre-populated.
+    h.app.repeaters.get_mut(&rep_id).unwrap().fuzz.selected_result_index = Some(admin_idx);
+    h.app.repeaters.get_mut(&rep_id).unwrap().fuzz.sync_inspector();
+    let tabs_before = h.app.tabs.len();
+    h.frame();
+    h.click(Role::Button, "发送到新 Repeater");
+    h.frame();
+    assert_eq!(h.app.tabs.len(), tabs_before + 1);
+    let new_rep_id = match h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::Repeater(rid)) => rid,
+        other => panic!("expected new Repeater tab, got {other:?}"),
+    };
+    let new_rep = &h.app.repeaters[&new_rep_id];
+    assert!(new_rep.raw_editor.contains("GET /users/admin HTTP/1.1"));
+    assert_eq!(new_rep.history.len(), 1);
+    assert_eq!(new_rep.history[0].status_code, 200);
+    assert!(new_rep.resp_view_text.contains("FOUND_SECRET_USER"));
+}
+
+#[test]
+fn ai_external_read_approval_modal_isolates_session_scope_and_tool_row_expands_real_detail() {
+    use floatsuite_app::ai_tools::{
+        AiApprovalKind, AiWriteApprovalDecision, AiWriteApprovalRequest,
+    };
+    use floatsuite_app::state::{AiChatMessage, AiRole, AiToolCallStep, PendingAiWriteApproval};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 860),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.open_ai_chat_tab(None);
+    h.app.ai.messages = vec![
+        AiChatMessage {
+            id: 1,
+            role: AiRole::User,
+            content: "读取 package.json".to_owned(),
+            reasoning: String::new(),
+            thinking_secs: None,
+            reasoning_expanded: false,
+            context_label: None,
+            wire_content: "读取 package.json".to_owned(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            interrupted: false,
+            compacted_count: 0,
+            compact_expanded: false,
+            created_at: None,
+        },
+        AiChatMessage {
+            id: 2,
+            role: AiRole::Assistant,
+            content: "已读取完成。".to_owned(),
+            reasoning: String::new(),
+            thinking_secs: None,
+            reasoning_expanded: false,
+            context_label: None,
+            wire_content: "已读取完成。".to_owned(),
+            images: Vec::new(),
+            tool_calls: vec![AiToolCallStep {
+                id: "tc-read-pkg".to_owned(),
+                name: "read_file".to_owned(),
+                summary: "读取 package.json".to_owned(),
+                output_preview: "26 / 26 行".to_owned(),
+                output_detail: "File: package.json (lines 1-26 of 26)\n1: {\"name\": \"demo-pkg\"}"
+                    .to_owned(),
+                ok: true,
+                done: true,
+            }],
+            interrupted: false,
+            compacted_count: 0,
+            compact_expanded: false,
+            created_at: None,
+        },
+    ];
+    h.app.ai.sending = false;
+    h.frame();
+
+    // 1) Expand execution trace, click the read_file row, and confirm real `output_detail` renders!
+    h.click(Role::Button, "切换执行过程");
+    h.frame();
+    h.click(Role::Label, "package.json");
+    h.frame();
+    assert!(
+        h.find(Role::Label, "File: package.json (lines 1-26 of 26)\n1: {\"name\": \"demo-pkg\"}")
+            .is_some(),
+        "expanding a tool call row must display its real output_detail, not just '26 / 26 行'"
+    );
+
+    // 2) External-read approval modal shows tailored title/buttons and keeps global write approval isolated.
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    h.app.ai.sending = true;
+    h.app.ai.pending_write_approval = Some(PendingAiWriteApproval {
+        request_id: h.app.ai.request_id,
+        request: AiWriteApprovalRequest {
+            kind: AiApprovalKind::ExternalRead,
+            tool_name: "read_file".to_owned(),
+            display_path: "/tmp/external-notes.txt".to_owned(),
+            via_workspace_symlink: false,
+            action_summary: "读取工作区外文件".to_owned(),
+            preview: "/tmp/external-notes.txt".to_owned(),
+        },
+        reply_tx: tx,
+    });
+    h.app.ai.write_approval_dialog_open_pending = true;
+    h.frame();
+
+    assert!(h.find(Role::Button, "拒绝读取工作区外路径").is_some());
+    assert!(h.find(Role::Button, "仅允许本次读取工作区外路径").is_some());
+    h.click(Role::Button, "本会话允许读取工作区外路径");
+    h.frame();
+
+    assert_eq!(
+        rx.try_recv().ok(),
+        Some(AiWriteApprovalDecision::AllowSession)
+    );
+    assert!(
+        h.app.ai.external_read_approved_for_session,
+        "approving external read for session must set external_read_approved_for_session"
+    );
+    assert!(
+        !h.app.ai.global_write_approved_for_session,
+        "approving external read MUST NOT silently approve global plugin writes"
+    );
+}
+
 
 
 

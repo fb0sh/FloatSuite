@@ -20,15 +20,17 @@ pub enum DialogPurpose {
     ImportPlugin,
     AttachAiImage,
     SaveScratchFile,
+    PickFuzzWordlist,
 }
 
 impl DialogPurpose {
-    pub const ALL: [DialogPurpose; 5] = [
+    pub const ALL: [DialogPurpose; 6] = [
         DialogPurpose::OpenFolder,
         DialogPurpose::ExportCa,
         DialogPurpose::ImportPlugin,
         DialogPurpose::AttachAiImage,
         DialogPurpose::SaveScratchFile,
+        DialogPurpose::PickFuzzWordlist,
     ];
 
     /// Stable key passed to `Ui::show_file_dialog` / `Ui::file_dialog_outcome`.
@@ -39,6 +41,7 @@ impl DialogPurpose {
             DialogPurpose::ImportPlugin => "import_plugin",
             DialogPurpose::AttachAiImage => "attach_ai_image",
             DialogPurpose::SaveScratchFile => "save_scratch_file",
+            DialogPurpose::PickFuzzWordlist => "pick_fuzz_wordlist",
         }
     }
 }

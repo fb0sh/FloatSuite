@@ -51,6 +51,8 @@ pub struct PersistedAiToolCall {
     pub name: String,
     pub summary: String,
     pub output_preview: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_detail: String,
     pub ok: bool,
     pub done: bool,
 }

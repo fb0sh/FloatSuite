@@ -3246,7 +3246,14 @@ fn show_trace_tool_row(ui: &mut Ui<'_>, msg_id: u64, tc: &AiToolCallStep, is_dar
     let t = ui.theme();
     let (icon, verb, target) = tool_call_visual_parts(tc);
     let failed = tc.done && !tc.ok;
-    let has_detail = tc.done && !tc.output_preview.trim().is_empty();
+    let detail_text = if !tc.output_detail.trim().is_empty() {
+        tc.output_detail.as_str()
+    } else if failed && !tc.output_preview.trim().is_empty() {
+        tc.output_preview.as_str()
+    } else {
+        ""
+    };
+    let has_detail = tc.done && !detail_text.is_empty();
     let detail_key = ("ai_tc_detail", msg_id, tc.id.clone());
     let detail_open = ui.local(detail_key.clone(), || false);
     let hover_bg = t.muted.alpha(if is_dark { 0.45 } else { 0.55 });
@@ -3297,6 +3304,15 @@ fn show_trace_tool_row(ui: &mut Ui<'_>, msg_id: u64, tc: &AiToolCallStep, is_dar
                     .text_size(11.0)
                     .text_color(t.muted_foreground.alpha(0.75));
             }
+            if has_detail {
+                ui.icon(if detail_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(11)
+                .text_color(t.muted_foreground.alpha(0.6));
+            }
         });
 
     if has_detail && row_resp.clicked() {
@@ -3306,16 +3322,26 @@ fn show_trace_tool_row(ui: &mut Ui<'_>, msg_id: u64, tc: &AiToolCallStep, is_dar
     }
 
     if detail_open && has_detail {
-        ui.row().w_fill().min_w(0).pl(22).pr(6).py(2).children(|ui| {
-            ui.rich_text::<()>(|rt| {
-                rt.text(tc.output_preview.as_str());
-            })
-            .w_fill()
-            .text_size(11.0)
-            .line_height(16.5)
-            .when(failed, |tx| tx.text_color(t.danger))
-            .when(!failed, |tx| tx.muted())
-            .selectable();
+        ui.row().w_fill().min_w(0).pl(20).pr(4).py(3).children(|ui| {
+            ui.scroll()
+                .w_fill()
+                .max_h(220)
+                .px(8)
+                .py(6)
+                .rounded(6)
+                .bg(t.surface)
+                .border(1.0, t.border)
+                .children(|ui| {
+                    ui.rich_text::<()>(|rt| {
+                        rt.text(detail_text);
+                    })
+                    .w_fill()
+                    .text_size(11.0)
+                    .line_height(16.0)
+                    .when(failed, |tx| tx.text_color(t.danger))
+                    .when(!failed, |tx| tx.muted())
+                    .selectable();
+                });
         });
     }
 }

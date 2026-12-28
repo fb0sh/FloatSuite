@@ -404,6 +404,7 @@ fn ai_workspace_switch_monotonic_ids_and_tool_call_finalization() {
             name: "check_plugin".to_owned(),
             summary: "校验插件".to_owned(),
             output_preview: String::new(),
+            output_detail: String::new(),
             ok: true,
             done: false,
         }],

@@ -3,6 +3,7 @@
 pub mod ai_sidebar;
 pub mod file_editor;
 pub mod find_bar;
+pub mod fuzzer;
 pub mod global_search;
 pub mod history;
 pub mod markdown;
@@ -800,6 +801,11 @@ fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     app.save_scratch_file_tab_to(tab_id, path);
                 }
             }
+            DialogPurpose::PickFuzzWordlist => {
+                if let Some((rep_id, set_idx)) = app.pending_fuzz_wordlist_target.take() {
+                    app.set_fuzz_wordlist_path(rep_id, set_idx, path);
+                }
+            }
         }
     }
 }
@@ -1031,7 +1037,7 @@ fn show_workspace_trust_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 }
 
 fn show_ai_write_approval_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
-    use crate::ai_tools::AiWriteApprovalDecision;
+    use crate::ai_tools::{AiApprovalKind, AiWriteApprovalDecision};
 
     if app.ai.pending_write_approval.is_none() {
         app.ai.write_approval_dialog_open_pending = false;
@@ -1053,11 +1059,35 @@ fn show_ai_write_approval_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
         .expect("checked pending_write_approval")
         .request
         .clone();
+    let is_ext_read = req.kind == AiApprovalKind::ExternalRead;
+    let dialog_title = if is_ext_read {
+        "确认读取工作区外路径？"
+    } else {
+        "确认修改全局插件？"
+    };
+    let description = if is_ext_read {
+        "默认仅当前工作区、全局插件与只读文档允许 AI 直接读取。授权后仅开放只读访问，不会修改工作区外文件。"
+    } else {
+        "默认仅当前工作区允许 AI 直接读写，全局插件库默认只读。修改全局插件会影响所有启用它的工作区。"
+    };
+    let (deny_aria, once_aria, session_aria) = if is_ext_read {
+        (
+            "拒绝读取工作区外路径",
+            "仅允许本次读取工作区外路径",
+            "本会话允许读取工作区外路径",
+        )
+    } else {
+        (
+            "拒绝写入全局插件",
+            "仅允许本次写入全局插件",
+            "本会话允许写入全局插件",
+        )
+    };
     let t = ui.theme();
     let mut chosen: Option<AiWriteApprovalDecision> = None;
 
     ui.dialog("ai_global_write_approval_modal")
-        .title("确认修改全局插件？")
+        .title(dialog_title)
         .children(|ui| {
             ui.column().w(480).gap(12).children(|ui| {
                 ui.row()
@@ -1069,9 +1099,13 @@ fn show_ai_write_approval_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .border(1.0, t.border)
                     .items_center()
                     .children(|ui| {
-                        ui.icon(IconName::Shield)
-                            .size(18)
-                            .text_color(t.warning);
+                        ui.icon(if is_ext_read {
+                            IconName::FolderOpen
+                        } else {
+                            IconName::Shield
+                        })
+                        .size(18)
+                        .text_color(t.warning);
                         ui.column().w_fill().min_w(0).gap(2).children(|ui| {
                             ui.text(format_args!(
                                 "AI 请求执行 {} · {}",
@@ -1091,14 +1125,12 @@ fn show_ai_write_approval_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         });
                     });
 
-                ui.text("默认仅当前工作区允许 AI 直接读写，全局插件库默认只读。修改全局插件会影响所有启用它的工作区。")
-                    .text_size(12.0)
-                    .muted();
+                ui.text(description).text_size(12.0).muted();
 
                 if !req.preview.trim().is_empty() {
                     ui.scroll()
                         .w_fill()
-                        .h(140)
+                        .max_h(140)
                         .p(8)
                         .rounded(7)
                         .bg(t.surface)
@@ -1116,7 +1148,7 @@ fn show_ai_write_approval_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .button("拒绝")
                         .small()
                         .outline()
-                        .aria_label("拒绝写入全局插件")
+                        .aria_label(deny_aria)
                         .clicked()
                     {
                         chosen = Some(AiWriteApprovalDecision::Deny);
@@ -1125,7 +1157,7 @@ fn show_ai_write_approval_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .button("仅允许本次")
                         .small()
                         .outline()
-                        .aria_label("仅允许本次写入全局插件")
+                        .aria_label(once_aria)
                         .clicked()
                     {
                         chosen = Some(AiWriteApprovalDecision::AllowOnce);
@@ -1135,7 +1167,7 @@ fn show_ai_write_approval_modal(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         .icon(IconName::Shield)
                         .small()
                         .primary()
-                        .aria_label("本会话允许写入全局插件")
+                        .aria_label(session_aria)
                         .clicked()
                     {
                         chosen = Some(AiWriteApprovalDecision::AllowSession);

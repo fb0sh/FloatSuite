@@ -7,10 +7,11 @@ use cpui::{IconName, Ui};
 use floatsuite_plugin::ActionTarget;
 
 use crate::actions::{Cmd, cmd_shortcut_label};
-use crate::state::{FloatSuiteApp, PayloadViewMode};
+use crate::state::{FloatSuiteApp, FuzzRunStatus, PayloadViewMode, RepeaterMode};
 use crate::views::file_editor::{
     AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
 };
+use crate::views::fuzzer::show_repeater_fuzzer_view;
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
@@ -118,6 +119,24 @@ pub fn show_repeater_view(
         ui.request_repaint_after(REPEATER_AUTO_SAVE_DEBOUNCE);
     }
 
+    if rep.mode == RepeaterMode::Fuzzer {
+        show_repeater_fuzzer_view(app, tab_id, rep_id, auto_save_due_fired, ui);
+        return;
+    }
+
+    let fuzz_badge_label = if matches!(rep.fuzz.status, FuzzRunStatus::Running | FuzzRunStatus::Paused)
+        && rep.fuzz.total_requests > 0
+    {
+        format!(
+            "Fuzzer {}/{}",
+            rep.fuzz.completed_requests, rep.fuzz.total_requests
+        )
+    } else if !rep.fuzz.results.is_empty() {
+        format!("Fuzzer ({})", rep.fuzz.results.len())
+    } else {
+        "Fuzzer".to_owned()
+    };
+
     ui.column().fill().min_w(0).bg(t.background).children(|ui| {
         // Slim Winc-style target & action toolbar
         ui.flow()
@@ -192,6 +211,14 @@ pub fn show_repeater_view(
                         action = Some(RepeaterAction::Send);
                     }
                 });
+
+                ui.segmented(&mut rep.mode)
+                    .small()
+                    .aria_label("Repeater 工作模式")
+                    .children(|g| {
+                        g.item(RepeaterMode::Repeater, "Repeater");
+                        g.item(RepeaterMode::Fuzzer, fuzz_badge_label.as_str());
+                    });
 
                 if sending {
                     if ui
