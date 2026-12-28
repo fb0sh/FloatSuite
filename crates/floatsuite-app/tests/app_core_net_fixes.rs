@@ -1,5 +1,6 @@
 //! Regression tests and performance microbenchmarks for core-app & network-view fixes.
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -7,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use cpui_test::{Harness, Role, Setup};
 use floatsuite_app::actions::Cmd;
+#[cfg(unix)]
 use floatsuite_app::ai_tools::{AiWorkspaceContext, execute_tool};
 use floatsuite_app::state::{
     AiChatMessage, AiImageAttachment, AiRole, AiToolCallStep, FileTabState, FloatSuiteApp,
@@ -920,6 +922,7 @@ fn global_replace_skips_protected_global_symlinks_handles_repeaters_and_waits_fo
         relative: p.display().to_string(),
         matches: Vec::new(),
     };
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut results = vec![
         make_res(normal_file.clone()),
         make_res(rep_path.clone()),

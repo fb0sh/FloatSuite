@@ -8721,9 +8721,9 @@ impl FloatSuiteApp {
                 let tail_start = (cidx + 1).max(self.ai.messages.len().saturating_sub(24));
                 let mut indices = Vec::with_capacity(1 + self.ai.messages.len() - tail_start);
                 indices.push(cidx);
-                for idx in tail_start..self.ai.messages.len() {
-                    if self.ai.messages[idx].role != AiRole::Compact {
-                        indices.push(idx);
+                for (offset, msg) in self.ai.messages[tail_start..].iter().enumerate() {
+                    if msg.role != AiRole::Compact {
+                        indices.push(tail_start + offset);
                     }
                 }
                 indices

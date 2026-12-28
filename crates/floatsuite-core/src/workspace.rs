@@ -4013,6 +4013,7 @@ mod tests {
     #[test]
     fn save_plugin_file_blocks_dot_floatsuite_symlink_escape_and_deduplicates() {
         let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
         let outside = tempfile::tempdir().expect("outside");
         let ws = Workspace::open(dir.path().to_path_buf()).expect("open");
 
@@ -4734,6 +4735,7 @@ default = 40
     #[test]
     fn containment_protected_paths_traversal_and_copy_recursive_symlink_guards() {
         let dir = tempfile::tempdir().expect("ws");
+        #[cfg(unix)]
         let outside = tempfile::tempdir().expect("outside");
         let ws = Workspace::open(dir.path().to_path_buf()).expect("open ws");
 
