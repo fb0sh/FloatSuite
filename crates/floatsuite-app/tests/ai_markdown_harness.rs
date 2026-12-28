@@ -1425,4 +1425,45 @@ fn ai_composer_at_mention_picks_workspace_file_and_injects_context() {
         user_msg.wire_content
     );
     assert!(user_msg.wire_content.contains("pub fn scan_target()"));
+
+    // 4) Folder @ mention: typing `@src` offers folder `src/`, clicking inserts `@src/ `,
+    //    renders removable chip, and sending expands `<folder path="src/">` with tree & files!
+    h.app.ai.sending = false;
+    h.app.ai.messages.clear();
+    h.app.ai.input.clear();
+    h.frame();
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    h.frame();
+    h.type_text("@src");
+    h.frame();
+    assert!(
+        h.find(Role::Button, "引用目录 src/").is_some(),
+        "typing @src must offer folder candidate 'src/' in mention picker"
+    );
+    h.click(Role::Button, "引用目录 src/");
+    h.frame();
+    assert_eq!(h.app.ai.input, "@src/ ");
+    assert!(
+        h.find(Role::Button, "移除引用文件 src/").is_some(),
+        "accepted folder @ mention must show a removable confirmation chip"
+    );
+    h.type_text("总结这个目录");
+    h.frame();
+    h.key(Key::Enter);
+    h.frame();
+    let folder_msg = h
+        .app
+        .ai
+        .messages
+        .iter()
+        .find(|m| m.role == AiRole::User)
+        .expect("sending after @src/ must create user message");
+    assert_eq!(folder_msg.content, "@src/ 总结这个目录");
+    assert!(
+        folder_msg.wire_content.contains("<folder path=\"src/\">")
+            && folder_msg.wire_content.contains("scanner.rs")
+            && folder_msg.wire_content.contains("pub fn scan_target()"),
+        "wire_content must expand @src/ into <folder path=\"src/\"> with tree and inlined files, got: {}",
+        folder_msg.wire_content
+    );
 }

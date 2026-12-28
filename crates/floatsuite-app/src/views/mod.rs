@@ -2122,10 +2122,45 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             if is_config_toml {
                 settings::show_standalone_config_toml_tab(app, tab_id, file_id, &title, ui);
             } else {
-                let editor_plugin_actions =
+                let mut editor_plugin_actions =
                     app.plugin_actions_for_target(floatsuite_plugin::ActionTarget::Editor);
+                let http_file_kind = app.files.get(&file_id).map(|f| {
+                    let ext_http = f
+                        .path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("http"));
+                    let ext_resp = f
+                        .path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("resp"));
+                    let is_req =
+                        ext_http || file_editor::looks_like_http_request_text(&f.content);
+                    let is_resp =
+                        ext_resp || file_editor::looks_like_http_response_text(&f.content);
+                    (is_req, is_resp)
+                });
+                if let Some((is_req, is_resp)) = http_file_kind
+                    && (is_req || is_resp)
+                {
+                    let http_target = if is_req {
+                        floatsuite_plugin::ActionTarget::HistoryRequest
+                    } else {
+                        floatsuite_plugin::ActionTarget::HistoryResponse
+                    };
+                    for act in app.plugin_actions_for_target(http_target) {
+                        if !editor_plugin_actions
+                            .iter()
+                            .any(|e| e.plugin_id == act.plugin_id && e.action_id == act.action_id)
+                        {
+                            editor_plugin_actions.push(act);
+                        }
+                    }
+                }
                 let mut dirty_update: Option<bool> = None;
                 let mut want_save = false;
+                let mut want_send_to_repeater = false;
                 let mut editor_plugin_act: Option<(
                     plugin_menu::PluginMenuInvocation,
                     Option<String>,
@@ -2141,6 +2176,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     );
                     dirty_update = out.dirty_changed;
                     want_save = out.save_clicked;
+                    want_send_to_repeater = out.send_to_repeater_clicked;
                     editor_plugin_act = out.plugin_action;
                     if let Some(href) = out.markdown_link {
                         md_link = Some((file.path.clone(), href));
@@ -2151,6 +2187,9 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 }
                 if want_save {
                     app.save_active_tab();
+                }
+                if want_send_to_repeater {
+                    app.send_file_tab_to_repeater(file_id);
                 }
                 if let Some((src_path, href)) = md_link {
                     app.open_markdown_link(&src_path, &href);

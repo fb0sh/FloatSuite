@@ -188,6 +188,7 @@ enum SidebarAction {
     NewRepeater,
     NewChat,
     OpenPathAsSource(PathBuf),
+    SendHttpFileToRepeater(PathBuf),
     ToggleDir(PathBuf),
     PromptNewFile {
         parent_dir: PathBuf,
@@ -1681,6 +1682,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 inv.action_id,
                 inv.action_title,
             ),
+            SidebarAction::SendHttpFileToRepeater(p) => app.send_http_path_to_repeater(p),
             SidebarAction::RunFolderPluginAction { path, inv } => app
                 .trigger_folder_plugin_action(
                     path,
@@ -3366,8 +3368,25 @@ fn render_file_context_menu(
         let multi_count = batch.len();
         let parent_dir = file_path.parent().or(ctx.ws_root);
 
+        let is_http_file = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("http"));
+        let is_resp_file = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("resp"));
+
         if ui.menu_item("打开").icon(IconName::FileOpen).clicked() {
             *action = Some(SidebarAction::OpenPath(file_buf.clone()));
+        }
+        if (is_http_file || is_resp_file)
+            && ui
+                .menu_item("发送到 Repeater")
+                .icon(IconName::Send)
+                .clicked()
+        {
+            *action = Some(SidebarAction::SendHttpFileToRepeater(file_buf.clone()));
         }
         if floatsuite_core::chat_store::is_chat_file(file_path)
             && ui
@@ -3550,7 +3569,22 @@ fn render_file_context_menu(
             });
         }
 
-        let file_plugin_actions = ctx.plugin_manager.actions_for_target(ActionTarget::File);
+        let mut file_plugin_actions = ctx.plugin_manager.actions_for_target(ActionTarget::File);
+        if is_http_file || is_resp_file {
+            let http_target = if is_http_file {
+                ActionTarget::HistoryRequest
+            } else {
+                ActionTarget::HistoryResponse
+            };
+            for act in ctx.plugin_manager.actions_for_target(http_target) {
+                if !file_plugin_actions
+                    .iter()
+                    .any(|e| e.plugin_id == act.plugin_id && e.action_id == act.action_id)
+                {
+                    file_plugin_actions.push(act);
+                }
+            }
+        }
         if let Some(inv) =
             show_plugin_menu_items(ui, ActionTarget::File, &file_plugin_actions, false, true)
         {

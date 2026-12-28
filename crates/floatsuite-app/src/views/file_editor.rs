@@ -47,8 +47,60 @@ pub struct EditorCanvasOutcome {
     pub dirty_changed: Option<bool>,
     pub edited: bool,
     pub save_clicked: bool,
+    pub send_to_repeater_clicked: bool,
     pub plugin_action: Option<(PluginMenuInvocation, Option<String>)>,
     pub markdown_link: Option<String>,
+}
+
+/// Returns `true` if `text` starts with a `.http` header or raw HTTP/1.x-3 request line
+/// (e.g. `GET /api HTTP/1.1` or `### target: https://...`).
+pub(crate) fn looks_like_http_request_text(text: &str) -> bool {
+    for raw_line in text.lines().take(24) {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("###") {
+            if rest.trim().to_ascii_lowercase().starts_with("target:") {
+                return true;
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(method), Some(target), Some(ver)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let valid_method = !method.is_empty()
+            && method.len() <= 16
+            && method.bytes().all(|b| b.is_ascii_uppercase());
+        let valid_target = target.starts_with('/')
+            || target.starts_with("http://")
+            || target.starts_with("https://")
+            || target == "*";
+        let valid_ver = ver.starts_with("HTTP/");
+        return valid_method && valid_target && valid_ver;
+    }
+    false
+}
+
+/// Returns `true` if `text` starts with an HTTP response status line (`HTTP/1.1 200 ...`).
+pub(crate) fn looks_like_http_response_text(text: &str) -> bool {
+    let Some(line) = text.lines().find(|l| !l.trim().is_empty()) else {
+        return false;
+    };
+    let line = line.trim();
+    let Some(rest) = line.strip_prefix("HTTP/") else {
+        return false;
+    };
+    let mut parts = rest.split_whitespace();
+    let (Some(_ver), Some(code)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit())
 }
 
 const EDITOR_FONT_SIZE: f32 = 13.0;
@@ -304,6 +356,7 @@ pub(crate) fn show_http_pane_canvas(
     aria_label: &str,
     read_only: bool,
     copy_all_label: &str,
+    send_to_repeater_label: Option<&str>,
     plugin_target: ActionTarget,
     plugin_actions: &[ResolvedPluginMenuAction],
     clipboard: &Clipboard,
@@ -318,6 +371,7 @@ pub(crate) fn show_http_pane_canvas(
         true,
         false,
         copy_all_label,
+        send_to_repeater_label,
         plugin_target,
         plugin_actions,
         clipboard,
@@ -335,14 +389,22 @@ pub(crate) fn show_code_canvas(
     editor_plugin_actions: &[ResolvedPluginMenuAction],
     ui: &mut Ui<'_>,
 ) -> EditorCanvasOutcome {
+    let ext_is_http = file
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("http") || e.eq_ignore_ascii_case("resp"));
+    let is_http_req = ext_is_http || looks_like_http_request_text(&file.content);
+    let send_label = is_http_req.then_some("发送到 Repeater");
     show_code_canvas_core(
         file,
         "文件内容 ",
         title,
         false,
-        false,
+        ext_is_http || is_http_req || looks_like_http_response_text(&file.content),
         true,
         "复制",
+        send_label,
         ActionTarget::Editor,
         editor_plugin_actions,
         clipboard,
@@ -359,6 +421,7 @@ fn show_code_canvas_core(
     is_http_message: bool,
     show_save_item: bool,
     copy_all_label: &str,
+    send_to_repeater_label: Option<&str>,
     plugin_target: ActionTarget,
     editor_plugin_actions: &[ResolvedPluginMenuAction],
     clipboard: &Clipboard,
@@ -516,6 +579,7 @@ fn show_code_canvas_core(
     };
 
     let mut save_clicked = false;
+    let mut send_to_repeater_clicked = false;
     let mut dirty_update: Option<bool> = None;
 
     let line_count = line_starts.len().max(1);
@@ -1600,6 +1664,14 @@ fn show_code_canvas_core(
     let can_redo = !read_only && !file.redo_stack.is_empty();
     let mut plugin_action: Option<(PluginMenuInvocation, Option<String>)> = None;
     ui.context_menu(&res).children(|ui| {
+        if read_only
+            && let Some(rep_label) = send_to_repeater_label
+        {
+            if ui.menu_item(rep_label).icon(IconName::Send).clicked() {
+                send_to_repeater_clicked = true;
+            }
+            ui.menu_separator();
+        }
         if !read_only {
             if ui.menu_item("撤销").disabled(!can_undo).clicked() {
                 want_undo = true;
@@ -1630,6 +1702,14 @@ fn show_code_canvas_core(
         }
         if ui.menu_item("全选").clicked() {
             want_select_all = true;
+        }
+        if !read_only
+            && let Some(rep_label) = send_to_repeater_label
+        {
+            ui.menu_separator();
+            if ui.menu_item(rep_label).icon(IconName::Send).clicked() {
+                send_to_repeater_clicked = true;
+            }
         }
         if let Some(inv) = show_plugin_menu_items(
             ui,
@@ -1798,6 +1878,7 @@ fn show_code_canvas_core(
         dirty_changed: dirty_update,
         edited,
         save_clicked,
+        send_to_repeater_clicked,
         plugin_action,
         markdown_link: None,
     }

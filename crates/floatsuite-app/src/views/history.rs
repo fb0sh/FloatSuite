@@ -9,7 +9,9 @@ use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 use crate::state::{FloatSuiteApp, PayloadViewMode, format_history_url};
 use crate::views::file_editor::show_http_pane_canvas;
 use crate::views::plugin_menu::show_plugin_menu_items;
-use crate::views::response_render::{RenderViewAction, RenderViewConfig, show_rendered_response};
+use crate::views::response_render::{
+    RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
+};
 use crate::views::{
     responsive_split_bounds, show_quiet_empty, status_tone, with_chrome_icons,
     with_toolbar_controls,
@@ -639,11 +641,15 @@ fn show_inspector(
                         "Request 报文",
                         true,
                         "复制 Request",
+                        Some("发送到 Repeater"),
                         ActionTarget::HistoryRequest,
                         req_plugin_actions,
                         clipboard,
                         ui,
                     );
+                    if out.send_to_repeater_clicked {
+                        *action = Some(HistoryAction::SendToRepeater(selected_id));
+                    }
                     if let Some((inv, selection)) = out.plugin_action {
                         *action = Some(HistoryAction::RunPluginAction {
                             row_id: selected_id,
@@ -713,6 +719,7 @@ fn show_inspector(
                         });
                     ui.separator();
 
+                    let mut render_menu_open = false;
                     if history.resp_view == PayloadViewMode::Render {
                         if let Some(rendered) = history.resp_rendered.as_ref() {
                             let outcome = show_rendered_response(
@@ -722,10 +729,16 @@ fn show_inspector(
                                     allow_external,
                                     native_webview_available,
                                     content_key_salt: 0x4849_5354_u64 ^ (selected_id as u64),
+                                    context_menu: Some(RenderContextMenu {
+                                        send_to_repeater_label: "发送到 Repeater",
+                                        plugin_target: ActionTarget::HistoryResponse,
+                                        plugin_actions: resp_plugin_actions,
+                                    }),
                                 },
                                 ui,
                             );
                             webview_slot = outcome.webview_slot;
+                            render_menu_open = outcome.menu_open;
                             if let Some(ev) = outcome.action {
                                 match ev {
                                     RenderViewAction::OpenInBrowser => {
@@ -737,6 +750,20 @@ fn show_inspector(
                                     RenderViewAction::ToggleExternalResources(allow) => {
                                         *action =
                                             Some(HistoryAction::ToggleExternalResources(allow));
+                                    }
+                                    RenderViewAction::SendToRepeater => {
+                                        *action = Some(HistoryAction::SendToRepeater(selected_id));
+                                    }
+                                    RenderViewAction::RunPluginAction(inv) => {
+                                        *action = Some(HistoryAction::RunPluginAction {
+                                            row_id: selected_id,
+                                            target: ActionTarget::HistoryResponse,
+                                            selection: None,
+                                            plugin_id: inv.plugin_id,
+                                            plugin_name: inv.plugin_name,
+                                            action_id: inv.action_id,
+                                            action_title: inv.action_title,
+                                        });
                                     }
                                 }
                             }
@@ -757,11 +784,15 @@ fn show_inspector(
                             "Response 报文",
                             true,
                             "复制 Response",
+                            Some("发送到 Repeater"),
                             ActionTarget::HistoryResponse,
                             resp_plugin_actions,
                             clipboard,
                             ui,
                         );
+                        if out.send_to_repeater_clicked {
+                            *action = Some(HistoryAction::SendToRepeater(selected_id));
+                        }
                         if let Some((inv, selection)) = out.plugin_action {
                             *action = Some(HistoryAction::RunPluginAction {
                                 row_id: selected_id,
@@ -773,6 +804,10 @@ fn show_inspector(
                                 action_title: inv.action_title,
                             });
                         }
+                    }
+                    if render_menu_open {
+                        // Signal below after borrowing `app.history` ends.
+                        webview_slot = None;
                     }
                 });
             });

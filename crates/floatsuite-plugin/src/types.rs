@@ -35,6 +35,8 @@ pub enum ActionTarget {
     Proxy,
     #[serde(rename = "proxy.request")]
     ProxyRequest,
+    #[serde(rename = "proxy.response")]
+    ProxyResponse,
     #[serde(rename = "repeater")]
     Repeater,
     #[serde(rename = "repeater.response")]
@@ -57,6 +59,7 @@ impl ActionTarget {
             "history.response" => Some(Self::HistoryResponse),
             "proxy" => Some(Self::Proxy),
             "proxy.request" => Some(Self::ProxyRequest),
+            "proxy.response" => Some(Self::ProxyResponse),
             "repeater" | "repeater.request" => Some(Self::Repeater),
             "repeater.response" => Some(Self::RepeaterResponse),
             "file" => Some(Self::File),
@@ -74,6 +77,7 @@ impl ActionTarget {
             Self::HistoryResponse => "history.response",
             Self::Proxy => "proxy",
             Self::ProxyRequest => "proxy.request",
+            Self::ProxyResponse => "proxy.response",
             Self::Repeater => "repeater",
             Self::RepeaterResponse => "repeater.response",
             Self::File => "file",
@@ -98,6 +102,7 @@ impl ActionTarget {
             Self::HistoryRequest
                 | Self::HistoryResponse
                 | Self::ProxyRequest
+                | Self::ProxyResponse
                 | Self::Repeater
                 | Self::RepeaterResponse
                 | Self::Editor
@@ -110,7 +115,12 @@ impl ActionTarget {
         match self {
             Self::Repeater | Self::RepeaterResponse => "repeater",
             Self::History | Self::HistoryRequest | Self::HistoryResponse => "history",
-            Self::Proxy | Self::ProxyRequest | Self::File | Self::Folder | Self::Editor => "proxy",
+            Self::Proxy
+            | Self::ProxyRequest
+            | Self::ProxyResponse
+            | Self::File
+            | Self::Folder
+            | Self::Editor => "proxy",
         }
     }
 }
@@ -200,29 +210,46 @@ pub struct ResolvedPluginMenuAction {
 }
 
 impl PluginActionSpec {
-    /// Resolves this action for `target`, honoring explicit target bindings first and falling
-    /// back from [`ActionTarget::Proxy`] to [`ActionTarget::ProxyRequest`] when not explicitly
-    /// overridden.
+    /// Resolves this action for `target`, honoring explicit target bindings/declarations first
+    /// and falling back consistently across paired HTTP message targets (`Proxy` ↔ `ProxyRequest`,
+    /// `Proxy` → `ProxyResponse`, `History` ↔ `HistoryRequest`, `History` → `HistoryResponse`,
+    /// `Repeater` → `RepeaterResponse`) so plugins targeting HTTP messages work across every
+    /// packet surface without requiring boilerplate repetition.
     pub fn resolve_for_target(
         &self,
         plugin_id: &str,
         plugin_name: &str,
         target: ActionTarget,
     ) -> Option<ResolvedPluginMenuAction> {
-        let binding = self
-            .bindings
-            .iter()
-            .find(|b| b.target == target)
-            .or_else(|| {
-                if target == ActionTarget::ProxyRequest {
-                    self.bindings.iter().find(|b| b.target == ActionTarget::Proxy)
-                } else {
-                    None
+        let direct_binding = self.bindings.iter().find(|b| b.target == target);
+        let direct_match = direct_binding.is_some() || self.targets.contains(&target);
+
+        let fallback = if direct_match {
+            None
+        } else {
+            match target {
+                ActionTarget::ProxyRequest | ActionTarget::ProxyResponse => {
+                    Some(ActionTarget::Proxy)
                 }
-            });
-        let matched = binding.is_some()
-            || self.targets.contains(&target)
-            || (target == ActionTarget::ProxyRequest && self.targets.contains(&ActionTarget::Proxy));
+                ActionTarget::HistoryRequest | ActionTarget::HistoryResponse => {
+                    Some(ActionTarget::History)
+                }
+                ActionTarget::RepeaterResponse => Some(ActionTarget::Repeater),
+                ActionTarget::History if !self.requires_selection => {
+                    Some(ActionTarget::HistoryRequest)
+                }
+                ActionTarget::Proxy if !self.requires_selection => {
+                    Some(ActionTarget::ProxyRequest)
+                }
+                _ => None,
+            }
+        };
+
+        let binding = direct_binding.or_else(|| {
+            fallback.and_then(|fb| self.bindings.iter().find(|b| b.target == fb))
+        });
+        let matched = direct_match
+            || fallback.is_some_and(|fb| binding.is_some() || self.targets.contains(&fb));
         if !matched {
             return None;
         }

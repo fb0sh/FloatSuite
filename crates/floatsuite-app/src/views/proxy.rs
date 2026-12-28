@@ -16,7 +16,9 @@ use crate::state::{
 };
 use crate::views::file_editor::show_http_pane_canvas;
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
-use crate::views::response_render::{RenderViewAction, RenderViewConfig, show_rendered_response};
+use crate::views::response_render::{
+    RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
+};
 use crate::views::{
     responsive_split_bounds, show_quiet_empty, status_tone, with_chrome_icons,
     with_toolbar_controls,
@@ -89,6 +91,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     app.proxy.sync_proxy_cmd_display();
     let proxy_row_plugin_actions = app.plugin_actions_for_target(ActionTarget::Proxy);
     let proxy_req_plugin_actions = app.plugin_actions_for_target(ActionTarget::ProxyRequest);
+    let proxy_resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::ProxyResponse);
     let running = app.proxy.running;
     let queue_len = app.proxy.queue.len();
     let queue_empty = queue_len == 0;
@@ -330,27 +333,27 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 {
                                     row_action = Some(QueueRowAction::ToggleMethod(sel_id));
                                 }
-                                if ui
-                                    .menu_item("发送到 Repeater")
-                                    .icon(IconName::Send)
-                                    .clicked()
-                                {
-                                    row_action = Some(QueueRowAction::SendToRepeater(sel_id));
-                                }
-                                if ui
-                                    .menu_item("复制 URL")
-                                    .icon(IconName::Link)
-                                    .clicked()
-                                {
-                                    row_action = Some(QueueRowAction::CopyUrl(sel_id));
-                                }
-                                if ui
-                                    .menu_item("复制为 cURL")
-                                    .icon(IconName::Copy)
-                                    .clicked()
-                                {
-                                    row_action = Some(QueueRowAction::CopyCurl(sel_id));
-                                }
+                            }
+                            if ui
+                                .menu_item("发送到 Repeater")
+                                .icon(IconName::Send)
+                                .clicked()
+                            {
+                                row_action = Some(QueueRowAction::SendToRepeater(sel_id));
+                            }
+                            if ui
+                                .menu_item("复制 URL")
+                                .icon(IconName::Link)
+                                .clicked()
+                            {
+                                row_action = Some(QueueRowAction::CopyUrl(sel_id));
+                            }
+                            if ui
+                                .menu_item("复制为 cURL")
+                                .icon(IconName::Copy)
+                                .clicked()
+                            {
+                                row_action = Some(QueueRowAction::CopyCurl(sel_id));
                             }
                             if ui
                                 .menu_item("发送到 AI 助手")
@@ -358,6 +361,30 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                 .clicked()
                             {
                                 row_action = Some(QueueRowAction::SendToAi(sel_id));
+                            }
+                            let act_target = if selected_is_request {
+                                ActionTarget::Proxy
+                            } else {
+                                ActionTarget::ProxyResponse
+                            };
+                            let act_list = if selected_is_request {
+                                &proxy_row_plugin_actions
+                            } else {
+                                &proxy_resp_plugin_actions
+                            };
+                            if let Some(inv) = show_plugin_menu_items(
+                                ui,
+                                act_target,
+                                act_list,
+                                false,
+                                true,
+                            ) {
+                                row_action = Some(QueueRowAction::RunPluginAction {
+                                    req_id: sel_id,
+                                    target: act_target,
+                                    selection: None,
+                                    inv,
+                                });
                             }
                             ui.menu_separator();
                         }
@@ -764,29 +791,27 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                             }
                                         }
                                         ui.menu_separator();
-                                        if !is_response {
-                                            if ui
-                                                .menu_item("发送到 Repeater")
-                                                .icon(IconName::Send)
-                                                .clicked()
-                                            {
-                                                row_action =
-                                                    Some(QueueRowAction::SendToRepeater(req_id));
-                                            }
-                                            if ui
-                                                .menu_item("复制 URL")
-                                                .icon(IconName::Link)
-                                                .clicked()
-                                            {
-                                                row_action = Some(QueueRowAction::CopyUrl(req_id));
-                                            }
-                                            if ui
-                                                .menu_item("复制为 cURL")
-                                                .icon(IconName::Copy)
-                                                .clicked()
-                                            {
-                                                row_action = Some(QueueRowAction::CopyCurl(req_id));
-                                            }
+                                        if ui
+                                            .menu_item("发送到 Repeater")
+                                            .icon(IconName::Send)
+                                            .clicked()
+                                        {
+                                            row_action =
+                                                Some(QueueRowAction::SendToRepeater(req_id));
+                                        }
+                                        if ui
+                                            .menu_item("复制 URL")
+                                            .icon(IconName::Link)
+                                            .clicked()
+                                        {
+                                            row_action = Some(QueueRowAction::CopyUrl(req_id));
+                                        }
+                                        if ui
+                                            .menu_item("复制为 cURL")
+                                            .icon(IconName::Copy)
+                                            .clicked()
+                                        {
+                                            row_action = Some(QueueRowAction::CopyCurl(req_id));
                                         }
                                         if ui
                                             .menu_item("发送到 AI 助手")
@@ -795,18 +820,26 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                                         {
                                             row_action = Some(QueueRowAction::SendToAi(req_id));
                                         }
-                                        if !is_response
-                                            && let Some(inv) = show_plugin_menu_items(
-                                                ui,
-                                                ActionTarget::Proxy,
-                                                &proxy_row_plugin_actions,
-                                                false,
-                                                true,
-                                            )
-                                        {
+                                        let row_plugin_target = if is_response {
+                                            ActionTarget::ProxyResponse
+                                        } else {
+                                            ActionTarget::Proxy
+                                        };
+                                        let row_plugin_list = if is_response {
+                                            &proxy_resp_plugin_actions
+                                        } else {
+                                            &proxy_row_plugin_actions
+                                        };
+                                        if let Some(inv) = show_plugin_menu_items(
+                                            ui,
+                                            row_plugin_target,
+                                            row_plugin_list,
+                                            false,
+                                            true,
+                                        ) {
                                             row_action = Some(QueueRowAction::RunPluginAction {
                                                 req_id,
-                                                target: ActionTarget::Proxy,
+                                                target: row_plugin_target,
                                                 selection: None,
                                                 inv,
                                             });
@@ -831,6 +864,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         app,
                         ui,
                         &proxy_req_plugin_actions,
+                        &proxy_resp_plugin_actions,
                         &mut row_action,
                     );
                 });
@@ -1941,6 +1975,7 @@ fn show_intercept_request_pane(
     app: &mut FloatSuiteApp,
     ui: &mut Ui<'_>,
     plugin_actions: &[ResolvedPluginMenuAction],
+    resp_plugin_actions: &[ResolvedPluginMenuAction],
     row_action: &mut Option<QueueRowAction>,
 ) {
     let t = ui.theme();
@@ -2024,17 +2059,29 @@ fn show_intercept_request_pane(
                             show_quiet_empty(ui, IconName::Send, "无关联请求内容");
                         });
                     } else {
-                        show_http_pane_canvas(
+                        let out = show_http_pane_canvas(
                             &mut proxy.assoc_req_canvas,
                             &mut proxy.assoc_req_display,
                             "拦截关联请求报文",
                             true,
                             "复制请求报文",
+                            Some("发送到 Repeater"),
                             ActionTarget::ProxyRequest,
-                            &[],
+                            plugin_actions,
                             clipboard,
                             ui,
                         );
+                        if out.send_to_repeater_clicked {
+                            *row_action = Some(QueueRowAction::SendToRepeater(req_id));
+                        }
+                        if let Some((inv, selection)) = out.plugin_action {
+                            *row_action = Some(QueueRowAction::RunPluginAction {
+                                req_id,
+                                target: ActionTarget::ProxyRequest,
+                                selection,
+                                inv,
+                            });
+                        }
                     }
                 });
             })
@@ -2101,8 +2148,9 @@ fn show_intercept_request_pane(
                                     "拦截响应报文",
                                     false,
                                     "复制响应报文",
-                                    ActionTarget::ProxyRequest,
-                                    &[],
+                                    Some("发送到 Repeater"),
+                                    ActionTarget::ProxyResponse,
+                                    resp_plugin_actions,
                                     clipboard,
                                     ui,
                                 );
@@ -2112,8 +2160,27 @@ fn show_intercept_request_pane(
                                     proxy.hex_dirty = true;
                                     proxy.resp_rendered_dirty = true;
                                 }
+                                if out.send_to_repeater_clicked {
+                                    *row_action = Some(QueueRowAction::SendToRepeater(req_id));
+                                }
+                                if let Some((inv, selection)) = out.plugin_action {
+                                    *row_action = Some(QueueRowAction::RunPluginAction {
+                                        req_id,
+                                        target: ActionTarget::ProxyResponse,
+                                        selection,
+                                        inv,
+                                    });
+                                }
                             } else {
-                                show_split_binary_editor(proxy, true, &[], req_id, clipboard, ui, row_action);
+                                show_split_binary_editor(
+                                    proxy,
+                                    true,
+                                    resp_plugin_actions,
+                                    req_id,
+                                    clipboard,
+                                    ui,
+                                    row_action,
+                                );
                             }
                         }
                         PayloadViewMode::Pretty => {
@@ -2123,17 +2190,29 @@ fn show_intercept_request_pane(
                                     ui.alert(format_args!("{notice}")).warning();
                                 });
                             }
-                            show_http_pane_canvas(
+                            let out = show_http_pane_canvas(
                                 &mut proxy.pretty_canvas,
                                 &mut proxy.pretty_text,
                                 "拦截响应 Pretty 视图",
                                 true,
                                 "复制响应报文",
-                                ActionTarget::ProxyRequest,
-                                &[],
+                                Some("发送到 Repeater"),
+                                ActionTarget::ProxyResponse,
+                                resp_plugin_actions,
                                 clipboard,
                                 ui,
                             );
+                            if out.send_to_repeater_clicked {
+                                *row_action = Some(QueueRowAction::SendToRepeater(req_id));
+                            }
+                            if let Some((inv, selection)) = out.plugin_action {
+                                *row_action = Some(QueueRowAction::RunPluginAction {
+                                    req_id,
+                                    target: ActionTarget::ProxyResponse,
+                                    selection,
+                                    inv,
+                                });
+                            }
                         }
                         PayloadViewMode::Render => {
                             proxy.sync_resp_rendered();
@@ -2145,10 +2224,19 @@ fn show_intercept_request_pane(
                                         allow_external,
                                         native_webview_available,
                                         content_key_salt: 0x5052_4F58_u64 ^ req_id,
+                                        context_menu: Some(RenderContextMenu {
+                                            send_to_repeater_label: "发送到 Repeater",
+                                            plugin_target: ActionTarget::ProxyResponse,
+                                            plugin_actions: resp_plugin_actions,
+                                        }),
                                     },
                                     ui,
                                 );
-                                webview_slot = outcome.webview_slot;
+                                webview_slot = if outcome.menu_open {
+                                    None
+                                } else {
+                                    outcome.webview_slot
+                                };
                                 if let Some(ev) = outcome.action {
                                     match ev {
                                         RenderViewAction::OpenInBrowser => {
@@ -2160,6 +2248,18 @@ fn show_intercept_request_pane(
                                         RenderViewAction::ToggleExternalResources(allow) => {
                                             *row_action =
                                                 Some(QueueRowAction::ToggleExternalResources(allow));
+                                        }
+                                        RenderViewAction::SendToRepeater => {
+                                            *row_action =
+                                                Some(QueueRowAction::SendToRepeater(req_id));
+                                        }
+                                        RenderViewAction::RunPluginAction(inv) => {
+                                            *row_action = Some(QueueRowAction::RunPluginAction {
+                                                req_id,
+                                                target: ActionTarget::ProxyResponse,
+                                                selection: None,
+                                                inv,
+                                            });
                                         }
                                     }
                                 }
@@ -2295,6 +2395,7 @@ fn show_intercept_request_pane(
                         "拦截请求报文",
                         false,
                         "复制请求报文",
+                        Some("发送到 Repeater"),
                         ActionTarget::ProxyRequest,
                         plugin_actions,
                         clipboard,
@@ -2304,6 +2405,9 @@ fn show_intercept_request_pane(
                         proxy.editor_dirty = true;
                         proxy.pretty_dirty = true;
                         proxy.hex_dirty = true;
+                    }
+                    if out.send_to_repeater_clicked {
+                        *row_action = Some(QueueRowAction::SendToRepeater(req_id));
                     }
                     if let Some((inv, selection)) = out.plugin_action {
                         *row_action = Some(QueueRowAction::RunPluginAction {
@@ -2338,11 +2442,15 @@ fn show_intercept_request_pane(
                     "拦截请求 Pretty 视图",
                     true,
                     "复制请求报文",
+                    Some("发送到 Repeater"),
                     ActionTarget::ProxyRequest,
                     plugin_actions,
                     clipboard,
                     ui,
                 );
+                if out.send_to_repeater_clicked {
+                    *row_action = Some(QueueRowAction::SendToRepeater(req_id));
+                }
                 if let Some((inv, selection)) = out.plugin_action {
                     *row_action = Some(QueueRowAction::RunPluginAction {
                         req_id,
@@ -2355,14 +2463,39 @@ fn show_intercept_request_pane(
             ProxyRequestViewMode::Hex => {
                 proxy.sync_hex_preview();
                 ui.column().w_fill().h_fill().p(6).children(|ui| {
-                    ui.textarea(&mut proxy.hex_text)
+                    let hex_resp = ui
+                        .textarea(&mut proxy.hex_text)
                         .unframed()
                         .mono()
                         .no_wrap()
                         .read_only()
                         .w_fill()
                         .h_fill()
-                        .aria_label("拦截请求 Hex 视图");
+                        .aria_label("拦截请求 Hex 视图")
+                        .response();
+                    ui.context_menu(&hex_resp).children(|ui| {
+                        if ui
+                            .menu_item("发送到 Repeater")
+                            .icon(IconName::Send)
+                            .clicked()
+                        {
+                            *row_action = Some(QueueRowAction::SendToRepeater(req_id));
+                        }
+                        if let Some(inv) = show_plugin_menu_items(
+                            ui,
+                            ActionTarget::ProxyRequest,
+                            plugin_actions,
+                            false,
+                            true,
+                        ) {
+                            *row_action = Some(QueueRowAction::RunPluginAction {
+                                req_id,
+                                target: ActionTarget::ProxyRequest,
+                                selection: None,
+                                inv,
+                            });
+                        }
+                    });
                 });
             }
         }
@@ -2406,6 +2539,11 @@ fn show_split_binary_editor(
         })
         .text_size(11.5)
         .muted();
+        let plugin_target = if is_response {
+            ActionTarget::ProxyResponse
+        } else {
+            ActionTarget::ProxyRequest
+        };
         let out = show_http_pane_canvas(
             &mut proxy.editor_canvas,
             &mut proxy.editor_head,
@@ -2416,7 +2554,8 @@ fn show_split_binary_editor(
             },
             false,
             "复制报文头",
-            ActionTarget::ProxyRequest,
+            Some("发送到 Repeater"),
+            plugin_target,
             plugin_actions,
             clipboard,
             ui,
@@ -2427,24 +2566,48 @@ fn show_split_binary_editor(
             proxy.hex_dirty = true;
             proxy.resp_rendered_dirty = true;
         }
+        if out.send_to_repeater_clicked {
+            *row_action = Some(QueueRowAction::SendToRepeater(req_id));
+        }
         if let Some((inv, selection)) = out.plugin_action {
             *row_action = Some(QueueRowAction::RunPluginAction {
                 req_id,
-                target: ActionTarget::ProxyRequest,
+                target: plugin_target,
                 selection,
                 inv,
             });
         }
         ui.separator();
         ui.text("原始 Body 预览（只读）").text_size(11.5).muted();
-        ui.textarea(&mut proxy.editor_body_preview)
+        let body_resp = ui
+            .textarea(&mut proxy.editor_body_preview)
             .unframed()
             .mono()
             .no_wrap()
             .read_only()
             .w_fill()
             .h(140)
-            .aria_label("只读原始 Body 预览");
+            .aria_label("只读原始 Body 预览")
+            .response();
+        ui.context_menu(&body_resp).children(|ui| {
+            if ui
+                .menu_item("发送到 Repeater")
+                .icon(IconName::Send)
+                .clicked()
+            {
+                *row_action = Some(QueueRowAction::SendToRepeater(req_id));
+            }
+            if let Some(inv) =
+                show_plugin_menu_items(ui, plugin_target, plugin_actions, false, true)
+            {
+                *row_action = Some(QueueRowAction::RunPluginAction {
+                    req_id,
+                    target: plugin_target,
+                    selection: None,
+                    inv,
+                });
+            }
+        });
     });
 }
 

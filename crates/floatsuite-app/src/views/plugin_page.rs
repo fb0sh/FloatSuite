@@ -105,6 +105,7 @@ enum PluginPageAction {
     FilterHistoryByContext(PluginUiItemContext),
     CopyContextCurl(PluginUiItemContext),
     InvokeOtherPluginAction {
+        target: ActionTarget,
         plugin_id: String,
         plugin_name: String,
         action_id: String,
@@ -474,11 +475,20 @@ pub fn show_plugin_bundle_tab(
                             .logs_for_plugin(&info.manifest.id);
                         show_default_plugin_overview(info, &logs, ui, &mut page_action);
                     } else if let Some(pid) = plugin_id.as_deref() {
-                        let other_plugin_actions: Vec<ResolvedPluginMenuAction> = app
-                            .plugin_actions_for_target(ActionTarget::History)
-                            .into_iter()
-                            .filter(|a| a.plugin_id != pid)
-                            .collect();
+                        let mut other_plugin_actions: Vec<ResolvedPluginMenuAction> = Vec::new();
+                        for tgt in [
+                            ActionTarget::History,
+                            ActionTarget::HistoryRequest,
+                            ActionTarget::HistoryResponse,
+                        ] {
+                            for act in app.plugin_actions_for_target(tgt) {
+                                if !other_plugin_actions.iter().any(|e| {
+                                    e.plugin_id == act.plugin_id && e.action_id == act.action_id
+                                }) {
+                                    other_plugin_actions.push(act);
+                                }
+                            }
+                        }
                         let page_error = app
                             .plugin_pages
                             .get(pid)
@@ -647,6 +657,7 @@ pub fn show_plugin_bundle_tab(
                 }
             }
             PluginPageAction::InvokeOtherPluginAction {
+                target,
                 plugin_id,
                 plugin_name,
                 action_id,
@@ -654,6 +665,7 @@ pub fn show_plugin_bundle_tab(
                 context,
             } => {
                 app.trigger_plugin_page_cross_action(
+                    target,
                     plugin_id,
                     plugin_name,
                     action_id,
@@ -1080,6 +1092,7 @@ fn render_plugin_page_context_menu(
                     true,
                 ) {
                     *out_action = Some(PluginPageAction::InvokeOtherPluginAction {
+                        target: ActionTarget::History,
                         plugin_id: inv.plugin_id,
                         plugin_name: inv.plugin_name,
                         action_id: inv.action_id,
@@ -1123,6 +1136,24 @@ fn render_plugin_page_context_menu(
                     && ui.menu_item("复制内容").icon(IconName::Copy).clicked()
                 {
                     *out_action = Some(PluginPageAction::CopyText(val));
+                }
+                if ctx.response.is_some()
+                    && let Some(inv) = show_plugin_menu_items(
+                        ui,
+                        ActionTarget::History,
+                        other_plugin_actions,
+                        false,
+                        true,
+                    )
+                {
+                    *out_action = Some(PluginPageAction::InvokeOtherPluginAction {
+                        target: ActionTarget::HistoryResponse,
+                        plugin_id: inv.plugin_id,
+                        plugin_name: inv.plugin_name,
+                        action_id: inv.action_id,
+                        action_title: inv.action_title,
+                        context: ctx.clone(),
+                    });
                 }
             }
         }
@@ -2952,15 +2983,160 @@ fn render_http_view_node(
     });
 
     page_state.http_modes.insert(view_key, mode);
+    let synthesized_ctx = synthesize_http_view_context(
+        context,
+        raw_text.as_ref(),
+        method,
+        path,
+        status,
+        headers,
+        body,
+    );
     render_plugin_page_context_menu(
         plugin_id,
         &resp,
         context_menu,
-        context,
+        Some(&synthesized_ctx),
         other_plugin_actions,
         ui,
         out_action,
     );
+}
+
+/// Ensures every plugin `http_view` packet node has a rich [`PluginUiItemContext`] even when the
+/// plugin author only passed `raw` or `(method, path, headers, body)` / `(status, headers, body)`
+/// without an explicit `context` field, so right-click "发送到 Repeater" & plugin actions work
+/// uniformly on every rendered HTTP message.
+fn synthesize_http_view_context(
+    explicit: Option<&PluginUiItemContext>,
+    raw_text: &str,
+    method: Option<&str>,
+    path: Option<&str>,
+    status: Option<u16>,
+    headers: &HashMap<String, serde_json::Value>,
+    body: Option<&str>,
+) -> PluginUiItemContext {
+    let mut ctx = explicit.cloned().unwrap_or_default();
+    let trimmed = raw_text.trim_start();
+    let is_response = status.is_some() || trimmed.starts_with("HTTP/");
+
+    if is_response {
+        if ctx.response.is_none() {
+            let (head, raw_body) = raw_text
+                .split_once("\r\n\r\n")
+                .or_else(|| raw_text.split_once("\n\n"))
+                .unwrap_or((raw_text, ""));
+            let first_line = head.lines().next().unwrap_or("").trim();
+            let mut parts = first_line.splitn(3, ' ');
+            let _ver = parts.next();
+            let parsed_status = status.or_else(|| parts.next().and_then(|s| s.parse::<u16>().ok()));
+            let parsed_reason = parts
+                .next()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let resp_headers = if !headers.is_empty() {
+                headers.clone()
+            } else {
+                let mut map = HashMap::new();
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        map.insert(
+                            k.trim().to_owned(),
+                            serde_json::Value::String(v.trim().to_owned()),
+                        );
+                    }
+                }
+                map
+            };
+            ctx.response = Some(floatsuite_plugin::PluginUiResponseRef {
+                status: parsed_status,
+                reason: parsed_reason,
+                headers: resp_headers,
+                body: body
+                    .map(str::to_owned)
+                    .or_else(|| (!raw_body.is_empty()).then(|| raw_body.to_owned())),
+            });
+        }
+    } else if ctx.request.is_none() {
+        let fallback_target = ctx
+            .host
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|h| floatsuite_core::http_wire::TargetEndpoint {
+                scheme: if ctx
+                    .url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("http://"))
+                {
+                    "http".to_owned()
+                } else {
+                    "https".to_owned()
+                },
+                host: h.to_owned(),
+                port: if ctx
+                    .url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("http://"))
+                {
+                    80
+                } else {
+                    443
+                },
+            });
+        if let Some(doc) =
+            crate::state::parse_raw_http_request_to_doc(raw_text, fallback_target)
+        {
+            let first = doc.head_text.lines().next().unwrap_or("").trim();
+            let mut parts = first.split_whitespace();
+            let parsed_method = parts.next().unwrap_or("GET").to_owned();
+            let parsed_target = parts.next().unwrap_or("/");
+            let (p, q) = match parsed_target.split_once('?') {
+                Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+                None => (parsed_target.to_owned(), None),
+            };
+            let mut hdr_map = HashMap::new();
+            for line in doc.head_text.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    hdr_map.insert(
+                        k.trim().to_owned(),
+                        serde_json::Value::String(v.trim().to_owned()),
+                    );
+                }
+            }
+            let body_str = match doc.body {
+                floatsuite_core::http_wire::RequestBody::Utf8(s) if !s.is_empty() => Some(s),
+                _ => None,
+            };
+            ctx.request = Some(floatsuite_plugin::PluginUiRequestRef {
+                scheme: Some(doc.target.scheme),
+                host: Some(doc.target.host),
+                port: Some(doc.target.port),
+                method: Some(parsed_method),
+                path: Some(p),
+                query: q,
+                headers: hdr_map,
+                body: body_str,
+                name: None,
+            });
+        } else if method.is_some() || path.is_some() {
+            ctx.request = Some(floatsuite_plugin::PluginUiRequestRef {
+                scheme: Some("https".to_owned()),
+                host: ctx.host.clone(),
+                port: None,
+                method: method.map(str::to_owned),
+                path: path.map(str::to_owned),
+                query: None,
+                headers: headers.clone(),
+                body: body.map(str::to_owned),
+                name: None,
+            });
+        }
+    }
+
+    if ctx.text.is_none() && !raw_text.is_empty() {
+        ctx.text = Some(raw_text.to_owned());
+    }
+    ctx
 }
 
 fn render_plugin_markdown(

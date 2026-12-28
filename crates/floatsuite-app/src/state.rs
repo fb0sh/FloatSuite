@@ -51,7 +51,9 @@ use floatsuite_plugin::{
     bundle_dir_for_entry, combine_path_and_query, format_request_url, is_plugin_bundle_dir,
     resolve_plugin_bundle_entry, resolve_updated_target,
 };
-use floatsuite_proxy::{InterceptDecision, InterceptedRequest, ProxyConfig, ProxyEvent};
+use floatsuite_proxy::{
+    InterceptDecision, InterceptDirection, InterceptedRequest, ProxyConfig, ProxyEvent,
+};
 use floatsuite_terminal::{TerminalSession, TerminalSnapshot};
 
 use crate::actions::{Cmd, KeymapPreset, build_keymap_for};
@@ -8997,7 +8999,8 @@ impl FloatSuiteApp {
         );
     }
 
-    /// Triggers a plugin right-click action on a Proxy intercept queue row or its Request editor.
+    /// Triggers a plugin right-click action on a Proxy intercept queue row or its Request/Response
+    /// editor panes (supporting both intercepted Requests and intercepted Responses).
     #[allow(clippy::too_many_arguments)]
     pub fn trigger_proxy_plugin_action(
         &mut self,
@@ -9012,8 +9015,10 @@ impl FloatSuiteApp {
         let Some(queued) = self.proxy.queue.iter().find(|r| r.id == req_id) else {
             return;
         };
-        // If this request is currently loaded in the Proxy editor, pass the live edited buffer.
-        let (head_text, body_bytes): (String, std::sync::Arc<[u8]>) =
+        let is_response = queued.direction == InterceptDirection::Response;
+
+        // Resolve the live edited buffer (if this item is currently active in the Proxy editor).
+        let (live_head, live_body): (String, std::sync::Arc<[u8]>) =
             if self.proxy.editor_req_id == Some(req_id) && self.proxy.editor_dirty {
                 if self.proxy.is_inline_editable() {
                     let normalized = self.proxy.editor_unified.replace("\r\n", "\n");
@@ -9037,16 +9042,51 @@ impl FloatSuiteApp {
                 (queued.head_text.clone(), b)
             };
 
-        let (method, target_str) = parse_request_start_line(&head_text);
-        let (path, query) = match target_str.split_once('?') {
-            Some((p, q)) => (p.to_owned(), q.to_owned()),
-            None => (target_str, String::new()),
-        };
-        let headers = parse_raw_header_pairs(head_text.as_bytes());
-
-        let ctx = ActionContext {
-            target,
-            request: Some(ActionRequestData {
+        let (request, response) = if is_response {
+            let assoc_req = queued.associated_request.as_deref().map(|raw| {
+                let (req_head, req_body) = split_head_and_body_str(raw);
+                let (method, target_str) = parse_request_start_line(&req_head);
+                let (path, query) = match target_str.split_once('?') {
+                    Some((p, q)) => (p.to_owned(), q.to_owned()),
+                    None => (target_str, String::new()),
+                };
+                let headers = parse_raw_header_pairs(req_head.as_bytes());
+                ActionRequestData {
+                    scheme: queued.target.scheme.clone(),
+                    host: queued.target.host.clone(),
+                    port: queued.target.port,
+                    method,
+                    path,
+                    query,
+                    headers,
+                    body: std::sync::Arc::from(req_body.into_bytes()),
+                }
+            });
+            let resp_headers = parse_raw_header_pairs(live_head.as_bytes());
+            let content_encoding = resp_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                .map(|(_, v)| v.clone());
+            let status = parse_status_code_from_head(live_head.as_bytes())
+                .or(queued.status_code)
+                .unwrap_or(200);
+            let reason = parse_status_reason(live_head.as_bytes());
+            let resp_data = ActionResponseData {
+                status,
+                reason,
+                headers: resp_headers,
+                body: live_body,
+                content_encoding,
+            };
+            (assoc_req, Some(resp_data))
+        } else {
+            let (method, target_str) = parse_request_start_line(&live_head);
+            let (path, query) = match target_str.split_once('?') {
+                Some((p, q)) => (p.to_owned(), q.to_owned()),
+                None => (target_str, String::new()),
+            };
+            let headers = parse_raw_header_pairs(live_head.as_bytes());
+            let req_data = ActionRequestData {
                 scheme: queued.target.scheme.clone(),
                 host: queued.target.host.clone(),
                 port: queued.target.port,
@@ -9054,9 +9094,15 @@ impl FloatSuiteApp {
                 path,
                 query,
                 headers,
-                body: body_bytes,
-            }),
-            response: None,
+                body: live_body,
+            };
+            (Some(req_data), None)
+        };
+
+        let ctx = ActionContext {
+            target,
+            request,
+            response,
             file: None,
             folder: None,
             selection,
@@ -9070,6 +9116,308 @@ impl FloatSuiteApp {
             Some(req_id),
             ctx,
         );
+    }
+
+    /// Triggers a plugin right-click action on a Site node's active Request/Response sample.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trigger_site_sample_plugin_action(
+        &mut self,
+        tab_id: u64,
+        target: ActionTarget,
+        selection: Option<String>,
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+    ) {
+        let Some(st) = self.site_tabs.get(&tab_id) else {
+            return;
+        };
+        let Some(snap) = st.snapshot.as_ref() else {
+            return;
+        };
+        let Some(sample) = snap
+            .own_methods
+            .iter()
+            .find(|m| m.method == st.selected_method)
+            .or_else(|| snap.own_methods.first())
+        else {
+            return;
+        };
+
+        let fallback_target = snap.meta.as_ref().map(|m| TargetEndpoint {
+            scheme: if m.scheme.is_empty() {
+                if m.port == 443 {
+                    "https".to_owned()
+                } else {
+                    "http".to_owned()
+                }
+            } else {
+                m.scheme.clone()
+            },
+            host: m.host.clone(),
+            port: if m.port > 0 { m.port } else { 443 },
+        });
+        let request = parse_raw_http_request_to_doc(&sample.request_text, fallback_target)
+            .map(|doc| http_doc_to_action_request(&doc));
+        let response = (!sample.response_raw.is_empty())
+            .then(|| parse_raw_http_response_to_action_data(&sample.response_raw))
+            .flatten();
+
+        let ctx = ActionContext {
+            target,
+            request,
+            response,
+            file: None,
+            folder: None,
+            selection,
+        };
+        self.backend.run_plugin_action(
+            plugin_id,
+            plugin_name,
+            action_id,
+            action_title,
+            None,
+            None,
+            ctx,
+        );
+    }
+
+    /// Triggers a plugin right-click action on a Site descendant endpoint row (async via History
+    /// when `flow_id` is available, or synthesized directly from endpoint metadata).
+    #[allow(clippy::too_many_arguments)]
+    pub fn trigger_site_endpoint_plugin_action(
+        &mut self,
+        ep: floatsuite_core::site::SiteEndpointSummary,
+        target: ActionTarget,
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+    ) {
+        if let Some(fid) = ep.flow_id {
+            self.trigger_history_plugin_action(
+                fid,
+                target,
+                None,
+                plugin_id,
+                plugin_name,
+                action_id,
+                action_title,
+            );
+            return;
+        }
+        let scheme = if ep.scheme.is_empty() {
+            if ep.port == 443 {
+                "https".to_owned()
+            } else {
+                "http".to_owned()
+            }
+        } else {
+            ep.scheme
+        };
+        let port = if ep.port > 0 {
+            ep.port
+        } else if scheme == "http" {
+            80
+        } else {
+            443
+        };
+        let method = if ep.primary_method.is_empty() {
+            "GET".to_owned()
+        } else {
+            ep.primary_method
+        };
+        let (path, query) = match ep.url_path.split_once('?') {
+            Some((p, q)) => (p.to_owned(), q.to_owned()),
+            None => (
+                if ep.url_path.is_empty() {
+                    "/".to_owned()
+                } else {
+                    ep.url_path
+                },
+                String::new(),
+            ),
+        };
+        let host_hdr = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+            ep.host.clone()
+        } else {
+            format!("{}:{port}", ep.host)
+        };
+        let ctx = ActionContext {
+            target,
+            request: Some(ActionRequestData {
+                scheme,
+                host: ep.host,
+                port,
+                method,
+                path,
+                query,
+                headers: vec![("Host".to_owned(), host_hdr)],
+                body: std::sync::Arc::from(Vec::<u8>::new()),
+            }),
+            response: None,
+            file: None,
+            folder: None,
+            selection: None,
+        };
+        self.backend.run_plugin_action(
+            plugin_id,
+            plugin_name,
+            action_id,
+            action_title,
+            None,
+            None,
+            ctx,
+        );
+    }
+
+    /// Sends the active Site endpoint sample (`{METHOD}.http`) to a brand-new Repeater tab
+    /// without mutating the archived `.floatsuite/site/` sample file.
+    pub fn send_site_sample_to_repeater(&mut self, tab_id: u64) {
+        let Some((request_text, fallback_target)) = self.site_tabs.get(&tab_id).and_then(|st| {
+            let snap = st.snapshot.as_ref()?;
+            let sample = snap
+                .own_methods
+                .iter()
+                .find(|m| m.method == st.selected_method)
+                .or_else(|| snap.own_methods.first())?;
+            let target = snap.meta.as_ref().map(|m| TargetEndpoint {
+                scheme: if m.scheme.is_empty() {
+                    if m.port == 443 {
+                        "https".to_owned()
+                    } else {
+                        "http".to_owned()
+                    }
+                } else {
+                    m.scheme.clone()
+                },
+                host: m.host.clone(),
+                port: if m.port > 0 { m.port } else { 443 },
+            });
+            Some((sample.request_text.clone(), target))
+        }) else {
+            return;
+        };
+        self.send_raw_http_text_to_repeater(&request_text, fallback_target);
+    }
+
+    /// Sends a Site descendant endpoint row to a new Repeater tab (using its recorded History
+    /// flow when available, or synthesizing a clean request from its metadata).
+    pub fn send_site_endpoint_to_repeater(
+        &mut self,
+        ep: floatsuite_core::site::SiteEndpointSummary,
+    ) {
+        if let Some(fid) = ep.flow_id {
+            self.send_history_to_repeater(fid);
+            return;
+        }
+        let scheme = if ep.scheme.is_empty() {
+            if ep.port == 443 {
+                "https".to_owned()
+            } else {
+                "http".to_owned()
+            }
+        } else {
+            ep.scheme
+        };
+        let port = if ep.port > 0 {
+            ep.port
+        } else if scheme == "http" {
+            80
+        } else {
+            443
+        };
+        let method = if ep.primary_method.is_empty() {
+            "GET".to_owned()
+        } else {
+            ep.primary_method
+        };
+        let path = if ep.url_path.is_empty() {
+            "/".to_owned()
+        } else {
+            ep.url_path
+        };
+        let host_hdr = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+            ep.host.clone()
+        } else {
+            format!("{}:{port}", ep.host)
+        };
+        let doc = HttpFileDoc {
+            target: TargetEndpoint {
+                scheme,
+                host: ep.host,
+                port,
+            },
+            auto_content_length: true,
+            head_text: format!("{method} {path} HTTP/1.1\nHost: {host_hdr}"),
+            body: RequestBody::Utf8(String::new()),
+        };
+        self.create_and_open_repeater_doc(doc);
+    }
+
+    /// Duplicates an open Repeater tab's live request into a brand-new Repeater `.http` tab.
+    pub fn duplicate_repeater_tab(&mut self, rep_id: u64) {
+        let Some(doc) = self.repeaters.get(&rep_id).map(|rep| rep.to_doc()) else {
+            return;
+        };
+        self.create_and_open_repeater_doc(doc);
+    }
+
+    /// Parses raw HTTP request or `.http` file text and opens it in a new Repeater tab.
+    pub fn send_raw_http_text_to_repeater(
+        &mut self,
+        raw_text: &str,
+        fallback_target: Option<TargetEndpoint>,
+    ) {
+        if let Some(doc) = parse_raw_http_request_to_doc(raw_text, fallback_target) {
+            self.create_and_open_repeater_doc(doc);
+        } else {
+            self.status_message = Some("当前内容不是有效的 HTTP 请求报文".to_owned());
+        }
+    }
+
+    /// Sends a `.http` (or `.resp` with a sibling `.http`) file on disk to a new Repeater tab.
+    pub fn send_http_path_to_repeater(&mut self, path: PathBuf) {
+        let target_path = if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("resp"))
+        {
+            path.with_extension("http")
+        } else {
+            path
+        };
+        match fs::read_to_string(&target_path) {
+            Ok(content) => self.send_raw_http_text_to_repeater(&content, None),
+            Err(err) => {
+                self.status_message = Some(format!("读取 HTTP 报文文件失败: {err}"));
+            }
+        }
+    }
+
+    /// Sends an open code editor tab (e.g. `.http` opened as source, `.resp` with a sibling
+    /// `.http`, or any buffer containing a raw HTTP request) to a new Repeater tab.
+    pub fn send_file_tab_to_repeater(&mut self, file_id: u64) {
+        let Some((path, content)) = self
+            .files
+            .get(&file_id)
+            .map(|f| (f.path.clone(), f.content.clone()))
+        else {
+            return;
+        };
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("resp"))
+        {
+            let sibling_http = path.with_extension("http");
+            if let Ok(req_text) = fs::read_to_string(&sibling_http) {
+                self.send_raw_http_text_to_repeater(&req_text, None);
+                return;
+            }
+        }
+        self.send_raw_http_text_to_repeater(&content, None);
     }
 
     /// Triggers a plugin right-click action on a workspace file asynchronously (never reads on UI thread).
@@ -9140,7 +9488,8 @@ impl FloatSuiteApp {
     }
 
     /// Triggers a plugin right-click action from the Winc code editor canvas, passing the live
-    /// in-memory buffer and optional selected text (`ctx.selection`).
+    /// in-memory buffer, optional selected text (`ctx.selection`), and parsed HTTP request/response
+    /// payload whenever the buffer holds an HTTP message (`.http` / `.resp` / raw HTTP text).
     pub fn trigger_editor_plugin_action(
         &mut self,
         file_id: u64,
@@ -9162,10 +9511,35 @@ impl FloatSuiteApp {
             .unwrap_or_else(|| file_label(&path));
         let name = file_label(&path);
         let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(file.content.as_bytes());
+        let is_resp_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("resp"));
+        let is_http_req = crate::views::file_editor::looks_like_http_request_text(&file.content);
+        let is_http_resp =
+            is_resp_ext || crate::views::file_editor::looks_like_http_response_text(&file.content);
+        let request = if is_http_req {
+            parse_raw_http_request_to_doc(&file.content, None)
+                .map(|doc| http_doc_to_action_request(&doc))
+        } else {
+            None
+        };
+        let response = if is_http_resp {
+            parse_raw_http_response_to_action_data(file.content.as_bytes())
+        } else {
+            None
+        };
+        let target = if request.is_some() {
+            ActionTarget::HistoryRequest
+        } else if response.is_some() {
+            ActionTarget::HistoryResponse
+        } else {
+            ActionTarget::Editor
+        };
         let ctx = ActionContext {
-            target: ActionTarget::Editor,
-            request: None,
-            response: None,
+            target,
+            request,
+            response,
             file: Some(ActionFileData {
                 path,
                 relative_path,
@@ -10202,9 +10576,11 @@ impl FloatSuiteApp {
         self.status_message = Some("已在 History 中筛选".to_owned());
     }
 
-    /// Executes another installed plugin's `onAction` using request/response data from a plugin page row.
+    /// Executes another installed plugin's `onAction` using request/response data from a plugin page row or HTTP view.
+    #[allow(clippy::too_many_arguments)]
     pub fn trigger_plugin_page_cross_action(
         &mut self,
+        target: ActionTarget,
         plugin_id: String,
         plugin_name: String,
         action_id: String,
@@ -10231,7 +10607,7 @@ impl FloatSuiteApp {
             }
         });
         let action_ctx = ActionContext {
-            target: ActionTarget::History,
+            target,
             request,
             response,
             file: None,
@@ -11114,11 +11490,6 @@ impl FloatSuiteApp {
         Some((target, req.head_text.clone(), req.body.clone()))
     }
 
-    fn current_intercept_head_and_body(&self) -> Option<(TargetEndpoint, String, RequestBody)> {
-        let id = self.proxy.selected_request()?.id;
-        self.intercept_head_and_body_for(id)
-    }
-
     /// Persists `self.proxy.rules` to `~/.floatsuite/config/proxy.toml` and pushes them live to
     /// the running proxy without restarting the listener.
     pub fn sync_and_persist_proxy_rules(&mut self) {
@@ -11456,9 +11827,42 @@ impl FloatSuiteApp {
         self.status_message = Some("已丢弃全部拦截请求".to_owned());
     }
 
-    /// Sends a specific queued intercepted request to a new Repeater `.http` file.
+    /// Extracts the request `(target, head_text, body)` suitable for Repeater or cURL export for
+    /// any queued intercept item — including intercepted Responses (via `associated_request`).
+    fn intercept_request_for_repeater(&self, id: u64) -> Option<(TargetEndpoint, String, RequestBody)> {
+        let req = self.proxy.queue.iter().find(|r| r.id == id)?;
+        if req.direction == InterceptDirection::Response {
+            let target = req.target.clone();
+            if let Some(assoc) = req.associated_request.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                let (head, body_text) = split_head_and_body_str(assoc);
+                return Some((target, head, RequestBody::Utf8(body_text)));
+            }
+            let host_hdr = if (target.scheme.eq_ignore_ascii_case("https") && target.port == 443)
+                || (target.scheme.eq_ignore_ascii_case("http") && target.port == 80)
+            {
+                target.host.clone()
+            } else {
+                format!("{}:{}", target.host, target.port)
+            };
+            let req_line = req
+                .request_summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!("{s} HTTP/1.1"))
+                .unwrap_or_else(|| "GET / HTTP/1.1".to_owned());
+            return Some((
+                target,
+                format!("{req_line}\nHost: {host_hdr}"),
+                RequestBody::Utf8(String::new()),
+            ));
+        }
+        self.intercept_head_and_body_for(id)
+    }
+
+    /// Sends a specific queued intercepted request or response's associated request to a new Repeater `.http` file.
     pub fn send_intercept_id_to_repeater(&mut self, id: u64) {
-        let Some((target, head_text, body)) = self.intercept_head_and_body_for(id) else {
+        let Some((target, head_text, body)) = self.intercept_request_for_repeater(id) else {
             return;
         };
         let doc = HttpFileDoc {
@@ -11470,24 +11874,18 @@ impl FloatSuiteApp {
         self.create_and_open_repeater_doc(doc);
     }
 
-    /// Sends the currently selected intercepted request (reflecting unsaved header/body edits)
-    /// to a new Repeater `.http` file.
+    /// Sends the currently selected intercepted request (or associated request for an intercepted
+    /// response) to a new Repeater `.http` file.
     pub fn send_intercept_to_repeater(&mut self) {
-        let Some((target, head_text, body)) = self.current_intercept_head_and_body() else {
+        let Some(id) = self.proxy.selected_request().map(|r| r.id) else {
             return;
         };
-        let doc = HttpFileDoc {
-            target,
-            auto_content_length: self.proxy.auto_content_length,
-            head_text,
-            body,
-        };
-        self.create_and_open_repeater_doc(doc);
+        self.send_intercept_id_to_repeater(id);
     }
 
-    /// Builds a `curl` command for a queued intercepted request by ID.
+    /// Builds a `curl` command for a queued intercepted request (or response's associated request) by ID.
     pub fn build_intercept_curl(&self, id: u64) -> Option<String> {
-        let (target, head_text, body) = self.intercept_head_and_body_for(id)?;
+        let (target, head_text, body) = self.intercept_request_for_repeater(id)?;
         let mut lines = head_text.lines();
         let req_line = lines.next().unwrap_or("GET / HTTP/1.1");
         let mut parts = req_line.split_whitespace();
@@ -15587,6 +15985,164 @@ fn parse_status_reason(raw_head: &[u8]) -> String {
     let _ver = parts.next();
     let _code = parts.next();
     parts.next().unwrap_or("OK").trim().to_owned()
+}
+
+fn parse_status_code_from_head(raw_head: &[u8]) -> Option<u16> {
+    let text = String::from_utf8_lossy(raw_head);
+    let first = text.lines().next()?.trim();
+    let mut parts = first.split_whitespace();
+    let ver = parts.next()?;
+    if !ver.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
+fn parse_host_port_value(raw: &str, default_port: u16) -> (String, u16) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((ipv6, after)) = rest.split_once(']')
+    {
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        return (ipv6.to_owned(), port);
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return (host.trim().to_owned(), port);
+    }
+    (trimmed.to_owned(), default_port)
+}
+
+/// Parses either a `.http` document (with `### target: ...` metadata) or raw HTTP/1.x request text
+/// into an [`HttpFileDoc`] suitable for opening in Repeater or handing to a plugin action.
+pub(crate) fn parse_raw_http_request_to_doc(
+    raw_text: &str,
+    fallback_target: Option<TargetEndpoint>,
+) -> Option<HttpFileDoc> {
+    if raw_text.trim().is_empty() {
+        return None;
+    }
+    if let Ok(doc) = parse_http_file(raw_text) {
+        return Some(doc);
+    }
+
+    let (head_text, body_text) = split_head_and_body_str(raw_text);
+    let first_line = head_text.lines().find(|l| !l.trim().is_empty())?.trim();
+    if first_line.starts_with("HTTP/") {
+        return None;
+    }
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next()?;
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let req_target = parts.next().unwrap_or("/");
+    let headers = parse_raw_header_pairs(head_text.as_bytes());
+
+    // Resolve target endpoint from absolute-form request URI, `Host:` header, or fallback target.
+    let target = if let Some((scheme, rest)) = req_target
+        .strip_prefix("https://")
+        .map(|r| ("https", r))
+        .or_else(|| req_target.strip_prefix("http://").map(|r| ("http", r)))
+    {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let (host, port) = parse_host_port_value(authority, default_port);
+        TargetEndpoint {
+            scheme: scheme.to_owned(),
+            host: if host.is_empty() {
+                fallback_target
+                    .as_ref()
+                    .map(|t| t.host.clone())
+                    .unwrap_or_else(|| "example.com".to_owned())
+            } else {
+                host
+            },
+            port,
+        }
+    } else if let Some((_, host_val)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host"))
+    {
+        let scheme = fallback_target
+            .as_ref()
+            .map(|t| t.scheme.clone())
+            .unwrap_or_else(|| {
+                if host_val.ends_with(":80") {
+                    "http".to_owned()
+                } else {
+                    "https".to_owned()
+                }
+            });
+        let default_port = fallback_target
+            .as_ref()
+            .map(|t| t.port)
+            .unwrap_or(if scheme == "http" { 80 } else { 443 });
+        let (host, port) = parse_host_port_value(host_val, default_port);
+        TargetEndpoint { scheme, host, port }
+    } else if let Some(fb) = fallback_target {
+        fb
+    } else {
+        TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "example.com".to_owned(),
+            port: 443,
+        }
+    };
+
+    Some(HttpFileDoc {
+        target,
+        auto_content_length: true,
+        head_text,
+        body: RequestBody::Utf8(body_text),
+    })
+}
+
+pub(crate) fn http_doc_to_action_request(doc: &HttpFileDoc) -> ActionRequestData {
+    let (method, target_str) = parse_request_start_line(&doc.head_text);
+    let (path, query) = match target_str.split_once('?') {
+        Some((p, q)) => (p.to_owned(), q.to_owned()),
+        None => (target_str, String::new()),
+    };
+    let headers = parse_raw_header_pairs(doc.head_text.as_bytes());
+    let body: std::sync::Arc<[u8]> = match &doc.body {
+        RequestBody::Utf8(s) => std::sync::Arc::from(s.as_bytes()),
+        RequestBody::RawBytes(b) => std::sync::Arc::from(b.as_slice()),
+    };
+    ActionRequestData {
+        scheme: doc.target.scheme.clone(),
+        host: doc.target.host.clone(),
+        port: doc.target.port,
+        method,
+        path,
+        query,
+        headers,
+        body,
+    }
+}
+
+pub(crate) fn parse_raw_http_response_to_action_data(raw: &[u8]) -> Option<ActionResponseData> {
+    if raw.is_empty() {
+        return None;
+    }
+    let (head_bytes, body_bytes) = split_head_and_body(raw).unwrap_or((raw, &[]));
+    let status = parse_status_code_from_head(head_bytes)?;
+    let reason = parse_status_reason(head_bytes);
+    let headers = parse_raw_header_pairs(head_bytes);
+    let content_encoding = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.clone());
+    Some(ActionResponseData {
+        status,
+        reason,
+        headers,
+        body: std::sync::Arc::from(body_bytes),
+        content_encoding,
+    })
 }
 
 fn resolve_safe_workspace_file(workspace_root: &Path, relative_path: &str) -> Result<PathBuf, String> {

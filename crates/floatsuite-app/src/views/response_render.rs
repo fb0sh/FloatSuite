@@ -14,7 +14,9 @@
 use base64::Engine as _;
 use cpui::{Bitmap, Color, IconName, Tone, Ui};
 use floatsuite_core::http_wire::{RawHttpResponse, decompress_body_prefix};
+use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
+use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::webview_host::{
     PreviewWebViewSlot, hash_webview_content, prepare_webview_html,
 };
@@ -67,6 +69,14 @@ fn fast_str_sample_hash(s: &str) -> u64 {
     h
 }
 
+/// Optional right-click context menu configuration attached to [`show_rendered_response`].
+#[derive(Debug, Clone, Copy)]
+pub struct RenderContextMenu<'a> {
+    pub send_to_repeater_label: &'a str,
+    pub plugin_target: ActionTarget,
+    pub plugin_actions: &'a [ResolvedPluginMenuAction],
+}
+
 /// Configuration passed into [`show_rendered_response`].
 #[derive(Debug, Clone, Copy)]
 pub struct RenderViewConfig<'a> {
@@ -74,6 +84,7 @@ pub struct RenderViewConfig<'a> {
     pub allow_external: bool,
     pub native_webview_available: bool,
     pub content_key_salt: u64,
+    pub context_menu: Option<RenderContextMenu<'a>>,
 }
 
 /// User action emitted by [`show_rendered_response`].
@@ -82,6 +93,8 @@ pub enum RenderViewAction {
     OpenInBrowser,
     CopyText(String, &'static str),
     ToggleExternalResources(bool),
+    SendToRepeater,
+    RunPluginAction(PluginMenuInvocation),
 }
 
 /// Combined outcome of rendering a response in `Render` mode.
@@ -89,6 +102,7 @@ pub enum RenderViewAction {
 pub struct RenderViewOutcome {
     pub action: Option<RenderViewAction>,
     pub webview_slot: Option<PreviewWebViewSlot>,
+    pub menu_open: bool,
 }
 
 /// Cached, UI-ready representation of an HTTP response body for `Render` mode.
@@ -353,6 +367,7 @@ pub fn show_rendered_response(
     let is_dark = t.is_dark();
     let mut action: Option<RenderViewAction> = None;
     let mut webview_slot: Option<PreviewWebViewSlot> = None;
+    let mut menu_open = false;
     let is_html = matches!(rendered, RenderedResponse::Html(_));
     let use_native_webview = is_html && cfg.native_webview_available;
 
@@ -409,7 +424,12 @@ pub fn show_rendered_response(
         RenderedResponse::Empty => ("空响应体".to_owned(), String::new()),
     };
 
-    ui.column().fill().min_w(0).bg(t.background).children(|ui| {
+    let (_, container_resp) = ui
+        .column()
+        .fill()
+        .min_w(0)
+        .bg(t.background)
+        .children_with_response(|ui| {
         // Slim render info bar + external resource toggle (HTML WebView) + "浏览器打开" button
         ui.row()
             .w_fill()
@@ -677,9 +697,40 @@ pub fn show_rendered_response(
         }
     });
 
+    if let Some(cm) = cfg.context_menu {
+        ui.context_menu(&container_resp).children(|ui| {
+            menu_open = true;
+            if ui
+                .menu_item(cm.send_to_repeater_label)
+                .icon(IconName::Send)
+                .clicked()
+            {
+                action = Some(RenderViewAction::SendToRepeater);
+            }
+            if cfg.base_url.is_some()
+                && ui
+                    .menu_item("在系统浏览器中打开")
+                    .icon(IconName::Globe)
+                    .clicked()
+            {
+                action = Some(RenderViewAction::OpenInBrowser);
+            }
+            if let Some(inv) = show_plugin_menu_items(
+                ui,
+                cm.plugin_target,
+                cm.plugin_actions,
+                false,
+                true,
+            ) {
+                action = Some(RenderViewAction::RunPluginAction(inv));
+            }
+        });
+    }
+
     RenderViewOutcome {
         action,
         webview_slot,
+        menu_open,
     }
 }
 

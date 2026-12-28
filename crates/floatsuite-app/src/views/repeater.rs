@@ -9,7 +9,9 @@ use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{FloatSuiteApp, PayloadViewMode};
 use crate::views::file_editor::show_http_pane_canvas;
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
-use crate::views::response_render::{RenderViewAction, RenderViewConfig, show_rendered_response};
+use crate::views::response_render::{
+    RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
+};
 use crate::views::{
     responsive_split_bounds, show_quiet_empty, status_tone, with_chrome_icons,
     with_toolbar_controls,
@@ -31,6 +33,7 @@ enum RepeaterAction {
     Send,
     Cancel,
     Save,
+    SendToNewRepeater,
     OpenAsSource(PathBuf),
     StepPrev,
     StepNext,
@@ -352,6 +355,7 @@ pub fn show_repeater_view(
                             "Repeater 请求报文",
                             parse_failed,
                             "复制请求报文",
+                            (!parse_failed).then_some("发送到新 Repeater"),
                             ActionTarget::Repeater,
                             &repeater_plugin_actions,
                             clipboard,
@@ -359,6 +363,9 @@ pub fn show_repeater_view(
                         );
                         if out.edited {
                             edited = true;
+                        }
+                        if out.send_to_repeater_clicked {
+                            action = Some(RepeaterAction::SendToNewRepeater);
                         }
                         if let Some((inv, selection)) = out.plugin_action {
                             action = Some(RepeaterAction::RunPluginAction {
@@ -389,6 +396,7 @@ pub fn show_repeater_view(
                                 "Repeater 请求头",
                                 parse_failed,
                                 "复制请求头",
+                                (!parse_failed).then_some("发送到新 Repeater"),
                                 ActionTarget::Repeater,
                                 &repeater_plugin_actions,
                                 clipboard,
@@ -396,6 +404,9 @@ pub fn show_repeater_view(
                             );
                             if out.edited {
                                 edited = true;
+                            }
+                            if out.send_to_repeater_clicked {
+                                action = Some(RepeaterAction::SendToNewRepeater);
                             }
                             if let Some((inv, selection)) = out.plugin_action {
                                 action = Some(RepeaterAction::RunPluginAction {
@@ -406,14 +417,39 @@ pub fn show_repeater_view(
                             }
                             ui.separator();
                             ui.text("原始 Body 预览（只读）").text_size(11.5).muted();
-                            ui.textarea(&mut rep.body_preview_text)
+                            let body_resp = ui
+                                .textarea(&mut rep.body_preview_text)
                                 .unframed()
                                 .mono()
                                 .no_wrap()
                                 .read_only()
                                 .w_fill()
                                 .h(140)
-                                .aria_label("Repeater 只读原始 Body 预览");
+                                .aria_label("Repeater 只读原始 Body 预览")
+                                .response();
+                            ui.context_menu(&body_resp).children(|ui| {
+                                if !parse_failed
+                                    && ui
+                                        .menu_item("发送到新 Repeater")
+                                        .icon(IconName::Send)
+                                        .clicked()
+                                {
+                                    action = Some(RepeaterAction::SendToNewRepeater);
+                                }
+                                if let Some(inv) = show_plugin_menu_items(
+                                    ui,
+                                    ActionTarget::Repeater,
+                                    &repeater_plugin_actions,
+                                    false,
+                                    true,
+                                ) {
+                                    action = Some(RepeaterAction::RunPluginAction {
+                                        target: ActionTarget::Repeater,
+                                        selection: None,
+                                        inv,
+                                    });
+                                }
+                            });
                         });
                     }
                 });
@@ -486,10 +522,18 @@ pub fn show_repeater_view(
                                         content_key_salt: 0x5245_5045_u64
                                             ^ rep_id
                                             ^ ((hist_idx.unwrap_or(0) as u64) << 32),
+                                        context_menu: Some(RenderContextMenu {
+                                            send_to_repeater_label: "发送到新 Repeater",
+                                            plugin_target: ActionTarget::RepeaterResponse,
+                                            plugin_actions: &repeater_resp_plugin_actions,
+                                        }),
                                     },
                                     ui,
                                 );
                                 webview_slot = outcome.webview_slot;
+                                if outcome.menu_open {
+                                    dropdown_open = true;
+                                }
                                 if let Some(ev) = outcome.action {
                                     match ev {
                                         RenderViewAction::OpenInBrowser => {
@@ -501,6 +545,16 @@ pub fn show_repeater_view(
                                         RenderViewAction::ToggleExternalResources(allow) => {
                                             action =
                                                 Some(RepeaterAction::ToggleExternalResources(allow));
+                                        }
+                                        RenderViewAction::SendToRepeater => {
+                                            action = Some(RepeaterAction::SendToNewRepeater);
+                                        }
+                                        RenderViewAction::RunPluginAction(inv) => {
+                                            action = Some(RepeaterAction::RunPluginAction {
+                                                target: ActionTarget::RepeaterResponse,
+                                                selection: None,
+                                                inv,
+                                            });
                                         }
                                     }
                                 }
@@ -523,11 +577,15 @@ pub fn show_repeater_view(
                                 "Repeater 响应报文",
                                 true,
                                 "复制响应报文",
+                                (!parse_failed).then_some("发送到新 Repeater"),
                                 ActionTarget::RepeaterResponse,
                                 &repeater_resp_plugin_actions,
                                 clipboard,
                                 ui,
                             );
+                            if out.send_to_repeater_clicked {
+                                action = Some(RepeaterAction::SendToNewRepeater);
+                            }
                             if let Some((inv, selection)) = out.plugin_action {
                                 action = Some(RepeaterAction::RunPluginAction {
                                     target: ActionTarget::RepeaterResponse,
@@ -570,6 +628,7 @@ pub fn show_repeater_view(
             RepeaterAction::Send
             | RepeaterAction::Cancel
             | RepeaterAction::Save
+            | RepeaterAction::SendToNewRepeater
             | RepeaterAction::OpenAsSource(_)
             | RepeaterAction::OpenInBrowser
             | RepeaterAction::ToggleExternalResources(_)
@@ -596,6 +655,7 @@ pub fn show_repeater_view(
                 app.active_tab_id = Some(tab_id);
                 app.save_active_tab();
             }
+            RepeaterAction::SendToNewRepeater => app.duplicate_repeater_tab(rep_id),
             RepeaterAction::OpenAsSource(path) => {
                 app.open_file_tab(path);
             }

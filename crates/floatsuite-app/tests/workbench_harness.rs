@@ -9173,6 +9173,347 @@ fn ai_window_switch_autofocuses_composer_and_winc_sidebar_context_menu_works() {
     assert_eq!(h.app.global_search.include_glob, "src/**");
 }
 
+#[test]
+fn every_http_message_surface_supports_right_click_repeater_and_plugin_actions() {
+    use floatsuite_core::http_wire::{RequestBody, TargetEndpoint};
+    use floatsuite_core::storage::{HistoryStore, NewHistoryEntry};
+    use floatsuite_proxy::{InterceptDirection, InterceptedRequest};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws_root = dir.path().to_path_buf();
+    let plugins_dir = ws_root.join(".floatsuite/plugins");
+    std::fs::create_dir_all(&plugins_dir).expect("mkdir plugins");
+
+    // 1) Install an HTTP-message plugin (mirroring framework-fingerprint style targets)
+    //    AND a plugin page rendering a raw `http_view` WITHOUT an explicit `context` field.
+    let probe_dir = plugins_dir.join("packet-probe.plugin");
+    std::fs::create_dir_all(&probe_dir).expect("mkdir probe");
+    std::fs::write(
+        probe_dir.join("index.js"),
+        r#"
+export const manifest = {
+  id: "packet-probe",
+  name: "报文探测",
+  version: "1.0.0",
+  actions: [
+    {
+      id: "probe-pkt",
+      title: "报文插件处理",
+      targets: ["history.request", "history.response", "proxy.request", "proxy.response", "repeater"],
+    },
+  ],
+};
+export function onAction(actionId, ctx) {
+  const host = ctx.request ? ctx.request.host : "no-req";
+  const st = ctx.response ? String(ctx.response.status) : "no-resp";
+  return { notify: `probe:${ctx.target}:${host}:${st}` };
+}
+"#,
+    )
+    .expect("write probe plugin");
+
+    let page_dir = plugins_dir.join("raw-http-view.plugin");
+    std::fs::create_dir_all(&page_dir).expect("mkdir raw-http-view");
+    std::fs::write(
+        page_dir.join("index.js"),
+        r#"
+export const manifest = {
+  id: "raw-http-view",
+  name: "报文展示页",
+  version: "1.0.0",
+};
+export function render() {
+  return {
+    title: "报文展示页",
+    body: [
+      {
+        type: "httpView",
+        title: "无Context探测报文",
+        raw: "POST /shiro-check HTTP/1.1\r\nHost: 10.66.66.2:32772\r\nCookie: rememberMe=1\r\n\r\nhello=1",
+      },
+    ],
+  };
+}
+"#,
+    )
+    .expect("write raw-http-view plugin");
+
+    // Seed one History flow BEFORE opening so Site auto-backfill + History both have a real packet.
+    let history_db = ws_root.join(".floatsuite/history.flow");
+    std::fs::create_dir_all(history_db.parent().unwrap()).expect("mkdir .floatsuite");
+    let store = HistoryStore::open(&history_db).expect("open history db");
+    let req_raw = b"POST /api/login HTTP/1.1\r\nHost: target.example.test:8443\r\nContent-Type: application/json\r\n\r\n{\"u\":\"admin\"}";
+    let resp_raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
+    let flow_id = store
+        .insert(NewHistoryEntry {
+            timestamp_ms: 1_700_000_000_000,
+            scheme: "https".to_owned(),
+            host: "target.example.test".to_owned(),
+            port: 8443,
+            method: "POST".to_owned(),
+            path: "/api/login".to_owned(),
+            query: String::new(),
+            status_code: 200,
+            mime_type: "application/json".to_owned(),
+            duration_ms: 12,
+            tls: true,
+            edited: false,
+            truncated: false,
+            tags: Vec::new(),
+            note: String::new(),
+            request_raw: req_raw.to_vec(),
+            response_raw: resp_raw.to_vec(),
+            response_content_encoding: None,
+        })
+        .expect("insert history row")
+        .id;
+    drop(store);
+
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(ws_root.clone())),
+    );
+    pump_until(&mut h, Duration::from_secs(5), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "packet-probe")
+            && h.app
+                .plugins
+                .list
+                .iter()
+                .any(|p| p.manifest.id == "raw-http-view")
+    });
+
+    // -------------------------------------------------------------------------
+    // A) History Request & Response panes: right-click "发送到 Repeater" + plugin
+    // -------------------------------------------------------------------------
+    h.app.open_history_tab();
+    pump_until(&mut h, Duration::from_secs(3), |h| !h.app.history.rows.is_empty());
+    h.app.select_history_row(flow_id);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .history
+            .selected_detail
+            .as_ref()
+            .is_some_and(|d| d.summary.id == flow_id)
+    });
+    h.frame();
+
+    h.secondary_click(Role::MultilineTextInput, "Request 报文");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        "History Request canvas must offer '发送到 Repeater'"
+    );
+    assert!(
+        h.find(Role::MenuItem, "报文探测 · 报文插件处理").is_some(),
+        "History Request canvas must offer plugin action"
+    );
+    h.click(Role::MenuItem, "发送到 Repeater");
+    h.frame();
+    assert!(
+        matches!(
+            h.app
+                .active_tab_id
+                .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+                .map(|t| t.kind),
+            Some(TabKind::Repeater(_))
+        ),
+        "History Request right-click '发送到 Repeater' must open a Repeater tab"
+    );
+
+    // Also verify Repeater Request canvas right-click "发送到新 Repeater" forks a second Repeater tab!
+    let rep_count_before = h.app.repeaters.len();
+    h.secondary_click(Role::MultilineTextInput, "Repeater 请求报文");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "发送到新 Repeater").is_some(),
+        "Repeater Request canvas must offer '发送到新 Repeater'"
+    );
+    assert!(
+        h.find(Role::MenuItem, "报文探测 · 报文插件处理").is_some(),
+        "Repeater Request canvas must offer plugin action"
+    );
+    h.click(Role::MenuItem, "发送到新 Repeater");
+    h.frame();
+    assert_eq!(
+        h.app.repeaters.len(),
+        rep_count_before + 1,
+        "Repeater Request right-click '发送到新 Repeater' must duplicate into a new Repeater tab"
+    );
+
+    // Return to History and verify Response canvas right-click plugin action + Send to Repeater
+    h.app.open_history_tab();
+    h.frame();
+    h.secondary_click(Role::MultilineTextInput, "Response 报文");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        "History Response canvas must offer '发送到 Repeater'"
+    );
+    h.click(Role::MenuItem, "报文探测 · 报文插件处理");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("probe:history.response:target.example.test:200"))
+    });
+
+    // -------------------------------------------------------------------------
+    // B) Site Node Request & Response panes: right-click "发送到 Repeater" + plugin
+    // -------------------------------------------------------------------------
+    let endpoint_dir = ws_root.join(".floatsuite/site/target.example.test/8443/api/login");
+    pump_until(&mut h, Duration::from_secs(5), |_| endpoint_dir.is_dir());
+    h.app.open_site_node_tab(endpoint_dir.clone());
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .site_tabs
+            .values()
+            .any(|st| st.path == endpoint_dir && st.snapshot.is_some())
+    });
+    h.frame();
+
+    h.secondary_click(Role::MultilineTextInput, "Site Request 报文");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        "Site Request canvas must offer '发送到 Repeater'"
+    );
+    h.click(Role::MenuItem, "报文探测 · 报文插件处理");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("probe:history.request:target.example.test:200"))
+    });
+
+    let rep_count_before_site = h.app.repeaters.len();
+    h.secondary_click(Role::MultilineTextInput, "Site Response 报文");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        "Site Response canvas must offer '发送到 Repeater'"
+    );
+    assert!(
+        h.find(Role::MenuItem, "报文探测 · 报文插件处理").is_some(),
+        "Site Response canvas must offer plugin action"
+    );
+    h.click(Role::MenuItem, "发送到 Repeater");
+    h.frame();
+    assert_eq!(
+        h.app.repeaters.len(),
+        rep_count_before_site + 1,
+        "Site Response right-click '发送到 Repeater' must open a new Repeater tab"
+    );
+
+    // -------------------------------------------------------------------------
+    // C) Proxy Intercepted Response dual pane: both Request & Response canvases
+    //    support "发送到 Repeater" + plugin actions (with full req + resp context!)
+    // -------------------------------------------------------------------------
+    h.app.open_proxy_tab();
+    h.app.proxy.queue.push(InterceptedRequest {
+        id: 77,
+        direction: InterceptDirection::Response,
+        received_at_ms: 1_700_000_001_000,
+        target: TargetEndpoint {
+            scheme: "https".to_owned(),
+            host: "proxy.example.test".to_owned(),
+            port: 443,
+        },
+        head_text: "HTTP/1.1 200 OK\nContent-Type: application/json".to_owned(),
+        body: RequestBody::Utf8("{\"intercepted\":true}".to_owned()),
+        original_wire: b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"intercepted\":true}".to_vec(),
+        was_chunked: false,
+        request_summary: Some("POST /v2/submit".to_owned()),
+        associated_request: Some(
+            "POST /v2/submit HTTP/1.1\nHost: proxy.example.test\nX-Token: abc\n\n{\"a\":1}"
+                .to_owned(),
+        ),
+        status_code: Some(200),
+        body_decompressed: false,
+    });
+    h.app.select_intercept(77);
+    h.frame();
+
+    h.secondary_click(Role::MultilineTextInput, "拦截响应报文");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        "Proxy intercepted Response canvas must offer '发送到 Repeater'"
+    );
+    h.click(Role::MenuItem, "报文探测 · 报文插件处理");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("probe:proxy.response:proxy.example.test:200"))
+    });
+
+    let rep_count_before_proxy = h.app.repeaters.len();
+    h.secondary_click(Role::MultilineTextInput, "拦截关联请求报文");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        "Proxy associated Request canvas must offer '发送到 Repeater'"
+    );
+    h.click(Role::MenuItem, "发送到 Repeater");
+    h.frame();
+    assert_eq!(h.app.repeaters.len(), rep_count_before_proxy + 1);
+    if let Some(TabKind::Repeater(rid)) = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        let rep = h.app.repeaters.get(&rid).expect("repeater state");
+        assert_eq!(rep.host, "proxy.example.test");
+        assert!(rep.head_text.contains("POST /v2/submit HTTP/1.1"));
+    } else {
+        panic!("expected Repeater tab after Proxy associated request '发送到 Repeater'");
+    }
+
+    // -------------------------------------------------------------------------
+    // D) PluginPage `http_view` WITHOUT explicit `context`: auto-synthesizes
+    //    request context -> right-click offers "发送到 Repeater" & plugin menu!
+    // -------------------------------------------------------------------------
+    h.app.open_path(page_dir.clone());
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugin_pages
+            .get("raw-http-view")
+            .is_some_and(|st| st.error.is_none() && st.page.is_some())
+    });
+    h.frame();
+    h.secondary_click(Role::Label, "无Context探测报文");
+    h.frame();
+    assert!(
+        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        "PluginPage http_view without explicit context must still offer '发送到 Repeater'"
+    );
+    assert!(
+        h.find(Role::MenuItem, "插件").is_some(),
+        "PluginPage http_view without explicit context must still offer plugin submenu"
+    );
+    h.click(Role::MenuItem, "发送到 Repeater");
+    h.frame();
+    if let Some(TabKind::Repeater(rid)) = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        let rep = h.app.repeaters.get(&rid).expect("repeater state");
+        assert_eq!(rep.host, "10.66.66.2");
+        assert_eq!(rep.port, "32772");
+        assert!(rep.head_text.contains("POST /shiro-check HTTP/1.1"));
+    } else {
+        panic!("expected Repeater tab after PluginPage http_view '发送到 Repeater'");
+    }
+}
+
+
 
 
 

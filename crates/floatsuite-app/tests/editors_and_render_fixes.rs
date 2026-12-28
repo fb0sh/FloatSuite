@@ -533,6 +533,7 @@ fn ui_polish_smoke_markdown_card_render_dark_and_settings_dark() {
                         allow_external: false,
                         native_webview_available: false,
                         content_key_salt: 7,
+                        context_menu: None,
                     },
                     ui,
                 );
@@ -774,6 +775,7 @@ fn response_render_gates_external_resource_toggle_on_native_webview() {
                     allow_external: false,
                     native_webview_available: self.native_webview,
                     content_key_salt: 1,
+                    context_menu: None,
                 },
                 ui,
             );

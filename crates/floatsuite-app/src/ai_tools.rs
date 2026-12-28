@@ -1141,6 +1141,10 @@ pub fn extract_file_mentions(prompt: &str) -> Vec<String> {
     out
 }
 
+const MAX_MENTION_DIR_DEPTH: usize = 4;
+const MAX_MENTION_DIR_ENTRIES: usize = 120;
+const MAX_MENTION_INLINE_DIR_FILES: usize = 8;
+
 /// Safely reads one `@`-mentioned text file using the exact same read-only scope rules as
 /// `read_file` (workspace files, `~/.floatsuite/plugins/*`, `~/.floatsuite/docs/*`, and
 /// `~/.floatsuite/AGENTS.md`; never secrets/config or escaping symlinks).
@@ -1185,8 +1189,188 @@ pub fn read_referenced_file_for_prompt(
     }
 }
 
-/// Expands valid `@path` workspace/plugin/docs file mentions in `prompt` into a prepended
-/// `<referenced_files>` context block for the wire payload sent to the LLM.
+fn is_mention_skipped_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        ".git" | "node_modules" | "target" | ".venv" | "__pycache__"
+    )
+}
+
+fn is_mention_skipped_file_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low == "history.flow"
+        || low == "stream.proxy"
+        || low.ends_with(".db")
+        || low.ends_with(".sqlite")
+        || low.ends_with(".sqlite3")
+        || low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".gif")
+        || low.ends_with(".webp")
+        || low.ends_with(".ico")
+        || low.ends_with(".pdf")
+        || low.ends_with(".zip")
+        || low.ends_with(".wasm")
+}
+
+/// Safely summarizes one `@`-mentioned directory (workspace, `~/.floatsuite/plugins/*`, or
+/// `~/.floatsuite/docs/*`) into a bounded tree listing plus inline contents for small folders.
+pub fn read_referenced_folder_for_prompt(
+    workspace_root: &Path,
+    global_root: Option<&Path>,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Option<(String, String)> {
+    let resolved = global_root
+        .and_then(|gr| {
+            resolve_global_plugins_path(gr, raw_path, true, false)
+                .or_else(|| resolve_global_docs_read_path(gr, raw_path, true))
+        })
+        .unwrap_or_else(|| {
+            resolve_workspace_path(workspace_root, global_root, raw_path, false, false)
+                .map(|r| (r.full_path, r.clean_rel))
+        })
+        .ok()?;
+    let (target, clean_rel) = resolved;
+    if !target.is_dir() {
+        return None;
+    }
+
+    let mut display = clean_rel.to_string_lossy().replace('\\', "/");
+    if !display.ends_with('/') {
+        display.push('/');
+    }
+
+    let mut tree_lines: Vec<String> = Vec::new();
+    let mut text_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut truncated_tree = false;
+
+    fn walk_dir_tree(
+        dir: &Path,
+        prefix: &str,
+        depth: usize,
+        tree_lines: &mut Vec<String>,
+        text_files: &mut Vec<(String, PathBuf)>,
+        truncated: &mut bool,
+    ) {
+        if depth > MAX_MENTION_DIR_DEPTH || tree_lines.len() >= MAX_MENTION_DIR_ENTRIES {
+            *truncated = true;
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<(String, PathBuf, bool, u64)> = Vec::new();
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = ft.is_dir();
+            if is_dir && is_mention_skipped_dir_name(&name) {
+                continue;
+            }
+            if !is_dir && is_mention_skipped_file_name(&name) {
+                continue;
+            }
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            entries.push((name, entry.path(), is_dir, size));
+        }
+        entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+        for (name, path, is_dir, size) in entries {
+            if tree_lines.len() >= MAX_MENTION_DIR_ENTRIES {
+                *truncated = true;
+                break;
+            }
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if is_dir {
+                tree_lines.push(format!("- {rel}/"));
+                if depth < MAX_MENTION_DIR_DEPTH {
+                    walk_dir_tree(&path, &rel, depth + 1, tree_lines, text_files, truncated);
+                }
+            } else {
+                tree_lines.push(format!("- {rel} ({size} B)"));
+                if size <= MAX_MENTION_BYTES_PER_FILE as u64 {
+                    text_files.push((rel, path));
+                }
+            }
+        }
+    }
+
+    walk_dir_tree(
+        &target,
+        "",
+        0,
+        &mut tree_lines,
+        &mut text_files,
+        &mut truncated_tree,
+    );
+
+    let mut out = String::new();
+    if tree_lines.is_empty() {
+        out.push_str("(empty directory)");
+    } else {
+        out.push_str(&tree_lines.join("\n"));
+        if truncated_tree {
+            out.push_str("\n... (truncated; call list_files / read_file for more)");
+        }
+    }
+
+    // For compact folders (e.g., a `.floatsuite/site/<host>/<port>/<path>/` endpoint folder or a
+    // small plugin/module directory), also inline small UTF-8 text files within the byte budget.
+    if !text_files.is_empty() && text_files.len() <= MAX_MENTION_INLINE_DIR_FILES {
+        let mut remaining = max_bytes.saturating_sub(out.len());
+        for (rel, path) in text_files {
+            if remaining < 128 {
+                break;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if bytes.iter().take(4096).any(|&b| b == 0) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let per_file_cap = remaining.min(8 * 1024);
+            let (slice, cut_note) = if text.len() <= per_file_cap {
+                (text.as_ref(), "")
+            } else {
+                let mut cut = per_file_cap.min(text.len());
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                (&text[..cut], "\n... (truncated)")
+            };
+            let snippet = format!("\n\n<file path=\"{display}{rel}\">\n{slice}{cut_note}\n</file>");
+            if snippet.len() > remaining {
+                break;
+            }
+            remaining = remaining.saturating_sub(snippet.len());
+            out.push_str(&snippet);
+        }
+    } else if out.len() > max_bytes {
+        let mut cut = max_bytes.min(out.len());
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str("\n... (truncated)");
+    }
+
+    Some((display, out))
+}
+
+/// Expands valid `@path` workspace/plugin/docs file and folder mentions in `prompt` into a
+/// prepended `<referenced_files>` context block for the wire payload sent to the LLM.
 pub fn expand_prompt_file_mentions(
     workspace_root: &Path,
     global_root: Option<&Path>,
@@ -1214,6 +1398,13 @@ pub fn expand_prompt_file_mentions(
             };
             blocks.push(format!(
                 "<file path=\"{display}\">\n{content}{note}\n</file>"
+            ));
+        } else if let Some((display, summary)) =
+            read_referenced_folder_for_prompt(workspace_root, global_root, &raw, budget)
+        {
+            remaining = remaining.saturating_sub(summary.len());
+            blocks.push(format!(
+                "<folder path=\"{display}\">\n{summary}\n</folder>"
             ));
         }
     }
@@ -3135,5 +3326,19 @@ export function render(ctx) {
             "global config secret must NEVER be expanded via @ mention"
         );
         assert!(expanded.ends_with(prompt));
+
+        // Folder mentions (workspace + global docs/plugins, while blocking global config & escape)
+        let folder_prompt = "分析 @src/ 和 @~/.floatsuite/docs/ 禁止 @~/.floatsuite/config/ 和 @../";
+        let folder_expanded =
+            expand_prompt_file_mentions(ws.path(), Some(global.path()), folder_prompt);
+        assert!(folder_expanded.contains("<folder path=\"src/\">"));
+        assert!(folder_expanded.contains("app.js"));
+        assert!(folder_expanded.contains("export const x = 42;"));
+        assert!(folder_expanded.contains("<folder path=\"~/.floatsuite/docs/\">"));
+        assert!(folder_expanded.contains("TOML_UI.md"));
+        assert!(
+            !folder_expanded.contains("sk-secret") && !folder_expanded.contains("ai.toml"),
+            "global config directory must NEVER be expanded via @ folder mention"
+        );
     }
 }

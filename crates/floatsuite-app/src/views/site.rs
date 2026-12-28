@@ -17,11 +17,14 @@ use cpui::{Color, IconName, Sizing, Tone, Ui};
 use floatsuite_core::site::{
     SiteCaptureMode, SiteChildSummary, SiteEndpointSummary, SiteNodeKind, SiteNodeSnapshot,
 };
-use floatsuite_plugin::ActionTarget;
+use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
-use crate::state::{FloatSuiteApp, PayloadViewMode, SiteViewSection};
+use crate::state::{FloatSuiteApp, PayloadViewMode, SiteViewSection, format_history_url};
 use crate::views::file_editor::show_http_pane_canvas;
-use crate::views::response_render::{RenderViewAction, RenderViewConfig, show_rendered_response};
+use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
+use crate::views::response_render::{
+    RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
+};
 use crate::views::sidebar::icon_for_file;
 use crate::views::webview_host::PreviewWebViewSlot;
 use crate::views::{
@@ -34,6 +37,22 @@ enum SiteAction {
     OpenScopeToml,
     OpenPath(PathBuf),
     OpenHttpInRepeater(PathBuf),
+    SendSampleToRepeater,
+    SendEndpointToRepeater(SiteEndpointSummary),
+    RunSamplePluginAction {
+        target: ActionTarget,
+        selection: Option<String>,
+        inv: PluginMenuInvocation,
+    },
+    RunEndpointPluginAction {
+        ep: SiteEndpointSummary,
+        inv: PluginMenuInvocation,
+    },
+    RunHistoryPluginAction {
+        row_id: i64,
+        inv: PluginMenuInvocation,
+    },
+    CopyHistoryCurl(i64),
     ImportHistory(bool),
     AddManualTarget(String),
     ToggleGroupByApex(bool),
@@ -63,6 +82,9 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
     let ws_site_scope = app.workspace.as_ref().map(|ws| ws.site_scope_path());
     let allow_external = app.preview_allow_external;
     let native_webview_available = app.preview_webview.is_available(ui);
+    let site_row_plugin_actions = app.plugin_actions_for_target(ActionTarget::History);
+    let site_req_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryRequest);
+    let site_resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::HistoryResponse);
     let mut action: Option<SiteAction> = None;
     let mut webview_slot: Option<PreviewWebViewSlot> = None;
 
@@ -347,7 +369,14 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
             // 3. Active section body
             match st.section {
                 SiteViewSection::Children => {
-                    show_children_section(ui, st, &snap, is_dark, &mut action);
+                    show_children_section(
+                        ui,
+                        st,
+                        &snap,
+                        is_dark,
+                        &site_row_plugin_actions,
+                        &mut action,
+                    );
                 }
                 SiteViewSection::Endpoint => {
                     webview_slot = show_endpoint_section(
@@ -358,11 +387,13 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
                         allow_external,
                         native_webview_available,
                         is_dark,
+                        &site_req_plugin_actions,
+                        &site_resp_plugin_actions,
                         &mut action,
                     );
                 }
                 SiteViewSection::History => {
-                    show_history_section(ui, &snap, &mut action);
+                    show_history_section(ui, &snap, &site_row_plugin_actions, &mut action);
                 }
                 SiteViewSection::Notes => {
                     show_notes_section(ui, st, &snap, &mut action);
@@ -397,6 +428,41 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
             }
             SiteAction::OpenPath(p) => app.open_path(p),
             SiteAction::OpenHttpInRepeater(p) => app.open_repeater_file(p),
+            SiteAction::SendSampleToRepeater => app.send_site_sample_to_repeater(tab_id),
+            SiteAction::SendEndpointToRepeater(ep) => app.send_site_endpoint_to_repeater(ep),
+            SiteAction::RunSamplePluginAction {
+                target,
+                selection,
+                inv,
+            } => app.trigger_site_sample_plugin_action(
+                tab_id,
+                target,
+                selection,
+                inv.plugin_id,
+                inv.plugin_name,
+                inv.action_id,
+                inv.action_title,
+            ),
+            SiteAction::RunEndpointPluginAction { ep, inv } => app
+                .trigger_site_endpoint_plugin_action(
+                    ep,
+                    ActionTarget::History,
+                    inv.plugin_id,
+                    inv.plugin_name,
+                    inv.action_id,
+                    inv.action_title,
+                ),
+            SiteAction::RunHistoryPluginAction { row_id, inv } => app
+                .trigger_history_plugin_action(
+                    row_id,
+                    ActionTarget::History,
+                    None,
+                    inv.plugin_id,
+                    inv.plugin_name,
+                    inv.action_id,
+                    inv.action_title,
+                ),
+            SiteAction::CopyHistoryCurl(id) => app.copy_history_curl(id, ui),
             SiteAction::ImportHistory(all_non_static) => {
                 app.import_history_to_site(all_non_static);
             }
@@ -495,6 +561,7 @@ fn show_children_section(
     st: &mut crate::state::SiteNodeTabState,
     snap: &SiteNodeSnapshot,
     is_dark: bool,
+    row_plugin_actions: &[ResolvedPluginMenuAction],
     action: &mut Option<SiteAction>,
 ) {
     let t = ui.theme();
@@ -714,7 +781,7 @@ fn show_children_section(
                         .muted();
                     });
                     for ep in filtered_endpoints.iter().take(200) {
-                        render_endpoint_row(ui, ep, is_root, is_dark, action);
+                        render_endpoint_row(ui, ep, is_root, is_dark, row_plugin_actions, action);
                     }
                 });
             }
@@ -811,6 +878,7 @@ fn render_endpoint_row(
     ep: &SiteEndpointSummary,
     show_host: bool,
     is_dark: bool,
+    row_plugin_actions: &[ResolvedPluginMenuAction],
     action: &mut Option<SiteAction>,
 ) {
     let t = ui.theme();
@@ -881,6 +949,50 @@ fn render_endpoint_row(
                 if hit.clicked() {
                     clicked = true;
                 }
+                ui.context_menu(&hit).children(|ui| {
+                    if ui
+                        .menu_item("发送到 Repeater")
+                        .icon(IconName::Send)
+                        .clicked()
+                    {
+                        *action = Some(SiteAction::SendEndpointToRepeater(ep.clone()));
+                    }
+                    if ui.menu_item("查看报文").icon(IconName::Eye).clicked() {
+                        *action = Some(SiteAction::Navigate(ep.dir_path.clone()));
+                    }
+                    if let Some(fid) = ep.flow_id
+                        && ui.menu_item("复制为 curl").icon(IconName::Copy).clicked()
+                    {
+                        *action = Some(SiteAction::CopyHistoryCurl(fid));
+                    }
+                    if ui.menu_item("复制 URL").icon(IconName::Link).clicked() {
+                        let scheme = if ep.scheme.is_empty() {
+                            if ep.port == 443 { "https" } else { "http" }
+                        } else {
+                            ep.scheme.as_str()
+                        };
+                        let default_port = (scheme == "http" && ep.port == 80)
+                            || (scheme == "https" && ep.port == 443);
+                        let url = if default_port {
+                            format!("{scheme}://{}{}", ep.host, ep.url_path)
+                        } else {
+                            format!("{scheme}://{}:{}{}", ep.host, ep.port, ep.url_path)
+                        };
+                        *action = Some(SiteAction::CopyText(url));
+                    }
+                    if let Some(inv) = show_plugin_menu_items(
+                        ui,
+                        ActionTarget::History,
+                        row_plugin_actions,
+                        false,
+                        true,
+                    ) {
+                        *action = Some(SiteAction::RunEndpointPluginAction {
+                            ep: ep.clone(),
+                            inv,
+                        });
+                    }
+                });
             });
     });
     if clicked {
@@ -954,6 +1066,8 @@ fn show_endpoint_section(
     allow_external: bool,
     native_webview_available: bool,
     is_dark: bool,
+    req_plugin_actions: &[ResolvedPluginMenuAction],
+    resp_plugin_actions: &[ResolvedPluginMenuAction],
     action: &mut Option<SiteAction>,
 ) -> Option<PreviewWebViewSlot> {
     let t = ui.theme();
@@ -1068,18 +1182,29 @@ fn show_endpoint_section(
                         });
                     ui.separator();
                     let mut req_text = std::mem::take(&mut st.req_canvas.content);
-                    let _ = show_http_pane_canvas(
+                    let out = show_http_pane_canvas(
                         &mut st.req_canvas,
                         &mut req_text,
                         "Site Request 报文",
                         true,
                         "复制 Request",
+                        Some("发送到 Repeater"),
                         ActionTarget::HistoryRequest,
-                        &[],
+                        req_plugin_actions,
                         clipboard,
                         ui,
                     );
                     st.req_canvas.content = req_text;
+                    if out.send_to_repeater_clicked {
+                        *action = Some(SiteAction::SendSampleToRepeater);
+                    }
+                    if let Some((inv, selection)) = out.plugin_action {
+                        *action = Some(SiteAction::RunSamplePluginAction {
+                            target: ActionTarget::HistoryRequest,
+                            selection,
+                            inv,
+                        });
+                    }
                 });
             })
             .second(|ui| {
@@ -1151,10 +1276,19 @@ fn show_endpoint_section(
                                     native_webview_available,
                                     content_key_salt: 0x5349_5445_u64
                                         ^ (sample.response_raw.len() as u64),
+                                    context_menu: Some(RenderContextMenu {
+                                        send_to_repeater_label: "发送到 Repeater",
+                                        plugin_target: ActionTarget::HistoryResponse,
+                                        plugin_actions: resp_plugin_actions,
+                                    }),
                                 },
                                 ui,
                             );
-                            webview_slot = outcome.webview_slot;
+                            webview_slot = if outcome.menu_open {
+                                None
+                            } else {
+                                outcome.webview_slot
+                            };
                             if let Some(ev) = outcome.action {
                                 match ev {
                                     RenderViewAction::OpenInBrowser => {
@@ -1165,6 +1299,16 @@ fn show_endpoint_section(
                                     }
                                     RenderViewAction::ToggleExternalResources(allow) => {
                                         *action = Some(SiteAction::ToggleExternalResources(allow));
+                                    }
+                                    RenderViewAction::SendToRepeater => {
+                                        *action = Some(SiteAction::SendSampleToRepeater);
+                                    }
+                                    RenderViewAction::RunPluginAction(inv) => {
+                                        *action = Some(SiteAction::RunSamplePluginAction {
+                                            target: ActionTarget::HistoryResponse,
+                                            selection: None,
+                                            inv,
+                                        });
                                     }
                                 }
                             }
@@ -1179,17 +1323,28 @@ fn show_endpoint_section(
                                 ui.alert(format_args!("{notice}")).warning();
                             });
                         }
-                        let _ = show_http_pane_canvas(
+                        let out = show_http_pane_canvas(
                             &mut st.resp_canvas,
                             &mut st.resp_view_text,
                             "Site Response 报文",
                             true,
                             "复制 Response",
+                            Some("发送到 Repeater"),
                             ActionTarget::HistoryResponse,
-                            &[],
+                            resp_plugin_actions,
                             clipboard,
                             ui,
                         );
+                        if out.send_to_repeater_clicked {
+                            *action = Some(SiteAction::SendSampleToRepeater);
+                        }
+                        if let Some((inv, selection)) = out.plugin_action {
+                            *action = Some(SiteAction::RunSamplePluginAction {
+                                target: ActionTarget::HistoryResponse,
+                                selection,
+                                inv,
+                            });
+                        }
                     }
                 });
             });
@@ -1204,6 +1359,7 @@ fn show_endpoint_section(
 fn show_history_section(
     ui: &mut Ui<'_>,
     snap: &SiteNodeSnapshot,
+    row_plugin_actions: &[ResolvedPluginMenuAction],
     action: &mut Option<SiteAction>,
 ) {
     let t = ui.theme();
@@ -1217,7 +1373,8 @@ fn show_history_section(
         ui.column().w_fill().gap(4).children(|ui| {
             for row in &snap.matching_history {
                 ui.key(("site_hist", row.id), |ui| {
-                    ui.row()
+                    let (_, row_resp) = ui
+                        .row()
                         .w_fill()
                         .h(30)
                         .px(8)
@@ -1225,7 +1382,7 @@ fn show_history_section(
                         .rounded(6)
                         .items_center()
                         .hover(|s| s.bg(t.muted))
-                        .children(|ui| {
+                        .children_with_response(|ui| {
                             ui.text(format_args!("#{}", row.id))
                                 .text_size(11.0)
                                 .muted()
@@ -1261,6 +1418,33 @@ fn show_history_section(
                                 *action = Some(SiteAction::SendHistoryToRepeater(row.id));
                             }
                         });
+                    ui.context_menu(&row_resp).children(|ui| {
+                        if ui
+                            .menu_item("发送到 Repeater")
+                            .icon(IconName::Send)
+                            .clicked()
+                        {
+                            *action = Some(SiteAction::SendHistoryToRepeater(row.id));
+                        }
+                        if ui.menu_item("复制为 curl").icon(IconName::Copy).clicked() {
+                            *action = Some(SiteAction::CopyHistoryCurl(row.id));
+                        }
+                        if ui.menu_item("复制 URL").icon(IconName::Link).clicked() {
+                            *action = Some(SiteAction::CopyText(format_history_url(row)));
+                        }
+                        if let Some(inv) = show_plugin_menu_items(
+                            ui,
+                            ActionTarget::History,
+                            row_plugin_actions,
+                            false,
+                            true,
+                        ) {
+                            *action = Some(SiteAction::RunHistoryPluginAction {
+                                row_id: row.id,
+                                inv,
+                            });
+                        }
+                    });
                 });
             }
         });

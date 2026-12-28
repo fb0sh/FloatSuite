@@ -62,12 +62,13 @@ struct DiscoveredPlugin {
     missing_entry: bool,
 }
 
-const ALL_ACTION_TARGETS: [ActionTarget; 10] = [
+const ALL_ACTION_TARGETS: [ActionTarget; 11] = [
     ActionTarget::History,
     ActionTarget::HistoryRequest,
     ActionTarget::HistoryResponse,
     ActionTarget::Proxy,
     ActionTarget::ProxyRequest,
+    ActionTarget::ProxyResponse,
     ActionTarget::Repeater,
     ActionTarget::RepeaterResponse,
     ActionTarget::File,
@@ -82,18 +83,19 @@ const fn action_target_index(target: ActionTarget) -> usize {
         ActionTarget::HistoryResponse => 2,
         ActionTarget::Proxy => 3,
         ActionTarget::ProxyRequest => 4,
-        ActionTarget::Repeater => 5,
-        ActionTarget::RepeaterResponse => 6,
-        ActionTarget::File => 7,
-        ActionTarget::Folder => 8,
-        ActionTarget::Editor => 9,
+        ActionTarget::ProxyResponse => 5,
+        ActionTarget::Repeater => 6,
+        ActionTarget::RepeaterResponse => 7,
+        ActionTarget::File => 8,
+        ActionTarget::Folder => 9,
+        ActionTarget::Editor => 10,
     }
 }
 
 struct CompiledRegistry {
     generation: u64,
     plugins: Vec<RegisteredPlugin>,
-    actions_by_target: [Vec<ResolvedPluginMenuAction>; 10],
+    actions_by_target: [Vec<ResolvedPluginMenuAction>; 11],
 }
 
 impl CompiledRegistry {
@@ -2174,6 +2176,12 @@ export function onAction(actionId, ctx) {
         assert_eq!(sign.placement, ActionPlacement::Top);
         assert_eq!(sign.order, 10);
         assert!(proxy_req_actions.iter().any(|a| a.action_id == "decode_sel"));
+
+        // ProxyResponse inherits actions targeting "proxy" (both normal & selection-capable)
+        let proxy_resp_actions = mgr.actions_for_target(ActionTarget::ProxyResponse);
+        assert_eq!(proxy_resp_actions.len(), 2);
+        assert!(proxy_resp_actions.iter().any(|a| a.action_id == "sign_proxy"));
+        assert!(proxy_resp_actions.iter().any(|a| a.action_id == "decode_sel"));
 
         // Folder target receives string group parsed as 1-segment vec
         let folder_actions = mgr.actions_for_target(ActionTarget::Folder);

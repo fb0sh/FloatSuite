@@ -198,7 +198,7 @@ fn show_ai_surface(
         None
     };
     let mention_candidates = match mention_active_info.as_ref() {
-        Some((_, q)) => collect_mention_candidates(app, q, 8),
+        Some((_, q)) => collect_mention_candidates(app, q, 10),
         None => Vec::new(),
     };
     let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
@@ -1381,7 +1381,7 @@ fn show_ai_surface(
                                 .gap(6)
                                 .items_center()
                                 .children(|ui| {
-                                    ui.text("引用工作区文件").text_size(10.5).muted();
+                                    ui.text("引用文件或目录").text_size(10.5).muted();
                                     if !query_str.is_empty() {
                                         ui.text(format_args!("@{query_str}"))
                                             .text_size(10.5)
@@ -1395,7 +1395,7 @@ fn show_ai_surface(
                                 });
                             if mention_candidates.is_empty() {
                                 ui.row().w_fill().px(8).py(6).children(|ui| {
-                                    ui.text("未找到匹配的工作区文件")
+                                    ui.text("未找到匹配的文件或目录")
                                         .text_size(11.5)
                                         .muted();
                                 });
@@ -1403,10 +1403,14 @@ fn show_ai_surface(
                                 let sel_bg = t.accent.alpha(if is_dark { 0.22 } else { 0.12 });
                                 for (idx, cand) in mention_candidates.iter().enumerate() {
                                     let is_sel = idx == mention_selected;
-                                    let icon = icon_for_file(
-                                        &cand.full_path,
-                                        ws_history_db.as_deref(),
-                                    );
+                                    let icon = if cand.is_dir {
+                                        mention_folder_icon(&cand.insert_path)
+                                    } else {
+                                        icon_for_file(
+                                            &cand.full_path,
+                                            ws_history_db.as_deref(),
+                                        )
+                                    };
                                     ui.key(("ai_mention_row", &cand.insert_path), |ui| {
                                         let mut hit_clicked = false;
                                         ui.stack()
@@ -1447,6 +1451,18 @@ fn show_ai_surface(
                                                         } else {
                                                             ui.spacer();
                                                         }
+                                                        if cand.is_dir {
+                                                            ui.row()
+                                                                .px(5)
+                                                                .py(1)
+                                                                .rounded(4)
+                                                                .bg(t.muted)
+                                                                .children(|ui| {
+                                                                    ui.text("目录")
+                                                                        .text_size(9.5)
+                                                                        .muted();
+                                                                });
+                                                        }
                                                         if cand.is_global {
                                                             ui.row()
                                                                 .px(5)
@@ -1464,7 +1480,8 @@ fn show_ai_surface(
                                                     .canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
                                                     .aria_role(cpui::accesskit::Role::Button)
                                                     .aria_label(format_args!(
-                                                        "引用文件 {}",
+                                                        "引用{} {}",
+                                                        if cand.is_dir { "目录" } else { "文件" },
                                                         cand.insert_path
                                                     ))
                                                     .paint(|_| {});
@@ -1556,12 +1573,31 @@ fn show_ai_surface(
                                     .gap_y(4)
                                     .children(|ui| {
                                         for mpath in &completed_mentions {
-                                            let short_name =
-                                                mpath.rsplit('/').next().unwrap_or(mpath.as_str());
-                                            let icon = icon_for_file(
-                                                FsPath::new(mpath),
-                                                ws_history_db.as_deref(),
-                                            );
+                                            let is_dir_mention = mpath.ends_with('/');
+                                            let trimmed_m = mpath.trim_end_matches('/');
+                                            let short_name = if is_dir_mention {
+                                                format!(
+                                                    "{}/",
+                                                    trimmed_m
+                                                        .rsplit('/')
+                                                        .next()
+                                                        .unwrap_or(trimmed_m)
+                                                )
+                                            } else {
+                                                trimmed_m
+                                                    .rsplit('/')
+                                                    .next()
+                                                    .unwrap_or(trimmed_m)
+                                                    .to_owned()
+                                            };
+                                            let icon = if is_dir_mention {
+                                                mention_folder_icon(mpath)
+                                            } else {
+                                                icon_for_file(
+                                                    FsPath::new(mpath),
+                                                    ws_history_db.as_deref(),
+                                                )
+                                            };
                                             ui.key(("ai_mchip", mpath.as_str()), |ui| {
                                                 ui.row()
                                                     .px(6)
@@ -1578,7 +1614,7 @@ fn show_ai_surface(
                                                         ui.icon(icon)
                                                             .size(11.5)
                                                             .text_color(t.accent);
-                                                        ui.text(short_name)
+                                                        ui.text(short_name.as_str())
                                                             .text_size(11.0)
                                                             .mono()
                                                             .text_color(t.accent);
@@ -3443,6 +3479,25 @@ struct MentionCandidate {
     file_name: String,
     dir_label: String,
     is_global: bool,
+    is_dir: bool,
+}
+
+fn mention_folder_icon(insert_path: &str) -> IconName {
+    let trimmed = insert_path.trim_end_matches('/');
+    if trimmed == ".floatsuite/site" || trimmed.starts_with(".floatsuite/site/") {
+        IconName::Globe
+    } else if trimmed == ".floatsuite/data" || trimmed.starts_with(".floatsuite/data/") {
+        IconName::Database
+    } else if trimmed == ".floatsuite/chat" {
+        IconName::MessageSquare
+    } else if trimmed == ".floatsuite/plugins"
+        || trimmed == "~/.floatsuite/plugins"
+        || trimmed.ends_with(".plugin")
+    {
+        IconName::Plug
+    } else {
+        IconName::Folder
+    }
 }
 
 /// Detects an active trailing `@<query>` token at the end of the AI composer input.
@@ -3538,9 +3593,9 @@ fn is_binary_mention_path(path: &FsPath) -> bool {
         })
 }
 
-/// Collects and fuzzy-ranks workspace files (`.floatsuite/` + project files) and allowed global
-/// files (`~/.floatsuite/plugins/*`, `~/.floatsuite/docs/*`, `~/.floatsuite/AGENTS.md`) from
-/// in-memory cached trees with zero disk IO.
+/// Collects and fuzzy-ranks workspace files & folders (`.floatsuite/` + project tree) and allowed
+/// global files & folders (`~/.floatsuite/plugins/*`, `~/.floatsuite/docs/*`, `~/.floatsuite/AGENTS.md`)
+/// from in-memory cached trees with zero disk IO.
 fn collect_mention_candidates(
     app: &FloatSuiteApp,
     query: &str,
@@ -3554,17 +3609,31 @@ fn collect_mention_candidates(
     let stream_proxy = ws.stream_proxy_path();
     let global_root = app.global_dir.root.as_path();
 
-    let mut raw: Vec<(PathBuf, String, bool)> = Vec::new();
+    let mut raw: Vec<(PathBuf, String, bool, bool)> = Vec::new();
 
     fn walk_workspace(
         nodes: &[FileTreeNode],
         ws_root: &FsPath,
         history_db: &FsPath,
         stream_proxy: &FsPath,
-        out: &mut Vec<(PathBuf, String, bool)>,
+        out: &mut Vec<(PathBuf, String, bool, bool)>,
     ) {
         for node in nodes {
             if node.is_dir {
+                let name = node
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if matches!(name, ".git" | "node_modules" | "target" | ".venv" | "__pycache__") {
+                    continue;
+                }
+                if let Ok(rel_path) = node.path.strip_prefix(ws_root) {
+                    let rel = rel_path.to_string_lossy().replace('\\', "/");
+                    if !rel.is_empty() {
+                        out.push((node.path.clone(), format!("{rel}/"), false, true));
+                    }
+                }
                 walk_workspace(&node.children, ws_root, history_db, stream_proxy, out);
             } else if node.path != history_db
                 && node.path != stream_proxy
@@ -3576,7 +3645,7 @@ fn collect_mention_candidates(
                     .unwrap_or(&node.path)
                     .to_string_lossy()
                     .replace('\\', "/");
-                out.push((node.path.clone(), rel, false));
+                out.push((node.path.clone(), rel, false, false));
             }
         }
     }
@@ -3584,10 +3653,20 @@ fn collect_mention_candidates(
     fn walk_global_allowed(
         nodes: &[FileTreeNode],
         global_root: &FsPath,
-        out: &mut Vec<(PathBuf, String, bool)>,
+        out: &mut Vec<(PathBuf, String, bool, bool)>,
     ) {
         for node in nodes {
             if node.is_dir {
+                if let Ok(rel_path) = node.path.strip_prefix(global_root) {
+                    let rel = rel_path.to_string_lossy().replace('\\', "/");
+                    let allowed_dir = rel == "docs"
+                        || rel.starts_with("docs/")
+                        || rel == "plugins"
+                        || rel.starts_with("plugins/");
+                    if allowed_dir {
+                        out.push((node.path.clone(), format!("~/.floatsuite/{rel}/"), true, true));
+                    }
+                }
                 walk_global_allowed(&node.children, global_root, out);
             } else if let Ok(rel_path) = node.path.strip_prefix(global_root) {
                 let rel = rel_path.to_string_lossy().replace('\\', "/");
@@ -3595,7 +3674,7 @@ fn collect_mention_candidates(
                     || rel.starts_with("docs/")
                     || rel.starts_with("plugins/");
                 if allowed {
-                    out.push((node.path.clone(), format!("~/.floatsuite/{rel}"), true));
+                    out.push((node.path.clone(), format!("~/.floatsuite/{rel}"), true, false));
                 }
             }
         }
@@ -3624,8 +3703,8 @@ fn collect_mention_candidates(
         .map(|f| f.path.as_path())
         .collect();
 
-    let mut scored: Vec<(i32, PathBuf, String, bool)> = Vec::new();
-    for (full, insert_path, is_global) in raw {
+    let mut scored: Vec<(i32, PathBuf, String, bool, bool)> = Vec::new();
+    for (full, insert_path, is_global, is_dir) in raw {
         let base_score = if query.is_empty() {
             0
         } else if let Some((s, _)) = fuzzy_match_path(query, &insert_path) {
@@ -3640,7 +3719,7 @@ fn collect_mention_candidates(
         if !is_global {
             score += 10;
         }
-        scored.push((score, full, insert_path, is_global));
+        scored.push((score, full, insert_path, is_global, is_dir));
     }
 
     scored.sort_by(|a, b| {
@@ -3653,10 +3732,16 @@ fn collect_mention_candidates(
 
     scored
         .into_iter()
-        .map(|(_, full_path, insert_path, is_global)| {
-            let (dir_label, file_name) = match insert_path.rsplit_once('/') {
+        .map(|(_, full_path, insert_path, is_global, is_dir)| {
+            let trimmed = insert_path.trim_end_matches('/');
+            let (dir_label, base_name) = match trimmed.rsplit_once('/') {
                 Some((dir, name)) => (dir.to_owned(), name.to_owned()),
-                None => (String::new(), insert_path.clone()),
+                None => (String::new(), trimmed.to_owned()),
+            };
+            let file_name = if is_dir {
+                format!("{base_name}/")
+            } else {
+                base_name
             };
             MentionCandidate {
                 full_path,
@@ -3664,6 +3749,7 @@ fn collect_mention_candidates(
                 file_name,
                 dir_label,
                 is_global,
+                is_dir,
             }
         })
         .collect()

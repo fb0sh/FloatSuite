@@ -3337,10 +3337,50 @@ impl BackendBridge {
                 )),
                 Ok(_) => match std::fs::read(&path) {
                     Ok(bytes) => {
+                        let is_http = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("http"));
+                        let is_resp = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("resp"));
+                        let request = if is_http {
+                            let text = String::from_utf8_lossy(&bytes);
+                            crate::state::parse_raw_http_request_to_doc(&text, None)
+                                .map(|doc| crate::state::http_doc_to_action_request(&doc))
+                        } else if is_resp {
+                            let sibling_http = path.with_extension("http");
+                            std::fs::read_to_string(&sibling_http)
+                                .ok()
+                                .and_then(|text| {
+                                    crate::state::parse_raw_http_request_to_doc(&text, None)
+                                })
+                                .map(|doc| crate::state::http_doc_to_action_request(&doc))
+                        } else {
+                            None
+                        };
+                        let response = if is_resp {
+                            crate::state::parse_raw_http_response_to_action_data(&bytes)
+                        } else if is_http {
+                            let sibling_resp = path.with_extension("resp");
+                            std::fs::read(&sibling_resp).ok().and_then(|rb| {
+                                crate::state::parse_raw_http_response_to_action_data(&rb)
+                            })
+                        } else {
+                            None
+                        };
+                        let target = if is_http && request.is_some() {
+                            ActionTarget::HistoryRequest
+                        } else if is_resp && response.is_some() {
+                            ActionTarget::HistoryResponse
+                        } else {
+                            ActionTarget::File
+                        };
                         let ctx = ActionContext {
-                            target: ActionTarget::File,
-                            request: None,
-                            response: None,
+                            target,
+                            request,
+                            response,
                             file: Some(ActionFileData {
                                 path,
                                 relative_path,
