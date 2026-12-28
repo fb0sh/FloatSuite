@@ -54,7 +54,8 @@ use floatsuite_core::workspace::{
 use floatsuite_plugin::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionHistoryData,
     ActionRequestData,
-    ActionResponseData, ActionTarget, BUILTIN_TEMPLATES, GlobalPluginCatalogItem,
+    ActionResponseData, ActionTarget, GlobalPluginCatalogItem, builtin_templates,
+    extract_builtin_plugin,
     MemoryClipboardProvider, NewRepeaterSpec, OpenDatabaseSpec, OpenHistorySpec, OpenPluginSpec,
     PluginHostEvent, PluginInfo, PluginLogEntry, PluginNoticePatch, PluginNoticeSpec,
     PluginSearchHit, PluginStatus, PluginUiButtonVariant, PluginUiContext, PluginUiHttpMode,
@@ -10467,10 +10468,10 @@ impl FloatSuiteApp {
         self.save_ai_plugin_code(&draft.file_name, &draft.source);
     }
 
-    /// Creates a new `.js` plugin from `BUILTIN_TEMPLATES[template_idx]` inside `.floatsuite/plugins/`,
-    /// opens it in the editor, and triggers hot-reload.
+    /// Creates a new `.plugin/` bundle from `builtin_templates()[template_idx]` inside
+    /// `.floatsuite/plugins/` (or global dir), opens it, and triggers hot-reload.
     pub fn create_plugin_from_template(&mut self, template_idx: usize) {
-        let Some(tpl) = BUILTIN_TEMPLATES.get(template_idx) else {
+        let Some(tpl) = builtin_templates().get(template_idx) else {
             return;
         };
         let target_dir = if let Some(ws) = &self.workspace {
@@ -10482,73 +10483,67 @@ impl FloatSuiteApp {
             self.status_message = Some(format!("创建插件目录失败: {err}"));
             return;
         }
-        let mut dest = target_dir.join(tpl.file_name);
+        let mut dest = target_dir.join(&tpl.bundle_name);
         if dest.exists() {
-            let (stem, ext) = if let Some(s) = tpl.file_name.strip_suffix(".plugin") {
-                (s, "plugin")
-            } else if let Some(s) = tpl.file_name.strip_suffix(".js") {
-                (s, "js")
-            } else {
-                (tpl.id, "plugin")
-            };
+            let stem = tpl
+                .bundle_name
+                .strip_suffix(".plugin")
+                .unwrap_or(&tpl.id);
             for idx in 2u32..=1000 {
-                let candidate = target_dir.join(format!("{stem}-{idx}.{ext}"));
+                let candidate = target_dir.join(format!("{stem}-{idx}.plugin"));
                 if !candidate.exists() {
                     dest = candidate;
                     break;
                 }
             }
         }
-        let mut content = tpl.source.to_owned();
-        let mut pkg_content = tpl.package_json.to_owned();
-        if let Some(stem) = dest.file_stem().and_then(|s| s.to_str())
-            && stem != tpl.id
-        {
-            content = content.replacen(
-                &format!("id: \"{}\"", tpl.id),
-                &format!("id: \"{stem}\""),
-                1,
-            );
-            pkg_content = pkg_content.replacen(
-                &format!("\"name\": \"{}\"", tpl.id),
-                &format!("\"name\": \"{stem}\""),
-                1,
-            );
+        let override_id = dest
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| *s != tpl.id)
+            .map(ToOwned::to_owned);
+        if let Err(err) = extract_builtin_plugin(tpl, &dest, override_id.as_deref()) {
+            self.status_message = Some(format!("写入插件模板失败: {err}"));
+            return;
         }
-        let open_target = if dest
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("plugin"))
-        {
-            if let Err(err) = fs::create_dir_all(&dest) {
-                self.status_message = Some(format!("创建插件包目录失败: {err}"));
-                return;
-            }
-            let pkg_path = dest.join("package.json");
-            if !pkg_path.exists()
-                && let Err(err) = fs::write(&pkg_path, pkg_content)
-            {
-                self.status_message = Some(format!("写入插件 package.json 失败: {err}"));
-                return;
-            }
-            let entry = dest.join("index.js");
-            if let Err(err) = fs::write(&entry, content) {
-                self.status_message = Some(format!("写入插件模板失败: {err}"));
-                return;
-            }
-            dest.clone()
-        } else {
-            if let Err(err) = fs::write(&dest, content) {
-                self.status_message = Some(format!("写入插件模板失败: {err}"));
-                return;
-            }
-            dest.clone()
-        };
         self.refresh_file_tree();
         self.tree_expanded.insert(target_dir);
-        self.open_path(open_target);
+        self.open_path(dest.clone());
         self.reload_plugins();
         self.status_message = Some(format!("已创建插件模板: {}", file_label(&dest)));
+    }
+
+    /// Restores missing built-in global plugins into `~/.floatsuite/plugins/` without overwriting
+    /// user-modified bundles, then refreshes the global tree and plugin catalog.
+    pub fn restore_builtin_plugins(&mut self) {
+        match self.global_dir.restore_builtin_plugins(false) {
+            Ok(report) => {
+                self.refresh_file_tree();
+                self.reload_plugins();
+                let mut parts = Vec::new();
+                if !report.restored.is_empty() {
+                    parts.push(format!("已恢复 {}", report.restored.join("、")));
+                }
+                if !report.upgraded.is_empty() {
+                    parts.push(format!("已更新 {}", report.upgraded.join("、")));
+                }
+                if !report.skipped_modified.is_empty() {
+                    parts.push(format!(
+                        "已保留本地修改 {}",
+                        report.skipped_modified.join("、")
+                    ));
+                }
+                let msg = if parts.is_empty() {
+                    "所有出厂插件均已是最新版本".to_owned()
+                } else {
+                    parts.join("；")
+                };
+                self.set_status_message(msg);
+            }
+            Err(err) => {
+                self.set_status_message(format!("恢复出厂插件失败: {err}"));
+            }
+        }
     }
 
     /// Imports an external `.plugin/` directory bundle into `.floatsuite/plugins/` (or global dir)

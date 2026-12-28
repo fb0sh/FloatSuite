@@ -1,0 +1,303 @@
+{
+  "name": "codec",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "description": "选中文本右键进行 Base64 / Base64URL / URL / HTML 实体 / Hex / Unicode / 二进制 / ROT13 编解码；可编辑区域原地替换（可撤销），只读区域复制结果。",
+  "floatsuite": {
+    "displayName": "Codec 编解码",
+    "priority": 90,
+    "scopes": [],
+    "actions": [
+      {
+        "id": "encode_base64",
+        "title": "Base64 编码",
+        "group": [
+          "编码"
+        ],
+        "order": 10,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "encode_base64url",
+        "title": "Base64URL 编码",
+        "group": [
+          "编码"
+        ],
+        "order": 20,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "encode_url",
+        "title": "URL 编码",
+        "group": [
+          "编码"
+        ],
+        "order": 30,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "encode_html",
+        "title": "HTML 实体 编码",
+        "group": [
+          "编码"
+        ],
+        "order": 40,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "encode_hex",
+        "title": "Hex 十六进制 编码",
+        "group": [
+          "编码"
+        ],
+        "order": 50,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "encode_unicode",
+        "title": "Unicode 转义 编码",
+        "group": [
+          "编码"
+        ],
+        "order": 60,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "encode_binary",
+        "title": "二进制 编码",
+        "group": [
+          "编码"
+        ],
+        "order": 70,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "encode_rot13",
+        "title": "ROT13 编码",
+        "group": [
+          "编码"
+        ],
+        "order": 80,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "decode_base64",
+        "title": "Base64 解码",
+        "group": [
+          "解码"
+        ],
+        "order": 10,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "decode_base64url",
+        "title": "Base64URL 解码",
+        "group": [
+          "解码"
+        ],
+        "order": 20,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "decode_url",
+        "title": "URL 解码",
+        "group": [
+          "解码"
+        ],
+        "order": 30,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "decode_html",
+        "title": "HTML 实体 解码",
+        "group": [
+          "解码"
+        ],
+        "order": 40,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "decode_hex",
+        "title": "Hex 十六进制 解码",
+        "group": [
+          "解码"
+        ],
+        "order": 50,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "decode_unicode",
+        "title": "Unicode 转义 解码",
+        "group": [
+          "解码"
+        ],
+        "order": 60,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "decode_binary",
+        "title": "二进制 解码",
+        "group": [
+          "解码"
+        ],
+        "order": 70,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      },
+      {
+        "id": "decode_rot13",
+        "title": "ROT13 解码",
+        "group": [
+          "解码"
+        ],
+        "order": 80,
+        "requiresSelection": true,
+        "targets": [
+          "history.request",
+          "history.response",
+          "proxy.request",
+          "proxy.response",
+          "repeater",
+          "repeater.response",
+          "editor"
+        ]
+      }
+    ]
+  }
+}

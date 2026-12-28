@@ -30,7 +30,10 @@ pub use manager::{PluginManager, apply_header_edit};
 pub use pool::QuickJsWorkerPool;
 pub use runtime::{CompiledPlugin, LogSink, PluginError, PluginRuntime};
 pub use scope::ScopeMatcher;
-pub use templates::{BUILTIN_TEMPLATES, PluginTemplate};
+pub use templates::{
+    BuiltinPluginFile, BuiltinPluginStatus, PluginTemplate, RestoreReport, SeedReport,
+    builtin_templates, extract_builtin_plugin,
+};
 pub use verify::{
     EventCheckSummary, HookCheckSummary, PluginCheckEvent, PluginCheckHttpRequest,
     PluginCheckHttpResponse, PluginCheckLogEntry, PluginCheckOptions, PluginCheckReport,

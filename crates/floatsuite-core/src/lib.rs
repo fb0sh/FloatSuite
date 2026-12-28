@@ -1,3 +1,4 @@
+pub mod builtin_plugins;
 pub mod ca;
 pub mod chat_store;
 pub mod fuzzer;

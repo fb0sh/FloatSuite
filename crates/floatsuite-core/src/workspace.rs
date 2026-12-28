@@ -1203,6 +1203,10 @@ impl GlobalConfigDir {
         fs::create_dir_all(root.join(PLUGINS_DIR))?;
         fs::create_dir_all(&docs_dir)?;
 
+        // Seed built-in out-of-the-box global plugins (`codec.plugin`, `framework-fingerprint.plugin`)
+        // on first launch without resurrecting deleted bundles or overwriting user edits.
+        let _ = crate::builtin_plugins::seed_builtin_plugins(&root);
+
         for (filename, content) in [
             (PLUGIN_SDK_DOC_FILENAME, DEFAULT_PLUGIN_SDK_DOC_MD),
             (TOML_UI_DOC_FILENAME, DEFAULT_TOML_UI_DOC_MD),
@@ -1254,6 +1258,25 @@ impl GlobalConfigDir {
     /// Returns the path to `<global_root>/plugins`.
     pub fn plugins_dir(&self) -> PathBuf {
         self.root.join(PLUGINS_DIR)
+    }
+
+    /// Restores missing (or optionally factory-resets modified) built-in global plugins into
+    /// `<global_root>/plugins/`.
+    pub fn restore_builtin_plugins(
+        &self,
+        overwrite_modified: bool,
+    ) -> Result<crate::builtin_plugins::RestoreReport, WorkspaceError> {
+        crate::builtin_plugins::restore_builtin_plugins(&self.root, overwrite_modified)
+    }
+
+    /// Reports live installation status for all built-in global plugins.
+    pub fn builtin_plugin_statuses(
+        &self,
+    ) -> Vec<(
+        &'static crate::builtin_plugins::BuiltinPluginSpec,
+        crate::builtin_plugins::BuiltinPluginStatus,
+    )> {
+        crate::builtin_plugins::builtin_plugin_statuses(&self.root)
     }
 
     /// Returns the path to `<global_root>/docs`.

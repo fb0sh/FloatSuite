@@ -1536,46 +1536,57 @@ fn plugins_tab_creates_template_toggles_and_reloads() {
             .any(|t| t.kind == floatsuite_app::state::TabKind::Plugins)
     );
 
-    // Create built-in template from empty-state CTA
-    h.click(
-        Role::Button,
-        "创建：API 自动签名助手 (页面 + onRequest + 右键)",
-    );
+    // Create built-in template from toolbar "新建插件模板" dropdown
+    h.click(Role::Button, "新建插件模板");
+    h.frame();
+    h.click(Role::MenuItem, "Codec 编解码 (codec.plugin)");
     pump_until(&mut h, Duration::from_secs(3), |h| {
-        h.app
-            .plugins
-            .list
-            .iter()
-            .any(|p| p.manifest.id == "api-signer")
+        h.app.plugins.list.iter().any(|p| p.manifest.id == "codec")
     });
-    assert!(dir.path().join(".floatsuite/plugins/api-signer.plugin").is_dir());
+    assert!(dir.path().join(".floatsuite/plugins/codec.plugin").is_dir());
     assert!(
         dir.path()
-            .join(".floatsuite/plugins/api-signer.plugin/package.json")
+            .join(".floatsuite/plugins/codec.plugin/package.json")
             .is_file()
     );
     assert!(
         dir.path()
-            .join(".floatsuite/plugins/api-signer.plugin/index.js")
+            .join(".floatsuite/plugins/codec.plugin/index.js")
+            .is_file()
+    );
+    assert!(
+        dir.path()
+            .join(".floatsuite/plugins/codec.plugin/lib/codec.js")
             .is_file()
     );
 
-    // Switch back to Plugins tab and disable api-signer via its Switch
+    // Switch back to Plugins tab and disable codec via its Switch
     h.click(Role::Button, "Plugins");
     h.frame();
-    h.click(Role::Switch, "启用插件 api-signer");
+    h.click(Role::Switch, "启用插件 codec");
     h.frame();
-    let signer = h
+    let codec_plugin = h
         .app
         .plugins
         .list
         .iter()
-        .find(|p| p.manifest.id == "api-signer")
-        .expect("api-signer present");
-    assert!(!signer.enabled);
+        .find(|p| p.manifest.id == "codec")
+        .expect("codec present");
+    assert!(!codec_plugin.enabled);
     let cfg_toml =
         std::fs::read_to_string(h.app.global_dir.plugins_config_path()).expect("read plugins config");
-    assert!(cfg_toml.contains("api-signer"));
+    assert!(cfg_toml.contains("codec"));
+
+    // Delete a global built-in plugin and verify "恢复出厂插件" restores it cleanly
+    let global_codec = h.app.global_dir.plugins_dir().join("codec.plugin");
+    std::fs::remove_dir_all(&global_codec).expect("delete global codec.plugin");
+    assert!(!global_codec.exists());
+    h.click(Role::Button, "恢复出厂插件");
+    h.frame();
+    assert!(
+        global_codec.join("lib/codec.js").is_file(),
+        "恢复出厂插件 must restore deleted global built-in plugin"
+    );
 
     // Write a broken syntax `.plugin/` bundle and click reload -> error surfaced without breaking valid plugin
     let broken_bundle = dir.path().join(".floatsuite/plugins/broken.plugin");
@@ -1599,7 +1610,7 @@ fn plugins_tab_creates_template_toggles_and_reloads() {
             && matches!(p.status, floatsuite_plugin::PluginStatus::Error(_))
     }));
     assert!(h.app.plugins.list.iter().any(|p| {
-        p.manifest.id == "api-signer"
+        p.manifest.id == "codec"
             && matches!(p.status, floatsuite_plugin::PluginStatus::Loaded)
     }));
 }
@@ -7183,8 +7194,26 @@ fn untrusted_workspace_prompts_trust_modal_blocks_plugins_and_global_plugins_req
     );
     assert_eq!(
         h.app.plugins.global_catalog.len(),
-        1,
-        "global catalog should still be visible read-only"
+        3,
+        "global catalog should expose built-in codec, framework-fingerprint, and custom global-scanner read-only"
+    );
+    assert!(
+        h.app
+            .plugins
+            .global_catalog
+            .iter()
+            .any(|g| g.dir_name == "codec.plugin")
+            && h.app
+                .plugins
+                .global_catalog
+                .iter()
+                .any(|g| g.dir_name == "framework-fingerprint.plugin")
+            && h.app
+                .plugins
+                .global_catalog
+                .iter()
+                .any(|g| g.dir_name == "global-scanner.plugin"),
+        "expected built-in + custom global plugins in read-only global catalog"
     );
     assert!(
         h.find(Role::Button, "以受限模式浏览工作区").is_some(),

@@ -1710,7 +1710,7 @@ fn push_log(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::templates::BUILTIN_TEMPLATES;
+    use crate::templates::{builtin_templates, extract_builtin_plugin};
     use crate::types::ActionRequestData;
 
     fn write_bundle(dir: &Path, name: &str, src: &str) -> PathBuf {
@@ -1907,25 +1907,25 @@ mod tests {
     fn builtin_templates_compile_and_execute_cleanly() {
         let global = tempfile::tempdir().expect("global");
         let ws = tempfile::tempdir().expect("ws");
-        for tpl in BUILTIN_TEMPLATES {
-            let bundle = ws.path().join(tpl.file_name);
-            fs::create_dir_all(&bundle).expect("mkdir template bundle");
-            fs::write(bundle.join("package.json"), tpl.package_json).expect("write package.json");
-            fs::write(bundle.join("index.js"), tpl.source).expect("write index.js");
+        let templates = builtin_templates();
+        assert_eq!(templates.len(), 2);
+        for tpl in templates {
+            let bundle = ws.path().join(&tpl.bundle_name);
+            extract_builtin_plugin(tpl, &bundle, None).expect("extract builtin bundle");
         }
         let mgr = PluginManager::new(global.path().to_path_buf());
         mgr.set_workspace_data_dir(Some(ws.path().join(".floatsuite/data")));
         let report = mgr.reload(Some(ws.path()), &[]);
-        assert_eq!(report.loaded, BUILTIN_TEMPLATES.len());
+        assert_eq!(report.loaded, templates.len());
         assert_eq!(report.errors, 0);
 
-        // Execute right-click action from secret-scanner-decoder template
+        // 1) Execute `codec` right-click selection action (`decode_base64`) on Repeater selection
         let effects = mgr
             .run_action(
-                "secret-scanner-decoder",
-                "decode_b64_to_repeater",
+                "codec",
+                "decode_base64",
                 ActionContext {
-                    target: ActionTarget::History,
+                    target: ActionTarget::Repeater,
                     history: None,
                     request: Some(ActionRequestData {
                         scheme: "https".to_string(),
@@ -1940,53 +1940,39 @@ mod tests {
                     response: None,
                     file: None,
                     folder: None,
-                    selection: None,
+                    selection: Some("SGVsbG8gRmxvYXRTdWl0ZQ==".to_owned()),
                 },
             )
-            .expect("run template action");
-        let rep = effects.open_repeater.expect("openRepeater");
-        assert_eq!(rep.body, b"Hello FloatSuite");
-
-        // Verify both built-in `.plugin` templates render and handle interactive events cleanly.
-        let signer_page = mgr
-            .render_plugin("api-signer", PluginUiContext::default())
-            .expect("render api-signer")
-            .expect("api-signer page");
-        assert_eq!(signer_page.title.as_deref(), Some("API 自动签名助手"));
-        assert!(!signer_page.body.is_empty());
-
-        let sign_outcome = mgr
-            .dispatch_plugin_event(
-                "api-signer",
-                "test_sign",
-                serde_json::Value::Null,
-                PluginUiContext::default(),
-            )
-            .expect("dispatch test_sign");
-        assert!(sign_outcome.set_values.contains_key("result"));
-        assert!(sign_outcome.page.is_some());
-
-        let mut dec_ctx = PluginUiContext::default();
-        dec_ctx.values.insert("tab".to_owned(), serde_json::json!("decoder"));
-        dec_ctx
-            .values
-            .insert("codec_in".to_owned(), serde_json::json!("SGVsbG8="));
-        let dec_outcome = mgr
-            .dispatch_plugin_event(
-                "secret-scanner-decoder",
-                "b64_decode",
-                serde_json::Value::Null,
-                dec_ctx,
-            )
-            .expect("dispatch b64_decode");
+            .expect("run codec decode_base64 action");
         assert_eq!(
-            dec_outcome
-                .set_values
-                .get("codec_out")
-                .and_then(|v| v.as_str()),
-            Some("Hello")
+            effects.replace_selection.as_deref(),
+            Some("Hello FloatSuite"),
+            "codec decode_base64 must replace selection in editable Repeater"
         );
-        assert!(dec_outcome.page.is_some());
+
+        // 2) Verify `framework-fingerprint` renders cleanly with zero errors
+        let fp_page = mgr
+            .render_plugin("framework-fingerprint", PluginUiContext::default())
+            .expect("render framework-fingerprint")
+            .expect("framework-fingerprint page");
+        assert!(!fp_page.body.is_empty());
+
+        // 3) Run full DryRun verification (`check_plugin_source`) on both built-in bundles
+        for tpl in templates {
+            let bundle = ws.path().join(&tpl.bundle_name);
+            let entry = bundle.join("index.js");
+            let source = fs::read_to_string(&entry).expect("read entry");
+            let report = crate::verify::check_plugin_source(
+                entry,
+                source,
+                crate::verify::PluginCheckOptions::default(),
+            );
+            assert!(
+                report.ok,
+                "built-in plugin {} failed DryRun check: errors={:?} warnings={:?}",
+                tpl.id, report.errors, report.warnings
+            );
+        }
     }
 
     #[test]

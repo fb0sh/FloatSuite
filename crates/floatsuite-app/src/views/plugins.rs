@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use cpui::{FileDialog, IconName, Tone, Ui};
 use floatsuite_plugin::{
-    BUILTIN_TEMPLATES, PluginLogLevel, PluginOrigin, PluginStatus, bundle_dir_for_entry,
+    PluginLogLevel, PluginOrigin, PluginStatus, builtin_templates, bundle_dir_for_entry,
 };
 
 use crate::file_dialog::DialogPurpose;
@@ -15,6 +15,7 @@ use crate::views::{active_tab_bg, show_quiet_empty, with_chrome_icons};
 
 enum PluginsUiAction {
     Reload,
+    RestoreBuiltins,
     OpenImportDialog,
     CreateTemplate(usize),
     Select(String),
@@ -71,9 +72,9 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .aria_label("新建插件模板")
                     .response();
                 ui.dropdown_menu(&new_btn).children(|ui| {
-                    for (idx, tpl) in BUILTIN_TEMPLATES.iter().enumerate() {
+                    for (idx, tpl) in builtin_templates().iter().enumerate() {
                         if ui
-                            .menu_item(tpl.title)
+                            .menu_item(format_args!("{} ({})", tpl.display_name, tpl.bundle_name))
                             .icon(IconName::FileCode)
                             .clicked()
                         {
@@ -90,6 +91,18 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     .clicked()
                 {
                     action = Some(PluginsUiAction::OpenImportDialog);
+                }
+
+                if ui
+                    .button("恢复出厂插件")
+                    .icon(IconName::Refresh)
+                    .small()
+                    .ghost()
+                    .aria_label("恢复出厂插件")
+                    .tooltip("恢复被删除的全局出厂插件（不覆盖已修改文件）")
+                    .clicked()
+                {
+                    action = Some(PluginsUiAction::RestoreBuiltins);
                 }
 
                 if ui
@@ -166,9 +179,9 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                         {
                             action = Some(PluginsUiAction::TrustWorkspace);
                         }
-                        for (idx, tpl) in BUILTIN_TEMPLATES.iter().enumerate() {
+                        for (idx, tpl) in builtin_templates().iter().enumerate() {
                             if ui
-                                .button(format_args!("创建：{}", tpl.title))
+                                .button(format_args!("创建：{}", tpl.display_name))
                                 .icon(IconName::FileCode)
                                 .small()
                                 .outline()
@@ -737,6 +750,7 @@ pub fn show_plugins_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     if let Some(act) = action {
         match act {
             PluginsUiAction::Reload => app.reload_plugins(),
+            PluginsUiAction::RestoreBuiltins => app.restore_builtin_plugins(),
             PluginsUiAction::OpenImportDialog => {
                 app.show_file_dialog(
                     ui,
