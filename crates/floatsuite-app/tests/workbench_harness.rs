@@ -9608,6 +9608,25 @@ export function onAction(actionId, ctx) {
             .raw_editor
             .ends_with("a=hello&b=HELLO")
     });
+    // Pressing Undo immediately (without re-clicking the editor) must revert the replacement,
+    // and Redo must restore it!
+    h.frame();
+    h.key(cpui::Key::Undo);
+    h.frame();
+    assert!(
+        h.app.repeaters[&rep_id]
+            .raw_editor
+            .ends_with("a=hello&b=hello"),
+        "Undo shortcut immediately after replaceSelection must restore Repeater buffer"
+    );
+    h.key(cpui::Key::Redo);
+    h.frame();
+    assert!(
+        h.app.repeaters[&rep_id]
+            .raw_editor
+            .ends_with("a=hello&b=HELLO"),
+        "Redo shortcut must re-apply plugin replacement in Repeater"
+    );
 
     // 2) Code Editor: test `ctx.replaceSelection(...)` imperative helper on exact selected range
     h.app.open_file_tab(ws_root.join("notes.txt"));
@@ -9639,6 +9658,15 @@ export function onAction(actionId, ctx) {
     });
     assert!(h.app.files[&file_id].dirty);
     assert!(!h.app.files[&file_id].undo_stack.is_empty());
+    h.frame();
+    h.key(cpui::Key::Undo);
+    h.frame();
+    assert_eq!(
+        h.app.files[&file_id].content,
+        "prefix=hello&dup=hello\n",
+        "Undo shortcut immediately after ctx.replaceSelection must restore editor file"
+    );
+    assert!(!h.app.files[&file_id].dirty);
 
     // 3) Proxy Intercepted Response: test BOTH `replaceSelection` AND `replaceProxy: { raw }`
     h.app.open_proxy_tab();
@@ -9686,6 +9714,13 @@ export function onAction(actionId, ctx) {
         h.app.proxy.editor_head.contains("X-Patched: yes")
             && h.app.proxy.editor_unified.ends_with("patched-body")
     });
+    h.frame();
+    h.key(cpui::Key::Undo);
+    h.frame();
+    assert!(
+        h.app.proxy.editor_unified.ends_with("token=ABC"),
+        "Undo shortcut immediately after replaceProxy.raw must restore previous Proxy buffer"
+    );
 }
 
 

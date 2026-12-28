@@ -10209,6 +10209,7 @@ impl FloatSuiteApp {
                                     file.cursor = target.range.start + norm.len();
                                     file.preferred_col = None;
                                     file.find.cache_valid = false;
+                                    file.pending_focus_editor = true;
                                     file.dirty = file.content != file.saved_content;
                                     dirty_out = Some(file.dirty);
                                     true
@@ -10341,6 +10342,22 @@ impl FloatSuiteApp {
                         self.select_intercept(req_id);
                     }
                     if self.proxy.editor_req_id == Some(req_id) {
+                        let prev_buf = if self.proxy.is_inline_editable() {
+                            self.proxy.editor_unified.clone()
+                        } else {
+                            self.proxy.editor_head.clone()
+                        };
+                        if self.proxy.editor_canvas.undo_stack.len() >= 200 {
+                            self.proxy.editor_canvas.undo_stack.remove(0);
+                        }
+                        self.proxy.editor_canvas.undo_stack.push(EditorSnapshot {
+                            content: prev_buf,
+                            cursor: self.proxy.editor_canvas.cursor,
+                            anchor: self.proxy.editor_canvas.anchor,
+                        });
+                        self.proxy.editor_canvas.redo_stack.clear();
+                        self.proxy.editor_canvas.find.cache_valid = false;
+                        self.proxy.editor_canvas.pending_focus_editor = true;
                         if let Some(auto_cl) = mutation.auto_content_length {
                             self.proxy.auto_content_length = auto_cl;
                         }
@@ -10447,6 +10464,22 @@ impl FloatSuiteApp {
             && let Some(tab_id) = repeater_tab_id
             && let Some(rep) = self.repeaters.get_mut(&tab_id)
         {
+            let prev_buf = if rep.is_inline_editable() {
+                rep.raw_editor.clone()
+            } else {
+                rep.head_text.clone()
+            };
+            if rep.req_canvas.undo_stack.len() >= 200 {
+                rep.req_canvas.undo_stack.remove(0);
+            }
+            rep.req_canvas.undo_stack.push(EditorSnapshot {
+                content: prev_buf,
+                cursor: rep.req_canvas.cursor,
+                anchor: rep.req_canvas.anchor,
+            });
+            rep.req_canvas.redo_stack.clear();
+            rep.req_canvas.find.cache_valid = false;
+            rep.req_canvas.pending_focus_editor = true;
             if let Some(raw_text) = mutation.raw {
                 if let Ok(parsed_doc) = parse_http_file(&raw_text) {
                     rep.scheme = mutation.scheme.unwrap_or(parsed_doc.target.scheme);
@@ -16336,6 +16369,7 @@ fn apply_selection_replace_on_buffer(
     canvas.cursor = range.start + norm.len();
     canvas.preferred_col = None;
     canvas.find.cache_valid = false;
+    canvas.pending_focus_editor = true;
     true
 }
 
@@ -17410,7 +17444,8 @@ mod tests {
         );
         let rep = &app.repeaters[&rep_tab_id];
         assert!(rep.raw_editor.ends_with("token=foo&other=Zm9v"));
-        assert_eq!(rep.req_canvas.undo_stack.len(), 1);
+        // Step 2 (replaceRepeater) + Step 5 (replaceSelection) = 2 undo snapshots
+        assert_eq!(rep.req_canvas.undo_stack.len(), 2);
         assert_eq!(rep.req_canvas.anchor, second_foo);
         assert_eq!(rep.req_canvas.cursor, second_foo + 4);
 
