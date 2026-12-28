@@ -30,6 +30,7 @@ struct SidebarPathsCache {
     ws_plugins_dir: Option<PathBuf>,
     ws_repeater_dir: Option<PathBuf>,
     ws_chat_dir: Option<PathBuf>,
+    ws_conf_dir: Option<PathBuf>,
     ws_data_dir: Option<PathBuf>,
     ws_site_dir: Option<PathBuf>,
     ws_history_db: Option<PathBuf>,
@@ -50,6 +51,7 @@ impl SidebarPathsCache {
             ws_plugins_dir,
             ws_repeater_dir,
             ws_chat_dir,
+            ws_conf_dir,
             ws_data_dir,
             ws_site_dir,
             ws_history_db,
@@ -59,6 +61,7 @@ impl SidebarPathsCache {
             let plugins_dir = ws.plugins_dir();
             let repeater_dir = ws.repeater_dir();
             let chat_dir = ws.chat_dir();
+            let conf_dir = ws.conf_dir();
             let data_dir = ws.data_dir();
             let site_dir = ws.site_dir();
             let site_scope = ws.site_scope_path();
@@ -70,6 +73,7 @@ impl SidebarPathsCache {
                 plugins_dir.clone(),
                 repeater_dir.clone(),
                 chat_dir.clone(),
+                conf_dir.clone(),
                 history_db.clone(),
                 data_dir.clone(),
                 site_dir.clone(),
@@ -82,13 +86,14 @@ impl SidebarPathsCache {
                 Some(plugins_dir),
                 Some(repeater_dir),
                 Some(chat_dir),
+                Some(conf_dir),
                 Some(data_dir),
                 Some(site_dir),
                 Some(history_db),
                 Some(stream_proxy),
             )
         } else {
-            (None, None, None, None, None, None, None, None, None)
+            (None, None, None, None, None, None, None, None, None, None)
         };
         Self {
             ws_root,
@@ -96,6 +101,7 @@ impl SidebarPathsCache {
             ws_plugins_dir,
             ws_repeater_dir,
             ws_chat_dir,
+            ws_conf_dir,
             ws_data_dir,
             ws_site_dir,
             ws_history_db,
@@ -270,6 +276,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let ws_plugins_dir = paths_cache.ws_plugins_dir.as_deref();
     let ws_repeater_dir = paths_cache.ws_repeater_dir.as_deref();
     let ws_chat_dir = paths_cache.ws_chat_dir.as_deref();
+    let ws_conf_dir = paths_cache.ws_conf_dir.as_deref();
     let ws_data_dir = paths_cache.ws_data_dir.as_deref();
     let ws_site_dir = paths_cache.ws_site_dir.as_deref();
     let ws_history_db = paths_cache.ws_history_db.as_deref();
@@ -305,6 +312,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 &pinned_path,
                 global_root,
                 ws_chat_dir,
+                ws_conf_dir,
                 ws_data_dir,
                 ws_site_dir,
                 kind,
@@ -354,6 +362,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 first,
                 global_root,
                 ws_chat_dir,
+                ws_conf_dir,
                 ws_data_dir,
                 ws_site_dir,
                 kind,
@@ -693,6 +702,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         plugins_dir: ws_plugins_dir,
                         repeater_dir: ws_repeater_dir,
                         chat_dir: ws_chat_dir,
+                        conf_dir: ws_conf_dir,
                         data_dir: ws_data_dir,
                         site_dir: ws_site_dir,
                         global_root,
@@ -1831,6 +1841,7 @@ struct TreeRenderCtx<'a> {
     plugins_dir: Option<&'a Path>,
     repeater_dir: Option<&'a Path>,
     chat_dir: Option<&'a Path>,
+    conf_dir: Option<&'a Path>,
     data_dir: Option<&'a Path>,
     site_dir: Option<&'a Path>,
     global_root: &'a Path,
@@ -2673,6 +2684,7 @@ fn render_tree_node(
             dir_path,
             ctx.global_root,
             ctx.chat_dir,
+            ctx.conf_dir,
             ctx.data_dir,
             ctx.site_dir,
             renderable_kind,
@@ -3255,7 +3267,7 @@ fn render_file_context_menu(
         }
         if (is_http_file || is_resp_file)
             && ui
-                .menu_item("发送到 Repeater")
+                .menu_item("保存为 Request")
                 .icon(IconName::Send)
                 .clicked()
         {
@@ -3574,10 +3586,12 @@ pub(crate) fn icon_for_file(path: &Path, history_db: Option<&Path>) -> IconName 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn icon_for_dir(
     dir_path: &Path,
     global_root: &Path,
     chat_dir: Option<&Path>,
+    conf_dir: Option<&Path>,
     data_dir: Option<&Path>,
     site_dir: Option<&Path>,
     renderable_kind: Option<RenderableDirKind>,
@@ -3587,6 +3601,8 @@ fn icon_for_dir(
         IconName::Globe
     } else if chat_dir == Some(dir_path) {
         IconName::MessageSquare
+    } else if conf_dir == Some(dir_path) {
+        IconName::Settings
     } else if data_dir == Some(dir_path) {
         IconName::Database
     } else if site_dir == Some(dir_path)
@@ -3727,15 +3743,17 @@ mod tests {
     fn dot_floatsuite_data_dir_renders_with_database_icon() {
         let global_root = Path::new("/home/user/.floatsuite");
         let chat_dir = Path::new("/ws/.floatsuite/chat");
+        let conf_dir = Path::new("/ws/.floatsuite/conf");
         let data_dir = Path::new("/ws/.floatsuite/data");
         let site_dir = Path::new("/ws/.floatsuite/site");
-        let other_dir = Path::new("/ws/.floatsuite/repeater");
+        let other_dir = Path::new("/ws/.floatsuite/requests");
 
         assert_eq!(
             icon_for_dir(
                 data_dir,
                 global_root,
                 Some(chat_dir),
+                Some(conf_dir),
                 Some(data_dir),
                 Some(site_dir),
                 None,
@@ -3745,9 +3763,23 @@ mod tests {
         );
         assert_eq!(
             icon_for_dir(
+                conf_dir,
+                global_root,
+                Some(chat_dir),
+                Some(conf_dir),
+                Some(data_dir),
+                Some(site_dir),
+                None,
+                false
+            ),
+            IconName::Settings
+        );
+        assert_eq!(
+            icon_for_dir(
                 chat_dir,
                 global_root,
                 Some(chat_dir),
+                Some(conf_dir),
                 Some(data_dir),
                 Some(site_dir),
                 None,
@@ -3760,6 +3792,7 @@ mod tests {
                 site_dir,
                 global_root,
                 Some(chat_dir),
+                Some(conf_dir),
                 Some(data_dir),
                 Some(site_dir),
                 Some(RenderableDirKind::SiteRoot),
@@ -3772,6 +3805,7 @@ mod tests {
                 other_dir,
                 global_root,
                 Some(chat_dir),
+                Some(conf_dir),
                 Some(data_dir),
                 Some(site_dir),
                 None,

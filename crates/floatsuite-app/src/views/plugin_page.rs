@@ -1045,7 +1045,7 @@ fn render_plugin_page_context_menu(
             }
             if let Some(req) = ctx.request.as_ref() {
                 if ui
-                    .menu_item("发送到 Repeater")
+                    .menu_item("保存为 Request")
                     .icon(IconName::Send)
                     .clicked()
                 {

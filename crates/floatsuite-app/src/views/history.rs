@@ -8,7 +8,7 @@ use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
 use crate::state::{FloatSuiteApp, PayloadViewMode, format_history_url};
 use crate::views::file_editor::{
-    AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
+    AiContextAction, show_ai_context_submenu, show_http_pane_canvas_with_menu,
 };
 use crate::views::plugin_menu::show_plugin_menu_items;
 use crate::views::response_render::{
@@ -450,6 +450,43 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
     }
 }
 
+fn render_history_packet_actions(
+    ui: &mut Ui<'_>,
+    row_id: i64,
+    capture_targets: &[i64],
+    action: &mut Option<HistoryAction>,
+) {
+    if ui
+        .menu_item("保存为 Request")
+        .icon(IconName::Send)
+        .clicked()
+    {
+        *action = Some(HistoryAction::SendToRepeater(row_id));
+    }
+    let site_label = if capture_targets.len() > 1 {
+        format!("收录到 Site ({} 条)", capture_targets.len())
+    } else {
+        "收录到 Site".to_owned()
+    };
+    if ui
+        .menu_item(site_label)
+        .icon(IconName::Globe)
+        .clicked()
+    {
+        *action = Some(HistoryAction::CaptureToSite(capture_targets.to_vec()));
+    }
+    if ui
+        .menu_item("复制为 curl")
+        .icon(IconName::Copy)
+        .clicked()
+    {
+        *action = Some(HistoryAction::CopyCurl(row_id));
+    }
+    if ui.menu_item("复制 URL").icon(IconName::Link).clicked() {
+        *action = Some(HistoryAction::CopyUrlById(row_id));
+    }
+}
+
 fn render_row_context_menu(
     ui: &mut Ui<'_>,
     resp: &cpui::Response,
@@ -471,35 +508,7 @@ fn render_row_context_menu(
     };
     ui.context_menu(resp).children(|ui| {
         *menu_open = true;
-        if ui
-            .menu_item("发送到 Repeater")
-            .icon(IconName::Send)
-            .clicked()
-        {
-            *action = Some(HistoryAction::SendToRepeater(row_id));
-        }
-        let site_label = if delete_targets.len() > 1 {
-            format!("收录到 Site ({} 条)", delete_targets.len())
-        } else {
-            "收录到 Site".to_owned()
-        };
-        if ui
-            .menu_item(site_label)
-            .icon(IconName::Globe)
-            .clicked()
-        {
-            *action = Some(HistoryAction::CaptureToSite(delete_targets.clone()));
-        }
-        if ui
-            .menu_item("复制为 curl")
-            .icon(IconName::Copy)
-            .clicked()
-        {
-            *action = Some(HistoryAction::CopyCurl(row_id));
-        }
-        if ui.menu_item("复制 URL").icon(IconName::Link).clicked() {
-            *action = Some(HistoryAction::CopyUrlById(row_id));
-        }
+        render_history_packet_actions(ui, row_id, &delete_targets, action);
         if let Some(inv) = show_plugin_menu_items(ui, ActionTarget::History, plugin_actions, false, true)
         {
             *action = Some(HistoryAction::RunPluginAction {
@@ -636,12 +645,12 @@ fn show_inspector(
                             }
                             with_chrome_icons(ui, |ui| {
                                 let send_btn = ui
-                                    .button("发送到 Repeater")
+                                    .button("保存为 Request")
                                     .icon(IconName::Send)
                                     .small()
                                     .ghost()
-                                    .aria_label("发送到 Repeater")
-                                    .tooltip("将此请求发送到 Repeater");
+                                    .aria_label("保存为 Request")
+                                    .tooltip("将此请求保存为 Request");
                                 let clicked = if req_w < 380.0 {
                                     send_btn.icon_only().clicked()
                                 } else {
@@ -684,17 +693,21 @@ fn show_inspector(
                             ui.alert(format_args!("{notice}")).warning();
                         });
                     }
-                    let out = show_http_pane_canvas(
+                    let out = show_http_pane_canvas_with_menu(
                         &mut history.req_canvas,
                         &mut history.req_inspector_text,
                         "Request 报文",
                         true,
                         "复制 Request",
-                        Some("发送到 Repeater"),
+                        None,
                         ActionTarget::HistoryRequest,
                         req_plugin_actions,
                         clipboard,
                         ui,
+                        |ui| {
+                            ui.menu_separator();
+                            render_history_packet_actions(ui, selected_id, &[selected_id], action);
+                        },
                     );
                     if out.send_to_repeater_clicked {
                         *action = Some(HistoryAction::SendToRepeater(selected_id));
@@ -785,7 +798,7 @@ fn show_inspector(
                                     native_webview_available,
                                     content_key_salt: 0x4849_5354_u64 ^ (selected_id as u64),
                                     context_menu: Some(RenderContextMenu {
-                                        send_to_repeater_label: "发送到 Repeater",
+                                        send_to_repeater_label: "保存为 Request",
                                         plugin_target: ActionTarget::HistoryResponse,
                                         plugin_actions: resp_plugin_actions,
                                     }),
@@ -839,17 +852,26 @@ fn show_inspector(
                                 ui.alert(format_args!("{notice}")).warning();
                             });
                         }
-                        let out = show_http_pane_canvas(
+                        let out = show_http_pane_canvas_with_menu(
                             &mut history.resp_canvas,
                             &mut history.resp_inspector_text,
                             "Response 报文",
                             true,
                             "复制 Response",
-                            Some("发送到 Repeater"),
+                            None,
                             ActionTarget::HistoryResponse,
                             resp_plugin_actions,
                             clipboard,
                             ui,
+                            |ui| {
+                                ui.menu_separator();
+                                render_history_packet_actions(
+                                    ui,
+                                    selected_id,
+                                    &[selected_id],
+                                    action,
+                                );
+                            },
                         );
                         if out.send_to_repeater_clicked {
                             *action = Some(HistoryAction::SendToRepeater(selected_id));

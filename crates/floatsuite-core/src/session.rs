@@ -323,9 +323,12 @@ fn default_all() -> String {
     "ALL".to_owned()
 }
 
-/// Returns the canonical path `<workspace_root>/.floatsuite/session.json`.
+/// Returns the canonical path `<workspace_root>/.floatsuite/conf/session.json`.
 pub fn session_file_path(workspace_root: &Path) -> PathBuf {
-    workspace_root.join(".floatsuite").join(SESSION_FILENAME)
+    workspace_root
+        .join(".floatsuite")
+        .join("conf")
+        .join(SESSION_FILENAME)
 }
 
 /// Encodes `path` relative to `workspace_root` using `/` separators when inside the workspace;
@@ -348,7 +351,8 @@ pub fn decode_session_path(workspace_root: &Path, stored: &str) -> PathBuf {
     }
 }
 
-/// Loads `<workspace_root>/.floatsuite/session.json` if present and valid.
+/// Loads `<workspace_root>/.floatsuite/conf/session.json` if present and valid (auto-migrating
+/// any legacy `<workspace_root>/.floatsuite/session.json`).
 ///
 /// Returns `Ok(None)` when no session file exists yet; ignores corrupt files gracefully by
 /// returning `Err(...)` so callers can fall back to the default workspace state cleanly.
@@ -356,7 +360,22 @@ pub fn load_workspace_session(workspace_root: &Path) -> Result<Option<WorkspaceS
     let path = session_file_path(workspace_root);
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let legacy = workspace_root.join(".floatsuite").join(SESSION_FILENAME);
+            match fs::read_to_string(&legacy) {
+                Ok(s) => {
+                    if let Some(parent) = path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if fs::write(&path, s.as_bytes()).is_ok() {
+                        let _ = fs::remove_file(&legacy);
+                    }
+                    s
+                }
+                Err(le) if le.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(le) => return Err(format!("read legacy session.json failed: {le}")),
+            }
+        }
         Err(e) => return Err(format!("read session.json failed: {e}")),
     };
     let parsed: WorkspaceSession =

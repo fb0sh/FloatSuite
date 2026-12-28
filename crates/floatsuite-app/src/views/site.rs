@@ -21,7 +21,7 @@ use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
 use crate::state::{FloatSuiteApp, PayloadViewMode, SiteViewSection, format_history_url};
 use crate::views::file_editor::{
-    AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
+    AiContextAction, show_ai_context_submenu, show_http_pane_canvas_with_menu,
 };
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::response_render::{
@@ -965,7 +965,7 @@ fn render_endpoint_row(
                 }
                 ui.context_menu(&hit).children(|ui| {
                     if ui
-                        .menu_item("发送到 Repeater")
+                        .menu_item("保存为 Request")
                         .icon(IconName::Send)
                         .clicked()
                     {
@@ -1198,18 +1198,47 @@ fn show_endpoint_section(
                             });
                         });
                     ui.separator();
+                    let sample_url = snap.meta.as_ref().map(|m| {
+                        let scheme = if m.scheme.is_empty() {
+                            if m.port == 443 { "https" } else { "http" }
+                        } else {
+                            m.scheme.as_str()
+                        };
+                        let default_port = (scheme == "http" && m.port == 80)
+                            || (scheme == "https" && m.port == 443);
+                        if default_port {
+                            format!("{scheme}://{}{}", m.host, m.path)
+                        } else {
+                            format!("{scheme}://{}:{}{}", m.host, m.port, m.path)
+                        }
+                    });
                     let mut req_text = std::mem::take(&mut st.req_canvas.content);
-                    let out = show_http_pane_canvas(
+                    let out = show_http_pane_canvas_with_menu(
                         &mut st.req_canvas,
                         &mut req_text,
                         "Site Request 报文",
                         true,
                         "复制 Request",
-                        Some("发送到 Repeater"),
+                        None,
                         ActionTarget::HistoryRequest,
                         req_plugin_actions,
                         clipboard,
                         ui,
+                        |ui| {
+                            ui.menu_separator();
+                            if ui
+                                .menu_item("保存为 Request")
+                                .icon(IconName::Send)
+                                .clicked()
+                            {
+                                *action = Some(SiteAction::SendSampleToRepeater);
+                            }
+                            if let Some(url) = sample_url.as_ref()
+                                && ui.menu_item("复制 URL").icon(IconName::Link).clicked()
+                            {
+                                *action = Some(SiteAction::CopyText(url.clone()));
+                            }
+                        },
                     );
                     st.req_canvas.content = req_text;
                     if out.send_to_repeater_clicked {
@@ -1297,7 +1326,7 @@ fn show_endpoint_section(
                                     content_key_salt: 0x5349_5445_u64
                                         ^ (sample.response_raw.len() as u64),
                                     context_menu: Some(RenderContextMenu {
-                                        send_to_repeater_label: "发送到 Repeater",
+                                        send_to_repeater_label: "保存为 Request",
                                         plugin_target: ActionTarget::HistoryResponse,
                                         plugin_actions: resp_plugin_actions,
                                     }),
@@ -1346,17 +1375,46 @@ fn show_endpoint_section(
                                 ui.alert(format_args!("{notice}")).warning();
                             });
                         }
-                        let out = show_http_pane_canvas(
+                        let sample_url = snap.meta.as_ref().map(|m| {
+                            let scheme = if m.scheme.is_empty() {
+                                if m.port == 443 { "https" } else { "http" }
+                            } else {
+                                m.scheme.as_str()
+                            };
+                            let default_port = (scheme == "http" && m.port == 80)
+                                || (scheme == "https" && m.port == 443);
+                            if default_port {
+                                format!("{scheme}://{}{}", m.host, m.path)
+                            } else {
+                                format!("{scheme}://{}:{}{}", m.host, m.port, m.path)
+                            }
+                        });
+                        let out = show_http_pane_canvas_with_menu(
                             &mut st.resp_canvas,
                             &mut st.resp_view_text,
                             "Site Response 报文",
                             true,
                             "复制 Response",
-                            Some("发送到 Repeater"),
+                            None,
                             ActionTarget::HistoryResponse,
                             resp_plugin_actions,
                             clipboard,
                             ui,
+                            |ui| {
+                                ui.menu_separator();
+                                if ui
+                                    .menu_item("保存为 Request")
+                                    .icon(IconName::Send)
+                                    .clicked()
+                                {
+                                    *action = Some(SiteAction::SendSampleToRepeater);
+                                }
+                                if let Some(url) = sample_url.as_ref()
+                                    && ui.menu_item("复制 URL").icon(IconName::Link).clicked()
+                                {
+                                    *action = Some(SiteAction::CopyText(url.clone()));
+                                }
+                            },
                         );
                         if out.send_to_repeater_clicked {
                             *action = Some(SiteAction::SendSampleToRepeater);
@@ -1438,7 +1496,7 @@ fn show_history_section(
                                 .icon(IconName::Send)
                                 .small()
                                 .ghost()
-                                .aria_label(format_args!("将历史 #{} 发送到 Repeater", row.id))
+                                .aria_label(format_args!("将历史 #{} 保存为 Request", row.id))
                                 .clicked()
                             {
                                 *action = Some(SiteAction::SendHistoryToRepeater(row.id));
@@ -1446,7 +1504,7 @@ fn show_history_section(
                         });
                     ui.context_menu(&row_resp).children(|ui| {
                         if ui
-                            .menu_item("发送到 Repeater")
+                            .menu_item("保存为 Request")
                             .icon(IconName::Send)
                             .clicked()
                         {

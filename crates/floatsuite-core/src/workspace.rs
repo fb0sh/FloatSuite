@@ -500,6 +500,7 @@ const LEGACY_REPEATER_DIR: &str = "repeater";
 const CHAT_DIR: &str = "chat";
 const PLUGINS_DIR: &str = "plugins";
 const SITE_DIR: &str = "site";
+const CONF_DIR: &str = "conf";
 const RECENT_FILENAME: &str = "recent.json";
 const TRUSTED_WORKSPACES_FILENAME: &str = "trusted-workspaces.json";
 const SIDEBAR_PINS_FILENAME: &str = "sidebar-pins.json";
@@ -1761,6 +1762,7 @@ impl Workspace {
         }
         fs::create_dir_all(&requests_dir)?;
         fs::create_dir_all(meta_dir.join(CHAT_DIR))?;
+        fs::create_dir_all(meta_dir.join(CONF_DIR))?;
         fs::create_dir_all(meta_dir.join(PLUGINS_DIR))?;
         fs::create_dir_all(meta_dir.join(DATA_DIR))?;
         fs::create_dir_all(meta_dir.join(SITE_DIR))?;
@@ -1854,6 +1856,16 @@ impl Workspace {
     /// Returns the path to `<root>/.floatsuite/history.flow`.
     pub fn history_db_path(&self) -> PathBuf {
         self.floatsuite_dir().join(HISTORY_DB_FILENAME)
+    }
+
+    /// Returns the path to `<root>/.floatsuite/conf` (workspace-local preferences & session).
+    pub fn conf_dir(&self) -> PathBuf {
+        self.floatsuite_dir().join(CONF_DIR)
+    }
+
+    /// Returns the path to `<root>/.floatsuite/conf/sidebar-pins.json`.
+    pub fn sidebar_pins_path(&self) -> PathBuf {
+        self.conf_dir().join(SIDEBAR_PINS_FILENAME)
     }
 
     /// Returns the path to `<root>/.floatsuite/data` (per-plugin isolated storage folders).
@@ -3125,9 +3137,7 @@ fn scan_floatsuite_dir_recursive(
             continue;
         };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_transient_meta_file(&name)
-            || (depth == 0 && name.eq_ignore_ascii_case(crate::session::SESSION_FILENAME))
-        {
+        if is_transient_meta_file(&name) {
             continue;
         }
 
@@ -3367,12 +3377,45 @@ impl SidebarPins {
             .into_owned()
     }
 
-    /// Loads the ordered list of existing pinned paths for `ws`, falling back to
-    /// [`Self::default_paths_for`] when this workspace has never customized its pins.
+    /// Loads the ordered list of existing pinned paths for `ws` from
+    /// `<workspace>/.floatsuite/conf/sidebar-pins.json` (auto-migrating any legacy entry from
+    /// global `<config_dir>/sidebar-pins.json`), falling back to [`Self::default_paths_for`]
+    /// when this workspace has never customized its pins.
     pub fn load_for_workspace(config_dir: &Path, ws: &Workspace) -> Vec<PathBuf> {
-        let pins = Self::load(config_dir);
-        let key = Self::workspace_key(&ws.root);
-        let Some(stored) = pins.workspaces.get(&key) else {
+        let local_path = ws.sidebar_pins_path();
+        let stored: Option<Vec<PathBuf>> = if let Ok(content) = fs::read_to_string(&local_path) {
+            serde_json::from_str::<Vec<PathBuf>>(&content).ok()
+        } else {
+            // Auto-migrate legacy global `<config_dir>/sidebar-pins.json` entry into
+            // `<workspace>/.floatsuite/conf/sidebar-pins.json` and prune it from global state.
+            let mut global_pins = Self::load(config_dir);
+            let key = Self::workspace_key(&ws.root);
+            if let Some(legacy_list) = global_pins.workspaces.remove(&key) {
+                let encoded: Vec<PathBuf> = legacy_list
+                    .iter()
+                    .map(|p| {
+                        p.strip_prefix(&ws.root)
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|_| p.clone())
+                    })
+                    .collect();
+                let _ = fs::create_dir_all(ws.conf_dir());
+                if let Ok(json) = serde_json::to_string_pretty(&encoded) {
+                    let _ = atomic_write(&local_path, json.as_bytes());
+                }
+                let global_path = config_dir.join(SIDEBAR_PINS_FILENAME);
+                if global_pins.workspaces.is_empty() {
+                    let _ = fs::remove_file(&global_path);
+                } else if let Ok(json) = serde_json::to_string_pretty(&global_pins) {
+                    let _ = atomic_write(&global_path, json.as_bytes());
+                }
+                Some(encoded)
+            } else {
+                None
+            }
+        };
+
+        let Some(stored) = stored else {
             return Self::default_paths_for(ws);
         };
         let builtins = Self::default_paths_for(ws);
@@ -3397,15 +3440,14 @@ impl SidebarPins {
         resolved
     }
 
-    /// Persists the ordered pinned paths for `ws` into `<config_dir>/sidebar-pins.json`.
+    /// Persists the ordered pinned paths for `ws` into
+    /// `<workspace>/.floatsuite/conf/sidebar-pins.json` using workspace-relative paths.
     pub fn save_for_workspace(
-        config_dir: &Path,
+        _config_dir: &Path,
         ws: &Workspace,
         paths: &[PathBuf],
     ) -> Result<(), WorkspaceError> {
-        fs::create_dir_all(config_dir)?;
-        let mut pins = Self::load(config_dir);
-        let key = Self::workspace_key(&ws.root);
+        fs::create_dir_all(ws.conf_dir())?;
         let encoded: Vec<PathBuf> = paths
             .iter()
             .map(|p| {
@@ -3414,12 +3456,8 @@ impl SidebarPins {
                     .unwrap_or_else(|_| p.clone())
             })
             .collect();
-        pins.workspaces.insert(key, encoded);
-        let serialized = serde_json::to_string_pretty(&pins)?;
-        atomic_write(
-            &config_dir.join(SIDEBAR_PINS_FILENAME),
-            serialized.as_bytes(),
-        )?;
+        let serialized = serde_json::to_string_pretty(&encoded)?;
+        atomic_write(&ws.sidebar_pins_path(), serialized.as_bytes())?;
         Ok(())
     }
 }
@@ -3760,9 +3798,9 @@ mod tests {
             .collect();
         assert_eq!(
             meta_names,
-            vec!["chat", "data", "plugins", "requests", "site", "stream.proxy"]
+            vec!["chat", "conf", "data", "plugins", "requests", "site", "stream.proxy"]
         );
-        assert_eq!(fs_tree[0].children[3].children.len(), 2);
+        assert_eq!(fs_tree[0].children[4].children.len(), 2);
 
         // RecentWorkspaces round-trip and deduplication.
         let cfg_dir = tempfile::tempdir().expect("cfg tempdir");
@@ -3814,6 +3852,7 @@ mod tests {
             meta_entries,
             vec![
                 CHAT_DIR.to_string(),
+                CONF_DIR.to_string(),
                 DATA_DIR.to_string(),
                 PLUGINS_DIR.to_string(),
                 REPEATER_DIR.to_string(),

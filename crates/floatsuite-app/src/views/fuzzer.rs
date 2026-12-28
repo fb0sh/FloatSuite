@@ -17,7 +17,9 @@ use crate::state::{
 };
 use crate::views::file_editor::{
     AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
+    show_http_pane_canvas_with_menu,
 };
+use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::repeater::{show_bar_divider, show_target_address_group};
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
@@ -60,6 +62,17 @@ enum FuzzViewAction {
     OpenInBrowser,
     ToggleExternalResources(bool),
     TemplateAiAction(AiContextAction),
+    TemplatePluginAction {
+        inv: PluginMenuInvocation,
+        selection: Option<String>,
+        selection_range: Option<std::ops::Range<usize>>,
+    },
+    ResultPluginAction {
+        vec_idx: usize,
+        target: ActionTarget,
+        selection: Option<String>,
+        inv: PluginMenuInvocation,
+    },
 }
 
 fn format_bytes(bytes: usize) -> String {
@@ -166,6 +179,8 @@ pub fn show_repeater_fuzzer_view(
     let mut action: Option<FuzzViewAction> = None;
     let native_webview_available = app.preview_webview.is_available(ui);
     let allow_external = app.preview_allow_external;
+    let rep_plugin_actions = app.plugin_actions_for_target(ActionTarget::Repeater);
+    let resp_plugin_actions = app.plugin_actions_for_target(ActionTarget::RepeaterResponse);
     let mut webview_slot = None;
     let mut dropdown_open = false;
     let clipboard = &app.clipboard;
@@ -558,7 +573,7 @@ pub fn show_repeater_fuzzer_view(
                                 "复制请求模板",
                                 None,
                                 ActionTarget::Repeater,
-                                &[],
+                                &rep_plugin_actions,
                                 clipboard,
                                 ui,
                             );
@@ -567,6 +582,13 @@ pub fn show_repeater_fuzzer_view(
                             }
                             if let Some(ai) = out.ai_action {
                                 action = Some(FuzzViewAction::TemplateAiAction(ai));
+                            }
+                            if let Some((inv, selection)) = out.plugin_action {
+                                action = Some(FuzzViewAction::TemplatePluginAction {
+                                    inv,
+                                    selection,
+                                    selection_range: out.plugin_selection_range,
+                                });
                             }
                         });
                     })
@@ -1521,7 +1543,7 @@ pub fn show_repeater_fuzzer_view(
                                                 ui.context_menu(&row_resp).children(|ui| {
                                                     dropdown_open = true;
                                                     if ui
-                                                        .menu_item("发送到新请求")
+                                                        .menu_item("保存为 Request")
                                                         .icon(IconName::Send)
                                                         .clicked()
                                                     {
@@ -1540,6 +1562,22 @@ pub fn show_repeater_fuzzer_view(
                                                             payload_str.clone(),
                                                             "已复制 Payload",
                                                         ));
+                                                    }
+                                                    if let Some(inv) = show_plugin_menu_items(
+                                                        ui,
+                                                        ActionTarget::Repeater,
+                                                        &rep_plugin_actions,
+                                                        false,
+                                                        true,
+                                                    ) {
+                                                        action = Some(
+                                                            FuzzViewAction::ResultPluginAction {
+                                                                vec_idx,
+                                                                target: ActionTarget::Repeater,
+                                                                selection: None,
+                                                                inv,
+                                                            },
+                                                        );
                                                     }
                                                     if let Some(ai) = show_ai_context_submenu(
                                                         ui, true, None, None, true,
@@ -1697,7 +1735,7 @@ pub fn show_repeater_fuzzer_view(
                                                         }
                                                         ui.spacer();
                                                         if ui
-                                                            .button("发送到新请求")
+                                                            .button("保存为 Request")
                                                             .icon(IconName::Send)
                                                             .small()
                                                             .ghost()
@@ -1714,17 +1752,47 @@ pub fn show_repeater_fuzzer_view(
                                                         }
                                                     });
                                                 ui.separator();
-                                                let out = show_http_pane_canvas(
+                                                let sel_payload_copy = sel_meta
+                                                    .as_ref()
+                                                    .map(|(_, p, ..)| p.clone())
+                                                    .unwrap_or_default();
+                                                let out = show_http_pane_canvas_with_menu(
                                                     &mut rep.fuzz.inspector_req_canvas,
                                                     &mut rep.fuzz.inspector_req_text,
                                                     "Fuzzer 请求报文",
                                                     true,
                                                     "复制请求报文",
-                                                    Some("发送到新请求"),
+                                                    None,
                                                     ActionTarget::Repeater,
-                                                    &[],
+                                                    &rep_plugin_actions,
                                                     clipboard,
                                                     ui,
+                                                    |ui| {
+                                                        ui.menu_separator();
+                                                        if ui
+                                                            .menu_item("保存为 Request")
+                                                            .icon(IconName::Send)
+                                                            .clicked()
+                                                        {
+                                                            action = Some(
+                                                                FuzzViewAction::OpenResultInRepeater(
+                                                                    vec_idx,
+                                                                ),
+                                                            );
+                                                        }
+                                                        if !sel_payload_copy.is_empty()
+                                                            && ui
+                                                                .menu_item("复制 Payload")
+                                                                .icon(IconName::Copy)
+                                                                .clicked()
+                                                        {
+                                                            action =
+                                                                Some(FuzzViewAction::CopyText(
+                                                                    sel_payload_copy.clone(),
+                                                                    "已复制 Payload",
+                                                                ));
+                                                        }
+                                                    },
                                                 );
                                                 if out.send_to_repeater_clicked {
                                                     action = Some(
@@ -1737,6 +1805,15 @@ pub fn show_repeater_fuzzer_view(
                                                     action = Some(FuzzViewAction::ResultAiAction(
                                                         vec_idx, ai,
                                                     ));
+                                                }
+                                                if let Some((inv, selection)) = out.plugin_action {
+                                                    action =
+                                                        Some(FuzzViewAction::ResultPluginAction {
+                                                            vec_idx,
+                                                            target: ActionTarget::Repeater,
+                                                            selection,
+                                                            inv,
+                                                        });
                                                 }
                                             });
                                     })
@@ -1795,7 +1872,7 @@ pub fn show_repeater_fuzzer_view(
                                                     });
                                                 ui.separator();
 
-                                                let has_resp = sel_meta.is_some_and(|m| m.5);
+                                                let has_resp = sel_meta.as_ref().is_some_and(|m| m.5);
                                                 if rep.fuzz.inspector_view_mode
                                                     == PayloadViewMode::Render
                                                     && has_resp
@@ -1815,10 +1892,10 @@ pub fn show_repeater_fuzzer_view(
                                                                 context_menu: Some(
                                                                     RenderContextMenu {
                                                                         send_to_repeater_label:
-                                                                            "发送到新请求",
+                                                                            "保存为 Request",
                                                                         plugin_target:
                                                                             ActionTarget::RepeaterResponse,
-                                                                        plugin_actions: &[],
+                                                                        plugin_actions: &resp_plugin_actions,
                                                                     },
                                                                 ),
                                                             },
@@ -1869,8 +1946,17 @@ pub fn show_repeater_fuzzer_view(
                                                                     );
                                                                 }
                                                                 RenderViewAction::RunPluginAction(
-                                                                    _,
-                                                                ) => {}
+                                                                    inv,
+                                                                ) => {
+                                                                    action = Some(
+                                                                        FuzzViewAction::ResultPluginAction {
+                                                                            vec_idx,
+                                                                            target: ActionTarget::RepeaterResponse,
+                                                                            selection: None,
+                                                                            inv,
+                                                                        },
+                                                                    );
+                                                                }
                                                             }
                                                         }
                                                     } else {
@@ -1896,17 +1982,47 @@ pub fn show_repeater_fuzzer_view(
                                                             },
                                                         );
                                                     }
-                                                    let out = show_http_pane_canvas(
+                                                    let sel_payload_copy = sel_meta
+                                                        .as_ref()
+                                                        .map(|(_, p, ..)| p.clone())
+                                                        .unwrap_or_default();
+                                                    let out = show_http_pane_canvas_with_menu(
                                                         &mut rep.fuzz.inspector_resp_canvas,
                                                         &mut rep.fuzz.inspector_resp_text,
                                                         "Fuzzer 响应报文",
                                                         true,
                                                         "复制响应报文",
-                                                        Some("发送到新请求"),
+                                                        None,
                                                         ActionTarget::RepeaterResponse,
-                                                        &[],
+                                                        &resp_plugin_actions,
                                                         clipboard,
                                                         ui,
+                                                        |ui| {
+                                                            ui.menu_separator();
+                                                            if ui
+                                                                .menu_item("保存为 Request")
+                                                                .icon(IconName::Send)
+                                                                .clicked()
+                                                            {
+                                                                action = Some(
+                                                                    FuzzViewAction::OpenResultInRepeater(
+                                                                        vec_idx,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            if !sel_payload_copy.is_empty()
+                                                                && ui
+                                                                    .menu_item("复制 Payload")
+                                                                    .icon(IconName::Copy)
+                                                                    .clicked()
+                                                            {
+                                                                action =
+                                                                    Some(FuzzViewAction::CopyText(
+                                                                        sel_payload_copy.clone(),
+                                                                        "已复制 Payload",
+                                                                    ));
+                                                            }
+                                                        },
                                                     );
                                                     if out.send_to_repeater_clicked {
                                                         action = Some(
@@ -1920,6 +2036,19 @@ pub fn show_repeater_fuzzer_view(
                                                             FuzzViewAction::ResultAiAction(
                                                                 vec_idx, ai,
                                                             ),
+                                                        );
+                                                    }
+                                                    if let Some((inv, selection)) =
+                                                        out.plugin_action
+                                                    {
+                                                        action = Some(
+                                                            FuzzViewAction::ResultPluginAction {
+                                                                vec_idx,
+                                                                target:
+                                                                    ActionTarget::RepeaterResponse,
+                                                                selection,
+                                                                inv,
+                                                            },
                                                         );
                                                     }
                                                 }
@@ -2027,6 +2156,37 @@ pub fn show_repeater_fuzzer_view(
                 app.preview_allow_external = allow;
             }
             FuzzViewAction::TemplateAiAction(ai) => app.trigger_repeater_ai_action(rep_id, ai),
+            FuzzViewAction::TemplatePluginAction {
+                inv,
+                selection,
+                selection_range,
+            } => app.trigger_repeater_plugin_action(
+                tab_id,
+                rep_id,
+                ActionTarget::Repeater,
+                selection,
+                selection_range,
+                !inline_editable,
+                inv.plugin_id,
+                inv.plugin_name,
+                inv.action_id,
+                inv.action_title,
+            ),
+            FuzzViewAction::ResultPluginAction {
+                vec_idx,
+                target,
+                selection,
+                inv,
+            } => app.trigger_fuzz_result_plugin_action(
+                rep_id,
+                vec_idx,
+                target,
+                selection,
+                inv.plugin_id,
+                inv.plugin_name,
+                inv.action_id,
+                inv.action_title,
+            ),
         }
     }
 }

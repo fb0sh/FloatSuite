@@ -12602,7 +12602,7 @@ impl FloatSuiteApp {
             open_repeater: Some(spec),
             ..Default::default()
         };
-        self.apply_plugin_action_effects("插件页", "发送到 Repeater", None, None, effects);
+        self.apply_plugin_action_effects("插件页", "保存为 Request", None, None, effects);
     }
 
     /// Sends a plugin page row/node [`PluginUiItemContext`] to the AI assistant sidebar.
@@ -14856,7 +14856,7 @@ impl FloatSuiteApp {
                     self.tree_expanded.insert(fs_dir);
                     self.tree_expanded.insert(repeater_dir);
                     self.open_repeater_file(created_path);
-                    self.status_message = Some("已发送到 Repeater".to_owned());
+                    self.status_message = Some("已保存为 Request".to_owned());
                     return;
                 }
                 Err(err) => {
@@ -15353,6 +15353,57 @@ impl FloatSuiteApp {
         if let Some((label, req_text, resp_text)) = packet {
             self.dispatch_http_ai_action(label, Some(&req_text), resp_text.as_deref(), action);
         }
+    }
+
+    /// Triggers a plugin right-click action on a Fuzzer result row or its Request/Response inspector.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trigger_fuzz_result_plugin_action(
+        &mut self,
+        rep_id: u64,
+        result_vec_idx: usize,
+        target: ActionTarget,
+        selection: Option<String>,
+        plugin_id: String,
+        plugin_name: String,
+        action_id: String,
+        action_title: String,
+    ) {
+        let Some(rep) = self.repeaters.get(&rep_id) else {
+            return;
+        };
+        let Some(item) = rep.fuzz.results.get(result_vec_idx) else {
+            return;
+        };
+        let fallback_target = rep.validated_target().ok();
+        let req_text = String::from_utf8_lossy(&item.request_raw);
+        let request = parse_raw_http_request_to_doc(&req_text, fallback_target)
+            .map(|doc| http_doc_to_action_request(&doc));
+        let response = item.response.as_ref().map(|r| ActionResponseData {
+            status: r.status_code,
+            reason: r.reason.clone(),
+            headers: parse_raw_header_pairs(&r.raw_head),
+            body: std::sync::Arc::from(r.body.as_slice()),
+            content_encoding: r.content_encoding.clone(),
+        });
+        let ctx = ActionContext {
+            target,
+            history: None,
+            request,
+            response,
+            file: None,
+            folder: None,
+            selection,
+        };
+        self.backend.run_plugin_action(
+            plugin_id,
+            plugin_name,
+            action_id,
+            action_title,
+            None,
+            None,
+            None,
+            ctx,
+        );
     }
 
     /// Attaches the current Fuzzer request template and marked `§...§` positions to the AI

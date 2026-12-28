@@ -334,7 +334,7 @@ fn history_filter_inspect_and_send_to_repeater_creates_http_file() {
     assert!(h.app.history.resp_inspector_text.contains("\"token\": \"xyz\""));
 
     // Send to Repeater -> creates .http file in <workspace>/repeater/ and switches tab
-    h.click(Role::Button, "发送到 Repeater");
+    h.click(Role::Button, "保存为 Request");
     let repeater_dir = dir.path().join(".floatsuite").join("requests");
     let created: Vec<_> = fs::read_dir(&repeater_dir)
         .expect("repeater dir exists")
@@ -2485,7 +2485,7 @@ fn stream_proxy_file_opens_burp_queue_table_and_right_click_sends_to_repeater() 
 
     // Right-click 2nd row -> Send to Repeater
     h.secondary_click(Role::Label, "https://second.example.com/second");
-    h.click(Role::MenuItem, "发送到 Repeater");
+    h.click(Role::MenuItem, "保存为 Request");
     assert_eq!(h.app.repeaters.len(), 1);
     let rep = h.app.repeaters.values().next().expect("repeater created");
     assert_eq!(rep.host, "second.example.com");
@@ -3144,7 +3144,7 @@ fn toml_visual_editor_edits_config_and_generic_files_with_source_toggle_and_hot_
     .expect("write .mise.toml");
 
     let mut h = Harness::with(
-        Setup::new().size(1280, 800),
+        Setup::new().size(1280, 960),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
@@ -5629,7 +5629,7 @@ export function onEvent(eventId, payload) {
         "custom plugin contextMenu item missing"
     );
     assert!(
-        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        h.find(Role::MenuItem, "保存为 Request").is_some(),
         "built-in Send to Repeater missing"
     );
     assert!(
@@ -5663,7 +5663,7 @@ export function onEvent(eventId, payload) {
     // 5) Right-click row -> "发送到 Repeater" opens new Repeater tab with exact target & Cookie
     h.secondary_click(Role::Label, "10.66.66.2");
     h.frame();
-    h.click(Role::MenuItem, "发送到 Repeater");
+    h.click(Role::MenuItem, "保存为 Request");
     h.frame();
     let active_rep = h
         .app
@@ -7990,7 +7990,20 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
         ]
     );
 
-    // Order is persisted to disk (`sidebar-pins.json`) and survives workspace reload.
+    // Order is persisted to workspace-local `.floatsuite/conf/sidebar-pins.json` (not global!)
+    // and survives workspace reload.
+    assert!(
+        dir.path().join(".floatsuite/conf/sidebar-pins.json").is_file(),
+        "sidebar-pins.json must be stored in workspace .floatsuite/conf/"
+    );
+    assert!(
+        !h.app
+            .backend
+            .config_dir()
+            .join("sidebar-pins.json")
+            .exists(),
+        "sidebar-pins.json must NOT be written into global ~/.floatsuite/"
+    );
     let ws_root = dir.path().to_path_buf();
     h.app.open_workspace(ws_root).expect("reopen workspace");
     h.frame();
@@ -9334,14 +9347,17 @@ export function render() {
     h.secondary_click(Role::MultilineTextInput, "Request 报文");
     h.frame();
     assert!(
-        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
-        "History Request canvas must offer '发送到 Repeater'"
+        h.find(Role::MenuItem, "保存为 Request").is_some()
+            && h.find(Role::MenuItem, "收录到 Site").is_some()
+            && h.find(Role::MenuItem, "复制为 curl").is_some()
+            && h.find(Role::MenuItem, "复制 URL").is_some(),
+        "History Request canvas must share the exact same packet actions as History rows"
     );
     assert!(
         h.find(Role::MenuItem, "报文探测 · 报文插件处理").is_some(),
         "History Request canvas must offer plugin action"
     );
-    h.click(Role::MenuItem, "发送到 Repeater");
+    h.click(Role::MenuItem, "保存为 Request");
     h.frame();
     assert!(
         matches!(
@@ -9380,7 +9396,7 @@ export function render() {
     h.secondary_click(Role::MultilineTextInput, "Response 报文");
     h.frame();
     assert!(
-        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        h.find(Role::MenuItem, "保存为 Request").is_some(),
         "History Response canvas must offer '发送到 Repeater'"
     );
     h.click(Role::MenuItem, "报文探测 · 报文插件处理");
@@ -9408,7 +9424,7 @@ export function render() {
     h.secondary_click(Role::MultilineTextInput, "Site Request 报文");
     h.frame();
     assert!(
-        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        h.find(Role::MenuItem, "保存为 Request").is_some(),
         "Site Request canvas must offer '发送到 Repeater'"
     );
     h.click(Role::MenuItem, "报文探测 · 报文插件处理");
@@ -9423,14 +9439,14 @@ export function render() {
     h.secondary_click(Role::MultilineTextInput, "Site Response 报文");
     h.frame();
     assert!(
-        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        h.find(Role::MenuItem, "保存为 Request").is_some(),
         "Site Response canvas must offer '发送到 Repeater'"
     );
     assert!(
         h.find(Role::MenuItem, "报文探测 · 报文插件处理").is_some(),
         "Site Response canvas must offer plugin action"
     );
-    h.click(Role::MenuItem, "发送到 Repeater");
+    h.click(Role::MenuItem, "保存为 Request");
     h.frame();
     assert_eq!(
         h.app.repeaters.len(),
@@ -9470,8 +9486,12 @@ export function render() {
     h.secondary_click(Role::MultilineTextInput, "拦截响应报文");
     h.frame();
     assert!(
-        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
-        "Proxy intercepted Response canvas must offer '发送到 Repeater'"
+        h.find(Role::MenuItem, "保存为 Request").is_some()
+            && h.find(Role::MenuItem, "Forward").is_some()
+            && h.find(Role::MenuItem, "Drop").is_some()
+            && h.find(Role::MenuItem, "复制 URL").is_some()
+            && h.find(Role::MenuItem, "复制为 cURL").is_some(),
+        "Proxy intercepted Response canvas must expose the same Proxy actions as queue rows"
     );
     h.click(Role::MenuItem, "报文探测 · 报文插件处理");
     pump_until(&mut h, Duration::from_secs(3), |h| {
@@ -9485,10 +9505,10 @@ export function render() {
     h.secondary_click(Role::MultilineTextInput, "拦截关联请求报文");
     h.frame();
     assert!(
-        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        h.find(Role::MenuItem, "保存为 Request").is_some(),
         "Proxy associated Request canvas must offer '发送到 Repeater'"
     );
-    h.click(Role::MenuItem, "发送到 Repeater");
+    h.click(Role::MenuItem, "保存为 Request");
     h.frame();
     assert_eq!(h.app.repeaters.len(), rep_count_before_proxy + 1);
     if let Some(TabKind::Repeater(rid)) = h
@@ -9519,14 +9539,14 @@ export function render() {
     h.secondary_click(Role::Label, "无Context探测报文");
     h.frame();
     assert!(
-        h.find(Role::MenuItem, "发送到 Repeater").is_some(),
+        h.find(Role::MenuItem, "保存为 Request").is_some(),
         "PluginPage http_view without explicit context must still offer '发送到 Repeater'"
     );
     assert!(
         h.find(Role::MenuItem, "插件").is_some(),
         "PluginPage http_view without explicit context must still offer plugin submenu"
     );
-    h.click(Role::MenuItem, "发送到 Repeater");
+    h.click(Role::MenuItem, "保存为 Request");
     h.frame();
     if let Some(TabKind::Repeater(rid)) = h
         .app
@@ -10138,7 +10158,7 @@ fn repeater_integrated_fuzzer_marks_payloads_runs_concurrently_filters_and_opens
         h.app.repeaters[&rep_id].fuzz.results[admin_idx].note,
         "越权疑似命中"
     );
-    h.click(Role::Button, "发送到新请求");
+    h.click(Role::Button, "保存为 Request");
     h.frame();
     assert_eq!(h.app.tabs.len(), tabs_before + 1);
     let new_rep_id = match h
@@ -10422,8 +10442,8 @@ fn reopening_same_workspace_restores_tabs_layout_unsaved_files_scratch_buffers_a
     }
 
     assert!(
-        ws_a.join(".floatsuite/session.json").is_file(),
-        "session.json must be persisted inside .floatsuite/"
+        ws_a.join(".floatsuite/conf/session.json").is_file(),
+        "session.json must be persisted inside .floatsuite/conf/"
     );
 
     // --- Session 2: fresh FloatSuiteApp reopens ws-a -> EVERYTHING restores cleanly! ---
@@ -10433,16 +10453,20 @@ fn reopening_same_workspace_restores_tabs_layout_unsaved_files_scratch_buffers_a
     );
     h2.frame();
 
-    // `session.json` must stay hidden from the `.floatsuite` sidebar tree.
-    let has_session_in_tree = h2
+    // `.floatsuite/conf/` and its `session.json` are intentionally visible in the sidebar tree.
+    let conf_node = h2
         .app
         .floatsuite_tree
         .iter()
         .flat_map(|n| &n.children)
-        .any(|c| c.name.eq_ignore_ascii_case("session.json"));
+        .find(|c| c.name.eq_ignore_ascii_case("conf"))
+        .expect(".floatsuite/conf directory must be visible in sidebar tree");
     assert!(
-        !has_session_in_tree,
-        "internal .floatsuite/session.json must not clutter the sidebar tree"
+        conf_node
+            .children
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case("session.json")),
+        ".floatsuite/conf/session.json must be visible under conf/"
     );
 
     // Layout & AI draft restored

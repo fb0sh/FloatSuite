@@ -542,6 +542,38 @@ pub(crate) fn show_http_pane_canvas(
     clipboard: &Clipboard,
     ui: &mut Ui<'_>,
 ) -> EditorCanvasOutcome {
+    show_http_pane_canvas_with_menu(
+        editor,
+        text,
+        aria_label,
+        read_only,
+        copy_all_label,
+        send_to_repeater_label,
+        plugin_target,
+        plugin_actions,
+        clipboard,
+        ui,
+        |_| {},
+    )
+}
+
+/// Same as [`show_http_pane_canvas`], while allowing the caller to inject domain-specific packet
+/// actions (e.g., Proxy Forward/Drop/Don't-intercept/Copy-URL/cURL, History Capture-to-Site/cURL)
+/// so right-clicking the packet editor exposes the exact same actions as right-clicking its list row.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_http_pane_canvas_with_menu(
+    editor: &mut FileTabState,
+    text: &mut String,
+    aria_label: &str,
+    read_only: bool,
+    copy_all_label: &str,
+    send_to_repeater_label: Option<&str>,
+    plugin_target: ActionTarget,
+    plugin_actions: &[ResolvedPluginMenuAction],
+    clipboard: &Clipboard,
+    ui: &mut Ui<'_>,
+    mut extra_menu: impl FnMut(&mut Ui<'_>),
+) -> EditorCanvasOutcome {
     std::mem::swap(&mut editor.content, text);
     let outcome = show_code_canvas_core(
         editor,
@@ -556,6 +588,7 @@ pub(crate) fn show_http_pane_canvas(
         plugin_actions,
         clipboard,
         ui,
+        &mut extra_menu,
     );
     std::mem::swap(&mut editor.content, text);
     outcome
@@ -575,7 +608,8 @@ pub(crate) fn show_code_canvas(
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("http") || e.eq_ignore_ascii_case("resp"));
     let is_http_req = ext_is_http || looks_like_http_request_text(&file.content);
-    let send_label = is_http_req.then_some("发送到 Repeater");
+    let send_label = is_http_req.then_some("保存为 Request");
+    let mut noop = |_: &mut Ui<'_>| {};
     show_code_canvas_core(
         file,
         "文件内容 ",
@@ -589,6 +623,7 @@ pub(crate) fn show_code_canvas(
         editor_plugin_actions,
         clipboard,
         ui,
+        &mut noop,
     )
 }
 
@@ -606,6 +641,7 @@ fn show_code_canvas_core(
     editor_plugin_actions: &[ResolvedPluginMenuAction],
     clipboard: &Clipboard,
     ui: &mut Ui<'_>,
+    extra_menu: &mut dyn FnMut(&mut Ui<'_>),
 ) -> EditorCanvasOutcome {
     let t = ui.theme();
     let is_dark = t.is_dark();
@@ -1951,6 +1987,7 @@ fn show_code_canvas_core(
                 send_to_repeater_clicked = true;
             }
         }
+        extra_menu(ui);
         if let Some(inv) = show_plugin_menu_items(
             ui,
             plugin_target,
