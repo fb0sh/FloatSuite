@@ -340,9 +340,19 @@ pub struct FileClipboard {
 /// Modal prompt active in the left sidebar (New File, New Folder, Rename).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarModal {
-    NewFile { parent_dir: PathBuf, is_http: bool },
-    NewFolder { parent_dir: PathBuf },
-    Rename { target: PathBuf },
+    NewFile {
+        parent_dir: PathBuf,
+        is_http: bool,
+        in_pinned: bool,
+    },
+    NewFolder {
+        parent_dir: PathBuf,
+        in_pinned: bool,
+    },
+    Rename {
+        target: PathBuf,
+        in_pinned: bool,
+    },
 }
 
 /// Active theme variant.
@@ -634,6 +644,9 @@ pub struct FileTabState {
     pub undo_stack: Vec<EditorSnapshot>,
     pub redo_stack: Vec<EditorSnapshot>,
     pub is_config_toml: bool,
+    /// `true` when this tab is an untitled in-memory scratch buffer not yet backed by a disk file
+    /// (e.g. opened from an AI assistant reply via "在编辑器里打开"); saving opens a Save As dialog.
+    pub is_scratch: bool,
     pub toml_mode: TomlEditMode,
     pub toml_array_drafts: HashMap<String, String>,
     pub toml_add_key: String,
@@ -686,6 +699,7 @@ impl FileTabState {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             is_config_toml: false,
+            is_scratch: false,
             toml_mode: if is_toml {
                 TomlEditMode::Visual
             } else {
@@ -2644,6 +2658,9 @@ pub struct FloatSuiteApp {
     pub pending_toasts: VecDeque<(String, cpui::Tone)>,
     pub notices: NoticeCenterState,
     pub pending_ca_export_format: Option<CaExportFormat>,
+    pub pending_save_scratch_tab_id: Option<u64>,
+    pub pending_save_scratch_dialog: Option<(u64, String)>,
+    scratch_seq: u64,
     pub ca_cert_display: String,
     pub backend: BackendBridge,
     pub clipboard: Clipboard,
@@ -2909,6 +2926,9 @@ impl FloatSuiteApp {
             pending_toasts: VecDeque::new(),
             notices: NoticeCenterState::default(),
             pending_ca_export_format: None,
+            pending_save_scratch_tab_id: None,
+            pending_save_scratch_dialog: None,
+            scratch_seq: 0,
             ca_cert_display,
             backend,
             clipboard,
@@ -5037,7 +5057,11 @@ impl FloatSuiteApp {
     /// Opens a plain-text file tab (or focuses it if already open).
     pub fn open_file_tab(&mut self, path: PathBuf) {
         self.tree_selected = Some(path.clone());
-        if let Some((&tab_id, _)) = self.files.iter().find(|(_, st)| st.path == path) {
+        if let Some((&tab_id, _)) = self
+            .files
+            .iter()
+            .find(|(_, st)| !st.is_scratch && st.path == path)
+        {
             self.active_tab_id = Some(tab_id);
             return;
         }
@@ -5079,6 +5103,105 @@ impl FloatSuiteApp {
                 self.plugins.list = self.backend.plugin_manager().list_plugins();
             }
             _ => {}
+        }
+    }
+
+    /// Opens a fresh untitled scratch editor buffer pre-filled with `content` so the user can
+    /// freely edit, copy, or Save As to disk (e.g. from an AI reply's "在编辑器里打开" button).
+    pub fn open_scratch_editor_tab(&mut self, title_prefix: &str, ext: &str, content: String) {
+        self.scratch_seq = self.scratch_seq.saturating_add(1);
+        let seq = self.scratch_seq;
+        let id = self.alloc_tab_id();
+        let ext_clean = ext.trim_start_matches('.');
+        let title = if ext_clean.is_empty() {
+            format!("{title_prefix} {seq}")
+        } else {
+            format!("{title_prefix} {seq}.{ext_clean}")
+        };
+        let virtual_path = if ext_clean.is_empty() {
+            PathBuf::from(format!("scratch-{id}"))
+        } else {
+            PathBuf::from(format!("scratch-{id}.{ext_clean}"))
+        };
+        let mut st = FileTabState::new(virtual_path, content, None, false);
+        st.is_scratch = true;
+        st.md_mode = MarkdownViewMode::Source;
+        st.pending_focus_editor = true;
+        self.files.insert(id, st);
+        self.tabs
+            .push(TabEntry::new(id, TabKind::File(id), title, false));
+        self.active_tab_id = Some(id);
+    }
+
+    /// Persists a scratch editor buffer to the user-chosen `dest` path and promotes it into a
+    /// normal file-backed tab.
+    pub fn save_scratch_file_tab_to(&mut self, tab_id: u64, dest: PathBuf) {
+        let content_to_write = match self.files.get_mut(&tab_id) {
+            Some(file) => {
+                if let Some((start_line, end_line)) = file.md_editing_block.take() {
+                    let updated = replace_source_lines_for_save(
+                        &file.content,
+                        start_line,
+                        end_line,
+                        &file.md_editing_draft,
+                    );
+                    file.md_editing_draft.clear();
+                    if updated != file.content {
+                        file.undo_stack.push(EditorSnapshot {
+                            content: file.content.clone(),
+                            cursor: file.cursor,
+                            anchor: file.anchor,
+                        });
+                        file.redo_stack.clear();
+                        file.content = updated;
+                        file.bump_content_rev();
+                        file.clamp_offsets();
+                    }
+                }
+                file.content.clone()
+            }
+            None => return,
+        };
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        match fs::write(&dest, &content_to_write) {
+            Ok(()) => {
+                let label = file_label(&dest);
+                let is_config_toml = self.is_config_toml_path(&dest);
+                if let Some(file) = self.files.get_mut(&tab_id) {
+                    file.path = dest.clone();
+                    file.is_scratch = false;
+                    file.is_config_toml = is_config_toml;
+                    file.saved_content = content_to_write;
+                    file.dirty = false;
+                    file.error = None;
+                }
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.title = label.clone();
+                    tab.dirty = false;
+                }
+                self.status_message = Some(format!("已保存 {label}"));
+                self.refresh_file_tree();
+                let in_plugins = self.is_plugin_js_path(&dest)
+                    || self
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|ws| dest.starts_with(ws.plugins_dir()))
+                    || dest.starts_with(self.backend.plugin_manager().global_dir());
+                if in_plugins {
+                    self.reload_plugins();
+                }
+            }
+            Err(err) => {
+                let msg = format!("保存失败: {err}");
+                if let Some(file) = self.files.get_mut(&tab_id) {
+                    file.error = Some(msg.clone());
+                }
+                self.status_message = Some(msg);
+            }
         }
     }
 
@@ -6970,24 +7093,28 @@ impl FloatSuiteApp {
             match tab.kind {
                 TabKind::File(fid) => {
                     if let Some(file) = self.files.get(&fid) {
-                        let rel = file
-                            .path
-                            .strip_prefix(&ws.root)
-                            .unwrap_or(&file.path)
-                            .to_string_lossy()
-                            .replace('\\', "/");
-                        lines.push(format!("active_tab: file ({rel})"));
-                        if let Some(info) = self.plugin_info_for_path(&file.path) {
-                            lines.push(format!("active_plugin_id: {}", info.manifest.id));
-                            if let PluginStatus::Error(err) = &info.status {
-                                lines.push(format!("active_plugin_compile_error: {err}"));
-                            }
-                            if let Some(render_err) = self
-                                .plugin_pages
-                                .get(&info.manifest.id)
-                                .and_then(|st| st.error.as_deref())
-                            {
-                                lines.push(format!("active_plugin_render_error: {render_err}"));
+                        if file.is_scratch {
+                            lines.push(format!("active_tab: scratch buffer ({})", tab.title));
+                        } else {
+                            let rel = file
+                                .path
+                                .strip_prefix(&ws.root)
+                                .unwrap_or(&file.path)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            lines.push(format!("active_tab: file ({rel})"));
+                            if let Some(info) = self.plugin_info_for_path(&file.path) {
+                                lines.push(format!("active_plugin_id: {}", info.manifest.id));
+                                if let PluginStatus::Error(err) = &info.status {
+                                    lines.push(format!("active_plugin_compile_error: {err}"));
+                                }
+                                if let Some(render_err) = self
+                                    .plugin_pages
+                                    .get(&info.manifest.id)
+                                    .and_then(|st| st.error.as_deref())
+                                {
+                                    lines.push(format!("active_plugin_render_error: {render_err}"));
+                                }
                             }
                         }
                     }
@@ -7648,16 +7775,24 @@ impl FloatSuiteApp {
             return;
         }
         let cfg = self.build_ai_chat_config();
+        let prompt_for_wire = match self.workspace.as_ref() {
+            Some(ws) if prompt.contains('@') => crate::ai_tools::expand_prompt_file_mentions(
+                &ws.root,
+                Some(&self.global_dir.root),
+                &prompt,
+            ),
+            _ => prompt.clone(),
+        };
         let (context_label, wire_content) = match attached {
             Some(ctx) => {
-                let wire = if prompt.is_empty() {
+                let wire = if prompt_for_wire.is_empty() {
                     ctx.payload
                 } else {
-                    format!("{}\n\n{}", ctx.payload, prompt)
+                    format!("{}\n\n{}", ctx.payload, prompt_for_wire)
                 };
                 (Some(ctx.label), wire)
             }
-            None => (None, prompt.clone()),
+            None => (None, prompt_for_wire),
         };
         self.ai.next_msg_id = self.ai.next_msg_id.saturating_add(1);
         let user_id = self.ai.next_msg_id;
@@ -9999,6 +10134,16 @@ impl FloatSuiteApp {
         };
         match kind {
             TabKind::File(id) => {
+                if self.files.get(&id).is_some_and(|f| f.is_scratch) {
+                    let suggested = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == active_id)
+                        .map(|t| t.title.clone())
+                        .unwrap_or_else(|| "AI-reply.md".to_owned());
+                    self.pending_save_scratch_dialog = Some((id, suggested));
+                    return;
+                }
                 let config_toml_path = self
                     .files
                     .get(&id)

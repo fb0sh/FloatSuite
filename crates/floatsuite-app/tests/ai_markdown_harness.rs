@@ -1243,3 +1243,138 @@ fn ai_markdown_merges_contiguous_paragraphs_and_lists_into_single_selectable_blo
         "contiguous paragraphs and lists must merge into one selectable RichText element"
     );
 }
+
+#[test]
+fn ai_reply_open_in_editor_creates_editable_scratch_buffer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.ai_panel_visible = true;
+    h.app.ai_panel_width = 380.0;
+    let reply_text = "# 诊断结论\n\n- 根因：缺少只读文档作用域。\n- 建议：放行 `~/.floatsuite/docs`。";
+    h.app.ai.messages = vec![make_assistant_msg(42, reply_text)];
+    h.frame();
+    h.frame();
+
+    // Click the "在编辑器里打开" button next to Copy / Regenerate on the AI reply.
+    h.click(Role::Button, "在编辑器里打开");
+    h.frame();
+
+    let active_tab = h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .expect("active scratch tab");
+    assert!(
+        active_tab.title.starts_with("AI 回复") && active_tab.title.ends_with(".md"),
+        "expected scratch buffer title like 'AI 回复 1.md', got {:?}",
+        active_tab.title
+    );
+    let floatsuite_app::state::TabKind::File(fid) = active_tab.kind else {
+        panic!("expected File tab for scratch buffer, got {:?}", active_tab.kind);
+    };
+    let file = h.app.files.get(&fid).expect("scratch FileTabState");
+    assert!(file.is_scratch, "opened buffer must be marked as scratch");
+    assert_eq!(file.content, reply_text);
+    assert_eq!(
+        file.md_mode,
+        floatsuite_app::state::MarkdownViewMode::Source,
+        "scratch reply buffer must open in Source mode for immediate editing"
+    );
+
+    // Saving a scratch buffer queues a Save As dialog rather than writing to a synthetic path;
+    // saving to a real destination writes the file and promotes it to a regular file tab.
+    h.app.save_active_tab();
+    assert!(
+        h.app.pending_save_scratch_dialog.is_some(),
+        "saving a scratch buffer must request a Save As file dialog"
+    );
+    let dest = dir.path().join("notes/ai-diagnosis.md");
+    h.app.pending_save_scratch_dialog = None;
+    h.app.save_scratch_file_tab_to(fid, dest.clone());
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), reply_text);
+    assert!(!h.app.files[&fid].is_scratch);
+    assert_eq!(h.app.files[&fid].path, dest);
+}
+
+#[test]
+fn ai_composer_at_mention_picks_workspace_file_and_injects_context() {
+    use cpui::Key;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+    std::fs::write(
+        dir.path().join("src/scanner.rs"),
+        "pub fn scan_target() -> &'static str { \"ok\" }\n",
+    )
+    .expect("write scanner.rs");
+    std::fs::write(dir.path().join("README.md"), "# Demo Project\n").expect("write README.md");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.ai_panel_visible = true;
+    h.app.ai_panel_width = 400.0;
+    h.frame();
+    h.frame();
+
+    // 1) Click `@` button in the composer toolbar -> inserts `@` and shows workspace files.
+    h.click(Role::Button, "引用工作区文件");
+    h.frame();
+    assert_eq!(h.app.ai.input, "@");
+    assert!(
+        h.find(Role::Button, "引用文件 src/scanner.rs").is_some(),
+        "clicking @ must list workspace file src/scanner.rs in mention picker"
+    );
+    assert!(
+        h.find(Role::Button, "引用文件 README.md").is_some(),
+        "clicking @ must list workspace file README.md in mention picker"
+    );
+
+    // 2) Filter by typing `scan` -> narrows to `src/scanner.rs`, pressing Enter inserts mention
+    //    WITHOUT sending the message prematurely!
+    h.type_text("scan");
+    h.frame();
+    assert_eq!(h.app.ai.input, "@scan");
+    assert!(h.find(Role::Button, "引用文件 src/scanner.rs").is_some());
+    assert!(h.find(Role::Button, "引用文件 README.md").is_none());
+
+    h.key(Key::Enter);
+    h.frame();
+    assert_eq!(
+        h.app.ai.input, "@src/scanner.rs ",
+        "pressing Enter on @ mention popup must insert '@src/scanner.rs ' instead of sending"
+    );
+    assert!(
+        h.app.ai.messages.is_empty(),
+        "selecting an @ mention with Enter must NOT prematurely send a message"
+    );
+    assert!(
+        h.find(Role::Button, "引用文件 src/scanner.rs").is_none(),
+        "mention popup must close after inserting trailing space"
+    );
+
+    // 3) Sending a prompt containing `@src/scanner.rs` embeds `<referenced_files>` into
+    //    `wire_content` while keeping `msg.content` clean.
+    h.app.ai.input = "请审查 @src/scanner.rs 的实现".to_owned();
+    h.app.send_ai_message();
+    let user_msg = h
+        .app
+        .ai
+        .messages
+        .iter()
+        .find(|m| m.role == AiRole::User)
+        .expect("user message");
+    assert_eq!(user_msg.content, "请审查 @src/scanner.rs 的实现");
+    assert!(
+        user_msg
+            .wire_content
+            .contains("<file path=\"src/scanner.rs\">"),
+        "wire_content must include referenced file block, got: {}",
+        user_msg.wire_content
+    );
+    assert!(user_msg.wire_content.contains("pub fn scan_target()"));
+}

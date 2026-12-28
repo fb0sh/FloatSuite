@@ -181,9 +181,19 @@ enum SidebarAction {
     NewChat,
     OpenPathAsSource(PathBuf),
     ToggleDir(PathBuf),
-    PromptNewFile { parent_dir: PathBuf, is_http: bool },
-    PromptNewFolder { parent_dir: PathBuf },
-    PromptRename { target: PathBuf },
+    PromptNewFile {
+        parent_dir: PathBuf,
+        is_http: bool,
+        in_pinned: bool,
+    },
+    PromptNewFolder {
+        parent_dir: PathBuf,
+        in_pinned: bool,
+    },
+    PromptRename {
+        target: PathBuf,
+        in_pinned: bool,
+    },
     PromptDelete { targets: Vec<PathBuf> },
     ConfirmDelete,
     CopyEntries { paths: Vec<PathBuf>, cut: bool },
@@ -266,14 +276,8 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
     let global_root = paths_cache.global_root.as_path();
     let global_config_dir = paths_cache.global_config_dir.as_path();
     let global_plugins_dir = paths_cache.global_plugins_dir.as_path();
-    let inline_in_global = app.sidebar_modal.as_ref().is_some_and(|m| match m {
-        SidebarModal::NewFile { parent_dir, .. } | SidebarModal::NewFolder { parent_dir } => {
-            parent_dir.starts_with(global_root)
-        }
-        SidebarModal::Rename { target } => target.starts_with(global_root),
-    });
     let rename_target_is_dir = match app.sidebar_modal.as_ref() {
-        Some(SidebarModal::Rename { target }) => is_dir_in_cached_trees(app, target),
+        Some(SidebarModal::Rename { target, .. }) => is_dir_in_cached_trees(app, target),
         _ => false,
     };
     let mut inline_submit = false;
@@ -577,6 +581,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         action = Some(SidebarAction::PromptNewFile {
                                             parent_dir: root.to_path_buf(),
                                             is_http: false,
+                                            in_pinned: false,
                                         });
                                     }
 
@@ -591,6 +596,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     if new_dir_btn.clicked() {
                                         action = Some(SidebarAction::PromptNewFolder {
                                             parent_dir: root.to_path_buf(),
+                                            in_pinned: false,
                                         });
                                     }
                                 }
@@ -615,6 +621,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                             action = Some(SidebarAction::PromptNewFile {
                                                 parent_dir: root.to_path_buf(),
                                                 is_http: false,
+                                                in_pinned: false,
                                             });
                                         }
                                         if ui
@@ -624,6 +631,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         {
                                             action = Some(SidebarAction::PromptNewFolder {
                                                 parent_dir: root.to_path_buf(),
+                                                in_pinned: false,
                                             });
                                         }
                                         if has_clipboard
@@ -775,10 +783,37 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     let global_expanded = ws_root.is_some()
                         && !app.global_tree.is_empty()
                         && app.tree_expanded.contains(global_root);
+                    let inline_extra_pinned = usize::from(app.sidebar_modal.as_ref().is_some_and(
+                        |m| {
+                            matches!(
+                                m,
+                                SidebarModal::NewFile {
+                                    in_pinned: true,
+                                    ..
+                                } | SidebarModal::NewFolder { in_pinned: true, .. }
+                            )
+                        },
+                    ));
+                    let inline_extra_global = usize::from(app.sidebar_modal.as_ref().is_some_and(
+                        |m| match m {
+                            SidebarModal::NewFile {
+                                parent_dir,
+                                in_pinned: false,
+                                ..
+                            }
+                            | SidebarModal::NewFolder {
+                                parent_dir,
+                                in_pinned: false,
+                            } => parent_dir.starts_with(global_root),
+                            _ => false,
+                        },
+                    ));
                     let pinned_visible_rows =
-                        count_visible_pinned_nodes(&pinned_nodes, &app.pinned_tree_expanded);
+                        count_visible_pinned_nodes(&pinned_nodes, &app.pinned_tree_expanded)
+                            + inline_extra_pinned;
                     let global_visible_rows = if global_expanded {
                         count_visible_nodes(&app.global_tree, &app.tree_expanded)
+                            + inline_extra_global
                     } else {
                         0
                     };
@@ -788,6 +823,19 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         global_visible_rows,
                         global_expanded,
                     );
+
+                    let mut inline_slot = app.sidebar_modal.as_ref().map(|modal| InlineEditSlot {
+                        modal,
+                        input: &mut app.sidebar_modal_input,
+                        error: app.sidebar_modal_error.as_deref(),
+                        focus_pending: &mut app.sidebar_inline_focus_pending,
+                        is_dark,
+                        submit: &mut inline_submit,
+                        cancel: &mut inline_cancel,
+                        rendered: false,
+                        rename_anchor: None,
+                        rename_waiting_layout: false,
+                    });
 
                     if !pinned_nodes.is_empty() {
                         let needs_scroll =
@@ -833,6 +881,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                                 &mut action,
                                                                 &mut pending_badges,
                                                                 &mut menu_open,
+                                                                &mut inline_slot,
                                                             );
                                                         }
                                                     });
@@ -857,6 +906,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                         &mut action,
                                                         &mut pending_badges,
                                                         &mut menu_open,
+                                                        &mut inline_slot,
                                                     );
                                                 }
                                             });
@@ -892,24 +942,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     ui.row().w_fill().px(6).pt(2).children(|ui| {
                                         ui.text("全局").text_size(10.5).muted();
                                     });
-                                    if inline_in_global
-                                        && let Some(modal) = app.sidebar_modal.as_ref()
-                                    {
-                                        render_inline_entry_input(
-                                            modal,
-                                            rename_target_is_dir,
-                                            &mut app.sidebar_modal_input,
-                                            app.sidebar_modal_error.as_deref(),
-                                            &mut app.sidebar_inline_focus_pending,
-                                            ui,
-                                            is_dark,
-                                            ws_root,
-                                            global_root,
-                                            ws_history_db,
-                                            &mut inline_submit,
-                                            &mut inline_cancel,
-                                        );
-                                    }
                                     let global_nodes = &app.global_tree;
                                     ui.key("global_floatsuite_tree", |ui| {
                                         ui.tree(&mut app.tree_selected)
@@ -924,30 +956,12 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                     &mut action,
                                                     &mut pending_badges,
                                                     &mut menu_open,
+                                                    &mut inline_slot,
                                                 );
                                             });
                                     });
                                 }
                                 return;
-                            }
-
-                            if !inline_in_global
-                                && let Some(modal) = app.sidebar_modal.as_ref()
-                            {
-                                render_inline_entry_input(
-                                    modal,
-                                    rename_target_is_dir,
-                                    &mut app.sidebar_modal_input,
-                                    app.sidebar_modal_error.as_deref(),
-                                    &mut app.sidebar_inline_focus_pending,
-                                    ui,
-                                    is_dark,
-                                    ws_root,
-                                    global_root,
-                                    ws_history_db,
-                                    &mut inline_submit,
-                                    &mut inline_cancel,
-                                );
                             }
 
                             if !app.floatsuite_tree.is_empty() {
@@ -965,15 +979,28 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                 &mut action,
                                                 &mut pending_badges,
                                                 &mut menu_open,
+                                                &mut inline_slot,
                                             );
                                         });
                                 });
                             }
 
+                            let new_in_ws_root = inline_slot.as_ref().is_some_and(|slot| {
+                                !slot.rendered
+                                    && ws_root.is_some_and(|r| slot.matches_new_in(r, false))
+                            });
+                            if (!app.file_tree.is_empty() || new_in_ws_root)
+                                && !app.floatsuite_tree.is_empty()
+                            {
+                                ui.separator();
+                            }
+                            if new_in_ws_root
+                                && let Some(slot) = inline_slot.as_mut()
+                            {
+                                render_inline_tree_row(ui, 0, slot, ws_history_db);
+                                slot.rendered = true;
+                            }
                             if !app.file_tree.is_empty() {
-                                if !app.floatsuite_tree.is_empty() {
-                                    ui.separator();
-                                }
                                 let nodes = &app.file_tree;
                                 ui.key("project_files_tree", |ui| {
                                     ui.tree(&mut app.tree_selected)
@@ -988,6 +1015,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                 &mut action,
                                                 &mut pending_badges,
                                                 &mut menu_open,
+                                                &mut inline_slot,
                                             );
                                         });
                                 });
@@ -1008,6 +1036,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         action = Some(SidebarAction::PromptNewFile {
                                             parent_dir: root.to_path_buf(),
                                             is_http: false,
+                                            in_pinned: false,
                                         });
                                     }
                                     let mut empty_drop =
@@ -1028,6 +1057,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                             action = Some(SidebarAction::PromptNewFile {
                                                 parent_dir: root.to_path_buf(),
                                                 is_http: false,
+                                                in_pinned: false,
                                             });
                                         }
                                         if ui
@@ -1037,6 +1067,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                         {
                                             action = Some(SidebarAction::PromptNewFolder {
                                                 parent_dir: root.to_path_buf(),
+                                                in_pinned: false,
                                             });
                                         }
                                         if has_clipboard
@@ -1080,26 +1111,6 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                         ui.column()
                             .w_fill()
                             .children(|ui| {
-                                if inline_in_global
-                                    && let Some(modal) = app.sidebar_modal.as_ref()
-                                {
-                                    ui.column().w_fill().px(6).pt(4).pb(2).children(|ui| {
-                                        render_inline_entry_input(
-                                            modal,
-                                            rename_target_is_dir,
-                                            &mut app.sidebar_modal_input,
-                                            app.sidebar_modal_error.as_deref(),
-                                            &mut app.sidebar_inline_focus_pending,
-                                            ui,
-                                            is_dark,
-                                            ws_root,
-                                            global_root,
-                                            ws_history_db,
-                                            &mut inline_submit,
-                                            &mut inline_cancel,
-                                        );
-                                    });
-                                }
                                 let global_nodes = &app.global_tree;
                                 if global_expanded {
                                     let (_, gs_resp) = ui
@@ -1122,6 +1133,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                             &mut action,
                                                             &mut pending_badges,
                                                             &mut menu_open,
+                                                            &mut inline_slot,
                                                         );
                                                     });
                                             });
@@ -1145,6 +1157,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                                         &mut action,
                                                         &mut pending_badges,
                                                         &mut menu_open,
+                                                        &mut inline_slot,
                                                     );
                                                 });
                                         });
@@ -1158,8 +1171,8 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     // `ui.dropdown_menu`, tooltip, and modal dialog, clipped by the card's
                     // `.overflow_hidden()`, and 100% click-through via `.pointer_events_none()`.
                     let card_origin = top_bar_resp.rect();
+                    let scale = ui.subtree_scale().max(0.01);
                     if card_origin.w > 0.0 && !pending_badges.is_empty() {
-                        let scale = ui.subtree_scale().max(0.01);
                         for badge in pending_badges {
                             let clip_rect = match badge.section {
                                 BadgeSection::Pinned => pinned_clip,
@@ -1175,6 +1188,50 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 &t,
                                 is_dark,
                             );
+                        }
+                    }
+
+                    // Render in-place Rename input directly over the target row's exact rect inside
+                    // the sidebar card's non-overlay layer (preserving tree layout, indentation,
+                    // guide lines, icon, and z-order below context menus / dialogs).
+                    if let Some(slot) = inline_slot.as_mut() {
+                        if let Some(anchor) = slot.rename_anchor.take()
+                            && card_origin.w > 0.0
+                        {
+                            let clip_rect = match anchor.section {
+                                BadgeSection::Pinned => pinned_clip,
+                                BadgeSection::Main => main_clip,
+                                BadgeSection::Global => global_clip,
+                            };
+                            render_inline_rename_overlay_in_card(
+                                ui,
+                                card_origin,
+                                scale,
+                                clip_rect,
+                                anchor,
+                                slot,
+                            );
+                            slot.rendered = true;
+                        } else if !slot.rendered && !slot.rename_waiting_layout {
+                            // Safety fallback if the target directory/item is absent from every
+                            // visible tree section so an active inline edit can never vanish.
+                            ui.column().w_fill().px(6).py(4).children(|ui| {
+                                render_inline_entry_input(
+                                    slot.modal,
+                                    rename_target_is_dir,
+                                    slot.input,
+                                    slot.error,
+                                    slot.focus_pending,
+                                    ui,
+                                    slot.is_dark,
+                                    ws_root,
+                                    global_root,
+                                    ws_history_db,
+                                    slot.submit,
+                                    slot.cancel,
+                                );
+                            });
+                            slot.rendered = true;
                         }
                     }
                 }
@@ -1286,6 +1343,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 SidebarModal::NewFile {
                     parent_dir,
                     is_http,
+                    ..
                 } => {
                     let final_name = if is_http
                         && !input_name.to_ascii_lowercase().ends_with(".http")
@@ -1296,10 +1354,10 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     };
                     app.sidebar_create_file(&parent_dir, &final_name).map(|_| ())
                 }
-                SidebarModal::NewFolder { parent_dir } => {
+                SidebarModal::NewFolder { parent_dir, .. } => {
                     app.sidebar_create_dir(&parent_dir, &input_name).map(|_| ())
                 }
-                SidebarModal::Rename { target } => {
+                SidebarModal::Rename { target, .. } => {
                     app.sidebar_rename(&target, &input_name).map(|_| ())
                 }
             };
@@ -1356,13 +1414,13 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
             SidebarAction::PromptNewFile {
                 parent_dir,
                 is_http,
+                in_pinned,
             } => {
-                if parent_dir.starts_with(&app.global_dir.root) {
-                    app.tree_expanded.insert(app.global_dir.root.clone());
-                }
+                let actual_in_pinned = expand_parent_for_inline_new(app, &parent_dir, in_pinned);
                 app.sidebar_modal = Some(SidebarModal::NewFile {
                     parent_dir,
                     is_http,
+                    in_pinned: actual_in_pinned,
                 });
                 app.sidebar_modal_input = if is_http {
                     "request.http".to_owned()
@@ -1372,21 +1430,23 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                 app.sidebar_modal_error = None;
                 app.sidebar_inline_focus_pending = true;
             }
-            SidebarAction::PromptNewFolder { parent_dir } => {
-                if parent_dir.starts_with(&app.global_dir.root) {
-                    app.tree_expanded.insert(app.global_dir.root.clone());
-                }
-                app.sidebar_modal = Some(SidebarModal::NewFolder { parent_dir });
+            SidebarAction::PromptNewFolder {
+                parent_dir,
+                in_pinned,
+            } => {
+                let actual_in_pinned = expand_parent_for_inline_new(app, &parent_dir, in_pinned);
+                app.sidebar_modal = Some(SidebarModal::NewFolder {
+                    parent_dir,
+                    in_pinned: actual_in_pinned,
+                });
                 app.sidebar_modal_input.clear();
                 app.sidebar_modal_error = None;
                 app.sidebar_inline_focus_pending = true;
             }
-            SidebarAction::PromptRename { target } => {
-                if target.starts_with(&app.global_dir.root) {
-                    app.tree_expanded.insert(app.global_dir.root.clone());
-                }
+            SidebarAction::PromptRename { target, in_pinned } => {
+                expand_ancestors_for_inline_rename(app, &target, in_pinned);
                 let current_name = path_name_cow(&target).into_owned();
-                app.sidebar_modal = Some(SidebarModal::Rename { target });
+                app.sidebar_modal = Some(SidebarModal::Rename { target, in_pinned });
                 app.sidebar_modal_input = current_name;
                 app.sidebar_modal_error = None;
                 app.sidebar_inline_focus_pending = true;
@@ -1574,6 +1634,7 @@ fn render_inline_entry_input(
         SidebarModal::NewFile {
             parent_dir,
             is_http,
+            ..
         } => {
             let prefix = inline_parent_prefix(parent_dir, ws_root, global_root);
             if *is_http {
@@ -1582,11 +1643,11 @@ fn render_inline_entry_input(
                 (IconName::File, "名称，可用 / 创建子目录", prefix)
             }
         }
-        SidebarModal::NewFolder { parent_dir } => {
+        SidebarModal::NewFolder { parent_dir, .. } => {
             let prefix = inline_parent_prefix(parent_dir, ws_root, global_root);
             (IconName::Folder, "目录名称，可用 / 创建子目录", prefix)
         }
-        SidebarModal::Rename { target } => {
+        SidebarModal::Rename { target, .. } => {
             let icon = if rename_target_is_dir {
                 IconName::Folder
             } else {
@@ -2224,6 +2285,375 @@ fn handle_pinned_reorder_dnd(
     }
 }
 
+struct RenameAnchor {
+    rect: Rect,
+    depth: usize,
+    section: BadgeSection,
+    is_dir: bool,
+    is_expanded: bool,
+    icon: IconName,
+}
+
+struct InlineEditSlot<'a> {
+    modal: &'a SidebarModal,
+    input: &'a mut String,
+    error: Option<&'a str>,
+    focus_pending: &'a mut bool,
+    is_dark: bool,
+    submit: &'a mut bool,
+    cancel: &'a mut bool,
+    rendered: bool,
+    rename_anchor: Option<RenameAnchor>,
+    rename_waiting_layout: bool,
+}
+
+impl InlineEditSlot<'_> {
+    fn matches_new_in(&self, dir: &Path, in_pinned: bool) -> bool {
+        match self.modal {
+            SidebarModal::NewFile {
+                parent_dir,
+                in_pinned: modal_pinned,
+                ..
+            }
+            | SidebarModal::NewFolder {
+                parent_dir,
+                in_pinned: modal_pinned,
+            } => *modal_pinned == in_pinned && parent_dir.as_path() == dir,
+            SidebarModal::Rename { .. } => false,
+        }
+    }
+
+    fn matches_rename(&self, target_path: &Path, in_pinned: bool) -> bool {
+        match self.modal {
+            SidebarModal::Rename {
+                target,
+                in_pinned: modal_pinned,
+            } => *modal_pinned == in_pinned && target.as_path() == target_path,
+            _ => false,
+        }
+    }
+}
+
+fn expand_dir_and_ancestors(
+    expanded: &mut BTreeSet<PathBuf>,
+    dir: &Path,
+    stop_root: Option<&Path>,
+) {
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if stop_root.is_some_and(|root| p == root) {
+            break;
+        }
+        expanded.insert(p.to_path_buf());
+        if stop_root.is_some_and(|root| !p.starts_with(root)) {
+            break;
+        }
+        cur = p.parent();
+    }
+}
+
+/// Expands `parent_dir` and its ancestors so the in-place New File/Folder row renders right
+/// beneath `parent_dir`. Returns whether the inline row should render inside the `置顶` section
+/// (falls back to `false` if triggered from a pinned file whose parent directory is not pinned).
+fn expand_parent_for_inline_new(
+    app: &mut FloatSuiteApp,
+    parent_dir: &Path,
+    requested_in_pinned: bool,
+) -> bool {
+    if requested_in_pinned
+        && let Some(pinned_root) = app
+            .tree_pinned
+            .iter()
+            .find(|p| p.is_dir && parent_dir.starts_with(&p.path))
+            .map(|p| p.path.clone())
+    {
+        expand_dir_and_ancestors(
+            &mut app.pinned_tree_expanded,
+            parent_dir,
+            pinned_root.parent(),
+        );
+        return true;
+    }
+
+    let global_root = app.global_dir.root.as_path();
+    let ws_root = app.workspace.as_ref().map(|ws| ws.root.as_path());
+    if parent_dir.starts_with(global_root) {
+        expand_dir_and_ancestors(&mut app.tree_expanded, parent_dir, global_root.parent());
+    } else if ws_root.is_some_and(|root| parent_dir != root && parent_dir.starts_with(root)) {
+        expand_dir_and_ancestors(&mut app.tree_expanded, parent_dir, ws_root);
+    }
+    false
+}
+
+/// Expands `target`'s ancestor directories so the renamed row is visible before anchoring the
+/// in-place rename input directly over it.
+fn expand_ancestors_for_inline_rename(app: &mut FloatSuiteApp, target: &Path, in_pinned: bool) {
+    if in_pinned {
+        if let Some(pinned_root) = app
+            .tree_pinned
+            .iter()
+            .find(|p| p.is_dir && target != p.path && target.starts_with(&p.path))
+            .map(|p| p.path.clone())
+            && let Some(parent) = target.parent()
+        {
+            expand_dir_and_ancestors(
+                &mut app.pinned_tree_expanded,
+                parent,
+                pinned_root.parent(),
+            );
+        }
+        return;
+    }
+
+    let global_root = app.global_dir.root.as_path();
+    let ws_root = app.workspace.as_ref().map(|ws| ws.root.as_path());
+    if let Some(parent) = target.parent() {
+        if target.starts_with(global_root) && target != global_root {
+            expand_dir_and_ancestors(&mut app.tree_expanded, parent, global_root.parent());
+        } else if ws_root.is_some_and(|root| parent != root && parent.starts_with(root)) {
+            expand_dir_and_ancestors(&mut app.tree_expanded, parent, ws_root);
+        }
+    }
+}
+
+/// Renders an in-place Winc-style tree row for creating a new file or folder directly inside its
+/// parent directory at `depth`, aligning vertical guide lines, arrow column, icon, and input box
+/// pixel-for-pixel with `cpui::Tree`.
+fn render_inline_tree_row(
+    ui: &mut Ui<'_>,
+    depth: usize,
+    slot: &mut InlineEditSlot<'_>,
+    history_db: Option<&Path>,
+) {
+    let t = ui.theme();
+    let row_h = t.row_height;
+    let icon_size = t.font_size + 2.0;
+    let input_bg = if slot.is_dark {
+        Color::hex(0x232936)
+    } else {
+        Color::hex(0xffffff)
+    };
+    let border_color = if slot.error.is_some() {
+        t.danger
+    } else {
+        t.accent
+    };
+    let (icon, placeholder): (IconName, &'static str) = match slot.modal {
+        SidebarModal::NewFile { is_http: true, .. } => (IconName::Send, "请求名称，如 login.http"),
+        SidebarModal::NewFile { is_http: false, .. } => {
+            (IconName::File, "名称，可用 / 创建子目录")
+        }
+        SidebarModal::NewFolder { .. } => (IconName::Folder, "目录名称，可用 / 创建子目录"),
+        SidebarModal::Rename { target, .. } => (icon_for_file(target, history_db), "输入新名称"),
+    };
+
+    ui.key(("sb_inline_new", depth), |ui| {
+        ui.column().w_fill().gap(2).children(|ui| {
+            ui.row()
+                .w_fill()
+                .h(row_h)
+                .pl(6.0)
+                .pr(6.0)
+                .items_center()
+                .children(|ui| {
+                    // Ancestor indent guides matching `cpui::Tree` (INDENT=16, ARROW/2=7).
+                    for _ in 0..depth {
+                        ui.row()
+                            .w(16.0)
+                            .h_fill()
+                            .items_stretch()
+                            .pl(7.0)
+                            .children(|ui| {
+                                ui.row().w(1.0).h_fill().bg(t.border).children(|_| {});
+                            });
+                    }
+                    // Leading arrow column spacer (ARROW=14) so the icon aligns with siblings.
+                    ui.row().w(14.0).h(1.0).children(|_| {});
+                    ui.icon(icon).size(icon_size).text_color(t.muted_foreground);
+                    ui.row().w(4.0).h(1.0).children(|_| {});
+                    ui.row()
+                        .w_fill()
+                        .h((row_h - 4.0).max(20.0))
+                        .px(4.0)
+                        .items_center()
+                        .rounded(t.radius_sm)
+                        .bg(input_bg)
+                        .border(1.0, border_color)
+                        .children(|ui| {
+                            let input = ui
+                                .text_input(slot.input)
+                                .unframed()
+                                .placeholder(placeholder)
+                                .w_fill()
+                                .aria_label("侧栏名称输入")
+                                .response();
+                            if *slot.focus_pending {
+                                ui.focus(&input);
+                                ui.scroll_into_view(&input);
+                                *slot.focus_pending = false;
+                            }
+                            if input.submitted() {
+                                *slot.submit = true;
+                            } else if (input.focused() && ui.take_key(Key::Escape))
+                                || input.lost_focus()
+                            {
+                                *slot.cancel = true;
+                            }
+                        });
+                });
+            if let Some(err) = slot.error {
+                let err_pl = 6.0 + (depth as f32) * 16.0 + 14.0;
+                ui.text(err)
+                    .text_size(11.0)
+                    .text_color(t.danger)
+                    .ml(err_pl)
+                    .mr(6.0);
+            }
+        });
+    });
+}
+
+/// Renders an in-place Rename input directly over the target tree row inside the sidebar card's
+/// non-overlay layer, preserving the exact indentation, vertical guide lines, folder chevron,
+/// item icon, and z-order below context menus and dialogs.
+fn render_inline_rename_overlay_in_card(
+    ui: &mut Ui<'_>,
+    card_origin: Rect,
+    scale: f32,
+    clip_rect: Option<Rect>,
+    anchor: RenameAnchor,
+    slot: &mut InlineEditSlot<'_>,
+) {
+    let rect = anchor.rect;
+    if !*slot.focus_pending
+        && let Some(clip) = clip_rect
+        && (rect.y + rect.h < clip.y || rect.y > clip.y + clip.h)
+    {
+        return;
+    }
+
+    let t = ui.theme();
+    let sb_bg = sidebar_bg(slot.is_dark);
+    let input_bg = if slot.is_dark {
+        Color::hex(0x232936)
+    } else {
+        Color::hex(0xffffff)
+    };
+    let border_color = if slot.error.is_some() {
+        t.danger
+    } else {
+        t.accent
+    };
+    let icon_size = t.font_size + 2.0;
+
+    let max_right = match clip_rect {
+        Some(clip) => (rect.x + rect.w).min(clip.x + clip.w - 6.0),
+        None => rect.x + rect.w,
+    };
+    let local_x = (rect.x - card_origin.x) / scale;
+    let local_y = (rect.y - card_origin.y) / scale;
+    let local_w = ((max_right - rect.x) / scale).max(96.0);
+    let local_h = (rect.h / scale).max(t.row_height);
+
+    ui.key(("sb_inline_rename", anchor.section, anchor.depth), |ui| {
+        ui.column()
+            .absolute()
+            .left(local_x)
+            .top(local_y)
+            .w(local_w)
+            .gap(2)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .h(local_h)
+                    .pl(6.0)
+                    .pr(6.0)
+                    .items_center()
+                    .bg(sb_bg)
+                    .children(|ui| {
+                        for _ in 0..anchor.depth {
+                            ui.row()
+                                .w(16.0)
+                                .h_fill()
+                                .items_stretch()
+                                .pl(7.0)
+                                .children(|ui| {
+                                    ui.row().w(1.0).h_fill().bg(t.border).children(|_| {});
+                                });
+                        }
+                        if anchor.is_dir {
+                            let chevron = if anchor.is_expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            };
+                            ui.row()
+                                .w(14.0)
+                                .h_fill()
+                                .items_center()
+                                .justify_center()
+                                .children(|ui| {
+                                    ui.icon(chevron).size(12.0).text_color(t.muted_foreground);
+                                });
+                        } else {
+                            ui.row().w(14.0).h(1.0).children(|_| {});
+                        }
+                        ui.icon(anchor.icon)
+                            .size(icon_size)
+                            .text_color(t.muted_foreground);
+                        ui.row().w(4.0).h(1.0).children(|_| {});
+                        ui.row()
+                            .w_fill()
+                            .h((local_h - 4.0).max(20.0))
+                            .px(4.0)
+                            .items_center()
+                            .rounded(t.radius_sm)
+                            .bg(input_bg)
+                            .border(1.0, border_color)
+                            .children(|ui| {
+                                let input = ui
+                                    .text_input(slot.input)
+                                    .unframed()
+                                    .placeholder("输入新名称")
+                                    .w_fill()
+                                    .aria_label("侧栏名称输入")
+                                    .response();
+                                if *slot.focus_pending {
+                                    ui.focus(&input);
+                                    *slot.focus_pending = false;
+                                }
+                                if input.submitted() {
+                                    *slot.submit = true;
+                                } else if (input.focused() && ui.take_key(Key::Escape))
+                                    || input.lost_focus()
+                                {
+                                    *slot.cancel = true;
+                                }
+                            });
+                    });
+                if let Some(err) = slot.error {
+                    let err_bg = if slot.is_dark {
+                        Color::hex(0x2b1d22)
+                    } else {
+                        Color::hex(0xfef2f2)
+                    };
+                    let err_ml = (6.0 + (anchor.depth as f32) * 16.0 + 14.0).min(local_w * 0.4);
+                    ui.row()
+                        .ml(err_ml)
+                        .px(6)
+                        .py(2)
+                        .rounded(4)
+                        .bg(err_bg)
+                        .border(1.0, t.danger)
+                        .children(|ui| {
+                            ui.text(err).text_size(11.0).text_color(t.danger);
+                        });
+                }
+            });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_tree_nodes(
     tree: &mut cpui::TreeUi<'_, '_, PathBuf>,
     nodes: &[FileTreeNode],
@@ -2232,9 +2662,19 @@ fn render_tree_nodes(
     action: &mut Option<SidebarAction>,
     pending_badges: &mut Vec<PendingBadge>,
     menu_open: &mut bool,
+    inline_slot: &mut Option<InlineEditSlot<'_>>,
 ) {
     for node in nodes {
-        render_tree_node(tree, node, ctx, depth, action, pending_badges, menu_open);
+        render_tree_node(
+            tree,
+            node,
+            ctx,
+            depth,
+            action,
+            pending_badges,
+            menu_open,
+            inline_slot,
+        );
     }
 }
 
@@ -2247,6 +2687,7 @@ fn render_tree_node(
     action: &mut Option<SidebarAction>,
     pending_badges: &mut Vec<PendingBadge>,
     menu_open: &mut bool,
+    inline_slot: &mut Option<InlineEditSlot<'_>>,
 ) {
     let is_top_pinned = ctx.in_pinned_section && depth == 0;
     let path = node.path.as_path();
@@ -2269,6 +2710,13 @@ fn render_tree_node(
             .item(dir_path.to_path_buf(), format_args!("{}", node.name))
             .icon(icon)
             .children(|child_tree| {
+                if let Some(slot) = inline_slot.as_mut()
+                    && !slot.rendered
+                    && slot.matches_new_in(dir_path, ctx.in_pinned_section)
+                {
+                    render_inline_tree_row(child_tree.ui(), depth + 1, slot, ctx.history_db);
+                    slot.rendered = true;
+                }
                 render_tree_nodes(
                     child_tree,
                     &node.children,
@@ -2277,9 +2725,31 @@ fn render_tree_node(
                     action,
                     pending_badges,
                     menu_open,
+                    inline_slot,
                 );
             });
         let ui = tree.ui();
+        let is_rename_target = inline_slot
+            .as_ref()
+            .is_some_and(|slot| slot.matches_rename(dir_path, ctx.in_pinned_section));
+        if is_rename_target && let Some(slot) = inline_slot.as_mut() {
+            if *slot.focus_pending {
+                ui.scroll_into_view(&resp);
+            }
+            let r = resp.rect();
+            if r.w > 0.0 && r.h > 0.0 {
+                slot.rename_anchor = Some(RenameAnchor {
+                    rect: r,
+                    depth,
+                    section: ctx.badge_section,
+                    is_dir: true,
+                    is_expanded: was_expanded,
+                    icon,
+                });
+            } else {
+                slot.rename_waiting_layout = true;
+            }
+        }
         let mods = ui.input().shift || ui.input().command;
         // Winc-style Alt+Click (Option+Click on macOS) on either the folder row or its leading
         // chevron arrow recursively expands or collapses the entire directory subtree.
@@ -2331,6 +2801,7 @@ fn render_tree_node(
             if resp.double_clicked() && !mods && !protected {
                 *action = Some(SidebarAction::PromptRename {
                     target: dir_path.to_path_buf(),
+                    in_pinned: ctx.in_pinned_section,
                 });
             } else if (resp.clicked() && !mods) || resp.submitted() {
                 *action = Some(SidebarAction::OpenPath(dir_path.to_path_buf()));
@@ -2341,6 +2812,7 @@ fn render_tree_node(
             if resp.double_clicked() && !mods && !protected {
                 *action = Some(SidebarAction::PromptRename {
                     target: dir_path.to_path_buf(),
+                    in_pinned: ctx.in_pinned_section,
                 });
             } else if resp.clicked() && !resp.double_clicked() && !mods {
                 *action = Some(if ctx.in_pinned_section {
@@ -2368,7 +2840,9 @@ fn render_tree_node(
                 });
             }
         }
-        if let Some((badge_text, tone)) = ctx.badges.get(dir_path) {
+        if !is_rename_target
+            && let Some((badge_text, tone)) = ctx.badges.get(dir_path)
+        {
             collect_pending_badge(
                 pending_badges,
                 &resp,
@@ -2399,12 +2873,34 @@ fn render_tree_node(
             .icon(icon)
             .show();
         let ui = tree.ui();
+        let is_rename_target = inline_slot
+            .as_ref()
+            .is_some_and(|slot| slot.matches_rename(path, ctx.in_pinned_section));
+        if is_rename_target && let Some(slot) = inline_slot.as_mut() {
+            if *slot.focus_pending {
+                ui.scroll_into_view(&resp);
+            }
+            let r = resp.rect();
+            if r.w > 0.0 && r.h > 0.0 {
+                slot.rename_anchor = Some(RenameAnchor {
+                    rect: r,
+                    depth,
+                    section: ctx.badge_section,
+                    is_dir: false,
+                    is_expanded: false,
+                    icon,
+                });
+            } else {
+                slot.rename_waiting_layout = true;
+            }
+        }
         // Single-click (without Shift/Cmd multi-select modifiers) or Enter opens immediately
         // (matching Winc); double-click on any non-protected file prompts rename!
         let mods = ui.input().shift || ui.input().command;
         if resp.double_clicked() && !mods && !protected {
             *action = Some(SidebarAction::PromptRename {
                 target: path.to_path_buf(),
+                in_pinned: ctx.in_pinned_section,
             });
         } else if (resp.clicked() && !mods) || resp.submitted() {
             *action = Some(SidebarAction::OpenPath(path.to_path_buf()));
@@ -2414,7 +2910,9 @@ fn render_tree_node(
         } else if ctx.has_mutable_drag_target(path) {
             ui.drag_source(&resp, || DraggedTreePaths(ctx.mutable_batch_for(path)));
         }
-        if let Some((badge_text, tone)) = ctx.badges.get(path) {
+        if !is_rename_target
+            && let Some((badge_text, tone)) = ctx.badges.get(path)
+        {
             collect_pending_badge(
                 pending_badges,
                 &resp,
@@ -2521,12 +3019,14 @@ fn render_dir_context_menu(
             *action = Some(SidebarAction::PromptNewFile {
                 parent_dir: dir_buf.clone(),
                 is_http: true,
+                in_pinned: ctx.in_pinned_section,
             });
         }
         if ui.menu_item("新建文件").icon(IconName::FilePlus).clicked() {
             *action = Some(SidebarAction::PromptNewFile {
                 parent_dir: dir_buf.clone(),
                 is_http: false,
+                in_pinned: ctx.in_pinned_section,
             });
         }
         if ui
@@ -2536,6 +3036,7 @@ fn render_dir_context_menu(
         {
             *action = Some(SidebarAction::PromptNewFolder {
                 parent_dir: dir_buf.clone(),
+                in_pinned: ctx.in_pinned_section,
             });
         }
         if node.children.iter().any(|c| c.is_dir) {
@@ -2650,6 +3151,7 @@ fn render_dir_context_menu(
             {
                 *action = Some(SidebarAction::PromptRename {
                     target: dir_buf.clone(),
+                    in_pinned: ctx.in_pinned_section,
                 });
             }
         }
@@ -2783,6 +3285,7 @@ fn render_file_context_menu(
                 *action = Some(SidebarAction::PromptNewFile {
                     parent_dir: parent.to_path_buf(),
                     is_http: true,
+                    in_pinned: ctx.in_pinned_section,
                 });
             }
             if ui
@@ -2793,6 +3296,7 @@ fn render_file_context_menu(
                 *action = Some(SidebarAction::PromptNewFile {
                     parent_dir: parent.to_path_buf(),
                     is_http: false,
+                    in_pinned: ctx.in_pinned_section,
                 });
             }
         }
@@ -2852,6 +3356,7 @@ fn render_file_context_menu(
         {
             *action = Some(SidebarAction::PromptRename {
                 target: file_buf.clone(),
+                in_pinned: ctx.in_pinned_section,
             });
         }
 

@@ -8762,4 +8762,90 @@ fn winc_alt_click_expands_and_collapses_entire_directory_subtree_and_markdown_he
     );
 }
 
+#[test]
+fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
+    use cpui::Key;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut h = Harness::with(
+        Setup::new().size(1280, 800),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    let repeater_dir = dir.path().join(".floatsuite/repeater");
+    // Ensure `repeater` starts collapsed just like the reported screenshot.
+    h.app.tree_expanded.remove(&repeater_dir);
+    h.frame();
+    h.frame();
+
+    // 1) Right-click collapsed `.floatsuite/repeater` -> `新建 Repeater (.http)`:
+    //    `repeater` must auto-expand and the inline input must render directly inside `repeater`
+    //    (below `repeater` and above the next sibling in `.floatsuite`, NEVER above `.floatsuite`).
+    h.secondary_click(Role::TreeItem, "repeater");
+    h.click(Role::MenuItem, "新建 Repeater (.http)");
+    for _ in 0..8 {
+        h.frame();
+    }
+    assert!(
+        h.app.tree_expanded.contains(&repeater_dir),
+        "creating inside collapsed repeater dir must auto-expand repeater"
+    );
+    let fs_rect = h.get(Role::TreeItem, ".floatsuite").rect();
+    let rep_rect = h.get(Role::TreeItem, "repeater").rect();
+    let input_rect = h.get(Role::TextInput, "侧栏名称输入").rect();
+    assert!(
+        input_rect.y >= rep_rect.y + rep_rect.h - 2.0,
+        "new-file input must render below repeater row (rep={rep_rect:?}, input={input_rect:?})"
+    );
+    assert!(
+        input_rect.y > fs_rect.y + fs_rect.h,
+        "new-file input must NOT render above .floatsuite (fs={fs_rect:?}, input={input_rect:?})"
+    );
+    assert!(
+        input_rect.y <= rep_rect.y + rep_rect.h + 12.0,
+        "new-file input must appear directly as first child of repeater (rep={rep_rect:?}, input={input_rect:?})"
+    );
+    h.shortcut(Shortcut::command('a'));
+    h.type_text("auth.http");
+    h.key(Key::Enter);
+    for _ in 0..4 {
+        h.frame();
+    }
+    assert!(repeater_dir.join("auth.http").is_file());
+
+    // 2) Double-click `auth.http` inside `repeater/` -> inline Rename input must render directly
+    //    over `auth.http`'s own row, NEVER jumping to the top above `.floatsuite`.
+    let auth_rect = h.get(Role::TreeItem, "auth.http").rect();
+    h.double_click(Role::TreeItem, "auth.http");
+    h.frame();
+    let rename_rect = h.get(Role::TextInput, "侧栏名称输入").rect();
+    assert!(
+        (rename_rect.y - auth_rect.y).abs() <= 6.0,
+        "rename input must overlay auth.http's exact row (auth={auth_rect:?}, rename={rename_rect:?})"
+    );
+    assert!(
+        rename_rect.y > rep_rect.y,
+        "rename input must stay inside repeater below repeater row (rep={rep_rect:?}, rename={rename_rect:?})"
+    );
+    h.shortcut(Shortcut::command('a'));
+    h.type_text("auth2.http");
+    h.key(Key::Enter);
+    h.frame();
+    assert!(repeater_dir.join("auth2.http").is_file());
+    assert!(!repeater_dir.join("auth.http").exists());
+
+    // 3) Double-click `侧栏空白区` (workspace root) -> inline New File input must render below
+    //    `.floatsuite` (inside the workspace project files section), NOT above `.floatsuite`.
+    h.double_click(Role::Canvas, "侧栏空白区");
+    h.frame();
+    let root_input_rect = h.get(Role::TextInput, "侧栏名称输入").rect();
+    let fs_rect_after = h.get(Role::TreeItem, ".floatsuite").rect();
+    let rep_rect_after = h.get(Role::TreeItem, "repeater").rect();
+    assert!(
+        root_input_rect.y > rep_rect_after.y + rep_rect_after.h,
+        "workspace-root new-file input must render below .floatsuite tree (fs={fs_rect_after:?}, rep={rep_rect_after:?}, input={root_input_rect:?})"
+    );
+    h.key(Key::Escape);
+}
+
+
 

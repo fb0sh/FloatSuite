@@ -4,8 +4,11 @@
 //! attachment.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::path::{Path as FsPath, PathBuf};
 
 use cpui::{Align, Color, IconName, LineCap, Path, Side, StrokeStyle, Ui};
+use floatsuite_core::search::fuzzy_match_path;
+use floatsuite_core::workspace::FileTreeNode;
 
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{
@@ -13,6 +16,7 @@ use crate::state::{
     MAX_AI_MESSAGE_IMAGES, SettingsSection, TabKind,
 };
 use crate::views::markdown::{MarkdownAction, show_markdown_streaming};
+use crate::views::sidebar::icon_for_file;
 use crate::views::{
     CARD_RADIUS, TopBarChrome, card_border, card_shadow, show_quiet_empty, sidebar_bg,
     with_chrome_icons,
@@ -40,6 +44,7 @@ pub enum AiSidebarAction {
     RemoveImage(u64),
     SavePluginCode { file_name: String, source: String },
     CopyText(String),
+    OpenInEditor(String),
     ToggleReasoning(u64),
     CompactContext(Option<String>),
     ToggleCompactSummary(u64),
@@ -187,6 +192,16 @@ fn show_ai_surface(
     let mut open_link: Option<String> = None;
 
     let has_workspace = app.workspace.is_some();
+    let mention_active_info = if has_workspace {
+        active_mention_query(&app.ai.input).map(|(at_idx, q)| (at_idx, q.to_owned()))
+    } else {
+        None
+    };
+    let mention_candidates = match mention_active_info.as_ref() {
+        Some((_, q)) => collect_mention_candidates(app, q, 8),
+        None => Vec::new(),
+    };
+    let ws_history_db = app.workspace.as_ref().map(|ws| ws.history_db_path());
     let active_tab_is_ai_chat = app
         .active_tab_id
         .and_then(|id| app.tabs.iter().find(|t| t.id == id))
@@ -1026,6 +1041,23 @@ fn show_ai_surface(
                                                         action =
                                                             Some(AiSidebarAction::Regenerate);
                                                     }
+                                                    if !msg.content.is_empty()
+                                                        && ui
+                                                            .button("在编辑器里打开")
+                                                            .icon(IconName::Edit)
+                                                            .icon_only()
+                                                            .small()
+                                                            .ghost()
+                                                            .aria_label("在编辑器里打开")
+                                                            .tooltip("在编辑器里打开（新建空白缓冲区）")
+                                                            .clicked()
+                                                    {
+                                                        action = Some(
+                                                            AiSidebarAction::OpenInEditor(
+                                                                msg.content.clone(),
+                                                            ),
+                                                        );
+                                                    }
                                                 });
                                             });
                                         }
@@ -1240,14 +1272,215 @@ fn show_ai_surface(
             } else {
                 "Ctrl+"
             };
+
+            // Track `@` file-mention picker state (keyboard highlight + Escape dismissal).
+            let mention_state_key = ("ai_mention_popup_state", is_main_tab);
+            let mut mention_selected: usize = 0;
+            let mut mention_dismissed = false;
+            ui.local_mut(
+                mention_state_key,
+                MentionPopupState::default,
+                |st| {
+                    match mention_active_info.as_ref() {
+                        Some((_, q)) => {
+                            if st.dismissed_input.as_deref() == Some(ai_input.as_str()) {
+                                mention_dismissed = true;
+                            } else {
+                                st.dismissed_input = None;
+                                if st.last_query != *q {
+                                    st.last_query.clone_from(q);
+                                    st.selected = 0;
+                                }
+                                if !mention_candidates.is_empty() {
+                                    st.selected = st.selected.min(mention_candidates.len() - 1);
+                                } else {
+                                    st.selected = 0;
+                                }
+                            }
+                        }
+                        None => {
+                            st.dismissed_input = None;
+                            st.last_query.clear();
+                            st.selected = 0;
+                        }
+                    }
+                    mention_selected = st.selected;
+                },
+            );
+            let mut mention_popup_open =
+                mention_active_info.is_some() && !mention_dismissed && has_workspace && !compacting;
+            let mut mention_consumed_key = false;
+            let mut mention_insert_now: Option<(usize, String)> = None;
+
+            if mention_popup_open && was_focused && ui.input().preedit.is_empty() {
+                if !mention_candidates.is_empty() && ui.take_key(cpui::Key::Down) {
+                    let next = (mention_selected + 1) % mention_candidates.len();
+                    mention_selected = next;
+                    ui.local_mut(mention_state_key, MentionPopupState::default, |st| {
+                        st.selected = next;
+                    });
+                    mention_consumed_key = true;
+                } else if !mention_candidates.is_empty() && ui.take_key(cpui::Key::Up) {
+                    let prev = (mention_selected + mention_candidates.len() - 1)
+                        % mention_candidates.len();
+                    mention_selected = prev;
+                    ui.local_mut(mention_state_key, MentionPopupState::default, |st| {
+                        st.selected = prev;
+                    });
+                    mention_consumed_key = true;
+                } else if !mention_candidates.is_empty()
+                    && (ui.take_key(cpui::Key::Tab)
+                        || (!ui.input().shift
+                            && !ui.input().command
+                            && ui.take_key(cpui::Key::Enter)))
+                {
+                    if let Some((at_idx, _)) = mention_active_info.as_ref()
+                        && let Some(cand) = mention_candidates.get(mention_selected)
+                    {
+                        mention_insert_now = Some((*at_idx, cand.insert_path.clone()));
+                    }
+                    mention_consumed_key = true;
+                } else if ui.take_key(cpui::Key::Escape) {
+                    let snap = ai_input.clone();
+                    ui.local_mut(mention_state_key, MentionPopupState::default, |st| {
+                        st.dismissed_input = Some(snap);
+                    });
+                    mention_popup_open = false;
+                    mention_consumed_key = true;
+                }
+            }
+
             ui.column()
                 .w_fill()
                 .min_w(0)
                 .px(if is_main_tab { 24 } else { 10 })
                 .pt(if is_main_tab { 6 } else { 4 })
                 .pb(if is_main_tab { 16 } else { 10 })
+                .gap(6)
                 .when(is_main_tab, |c| c.items_center())
                 .children(|ui| {
+                if mention_popup_open
+                    && let Some((at_idx, ref query_str)) = mention_active_info
+                {
+                    ui.column()
+                        .w_fill()
+                        .min_w(0)
+                        .when(is_main_tab, |c| c.max_w(main_col_max_w))
+                        .p(5)
+                        .gap(1)
+                        .rounded(10)
+                        .bg(t.background)
+                        .border(1, border)
+                        .shadow(4.0, 1.5, shadow)
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .px(6)
+                                .py(3)
+                                .gap(6)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text("引用工作区文件").text_size(10.5).muted();
+                                    if !query_str.is_empty() {
+                                        ui.text(format_args!("@{query_str}"))
+                                            .text_size(10.5)
+                                            .mono()
+                                            .text_color(t.accent);
+                                    }
+                                    ui.spacer();
+                                    ui.text("↑↓ · Tab/Enter · Esc")
+                                        .text_size(10.0)
+                                        .muted();
+                                });
+                            if mention_candidates.is_empty() {
+                                ui.row().w_fill().px(8).py(6).children(|ui| {
+                                    ui.text("未找到匹配的工作区文件")
+                                        .text_size(11.5)
+                                        .muted();
+                                });
+                            } else {
+                                let sel_bg = t.accent.alpha(if is_dark { 0.22 } else { 0.12 });
+                                for (idx, cand) in mention_candidates.iter().enumerate() {
+                                    let is_sel = idx == mention_selected;
+                                    let icon = icon_for_file(
+                                        &cand.full_path,
+                                        ws_history_db.as_deref(),
+                                    );
+                                    ui.key(("ai_mention_row", &cand.insert_path), |ui| {
+                                        let mut hit_clicked = false;
+                                        ui.stack()
+                                            .w_fill()
+                                            .min_w(0)
+                                            .h(26)
+                                            .rounded(6)
+                                            .when(is_sel, |r| r.bg(sel_bg))
+                                            .when(!is_sel, |r| r.hover(|s| s.bg(t.muted)))
+                                            .children(|ui| {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .h_fill()
+                                                    .min_w(0)
+                                                    .px(7)
+                                                    .gap(6)
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        ui.icon(icon)
+                                                            .size(13)
+                                                            .text_color(if is_sel {
+                                                                t.accent
+                                                            } else {
+                                                                t.muted_foreground
+                                                            });
+                                                        ui.text(cand.file_name.as_str())
+                                                            .text_size(12.0)
+                                                            .when(is_sel, |txt| {
+                                                                txt.text_color(t.accent)
+                                                            });
+                                                        if !cand.dir_label.is_empty() {
+                                                            ui.text(cand.dir_label.as_str())
+                                                                .text_size(10.5)
+                                                                .mono()
+                                                                .muted()
+                                                                .w_fill()
+                                                                .truncate();
+                                                        } else {
+                                                            ui.spacer();
+                                                        }
+                                                        if cand.is_global {
+                                                            ui.row()
+                                                                .px(5)
+                                                                .py(1)
+                                                                .rounded(4)
+                                                                .bg(t.muted)
+                                                                .children(|ui| {
+                                                                    ui.text("全局")
+                                                                        .text_size(9.5)
+                                                                        .muted();
+                                                                });
+                                                        }
+                                                    });
+                                                let hit = ui
+                                                    .canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+                                                    .aria_role(cpui::accesskit::Role::Button)
+                                                    .aria_label(format_args!(
+                                                        "引用文件 {}",
+                                                        cand.insert_path
+                                                    ))
+                                                    .paint(|_| {});
+                                                if hit.clicked() {
+                                                    hit_clicked = true;
+                                                }
+                                            });
+                                        if hit_clicked {
+                                            mention_insert_now =
+                                                Some((at_idx, cand.insert_path.clone()));
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                }
+
                 ui.column()
                     .w_fill()
                     .min_w(0)
@@ -1322,7 +1555,12 @@ fn show_ai_surface(
                         //       (or next queued item if composer is empty);
                         //     * Esc stops current generation.
                         // Never intercept Enter during IME preedit composition.
-                        if was_focused && has_workspace && !compacting && ui.input().preedit.is_empty() {
+                        if !mention_consumed_key
+                            && was_focused
+                            && has_workspace
+                            && !compacting
+                            && ui.input().preedit.is_empty()
+                        {
                             let is_mod_enter = ui.input().command && !ui.input().shift;
                             let is_plain_enter = !ui.input().shift && !ui.input().command;
                             if sending
@@ -1354,12 +1592,28 @@ fn show_ai_surface(
                             }
                         }
 
+                        if let Some((at_idx, insert_path)) = mention_insert_now.take()
+                            && at_idx <= ai_input.len()
+                            && ai_input.is_char_boundary(at_idx)
+                        {
+                            let formatted = format_mention_insertion(&insert_path);
+                            ai_input.replace_range(at_idx.., &formatted);
+                            *ai_focus_input = true;
+                            ui.local_mut(mention_state_key, MentionPopupState::default, |st| {
+                                st.dismissed_input = None;
+                                st.last_query.clear();
+                                st.selected = 0;
+                            });
+                        }
+
                         let placeholder = if sending {
                             format!(
-                                "继续输入…（Enter 排队，{mod_key}Enter 立即打断插入，{mod_key}V 贴图）"
+                                "继续输入…（@ 引用文件，Enter 排队，{mod_key}Enter 立即打断，{mod_key}V 贴图）"
                             )
                         } else {
-                            format!("问点什么…（Enter 发送，Shift+Enter 换行，{mod_key}V 贴图）")
+                            format!(
+                                "问点什么…（@ 引用文件，Enter 发送，Shift+Enter 换行，{mod_key}V 贴图）"
+                            )
                         };
 
                         let input_resp = ui
@@ -1575,10 +1829,12 @@ fn show_ai_surface(
                                 });
                         };
 
+                        let mut trigger_at_mention = false;
                         let render_right_controls =
                             |ui: &mut Ui<'_>,
                              action: &mut Option<AiSidebarAction>,
-                             confirm_clear: &mut bool| {
+                             confirm_clear: &mut bool,
+                             trigger_at_mention: &mut bool| {
                                 if has_workspace {
                                     // Modern circular context usage ring + optional compact token badge
                                     let denom = ctx_usage.limit_tokens.unwrap_or(128_000).max(1);
@@ -1678,6 +1934,18 @@ fn show_ai_surface(
                                                 );
                                             });
                                         });
+
+                                    // Quick `@` trigger button to reference any workspace file
+                                    if ui
+                                        .button("@")
+                                        .small()
+                                        .ghost()
+                                        .aria_label("引用工作区文件")
+                                        .tooltip("引用任意工作区文件（也可直接输入 @）")
+                                        .clicked()
+                                    {
+                                        *trigger_at_mention = true;
+                                    }
 
                                     // Attach active HTTP flow / Repeater context toggle
                                     let ctx_active = attached_label.is_some();
@@ -1841,6 +2109,7 @@ fn show_ai_surface(
                                             ui,
                                             &mut action,
                                             &mut confirm_clear,
+                                            &mut trigger_at_mention,
                                         );
                                     });
                             });
@@ -1860,7 +2129,26 @@ fn show_ai_surface(
                                             &mut model_popover_rendered,
                                         );
                                     });
-                                render_right_controls(ui, &mut action, &mut confirm_clear);
+                                render_right_controls(
+                                    ui,
+                                    &mut action,
+                                    &mut confirm_clear,
+                                    &mut trigger_at_mention,
+                                );
+                            });
+                        }
+                        if trigger_at_mention {
+                            if !ai_input.is_empty()
+                                && !ai_input.chars().next_back().is_some_and(char::is_whitespace)
+                            {
+                                ai_input.push(' ');
+                            }
+                            ai_input.push('@');
+                            *ai_focus_input = true;
+                            ui.local_mut(mention_state_key, MentionPopupState::default, |st| {
+                                st.dismissed_input = None;
+                                st.last_query.clear();
+                                st.selected = 0;
                             });
                         }
                     });
@@ -3043,6 +3331,188 @@ fn show_sessions_popover(
     ui.local_mut(confirm_key, || Option::<i64>::None, |slot| {
         *slot = confirm_delete_sid;
     });
+}
+
+#[derive(Default)]
+struct MentionPopupState {
+    selected: usize,
+    last_query: String,
+    dismissed_input: Option<String>,
+}
+
+struct MentionCandidate {
+    full_path: PathBuf,
+    insert_path: String,
+    file_name: String,
+    dir_label: String,
+    is_global: bool,
+}
+
+/// Detects an active trailing `@<query>` token at the end of the AI composer input.
+fn active_mention_query(input: &str) -> Option<(usize, &str)> {
+    if input.is_empty() || input.chars().next_back().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let token_start = input
+        .rfind(char::is_whitespace)
+        .map_or(0, |idx| idx + input[idx..].chars().next().map_or(1, char::len_utf8));
+    let tail = &input[token_start..];
+    let rel_at = tail.rfind('@')?;
+    let at_idx = token_start + rel_at;
+    let prev_ok = if at_idx == 0 {
+        true
+    } else {
+        input[..at_idx]
+            .chars()
+            .next_back()
+            .is_some_and(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '(' | '[' | '{' | '"' | '\'' | '，' | '、' | '：' | '；' | '（' | '【'
+                    )
+            })
+    };
+    if !prev_ok {
+        return None;
+    }
+    Some((at_idx, &input[at_idx + 1..]))
+}
+
+fn format_mention_insertion(insert_path: &str) -> String {
+    if insert_path.chars().any(char::is_whitespace) {
+        format!("@\"{insert_path}\" ")
+    } else {
+        format!("@{insert_path} ")
+    }
+}
+
+/// Collects and fuzzy-ranks workspace files (`.floatsuite/` + project files) and allowed global
+/// files (`~/.floatsuite/plugins/*`, `~/.floatsuite/docs/*`, `~/.floatsuite/AGENTS.md`) from
+/// in-memory cached trees with zero disk IO.
+fn collect_mention_candidates(
+    app: &FloatSuiteApp,
+    query: &str,
+    max_items: usize,
+) -> Vec<MentionCandidate> {
+    let Some(ws) = app.workspace.as_ref() else {
+        return Vec::new();
+    };
+    let ws_root = ws.root.as_path();
+    let history_db = ws.history_db_path();
+    let stream_proxy = ws.stream_proxy_path();
+    let global_root = app.global_dir.root.as_path();
+
+    let mut raw: Vec<(PathBuf, String, bool)> = Vec::new();
+
+    fn walk_workspace(
+        nodes: &[FileTreeNode],
+        ws_root: &FsPath,
+        history_db: &FsPath,
+        stream_proxy: &FsPath,
+        out: &mut Vec<(PathBuf, String, bool)>,
+    ) {
+        for node in nodes {
+            if node.is_dir {
+                walk_workspace(&node.children, ws_root, history_db, stream_proxy, out);
+            } else if node.path != history_db && node.path != stream_proxy {
+                let rel = node
+                    .path
+                    .strip_prefix(ws_root)
+                    .unwrap_or(&node.path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((node.path.clone(), rel, false));
+            }
+        }
+    }
+
+    fn walk_global_allowed(
+        nodes: &[FileTreeNode],
+        global_root: &FsPath,
+        out: &mut Vec<(PathBuf, String, bool)>,
+    ) {
+        for node in nodes {
+            if node.is_dir {
+                walk_global_allowed(&node.children, global_root, out);
+            } else if let Ok(rel_path) = node.path.strip_prefix(global_root) {
+                let rel = rel_path.to_string_lossy().replace('\\', "/");
+                let allowed = rel == "AGENTS.md"
+                    || rel.starts_with("docs/")
+                    || rel.starts_with("plugins/");
+                if allowed {
+                    out.push((node.path.clone(), format!("~/.floatsuite/{rel}"), true));
+                }
+            }
+        }
+    }
+
+    walk_workspace(
+        &app.file_tree,
+        ws_root,
+        &history_db,
+        &stream_proxy,
+        &mut raw,
+    );
+    walk_workspace(
+        &app.floatsuite_tree,
+        ws_root,
+        &history_db,
+        &stream_proxy,
+        &mut raw,
+    );
+    walk_global_allowed(&app.global_tree, global_root, &mut raw);
+
+    let open_paths: std::collections::HashSet<&FsPath> = app
+        .files
+        .values()
+        .filter(|f| !f.is_scratch)
+        .map(|f| f.path.as_path())
+        .collect();
+
+    let mut scored: Vec<(i32, PathBuf, String, bool)> = Vec::new();
+    for (full, insert_path, is_global) in raw {
+        let base_score = if query.is_empty() {
+            0
+        } else if let Some((s, _)) = fuzzy_match_path(query, &insert_path) {
+            s
+        } else {
+            continue;
+        };
+        let mut score = base_score;
+        if open_paths.contains(full.as_path()) {
+            score += 25;
+        }
+        if !is_global {
+            score += 10;
+        }
+        scored.push((score, full, insert_path, is_global));
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.2.len().cmp(&b.2.len()))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    scored.dedup_by(|a, b| a.2 == b.2);
+    scored.truncate(max_items);
+
+    scored
+        .into_iter()
+        .map(|(_, full_path, insert_path, is_global)| {
+            let (dir_label, file_name) = match insert_path.rsplit_once('/') {
+                Some((dir, name)) => (dir.to_owned(), name.to_owned()),
+                None => (String::new(), insert_path.clone()),
+            };
+            MentionCandidate {
+                full_path,
+                insert_path,
+                file_name,
+                dir_label,
+                is_global,
+            }
+        })
+        .collect()
 }
 
 

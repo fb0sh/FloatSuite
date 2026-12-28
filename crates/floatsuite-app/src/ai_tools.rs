@@ -115,13 +115,13 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "list_files",
-                "description": "列出当前工作区目录、指定相对子目录，或全局插件库 `~/.floatsuite/plugins` 中的文件和文件夹（包含 .floatsuite/plugins、已通过软链接启用的全局插件、.floatsuite/repeater 及用户项目文件）。",
+                "description": "列出当前工作区目录、指定相对子目录、全局插件库 `~/.floatsuite/plugins` 或只读文档目录 `~/.floatsuite/docs` 中的文件和文件夹（包含 .floatsuite/plugins、已通过软链接启用的全局插件、.floatsuite/repeater 及用户项目文件）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {
                             "type": "string",
-                            "description": "相对工作区根目录的路径（留空或 '.' 表示根目录），或全局插件库路径 `~/.floatsuite/plugins` 及其子目录"
+                            "description": "相对工作区根目录的路径（留空或 '.' 表示根目录），或 `~/.floatsuite/plugins` / `~/.floatsuite/docs` 及其子目录"
                         },
                         "max_depth": {
                             "type": "integer",
@@ -162,7 +162,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "search_files",
-                "description": "在当前工作区或全局插件库 `~/.floatsuite/plugins` 的文本文件中按关键词搜索匹配行（不区分大小写）。",
+                "description": "在当前工作区、全局插件库 `~/.floatsuite/plugins` 或只读文档 `~/.floatsuite/docs` / `~/.floatsuite/AGENTS.md` 的文本文件中按关键词搜索匹配行（不区分大小写）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -172,7 +172,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
                         },
                         "path": {
                             "type": "string",
-                            "description": "可选，限定搜索的相对子目录、文件路径或 `~/.floatsuite/plugins` 路径"
+                            "description": "可选，限定搜索的相对子目录、文件路径，或 `~/.floatsuite/plugins` / `~/.floatsuite/docs` / `~/.floatsuite/AGENTS.md` 路径"
                         }
                     },
                     "required": ["query"],
@@ -865,7 +865,10 @@ fn tool_list_files(
         .clamp(1, 6) as usize;
 
     let resolved = global_root
-        .and_then(|gr| resolve_global_plugins_path(gr, rel, true, false))
+        .and_then(|gr| {
+            resolve_global_plugins_path(gr, rel, true, false)
+                .or_else(|| resolve_global_docs_read_path(gr, rel, true))
+        })
         .unwrap_or_else(|| {
             resolve_workspace_path(root, global_root, rel, true, false)
                 .map(|r| (r.full_path, r.clean_rel))
@@ -1013,6 +1016,7 @@ fn collect_dir_entries(
 fn resolve_global_docs_read_path(
     global_root: &Path,
     raw_path: &str,
+    allow_dir_root: bool,
 ) -> Option<Result<(PathBuf, PathBuf), String>> {
     let trimmed = raw_path.trim().replace('\\', "/");
     if trimmed == "~/.floatsuite/AGENTS.md" {
@@ -1021,16 +1025,207 @@ fn resolve_global_docs_read_path(
                 .map(|r| (r.full_path, PathBuf::from("~/.floatsuite/AGENTS.md"))),
         );
     }
-    let sub = trimmed.strip_prefix("~/.floatsuite/docs/")?;
+    let sub = if trimmed == "~/.floatsuite/docs" || trimmed == "~/.floatsuite/docs/" {
+        if !allow_dir_root {
+            return None;
+        }
+        ""
+    } else {
+        trimmed.strip_prefix("~/.floatsuite/docs/")?
+    };
     let docs_root = global_root.join("docs");
-    Some(
-        resolve_workspace_path(&docs_root, None, sub, false, false).map(|r| {
-            (
-                r.full_path,
-                PathBuf::from("~/.floatsuite/docs").join(r.clean_rel),
-            )
-        }),
-    )
+    match fs::symlink_metadata(&docs_root) {
+        Ok(meta) if meta.file_type().is_symlink() => Some(Err(
+            "global docs directory cannot be a symlink".to_owned(),
+        )),
+        Ok(_) => Some(
+            resolve_workspace_path(&docs_root, None, sub, allow_dir_root, false).map(|r| {
+                let display = if r.clean_rel.as_os_str().is_empty() {
+                    PathBuf::from("~/.floatsuite/docs")
+                } else {
+                    PathBuf::from("~/.floatsuite/docs").join(r.clean_rel)
+                };
+                (r.full_path, display)
+            }),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Err(
+            "global docs directory does not exist".to_owned(),
+        )),
+        Err(e) => Some(Err(format!("failed to inspect global docs directory: {e}"))),
+    }
+}
+
+const MAX_MENTION_FILES: usize = 8;
+const MAX_MENTION_BYTES_PER_FILE: usize = 24 * 1024;
+const MAX_MENTION_TOTAL_BYTES: usize = 64 * 1024;
+
+/// Extracts unique `@path` file mentions from a user prompt (supporting both bare `@src/main.rs`
+/// and quoted `@"dir with spaces/file.txt"` tokens).
+pub fn extract_file_mentions(prompt: &str) -> Vec<String> {
+    let bytes = prompt.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let prev_ok = if i == 0 {
+                true
+            } else {
+                prompt[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '(' | '[' | '{' | '"' | '\'' | '，' | '、' | '：' | '；' | '（' | '【'
+                            )
+                    })
+            };
+            if prev_ok {
+                let start = i + 1;
+                if start < bytes.len() && bytes[start] == b'"' {
+                    if let Some(rel_end) = prompt[start + 1..].find('"') {
+                        let raw = prompt[start + 1..start + 1 + rel_end].trim();
+                        if !raw.is_empty() && !out.iter().any(|p| p == raw) {
+                            out.push(raw.to_owned());
+                            if out.len() >= MAX_MENTION_FILES {
+                                break;
+                            }
+                        }
+                        i = start + 1 + rel_end + 1;
+                        continue;
+                    }
+                } else {
+                    let mut end = start;
+                    while end < bytes.len() {
+                        let ch = prompt[end..].chars().next().unwrap();
+                        if ch.is_whitespace()
+                            || matches!(
+                                ch,
+                                ',' | ';'
+                                    | ')'
+                                    | ']'
+                                    | '}'
+                                    | '"'
+                                    | '\''
+                                    | '`'
+                                    | '，'
+                                    | '。'
+                                    | '、'
+                                    | '；'
+                                    | '：'
+                                    | '？'
+                                    | '！'
+                                    | '）'
+                                    | '】'
+                            )
+                        {
+                            break;
+                        }
+                        end += ch.len_utf8();
+                    }
+                    let raw = prompt[start..end].trim_end_matches(['.', ':', '?', '!']);
+                    if !raw.is_empty() && !out.iter().any(|p| p == raw) {
+                        out.push(raw.to_owned());
+                        if out.len() >= MAX_MENTION_FILES {
+                            break;
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += prompt[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out
+}
+
+/// Safely reads one `@`-mentioned text file using the exact same read-only scope rules as
+/// `read_file` (workspace files, `~/.floatsuite/plugins/*`, `~/.floatsuite/docs/*`, and
+/// `~/.floatsuite/AGENTS.md`; never secrets/config or escaping symlinks).
+pub fn read_referenced_file_for_prompt(
+    workspace_root: &Path,
+    global_root: Option<&Path>,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Option<(String, String, bool)> {
+    let resolved = global_root
+        .and_then(|gr| {
+            resolve_global_plugins_path(gr, raw_path, false, false)
+                .or_else(|| resolve_global_docs_read_path(gr, raw_path, false))
+        })
+        .unwrap_or_else(|| {
+            resolve_workspace_path(workspace_root, global_root, raw_path, false, false)
+                .map(|r| (r.full_path, r.clean_rel))
+        })
+        .ok()?;
+    let (target, clean_rel) = resolved;
+    if !target.is_file() {
+        return None;
+    }
+    let meta = fs::metadata(&target).ok()?;
+    if meta.len() > MAX_WRITE_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(&target).ok()?;
+    if bytes.iter().take(4096).any(|&b| b == 0) {
+        return None;
+    }
+    let display = clean_rel.to_string_lossy().replace('\\', "/");
+    let text = String::from_utf8_lossy(&bytes);
+    if text.len() <= max_bytes {
+        Some((display, text.into_owned(), false))
+    } else {
+        let mut cut = max_bytes.min(text.len());
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        Some((display, text[..cut].to_owned(), true))
+    }
+}
+
+/// Expands valid `@path` workspace/plugin/docs file mentions in `prompt` into a prepended
+/// `<referenced_files>` context block for the wire payload sent to the LLM.
+pub fn expand_prompt_file_mentions(
+    workspace_root: &Path,
+    global_root: Option<&Path>,
+    prompt: &str,
+) -> String {
+    let mentions = extract_file_mentions(prompt);
+    if mentions.is_empty() {
+        return prompt.to_owned();
+    }
+    let mut blocks = Vec::new();
+    let mut remaining = MAX_MENTION_TOTAL_BYTES;
+    for raw in mentions {
+        if remaining == 0 {
+            break;
+        }
+        let budget = remaining.min(MAX_MENTION_BYTES_PER_FILE);
+        if let Some((display, content, truncated)) =
+            read_referenced_file_for_prompt(workspace_root, global_root, &raw, budget)
+        {
+            remaining = remaining.saturating_sub(content.len());
+            let note = if truncated {
+                "\n... (truncated; call read_file with start_line/end_line for more)"
+            } else {
+                ""
+            };
+            blocks.push(format!(
+                "<file path=\"{display}\">\n{content}{note}\n</file>"
+            ));
+        }
+    }
+    if blocks.is_empty() {
+        prompt.to_owned()
+    } else {
+        format!(
+            "<referenced_files>\n{}\n</referenced_files>\n\n{}",
+            blocks.join("\n"),
+            prompt
+        )
+    }
 }
 
 fn tool_read_file(
@@ -1043,7 +1238,7 @@ fn tool_read_file(
     let resolved = global_root
         .and_then(|gr| {
             resolve_global_plugins_path(gr, rel, false, false)
-                .or_else(|| resolve_global_docs_read_path(gr, rel))
+                .or_else(|| resolve_global_docs_read_path(gr, rel, false))
         })
         .unwrap_or_else(|| {
             resolve_workspace_path(root, global_root, rel, false, false)
@@ -1191,7 +1386,10 @@ fn tool_search_files(
     }
     let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let resolved = global_root
-        .and_then(|gr| resolve_global_plugins_path(gr, rel, true, false))
+        .and_then(|gr| {
+            resolve_global_plugins_path(gr, rel, true, false)
+                .or_else(|| resolve_global_docs_read_path(gr, rel, true))
+        })
         .unwrap_or_else(|| {
             resolve_workspace_path(root, global_root, rel, true, false)
                 .map(|r| (r.full_path, r.clean_rel))
@@ -2819,5 +3017,123 @@ export function render(ctx) {
         assert!(r2.tool_result.contains("hidden-boom"));
         assert!(r2.tool_result.contains("Captured 1 error log(s)"));
         assert!(r2.tool_result.contains("\"onEvent\""));
+    }
+
+    #[test]
+    fn list_read_and_search_allow_global_docs_read_only() {
+        let ws = tempfile::tempdir().expect("ws");
+        let global = tempfile::tempdir().expect("global");
+        let docs = global.path().join("docs");
+        fs::create_dir_all(&docs).expect("mkdir docs");
+        fs::write(
+            docs.join("TOML_UI.md"),
+            "# UI DSL\nUse scroll container with maxHeight.\n",
+        )
+        .expect("write TOML_UI.md");
+        fs::write(
+            global.path().join("AGENTS.md"),
+            "# AGENTS\nRead ~/.floatsuite/docs/TOML_UI.md\n",
+        )
+        .expect("write AGENTS.md");
+
+        let ctx = AiWorkspaceContext {
+            workspace_root: ws.path().to_path_buf(),
+            global_root: Some(global.path().to_path_buf()),
+            active_tab_summary: String::new(),
+            plugin_manager: None,
+            plugin_render_errors: HashMap::new(),
+            global_write_approver: None,
+            allow_workspace_writes: true,
+        };
+
+        let listed = execute_tool(&ctx, "list_files", r#"{"path": "~/.floatsuite/docs"}"#);
+        assert!(listed.ok, "list_files on ~/.floatsuite/docs failed: {}", listed.tool_result);
+        assert!(listed.tool_result.contains("TOML_UI.md"));
+
+        let searched_dir = execute_tool(
+            &ctx,
+            "search_files",
+            r#"{"query": "maxHeight", "path": "~/.floatsuite/docs"}"#,
+        );
+        assert!(
+            searched_dir.ok,
+            "search_files on ~/.floatsuite/docs failed: {}",
+            searched_dir.tool_result
+        );
+        assert!(searched_dir.tool_result.contains("TOML_UI.md"));
+
+        let searched_file = execute_tool(
+            &ctx,
+            "search_files",
+            r#"{"query": "scroll", "path": "~/.floatsuite/docs/TOML_UI.md"}"#,
+        );
+        assert!(
+            searched_file.ok,
+            "search_files on ~/.floatsuite/docs/TOML_UI.md failed: {}",
+            searched_file.tool_result
+        );
+        assert!(searched_file.tool_result.contains("maxHeight"));
+
+        let searched_agents = execute_tool(
+            &ctx,
+            "search_files",
+            r#"{"query": "TOML_UI", "path": "~/.floatsuite/AGENTS.md"}"#,
+        );
+        assert!(searched_agents.ok);
+
+        // Traversal & writes into docs remain strictly blocked.
+        let escape = execute_tool(
+            &ctx,
+            "search_files",
+            r#"{"query": "x", "path": "~/.floatsuite/docs/../config"}"#,
+        );
+        assert!(!escape.ok);
+        let write_docs = execute_tool(
+            &ctx,
+            "write_file",
+            r#"{"path": "~/.floatsuite/docs/TOML_UI.md", "content": "hacked"}"#,
+        );
+        assert!(!write_docs.ok);
+    }
+
+    #[test]
+    fn extract_and_expand_prompt_file_mentions_enforces_sandbox() {
+        let ws = tempfile::tempdir().expect("ws");
+        let global = tempfile::tempdir().expect("global");
+        fs::create_dir_all(ws.path().join("src")).expect("mkdir src");
+        fs::write(ws.path().join("src/app.js"), "export const x = 42;\n").expect("write app.js");
+        fs::create_dir_all(ws.path().join("my dir")).expect("mkdir my dir");
+        fs::write(ws.path().join("my dir/note.txt"), "hello spaces\n").expect("write note");
+        fs::create_dir_all(global.path().join("docs")).expect("mkdir docs");
+        fs::write(global.path().join("docs/TOML_UI.md"), "scroll guide\n").expect("write doc");
+        fs::create_dir_all(global.path().join("config")).expect("mkdir config");
+        fs::write(global.path().join("config/ai.toml"), "api_key = \"sk-secret\"\n")
+            .expect("write secret");
+
+        let prompt = "请分析 @src/app.js，还有 @\"my dir/note.txt\" 和 @~/.floatsuite/docs/TOML_UI.md，不要读 @~/.floatsuite/config/ai.toml 或 @../etc/passwd";
+        let mentions = extract_file_mentions(prompt);
+        assert_eq!(
+            mentions,
+            vec![
+                "src/app.js",
+                "my dir/note.txt",
+                "~/.floatsuite/docs/TOML_UI.md",
+                "~/.floatsuite/config/ai.toml",
+                "../etc/passwd",
+            ]
+        );
+
+        let expanded = expand_prompt_file_mentions(ws.path(), Some(global.path()), prompt);
+        assert!(expanded.contains("<file path=\"src/app.js\">"));
+        assert!(expanded.contains("export const x = 42;"));
+        assert!(expanded.contains("<file path=\"my dir/note.txt\">"));
+        assert!(expanded.contains("hello spaces"));
+        assert!(expanded.contains("<file path=\"~/.floatsuite/docs/TOML_UI.md\">"));
+        assert!(expanded.contains("scroll guide"));
+        assert!(
+            !expanded.contains("sk-secret"),
+            "global config secret must NEVER be expanded via @ mention"
+        );
+        assert!(expanded.ends_with(prompt));
     }
 }

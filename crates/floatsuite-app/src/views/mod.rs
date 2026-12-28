@@ -676,6 +676,9 @@ fn dispatch_ai_sidebar_action(
             app.clipboard.write_text(ui, &text);
             app.status_message = Some("已复制到剪贴板".to_owned());
         }
+        ai_sidebar::AiSidebarAction::OpenInEditor(content) => {
+            app.open_scratch_editor_tab("AI 回复", "md", content);
+        }
         ai_sidebar::AiSidebarAction::ToggleReasoning(msg_id) => {
             if let Some(msg) = app.ai.messages.iter_mut().find(|m| m.id == msg_id) {
                 msg.reasoning_expanded = !msg.reasoning_expanded;
@@ -739,6 +742,13 @@ fn dispatch_actions(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
 }
 
 fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    if let Some((tab_id, suggested_name)) = app.pending_save_scratch_dialog.take() {
+        app.pending_save_scratch_tab_id = Some(tab_id);
+        let dialog = FileDialog::save_file()
+            .title("保存缓冲区")
+            .file_name(&suggested_name);
+        app.show_file_dialog(ui, DialogPurpose::SaveScratchFile, dialog);
+    }
     for result in file_dialog::poll_results(ui, &app.file_dialogs) {
         if result.unavailable {
             app.status_message = Some("无法打开系统文件对话框，可直接将文件夹拖入窗口".to_owned());
@@ -772,6 +782,11 @@ fn handle_file_dialogs(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             }
             DialogPurpose::AttachAiImage => {
                 app.attach_ai_image_file(&path);
+            }
+            DialogPurpose::SaveScratchFile => {
+                if let Some(tab_id) = app.pending_save_scratch_tab_id.take() {
+                    app.save_scratch_file_tab_to(tab_id, path);
+                }
             }
         }
     }
