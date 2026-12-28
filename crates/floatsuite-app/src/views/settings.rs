@@ -1573,6 +1573,9 @@ pub fn show_standalone_config_toml_tab(
 
     apply_host_outcomes(app, &doc_path, &outcome, slot_events, ui);
 
+    if let Some(ai_act) = outcome.canvas.ai_action {
+        app.trigger_editor_ai_action(file_id, ai_act);
+    }
     if let Some((inv, selection)) = outcome.canvas.plugin_action {
         app.trigger_editor_plugin_action(
             tab_id,

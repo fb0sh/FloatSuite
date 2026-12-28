@@ -2078,6 +2078,7 @@ pub struct HistoryState {
     pub pending_send_repeater_id: Option<i64>,
     pub pending_copy_curl_id: Option<i64>,
     pub pending_curl_clipboard: Option<String>,
+    pub pending_ai_history_action: Option<(i64, crate::views::file_editor::AiContextAction)>,
     pub split_size: f32,
     pub last_error: Option<String>,
 }
@@ -2167,6 +2168,7 @@ impl Default for HistoryState {
             pending_send_repeater_id: None,
             pending_copy_curl_id: None,
             pending_curl_clipboard: None,
+            pending_ai_history_action: None,
             split_size: 260.0,
             last_error: None,
         }
@@ -12044,36 +12046,617 @@ impl FloatSuiteApp {
 
     /// Attaches the intercepted request/response to the AI assistant sidebar and opens it.
     pub fn send_intercept_to_ai(&mut self, id: u64) {
-        let Some((target, head_text, body)) = self.intercept_head_and_body_for(id) else {
-            return;
+        self.trigger_proxy_ai_action(
+            id,
+            crate::views::file_editor::AiContextAction::Attach {
+                selection: None,
+                line_range: None,
+            },
+        );
+    }
+
+    fn dispatch_http_ai_action(
+        &mut self,
+        base_label: String,
+        req_text: Option<&str>,
+        resp_text: Option<&str>,
+        action: crate::views::file_editor::AiContextAction,
+    ) {
+        use crate::views::file_editor::AiContextAction;
+
+        const MAX_AI_HTTP_PART_BYTES: usize = 16 * 1024;
+        fn cap_text(s: &str, max_bytes: usize) -> String {
+            if s.len() <= max_bytes {
+                s.to_owned()
+            } else {
+                let mut cut = max_bytes;
+                while cut > 0 && !s.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                format!("{}\n... (已截断，共 {} 字节)", &s[..cut], s.len())
+            }
+        }
+
+        let (selection, auto_send, prompt) = match action {
+            AiContextAction::Attach { selection, .. } => (selection, false, String::new()),
+            AiContextAction::AnalyzeSecurity { selection, .. } => {
+                let p = if selection.is_some() {
+                    "请分析我在 HTTP 报文中选中的这段内容：判断其编码/加密/数据结构，并评估潜在安全风险、注入点或绕过思路。".to_owned()
+                } else {
+                    "请对这条 HTTP 报文做安全与漏洞分析：重点检查认证/鉴权、参数注入、越权、敏感信息泄露、框架特征与可验证的测试思路。".to_owned()
+                };
+                (selection, true, p)
+            }
+            AiContextAction::Explain { selection, .. } => {
+                let p = if selection.is_some() {
+                    "请解释我在 HTTP 报文中选中的这段内容的含义、编码格式与作用。".to_owned()
+                } else {
+                    "请简明解释这条 HTTP 请求与响应的业务语义、关键请求头/参数及返回结果。".to_owned()
+                };
+                (selection, true, p)
+            }
+            AiContextAction::GeneratePoc { selection } => (
+                selection,
+                true,
+                "请基于这条 HTTP 报文生成可直接复现的 Python (requests) 脚本与 cURL 命令，保留关键请求头与参数。".to_owned(),
+            ),
         };
-        let is_resp = self
+
+        let mut sections = Vec::new();
+        if let Some(sel) = selection.as_deref().filter(|s| !s.trim().is_empty()) {
+            sections.push(format!(
+                "Selected Snippet:\n```text\n{}\n```",
+                cap_text(sel, 8 * 1024)
+            ));
+        }
+        if let Some(req) = req_text.filter(|s| !s.trim().is_empty()) {
+            sections.push(format!(
+                "HTTP Request:\n```http\n{}\n```",
+                cap_text(req, MAX_AI_HTTP_PART_BYTES)
+            ));
+        }
+        if let Some(resp) = resp_text.filter(|s| !s.trim().is_empty()) {
+            sections.push(format!(
+                "HTTP Response:\n```http\n{}\n```",
+                cap_text(resp, MAX_AI_HTTP_PART_BYTES)
+            ));
+        }
+        let payload = sections.join("\n\n");
+        let label = if selection.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            format!("选区 · {base_label}")
+        } else {
+            base_label
+        };
+
+        let on_ai_main_tab = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| matches!(t.kind, TabKind::AiChat(_)));
+        if !on_ai_main_tab {
+            self.ai_panel_visible = true;
+        }
+        self.ai.focus_input_requested = true;
+        let attached = (!payload.is_empty()).then_some(AiAttachedContext { label, payload });
+        if auto_send && !self.ai.sending {
+            self.send_ai_prompt(prompt, attached);
+        } else {
+            if let Some(att) = attached {
+                self.ai.attached_context = Some(att);
+            }
+            if !prompt.is_empty() {
+                self.ai.input = prompt;
+            }
+            self.status_message = Some("已附加到 AI 助手，可直接提问".to_owned());
+        }
+    }
+
+    fn dispatch_history_ai_action_with_detail(
+        &mut self,
+        detail: &HistoryDetail,
+        action: crate::views::file_editor::AiContextAction,
+    ) {
+        let req_ct = extract_header_value_from_raw(&detail.request_raw, "content-type");
+        let req_ce = extract_header_value_from_raw(&detail.request_raw, "content-encoding");
+        let (req_text, _) = format_http_message_preview(
+            &detail.request_raw,
+            req_ct.as_deref(),
+            req_ce.as_deref(),
+            PayloadViewMode::Pretty,
+        );
+        let resp_text = (!detail.response_raw.is_empty()).then(|| {
+            let resp_ct = if detail.summary.mime_type.is_empty() {
+                extract_header_value_from_raw(&detail.response_raw, "content-type")
+            } else {
+                Some(detail.summary.mime_type.clone())
+            };
+            let resp_ce = detail.response_content_encoding.clone().or_else(|| {
+                extract_header_value_from_raw(&detail.response_raw, "content-encoding")
+            });
+            format_http_message_preview(
+                &detail.response_raw,
+                resp_ct.as_deref(),
+                resp_ce.as_deref(),
+                PayloadViewMode::Pretty,
+            )
+            .0
+        });
+        let label = format!(
+            "History #{} {} {}{}",
+            detail.summary.id, detail.summary.method, detail.summary.host, detail.summary.path
+        );
+        self.dispatch_http_ai_action(label, Some(&req_text), resp_text.as_deref(), action);
+    }
+
+    /// Triggers an AI consultation / analysis action on a History row or its Request/Response panes.
+    pub fn trigger_history_ai_action(
+        &mut self,
+        history_id: i64,
+        action: crate::views::file_editor::AiContextAction,
+    ) {
+        if let Some(detail) = self
+            .history
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.summary.id == history_id)
+            .cloned()
+        {
+            self.dispatch_history_ai_action_with_detail(&detail, action);
+            return;
+        }
+        self.history.pending_ai_history_action = Some((history_id, action));
+        self.backend.load_history_detail(history_id);
+    }
+
+    /// Triggers an AI consultation / analysis action on a Proxy intercept item or its panes.
+    pub fn trigger_proxy_ai_action(
+        &mut self,
+        req_id: u64,
+        action: crate::views::file_editor::AiContextAction,
+    ) {
+        let Some((is_resp, host, assoc_req)) = self
             .proxy
             .queue
             .iter()
-            .find(|r| r.id == id)
-            .is_some_and(|r| r.direction == floatsuite_proxy::InterceptDirection::Response);
+            .find(|r| r.id == req_id)
+            .map(|r| {
+                (
+                    r.direction == InterceptDirection::Response,
+                    r.target.host.clone(),
+                    r.associated_request.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        let Some((_, head_text, body)) = self.intercept_head_and_body_for(req_id) else {
+            return;
+        };
         let body_str = match &body {
             RequestBody::Utf8(s) => s.clone(),
             RequestBody::RawBytes(b) => format!("<{} bytes binary>", b.len()),
         };
-        let content = if body_str.is_empty() {
+        let full_msg = if body_str.is_empty() {
             head_text
         } else {
             format!("{head_text}\n\n{body_str}")
         };
-        let label = if is_resp {
-            format!("Proxy Response #{} ({})", id, target.host)
+        let (label, req_text, resp_text) = if is_resp {
+            (
+                format!("Proxy Response #{req_id} ({host})"),
+                assoc_req,
+                Some(full_msg),
+            )
         } else {
-            format!("Proxy Request #{} ({})", id, target.host)
+            (
+                format!("Proxy Request #{req_id} ({host})"),
+                Some(full_msg),
+                None,
+            )
         };
-        self.ai.attached_context = Some(AiAttachedContext {
-            label,
-            payload: content,
-        });
+        self.dispatch_http_ai_action(label, req_text.as_deref(), resp_text.as_deref(), action);
+    }
+
+    /// Triggers an AI consultation / analysis action on an open Repeater tab (Request + active Response).
+    pub fn trigger_repeater_ai_action(
+        &mut self,
+        rep_id: u64,
+        action: crate::views::file_editor::AiContextAction,
+    ) {
+        let Some((label, req_text, resp_text)) = self.repeaters.get(&rep_id).map(|rep| {
+            let doc = rep.to_doc();
+            let req_text = serialize_http_file(&doc);
+            let resp_text = if !rep.resp_view_text.trim().is_empty() {
+                Some(rep.resp_view_text.clone())
+            } else {
+                rep.history_index
+                    .and_then(|idx| rep.history.get(idx))
+                    .and_then(|item| item.raw_response.as_ref())
+                    .map(|r| format_raw_response_preview(r, PayloadViewMode::Pretty).0)
+            };
+            let (method, target_path) = parse_request_start_line(&doc.head_text);
+            let label = format!("Repeater {method} {}{}", doc.target.host, target_path);
+            (label, req_text, resp_text)
+        }) else {
+            return;
+        };
+        self.dispatch_http_ai_action(label, Some(&req_text), resp_text.as_deref(), action);
+    }
+
+    /// Triggers an AI consultation / analysis action on a Site node's active Request/Response sample.
+    pub fn trigger_site_sample_ai_action(
+        &mut self,
+        tab_id: u64,
+        action: crate::views::file_editor::AiContextAction,
+    ) {
+        let Some((label, req_text, resp_text)) = self.site_tabs.get(&tab_id).and_then(|st| {
+            let snap = st.snapshot.as_ref()?;
+            let sample = snap
+                .own_methods
+                .iter()
+                .find(|m| m.method == st.selected_method)
+                .or_else(|| snap.own_methods.first())?;
+            let resp_text = if !st.resp_view_text.trim().is_empty() {
+                Some(st.resp_view_text.clone())
+            } else if !sample.response_raw.is_empty() {
+                Some(String::from_utf8_lossy(&sample.response_raw).into_owned())
+            } else {
+                None
+            };
+            let host_path = snap
+                .meta
+                .as_ref()
+                .map(|m| format!("{}:{}{}", m.host, m.port, m.path))
+                .unwrap_or_else(|| file_label(&st.path));
+            let label = format!("Site {} {host_path}", sample.method);
+            Some((label, sample.request_text.clone(), resp_text))
+        }) else {
+            return;
+        };
+        self.dispatch_http_ai_action(label, Some(&req_text), resp_text.as_deref(), action);
+    }
+
+    /// Triggers an AI consultation / analysis action on a Site descendant endpoint row.
+    pub fn trigger_site_endpoint_ai_action(
+        &mut self,
+        ep: floatsuite_core::site::SiteEndpointSummary,
+        action: crate::views::file_editor::AiContextAction,
+    ) {
+        if let Some(fid) = ep.flow_id {
+            self.trigger_history_ai_action(fid, action);
+            return;
+        }
+        let method = if ep.primary_method.is_empty() {
+            "GET"
+        } else {
+            ep.primary_method.as_str()
+        };
+        let req_text = format!(
+            "{method} {} HTTP/1.1\nHost: {}:{}",
+            if ep.url_path.is_empty() { "/" } else { &ep.url_path },
+            ep.host,
+            ep.port
+        );
+        let label = format!("Site {method} {}:{}{}", ep.host, ep.port, ep.url_path);
+        self.dispatch_http_ai_action(label, Some(&req_text), None, action);
+    }
+
+    /// Triggers an AI consultation / analysis action from the code editor (`TabKind::File`).
+    pub fn trigger_editor_ai_action(
+        &mut self,
+        file_id: u64,
+        action: crate::views::file_editor::AiContextAction,
+    ) {
+        use crate::views::file_editor::AiContextAction;
+
+        let Some((path, is_scratch, content, is_http_req, is_http_resp)) =
+            self.files.get(&file_id).map(|f| {
+                let ext_http = f
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("http"));
+                let ext_resp = f
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("resp"));
+                let is_req = ext_http
+                    || crate::views::file_editor::looks_like_http_request_text(&f.content);
+                let is_resp = ext_resp
+                    || crate::views::file_editor::looks_like_http_response_text(&f.content);
+                (f.path.clone(), f.is_scratch, f.content.clone(), is_req, is_resp)
+            })
+        else {
+            return;
+        };
+
+        if is_http_req || is_http_resp {
+            let label = file_label(&path);
+            let (req, resp) = if is_http_req {
+                (Some(content.as_str()), None)
+            } else {
+                (None, Some(content.as_str()))
+            };
+            self.dispatch_http_ai_action(label, req, resp, action);
+            return;
+        }
+
+        let display_path = if is_scratch {
+            file_label(&path)
+        } else if let Some(ws) = self.workspace.as_ref()
+            && let Ok(rel) = path.strip_prefix(&ws.root)
+        {
+            rel.to_string_lossy().replace('\\', "/")
+        } else if let Ok(rel) = path.strip_prefix(&self.global_dir.root) {
+            format!("~/.floatsuite/{}", rel.to_string_lossy().replace('\\', "/"))
+        } else {
+            file_label(&path)
+        };
+
+        let on_ai_main_tab = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .is_some_and(|t| matches!(t.kind, TabKind::AiChat(_)));
+        if !on_ai_main_tab {
+            self.ai_panel_visible = true;
+        }
+        self.ai.focus_input_requested = true;
+
+        let (selection, line_range, auto_send, prompt) = match action {
+            AiContextAction::Attach {
+                selection,
+                line_range,
+            } => (selection, line_range, false, String::new()),
+            AiContextAction::AnalyzeSecurity {
+                selection,
+                line_range,
+            } => {
+                let p = if selection.is_some() {
+                    "请审查我选中的这段代码，指出潜在 bug、安全风险与优化建议。".to_owned()
+                } else {
+                    format!("请审查并分析 `{display_path}`，指出潜在 bug、安全问题与改进建议。")
+                };
+                (selection, line_range, true, p)
+            }
+            AiContextAction::Explain {
+                selection,
+                line_range,
+            } => {
+                let p = if selection.is_some() {
+                    "请简明解释我选中的这段代码的逻辑与作用。".to_owned()
+                } else {
+                    format!("请简明解释 `{display_path}` 的主要结构与核心逻辑。")
+                };
+                (selection, line_range, true, p)
+            }
+            AiContextAction::GeneratePoc { selection } => (
+                selection,
+                None,
+                true,
+                "请基于附带内容生成可直接复现的脚本。".to_owned(),
+            ),
+        };
+
+        if let Some(sel) = selection.filter(|s| !s.trim().is_empty()) {
+            let range_suffix = match line_range {
+                Some((s, e)) if s == e => format!(":L{s}"),
+                Some((s, e)) => format!(":L{s}-L{e}"),
+                None => String::new(),
+            };
+            let short_name = display_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(display_path.as_str());
+            let label = format!("{short_name}{range_suffix}");
+            let payload = format!("File: {display_path}{range_suffix}\n```\n{sel}\n```");
+            let attached = Some(AiAttachedContext { label, payload });
+            if auto_send && !self.ai.sending {
+                self.send_ai_prompt(prompt, attached);
+            } else {
+                self.ai.attached_context = attached;
+                self.status_message = Some("已将选中代码附加到 AI 助手".to_owned());
+            }
+        } else if !is_scratch && self.workspace.is_some() {
+            if auto_send && !self.ai.sending {
+                self.send_ai_prompt_with_attachments(prompt, None, vec![display_path], Vec::new());
+            } else {
+                if !self.ai.attached_mentions.iter().any(|p| p == &display_path)
+                    && self.ai.attached_mentions.len() < 8
+                {
+                    self.ai.attached_mentions.push(display_path);
+                }
+                self.status_message = Some("已将当前文件附加到 AI 助手".to_owned());
+            }
+        } else {
+            let cap = content.len().min(16 * 1024);
+            let mut cut = cap;
+            while cut > 0 && !content.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let attached = Some(AiAttachedContext {
+                label: display_path.clone(),
+                payload: format!("File: {display_path}\n```\n{}\n```", &content[..cut]),
+            });
+            if auto_send && !self.ai.sending {
+                self.send_ai_prompt(prompt, attached);
+            } else {
+                self.ai.attached_context = attached;
+                self.status_message = Some("已将当前内容附加到 AI 助手".to_owned());
+            }
+        }
+    }
+
+    /// Cursor-style `Cmd+L` / `Ctrl+L` shortcut: attaches the active editor selection or active
+    /// HTTP packet (History / Proxy / Repeater / Site) to the AI composer and focuses it.
+    pub fn ask_ai_from_active_context(&mut self) {
+        use crate::views::file_editor::AiContextAction;
+
+        fn canvas_selection(
+            buf: &str,
+            canvas: &FileTabState,
+        ) -> (Option<String>, Option<(usize, usize)>) {
+            let (s, e) = if canvas.anchor <= canvas.cursor {
+                (canvas.anchor, canvas.cursor)
+            } else {
+                (canvas.cursor, canvas.anchor)
+            };
+            if s == e || e > buf.len() || !buf.is_char_boundary(s) || !buf.is_char_boundary(e) {
+                return (None, None);
+            }
+            let slice = &buf[s..e];
+            if slice.trim().is_empty() {
+                return (None, None);
+            }
+            let start_line = buf[..s].bytes().filter(|&b| b == b'\n').count() + 1;
+            let end_line = buf[..e.saturating_sub(1).max(s)]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count()
+                + 1;
+            (Some(slice.to_owned()), Some((start_line, end_line)))
+        }
+
+        let active_kind = self
+            .active_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+            .map(|t| (t.id, t.kind));
+
+        match active_kind {
+            Some((_, TabKind::File(file_id))) => {
+                if let Some(file) = self.files.get(&file_id) {
+                    let (selection, line_range) = canvas_selection(&file.content, file);
+                    self.trigger_editor_ai_action(
+                        file_id,
+                        AiContextAction::Attach {
+                            selection,
+                            line_range,
+                        },
+                    );
+                    return;
+                }
+            }
+            Some((_, TabKind::Repeater(rep_id))) => {
+                if let Some(rep) = self.repeaters.get(&rep_id) {
+                    let (req_sel, req_lines) = if rep.is_inline_editable() {
+                        canvas_selection(&rep.raw_editor, &rep.req_canvas)
+                    } else {
+                        canvas_selection(&rep.head_text, &rep.req_canvas)
+                    };
+                    let (resp_sel, resp_lines) =
+                        canvas_selection(&rep.resp_view_text, &rep.resp_canvas);
+                    let (selection, line_range) = if resp_sel.is_some()
+                        && (req_sel.is_none()
+                            || rep.resp_canvas.last_focus_tick >= rep.req_canvas.last_focus_tick)
+                    {
+                        (resp_sel, resp_lines)
+                    } else {
+                        (req_sel, req_lines)
+                    };
+                    self.trigger_repeater_ai_action(
+                        rep_id,
+                        AiContextAction::Attach {
+                            selection,
+                            line_range,
+                        },
+                    );
+                    return;
+                }
+            }
+            Some((_, TabKind::History)) => {
+                if let Some(hist_id) = self.history.selected_id {
+                    let (req_sel, req_lines) =
+                        canvas_selection(&self.history.req_inspector_text, &self.history.req_canvas);
+                    let (resp_sel, resp_lines) = canvas_selection(
+                        &self.history.resp_inspector_text,
+                        &self.history.resp_canvas,
+                    );
+                    let (selection, line_range) = if resp_sel.is_some()
+                        && (req_sel.is_none()
+                            || self.history.resp_canvas.last_focus_tick
+                                >= self.history.req_canvas.last_focus_tick)
+                    {
+                        (resp_sel, resp_lines)
+                    } else {
+                        (req_sel, req_lines)
+                    };
+                    self.trigger_history_ai_action(
+                        hist_id,
+                        AiContextAction::Attach {
+                            selection,
+                            line_range,
+                        },
+                    );
+                    return;
+                }
+            }
+            Some((_, TabKind::Proxy)) => {
+                if let Some(req_id) = self.proxy.selected_request().map(|r| r.id) {
+                    let active_buf = if self.proxy.is_inline_editable() {
+                        &self.proxy.editor_unified
+                    } else {
+                        &self.proxy.editor_head
+                    };
+                    let (ed_sel, ed_lines) = canvas_selection(active_buf, &self.proxy.editor_canvas);
+                    let (assoc_sel, assoc_lines) =
+                        canvas_selection(&self.proxy.assoc_req_display, &self.proxy.assoc_req_canvas);
+                    let (selection, line_range) = if assoc_sel.is_some()
+                        && (ed_sel.is_none()
+                            || self.proxy.assoc_req_canvas.last_focus_tick
+                                >= self.proxy.editor_canvas.last_focus_tick)
+                    {
+                        (assoc_sel, assoc_lines)
+                    } else {
+                        (ed_sel, ed_lines)
+                    };
+                    self.trigger_proxy_ai_action(
+                        req_id,
+                        AiContextAction::Attach {
+                            selection,
+                            line_range,
+                        },
+                    );
+                    return;
+                }
+            }
+            Some((tab_id, TabKind::SiteNode(_))) => {
+                if let Some(st) = self.site_tabs.get(&tab_id) {
+                    if st
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| !s.own_methods.is_empty())
+                    {
+                        let (req_sel, req_lines) =
+                            canvas_selection(&st.req_canvas.content, &st.req_canvas);
+                        let (resp_sel, resp_lines) =
+                            canvas_selection(&st.resp_view_text, &st.resp_canvas);
+                        let (selection, line_range) = if resp_sel.is_some()
+                            && (req_sel.is_none()
+                                || st.resp_canvas.last_focus_tick >= st.req_canvas.last_focus_tick)
+                        {
+                            (resp_sel, resp_lines)
+                        } else {
+                            (req_sel, req_lines)
+                        };
+                        self.trigger_site_sample_ai_action(
+                            tab_id,
+                            AiContextAction::Attach {
+                                selection,
+                                line_range,
+                            },
+                        );
+                        return;
+                    }
+                    let node_path = st.path.clone();
+                    self.ask_ai_about_site_node(&node_path);
+                    return;
+                }
+            }
+            _ => {}
+        }
+
+        // Fallback when no packet or file is active: open AI panel & focus composer.
         self.ai_panel_visible = true;
         self.ai.focus_input_requested = true;
-        self.status_message = Some("已将拦截报文附加到 AI 助手".to_owned());
     }
 
     /// Adds a new upstream proxy rule from the Proxy Settings draft inputs and persists/applies live.
@@ -14130,6 +14713,7 @@ impl FloatSuiteApp {
             Cmd::GoToLine => self.open_goto_line(),
             Cmd::ToggleBottomTerminal => self.toggle_bottom_terminal(),
             Cmd::ToggleAiPanel => self.toggle_ai_panel(),
+            Cmd::AskAi => self.ask_ai_from_active_context(),
             Cmd::OpenSettings => self.open_settings_tab(self.settings_section),
             Cmd::SaveActiveTab => self.save_active_tab(),
             Cmd::CloseActiveTab => {
@@ -14309,6 +14893,19 @@ impl FloatSuiteApp {
                                 Some(build_history_curl(loaded));
                         } else {
                             self.status_message = Some("未找到该流量报文，无法复制 curl".to_owned());
+                        }
+                    }
+                    if self
+                        .history
+                        .pending_ai_history_action
+                        .as_ref()
+                        .is_some_and(|(hid, _)| *hid == id)
+                        && let Some((_, ai_act)) = self.history.pending_ai_history_action.take()
+                    {
+                        if let Some(loaded) = detail.as_ref() {
+                            self.dispatch_history_ai_action_with_detail(loaded, ai_act);
+                        } else {
+                            self.status_message = Some("未找到该流量报文，无法发送给 AI".to_owned());
                         }
                     }
                     if self

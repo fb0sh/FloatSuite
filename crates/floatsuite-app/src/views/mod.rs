@@ -2161,6 +2161,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 let mut dirty_update: Option<bool> = None;
                 let mut want_save = false;
                 let mut want_send_to_repeater = false;
+                let mut editor_ai_act: Option<file_editor::AiContextAction> = None;
                 let mut editor_plugin_act: Option<(
                     plugin_menu::PluginMenuInvocation,
                     Option<String>,
@@ -2178,6 +2179,7 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                     dirty_update = out.dirty_changed;
                     want_save = out.save_clicked;
                     want_send_to_repeater = out.send_to_repeater_clicked;
+                    editor_ai_act = out.ai_action;
                     editor_plugin_act = out
                         .plugin_action
                         .map(|(inv, sel)| (inv, sel, out.plugin_selection_range));
@@ -2193,6 +2195,9 @@ fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
                 }
                 if want_send_to_repeater {
                     app.send_file_tab_to_repeater(file_id);
+                }
+                if let Some(ai_act) = editor_ai_act {
+                    app.trigger_editor_ai_action(file_id, ai_act);
                 }
                 if let Some((src_path, href)) = md_link {
                     app.open_markdown_link(&src_path, &href);

@@ -8,7 +8,9 @@ use floatsuite_plugin::ActionTarget;
 
 use crate::actions::{Cmd, cmd_shortcut_label};
 use crate::state::{FloatSuiteApp, PayloadViewMode};
-use crate::views::file_editor::show_http_pane_canvas;
+use crate::views::file_editor::{
+    AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
+};
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
@@ -41,6 +43,7 @@ enum RepeaterAction {
     OpenInBrowser,
     ToggleExternalResources(bool),
     CopyText(String, &'static str),
+    AiAction(AiContextAction),
     RunPluginAction {
         target: ActionTarget,
         selection: Option<String>,
@@ -367,6 +370,9 @@ pub fn show_repeater_view(
                         if out.send_to_repeater_clicked {
                             action = Some(RepeaterAction::SendToNewRepeater);
                         }
+                        if let Some(ai) = out.ai_action {
+                            action = Some(RepeaterAction::AiAction(ai));
+                        }
                         if let Some((inv, selection)) = out.plugin_action {
                             action = Some(RepeaterAction::RunPluginAction {
                                 target: ActionTarget::Repeater,
@@ -409,6 +415,9 @@ pub fn show_repeater_view(
                             }
                             if out.send_to_repeater_clicked {
                                 action = Some(RepeaterAction::SendToNewRepeater);
+                            }
+                            if let Some(ai) = out.ai_action {
+                                action = Some(RepeaterAction::AiAction(ai));
                             }
                             if let Some((inv, selection)) = out.plugin_action {
                                 action = Some(RepeaterAction::RunPluginAction {
@@ -454,6 +463,9 @@ pub fn show_repeater_view(
                                         inline_head_only: false,
                                         inv,
                                     });
+                                }
+                                if let Some(ai) = show_ai_context_submenu(ui, true, None, None, true) {
+                                    action = Some(RepeaterAction::AiAction(ai));
                                 }
                             });
                         });
@@ -555,6 +567,9 @@ pub fn show_repeater_view(
                                         RenderViewAction::SendToRepeater => {
                                             action = Some(RepeaterAction::SendToNewRepeater);
                                         }
+                                        RenderViewAction::AiAction(ai) => {
+                                            action = Some(RepeaterAction::AiAction(ai));
+                                        }
                                         RenderViewAction::RunPluginAction(inv) => {
                                             action = Some(RepeaterAction::RunPluginAction {
                                                 target: ActionTarget::RepeaterResponse,
@@ -593,6 +608,9 @@ pub fn show_repeater_view(
                             );
                             if out.send_to_repeater_clicked {
                                 action = Some(RepeaterAction::SendToNewRepeater);
+                            }
+                            if let Some(ai) = out.ai_action {
+                                action = Some(RepeaterAction::AiAction(ai));
                             }
                             if let Some((inv, selection)) = out.plugin_action {
                                 action = Some(RepeaterAction::RunPluginAction {
@@ -647,6 +665,7 @@ pub fn show_repeater_view(
             | RepeaterAction::OpenInBrowser
             | RepeaterAction::ToggleExternalResources(_)
             | RepeaterAction::CopyText(..)
+            | RepeaterAction::AiAction(_)
             | RepeaterAction::RunPluginAction { .. } => {}
         }
     }
@@ -679,6 +698,7 @@ pub fn show_repeater_view(
                 app.clipboard.write_text(ui, &text);
                 app.status_message = Some(msg.to_owned());
             }
+            RepeaterAction::AiAction(ai) => app.trigger_repeater_ai_action(rep_id, ai),
             RepeaterAction::RunPluginAction {
                 target,
                 selection,

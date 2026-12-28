@@ -63,6 +63,7 @@ cpui::actions! {
         GoToLine = "go_to_line",
         ToggleBottomTerminal = "toggle_bottom_terminal",
         ToggleAiPanel = "toggle_ai_panel",
+        AskAi = "ask_ai",
         OpenSettings = "open_settings",
         SaveActiveTab = "save_active_tab",
         CloseActiveTab = "close_active_tab",
@@ -88,7 +89,7 @@ cpui::actions! {
 
 impl Cmd {
     /// All commands polled by the workbench dispatcher each frame.
-    pub const DISPATCH_ALL: [Cmd; 34] = [
+    pub const DISPATCH_ALL: [Cmd; 35] = [
         Cmd::ToggleSidebar,
         Cmd::ShowSidebarFiles,
         Cmd::ShowSidebarSearch,
@@ -103,6 +104,7 @@ impl Cmd {
         Cmd::GoToLine,
         Cmd::ToggleBottomTerminal,
         Cmd::ToggleAiPanel,
+        Cmd::AskAi,
         Cmd::OpenSettings,
         Cmd::SaveActiveTab,
         Cmd::CloseActiveTab,
@@ -206,6 +208,7 @@ fn keymap_bindings(preset: KeymapPreset, is_macos: bool) -> Vec<(&'static str, C
         KeymapPreset::VsCode => {
             bindings.extend_from_slice(&[
                 ("mod-b", Cmd::ToggleSidebar),
+                ("mod-l", Cmd::AskAi),
                 ("mod-shift-e", Cmd::ShowSidebarFiles),
                 // Matches VS Code: `Ctrl+Shift+G` on both macOS (`⌃⇧G`) and PC (`Ctrl+Shift+G`),
                 // avoiding a collision with macOS's standard `⇧⌘G` (`FindPrev`).
@@ -260,6 +263,7 @@ fn keymap_bindings(preset: KeymapPreset, is_macos: bool) -> Vec<(&'static str, C
                     ("cmd-2", Cmd::ShowSidebarModules),
                     ("cmd-3", Cmd::ShowSidebarSearch),
                     ("cmd-l", Cmd::GoToLine),
+                    ("cmd-shift-l", Cmd::AskAi),
                     ("cmd-n", Cmd::NewRepeater),
                     ("cmd-w", Cmd::CloseActiveTab),
                     ("cmd-shift-]", Cmd::NextTab),
@@ -272,6 +276,7 @@ fn keymap_bindings(preset: KeymapPreset, is_macos: bool) -> Vec<(&'static str, C
                     ("alt-1", Cmd::ShowSidebarFiles),
                     ("alt-2", Cmd::ShowSidebarModules),
                     ("alt-3", Cmd::ShowSidebarSearch),
+                    ("mod-l", Cmd::AskAi),
                     ("alt-insert", Cmd::NewRepeater),
                     ("mod-n", Cmd::NewRepeater),
                     ("ctrl-f4", Cmd::CloseActiveTab),

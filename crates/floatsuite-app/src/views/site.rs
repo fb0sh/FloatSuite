@@ -20,7 +20,9 @@ use floatsuite_core::site::{
 use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
 use crate::state::{FloatSuiteApp, PayloadViewMode, SiteViewSection, format_history_url};
-use crate::views::file_editor::show_http_pane_canvas;
+use crate::views::file_editor::{
+    AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
+};
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
@@ -69,6 +71,15 @@ enum SiteAction {
     SendHistoryToRepeater(i64),
     FilterInHistory(String),
     AskAi(PathBuf),
+    AiSampleAction(AiContextAction),
+    AiEndpointAction {
+        ep: SiteEndpointSummary,
+        ai: AiContextAction,
+    },
+    AiHistoryAction {
+        row_id: i64,
+        ai: AiContextAction,
+    },
     CopyText(String),
     OpenInBrowser(String),
     ToggleExternalResources(bool),
@@ -514,6 +525,9 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
                     app.backend.query_history(app.history.filter.clone());
             }
             SiteAction::AskAi(path) => app.ask_ai_about_site_node(&path),
+            SiteAction::AiSampleAction(ai) => app.trigger_site_sample_ai_action(tab_id, ai),
+            SiteAction::AiEndpointAction { ep, ai } => app.trigger_site_endpoint_ai_action(ep, ai),
+            SiteAction::AiHistoryAction { row_id, ai } => app.trigger_history_ai_action(row_id, ai),
             SiteAction::CopyText(text) => {
                 app.clipboard.write_text(ui, &text);
                 app.set_status_message("已复制到剪贴板");
@@ -992,6 +1006,9 @@ fn render_endpoint_row(
                             inv,
                         });
                     }
+                    if let Some(ai) = show_ai_context_submenu(ui, true, None, None, true) {
+                        *action = Some(SiteAction::AiEndpointAction { ep: ep.clone(), ai });
+                    }
                 });
             });
     });
@@ -1198,6 +1215,9 @@ fn show_endpoint_section(
                     if out.send_to_repeater_clicked {
                         *action = Some(SiteAction::SendSampleToRepeater);
                     }
+                    if let Some(ai) = out.ai_action {
+                        *action = Some(SiteAction::AiSampleAction(ai));
+                    }
                     if let Some((inv, selection)) = out.plugin_action {
                         *action = Some(SiteAction::RunSamplePluginAction {
                             target: ActionTarget::HistoryRequest,
@@ -1303,6 +1323,9 @@ fn show_endpoint_section(
                                     RenderViewAction::SendToRepeater => {
                                         *action = Some(SiteAction::SendSampleToRepeater);
                                     }
+                                    RenderViewAction::AiAction(ai) => {
+                                        *action = Some(SiteAction::AiSampleAction(ai));
+                                    }
                                     RenderViewAction::RunPluginAction(inv) => {
                                         *action = Some(SiteAction::RunSamplePluginAction {
                                             target: ActionTarget::HistoryResponse,
@@ -1337,6 +1360,9 @@ fn show_endpoint_section(
                         );
                         if out.send_to_repeater_clicked {
                             *action = Some(SiteAction::SendSampleToRepeater);
+                        }
+                        if let Some(ai) = out.ai_action {
+                            *action = Some(SiteAction::AiSampleAction(ai));
                         }
                         if let Some((inv, selection)) = out.plugin_action {
                             *action = Some(SiteAction::RunSamplePluginAction {
@@ -1443,6 +1469,9 @@ fn show_history_section(
                                 row_id: row.id,
                                 inv,
                             });
+                        }
+                        if let Some(ai) = show_ai_context_submenu(ui, true, None, None, true) {
+                            *action = Some(SiteAction::AiHistoryAction { row_id: row.id, ai });
                         }
                     });
                 });

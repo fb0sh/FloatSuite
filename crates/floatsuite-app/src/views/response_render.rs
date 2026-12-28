@@ -16,6 +16,7 @@ use cpui::{Bitmap, Color, IconName, Tone, Ui};
 use floatsuite_core::http_wire::{RawHttpResponse, decompress_body_prefix};
 use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
+use crate::views::file_editor::{AiContextAction, show_ai_context_submenu};
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::webview_host::{
     PreviewWebViewSlot, hash_webview_content, prepare_webview_html,
@@ -94,6 +95,7 @@ pub enum RenderViewAction {
     CopyText(String, &'static str),
     ToggleExternalResources(bool),
     SendToRepeater,
+    AiAction(AiContextAction),
     RunPluginAction(PluginMenuInvocation),
 }
 
@@ -723,6 +725,9 @@ pub fn show_rendered_response(
                 true,
             ) {
                 action = Some(RenderViewAction::RunPluginAction(inv));
+            }
+            if let Some(ai_act) = show_ai_context_submenu(ui, true, None, None, true) {
+                action = Some(RenderViewAction::AiAction(ai_act));
             }
         });
     }

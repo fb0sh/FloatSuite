@@ -14,7 +14,9 @@ use crate::state::{
     CaExportFormat, FloatSuiteApp, PayloadViewMode, ProxyRequestViewMode, ProxyState,
     SettingsSection,
 };
-use crate::views::file_editor::show_http_pane_canvas;
+use crate::views::file_editor::{
+    AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
+};
 use crate::views::plugin_menu::{PluginMenuInvocation, show_plugin_menu_items};
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
@@ -34,6 +36,10 @@ enum QueueRowAction {
     ToggleMethod(u64),
     SendToRepeater(u64),
     SendToAi(u64),
+    AiAction {
+        req_id: u64,
+        ai: AiContextAction,
+    },
     CopyUrl(u64),
     CopyCurl(u64),
     CopyText(String),
@@ -897,6 +903,7 @@ pub fn show_proxy_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             QueueRowAction::ToggleMethod(id) => app.toggle_intercept_request_method(id),
             QueueRowAction::SendToRepeater(id) => app.send_intercept_id_to_repeater(id),
             QueueRowAction::SendToAi(id) => app.send_intercept_to_ai(id),
+            QueueRowAction::AiAction { req_id, ai } => app.trigger_proxy_ai_action(req_id, ai),
             QueueRowAction::CopyUrl(id) => {
                 if let Some(url) = app.build_intercept_url(id) {
                     app.clipboard.write_text(ui, &url);
@@ -2084,6 +2091,9 @@ fn show_intercept_request_pane(
                         if out.send_to_repeater_clicked {
                             *row_action = Some(QueueRowAction::SendToRepeater(req_id));
                         }
+                        if let Some(ai) = out.ai_action {
+                            *row_action = Some(QueueRowAction::AiAction { req_id, ai });
+                        }
                         if let Some((inv, selection)) = out.plugin_action {
                             *row_action = Some(QueueRowAction::RunPluginAction {
                                 req_id,
@@ -2175,6 +2185,9 @@ fn show_intercept_request_pane(
                                 if out.send_to_repeater_clicked {
                                     *row_action = Some(QueueRowAction::SendToRepeater(req_id));
                                 }
+                                if let Some(ai) = out.ai_action {
+                                    *row_action = Some(QueueRowAction::AiAction { req_id, ai });
+                                }
                                 if let Some((inv, selection)) = out.plugin_action {
                                     *row_action = Some(QueueRowAction::RunPluginAction {
                                         req_id,
@@ -2218,6 +2231,9 @@ fn show_intercept_request_pane(
                             );
                             if out.send_to_repeater_clicked {
                                 *row_action = Some(QueueRowAction::SendToRepeater(req_id));
+                            }
+                            if let Some(ai) = out.ai_action {
+                                *row_action = Some(QueueRowAction::AiAction { req_id, ai });
                             }
                             if let Some((inv, selection)) = out.plugin_action {
                                 *row_action = Some(QueueRowAction::RunPluginAction {
@@ -2268,6 +2284,10 @@ fn show_intercept_request_pane(
                                         RenderViewAction::SendToRepeater => {
                                             *row_action =
                                                 Some(QueueRowAction::SendToRepeater(req_id));
+                                        }
+                                        RenderViewAction::AiAction(ai) => {
+                                            *row_action =
+                                                Some(QueueRowAction::AiAction { req_id, ai });
                                         }
                                         RenderViewAction::RunPluginAction(inv) => {
                                             *row_action = Some(QueueRowAction::RunPluginAction {
@@ -2427,6 +2447,9 @@ fn show_intercept_request_pane(
                     if out.send_to_repeater_clicked {
                         *row_action = Some(QueueRowAction::SendToRepeater(req_id));
                     }
+                    if let Some(ai) = out.ai_action {
+                        *row_action = Some(QueueRowAction::AiAction { req_id, ai });
+                    }
                     if let Some((inv, selection)) = out.plugin_action {
                         *row_action = Some(QueueRowAction::RunPluginAction {
                             req_id,
@@ -2470,6 +2493,9 @@ fn show_intercept_request_pane(
                 );
                 if out.send_to_repeater_clicked {
                     *row_action = Some(QueueRowAction::SendToRepeater(req_id));
+                }
+                if let Some(ai) = out.ai_action {
+                    *row_action = Some(QueueRowAction::AiAction { req_id, ai });
                 }
                 if let Some((inv, selection)) = out.plugin_action {
                     *row_action = Some(QueueRowAction::RunPluginAction {
@@ -2518,6 +2544,9 @@ fn show_intercept_request_pane(
                                 head_only: false,
                                 inv,
                             });
+                        }
+                        if let Some(ai) = show_ai_context_submenu(ui, true, None, None, true) {
+                            *row_action = Some(QueueRowAction::AiAction { req_id, ai });
                         }
                     });
                 });
@@ -2593,6 +2622,9 @@ fn show_split_binary_editor(
         if out.send_to_repeater_clicked {
             *row_action = Some(QueueRowAction::SendToRepeater(req_id));
         }
+        if let Some(ai) = out.ai_action {
+            *row_action = Some(QueueRowAction::AiAction { req_id, ai });
+        }
         if let Some((inv, selection)) = out.plugin_action {
             *row_action = Some(QueueRowAction::RunPluginAction {
                 req_id,
@@ -2634,6 +2666,9 @@ fn show_split_binary_editor(
                     head_only: false,
                     inv,
                 });
+            }
+            if let Some(ai) = show_ai_context_submenu(ui, true, None, None, true) {
+                *row_action = Some(QueueRowAction::AiAction { req_id, ai });
             }
         });
     });

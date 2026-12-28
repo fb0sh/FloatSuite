@@ -41,6 +41,162 @@ fn content_fp_pair(content: &str) -> (usize, u64) {
     (fp.len, fp.hash)
 }
 
+/// Quick AI consultation / analysis action emitted from any HTTP packet, list row,
+/// rendered response, or code editor right-click menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiContextAction {
+    /// Attach selection (or full packet/file) to the AI composer and focus input.
+    Attach {
+        selection: Option<String>,
+        line_range: Option<(usize, usize)>,
+    },
+    /// One-click AI security / vulnerability analysis (auto-sends immediately).
+    AnalyzeSecurity {
+        selection: Option<String>,
+        line_range: Option<(usize, usize)>,
+    },
+    /// One-click AI explanation / encoding & token inspection (auto-sends immediately).
+    Explain {
+        selection: Option<String>,
+        line_range: Option<(usize, usize)>,
+    },
+    /// One-click AI reproduction script generation (Python / cURL) for HTTP packets.
+    GeneratePoc { selection: Option<String> },
+}
+
+/// Renders a consistent `AI 助手 ▸` submenu inside any HTTP packet or code editor context menu.
+pub(crate) fn show_ai_context_submenu(
+    ui: &mut Ui<'_>,
+    is_http_message: bool,
+    selection: Option<&str>,
+    line_range: Option<(usize, usize)>,
+    separator_before: bool,
+) -> Option<AiContextAction> {
+    let has_sel = selection.is_some_and(|s| !s.trim().is_empty());
+    if separator_before {
+        ui.menu_separator();
+    }
+    let mut chosen: Option<AiContextAction> = None;
+    let menu_title = if has_sel {
+        "咨询 AI（选中内容）"
+    } else if is_http_message {
+        "AI 分析报文"
+    } else {
+        "咨询 AI"
+    };
+    ui.submenu(menu_title)
+        .icon(IconName::Sparkle)
+        .children(|ui| {
+            let sel_owned = has_sel.then(|| selection.unwrap_or_default().to_owned());
+            if has_sel {
+                if ui
+                    .menu_item("附带选中内容到对话")
+                    .icon(IconName::MessageSquare)
+                    .clicked()
+                {
+                    chosen = Some(AiContextAction::Attach {
+                        selection: sel_owned.clone(),
+                        line_range,
+                    });
+                }
+                if ui
+                    .menu_item(if is_http_message {
+                        "分析选中内容（编码 / 漏洞）"
+                    } else {
+                        "审查选中代码"
+                    })
+                    .icon(IconName::Shield)
+                    .clicked()
+                {
+                    chosen = Some(AiContextAction::AnalyzeSecurity {
+                        selection: sel_owned.clone(),
+                        line_range,
+                    });
+                }
+                if ui
+                    .menu_item("解释选中内容")
+                    .icon(IconName::Sparkle)
+                    .clicked()
+                {
+                    chosen = Some(AiContextAction::Explain {
+                        selection: sel_owned,
+                        line_range,
+                    });
+                }
+            } else if is_http_message {
+                if ui
+                    .menu_item("附带报文到对话")
+                    .icon(IconName::MessageSquare)
+                    .clicked()
+                {
+                    chosen = Some(AiContextAction::Attach {
+                        selection: None,
+                        line_range: None,
+                    });
+                }
+                if ui
+                    .menu_item("安全与漏洞分析")
+                    .icon(IconName::Shield)
+                    .clicked()
+                {
+                    chosen = Some(AiContextAction::AnalyzeSecurity {
+                        selection: None,
+                        line_range: None,
+                    });
+                }
+                if ui
+                    .menu_item("解释此报文")
+                    .icon(IconName::Sparkle)
+                    .clicked()
+                {
+                    chosen = Some(AiContextAction::Explain {
+                        selection: None,
+                        line_range: None,
+                    });
+                }
+                if ui
+                    .menu_item("生成复现脚本 (Python / cURL)")
+                    .icon(IconName::Terminal)
+                    .clicked()
+                {
+                    chosen = Some(AiContextAction::GeneratePoc { selection: None });
+                }
+            } else {
+                if ui
+                    .menu_item("附带当前文件到对话")
+                    .icon(IconName::MessageSquare)
+                    .clicked()
+                {
+                    chosen = Some(AiContextAction::Attach {
+                        selection: None,
+                        line_range: None,
+                    });
+                }
+                if ui
+                    .menu_item("审查与分析此文件")
+                    .icon(IconName::Shield)
+                    .clicked()
+                {
+                    chosen = Some(AiContextAction::AnalyzeSecurity {
+                        selection: None,
+                        line_range: None,
+                    });
+                }
+                if ui
+                    .menu_item("解释此文件")
+                    .icon(IconName::Sparkle)
+                    .clicked()
+                {
+                    chosen = Some(AiContextAction::Explain {
+                        selection: None,
+                        line_range: None,
+                    });
+                }
+            }
+        });
+    chosen
+}
+
 /// Result emitted by [`show_file_editor`] and [`show_code_canvas`].
 #[derive(Debug, Default)]
 pub struct EditorCanvasOutcome {
@@ -48,6 +204,7 @@ pub struct EditorCanvasOutcome {
     pub edited: bool,
     pub save_clicked: bool,
     pub send_to_repeater_clicked: bool,
+    pub ai_action: Option<AiContextAction>,
     pub plugin_action: Option<(PluginMenuInvocation, Option<String>)>,
     pub plugin_selection_range: Option<Range<usize>>,
     pub markdown_link: Option<String>,
@@ -1663,8 +1820,15 @@ fn show_code_canvas_core(
     let has_sel = current_sel.is_some();
     let can_undo = !read_only && !file.undo_stack.is_empty();
     let can_redo = !read_only && !file.redo_stack.is_empty();
+    let mut ai_action: Option<AiContextAction> = None;
     let mut plugin_action: Option<(PluginMenuInvocation, Option<String>)> = None;
     let mut plugin_selection_range: Option<Range<usize>> = None;
+    let sel_line_range = current_sel.as_ref().map(|r| {
+        let (start_line, _) = byte_to_line_col(&file.content, line_starts, r.start);
+        let end_byte = r.end.saturating_sub(1).max(r.start);
+        let (end_line, _) = byte_to_line_col(&file.content, line_starts, end_byte);
+        (start_line + 1, end_line + 1)
+    });
     ui.context_menu(&res).children(|ui| {
         if read_only
             && let Some(rep_label) = send_to_repeater_label
@@ -1725,6 +1889,10 @@ fn show_code_canvas_core(
                 plugin_selection_range = current_sel.clone();
             }
             plugin_action = Some((inv, sel_text));
+        }
+        let sel_slice = current_sel.as_ref().map(|r| &file.content[r.clone()]);
+        if let Some(act) = show_ai_context_submenu(ui, is_http_message, sel_slice, sel_line_range, true) {
+            ai_action = Some(act);
         }
         if show_save_item {
             ui.menu_separator();
@@ -1884,6 +2052,7 @@ fn show_code_canvas_core(
         edited,
         save_clicked,
         send_to_repeater_clicked,
+        ai_action,
         plugin_action,
         plugin_selection_range,
         markdown_link: None,

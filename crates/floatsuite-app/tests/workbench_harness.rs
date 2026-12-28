@@ -9743,6 +9743,176 @@ export function onAction(actionId, ctx) {
     );
 }
 
+#[test]
+fn right_click_ask_ai_and_cmd_l_work_across_packets_and_code_editor() {
+    use floatsuite_core::storage::{HistoryStore, NewHistoryEntry};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ws_root = dir.path().to_path_buf();
+    std::fs::create_dir_all(ws_root.join("src")).expect("mkdir src");
+    std::fs::write(
+        ws_root.join("src/auth.rs"),
+        "pub fn verify(tok: &str) -> bool {\n    tok == \"secret\"\n}\n",
+    )
+    .expect("write auth.rs");
+
+    let history_db = ws_root.join(".floatsuite/history.flow");
+    std::fs::create_dir_all(history_db.parent().unwrap()).expect("mkdir .floatsuite");
+    let store = HistoryStore::open(&history_db).expect("open history db");
+    let req_raw = b"POST /api/transfer HTTP/1.1\r\nHost: bank.example.test\r\nAuthorization: Bearer eyJ0eXAiOiJKV1QifQ\r\n\r\n{\"to\":\"bob\",\"amount\":100}";
+    let resp_raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ok\"}";
+    let flow_id = store
+        .insert(NewHistoryEntry {
+            timestamp_ms: 1_700_000_000_000,
+            scheme: "https".to_owned(),
+            host: "bank.example.test".to_owned(),
+            port: 443,
+            method: "POST".to_owned(),
+            path: "/api/transfer".to_owned(),
+            query: String::new(),
+            status_code: 200,
+            mime_type: "application/json".to_owned(),
+            duration_ms: 15,
+            tls: true,
+            edited: false,
+            truncated: false,
+            tags: Vec::new(),
+            note: String::new(),
+            request_raw: req_raw.to_vec(),
+            response_raw: resp_raw.to_vec(),
+            response_content_encoding: None,
+        })
+        .expect("insert history")
+        .id;
+    drop(store);
+
+    let mut h = Harness::with(
+        Setup::new().size(1360, 860),
+        FloatSuiteApp::new_headless_for_test(Some(ws_root.clone())),
+    );
+    h.frame();
+
+    // 1) History Request selection -> right-click "咨询 AI（选中内容）" -> "附带选中内容到对话"
+    h.app.open_history_tab();
+    pump_until(&mut h, Duration::from_secs(3), |h| !h.app.history.rows.is_empty());
+    h.app.select_history_row(flow_id);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .history
+            .selected_detail
+            .as_ref()
+            .is_some_and(|d| d.summary.id == flow_id)
+    });
+    {
+        let pos = h
+            .app
+            .history
+            .req_inspector_text
+            .find("eyJ0eXAiOiJKV1QifQ")
+            .expect("jwt token");
+        h.app.history.req_canvas.anchor = pos;
+        h.app.history.req_canvas.cursor = pos + "eyJ0eXAiOiJKV1QifQ".len();
+    }
+    h.frame();
+    h.secondary_click(Role::MultilineTextInput, "Request 报文");
+    h.frame();
+    h.click(Role::MenuItem, "咨询 AI（选中内容）");
+    h.frame();
+    h.click(Role::MenuItem, "附带选中内容到对话");
+    h.frame();
+    assert!(h.app.ai_panel_visible, "AI panel must open after '咨询 AI'");
+    let ctx = h
+        .app
+        .ai
+        .attached_context
+        .as_ref()
+        .expect("selected snippet + HTTP packet must attach to AI context");
+    assert!(ctx.label.contains("选区"));
+    assert!(ctx.payload.contains("eyJ0eXAiOiJKV1QifQ"));
+    assert!(ctx.payload.contains("POST /api/transfer"));
+    assert!(ctx.payload.contains("\"status\": \"ok\""));
+
+    // 2) History Response (no selection) -> right-click "AI 分析报文" -> "安全与漏洞分析" auto-sends!
+    h.app.history.req_canvas.anchor = 0;
+    h.app.history.req_canvas.cursor = 0;
+    h.app.ai.messages.clear();
+    h.app.ai.sending = false;
+    h.frame();
+    h.secondary_click(Role::MultilineTextInput, "Response 报文");
+    h.frame();
+    h.click(Role::MenuItem, "AI 分析报文");
+    h.frame();
+    h.click(Role::MenuItem, "安全与漏洞分析");
+    h.frame();
+    let sent = h
+        .app
+        .ai
+        .messages
+        .iter()
+        .find(|m| m.role == floatsuite_app::state::AiRole::User)
+        .expect("one-click '安全与漏洞分析' must auto-send a user message");
+    assert!(sent.content.contains("安全与漏洞分析"));
+    assert!(sent.wire_content.contains("POST /api/transfer"));
+    assert!(sent.wire_content.contains("\"status\": \"ok\""));
+
+    // 3) Code Editor selection + Cmd/Ctrl+L -> attaches exact `auth.rs:L2` selection to AI!
+    h.app.ai_panel_visible = false;
+    h.app.ai.attached_context = None;
+    h.app.ai.attached_mentions.clear();
+    h.app.open_file_tab(ws_root.join("src/auth.rs"));
+    let file_id = match h
+        .app
+        .active_tab_id
+        .and_then(|id| h.app.tabs.iter().find(|t| t.id == id))
+        .map(|t| t.kind)
+    {
+        Some(TabKind::File(fid)) => fid,
+        other => panic!("expected File tab, got {other:?}"),
+    };
+    {
+        let file = h.app.files.get_mut(&file_id).expect("file");
+        let pos = file.content.find("tok == \"secret\"").expect("tok line");
+        file.anchor = pos;
+        file.cursor = pos + "tok == \"secret\"".len();
+    }
+    h.frame();
+    h.shortcut(Shortcut::command('l'));
+    h.frame();
+    assert!(h.app.ai_panel_visible, "Cmd/Ctrl+L must open AI panel");
+    let code_ctx = h
+        .app
+        .ai
+        .attached_context
+        .as_ref()
+        .expect("Cmd/Ctrl+L must attach selected code snippet");
+    assert_eq!(code_ctx.label, "auth.rs:L2");
+    assert!(code_ctx.payload.contains("tok == \"secret\""));
+
+    // 4) Code Editor without selection -> right-click "咨询 AI" -> "附带当前文件到对话" adds chip!
+    {
+        let file = h.app.files.get_mut(&file_id).expect("file");
+        file.anchor = 0;
+        file.cursor = 0;
+    }
+    h.frame();
+    h.secondary_click(Role::MultilineTextInput, "文件内容 auth.rs");
+    h.frame();
+    h.click(Role::MenuItem, "咨询 AI");
+    h.frame();
+    h.click(Role::MenuItem, "附带当前文件到对话");
+    h.frame();
+    assert!(
+        h.app
+            .ai
+            .attached_mentions
+            .iter()
+            .any(|p| p == "src/auth.rs"),
+        "attaching whole editor file to AI must add a top mention chip, got: {:?}",
+        h.app.ai.attached_mentions
+    );
+}
+
+
 
 
 

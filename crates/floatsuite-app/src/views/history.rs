@@ -7,7 +7,9 @@ use cpui::{Align, IconName, TableColumn, Theme, Tone, Ui};
 use floatsuite_plugin::{ActionTarget, ResolvedPluginMenuAction};
 
 use crate::state::{FloatSuiteApp, PayloadViewMode, format_history_url};
-use crate::views::file_editor::show_http_pane_canvas;
+use crate::views::file_editor::{
+    AiContextAction, show_ai_context_submenu, show_http_pane_canvas,
+};
 use crate::views::plugin_menu::show_plugin_menu_items;
 use crate::views::response_render::{
     RenderContextMenu, RenderViewAction, RenderViewConfig, show_rendered_response,
@@ -54,6 +56,10 @@ enum HistoryAction {
     CopyText(String),
     OpenInBrowser,
     ToggleExternalResources(bool),
+    AiAction {
+        row_id: i64,
+        ai: AiContextAction,
+    },
     RunPluginAction {
         row_id: i64,
         target: ActionTarget,
@@ -389,6 +395,9 @@ pub fn show_history_view(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
             HistoryAction::ToggleExternalResources(allow) => {
                 app.preview_allow_external = allow;
             }
+            HistoryAction::AiAction { row_id, ai } => {
+                app.trigger_history_ai_action(row_id, ai);
+            }
             HistoryAction::RunPluginAction {
                 row_id,
                 target,
@@ -473,6 +482,9 @@ fn render_row_context_menu(
                 action_id: inv.action_id,
                 action_title: inv.action_title,
             });
+        }
+        if let Some(ai) = show_ai_context_submenu(ui, true, None, None, true) {
+            *action = Some(HistoryAction::AiAction { row_id, ai });
         }
         ui.menu_separator();
         if ui
@@ -650,6 +662,12 @@ fn show_inspector(
                     if out.send_to_repeater_clicked {
                         *action = Some(HistoryAction::SendToRepeater(selected_id));
                     }
+                    if let Some(ai) = out.ai_action {
+                        *action = Some(HistoryAction::AiAction {
+                            row_id: selected_id,
+                            ai,
+                        });
+                    }
                     if let Some((inv, selection)) = out.plugin_action {
                         *action = Some(HistoryAction::RunPluginAction {
                             row_id: selected_id,
@@ -754,6 +772,12 @@ fn show_inspector(
                                     RenderViewAction::SendToRepeater => {
                                         *action = Some(HistoryAction::SendToRepeater(selected_id));
                                     }
+                                    RenderViewAction::AiAction(ai) => {
+                                        *action = Some(HistoryAction::AiAction {
+                                            row_id: selected_id,
+                                            ai,
+                                        });
+                                    }
                                     RenderViewAction::RunPluginAction(inv) => {
                                         *action = Some(HistoryAction::RunPluginAction {
                                             row_id: selected_id,
@@ -792,6 +816,12 @@ fn show_inspector(
                         );
                         if out.send_to_repeater_clicked {
                             *action = Some(HistoryAction::SendToRepeater(selected_id));
+                        }
+                        if let Some(ai) = out.ai_action {
+                            *action = Some(HistoryAction::AiAction {
+                                row_id: selected_id,
+                                ai,
+                            });
                         }
                         if let Some((inv, selection)) = out.plugin_action {
                             *action = Some(HistoryAction::RunPluginAction {
