@@ -3431,6 +3431,9 @@ impl FloatSuiteApp {
         self.open_history_tab();
         self.active_history_req_id = self.backend.query_history(self.history.filter.clone());
         self.backend.refresh_history_count();
+        if let Some(site_dir) = self.workspace.as_ref().map(|ws| ws.site_dir()) {
+            self.backend.backfill_site_from_history_if_empty(site_dir);
+        }
         self.reload_plugins_with_workspace_config();
         if self.ai_panel_visible {
             self.refresh_ai_models();
@@ -13360,6 +13363,11 @@ impl FloatSuiteApp {
     ) {
         if pending.is_empty() {
             return;
+        }
+        let added_ids: Vec<i64> = pending.iter().map(|s| s.id).collect();
+        if let Some(site_dir) = self.workspace.as_ref().map(|ws| ws.site_dir()) {
+            self.backend
+                .sync_history_ids_to_site(site_dir, added_ids, false);
         }
         let batch_len = pending.len();
         self.history.total_count = self.history.total_count.saturating_add(batch_len);

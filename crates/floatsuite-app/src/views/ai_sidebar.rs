@@ -1362,6 +1362,7 @@ fn show_ai_surface(
                 if mention_popup_open
                     && let Some((at_idx, ref query_str)) = mention_active_info
                 {
+                    ui.key("ai_mention_popup", |ui| {
                     ui.column()
                         .w_fill()
                         .min_w(0)
@@ -1479,8 +1480,13 @@ fn show_ai_surface(
                                 }
                             }
                         });
+                    });
                 }
 
+                // Stable `ui.key` keeps the composer and its `text_input` widget ID invariant
+                // when the `@` mention popup or attachment chips appear/disappear (preventing
+                // immediate-mode positional ID shifts from dropping keyboard focus!).
+                ui.key("ai_composer_card", |ui| {
                 ui.column()
                     .w_fill()
                     .min_w(0)
@@ -1497,6 +1503,7 @@ fn show_ai_surface(
                     .children(|ui| {
                         // Attached HTTP flow / Repeater context chip
                         if let Some(ctx_label) = attached_label {
+                            ui.key("ai_attached_ctx_chip", |ui| {
                             ui.row()
                                 .w_fill()
                                 .px(7)
@@ -1525,10 +1532,87 @@ fn show_ai_surface(
                                         action = Some(AiSidebarAction::RemoveContext);
                                     }
                                 });
+                            });
+                        }
+
+                        // Completed `@file` mention pills for immediate visual feedback + removal
+                        let completed_mentions: Vec<String> = if has_workspace
+                            && ai_input.contains('@')
+                        {
+                            let prefix = match mention_active_info.as_ref() {
+                                Some((at_idx, _)) if mention_popup_open => &ai_input[..*at_idx],
+                                _ => ai_input.as_str(),
+                            };
+                            crate::ai_tools::extract_file_mentions(prefix)
+                        } else {
+                            Vec::new()
+                        };
+                        let mut remove_mention_path: Option<String> = None;
+                        if !completed_mentions.is_empty() {
+                            ui.key("ai_mention_chips", |ui| {
+                                ui.flow()
+                                    .w_fill()
+                                    .gap_x(5)
+                                    .gap_y(4)
+                                    .children(|ui| {
+                                        for mpath in &completed_mentions {
+                                            let short_name =
+                                                mpath.rsplit('/').next().unwrap_or(mpath.as_str());
+                                            let icon = icon_for_file(
+                                                FsPath::new(mpath),
+                                                ws_history_db.as_deref(),
+                                            );
+                                            ui.key(("ai_mchip", mpath.as_str()), |ui| {
+                                                ui.row()
+                                                    .px(6)
+                                                    .py(2)
+                                                    .gap(4)
+                                                    .rounded(6)
+                                                    .bg(t.accent.alpha(if is_dark {
+                                                        0.18
+                                                    } else {
+                                                        0.10
+                                                    }))
+                                                    .items_center()
+                                                    .children(|ui| {
+                                                        ui.icon(icon)
+                                                            .size(11.5)
+                                                            .text_color(t.accent);
+                                                        ui.text(short_name)
+                                                            .text_size(11.0)
+                                                            .mono()
+                                                            .text_color(t.accent);
+                                                        if ui
+                                                            .button("移除引用")
+                                                            .icon(IconName::Close)
+                                                            .icon_only()
+                                                            .small()
+                                                            .ghost()
+                                                            .aria_label(format_args!(
+                                                                "移除引用文件 {mpath}"
+                                                            ))
+                                                            .tooltip(format_args!(
+                                                                "移除引用 {mpath}"
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            remove_mention_path =
+                                                                Some(mpath.clone());
+                                                        }
+                                                    });
+                                            });
+                                        }
+                                    });
+                            });
+                        }
+                        if let Some(rm) = remove_mention_path {
+                            remove_file_mention_from_input(ai_input, &rm);
+                            *ai_focus_input = true;
                         }
 
                         // Pending pasted / uploaded image thumbnail strip
                         if !pending_images.is_empty() {
+                            ui.key("ai_pending_images_strip", |ui| {
                             ui.column().w_fill().gap(4).children(|ui| {
                                 for chunk in pending_images.chunks(2) {
                                     ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -1544,6 +1628,7 @@ fn show_ai_surface(
                                         }
                                     });
                                 }
+                            });
                             });
                         }
 
@@ -1592,6 +1677,7 @@ fn show_ai_surface(
                             }
                         }
 
+                        let mut move_caret_to_end = false;
                         if let Some((at_idx, insert_path)) = mention_insert_now.take()
                             && at_idx <= ai_input.len()
                             && ai_input.is_char_boundary(at_idx)
@@ -1599,6 +1685,7 @@ fn show_ai_surface(
                             let formatted = format_mention_insertion(&insert_path);
                             ai_input.replace_range(at_idx.., &formatted);
                             *ai_focus_input = true;
+                            move_caret_to_end = true;
                             ui.local_mut(mention_state_key, MentionPopupState::default, |st| {
                                 st.dismissed_input = None;
                                 st.last_query.clear();
@@ -1616,15 +1703,21 @@ fn show_ai_surface(
                             )
                         };
 
-                        let input_resp = ui
-                            .text_input(ai_input)
-                            .unframed()
-                            .placeholder(placeholder.as_str())
-                            .multiline(if is_main_tab { 3 } else { 4 })
-                            .max_rows(if is_main_tab { 10 } else { 9 })
-                            .w_fill()
-                            .aria_label("AI 输入框")
-                            .response();
+                        let input_resp = ui.key("ai_composer_input", |ui| {
+                            ui.text_input(ai_input)
+                                .unframed()
+                                .placeholder(placeholder.as_str())
+                                .multiline(if is_main_tab { 3 } else { 4 })
+                                .max_rows(if is_main_tab { 10 } else { 9 })
+                                .w_fill()
+                                .aria_label("AI 输入框")
+                                .response()
+                        });
+
+                        if move_caret_to_end {
+                            let end = ai_input.len();
+                            ui.select_text(&input_resp, end..end);
+                        }
 
                         if has_workspace
                             && input_resp.pasted()
@@ -2144,7 +2237,10 @@ fn show_ai_surface(
                                 ai_input.push(' ');
                             }
                             ai_input.push('@');
-                            *ai_focus_input = true;
+                            let end = ai_input.len();
+                            ui.focus(&input_resp);
+                            ui.select_text(&input_resp, end..end);
+                            *ai_focus_input = false;
                             ui.local_mut(mention_state_key, MentionPopupState::default, |st| {
                                 st.dismissed_input = None;
                                 st.last_query.clear();
@@ -2152,6 +2248,7 @@ fn show_ai_surface(
                             });
                         }
                     });
+                });
             });
         });
 
@@ -3387,6 +3484,60 @@ fn format_mention_insertion(insert_path: &str) -> String {
     }
 }
 
+fn remove_file_mention_from_input(input: &mut String, target_path: &str) {
+    let quoted = format!("@\"{target_path}\"");
+    let bare = format!("@{target_path}");
+    for pat in [&quoted, &bare] {
+        if let Some(pos) = input.find(pat.as_str()) {
+            let mut end = pos + pat.len();
+            if input[end..].starts_with(' ') {
+                end += 1;
+            }
+            input.replace_range(pos..end, "");
+            return;
+        }
+    }
+}
+
+fn is_binary_mention_path(path: &FsPath) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "db" | "sqlite"
+                    | "sqlite3"
+                    | "flow"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "gif"
+                    | "webp"
+                    | "ico"
+                    | "bmp"
+                    | "pdf"
+                    | "zip"
+                    | "tar"
+                    | "gz"
+                    | "bz2"
+                    | "xz"
+                    | "7z"
+                    | "rar"
+                    | "woff"
+                    | "woff2"
+                    | "ttf"
+                    | "eot"
+                    | "mp4"
+                    | "mp3"
+                    | "wasm"
+                    | "exe"
+                    | "dll"
+                    | "so"
+                    | "dylib"
+            )
+        })
+}
+
 /// Collects and fuzzy-ranks workspace files (`.floatsuite/` + project files) and allowed global
 /// files (`~/.floatsuite/plugins/*`, `~/.floatsuite/docs/*`, `~/.floatsuite/AGENTS.md`) from
 /// in-memory cached trees with zero disk IO.
@@ -3415,7 +3566,10 @@ fn collect_mention_candidates(
         for node in nodes {
             if node.is_dir {
                 walk_workspace(&node.children, ws_root, history_db, stream_proxy, out);
-            } else if node.path != history_db && node.path != stream_proxy {
+            } else if node.path != history_db
+                && node.path != stream_proxy
+                && !is_binary_mention_path(&node.path)
+            {
                 let rel = node
                     .path
                     .strip_prefix(ws_root)

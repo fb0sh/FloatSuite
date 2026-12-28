@@ -1766,6 +1766,17 @@ impl Workspace {
                 &site_scope_path,
                 crate::site::DEFAULT_SITE_SCOPE_TOML.as_bytes(),
             );
+        } else if let Ok(existing) = fs::read_to_string(&site_scope_path)
+            && existing.contains("mode = \"in_scope\"")
+            && existing.contains("include = []")
+            && existing.contains("ignore_static = true")
+            && existing.contains("*.googleapis.com")
+        {
+            // Upgrade untouched initial draft scope.toml to the default record-all policy.
+            let _ = atomic_write(
+                &site_scope_path,
+                crate::site::DEFAULT_SITE_SCOPE_TOML.as_bytes(),
+            );
         }
 
         let config = WorkspaceConfig::default();
@@ -3321,9 +3332,16 @@ impl TrustedWorkspaces {
 }
 
 impl SidebarPins {
-    /// Returns the default pinned entries for a workspace (`history.flow`, `stream.proxy`).
+    /// Returns the default pinned entries for a workspace in order:
+    /// `chat`, `stream.proxy`, `repeater`, `site`, `history.flow`.
     pub fn default_paths_for(ws: &Workspace) -> Vec<PathBuf> {
-        vec![ws.history_db_path(), ws.stream_proxy_path()]
+        vec![
+            ws.chat_dir(),
+            ws.stream_proxy_path(),
+            ws.repeater_dir(),
+            ws.site_dir(),
+            ws.history_db_path(),
+        ]
     }
 
     /// Loads `<config_dir>/sidebar-pins.json`, returning empty on missing or unreadable file.
@@ -4598,7 +4616,16 @@ default = 40
         fs::write(&custom, "# notes").expect("write notes");
 
         let defaults = SidebarPins::load_for_workspace(cfg.path(), &ws);
-        assert_eq!(defaults, vec![ws.history_db_path(), ws.stream_proxy_path()]);
+        assert_eq!(
+            defaults,
+            vec![
+                ws.chat_dir(),
+                ws.stream_proxy_path(),
+                ws.repeater_dir(),
+                ws.site_dir(),
+                ws.history_db_path(),
+            ]
+        );
 
         let updated = vec![ws.history_db_path(), custom.clone()];
         SidebarPins::save_for_workspace(cfg.path(), &ws, &updated).expect("save pins");

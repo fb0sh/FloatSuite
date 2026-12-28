@@ -1112,7 +1112,9 @@ fn chat_jsonl_main_area_tabs_and_global_agents_md_rules() {
     h.app.tree_expanded.remove(&ws.chat_dir());
     h.frame();
     let chat_rect = h
-        .find(Role::TreeItem, "chat")
+        .all(Role::TreeItem)
+        .into_iter()
+        .find(|el| el.name() == Some("chat"))
         .expect("chat tree item in sidebar")
         .rect();
     h.click_at((

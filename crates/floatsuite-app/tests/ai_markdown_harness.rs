@@ -1321,10 +1321,22 @@ fn ai_composer_at_mention_picks_workspace_file_and_injects_context() {
     h.frame();
     h.frame();
 
-    // 1) Click `@` button in the composer toolbar -> inserts `@` and shows workspace files.
+    // 1) Click `@` button in the composer toolbar -> inserts `@`, KEEPS focus on AI 输入框,
+    //    and shows readable workspace files (excluding binary `.db` files).
+    std::fs::write(dir.path().join("cache.db"), b"SQLite format 3\0").expect("write cache.db");
+    h.app.refresh_file_tree();
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        h.app.poll_backend();
+        h.frame();
+    }
     h.click(Role::Button, "引用工作区文件");
     h.frame();
     assert_eq!(h.app.ai.input, "@");
+    assert!(
+        h.app.ai.input_focused,
+        "opening @ mention popup must NOT lose focus on AI 输入框"
+    );
     assert!(
         h.find(Role::Button, "引用文件 src/scanner.rs").is_some(),
         "clicking @ must list workspace file src/scanner.rs in mention picker"
@@ -1333,12 +1345,47 @@ fn ai_composer_at_mention_picks_workspace_file_and_injects_context() {
         h.find(Role::Button, "引用文件 README.md").is_some(),
         "clicking @ must list workspace file README.md in mention picker"
     );
+    assert!(
+        h.find(Role::Button, "引用文件 cache.db").is_none(),
+        "binary .db files must be excluded from text @ file mentions"
+    );
 
-    // 2) Filter by typing `scan` -> narrows to `src/scanner.rs`, pressing Enter inserts mention
-    //    WITHOUT sending the message prematurely!
-    h.type_text("scan");
+    // 2) Arrow Down / Up navigation works while composer stays focused, and Enter picks the
+    //    highlighted item WITHOUT prematurely sending, renders a confirmation pill, and keeps
+    //    composer focused so typing + Enter sends right away!
+    h.key(Key::Down);
     h.frame();
-    assert_eq!(h.app.ai.input, "@scan");
+    h.key(Key::Enter);
+    h.frame();
+    assert!(
+        h.app.ai.input.starts_with('@') && h.app.ai.input.ends_with(' '),
+        "Down + Enter must pick highlighted mention with trailing space, got {:?}",
+        h.app.ai.input
+    );
+    assert!(
+        h.app.ai.input_focused,
+        "composer must KEEP focus after accepting an @ mention via Enter"
+    );
+    assert!(
+        h.app.ai.messages.is_empty(),
+        "accepting an @ mention with Enter must NOT prematurely send a message"
+    );
+    assert!(
+        h.find(Role::Button, "引用文件 src/scanner.rs").is_none(),
+        "mention popup must close after inserting trailing space"
+    );
+
+    // Clear and also test typing `@scan` -> Enter -> confirmation chip -> Enter to send!
+    h.app.ai.input.clear();
+    h.frame();
+    h.click(Role::MultilineTextInput, "AI 输入框");
+    h.frame();
+    h.type_text("@scan");
+    h.frame();
+    assert!(
+        h.app.ai.input_focused,
+        "typing @scan must keep AI 输入框 focused when popup opens"
+    );
     assert!(h.find(Role::Button, "引用文件 src/scanner.rs").is_some());
     assert!(h.find(Role::Button, "引用文件 README.md").is_none());
 
@@ -1349,26 +1396,27 @@ fn ai_composer_at_mention_picks_workspace_file_and_injects_context() {
         "pressing Enter on @ mention popup must insert '@src/scanner.rs ' instead of sending"
     );
     assert!(
-        h.app.ai.messages.is_empty(),
-        "selecting an @ mention with Enter must NOT prematurely send a message"
+        h.app.ai.input_focused,
+        "composer must KEEP focus after inserting @src/scanner.rs"
     );
     assert!(
-        h.find(Role::Button, "引用文件 src/scanner.rs").is_none(),
-        "mention popup must close after inserting trailing space"
+        h.find(Role::Button, "移除引用文件 src/scanner.rs").is_some(),
+        "accepted @ mention must show a removable confirmation chip above the composer"
     );
 
-    // 3) Sending a prompt containing `@src/scanner.rs` embeds `<referenced_files>` into
-    //    `wire_content` while keeping `msg.content` clean.
-    h.app.ai.input = "请审查 @src/scanner.rs 的实现".to_owned();
-    h.app.send_ai_message();
+    // 3) Continue typing and press Enter -> sends immediately AND embeds `<referenced_files>`!
+    h.type_text("请审查实现");
+    h.frame();
+    h.key(Key::Enter);
+    h.frame();
     let user_msg = h
         .app
         .ai
         .messages
         .iter()
         .find(|m| m.role == AiRole::User)
-        .expect("user message");
-    assert_eq!(user_msg.content, "请审查 @src/scanner.rs 的实现");
+        .expect("pressing Enter after @ mention must send user message");
+    assert_eq!(user_msg.content, "@src/scanner.rs 请审查实现");
     assert!(
         user_msg
             .wire_content

@@ -4680,6 +4680,64 @@ impl BackendBridge {
         });
     }
 
+    /// Silently backfills `.floatsuite/site/` from existing `history.flow` rows on workspace open
+    /// if `.floatsuite/site/` has no host folders yet and `scope.toml` permits automatic capture.
+    pub fn backfill_site_from_history_if_empty(&self, site_dir: PathBuf) {
+        let Some(store) = self.history_store.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let workspace_gen = self.workspace_gen();
+        let event_tx = self.event_tx.clone();
+        let wake = self.wake_callback();
+
+        self.runtime.spawn_blocking(move || {
+            let has_hosts = std::fs::read_dir(&site_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_type().is_ok_and(|ft| ft.is_dir()));
+            if has_hosts {
+                return;
+            }
+            let scope = floatsuite_core::site::SiteScopeConfig::load_from_site_dir(&site_dir);
+            if scope.mode == floatsuite_core::site::SiteCaptureMode::Manual {
+                return;
+            }
+            let rows = store
+                .query_summaries(
+                    &HistoryFilter {
+                        hide_static: scope.ignore_static,
+                        limit: Some(500),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap_or_default();
+            let mut imported = 0usize;
+            for row in rows.into_iter().rev() {
+                let Ok(Some(detail)) = store.get_detail(row.id) else {
+                    continue;
+                };
+                if let Ok(Some(_)) = floatsuite_core::site::materialize_record_to_site(
+                    &site_dir, &detail, &scope, false,
+                ) {
+                    imported += 1;
+                }
+            }
+            if imported > 0 {
+                let _ = event_tx.send(RawBackendEvent::Other(BackendEvent::SiteSyncCompleted {
+                    workspace_gen,
+                    imported,
+                    manual: false,
+                    target_dir: Some(site_dir),
+                    error: None,
+                }));
+                wake();
+            }
+        });
+    }
+
     /// Loads the full raw request/response payload for one History row asynchronously.
     pub fn load_history_detail(&self, id: i64) {
         let Some(store) = self.history_store.as_ref().map(Arc::clone) else {

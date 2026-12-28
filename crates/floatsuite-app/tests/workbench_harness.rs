@@ -1091,7 +1091,7 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_f
     assert!(h.find(Role::TreeItem, "config").is_none());
     assert!(h.find(Role::TreeItem, "plugins").is_some());
     assert!(h.find(Role::TreeItem, "proxy.toml").is_none());
-    assert!(h.find(Role::TreeItem, "repeater").is_some());
+    assert!(!tree_item_centers(&h, "repeater").is_empty());
     assert!(!tree_item_centers(&h, "history.flow").is_empty());
     // Project files appear below the horizontal divider, with zero top-level `repeater/` pollution.
     assert!(h.find(Role::TreeItem, "README.md").is_some());
@@ -1105,7 +1105,8 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_f
         "ordinary folders must not expose 新建 Repeater (.http)"
     );
     h.key(cpui::Key::Escape);
-    h.secondary_click(Role::TreeItem, "repeater");
+    let rep_center = tree_item_centers(&h, "repeater")[0];
+    h.secondary_click_at(rep_center);
     h.click(Role::MenuItem, "新建 Repeater (.http)");
     h.key(cpui::Key::Enter);
     assert!(!dir.path().join("repeater").exists());
@@ -2076,15 +2077,15 @@ fn sidebar_single_click_expands_folder_shift_multi_select_and_config_hot_reload(
     );
 
     // 1) Clicking `.floatsuite` folder row body collapses it; clicking again expands it.
-    assert!(h.find(Role::TreeItem, "repeater").is_some());
+    assert!(h.find(Role::TreeItem, "plugins").is_some());
     h.click(Role::TreeItem, ".floatsuite");
     assert!(
-        h.find(Role::TreeItem, "repeater").is_none(),
+        h.find(Role::TreeItem, "plugins").is_none(),
         "single-clicking folder row body must collapse it"
     );
     h.click(Role::TreeItem, ".floatsuite");
     assert!(
-        h.find(Role::TreeItem, "repeater").is_some(),
+        h.find(Role::TreeItem, "plugins").is_some(),
         "single-clicking collapsed folder row body must expand it"
     );
 
@@ -7612,15 +7613,28 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
     );
     h.frame();
 
-    // 1) Default sidebar pins (`history.flow`, `stream.proxy`) render via `ui.tree`
-    //    above `.floatsuite` with identical alignment and chevron gutter.
+    // 1) Default sidebar pins (`chat`, `stream.proxy`, `repeater`, `site`, `history.flow`)
+    //    render via `ui.tree` above `.floatsuite` in that exact order.
     let fs_y = h.get(Role::TreeItem, ".floatsuite").center().1;
-    let hist_pts = tree_item_centers(&h, "history.flow");
+    let chat_pts = tree_item_centers(&h, "chat");
     let stream_pts = tree_item_centers(&h, "stream.proxy");
-    assert_eq!(hist_pts.len(), 2, "history.flow should appear in both pinned and .floatsuite trees");
+    let repeater_pts = tree_item_centers(&h, "repeater");
+    let site_pts = tree_item_centers(&h, "site");
+    let hist_pts = tree_item_centers(&h, "history.flow");
+    assert_eq!(chat_pts.len(), 2, "chat should appear in both pinned and .floatsuite trees");
     assert_eq!(stream_pts.len(), 2, "stream.proxy should appear in both pinned and .floatsuite trees");
+    assert_eq!(repeater_pts.len(), 2, "repeater should appear in both pinned and .floatsuite trees");
+    assert_eq!(site_pts.len(), 2, "site should appear in both pinned and .floatsuite trees");
+    assert_eq!(hist_pts.len(), 2, "history.flow should appear in both pinned and .floatsuite trees");
     assert!(tree_item_centers(&h, "data.db").is_empty(), "data.db must no longer exist");
-    assert!(hist_pts[0].1 < fs_y && stream_pts[0].1 < fs_y);
+    assert!(
+        chat_pts[0].1 < stream_pts[0].1
+            && stream_pts[0].1 < repeater_pts[0].1
+            && repeater_pts[0].1 < site_pts[0].1
+            && site_pts[0].1 < hist_pts[0].1
+            && hist_pts[0].1 < fs_y,
+        "default pinned order must be chat -> stream.proxy -> repeater -> site -> history.flow above .floatsuite"
+    );
 
     // Clicking pinned stream.proxy opens the Proxy tab directly.
     h.click_at(stream_pts[0]);
@@ -7851,8 +7865,12 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
             .rect()
     };
 
-    // Default order: [history.flow, stream.proxy]; pin `notes.md` to test 3-item drag/menu reorder.
-    assert_eq!(pinned_names(&h.app), vec!["history.flow", "stream.proxy"]);
+    // Default order: [chat, stream.proxy, repeater, site, history.flow]; pin `notes.md` to test
+    // drag & context-menu reordering.
+    assert_eq!(
+        pinned_names(&h.app),
+        vec!["chat", "stream.proxy", "repeater", "site", "history.flow"]
+    );
     fs::write(dir.path().join("notes.md"), "# notes").expect("write notes.md");
     h.app.refresh_file_tree();
     h.frame();
@@ -7862,56 +7880,84 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     h.frame();
     assert_eq!(
         pinned_names(&h.app),
-        vec!["history.flow", "stream.proxy", "notes.md"]
+        vec![
+            "chat",
+            "stream.proxy",
+            "repeater",
+            "site",
+            "history.flow",
+            "notes.md"
+        ]
     );
 
-    // 1) Drag `notes.md` onto the upper half of `history.flow` -> moves `notes.md` to index 0.
+    // 1) Drag `notes.md` onto the upper half of `chat` -> moves `notes.md` to index 0.
     let notes_rect = top_pinned_rect(&h, "notes.md");
-    let hist_rect = top_pinned_rect(&h, "history.flow");
+    let chat_rect = top_pinned_rect(&h, "chat");
     h.drag_at(
         (
             notes_rect.x + notes_rect.w * 0.5,
             notes_rect.y + notes_rect.h * 0.5,
         ),
-        (hist_rect.x + hist_rect.w * 0.5, hist_rect.y + hist_rect.h * 0.2),
+        (chat_rect.x + chat_rect.w * 0.5, chat_rect.y + chat_rect.h * 0.2),
     );
     h.frame();
     assert_eq!(
         pinned_names(&h.app),
-        vec!["notes.md", "history.flow", "stream.proxy"]
+        vec![
+            "notes.md",
+            "chat",
+            "stream.proxy",
+            "repeater",
+            "site",
+            "history.flow"
+        ]
     );
 
-    // 2) Drag `notes.md` onto the lower half of `stream.proxy` -> moves `notes.md` to the end.
+    // 2) Drag `notes.md` onto the lower half of `history.flow` -> moves `notes.md` to the end.
     let notes_rect2 = top_pinned_rect(&h, "notes.md");
-    let proxy_rect = top_pinned_rect(&h, "stream.proxy");
+    let hist_rect = top_pinned_rect(&h, "history.flow");
     h.drag_at(
         (
             notes_rect2.x + notes_rect2.w * 0.5,
             notes_rect2.y + notes_rect2.h * 0.5,
         ),
         (
-            proxy_rect.x + proxy_rect.w * 0.5,
-            proxy_rect.y + proxy_rect.h * 0.85,
+            hist_rect.x + hist_rect.w * 0.5,
+            hist_rect.y + hist_rect.h * 0.85,
         ),
     );
     h.frame();
     assert_eq!(
         pinned_names(&h.app),
-        vec!["history.flow", "stream.proxy", "notes.md"]
+        vec![
+            "chat",
+            "stream.proxy",
+            "repeater",
+            "site",
+            "history.flow",
+            "notes.md"
+        ]
     );
 
-    // 3) Right-click `history.flow` -> "下移", then verify persisted order survives reload.
-    let hist_rect2 = top_pinned_rect(&h, "history.flow");
+    // 3) Right-click `chat` -> "下移", then verify persisted order survives reload.
+    let chat_rect2 = top_pinned_rect(&h, "chat");
     h.secondary_click_at((
-        hist_rect2.x + hist_rect2.w * 0.5,
-        hist_rect2.y + hist_rect2.h * 0.5,
+        chat_rect2.x + chat_rect2.w * 0.5,
+        chat_rect2.y + chat_rect2.h * 0.5,
     ));
     h.frame();
     h.click(Role::MenuItem, "下移");
     h.frame();
     assert_eq!(
         pinned_names(&h.app),
-        vec!["stream.proxy", "history.flow", "notes.md"]
+        vec![
+            "stream.proxy",
+            "chat",
+            "repeater",
+            "site",
+            "history.flow",
+            "notes.md"
+        ]
     );
 
     // Order is persisted to disk (`sidebar-pins.json`) and survives workspace reload.
@@ -7920,7 +7966,14 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     h.frame();
     assert_eq!(
         pinned_names(&h.app),
-        vec!["stream.proxy", "history.flow", "notes.md"]
+        vec![
+            "stream.proxy",
+            "chat",
+            "repeater",
+            "site",
+            "history.flow",
+            "notes.md"
+        ]
     );
 }
 
@@ -8177,7 +8230,11 @@ export function render() {
         "expected history.flow badge in both 置顶 and .floatsuite/"
     );
     let repeater_badges = badge_rects(&h, "角标 repeater: 2");
-    assert_eq!(repeater_badges.len(), 1, "expected repeater: 2 badge");
+    assert_eq!(
+        repeater_badges.len(),
+        2,
+        "expected repeater: 2 badge in both 置顶 and .floatsuite/"
+    );
 
     // 1) Badges are 100% click-through: clicking directly on the blue `1` pill opens Proxy.
     h.click_at((
@@ -8271,7 +8328,7 @@ export function render() {
         menu_y1 = menu_y1.max(r.y + r.h);
     }
     let bottom_history_badge = history_badges[1];
-    let repeater_badge = repeater_badges[0];
+    let repeater_badge = repeater_badges[1];
     for (name, r) in [
         ("lower stream.proxy: 1", bottom_proxy_badge),
         ("lower history.flow: 4", bottom_history_badge),
@@ -8777,10 +8834,21 @@ fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
     h.frame();
     h.frame();
 
-    // 1) Right-click collapsed `.floatsuite/repeater` -> `新建 Repeater (.http)`:
+    // 1) Right-click collapsed `.floatsuite/repeater` (the one inside `.floatsuite`, below
+    //    `.floatsuite` header, distinct from pinned `repeater`) -> `新建 Repeater (.http)`:
     //    `repeater` must auto-expand and the inline input must render directly inside `repeater`
-    //    (below `repeater` and above the next sibling in `.floatsuite`, NEVER above `.floatsuite`).
-    h.secondary_click(Role::TreeItem, "repeater");
+    //    (below `repeater` and NEVER above `.floatsuite`).
+    let fs_rect = h.get(Role::TreeItem, ".floatsuite").rect();
+    let main_rep_rect = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .find(|el| el.name() == Some("repeater") && el.rect().y > fs_rect.y)
+        .expect(".floatsuite/repeater row")
+        .rect();
+    h.secondary_click_at((
+        main_rep_rect.x + main_rep_rect.w * 0.5,
+        main_rep_rect.y + main_rep_rect.h * 0.5,
+    ));
     h.click(Role::MenuItem, "新建 Repeater (.http)");
     for _ in 0..8 {
         h.frame();
@@ -8790,7 +8858,12 @@ fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
         "creating inside collapsed repeater dir must auto-expand repeater"
     );
     let fs_rect = h.get(Role::TreeItem, ".floatsuite").rect();
-    let rep_rect = h.get(Role::TreeItem, "repeater").rect();
+    let rep_rect = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .find(|el| el.name() == Some("repeater") && el.rect().y > fs_rect.y)
+        .expect(".floatsuite/repeater row after expand")
+        .rect();
     let input_rect = h.get(Role::TextInput, "侧栏名称输入").rect();
     assert!(
         input_rect.y >= rep_rect.y + rep_rect.h - 2.0,
@@ -8839,7 +8912,12 @@ fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
     h.frame();
     let root_input_rect = h.get(Role::TextInput, "侧栏名称输入").rect();
     let fs_rect_after = h.get(Role::TreeItem, ".floatsuite").rect();
-    let rep_rect_after = h.get(Role::TreeItem, "repeater").rect();
+    let rep_rect_after = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .find(|el| el.name() == Some("repeater") && el.rect().y > fs_rect_after.y)
+        .expect(".floatsuite/repeater row after")
+        .rect();
     assert!(
         root_input_rect.y > rep_rect_after.y + rep_rect_after.h,
         "workspace-root new-file input must render below .floatsuite tree (fs={fs_rect_after:?}, rep={rep_rect_after:?}, input={root_input_rect:?})"
@@ -8939,8 +9017,8 @@ fn site_folder_tree_renders_recursively_for_parent_and_leaf_with_extras_and_scop
     h.frame();
     h.frame();
 
-    // 1) Click `.floatsuite/site` in sidebar -> opens SiteNode root overview tab (renderable dir!)
-    h.click(Role::TreeItem, "site");
+    // 1) Click `site` in sidebar -> opens SiteNode root overview tab (renderable dir!)
+    click_first_tree_item(&mut h, "site");
     for _ in 0..12 {
         std::thread::sleep(std::time::Duration::from_millis(15));
         h.app.poll_backend();
