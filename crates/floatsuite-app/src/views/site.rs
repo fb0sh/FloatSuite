@@ -127,22 +127,19 @@ pub fn show_site_node_view(app: &mut FloatSuiteApp, tab_id: u64, ui: &mut Ui<'_>
                     ui.icon(IconName::Globe).size(14).text_color(t.accent);
                     if let Some(snap) = snap_opt.as_ref() {
                         let last_idx = snap.breadcrumbs.len().saturating_sub(1);
-                        for (idx, (label, crumb_path)) in snap.breadcrumbs.iter().enumerate() {
-                            if idx > 0 {
-                                ui.text("›").text_size(12.0).muted();
+                        ui.breadcrumb().children(|b| {
+                            for (idx, (label, crumb_path)) in snap.breadcrumbs.iter().enumerate() {
+                                if idx == last_idx {
+                                    b.current(label.as_str());
+                                } else if b
+                                    .item(label.as_str())
+                                    .aria_label(format_args!("跳转到站点层级 {label}"))
+                                    .clicked()
+                                {
+                                    action = Some(SiteAction::Navigate(crumb_path.clone()));
+                                }
                             }
-                            if idx == last_idx {
-                                ui.text(label.as_str()).text_size(13.0).font_semibold();
-                            } else if ui
-                                .button(label.as_str())
-                                .small()
-                                .ghost()
-                                .aria_label(format_args!("跳转到站点层级 {label}"))
-                                .clicked()
-                            {
-                                action = Some(SiteAction::Navigate(crumb_path.clone()));
-                            }
-                        }
+                        });
                         if let SiteNodeKind::Port { port, .. } = &snap.kind {
                             let scheme = snap
                                 .meta

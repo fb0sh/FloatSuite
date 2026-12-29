@@ -1056,20 +1056,26 @@ pub fn show_repeater_fuzzer_view(
                                                                 ui.text("并发数")
                                                                     .text_size(12.0)
                                                                     .muted();
-                                                                let mut inp = ui
-                                                                    .text_input(
-                                                                        &mut rep
-                                                                            .fuzz
-                                                                            .concurrency_text,
-                                                                    )
-                                                                    .mono()
+                                                                let mut conc: i32 = rep
+                                                                    .fuzz
+                                                                    .concurrency_text
+                                                                    .trim()
+                                                                    .parse::<i32>()
+                                                                    .unwrap_or(10)
+                                                                    .clamp(1, 64);
+                                                                let mut ni = ui
+                                                                    .number_input(&mut conc, 1..=64)
+                                                                    .step(1)
                                                                     .small()
-                                                                    .w(58)
+                                                                    .w(86)
                                                                     .aria_label("Fuzzer 并发数");
                                                                 if is_active {
-                                                                    inp = inp.read_only();
+                                                                    ni = ni.disabled(true);
                                                                 }
-                                                                let _ = inp.response();
+                                                                if ni.changed() && !is_active {
+                                                                    rep.fuzz.concurrency_text =
+                                                                        conc.to_string();
+                                                                }
                                                             });
                                                         ui.row()
                                                             .gap(6)
@@ -1078,20 +1084,31 @@ pub fn show_repeater_fuzzer_view(
                                                                 ui.text("延迟 (ms)")
                                                                     .text_size(12.0)
                                                                     .muted();
-                                                                let mut inp = ui
-                                                                    .text_input(
-                                                                        &mut rep.fuzz.delay_ms_text,
+                                                                let mut delay: i32 = rep
+                                                                    .fuzz
+                                                                    .delay_ms_text
+                                                                    .trim()
+                                                                    .parse::<i32>()
+                                                                    .unwrap_or(0)
+                                                                    .clamp(0, 60_000);
+                                                                let mut ni = ui
+                                                                    .number_input(
+                                                                        &mut delay,
+                                                                        0..=60_000,
                                                                     )
-                                                                    .mono()
+                                                                    .step(50)
                                                                     .small()
-                                                                    .w(66)
+                                                                    .w(96)
                                                                     .aria_label(
                                                                         "Fuzzer 请求延迟毫秒",
                                                                     );
                                                                 if is_active {
-                                                                    inp = inp.read_only();
+                                                                    ni = ni.disabled(true);
                                                                 }
-                                                                let _ = inp.response();
+                                                                if ni.changed() && !is_active {
+                                                                    rep.fuzz.delay_ms_text =
+                                                                        delay.to_string();
+                                                                }
                                                             });
                                                         ui.row()
                                                             .gap(6)
@@ -1100,20 +1117,29 @@ pub fn show_repeater_fuzzer_view(
                                                                 ui.text("超时 (s)")
                                                                     .text_size(12.0)
                                                                     .muted();
-                                                                let mut inp = ui
-                                                                    .text_input(
-                                                                        &mut rep
-                                                                            .fuzz
-                                                                            .timeout_secs_text,
+                                                                let mut timeout: i32 = rep
+                                                                    .fuzz
+                                                                    .timeout_secs_text
+                                                                    .trim()
+                                                                    .parse::<i32>()
+                                                                    .unwrap_or(15)
+                                                                    .clamp(1, 120);
+                                                                let mut ni = ui
+                                                                    .number_input(
+                                                                        &mut timeout,
+                                                                        1..=120,
                                                                     )
-                                                                    .mono()
+                                                                    .step(5)
                                                                     .small()
-                                                                    .w(54)
+                                                                    .w(86)
                                                                     .aria_label("Fuzzer 超时秒数");
                                                                 if is_active {
-                                                                    inp = inp.read_only();
+                                                                    ni = ni.disabled(true);
                                                                 }
-                                                                let _ = inp.response();
+                                                                if ni.changed() && !is_active {
+                                                                    rep.fuzz.timeout_secs_text =
+                                                                        timeout.to_string();
+                                                                }
                                                             });
                                                     });
                                             });

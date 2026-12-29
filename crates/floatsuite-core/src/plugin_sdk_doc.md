@@ -402,8 +402,11 @@ export function onSearch(query, ctx) {
   - **`ui.barChart(items, { title?, max?, showValues? })`**：轻量交互式分布条/柱状图（每项支持 `label`, `value`, `display?`, `tone?`, `event?`, `payload?`）。
   - **`ui.taskList(opts?)`**：零样板渲染当前插件后台任务进度、取消与清理按钮。
   - **`ui.httpView(reqOrRes, opts?)`**：HTTP 报文高亮预览，自带右键「保存为 Request / 发送到下游 / AI / cURL / 其他插件」。
-- **`floatsuite.ui.*` 全量构建器**：
-  `ui.page` · `ui.row` · `ui.col` · `ui.flow` · `ui.spacer` · `ui.grid` · `ui.split` · `ui.card` · `ui.box` · `ui.scroll` · `ui.tabs` · `ui.collapse` · `ui.divider` · `ui.stat` · `ui.table` · `ui.httpView` · `ui.diff` · `ui.tree` · `ui.barChart` · `ui.dialog` · `ui.taskList` · `ui.button` · `ui.input` · `ui.checkbox` · `ui.switch` · `ui.slider` · `ui.radioGroup` · `ui.select` · `ui.segmented` · `ui.link` · `ui.icon` · `ui.text` · `ui.heading` · `ui.badge` · `ui.alert` · `ui.code` · `ui.kv` · `ui.progress` · `ui.tags` · `ui.empty` · `ui.markdown` · `ui.requestContext` · `ui.refresh()`。
+- **`floatsuite.ui.*` 全量构建器（SDK v2.8 · 完整覆盖 `cpui 0.4.3`，详细签名与选型见 `~/.floatsuite/docs/PLUGIN_UI_DESIGN.md`）**：
+  - **布局/容器**：`ui.page` · `ui.row` · `ui.col` · `ui.flow` · `ui.spacer` · `ui.grid` · `ui.split` · `ui.card` · `ui.box` · `ui.scroll` · `ui.collapse` · `ui.accordion` · `ui.divider`
+  - **导航/浮层**：`ui.tabs` · `ui.drawer`（别名 `ui.sheet`）· `ui.dialog` · `ui.dropdown` · `ui.popover` · `ui.hoverCard` · `ui.breadcrumb` · `ui.pagination` · `ui.steps`
+  - **表单/输入**：`ui.button` · `ui.input` · `ui.numberInput` · `ui.checkbox` · `ui.switch` · `ui.slider` · `ui.rangeSlider` · `ui.radioGroup` · `ui.select` · `ui.combobox` · `ui.segmented` · `ui.toggleGroup` · `ui.datePicker` · `ui.timeInput` · `ui.colorPicker`
+  - **展示/数据/安全专属**：`ui.table` · `ui.reorderable` · `ui.httpView` · `ui.diff` · `ui.tree` · `ui.barChart` · `ui.taskList` · `ui.stat` · `ui.link` · `ui.icon` · `ui.text` · `ui.heading` · `ui.badge` · `ui.alert` · `ui.code` · `ui.kv` · `ui.progress` · `ui.spinner` · `ui.skeleton` · `ui.kbd` · `ui.image` · `ui.avatar` · `ui.tags` · `ui.empty` · `ui.markdown` · `ui.requestContext` · `ui.refresh()`。
 
 ---
 

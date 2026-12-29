@@ -7,14 +7,14 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use cpui::{Color, IconName, Scrollbar, Side, Tone, Ui};
+use cpui::{Bitmap, Color, Date, IconName, Scrollbar, Side, Time, Tone, Ui};
 use floatsuite_plugin::{
     ActionTarget, MAX_PLUGIN_TABLE_ROWS, MAX_PLUGIN_UI_MENU_DEPTH, PluginInfo, PluginLogLevel,
     PluginOrigin, PluginStatus, PluginTaskStatus, PluginTaskSummary, PluginUiAlign,
     PluginUiBarChartItem, PluginUiBoxDirection, PluginUiButtonVariant, PluginUiCellValue,
     PluginUiHttpMode, PluginUiItemContext, PluginUiJustify, PluginUiMenuItem, PluginUiNode,
-    PluginUiPage, PluginUiPageLayout, PluginUiSplitDirection, PluginUiTableSelectionMode,
-    PluginUiTone, PluginUiTreeItem, ResolvedPluginMenuAction,
+    PluginUiOverlaySide, PluginUiPage, PluginUiPageLayout, PluginUiSplitDirection,
+    PluginUiTableSelectionMode, PluginUiTone, PluginUiTreeItem, ResolvedPluginMenuAction,
 };
 
 use crate::state::{
@@ -45,6 +45,103 @@ const TAG_CELL: u64 = 14;
 const TAG_KV: u64 = 15;
 const TAG_DIALOG_BODY: u64 = 16;
 const TAG_DIALOG_FOOTER: u64 = 17;
+const TAG_DRAWER_BODY: u64 = 18;
+const TAG_DRAWER_FOOTER: u64 = 19;
+const TAG_POPOVER: u64 = 20;
+const TAG_HOVER_TRIGGER: u64 = 21;
+const TAG_HOVER_BODY: u64 = 22;
+const TAG_ACCORDION: u64 = 23;
+const TAG_REORDER: u64 = 24;
+
+fn to_cpui_side(side: PluginUiOverlaySide) -> Side {
+    match side {
+        PluginUiOverlaySide::Right => Side::Right,
+        PluginUiOverlaySide::Left => Side::Left,
+        PluginUiOverlaySide::Top => Side::Top,
+        PluginUiOverlaySide::Bottom => Side::Bottom,
+    }
+}
+
+fn parse_ymd_date(raw: &str) -> Option<Date> {
+    let mut parts = raw.trim().split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u8 = parts.next()?.parse().ok()?;
+    let d: u8 = parts.next()?.parse().ok()?;
+    Date::new(y, m, d)
+}
+
+fn format_ymd_date(d: Date) -> String {
+    format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
+}
+
+fn parse_hm_time(raw: &str) -> Option<Time> {
+    let mut parts = raw.trim().split(':');
+    let h: u8 = parts.next()?.parse().ok()?;
+    let m: u8 = parts.next()?.parse().ok()?;
+    Time::new(h, m)
+}
+
+fn format_hm_time(t: Time) -> String {
+    format!("{:02}:{:02}", t.hour(), t.minute())
+}
+
+fn parse_hex_color(raw: &str) -> Option<Color> {
+    let s = raw.trim().trim_start_matches('#');
+    match s.len() {
+        3 => {
+            let r = u8::from_str_radix(&s[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&s[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&s[2..3], 16).ok()? * 17;
+            let hex = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+            Some(Color::hex(hex))
+        }
+        6 => {
+            let hex = u32::from_str_radix(s, 16).ok()?;
+            Some(Color::hex(hex))
+        }
+        8 => {
+            let rgb = u32::from_str_radix(&s[0..6], 16).ok()?;
+            let a = u8::from_str_radix(&s[6..8], 16).ok()? as f32 / 255.0;
+            Some(Color::hex(rgb).alpha(a))
+        }
+        _ => None,
+    }
+}
+
+fn format_hex_color(c: Color, include_alpha: bool) -> String {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if include_alpha {
+        let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+    } else {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+fn decode_data_url_bitmap(src: &str) -> Option<Bitmap> {
+    use base64::Engine as _;
+    const MAX_DATA_URL_BYTES: usize = 4 * 1024 * 1024;
+    let rest = src.trim().strip_prefix("data:")?;
+    let (_meta, b64) = rest.split_once(";base64,")?;
+    if b64.len() > MAX_DATA_URL_BYTES * 2 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .ok()?;
+    if bytes.len() > MAX_DATA_URL_BYTES {
+        return None;
+    }
+    if let Ok(bmp) = Bitmap::from_png(&bytes) {
+        return Some(bmp);
+    }
+    let img = image::load_from_memory(&bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Bitmap::from_rgba(w, h, rgba.into_raw())
+}
 
 /// Maps semantic icon names from plugin UI specs to native `cpui::IconName`.
 fn resolve_plugin_icon(name: &str) -> Option<IconName> {
@@ -2115,64 +2212,51 @@ fn render_node_with_state_key(
             default_open,
             children,
         } => {
-            let open = *page_state
+            let mut open = *page_state
                 .collapse_open
                 .entry(id.clone())
                 .or_insert(*default_open);
-            let mut toggle = false;
+            let title_label = match subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(sub) => format!("{title} · {sub}"),
+                None => title.clone(),
+            };
             ui.column()
                 .w_fill()
                 .min_w(0)
+                .px(10)
+                .py(6)
                 .rounded(8)
-                .bg(t.surface)
+                .bg(t.background)
                 .border(1, t.border)
                 .children(|ui| {
-                    let (_, hdr) = ui
-                        .row()
-                        .w_fill()
-                        .px(10)
-                        .py(8)
-                        .gap(6)
-                        .items_center()
-                        .children_with_response(|ui| {
-                            ui.icon(if open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .size(13)
-                            .text_color(t.muted_foreground);
-                            ui.text(title.as_str()).text_size(12.5);
-                            if let Some(sub) = subtitle.as_deref() {
-                                ui.text(sub).text_size(11.5).muted().truncate();
-                            }
-                        });
-                    if hdr.clicked() {
-                        toggle = true;
-                    }
-                    if open {
-                        ui.separator();
-                        ui.column().w_fill().min_w(0).p(10).gap(8).children(|ui| {
-                            for (i, child) in children.iter().enumerate() {
-                                let sub = mix_node_hash(path_hash, TAG_COLLAPSE, i);
-                                ui.key(("pcoll", id.as_str(), sub), |ui| {
-                                    render_node(
-                                        rctx,
-                                        sub,
-                                        in_centered_scroll,
-                                        child,
-                                        page_state,
-                                        ui,
-                                        out_action,
-                                    );
+                    ui.collapsible(title_label.as_str())
+                        .open(&mut open)
+                        .children(|ui| {
+                            ui.column()
+                                .w_fill()
+                                .min_w(0)
+                                .pt(6)
+                                .pb(4)
+                                .gap(8)
+                                .children(|ui| {
+                                    for (i, child) in children.iter().enumerate() {
+                                        let sub = mix_node_hash(path_hash, TAG_COLLAPSE, i);
+                                        ui.key(("pcoll", id.as_str(), sub), |ui| {
+                                            render_node(
+                                                rctx,
+                                                sub,
+                                                in_centered_scroll,
+                                                child,
+                                                page_state,
+                                                ui,
+                                                out_action,
+                                            );
+                                        });
+                                    }
                                 });
-                            }
                         });
-                    }
                 });
-            if toggle {
-                page_state.collapse_open.insert(id.clone(), !open);
-            }
+            page_state.collapse_open.insert(id.clone(), open);
         }
         PluginUiNode::Divider => {
             ui.separator();
@@ -3950,6 +4034,1164 @@ fn render_node_with_state_key(
                 ui,
                 out_action,
             );
+        }
+        PluginUiNode::Drawer {
+            id,
+            title,
+            subtitle,
+            open,
+            side,
+            size,
+            close_event,
+            body,
+            footer,
+        } => {
+            let sheet_key = format!("pdrawer:{plugin_id}:{id}");
+            let mut prev_open = ui.local(("pdrawer_open", plugin_id, id.as_str()), || false);
+            if *open && !prev_open {
+                ui.open_dialog(sheet_key.as_str());
+                prev_open = true;
+            } else if !*open && prev_open {
+                ui.close_dialog(sheet_key.as_str());
+                prev_open = false;
+            }
+            let mut dismissed_now = false;
+            if ui.dialog_dismissed(sheet_key.as_str()) {
+                prev_open = false;
+                dismissed_now = true;
+            }
+            ui.local_mut(("pdrawer_open", plugin_id, id.as_str()), || false, |s| {
+                *s = prev_open;
+            });
+
+            let mut sh = ui.sheet(sheet_key.as_str()).side(to_cpui_side(*side));
+            if !title.trim().is_empty() {
+                sh = sh.title(title.as_str());
+            }
+            if let Some(sub) = subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
+                sh = sh.description(sub);
+            }
+            if let Some(sz) = *size {
+                sh = sh.size(sz.clamp(220.0, 920.0));
+            }
+            sh.children(|ui| {
+                ui.column().fill().min_w(0).min_h(0).gap(10).children(|ui| {
+                    ui.scroll()
+                        .fill()
+                        .min_w(0)
+                        .min_h(0)
+                        .scrollbar_gutter()
+                        .children(|ui| {
+                            ui.column().w_fill().min_w(0).gap(10).children(|ui| {
+                                for (i, child) in body.iter().enumerate() {
+                                    let sub = mix_node_hash(path_hash, TAG_DRAWER_BODY, i);
+                                    ui.key(("pdrw_b", id.as_str(), sub), |ui| {
+                                        render_node(
+                                            rctx, sub, false, child, page_state, ui, out_action,
+                                        );
+                                    });
+                                }
+                            });
+                        });
+                    if !footer.is_empty() {
+                        ui.separator();
+                        ui.row()
+                            .w_fill()
+                            .justify_end()
+                            .gap(8)
+                            .items_center()
+                            .children(|ui| {
+                                for (i, child) in footer.iter().enumerate() {
+                                    let sub = mix_node_hash(path_hash, TAG_DRAWER_FOOTER, i);
+                                    ui.key(("pdrw_f", id.as_str(), sub), |ui| {
+                                        render_node(
+                                            rctx, sub, true, child, page_state, ui, out_action,
+                                        );
+                                    });
+                                }
+                            });
+                    }
+                });
+            });
+            if dismissed_now
+                && let Some(ev) = close_event.as_deref().filter(|s| !s.trim().is_empty())
+                && out_action.is_none()
+            {
+                *out_action = Some(PluginPageAction::DispatchEvent {
+                    plugin_id: plugin_id.to_owned(),
+                    event_id: ev.to_owned(),
+                    payload: serde_json::json!({ "id": id, "open": false }),
+                });
+            }
+        }
+        PluginUiNode::Dropdown {
+            id,
+            label,
+            variant,
+            icon,
+            icon_only,
+            disabled,
+            tooltip,
+            items,
+        } => {
+            let mut btn = ui.button(label.as_str()).small();
+            if let Some(ic) = icon.as_deref().and_then(resolve_plugin_icon) {
+                btn = btn.icon(ic);
+            } else if *icon_only {
+                btn = btn.icon(IconName::More);
+            }
+            if *icon_only {
+                let tip = tooltip
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(label.as_str());
+                btn = btn.icon_only().tooltip(tip);
+            } else if let Some(tip) = tooltip.as_deref().filter(|s| !s.trim().is_empty()) {
+                btn = btn.tooltip(tip);
+            }
+            btn = btn.disabled(*disabled);
+            let resp = match variant {
+                PluginUiButtonVariant::Primary => btn.primary().response(),
+                PluginUiButtonVariant::Outline => btn.outline().response(),
+                PluginUiButtonVariant::Ghost => btn.ghost().response(),
+                PluginUiButtonVariant::Danger => btn.danger().response(),
+            };
+            if !*disabled && !items.is_empty() {
+                ui.key(("pdrop", id.as_str(), path_hash), |ui| {
+                    ui.dropdown_menu(&resp).children(|ui| {
+                        render_custom_menu_items(plugin_id, items, 1, ui, out_action);
+                    });
+                });
+            }
+        }
+        PluginUiNode::Popover {
+            id,
+            label,
+            variant,
+            icon,
+            icon_only,
+            tooltip,
+            width,
+            side,
+            children,
+        } => {
+            let mut btn = ui.button(label.as_str()).small();
+            if let Some(ic) = icon.as_deref().and_then(resolve_plugin_icon) {
+                btn = btn.icon(ic);
+            } else if *icon_only {
+                btn = btn.icon(IconName::More);
+            }
+            if *icon_only {
+                let tip = tooltip
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(label.as_str());
+                btn = btn.icon_only().tooltip(tip);
+            } else if let Some(tip) = tooltip.as_deref().filter(|s| !s.trim().is_empty()) {
+                btn = btn.tooltip(tip);
+            }
+            let resp = match variant {
+                PluginUiButtonVariant::Primary => btn.primary().response(),
+                PluginUiButtonVariant::Outline => btn.outline().response(),
+                PluginUiButtonVariant::Ghost => btn.ghost().response(),
+                PluginUiButtonVariant::Danger => btn.danger().response(),
+            };
+            ui.key(("ppop", id.as_str(), path_hash), |ui| {
+                let mut pop = ui.popover(&resp);
+                if let Some(s) = *side {
+                    pop = pop.side(to_cpui_side(s));
+                }
+                if let Some(w) = *width {
+                    pop = pop.w(w.clamp(140.0, 640.0));
+                }
+                pop.children(|ui| {
+                    ui.column().w_fill().min_w(0).p(6).gap(8).children(|ui| {
+                        for (i, child) in children.iter().enumerate() {
+                            let sub = mix_node_hash(path_hash, TAG_POPOVER, i);
+                            ui.key(("ppop_c", id.as_str(), sub), |ui| {
+                                render_node(rctx, sub, true, child, page_state, ui, out_action);
+                            });
+                        }
+                    });
+                });
+            });
+        }
+        PluginUiNode::HoverCard {
+            id: _,
+            trigger,
+            width,
+            side,
+            children,
+        } => {
+            let (_, resp) = ui.row().gap(4).items_center().children_with_response(|ui| {
+                for (i, child) in trigger.iter().enumerate() {
+                    let sub = mix_node_hash(path_hash, TAG_HOVER_TRIGGER, i);
+                    ui.key(("phov_t", sub), |ui| {
+                        render_node(rctx, sub, in_centered_scroll, child, page_state, ui, out_action);
+                    });
+                }
+            });
+            let mut hc = ui.hover_card(&resp);
+            if let Some(s) = *side {
+                hc = hc.side(to_cpui_side(s));
+            }
+            let card_w = width.unwrap_or(280.0).clamp(140.0, 560.0);
+            hc.children(|ui| {
+                ui.column()
+                    .w(card_w)
+                    .min_w(0)
+                    .p(8)
+                    .gap(6)
+                    .children(|ui| {
+                        for (i, child) in children.iter().enumerate() {
+                            let sub = mix_node_hash(path_hash, TAG_HOVER_BODY, i);
+                            ui.key(("phov_b", sub), |ui| {
+                                render_node(rctx, sub, true, child, page_state, ui, out_action);
+                            });
+                        }
+                    });
+            });
+        }
+        PluginUiNode::Accordion {
+            id,
+            multiple,
+            active,
+            items,
+            event,
+            state_key,
+        } => {
+            let eff_state_key = bound_state_key.or(state_key.as_deref());
+            if items.is_empty() {
+                return;
+            }
+            if *multiple {
+                ui.key(("pacc_m", id.as_str(), path_hash), |ui| {
+                    ui.accordion().multiple().children(|acc| {
+                        for (idx, it) in items.iter().enumerate() {
+                            let label = match it.badge.as_deref().filter(|b| !b.is_empty()) {
+                                Some(b) => format!("{} ({b})", it.title),
+                                None => it.title.clone(),
+                            };
+                            acc.item(label.as_str()).children(|ui| {
+                                ui.column().w_fill().min_w(0).gap(8).children(|ui| {
+                                    for (ci, child) in it.children.iter().enumerate() {
+                                        let sub = mix_node_hash(
+                                            mix_node_hash(path_hash, TAG_ACCORDION, idx),
+                                            TAG_ACCORDION,
+                                            ci,
+                                        );
+                                        ui.key(("pacc_c", id.as_str(), sub), |ui| {
+                                            render_node(
+                                                rctx,
+                                                sub,
+                                                in_centered_scroll,
+                                                child,
+                                                page_state,
+                                                ui,
+                                                out_action,
+                                            );
+                                        });
+                                    }
+                                });
+                            });
+                        }
+                    });
+                });
+            } else {
+                let current_active_id = page_state
+                    .values
+                    .get(id)
+                    .and_then(|v| v.as_str())
+                    .or(active.as_deref());
+                let mut open_idx = current_active_id
+                    .and_then(|cur| items.iter().position(|it| it.id == cur));
+                let before_idx = open_idx;
+                ui.key(("pacc_s", id.as_str(), path_hash), |ui| {
+                    ui.accordion().value(&mut open_idx).children(|acc| {
+                        for (idx, it) in items.iter().enumerate() {
+                            let label = match it.badge.as_deref().filter(|b| !b.is_empty()) {
+                                Some(b) => format!("{} ({b})", it.title),
+                                None => it.title.clone(),
+                            };
+                            acc.item(label.as_str()).children(|ui| {
+                                ui.column().w_fill().min_w(0).gap(8).children(|ui| {
+                                    for (ci, child) in it.children.iter().enumerate() {
+                                        let sub = mix_node_hash(
+                                            mix_node_hash(path_hash, TAG_ACCORDION, idx),
+                                            TAG_ACCORDION,
+                                            ci,
+                                        );
+                                        ui.key(("pacc_sc", id.as_str(), sub), |ui| {
+                                            render_node(
+                                                rctx,
+                                                sub,
+                                                in_centered_scroll,
+                                                child,
+                                                page_state,
+                                                ui,
+                                                out_action,
+                                            );
+                                        });
+                                    }
+                                });
+                            });
+                        }
+                    });
+                });
+                if open_idx != before_idx {
+                    let next_val = open_idx
+                        .and_then(|i| items.get(i))
+                        .map(|it| serde_json::Value::String(it.id.clone()))
+                        .unwrap_or(serde_json::Value::Null);
+                    page_state.values.insert(id.clone(), next_val.clone());
+                    if let Some(ev) = event.as_deref().filter(|s| !s.trim().is_empty())
+                        .or(eff_state_key.map(|_| id.as_str()))
+                    {
+                        *out_action = Some(PluginPageAction::DispatchEvent {
+                            plugin_id: plugin_id.to_owned(),
+                            event_id: ev.to_owned(),
+                            payload: build_control_event_payload(id, next_val, eff_state_key),
+                        });
+                    }
+                }
+            }
+        }
+        PluginUiNode::Breadcrumb { id, items, event } => {
+            if items.is_empty() {
+                return;
+            }
+            let last = items.len().saturating_sub(1);
+            let mut clicked_item: Option<(usize, String, serde_json::Value)> = None;
+            ui.breadcrumb().children(|b| {
+                for (idx, it) in items.iter().enumerate() {
+                    let mut el = if idx == last {
+                        b.current(it.label.as_str())
+                    } else {
+                        b.item(it.label.as_str())
+                    };
+                    if let Some(ic) = it.icon.as_deref().and_then(resolve_plugin_icon) {
+                        el = el.icon(ic);
+                    }
+                    if el.clicked() && idx < last {
+                        let ev = it
+                            .event
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| event.as_deref().filter(|s| !s.trim().is_empty()))
+                            .or(id.as_deref())
+                            .unwrap_or("breadcrumb")
+                            .to_owned();
+                        let payload = if it.payload.is_null() {
+                            serde_json::json!({ "index": idx, "label": it.label })
+                        } else {
+                            it.payload.clone()
+                        };
+                        clicked_item = Some((idx, ev, payload));
+                    }
+                }
+            });
+            if let Some((_, ev, payload)) = clicked_item {
+                *out_action = Some(PluginPageAction::DispatchEvent {
+                    plugin_id: plugin_id.to_owned(),
+                    event_id: ev,
+                    payload,
+                });
+            }
+        }
+        PluginUiNode::Pagination {
+            id,
+            page,
+            pages,
+            siblings,
+            simple,
+            event,
+            state_key,
+        } => {
+            let eff_state_key = bound_state_key.or(state_key.as_deref());
+            let total_pages = (*pages).max(1);
+            let cur_one = page_state
+                .values
+                .get(id)
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(*page)
+                .clamp(1, total_pages);
+            // `cpui::Pagination` is 0-based while the plugin SDK uses 1-based page numbers.
+            let mut cur_zero = cur_one.saturating_sub(1);
+            let before_zero = cur_zero;
+            let mut pg = ui.pagination(&mut cur_zero, total_pages);
+            if let Some(sib) = *siblings {
+                pg = pg.siblings(sib.clamp(0, 4));
+            }
+            if *simple {
+                pg = pg.simple();
+            }
+            let changed = pg.changed();
+            if changed && cur_zero != before_zero {
+                let next_one = (cur_zero + 1).clamp(1, total_pages);
+                let val = serde_json::json!(next_one);
+                page_state.values.insert(id.clone(), val.clone());
+                let ev = event
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id.as_str())
+                    .to_owned();
+                *out_action = Some(PluginPageAction::DispatchEvent {
+                    plugin_id: plugin_id.to_owned(),
+                    event_id: ev,
+                    payload: build_control_event_payload(id, val, eff_state_key),
+                });
+            }
+        }
+        PluginUiNode::Steps {
+            current,
+            vertical,
+            items,
+        } => {
+            if items.is_empty() {
+                return;
+            }
+            let mut st = ui.steps(*current);
+            if *vertical {
+                st = st.vertical();
+            }
+            st.children(|s| {
+                for it in items {
+                    let mut el = s.item(it.title.as_str());
+                    if let Some(desc) = it.description.as_deref().filter(|d| !d.trim().is_empty()) {
+                        el = el.description(desc);
+                    }
+                    if let Some(ic) = it.icon.as_deref().and_then(resolve_plugin_icon) {
+                        el = el.icon(ic);
+                    }
+                    if it.failed {
+                        el = el.failed(true);
+                    }
+                    let _ = el;
+                }
+            });
+        }
+        PluginUiNode::NumberInput {
+            id,
+            label,
+            value,
+            min,
+            max,
+            step,
+            decimals,
+            no_steppers,
+            width,
+            event,
+            state_key,
+        } => {
+            let eff_state_key = bound_state_key.or(state_key.as_deref());
+            let (lo, hi) = if min <= max { (*min, *max) } else { (*max, *min) };
+            let mut cur = page_state
+                .values
+                .get(id)
+                .and_then(|v| v.as_f64())
+                .unwrap_or(*value)
+                .clamp(lo, hi);
+            let before = cur;
+            let mut changed = false;
+            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ui.text(lbl).text_size(12.0).muted();
+                }
+                let mut ni = ui.number_input(&mut cur, lo..=hi).small();
+                if let Some(st) = *step
+                    && st.is_finite()
+                    && st > 0.0
+                {
+                    ni = ni.step(st);
+                }
+                if let Some(dec) = *decimals {
+                    ni = ni.decimals(dec.min(8));
+                }
+                if *no_steppers {
+                    ni = ni.no_steppers();
+                }
+                if let Some(w) = *width {
+                    ni = ni.w(w.clamp(60.0, 600.0));
+                }
+                if ni.changed() {
+                    changed = true;
+                }
+            });
+            if changed && (cur - before).abs() > f64::EPSILON {
+                let val = serde_json::json!(cur);
+                page_state.values.insert(id.clone(), val.clone());
+                let ev = event
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id.as_str())
+                    .to_owned();
+                *out_action = Some(PluginPageAction::DispatchEvent {
+                    plugin_id: plugin_id.to_owned(),
+                    event_id: ev,
+                    payload: build_control_event_payload(id, val, eff_state_key),
+                });
+            }
+        }
+        PluginUiNode::Combobox {
+            id,
+            label,
+            value,
+            values,
+            multiple,
+            options,
+            placeholder,
+            width,
+            event,
+            state_key,
+        } => {
+            let eff_state_key = bound_state_key.or(state_key.as_deref());
+            let pairs: Vec<(String, String)> = options
+                .iter()
+                .map(|o| (o.value.clone(), o.label.clone()))
+                .collect();
+            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ui.text(lbl).text_size(12.0).muted();
+                }
+                if *multiple {
+                    let mut cur_vals: Vec<String> = page_state
+                        .values
+                        .get(id)
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| values.clone());
+                    let mut cb = ui.multi_combobox(&mut cur_vals, &pairs).small();
+                    if let Some(ph) = placeholder.as_deref() {
+                        cb = cb.placeholder(ph);
+                    }
+                    if let Some(w) = *width {
+                        cb = cb.w(w.clamp(100.0, 640.0));
+                    } else {
+                        cb = cb.w_fill();
+                    }
+                    if cb.changed() {
+                        let val = serde_json::json!(cur_vals);
+                        page_state.values.insert(id.clone(), val.clone());
+                        let ev = event
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(id.as_str())
+                            .to_owned();
+                        *out_action = Some(PluginPageAction::DispatchEvent {
+                            plugin_id: plugin_id.to_owned(),
+                            event_id: ev,
+                            payload: build_control_event_payload(id, val, eff_state_key),
+                        });
+                    }
+                } else {
+                    let mut cur_val = page_state
+                        .values
+                        .get(id)
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                        .or_else(|| value.clone())
+                        .unwrap_or_default();
+                    let mut cb = ui.combobox(&mut cur_val, &pairs).small();
+                    if let Some(ph) = placeholder.as_deref() {
+                        cb = cb.placeholder(ph);
+                    }
+                    if let Some(w) = *width {
+                        cb = cb.w(w.clamp(100.0, 640.0));
+                    } else {
+                        cb = cb.w_fill();
+                    }
+                    if cb.changed() {
+                        let val = serde_json::Value::String(cur_val);
+                        page_state.values.insert(id.clone(), val.clone());
+                        let ev = event
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(id.as_str())
+                            .to_owned();
+                        *out_action = Some(PluginPageAction::DispatchEvent {
+                            plugin_id: plugin_id.to_owned(),
+                            event_id: ev,
+                            payload: build_control_event_payload(id, val, eff_state_key),
+                        });
+                    }
+                }
+            });
+        }
+        PluginUiNode::ToggleGroup {
+            id,
+            label,
+            value,
+            values,
+            multiple,
+            outline,
+            options,
+            event,
+            state_key,
+        } => {
+            let eff_state_key = bound_state_key.or(state_key.as_deref());
+            ui.column().min_w(0).gap(4).children(|ui| {
+                if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ui.text(lbl).text_size(12.0).muted();
+                }
+                if *multiple {
+                    let mut cur_vals: Vec<String> = page_state
+                        .values
+                        .get(id)
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| values.clone());
+                    let mut grp = ui.multi_toggle_group(&mut cur_vals).small();
+                    if *outline {
+                        grp = grp.outline();
+                    }
+                    let changed = grp.children(|g| {
+                        for opt in options {
+                            let mut item = g.item(opt.value.clone(), opt.label.as_str());
+                            if let Some(ic) = opt.icon.as_deref().and_then(resolve_plugin_icon) {
+                                item = item.icon(ic);
+                            }
+                            if opt.icon_only {
+                                item = item.icon_only();
+                            }
+                            let _ = item;
+                        }
+                    });
+                    if changed {
+                        let val = serde_json::json!(cur_vals);
+                        page_state.values.insert(id.clone(), val.clone());
+                        let ev = event
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(id.as_str())
+                            .to_owned();
+                        *out_action = Some(PluginPageAction::DispatchEvent {
+                            plugin_id: plugin_id.to_owned(),
+                            event_id: ev,
+                            payload: build_control_event_payload(id, val, eff_state_key),
+                        });
+                    }
+                } else {
+                    let mut cur_val: Option<String> = page_state
+                        .values
+                        .get(id)
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                        .or_else(|| value.clone());
+                    let mut grp = ui.toggle_group(&mut cur_val).small();
+                    if *outline {
+                        grp = grp.outline();
+                    }
+                    let changed = grp.children(|g| {
+                        for opt in options {
+                            let mut item = g.item(opt.value.clone(), opt.label.as_str());
+                            if let Some(ic) = opt.icon.as_deref().and_then(resolve_plugin_icon) {
+                                item = item.icon(ic);
+                            }
+                            if opt.icon_only {
+                                item = item.icon_only();
+                            }
+                            let _ = item;
+                        }
+                    });
+                    if changed {
+                        let val = cur_val
+                            .map(serde_json::Value::String)
+                            .unwrap_or(serde_json::Value::Null);
+                        page_state.values.insert(id.clone(), val.clone());
+                        let ev = event
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(id.as_str())
+                            .to_owned();
+                        *out_action = Some(PluginPageAction::DispatchEvent {
+                            plugin_id: plugin_id.to_owned(),
+                            event_id: ev,
+                            payload: build_control_event_payload(id, val, eff_state_key),
+                        });
+                    }
+                }
+            });
+        }
+        PluginUiNode::RangeSlider {
+            id,
+            label,
+            low,
+            high,
+            min,
+            max,
+            step,
+            suffix,
+            event,
+            state_key,
+        } => {
+            let eff_state_key = bound_state_key.or(state_key.as_deref());
+            let (lo_bound, hi_bound) = if min <= max { (*min, *max) } else { (*max, *min) };
+            let (mut cur_low, mut cur_high) = page_state
+                .values
+                .get(id)
+                .and_then(|v| {
+                    if let Some(arr) = v.as_array()
+                        && arr.len() >= 2
+                    {
+                        Some((arr[0].as_f64()?, arr[1].as_f64()?))
+                    } else {
+                        Some((v.get("low")?.as_f64()?, v.get("high")?.as_f64()?))
+                    }
+                })
+                .unwrap_or((*low, *high));
+            cur_low = cur_low.clamp(lo_bound, hi_bound);
+            cur_high = cur_high.clamp(cur_low, hi_bound);
+            let before = (cur_low, cur_high);
+            let mut changed = false;
+            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                ui.row().w_fill().justify_between().items_center().children(|ui| {
+                    if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
+                        ui.text(lbl).text_size(12.0).muted();
+                    }
+                    let suf = suffix.as_deref().unwrap_or("");
+                    ui.text(format_args!("{cur_low:.0}{suf} – {cur_high:.0}{suf}"))
+                        .text_size(11.5)
+                        .mono()
+                        .muted();
+                });
+                let mut rs = ui.range_slider(&mut cur_low, &mut cur_high, lo_bound..=hi_bound);
+                if let Some(st) = *step
+                    && st.is_finite()
+                    && st > 0.0
+                {
+                    rs = rs.step(st);
+                }
+                if rs.w_fill().changed() {
+                    changed = true;
+                }
+            });
+            if changed
+                && ((cur_low - before.0).abs() > f64::EPSILON
+                    || (cur_high - before.1).abs() > f64::EPSILON)
+            {
+                let val = serde_json::json!([cur_low, cur_high]);
+                page_state.values.insert(id.clone(), val.clone());
+                let ev = event
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id.as_str())
+                    .to_owned();
+                *out_action = Some(PluginPageAction::DispatchEvent {
+                    plugin_id: plugin_id.to_owned(),
+                    event_id: ev,
+                    payload: build_control_event_payload(id, val, eff_state_key),
+                });
+            }
+        }
+        PluginUiNode::DatePicker {
+            id,
+            label,
+            value,
+            min,
+            max,
+            placeholder,
+            width,
+            event,
+            state_key,
+        } => {
+            let eff_state_key = bound_state_key.or(state_key.as_deref());
+            let mut cur_date = page_state
+                .values
+                .get(id)
+                .and_then(|v| v.as_str())
+                .or(value.as_deref())
+                .and_then(parse_ymd_date);
+            let mut changed = false;
+            ui.column().min_w(0).gap(4).children(|ui| {
+                if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ui.text(lbl).text_size(12.0).muted();
+                }
+                let mut dp = ui.date_picker(&mut cur_date);
+                if let Some(m) = min.as_deref().and_then(parse_ymd_date) {
+                    dp = dp.min(m);
+                }
+                if let Some(m) = max.as_deref().and_then(parse_ymd_date) {
+                    dp = dp.max(m);
+                }
+                if let Some(ph) = placeholder.as_deref() {
+                    dp = dp.placeholder(ph);
+                }
+                if let Some(w) = *width {
+                    dp = dp.w(w.clamp(120.0, 420.0));
+                }
+                if dp.changed() {
+                    changed = true;
+                }
+            });
+            if changed {
+                let val = cur_date
+                    .map(|d| serde_json::Value::String(format_ymd_date(d)))
+                    .unwrap_or(serde_json::Value::Null);
+                page_state.values.insert(id.clone(), val.clone());
+                let ev = event
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id.as_str())
+                    .to_owned();
+                *out_action = Some(PluginPageAction::DispatchEvent {
+                    plugin_id: plugin_id.to_owned(),
+                    event_id: ev,
+                    payload: build_control_event_payload(id, val, eff_state_key),
+                });
+            }
+        }
+        PluginUiNode::TimeInput {
+            id,
+            label,
+            value,
+            min,
+            max,
+            step,
+            width,
+            event,
+            state_key,
+        } => {
+            let eff_state_key = bound_state_key.or(state_key.as_deref());
+            let mut cur_time = page_state
+                .values
+                .get(id)
+                .and_then(|v| v.as_str())
+                .or(value.as_deref())
+                .and_then(parse_hm_time);
+            let mut changed = false;
+            ui.column().min_w(0).gap(4).children(|ui| {
+                if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ui.text(lbl).text_size(12.0).muted();
+                }
+                let mut ti = ui.time_input(&mut cur_time).small();
+                if let Some(m) = min.as_deref().and_then(parse_hm_time) {
+                    ti = ti.min(m);
+                }
+                if let Some(m) = max.as_deref().and_then(parse_hm_time) {
+                    ti = ti.max(m);
+                }
+                if let Some(st) = *step
+                    && st > 0
+                {
+                    ti = ti.step(st);
+                }
+                if let Some(w) = *width {
+                    ti = ti.w(w.clamp(90.0, 320.0));
+                }
+                if ti.changed() {
+                    changed = true;
+                }
+            });
+            if changed {
+                let val = cur_time
+                    .map(|tm| serde_json::Value::String(format_hm_time(tm)))
+                    .unwrap_or(serde_json::Value::Null);
+                page_state.values.insert(id.clone(), val.clone());
+                let ev = event
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id.as_str())
+                    .to_owned();
+                *out_action = Some(PluginPageAction::DispatchEvent {
+                    plugin_id: plugin_id.to_owned(),
+                    event_id: ev,
+                    payload: build_control_event_payload(id, val, eff_state_key),
+                });
+            }
+        }
+        PluginUiNode::ColorPicker {
+            id,
+            label,
+            value,
+            alpha,
+            presets,
+            event,
+            state_key,
+        } => {
+            let eff_state_key = bound_state_key.or(state_key.as_deref());
+            let raw_hex = page_state
+                .values
+                .get(id)
+                .and_then(|v| v.as_str())
+                .unwrap_or(value.as_str());
+            let mut cur_color = parse_hex_color(raw_hex).unwrap_or(t.accent);
+            let preset_colors: Vec<Color> = presets
+                .iter()
+                .filter_map(|p| parse_hex_color(p))
+                .collect();
+            let mut changed = false;
+            ui.column().min_w(0).gap(4).children(|ui| {
+                if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ui.text(lbl).text_size(12.0).muted();
+                }
+                let mut cp = ui.color_picker(&mut cur_color);
+                if *alpha {
+                    cp = cp.alpha();
+                }
+                if !preset_colors.is_empty() {
+                    cp = cp.presets(&preset_colors);
+                }
+                if cp.changed() {
+                    changed = true;
+                }
+            });
+            if changed {
+                let hex = format_hex_color(cur_color, *alpha);
+                let val = serde_json::Value::String(hex);
+                page_state.values.insert(id.clone(), val.clone());
+                let ev = event
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id.as_str())
+                    .to_owned();
+                *out_action = Some(PluginPageAction::DispatchEvent {
+                    plugin_id: plugin_id.to_owned(),
+                    event_id: ev,
+                    payload: build_control_event_payload(id, val, eff_state_key),
+                });
+            }
+        }
+        PluginUiNode::Image {
+            src,
+            alt,
+            width,
+            height,
+            radius,
+        } => {
+            let decoded: Option<Bitmap> = ui
+                .local(("pimg", plugin_id, path_hash, src.as_str()), || {
+                    decode_data_url_bitmap(src)
+                });
+            if let Some(bmp) = decoded {
+                let (bw, bh) = bmp.size();
+                let mut img = ui.image(&bmp);
+                if let Some(a) = alt.as_deref() {
+                    img = img.alt(a);
+                }
+                match (*width, *height) {
+                    (Some(w), Some(h)) => {
+                        img = img.size(w.clamp(16.0, 1200.0), h.clamp(16.0, 900.0));
+                    }
+                    (Some(w), None) => {
+                        let w = w.clamp(16.0, 1200.0);
+                        let h = if bw > 0 {
+                            (w * (bh as f32 / bw as f32)).clamp(16.0, 900.0)
+                        } else {
+                            w
+                        };
+                        img = img.size(w, h);
+                    }
+                    (None, Some(h)) => {
+                        let h = h.clamp(16.0, 900.0);
+                        let w = if bh > 0 {
+                            (h * (bw as f32 / bh as f32)).clamp(16.0, 1200.0)
+                        } else {
+                            h
+                        };
+                        img = img.size(w, h);
+                    }
+                    (None, None) => {
+                        let w = (bw as f32).clamp(16.0, 640.0);
+                        let h = if bw > 0 {
+                            (w * (bh as f32 / bw as f32)).clamp(16.0, 480.0)
+                        } else {
+                            120.0
+                        };
+                        img = img.size(w, h);
+                    }
+                }
+                let _ = img;
+                if let Some(rad) = *radius {
+                    let _ = rad;
+                }
+            } else {
+                ui.row()
+                    .px(10)
+                    .py(8)
+                    .gap(6)
+                    .items_center()
+                    .rounded(6)
+                    .border(1, t.border)
+                    .children(|ui| {
+                        ui.icon(IconName::File).size(13).text_color(t.muted_foreground);
+                        ui.text(alt.as_deref().unwrap_or("图片仅支持 data:image/{png,jpeg,webp};base64,..."))
+                            .text_size(11.5)
+                            .muted();
+                    });
+            }
+        }
+        PluginUiNode::Spinner { label, size } => {
+            let _ = size;
+            ui.row().gap(6).items_center().children(|ui| {
+                ui.spinner();
+                if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ui.text(lbl).text_size(12.0).muted();
+                }
+            });
+        }
+        PluginUiNode::Skeleton {
+            width,
+            height,
+            radius,
+            lines,
+        } => {
+            let line_count = lines.unwrap_or(1).clamp(1, 12);
+            let h = height.unwrap_or(16.0).clamp(6.0, 400.0);
+            let r = radius.unwrap_or(6.0).clamp(0.0, 24.0);
+            if line_count == 1 {
+                let mut sk = ui.skeleton().h(h).rounded(r);
+                if let Some(w) = *width {
+                    sk = sk.w(w.clamp(12.0, 1200.0));
+                } else {
+                    sk = sk.w_fill();
+                }
+                sk.children(|_| {});
+            } else {
+                ui.column().w_fill().min_w(0).gap(6).children(|ui| {
+                    for i in 0..line_count {
+                        let mut sk = ui.skeleton().h(h).rounded(r);
+                        if i + 1 == line_count && width.is_none() {
+                            sk = sk.w(180);
+                        } else if let Some(w) = *width {
+                            sk = sk.w(w.clamp(12.0, 1200.0));
+                        } else {
+                            sk = sk.w_fill();
+                        }
+                        sk.children(|_| {});
+                    }
+                });
+            }
+        }
+        PluginUiNode::Kbd { keys } => {
+            ui.row().gap(4).items_center().children(|ui| {
+                for k in keys {
+                    if !k.trim().is_empty() {
+                        ui.kbd(k.as_str());
+                    }
+                }
+            });
+        }
+        PluginUiNode::Avatar {
+            name,
+            src,
+            size,
+            tone,
+        } => {
+            let decoded = src.as_deref().and_then(|s| {
+                ui.local(("pavt", plugin_id, path_hash, s), || {
+                    decode_data_url_bitmap(s)
+                })
+            });
+            let av_bg = (*tone != PluginUiTone::Default).then(|| tone_color(*tone, ui));
+            let mut av = ui.avatar(name.as_str());
+            if let Some(sz) = *size {
+                av = av.size(sz.clamp(16.0, 96.0));
+            }
+            if let Some(bg) = av_bg {
+                av = av.bg(bg);
+            }
+            if let Some(ref bmp) = decoded {
+                av = av.image(bmp);
+            }
+            let _ = av;
+        }
+        PluginUiNode::Reorderable {
+            id,
+            direction,
+            gap,
+            items,
+            event,
+            state_key,
+        } => {
+            let eff_state_key = bound_state_key.or(state_key.as_deref());
+            let mut working: Vec<usize> = (0..items.len()).collect();
+            let mut reord = ui.reorderable(&mut working, |idx| items[*idx].id.clone());
+            if matches!(direction, PluginUiBoxDirection::Row) {
+                reord = reord.row();
+            } else {
+                reord = reord.w_fill();
+            }
+            if let Some(g) = *gap {
+                reord = reord.gap(g.clamp(0.0, 32.0));
+            }
+            let moved = reord.show(|ui, idx, _handle| {
+                let it = &items[*idx];
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .px(10)
+                    .py(7)
+                    .gap(8)
+                    .items_center()
+                    .rounded(7)
+                    .bg(t.background)
+                    .border(1, t.border)
+                    .children(|ui| {
+                        ui.icon(IconName::More)
+                            .size(12)
+                            .text_color(t.muted_foreground);
+                        if !it.children.is_empty() {
+                            ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+                                for (ci, child) in it.children.iter().enumerate() {
+                                    let sub = mix_node_hash(
+                                        mix_node_hash(path_hash, TAG_REORDER, *idx),
+                                        TAG_REORDER,
+                                        ci,
+                                    );
+                                    ui.key(("preord_c", id.as_str(), sub), |ui| {
+                                        render_node(
+                                            rctx,
+                                            sub,
+                                            true,
+                                            child,
+                                            page_state,
+                                            ui,
+                                            out_action,
+                                        );
+                                    });
+                                }
+                            });
+                        } else {
+                            ui.text(it.label.as_deref().unwrap_or(it.id.as_str()))
+                                .text_size(12.5)
+                                .w_fill()
+                                .truncate();
+                        }
+                    });
+            });
+            if let Some((from, to)) = moved {
+                let new_ids: Vec<String> = working
+                    .iter()
+                    .map(|&i| items[i].id.clone())
+                    .collect();
+                let val = serde_json::json!(new_ids);
+                page_state.values.insert(id.clone(), val.clone());
+                let ev = event
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id.as_str())
+                    .to_owned();
+                let mut payload = build_control_event_payload(id, val, eff_state_key);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("from".to_owned(), serde_json::json!(from));
+                    obj.insert("to".to_owned(), serde_json::json!(to));
+                    obj.insert("order".to_owned(), serde_json::json!(new_ids));
+                }
+                *out_action = Some(PluginPageAction::DispatchEvent {
+                    plugin_id: plugin_id.to_owned(),
+                    event_id: ev,
+                    payload,
+                });
+            }
         }
     }
 }

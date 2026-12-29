@@ -1284,7 +1284,8 @@ fn analyze_plugin_ui_layout(page: &PluginUiPage, manifest_name: &str) -> Vec<Str
                     }
                 }
             }
-            PluginUiNode::Dialog { body, footer, .. } => {
+            PluginUiNode::Dialog { body, footer, .. }
+            | PluginUiNode::Drawer { body, footer, .. } => {
                 for c in body.iter().chain(footer.iter()) {
                     walk(
                         c,
@@ -1299,6 +1300,80 @@ fn analyze_plugin_ui_layout(page: &PluginUiPage, manifest_name: &str) -> Vec<Str
                         warned_table_width,
                         out,
                     );
+                }
+            }
+            PluginUiNode::Popover { children, .. } => {
+                for c in children {
+                    walk(
+                        c,
+                        is_centered,
+                        inside_card,
+                        stat_count,
+                        warned_split_centered,
+                        warned_nested_card,
+                        warned_row_wrap,
+                        warned_row_align,
+                        warned_row_equal_cols,
+                        warned_table_width,
+                        out,
+                    );
+                }
+            }
+            PluginUiNode::HoverCard {
+                trigger, children, ..
+            } => {
+                for c in trigger.iter().chain(children.iter()) {
+                    walk(
+                        c,
+                        is_centered,
+                        inside_card,
+                        stat_count,
+                        warned_split_centered,
+                        warned_nested_card,
+                        warned_row_wrap,
+                        warned_row_align,
+                        warned_row_equal_cols,
+                        warned_table_width,
+                        out,
+                    );
+                }
+            }
+            PluginUiNode::Accordion { items, .. } => {
+                for it in items {
+                    for c in &it.children {
+                        walk(
+                            c,
+                            is_centered,
+                            inside_card,
+                            stat_count,
+                            warned_split_centered,
+                            warned_nested_card,
+                            warned_row_wrap,
+                            warned_row_align,
+                            warned_row_equal_cols,
+                            warned_table_width,
+                            out,
+                        );
+                    }
+                }
+            }
+            PluginUiNode::Reorderable { items, .. } => {
+                for it in items {
+                    for c in &it.children {
+                        walk(
+                            c,
+                            is_centered,
+                            inside_card,
+                            stat_count,
+                            warned_split_centered,
+                            warned_nested_card,
+                            warned_row_wrap,
+                            warned_row_align,
+                            warned_row_equal_cols,
+                            warned_table_width,
+                            out,
+                        );
+                    }
                 }
             }
             _ => {}
@@ -1353,11 +1428,59 @@ fn has_interactive_controls(page: &PluginUiPage) -> bool {
             }
             | PluginUiNode::RadioGroup {
                 state_key, event, ..
+            }
+            | PluginUiNode::NumberInput {
+                state_key, event, ..
+            }
+            | PluginUiNode::Combobox {
+                state_key, event, ..
+            }
+            | PluginUiNode::ToggleGroup {
+                state_key, event, ..
+            }
+            | PluginUiNode::RangeSlider {
+                state_key, event, ..
+            }
+            | PluginUiNode::DatePicker {
+                state_key, event, ..
+            }
+            | PluginUiNode::TimeInput {
+                state_key, event, ..
+            }
+            | PluginUiNode::ColorPicker {
+                state_key, event, ..
+            }
+            | PluginUiNode::Pagination {
+                state_key, event, ..
+            }
+            | PluginUiNode::Reorderable {
+                state_key, event, ..
             } => state_key.is_none() || event.is_some(),
-            PluginUiNode::Select { .. } | PluginUiNode::Segmented { .. } => true,
+            PluginUiNode::Select { .. }
+            | PluginUiNode::Segmented { .. }
+            | PluginUiNode::Dropdown { .. } => true,
+            PluginUiNode::Breadcrumb { items, event, .. } => {
+                event.is_some() || items.iter().any(|i| i.event.is_some())
+            }
+            PluginUiNode::Accordion {
+                items,
+                event,
+                state_key,
+                ..
+            } => event.is_some() && state_key.is_none() || items.iter().any(|it| it.children.iter().any(check)),
+            PluginUiNode::Popover { children, .. } => children.iter().any(check),
+            PluginUiNode::HoverCard {
+                trigger, children, ..
+            } => trigger.iter().any(check) || children.iter().any(check),
             PluginUiNode::Tree { select_event, .. } => select_event.is_some(),
             PluginUiNode::BarChart { items, .. } => items.iter().any(|i| i.event.is_some()),
             PluginUiNode::Dialog {
+                close_event,
+                body,
+                footer,
+                ..
+            }
+            | PluginUiNode::Drawer {
                 close_event,
                 body,
                 footer,
@@ -2156,6 +2279,82 @@ export function onEvent() { return {}; }
             rep.warnings.iter().any(|w| w.contains("align: 'start'")),
             "expected multi-column row align warning: {:?}",
             rep.warnings
+        );
+
+        // `ui.text(..., { size: "sm" | "lg" | 14 })` must accept both string aliases and numeric px.
+        let size_src = r#"
+export const manifest = { id: "text-size", name: "Text Size", version: "1.0.0", scopes: [] };
+export function render() {
+  const ui = floatsuite.ui;
+  return ui.page({
+    layout: "full",
+    body: [
+      ui.text("small", { size: "sm" }),
+      ui.text("large", { size: "lg" }),
+      ui.text("exact", { size: 14 })
+    ]
+  });
+}
+"#;
+        let size_rep = check_plugin_source(
+            PathBuf::from("text-size.plugin/index.js"),
+            size_src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(size_rep.ok, "string and numeric text size must both succeed: {size_rep:?}");
+    }
+
+    #[test]
+    fn check_plugin_validates_all_cpui_v28_components_and_lenient_aliases() {
+        let src = r##"
+export const manifest = { id: "v28-all", name: "V28 All Widgets", version: "1.0.0", scopes: [] };
+export function render() {
+  const ui = floatsuite.ui;
+  return ui.page({
+    layout: "full",
+    body: [
+      ui.breadcrumb(["root", { label: "api", icon: "globe", event: "crumb" }, "v1"]),
+      ui.steps(1, [{ title: "收集" }, { title: "扫描", description: "进行中" }, { title: "完成" }]),
+      ui.row([
+        ui.dropdown("dd", "操作", [{ id: "export", label: "导出", icon: "save" }], { variant: "outline" }),
+        ui.popover("pop", "筛选", [ui.text("过滤条件", { size: "sm" })], { width: 220 }),
+        ui.hoverCard([ui.badge("悬停预览", "info")], [ui.text("悬浮卡片正文")]),
+        ui.kbd(["⌘", "K"]),
+        ui.avatar("Admin", { tone: "accent", size: 28 }),
+        ui.spinner("加载中"),
+      ], { wrap: true }),
+      ui.accordion("acc", [
+        { id: "a1", title: "第一组", badge: "2", children: [ui.text("内容 1")] },
+        { id: "a2", title: "第二组", children: [ui.text("内容 2")] },
+      ], { active: "a1", stateKey: "acc" }),
+      ui.numberInput("num", { label: "并发", value: 16, min: 1, max: 64, step: 2, stateKey: "num" }),
+      ui.combobox("cb", ["shiro", "struts2", "fastjson"], { value: "shiro", placeholder: "搜索框架", stateKey: "cb" }),
+      ui.toggleGroup("tg", [{ value: "get", label: "GET" }, { value: "post", label: "POST" }], { multiple: true, values: ["get"], outline: true, stateKey: "tg" }),
+      ui.rangeSlider("rs", { label: "状态码范围", low: 200, high: 500, min: 100, max: 599, step: 1, stateKey: "rs" }),
+      ui.datePicker("dp", { label: "日期", value: "2026-12-29", stateKey: "dp" }),
+      ui.timeInput("ti", { label: "时间", value: "09:30", stateKey: "ti" }),
+      ui.colorPicker("cp", { label: "标记色", value: "#2563eb", presets: ["#2563eb", "#dc2626"], stateKey: "cp" }),
+      ui.input("ta", { label: "多行输入", value: "line1", multiline: true, rows: 3 }),
+      ui.code("const x = 1;", { language: "js", title: "示例" }),
+      ui.icon("shield", { size: "sm", tone: "accent" }),
+      ui.image("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", { alt: "1px", width: 24, height: 24 }),
+      ui.skeleton({ lines: 2, height: 14 }),
+      ui.reorderable("ord", [{ id: "r1", label: "规则 A" }, { id: "r2", label: "规则 B" }], { event: "reordered" }),
+      ui.pagination("pg", 1, 5, { siblings: 1, stateKey: "pg" }),
+      ui.drawer("drw", { title: "详情抽屉", subtitle: "Shiro", open: true, side: "right", size: 420, closeEvent: "close_drw", body: [ui.text("抽屉内容")], footer: [ui.button("ok", "关闭")] }),
+    ],
+  });
+}
+export function onEvent() { return {}; }
+"##;
+        let rep = check_plugin_source(
+            PathBuf::from("v28-all.plugin/index.js"),
+            src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(
+            rep.ok,
+            "all 21 v2.8 cpui widgets and field aliases must pass check_plugin: {rep:?}"
         );
     }
 }

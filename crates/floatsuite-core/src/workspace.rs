@@ -1243,10 +1243,15 @@ impl GlobalConfigDir {
         let agents_dir = root.join(AGENTS_DIR);
         let skills_dir = agents_dir.join(SKILLS_DIR);
         fs::create_dir_all(&skills_dir)?;
-        // Seed built-in Winc plugin UI design skill on first launch without overwriting user edits.
+        // Seed built-in Winc plugin UI design skill on first launch; also smoothly upgrade
+        // unmodified v1 copies from earlier beta builds without overwriting user customizations.
         let builtin_ui_skill_dir = skills_dir.join(BUILTIN_PLUGIN_UI_SKILL_DIR);
         let builtin_ui_skill_path = builtin_ui_skill_dir.join("SKILL.md");
-        if !builtin_ui_skill_path.exists() {
+        let should_seed_ui_skill = match fs::read_to_string(&builtin_ui_skill_path) {
+            Err(_) => true,
+            Ok(existing) => existing.contains("## 2. 强制执行的布局与审美原则"),
+        };
+        if should_seed_ui_skill {
             let _ = fs::create_dir_all(&builtin_ui_skill_dir);
             let _ = atomic_write(&builtin_ui_skill_path, BUILTIN_SKILL_PLUGIN_UI_MD.as_bytes());
         }

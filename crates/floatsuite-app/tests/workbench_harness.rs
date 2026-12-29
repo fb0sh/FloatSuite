@@ -12097,6 +12097,129 @@ export function onEvent() { return {}; }
     );
 }
 
+#[test]
+fn plugin_page_renders_all_cpui_v28_widgets_and_interactive_drawer_breadcrumb_pagination() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle = dir.path().join(".floatsuite/plugins/v28-showcase.plugin");
+    fs::create_dir_all(&bundle).expect("mkdir plugin");
+    fs::write(
+        bundle.join("index.js"),
+        r##"
+export const manifest = {
+  id: "v28-showcase",
+  name: "V28 组件全景",
+  version: "1.0.0",
+  scopes: [],
+  actions: []
+};
+
+let drawerOpen = false;
+let lastCrumb = "none";
+
+export function render(ctx) {
+  const ui = floatsuite.ui;
+  return ui.page({
+    layout: "full",
+    body: [
+      ui.row([
+        ui.breadcrumb([
+          { label: "根目录", event: "crumb", payload: { name: "root" } },
+          { label: "当前节点" }
+        ]),
+        ui.spacer(),
+        ui.text("Crumb: " + lastCrumb),
+        ui.button("open_drawer", "打开抽屉", { variant: "primary" }),
+        ui.dropdown("more_menu", "更多动作", [{ id: "m1", label: "子菜单项" }]),
+        ui.popover("pop_filter", "筛选弹窗", [ui.text("气泡内容")]),
+        ui.kbd(["⌘", "K"]),
+      ], { wrap: true }),
+      ui.steps(1, ["发现", "验证", "报告"]),
+      ui.accordion("acc1", [
+        { id: "s1", title: "高级选项", children: [ui.text("手风琴正文")] }
+      ], { active: "s1" }),
+      ui.row([
+        ui.numberInput("conc", { label: "并发", value: 8, min: 1, max: 32, width: 110 }),
+        ui.combobox("fw", ["Shiro", "Fastjson"], { value: "Shiro", width: 160 }),
+        ui.toggleGroup("mth", [{ value: "GET", label: "GET" }, { value: "POST", label: "POST" }], { multiple: true, values: ["GET"], outline: true }),
+        ui.datePicker("dt", { value: "2026-12-29", width: 140 }),
+        ui.timeInput("tm", { value: "10:15", width: 110 }),
+        ui.colorPicker("clr", { value: "#2563eb" }),
+      ], { wrap: true }),
+      ui.rangeSlider("rng", { label: "范围", low: 20, high: 80, min: 0, max: 100 }),
+      ui.row([
+        ui.image("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", { alt: "样本图", width: 20, height: 20 }),
+        ui.avatar("FS", { tone: "accent" }),
+        ui.spinner("就绪"),
+        ui.skeleton({ width: 60, height: 14 }),
+      ], { wrap: true }),
+      ui.reorderable("ord1", [{ id: "a", label: "规则一" }, { id: "b", label: "规则二" }]),
+      ui.pagination("pg1", 1, 4),
+      ui.drawer("detail_drawer", {
+        title: "目标详情抽屉",
+        subtitle: "侧滑展示不挤压主表",
+        open: drawerOpen,
+        side: "right",
+        size: 420,
+        closeEvent: "close_drawer",
+        body: [ui.text("抽屉内部证据详情")],
+        footer: [ui.button("close_drawer", "关闭抽屉", { variant: "outline" })]
+      })
+    ]
+  });
+}
+
+export function onEvent(eventId, payload) {
+  if (eventId === "open_drawer") {
+    drawerOpen = true;
+  } else if (eventId === "close_drawer") {
+    drawerOpen = false;
+  } else if (eventId === "crumb") {
+    lastCrumb = (payload && payload.name) || "clicked";
+  }
+  return {};
+}
+"##,
+    )
+    .expect("write plugin");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 860),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "v28-showcase")
+    });
+    h.app.open_plugin_bundle_tab(bundle);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Button, "打开抽屉").is_some()
+            && h.find(Role::Label, "规则一").is_some()
+            && h.find(Role::Label, "手风琴正文").is_some()
+    });
+
+    // 1) Pagination page 1 maps cleanly to `Page 1, current` (1-based SDK -> 0-based cpui).
+    assert!(
+        h.find(Role::Button, "Page 1, current").is_some(),
+        "1-based page=1 must highlight Page 1 as current"
+    );
+
+    // 2) Click Breadcrumb parent item (Role::Link) -> dispatches `crumb` event cleanly!
+    h.click(Role::Link, "根目录");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "Crumb: root").is_some()
+    });
+
+    // 3) Click "打开抽屉" -> native `ui.sheet` drawer slides open showing body content!
+    h.click(Role::Button, "打开抽屉");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "抽屉内部证据详情").is_some()
+    });
+}
+
+
 
 
 

@@ -12604,7 +12604,7 @@ impl FloatSuiteApp {
             title,
             message,
             tone,
-            Some("AI".to_owned()),
+            None,
             None,
             Vec::new(),
             Some(NoticeActionTarget::OpenAiChat {
@@ -18770,7 +18770,9 @@ impl FloatSuiteApp {
                     message,
                     tone,
                 } => {
-                    if let Some(route) = self.ai_notice_route_for_request(request_id) {
+                    if let Some(route) = self.ai_notice_route_for_request(request_id)
+                        && !route.is_visible
+                    {
                         let parsed_tone = match tone.trim().to_ascii_lowercase().as_str() {
                             "success" | "ok" => NoticeTone::Success,
                             "warning" | "warn" => NoticeTone::Warning,
@@ -18790,7 +18792,7 @@ impl FloatSuiteApp {
                             body,
                             parsed_tone,
                             6_000,
-                            !route.is_visible,
+                            true,
                         );
                     }
                 }
@@ -19100,7 +19102,6 @@ impl FloatSuiteApp {
                         match result {
                             Ok(()) => {
                                 let mut finished_cleanly = false;
-                                let mut has_tool_calls = false;
                                 let mut reply_excerpt = String::new();
                                 if let Some(msg) = self.ai.messages.last()
                                     && msg.role == AiRole::Assistant
@@ -19117,7 +19118,6 @@ impl FloatSuiteApp {
                                     } else {
                                         self.ai.plugin_draft =
                                             extract_ai_plugin_draft(&msg.content);
-                                        has_tool_calls = !msg.tool_calls.is_empty();
                                         reply_excerpt = Self::summarize_ai_notice_body(&msg.content);
                                         finished_cleanly = !cancelled;
                                     }
@@ -19132,9 +19132,7 @@ impl FloatSuiteApp {
                                 self.persist_current_ai_session();
                                 if !cancelled
                                     && let Some(ref route) = finish_route
-                                    && (!route.is_visible
-                                        || has_tool_calls
-                                        || self.ai.hit_tool_round_limit)
+                                    && !route.is_visible
                                 {
                                     let chat_title = &route.title;
                                     let (title, body, tone) = if self.ai.hit_tool_round_limit {
@@ -19161,7 +19159,7 @@ impl FloatSuiteApp {
                                             NoticeTone::Success,
                                         )
                                     };
-                                    finish_notice = Some((title, body, tone, !route.is_visible));
+                                    finish_notice = Some((title, body, tone, true));
                                 }
                                 if finished_cleanly
                                     && !self.ai.hit_tool_round_limit
@@ -19190,12 +19188,13 @@ impl FloatSuiteApp {
                                 self.ai.truncated_by_length = false;
                                 if !cancelled
                                     && let Some(ref route) = finish_route
+                                    && !route.is_visible
                                 {
                                     finish_notice = Some((
                                         format!("AI 回复异常 · {}", route.title),
                                         Self::summarize_ai_notice_body(&err),
                                         NoticeTone::Danger,
-                                        !route.is_visible,
+                                        true,
                                     ));
                                 }
                                 self.ai.last_error = Some(err);
@@ -22719,6 +22718,34 @@ mod tests {
                 .messages
                 .iter()
                 .any(|m| m.content.contains("rememberMe"))
+        );
+
+        // 3) When user IS already viewing Chat A, neither `notify_user` nor `AiChatFinished`
+        //    pushes a redundant notification!
+        let notices_before = app.notices.items.len();
+        let req2 = app.next_ai_request_id();
+        app.ai.sending = true;
+        app.backend
+            .inject_event_for_test(BackendEvent::AiNoticeRequested {
+                request_id: req2,
+                title: Some("不应弹窗".to_owned()),
+                message: "当前就在本页".to_owned(),
+                tone: "info".to_owned(),
+            });
+        app.backend
+            .inject_event_for_test(BackendEvent::AiChatFinished {
+                request_id: req2,
+                cancelled: false,
+                hit_tool_round_limit: false,
+                truncated_by_length: false,
+                rounds_used: 3,
+                result: Ok(()),
+            });
+        app.poll_backend();
+        assert_eq!(
+            app.notices.items.len(),
+            notices_before,
+            "viewing the active AI chat tab must suppress redundant completion/progress notifications"
         );
     }
 }

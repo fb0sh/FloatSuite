@@ -1350,6 +1350,149 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
     });
   };
 
+  ui.drawer = function drawer(id, opts) {
+    const o = opts || {};
+    return Object.assign({ type: "drawer", id: String(id), title: String(o.title || "") }, o, {
+      body: compactNodes(o.body || []),
+      footer: compactNodes(o.footer || []),
+    });
+  };
+
+  ui.sheet = ui.drawer;
+
+  ui.dropdown = function dropdown(id, label, items, opts) {
+    return Object.assign(
+      { type: "dropdown", id: String(id), label: String(label || ""), items: items || [] },
+      opts || {}
+    );
+  };
+
+  ui.popover = function popover(id, label, children, opts) {
+    return Object.assign(
+      { type: "popover", id: String(id), label: String(label || "") },
+      opts || {},
+      { children: compactNodes(children) }
+    );
+  };
+
+  ui.hoverCard = function hoverCard(trigger, children, opts) {
+    return Object.assign({ type: "hoverCard" }, opts || {}, {
+      trigger: compactNodes(trigger),
+      children: compactNodes(children),
+    });
+  };
+
+  ui.accordion = function accordion(id, items, opts) {
+    const normalized = (items || []).map((it, idx) =>
+      Object.assign({ id: String(it?.id ?? idx), title: String(it?.title ?? "") }, it || {}, {
+        children: compactNodes(it?.children || []),
+      })
+    );
+    return Object.assign({ type: "accordion", id: String(id), items: normalized }, opts || {});
+  };
+
+  ui.breadcrumb = function breadcrumb(items, opts) {
+    const normalized = (items || []).map((it) =>
+      typeof it === "string" ? { label: it } : it
+    );
+    return Object.assign({ type: "breadcrumb", items: normalized }, opts || {});
+  };
+
+  ui.pagination = function pagination(id, page, pages, opts) {
+    return Object.assign(
+      { type: "pagination", id: String(id), page: Number(page) || 1, pages: Math.max(1, Number(pages) || 1) },
+      opts || {}
+    );
+  };
+
+  ui.steps = function steps(current, items, opts) {
+    const normalized = (items || []).map((it) =>
+      typeof it === "string" ? { title: it } : it
+    );
+    return Object.assign(
+      { type: "steps", current: Number(current) || 0, items: normalized },
+      opts || {}
+    );
+  };
+
+  ui.numberInput = function numberInput(id, opts) {
+    const o = Object.assign({ min: 0, max: 100000, value: 0 }, opts || {});
+    return Object.assign({ type: "numberInput", id: String(id) }, o);
+  };
+
+  ui.combobox = function combobox(id, options, opts) {
+    const normalized = (options || []).map((opt) =>
+      typeof opt === "string" ? { value: opt, label: opt } : opt
+    );
+    return Object.assign(
+      { type: "combobox", id: String(id), options: normalized },
+      opts || {}
+    );
+  };
+
+  ui.toggleGroup = function toggleGroup(id, options, opts) {
+    const normalized = (options || []).map((opt) =>
+      typeof opt === "string" ? { value: opt, label: opt } : opt
+    );
+    return Object.assign(
+      { type: "toggleGroup", id: String(id), options: normalized },
+      opts || {}
+    );
+  };
+
+  ui.rangeSlider = function rangeSlider(id, opts) {
+    const o = Object.assign({ min: 0, max: 100, low: 0, high: 100 }, opts || {});
+    return Object.assign({ type: "rangeSlider", id: String(id) }, o);
+  };
+
+  ui.datePicker = function datePicker(id, opts) {
+    return Object.assign({ type: "datePicker", id: String(id) }, opts || {});
+  };
+
+  ui.timeInput = function timeInput(id, opts) {
+    return Object.assign({ type: "timeInput", id: String(id) }, opts || {});
+  };
+
+  ui.colorPicker = function colorPicker(id, opts) {
+    const o = Object.assign({ value: String.fromCharCode(35) + "3b82f6" }, opts || {});
+    return Object.assign({ type: "colorPicker", id: String(id) }, o);
+  };
+
+  ui.image = function image(src, opts) {
+    return Object.assign({ type: "image", src: String(src || "") }, opts || {});
+  };
+
+  ui.spinner = function spinner(optsOrLabel) {
+    if (typeof optsOrLabel === "string") {
+      return { type: "spinner", label: optsOrLabel };
+    }
+    return Object.assign({ type: "spinner" }, optsOrLabel || {});
+  };
+
+  ui.skeleton = function skeleton(opts) {
+    return Object.assign({ type: "skeleton" }, opts || {});
+  };
+
+  ui.kbd = function kbd(keys) {
+    const arr = Array.isArray(keys) ? keys.map(String) : [String(keys ?? "")];
+    return { type: "kbd", keys: arr };
+  };
+
+  ui.avatar = function avatar(name, opts) {
+    return Object.assign({ type: "avatar", name: String(name || "") }, opts || {});
+  };
+
+  ui.reorderable = function reorderable(id, items, opts) {
+    const normalized = (items || []).map((it, idx) =>
+      typeof it === "string"
+        ? { id: it, label: it, children: [] }
+        : Object.assign({ id: String(it?.id ?? idx) }, it || {}, {
+            children: compactNodes(it?.children || []),
+          })
+    );
+    return Object.assign({ type: "reorderable", id: String(id), items: normalized }, opts || {});
+  };
+
   ui.markdown = function markdown(content) {
     return { type: "markdown", content: String(content ?? "") };
   };

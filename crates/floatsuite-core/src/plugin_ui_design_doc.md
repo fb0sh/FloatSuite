@@ -1,176 +1,212 @@
 <!-- FloatSuite 内置维护文档：每次启动时自动与当前版本同步至 ~/.floatsuite/docs/PLUGIN_UI_DESIGN.md -->
 
-# FloatSuite 插件 UI 设计规范与 Winc 美学手册
+# FloatSuite 插件 UI 设计规范与全量组件手册（SDK v2.8 · cpui 0.4.3）
 
-> 写任何带 `render(ctx)` 界面的 `.plugin/` 插件前，请先遵循本手册。目标：**像 FloatSuite 原生模块（History / Repeater / Settings）一样克制、清晰、高信息密度，绝不堆砌廉价后台模板**。
-
----
-
-## 1. Winc 视觉硬规则（必须遵守）
-
-1. **不要重复插件标题**：宿主顶部栏已经展示了 `🔌 插件名 + 启停开关 + 刷新 + 清空 + 源码`。`ui.page({ layout: "full", ... })` **不要再重复写与插件名相同的 `title`**；如需说明副标题，只传简短 `subtitle` 或直接在工具栏内展示状态徽标。
-2. **工作台类插件一律用 `layout: "full"`**：扫描器、指纹识别、结果表格+详情、模块化配置页均应使用 `ui.page({ layout: "full", body: [...] })`。仅纯说明/极简单列表单才用默认 `centered`。
-3. **严禁卡片套卡片（Card-in-Card）**：FloatSuite 采用白底 + 细分隔线 + 留白分层。同一信息块外层最多用一层 `ui.card`（或直接无边框放在白底上）；内部分组一律用 `ui.heading(text, 3)` + `ui.divider()` + 适当 `gap`。
-4. **左右两栏一律用 `ui.split` 或固定宽 `ui.box` + `align: "start"`**：
-   - ❌ **错误**：`ui.row([ui.col(nav), ui.col(form)])` —— 两个 `ui.col` 会 50/50 均分宽度导致左侧导航巨大无比，且默认 `align` 垂直居中会让短导航悬空在屏幕正中间！
-   - ✅ **正确**：`ui.split(navNodes, detailNodes, { id: "main-split", size: 200, min: 160, max: 320 })`（自带可拖动分隔条 + 独立滚动条），或 `ui.row([ui.box(nav, { width: 190 }), ui.col(detail)], { align: "start", gap: 16 })`。
-5. **顶部工具栏紧凑且防挤压**：
-   - 控件 ≥ 5 个的筛选栏/操作栏必须使用 `ui.row([...], { wrap: true })` 或 `ui.flow([...])`；
-   - 徽标列表（如命中指纹、CVE 标签、协议标签）一律放进 `ui.flow([...])` 自动换行；
-   - 表格固定 `width` 列总和不超过 `900px`，并**至少保留 1 列不设 `width`**（如 URL / 标题 / 摘要）以自适应剩余空间。
-6. **克制使用大块 `ui.stat`**：不要在页面顶部堆一排 6 个巨型 KPI 卡片挤占核心工作区。优先在顶部工具栏放 `ui.badge("漏洞 3", "danger")`、`ui.badge("已扫 42", "neutral")` 轻量计数徽标；确实需要指标卡时控制在 `2–4` 个以内。
-7. **表单与可读性**：输入项之间保留 `gap: 10–12`，长说明用 `ui.text(..., { muted: true, size: "sm" })`；危险操作（清空/删除）用 `variant: "danger"` 并加 `confirm: "确定...？"`；空列表必须给出有引导意义的 `emptyText` 或 `ui.empty(...)`。
+> 目标：让插件界面像 FloatSuite 原生模块（History / Request / Site / Settings）一样**简洁、克制、顺手**。  
+> **最高原则**：用户的明确偏好（如“希望简单”）与现有顺手结构永远优先于通用模板；修改已有插件时做最小增量优化，不要为了套模板强行改坏原本好用的布局。
 
 ---
 
-## 2. `floatsuite.ui.*` 精确参数签名速查表
+## 1. 先看数据形态再选布局（决策表）
 
-> 所有容器子节点数组均自动忽略 `null` / `undefined` / `false`，并展平嵌套数组。
+| 数据与场景形态 | 推荐布局 | 反例（避免） |
+| --- | --- | --- |
+| **宽表格（≥4 列或带操作列）+ 轻量/偶发详情**（如指纹识别、资产清单、规则库） | **全宽单栏表格 + `ui.drawer` 侧滑抽屉**（或 `ui.dialog` 弹窗 / 下方折叠详情） | ❌ 硬拆左右 `split` 导致表格挤窄、右半屏大片留白 |
+| **紧凑列表（2–3 列）+ 重详情检视**（如完整 HTTP 请求/响应 + 多段漏洞证据） | `layout: "full"` + **左右 `ui.split`**（左表右详情，或上下 `direction: "vertical"`） | ❌ 在 `centered` 滚动页里嵌 `split` |
+| **多模块设置页**（左侧 3+ 个分类、右侧长表单） | `layout: "full"` + **`ui.split(nav, form, { size: 190 })`** | ❌ 用 `ui.row([ui.col, ui.col])` 导致 50/50 均分且导航悬空 |
+| **极简小工具 / 纯表单 / 状态面板** | **`layout: "centered"`**（居中 980px 滚动） | ❌ 过度拆 Tab 与分栏 |
 
-| 构建器 | 精确签名 | 常用 `opts` |
+---
+
+## 2. Winc 视觉与排版硬规则
+
+1. **不要重复插件名**：宿主顶部栏已显示插件名与启停/刷新/清空/源码按钮，`ui.page({ layout: "full", ... })` 省略与插件名相同的 `title`，按需仅留简短 `subtitle`。
+2. **严禁卡片套卡片（Card-in-Card）**：外层最多一层 `ui.card`（或直接无边框放白底上）；内部分组用 `ui.heading(text, 3)` + `ui.divider()` + `gap`。
+3. **工具栏紧凑且防挤压**：
+   - 控件 ≥ 5 个的顶部栏加 `{ wrap: true }`，次要操作收纳进 **`ui.dropdown`** 或 **`ui.popover`**；
+   - 多标签/多徽标一律放进 `ui.flow([...])`；
+   - 表格固定 `width` 列总和不超过 `900px`，且至少留 1 列不设 `width` 自适应。
+4. **只有决定做左右多栏时才用 `ui.split`**：若确实用 `ui.row` 并排两栏，**必须**传 `{ align: "start" }` 并给窄栏指定 `ui.box(..., { width: 190 })`。
+5. **克制使用 `ui.stat`**：顶部优先用轻量 `ui.badge` 计数，需要指标卡时控制在 `2–4` 个以内。
+
+---
+
+## 3. `floatsuite.ui.*` 全量组件速查表（基于 `cpui 0.4.3`，所有字段已与宿主严格对齐）
+
+> 所有容器的 `children`/`body`/`footer` 均自动忽略 `null`/`undefined`/`false` 并展平嵌套数组。  
+> 所有输入/选择类控件均支持 `stateKey`（自动持久化到 `.floatsuite/data/<plugin-id>/.ui-state.json`）及事件别名 `event`/`onChange`/`changeEvent`。
+
+### 3.1 布局与容器
+| 组件 | 精确签名 | 常用选项 |
 | --- | --- | --- |
 | `ui.page` | `ui.page({ title?, subtitle?, layout?, padding?, body })` | `layout: "full" \| "centered"`，`padding: 12` |
 | `ui.row` | `ui.row(children, opts?)` | `{ gap, align: "start"\|"center"\|"end"\|"stretch", justify: "start"\|"between"\|"end", wrap: true, fill }` |
 | `ui.col` | `ui.col(children, opts?)` | `{ gap, align, padding, fill }` |
-| `ui.flow` | `ui.flow(children, opts?)` | `{ gap }`（自动换行流式布局，徽标/筛选按钮首选） |
-| `ui.spacer` | `ui.spacer()` | 在 `ui.row` 内推开左右两侧控件 |
-| `ui.split` | `ui.split(first, second, opts?)` | `{ id, direction: "horizontal"\|"vertical", size: 220, min: 160, max: 480 }`（`full` 模式下各栏自动独立滚动） |
-| `ui.box` | `ui.box(children, opts?)` | `{ direction: "column"\|"row", width, minWidth, maxWidth, height, padding, gap, align, bordered, surface, radius, selected, hoverable, event, payload, tooltip }` |
-| `ui.card` | `ui.card(children, opts?)` | `{ title, subtitle, tone, selected, hoverable, event, payload, tooltip }`（不要嵌套 card） |
-| `ui.tabs` | `ui.tabs(id, items, opts?)` | `items: [{ id, label, badge?, children }]`，`opts: { active?, event?, stateKey? }` |
-| `ui.grid` | `ui.grid(cols, children, opts?)` | `cols: 1..6`，`opts: { gap }` |
+| `ui.flow` | `ui.flow(children, opts?)` | `{ gap }`（自动换行流式布局，徽标组/多标签首选） |
+| `ui.grid` | `ui.grid(cols, children, opts?)` | `cols: 1..6`，`{ gap }` |
+| `ui.split` | `ui.split(first, second, opts?)` | `{ id, direction: "horizontal"\|"vertical", size, min, max }`（`full` 模式下各栏自动独立滚动） |
+| `ui.box` | `ui.box(children, opts?)` | `{ direction, width, minWidth, maxWidth, height, padding, gap, align, bordered, surface, radius, selected, hoverable, event, payload, tooltip }` |
+| `ui.card` | `ui.card(children, opts?)` | `{ title, subtitle, tone, selected, hoverable, event, payload, tooltip }`（不要嵌套） |
 | `ui.scroll` | `ui.scroll(children, opts?)` | `{ height? }` |
-| `ui.collapse` | `ui.collapse(id, title, children, opts?)` | `{ subtitle?, defaultOpen? }` |
-| `ui.divider` | `ui.divider()` | 1px 细分隔线 |
-| `ui.table` | `ui.table(columns, rows, opts?)` | `columns: [{ key, title, width?, mono?, align?, sortable? }]`，`rows: [{ id, cells, tone?, actions?, context?, contextMenu? }]`（`cells[col]` 支持字符串或任意 `Node`/`Node[]`！），`opts: { id, selectedId, selectEvent, doubleClickEvent, compact, maxHeight, emptyText }` |
-| `ui.httpView` | `ui.httpView(reqOrRes, opts?)` | `{ title?, mode?: "raw"\|"pretty", maxHeight?, context? }`（自动带右键发送到 Repeater/AI/插件） |
+| `ui.collapse` | `ui.collapse(id, title, children, opts?)` | `{ subtitle?, defaultOpen? }`（原生平滑折叠） |
+| `ui.accordion` | `ui.accordion(id, items, opts?)` | `items: [{ id, title, badge?, children }]`，`{ multiple?, active?, event?, stateKey? }` |
+| `ui.spacer` / `ui.divider` | `ui.spacer()` / `ui.divider()` | 推开左右空间 / 1px 细分隔线 |
+
+### 3.2 导航、浮层与菜单
+| 组件 | 精确签名 | 常用选项 |
+| --- | --- | --- |
+| `ui.tabs` | `ui.tabs(id, items, opts?)` | `items: [{ id, label, badge?, children }]`，`{ active?, event?, stateKey? }` |
+| `ui.drawer` / `ui.sheet` | `ui.drawer(id, opts)` | `{ title, subtitle?, open, side?: "right"\|"left"\|"top"\|"bottom", size?: 460, closeEvent?, body, footer }`（宽表侧滑详情首选！） |
+| `ui.dialog` | `ui.dialog(id, opts)` | `{ title, subtitle?, open, width?, closeEvent?, body, footer }` |
+| `ui.dropdown` | `ui.dropdown(id, label, items, opts?)` | `items: [{ id, label, icon?, danger?, separator?, children?, payload? }]`，`{ variant?, icon?, iconOnly?, tooltip? }` |
+| `ui.popover` | `ui.popover(id, label, children, opts?)` | `{ variant?, icon?, iconOnly?, width?, side?, tooltip? }`（筛选面板/快捷配置气泡） |
+| `ui.hoverCard` | `ui.hoverCard(trigger, children, opts?)` | `{ width?, side? }`（悬停预览卡片） |
+| `ui.breadcrumb` | `ui.breadcrumb(items, opts?)` | `items: [{ label, icon?, event?, payload? }]`（或字符串数组），`{ id?, event? }` |
+| `ui.pagination` | `ui.pagination(id, page, pages, opts?)` | `page`/`pages` 从 1 开始，`{ siblings?, simple?, event?, stateKey? }` |
+| `ui.steps` | `ui.steps(current, items, opts?)` | `current` 从 0 开始，`items: [{ title, description?, icon?, failed? }]`，`{ vertical? }` |
+
+### 3.3 表单与输入控件
+| 组件 | 精确签名 | 常用选项 |
+| --- | --- | --- |
 | `ui.button` | `ui.button(id, label, opts?)` | `{ variant: "primary"\|"outline"\|"ghost"\|"danger", icon, iconOnly, tooltip, disabled, loading, confirm, event, payload }` |
-| `ui.input` | `ui.input(id, opts?)` | `{ label, value, placeholder, multiline, rows, submitEvent, changeEvent, stateKey }` |
-| `ui.switch` | `ui.switch(id, label, opts?)` | `{ checked, hint, event, stateKey }` |
-| `ui.select` | `ui.select(id, options, opts?)` | `options: [{ value, label }]`，`opts: { label, value, event, stateKey }` |
-| `ui.segmented` | `ui.segmented(id, options, opts?)` | `options: [{ value, label }]`，`opts: { value, event, stateKey }` |
-| `ui.badge` | `ui.badge(text, toneOrOpts?)` | `tone: "default"\|"accent"\|"success"\|"warning"\|"danger"` |
-| `ui.heading` | `ui.heading(text, levelOrOpts?)` | `level: 1\|2\|3` 或 `{ level, icon, tone }` |
-| `ui.text` | `ui.text(text, opts?)` | `{ muted, mono, bold, tone, size: "xs"\|"sm"\|"md"\|"lg", truncate, copyable, tooltip }` |
-| `ui.kv` | `ui.kv(items)` | `items: [{ key, value }]`（`value` 支持 `Node`/`Node[]`） |
-| `ui.code` | `ui.code(code, opts?)` | `{ language, title, maxHeight }` |
-| `ui.diff` | `ui.diff(left, right, opts?)` | `{ title, leftTitle, rightTitle, maxHeight }` |
-| `ui.tree` | `ui.tree(id, items, opts?)` | `{ selectedId, selectEvent, maxHeight }` |
-| `ui.barChart` | `ui.barChart(items, opts?)` | `{ title, max, showValues }` |
-| `ui.dialog` | `ui.dialog(id, opts)` | `{ title, subtitle, open, width, closeEvent, body, footer }` |
-| `ui.taskList` | `ui.taskList(opts?)` | `{ title?, showFinished? }` |
-| `ui.empty` | `ui.empty(title, subtitle?)` | 留白空状态 |
+| `ui.input` | `ui.input(id, opts?)` | `{ label, value, placeholder, multiline?: number \| boolean, rows?, mono?, submitEvent, changeEvent, stateKey }` |
+| `ui.numberInput` | `ui.numberInput(id, opts?)` | `{ label, value, min, max, step?, decimals?, noSteppers?, width?, event?, stateKey? }` |
+| `ui.switch` | `ui.switch(id, label, opts?)` | `{ checked, event?, stateKey? }`（辅助说明请放下方 `ui.text(..., { muted: true })`） |
+| `ui.checkbox` | `ui.checkbox(id, label, opts?)` | `{ checked, disabled?, event?, stateKey? }` |
+| `ui.select` | `ui.select(id, options, opts?)` | `options: [{ value, label }]` 或 `string[]`，`{ label, value, event?, stateKey? }` |
+| `ui.combobox` | `ui.combobox(id, options, opts?)` | 可搜索单选/多选下拉：`{ label, value?, values?, multiple?, placeholder?, width?, event?, stateKey? }` |
+| `ui.segmented` | `ui.segmented(id, options, opts?)` | `{ value, event?, stateKey? }` |
+| `ui.toggleGroup` | `ui.toggleGroup(id, options, opts?)` | `options: [{ value, label, icon?, iconOnly? }]`，`{ label?, value?, values?, multiple?, outline?, event?, stateKey? }` |
+| `ui.radioGroup` | `ui.radioGroup(id, options, opts?)` | `{ label, value, direction?: "column"\|"row", event?, stateKey? }` |
+| `ui.slider` | `ui.slider(id, opts?)` | `{ label, value, min, max, step?, suffix?, event?, stateKey? }` |
+| `ui.rangeSlider` | `ui.rangeSlider(id, opts?)` | 双滑块区间：`{ label, low, high, min, max, step?, suffix?, event?, stateKey? }` |
+| `ui.datePicker` | `ui.datePicker(id, opts?)` | `"YYYY-MM-DD"`：`{ label, value?, min?, max?, placeholder?, width?, event?, stateKey? }` |
+| `ui.timeInput` | `ui.timeInput(id, opts?)` | `"HH:MM"`：`{ label, value?, min?, max?, step?, width?, event?, stateKey? }` |
+| `ui.colorPicker` | `ui.colorPicker(id, opts?)` | `"#RRGGBB"`：`{ label, value, alpha?, presets?: string[], event?, stateKey? }` |
+
+### 3.4 数据展示、反馈与安全专属视图
+| 组件 | 精确签名 | 常用选项 |
+| --- | --- | --- |
+| `ui.table` | `ui.table(columns, rows, opts?)` | `columns: [{ key, title, width?, mono?, align?, sortable? }]`，`rows: [{ id, cells, tone?, actions?, context?, contextMenu? }]`（`cells[col]` 支持字符串或 `Node`/`Node[]`），`{ id, selectedId, selectEvent, doubleClickEvent, compact, maxHeight, emptyText }` |
+| `ui.reorderable` | `ui.reorderable(id, items, opts?)` | 拖拽排序列表：`items: [{ id, label?, children? }]`，`{ direction?, gap?, event?, stateKey? }`（回调附 `{ value, order, from, to }`） |
+| `ui.httpView` | `ui.httpView(reqOrRes, opts?)` | `{ title?, mode?: "raw"\|"pretty", maxHeight?, context? }`（自带右键发送到 Request/AI/下游/插件） |
+| `ui.diff` | `ui.diff(left, right, opts?)` | `{ title?, leftTitle?, rightTitle?, maxHeight? }` |
+| `ui.tree` | `ui.tree(id, items, opts?)` | `{ selectedId?, selectEvent?, maxHeight? }` |
+| `ui.barChart` | `ui.barChart(items, opts?)` | `items: [{ label, value, display?, tone?, event?, payload? }]`，`{ title?, max?, showValues? }` |
+| `ui.taskList` | `ui.taskList(opts?)` | `{ title?, emptyText?, showFinished?, maxItems? }` |
+| `ui.heading` / `ui.text` | `ui.heading(text, levelOrOpts?)` / `ui.text(text, opts?)` | `text` 支持 `{ muted, mono, bold, tone, size: number \| "xs"\|"sm"\|"md"\|"lg"\|"xl", truncate, copyable, tooltip }` |
+| `ui.icon` / `ui.link` | `ui.icon(name, opts?)` / `ui.link(label, opts?)` | `icon`: `{ size, tone, tooltip }`；`link`: `{ href?, event?, payload?, icon?, muted? }` |
+| `ui.badge` / `ui.tags` | `ui.badge(text, toneOrOpts?)` / `ui.tags(items)` | `tone: "default"\|"neutral"\|"accent"\|"info"\|"success"\|"warning"\|"danger"` |
+| `ui.kv` / `ui.code` / `ui.markdown` | `ui.kv(items)` / `ui.code(code, opts?)` / `ui.markdown(md)` | `kv` 支持 `Node`/`Node[]` 值；`code`: `{ lang?, title?, copyable? }` |
+| `ui.image` / `ui.avatar` | `ui.image(src, opts?)` / `ui.avatar(name, opts?)` | `image` 支持 `data:image/{png,jpeg,webp};base64,...` + `{ alt?, width?, height? }`；`avatar`: `{ src?, size?, tone? }` |
+| `ui.progress` / `ui.spinner` / `ui.skeleton` | `ui.progress(0..100, opts?)` / `ui.spinner(label?)` / `ui.skeleton(opts?)` | `skeleton`: `{ width?, height?, radius?, lines? }` |
+| `ui.alert` / `ui.stat` / `ui.kbd` / `ui.empty` | `ui.alert(text, opts?)` / `ui.stat(label, val, opts?)` / `ui.kbd(keys)` / `ui.empty(title, sub?)` | `kbd`: `"⌘K"` 或 `["⌘", "K"]` |
 
 ---
 
-## 3. 高颜值实战骨架模板（推荐直接套用）
+## 4. 3 套高颜值实战模板（按场景选用）
 
-### 模板 A：扫描器 / 资产分析主从页（`layout: "full"` + 顶部紧凑筛选条 + 左右 `split`）
+### 模板 A（推荐默认）：全宽表格 + `ui.drawer` 侧滑详情（适合指纹/资产/扫描清单）
 
 ```js
 export function render(ctx) {
   const ui = floatsuite.ui;
-  const rows = loadFindings();
-  const selId = ctx.values.selected_id || rows[0]?.id || "";
-  const sel = rows.find((r) => r.id === selId) || null;
+  const rows = loadApps();
+  const detailId = ctx.values.detail_id || "";
+  const detail = rows.find((r) => r.id === detailId) || null;
 
   return ui.page({
     layout: "full",
     body: [
-      // 1) 单行紧凑工具栏（wrap: true 防窄屏挤压，左侧过滤、右侧主按钮）
       ui.row([
-        ui.input("q", { value: ctx.values.q || "", placeholder: "搜索 Host / 漏洞名…", stateKey: "q" }),
-        ui.segmented("sev", [
-          { value: "all", label: `全部 (${rows.length})` },
-          { value: "high", label: "高危" },
-          { value: "mid", label: "中危" },
-        ], { value: ctx.values.sev || "all", stateKey: "sev" }),
+        ui.input("q", { value: ctx.values.q || "", placeholder: "搜索站点 / 框架…", stateKey: "q" }),
+        ui.toggleGroup("tags", [
+          { value: "vuln", label: "有漏洞" },
+          { value: "confirmed", label: "已确认" },
+        ], { multiple: true, values: ctx.values.tags || [], outline: true, stateKey: "tags" }),
         ui.spacer(),
-        ui.button("clear", "清空", { variant: "ghost", icon: "trash", confirm: "确定清空全部发现？" }),
+        ui.button("scan", "识别", { variant: "primary", icon: "play" }),
+        ui.dropdown("more", "更多", [
+          { id: "export", label: "导出 JSON", icon: "save" },
+          { id: "clear", label: "清空记录", icon: "trash", danger: true },
+        ], { variant: "outline", icon: "more" }),
       ], { wrap: true, gap: 8 }),
 
-      // 2) 左右可拖动主从分栏（左表右详情，自带独立滚动，绝不截断底部）
-      ui.split(
+      ui.table(
         [
-          ui.table(
-            [
-              { key: "target", title: "目标", width: 210, mono: true, sortable: true },
-              { key: "verdict", title: "命中结论" }, // 不设 width 自适应剩余宽度
-              { key: "time", title: "时间", width: 78, mono: true, align: "end" },
-            ],
-            rows.map((r) => ({
-              id: r.id,
-              tone: r.severity === "high" ? "danger" : "warning",
-              cells: {
-                target: r.hostPort,
-                verdict: ui.flow([
-                  ui.badge(r.vulnName, r.severity === "high" ? "danger" : "warning"),
-                  r.detail && ui.text(r.detail, { muted: true, truncate: true }),
-                ]),
-                time: r.timeLabel,
-              },
-              context: ui.requestContext(r.request),
-            })),
-            { id: "findings", selectedId: selId, selectEvent: "select_row", compact: true, emptyText: "右键任意请求即可发起定向检测" }
-          ),
+          { key: "app", title: "站点", width: 220, mono: true, sortable: true },
+          { key: "verdict", title: "识别结果" }, // 自适应全宽
+          { key: "time", title: "时间", width: 84, mono: true, align: "end" },
         ],
-        [
-          sel
-            ? ui.col([
-                ui.row([
-                  ui.heading(sel.vulnName, 2),
-                  ui.badge(sel.severity.toUpperCase(), sel.severity === "high" ? "danger" : "warning"),
-                  ui.spacer(),
-                  ui.button("open_rep", "发到 Request", { variant: "primary", icon: "send", payload: { id: sel.id } }),
-                ], { wrap: true }),
-                ui.kv([
-                  { key: "目标地址", value: ui.text(sel.url, { mono: true, copyable: true }) },
-                  { key: "验证证据", value: sel.evidence },
-                ]),
-                ui.divider(),
-                ui.httpView(sel.rawRequest, { title: "验证请求", mode: "pretty", maxHeight: 240 }),
-                ui.httpView(sel.rawResponse, { title: "目标响应", mode: "pretty", maxHeight: 240 }),
-              ], { gap: 10 })
-            : ui.empty("选择左侧条目查看详情", "支持右键表格行或报文直接发送到 Request / AI / 下游代理"),
-        ],
-        { id: "main_split", size: 460, min: 280, max: 720 }
+        rows.map((r) => ({
+          id: r.id,
+          cells: {
+            app: r.hostPort,
+            verdict: ui.flow(r.badges.map((b) => ui.badge(b.text, b.tone))),
+            time: r.timeLabel,
+          },
+          actions: [{ id: "inspect", label: "详情", payload: { id: r.id } }],
+          context: ui.requestContext(r.request),
+        })),
+        { id: "apps", selectEvent: "inspect", compact: true, emptyText: "暂未识别到站点" }
       ),
+
+      // 仅点击某行时从右侧滑出，平时表格 100% 占满宽度无浪费！
+      ui.drawer("app_drawer", {
+        title: detail ? detail.hostPort : "",
+        subtitle: detail ? detail.summary : "",
+        open: Boolean(detail),
+        side: "right",
+        size: 480,
+        closeEvent: "close_drawer",
+        body: detail ? [
+          ui.kv([{ key: "结论", value: ui.flow(detail.badges.map((b) => ui.badge(b.text, b.tone))) }]),
+          ui.divider(),
+          ui.httpView(detail.rawResponse, { title: "命中响应", mode: "pretty", maxHeight: 320 }),
+        ] : [],
+      }),
     ],
   });
 }
 ```
 
-### 模板 B：左侧菜单 + 右侧表单配置页（在 `ui.tabs` 内配合 `ui.split`）
+### 模板 B：重详情主从 `ui.split`（仅当左表只需 2–3 列且右侧含完整报文/多段证据时选用）
 
 ```js
-ui.tabs("main_tab", [
-  { id: "findings", label: "发现", badge: String(findings.length), children: [/* 模板 A 的主从分栏 */] },
-  {
-    id: "config",
-    label: "配置",
-    children: [
-      ui.split(
-        // 左侧紧凑导航（size: 190，绝不占半屏！）
-        navItems.map((it) =>
-          ui.box(
-            [ui.row([ui.icon(it.icon, { tone: activeNav === it.id ? "accent" : "default" }), ui.text(it.label, { bold: activeNav === it.id })], { gap: 8 })],
-            { padding: 8, radius: 7, selected: activeNav === it.id, hoverable: true, event: "nav", payload: { id: it.id } }
-          )
-        ),
-        // 右侧白底表单（无多余外层灰卡，靠 heading + divider 分区，split 自动提供独立滚动条）
-        [
-          ui.col([
-            ui.heading("Shiro 检测设置", 2),
-            ui.switch("shiro_enabled", "启用 Shiro rememberMe 检测", { checked: cfg.enabled, stateKey: "shiro_enabled" }),
-            ui.divider(),
-            ui.heading("默认密钥", 3),
-            ui.input("delay_ms", { label: "发包间隔 (ms)", value: String(cfg.delayMs), stateKey: "delay_ms" }),
-            ui.input("extra_keys", { label: "追加候选密钥（Base64）", value: cfg.extraKeys, multiline: true, rows: 3, stateKey: "extra_keys" }),
-          ], { gap: 10, padding: 8 }),
-        ],
-        { id: "cfg_split", size: 190, min: 150, max: 260 }
-      ),
-    ],
-  },
-], { active: ctx.values.main_tab || "findings", stateKey: "main_tab" })
+ui.split(
+  [ui.table([
+    { key: "target", title: "目标", width: 190, mono: true },
+    { key: "vuln", title: "漏洞" },
+  ], rows, { id: "findings", selectedId, selectEvent: "select_row", compact: true })],
+  [sel ? ui.col([
+    ui.heading(sel.title, 2),
+    ui.httpView(sel.rawRequest, { title: "验证请求", mode: "pretty", maxHeight: 240 }),
+    ui.httpView(sel.rawResponse, { title: "目标响应", mode: "pretty", maxHeight: 240 }),
+  ], { gap: 10 }) : ui.empty("选择左侧条目查看详情")],
+  { id: "main_split", size: 420, min: 260, max: 680 }
+)
+```
+
+### 模板 C：多模块配置页（`ui.tabs` + `ui.split(size: 190)` + `ui.numberInput`）
+
+```js
+ui.split(
+  navItems.map((it) =>
+    ui.box(
+      [ui.row([ui.icon(it.icon, { tone: activeNav === it.id ? "accent" : "default" }), ui.text(it.label, { bold: activeNav === it.id })], { gap: 8 })],
+      { padding: 8, radius: 7, selected: activeNav === it.id, hoverable: true, event: "nav", payload: { id: it.id } }
+    )
+  ),
+  [
+    ui.col([
+      ui.heading("Shiro 检测设置", 2),
+      ui.switch("shiro_enabled", "启用 Shiro rememberMe 检测", { checked: cfg.enabled, stateKey: "shiro_enabled" }),
+      ui.text("命中后自动校验默认密钥并支持回连确认。", { muted: true, size: "sm" }),
+      ui.divider(),
+      ui.numberInput("delay_ms", { label: "发包间隔 (ms)", value: cfg.delayMs, min: 0, max: 30000, step: 100, width: 160, stateKey: "delay_ms" }),
+      ui.input("extra_keys", { label: "追加候选密钥（每行一条 Base64）", value: cfg.extraKeys, multiline: 3, stateKey: "extra_keys" }),
+    ], { gap: 10, padding: 8 }),
+  ],
+  { id: "cfg_split", size: 190, min: 150, max: 260 }
+)
 ```

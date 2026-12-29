@@ -1129,12 +1129,53 @@ fn hydrate_node_state_keys(
                 hydrate_node_state_keys(child, plugin_id, state_store, None);
             }
         }
-        PluginUiNode::Dialog { body, footer, .. } => {
+        PluginUiNode::Dialog { body, footer, .. }
+        | PluginUiNode::Drawer { body, footer, .. } => {
             for child in body {
                 hydrate_node_state_keys(child, plugin_id, state_store, None);
             }
             for child in footer {
                 hydrate_node_state_keys(child, plugin_id, state_store, None);
+            }
+        }
+        PluginUiNode::Popover { children, .. } => {
+            for child in children {
+                hydrate_node_state_keys(child, plugin_id, state_store, None);
+            }
+        }
+        PluginUiNode::HoverCard {
+            trigger, children, ..
+        } => {
+            for child in trigger {
+                hydrate_node_state_keys(child, plugin_id, state_store, None);
+            }
+            for child in children {
+                hydrate_node_state_keys(child, plugin_id, state_store, None);
+            }
+        }
+        PluginUiNode::Accordion {
+            active,
+            items,
+            state_key,
+            ..
+        } => {
+            if let Some(sk) = bound_key.or(state_key.as_deref())
+                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && !val.is_null()
+            {
+                *active = Some(json_value_to_lenient_string(val));
+            }
+            for item in items {
+                for child in &mut item.children {
+                    hydrate_node_state_keys(child, plugin_id, state_store, None);
+                }
+            }
+        }
+        PluginUiNode::Reorderable { items, .. } => {
+            for item in items {
+                for child in &mut item.children {
+                    hydrate_node_state_keys(child, plugin_id, state_store, None);
+                }
             }
         }
         PluginUiNode::Table { rows, .. } => {
@@ -1204,12 +1245,112 @@ fn hydrate_node_state_keys(
             max,
             state_key,
             ..
+        }
+        | PluginUiNode::NumberInput {
+            value,
+            min,
+            max,
+            state_key,
+            ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
                 && let Some(val) = state_store.get_ui_state(plugin_id, sk)
                 && let Some(n) = val.as_f64()
             {
                 *value = n.clamp(*min, *max);
+            }
+        }
+        PluginUiNode::RangeSlider {
+            low,
+            high,
+            min,
+            max,
+            state_key,
+            ..
+        } => {
+            if let Some(sk) = bound_key.or(state_key.as_deref())
+                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+            {
+                if let Some(arr) = val.as_array()
+                    && arr.len() >= 2
+                    && let (Some(a), Some(b)) = (arr[0].as_f64(), arr[1].as_f64())
+                {
+                    *low = a.clamp(*min, *max);
+                    *high = b.clamp(*low, *max);
+                } else if let (Some(a), Some(b)) = (
+                    val.get("low").and_then(|v| v.as_f64()),
+                    val.get("high").and_then(|v| v.as_f64()),
+                ) {
+                    *low = a.clamp(*min, *max);
+                    *high = b.clamp(*low, *max);
+                }
+            }
+        }
+        PluginUiNode::Pagination {
+            page,
+            pages,
+            state_key,
+            ..
+        } => {
+            if let Some(sk) = bound_key.or(state_key.as_deref())
+                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(p) = val.as_u64()
+            {
+                *page = (p as usize).clamp(1, (*pages).max(1));
+            }
+        }
+        PluginUiNode::Combobox {
+            value,
+            values,
+            multiple,
+            state_key,
+            ..
+        }
+        | PluginUiNode::ToggleGroup {
+            value,
+            values,
+            multiple,
+            state_key,
+            ..
+        } => {
+            if let Some(sk) = bound_key.or(state_key.as_deref())
+                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && !val.is_null()
+            {
+                if *multiple {
+                    if let Some(arr) = val.as_array() {
+                        *values = arr
+                            .iter()
+                            .filter(|v| !v.is_null())
+                            .map(|v| json_value_to_lenient_string(v.clone()))
+                            .collect();
+                    }
+                } else {
+                    *value = Some(json_value_to_lenient_string(val));
+                }
+            }
+        }
+        PluginUiNode::DatePicker {
+            value, state_key, ..
+        }
+        | PluginUiNode::TimeInput {
+            value, state_key, ..
+        } => {
+            if let Some(sk) = bound_key.or(state_key.as_deref())
+                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && !val.is_null()
+            {
+                *value = Some(json_value_to_lenient_string(val));
+            }
+        }
+        PluginUiNode::ColorPicker {
+            value, state_key, ..
+        } => {
+            if let Some(sk) = bound_key.or(state_key.as_deref())
+                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && !val.is_null()
+            {
+                *value = json_value_to_lenient_string(val);
             }
         }
         PluginUiNode::RadioGroup {

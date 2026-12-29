@@ -1089,6 +1089,73 @@ pub enum PluginUiAlign {
     Stretch,
 }
 
+/// Side edge used by declarative `drawer` / `popover` / `hoverCard` overlays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginUiOverlaySide {
+    #[default]
+    Right,
+    Left,
+    Top,
+    Bottom,
+}
+
+/// Single collapsible panel inside a declarative `accordion` node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiAccordionItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub children: Vec<PluginUiNode>,
+}
+
+/// Single path item inside a declarative `breadcrumb` node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiBreadcrumbItem {
+    pub label: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default, alias = "onClick")]
+    pub event: Option<String>,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+/// Single step item inside a declarative `steps` node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiStepItem {
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub failed: bool,
+}
+
+/// Option inside a declarative `toggleGroup` node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUiToggleOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default, rename = "iconOnly")]
+    pub icon_only: bool,
+}
+
+/// Draggable item inside a declarative `reorderable` list node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiReorderItem {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub children: Vec<PluginUiNode>,
+}
+
 /// Row selection mode for declarative `table` nodes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -2026,6 +2093,322 @@ pub enum PluginUiNode {
         #[serde(default = "default_true", rename = "showValues")]
         show_values: bool,
     },
+    /// Slide-over drawer / sheet panel (`side`: right/left/top/bottom, default right).
+    Drawer {
+        id: String,
+        title: String,
+        #[serde(default)]
+        subtitle: Option<String>,
+        #[serde(default)]
+        open: bool,
+        #[serde(default)]
+        side: PluginUiOverlaySide,
+        #[serde(default)]
+        size: Option<f32>,
+        #[serde(default, rename = "closeEvent")]
+        close_event: Option<String>,
+        #[serde(default)]
+        body: Vec<PluginUiNode>,
+        #[serde(default)]
+        footer: Vec<PluginUiNode>,
+    },
+    /// Button that opens a native dropdown action menu.
+    Dropdown {
+        id: String,
+        label: String,
+        #[serde(default)]
+        variant: PluginUiButtonVariant,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default, rename = "iconOnly")]
+        icon_only: bool,
+        #[serde(default)]
+        disabled: bool,
+        #[serde(default)]
+        tooltip: Option<String>,
+        #[serde(default)]
+        items: Vec<PluginUiMenuItem>,
+    },
+    /// Button that toggles an anchored floating popover container.
+    Popover {
+        id: String,
+        label: String,
+        #[serde(default)]
+        variant: PluginUiButtonVariant,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default, rename = "iconOnly")]
+        icon_only: bool,
+        #[serde(default)]
+        tooltip: Option<String>,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default)]
+        side: Option<PluginUiOverlaySide>,
+        #[serde(default)]
+        children: Vec<PluginUiNode>,
+    },
+    /// Hover preview card anchored to trigger child nodes.
+    #[serde(rename = "hoverCard")]
+    HoverCard {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        trigger: Vec<PluginUiNode>,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default)]
+        side: Option<PluginUiOverlaySide>,
+        #[serde(default)]
+        children: Vec<PluginUiNode>,
+    },
+    /// Collapsible multi-section accordion group.
+    Accordion {
+        id: String,
+        #[serde(default)]
+        multiple: bool,
+        #[serde(default)]
+        active: Option<String>,
+        #[serde(default)]
+        items: Vec<PluginUiAccordionItem>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
+    },
+    /// Clickable breadcrumb trail.
+    Breadcrumb {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        items: Vec<PluginUiBreadcrumbItem>,
+        #[serde(default)]
+        event: Option<String>,
+    },
+    /// Native pagination control (1-based `page`, total `pages`).
+    Pagination {
+        id: String,
+        page: usize,
+        pages: usize,
+        #[serde(default)]
+        siblings: Option<usize>,
+        #[serde(default)]
+        simple: bool,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
+    },
+    /// Multi-step progress indicator.
+    Steps {
+        current: usize,
+        #[serde(default)]
+        vertical: bool,
+        #[serde(default)]
+        items: Vec<PluginUiStepItem>,
+    },
+    /// Numeric input with native steppers and range clamping.
+    #[serde(rename = "numberInput")]
+    NumberInput {
+        id: String,
+        #[serde(default)]
+        label: Option<String>,
+        value: f64,
+        min: f64,
+        max: f64,
+        #[serde(default)]
+        step: Option<f64>,
+        #[serde(default)]
+        decimals: Option<usize>,
+        #[serde(default, rename = "noSteppers")]
+        no_steppers: bool,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
+    },
+    /// Searchable single- or multi-select combobox.
+    Combobox {
+        id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        values: Vec<String>,
+        #[serde(default)]
+        multiple: bool,
+        #[serde(default)]
+        options: Vec<PluginUiOption>,
+        #[serde(default)]
+        placeholder: Option<String>,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
+    },
+    /// Single- or multi-select toggle button group.
+    #[serde(rename = "toggleGroup")]
+    ToggleGroup {
+        id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        values: Vec<String>,
+        #[serde(default)]
+        multiple: bool,
+        #[serde(default)]
+        outline: bool,
+        #[serde(default)]
+        options: Vec<PluginUiToggleOption>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
+    },
+    /// Dual-thumb numeric range slider (`low..=high`).
+    #[serde(rename = "rangeSlider")]
+    RangeSlider {
+        id: String,
+        #[serde(default)]
+        label: Option<String>,
+        low: f64,
+        high: f64,
+        min: f64,
+        max: f64,
+        #[serde(default)]
+        step: Option<f64>,
+        #[serde(default)]
+        suffix: Option<String>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
+    },
+    /// Native calendar date picker (`YYYY-MM-DD`).
+    #[serde(rename = "datePicker")]
+    DatePicker {
+        id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        min: Option<String>,
+        #[serde(default)]
+        max: Option<String>,
+        #[serde(default)]
+        placeholder: Option<String>,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
+    },
+    /// Native time-of-day input (`HH:MM`).
+    #[serde(rename = "timeInput")]
+    TimeInput {
+        id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        min: Option<String>,
+        #[serde(default)]
+        max: Option<String>,
+        #[serde(default)]
+        step: Option<u8>,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
+    },
+    /// Native color picker (`#RRGGBB` or `#RRGGBBAA`).
+    #[serde(rename = "colorPicker")]
+    ColorPicker {
+        id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        alpha: bool,
+        #[serde(default)]
+        presets: Vec<String>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
+    },
+    /// Image preview (`data:image/{png,jpeg,webp};base64,...` or workspace-relative path).
+    Image {
+        src: String,
+        #[serde(default)]
+        alt: Option<String>,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default)]
+        height: Option<f32>,
+        #[serde(default)]
+        radius: Option<f32>,
+    },
+    /// Animated loading spinner with optional label.
+    Spinner {
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        size: Option<f32>,
+    },
+    /// Animated loading skeleton placeholder.
+    Skeleton {
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default)]
+        height: Option<f32>,
+        #[serde(default)]
+        radius: Option<f32>,
+        #[serde(default)]
+        lines: Option<usize>,
+    },
+    /// Keyboard shortcut keycap badges (`["⌘", "K"]`).
+    Kbd {
+        #[serde(default)]
+        keys: Vec<String>,
+    },
+    /// User/entity avatar circle (initials or optional image).
+    Avatar {
+        name: String,
+        #[serde(default)]
+        src: Option<String>,
+        #[serde(default)]
+        size: Option<f32>,
+        #[serde(default)]
+        tone: PluginUiTone,
+    },
+    /// Drag-to-reorder list emitting reordered item IDs via `event`.
+    Reorderable {
+        id: String,
+        #[serde(default)]
+        direction: PluginUiBoxDirection,
+        #[serde(default)]
+        gap: Option<f32>,
+        #[serde(default)]
+        items: Vec<PluginUiReorderItem>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
+    },
     /// Internal wrapper binding `stateKey` to `Select`/`Segmented` without breaking external
     /// struct-literal compatibility on those variants.
     #[serde(rename = "stateBound")]
@@ -2034,6 +2417,65 @@ pub enum PluginUiNode {
         state_key: String,
         node: Box<PluginUiNode>,
     },
+}
+
+fn deserialize_optional_multiline<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    match v {
+        serde_json::Value::Null | serde_json::Value::Bool(false) => Ok(None),
+        serde_json::Value::Bool(true) => Ok(Some(4)),
+        serde_json::Value::Number(n) => {
+            let rows = n
+                .as_u64()
+                .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+                .ok_or_else(|| serde::de::Error::custom("invalid multiline rows number"))?;
+            Ok((rows > 0).then_some(rows.clamp(1, 40) as u32))
+        }
+        other => Err(serde::de::Error::custom(format!(
+            "invalid multiline: expected boolean or positive integer, got {other}"
+        ))),
+    }
+}
+
+fn deserialize_optional_font_size<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => {
+            let f = n.as_f64().ok_or_else(|| serde::de::Error::custom("invalid font size number"))?;
+            Ok(Some(f as f32))
+        }
+        serde_json::Value::String(s) => {
+            let t = s.trim().to_ascii_lowercase();
+            let px = match t.as_str() {
+                "xs" => 11.0,
+                "sm" | "small" => 12.0,
+                "md" | "base" | "default" => 13.0,
+                "lg" | "large" => 15.0,
+                "xl" => 17.0,
+                other => other
+                    .trim_end_matches("px")
+                    .parse::<f32>()
+                    .map_err(|_| serde::de::Error::custom(format!("invalid text size '{s}'")))?,
+            };
+            Ok(Some(px))
+        }
+        other => Err(serde::de::Error::custom(format!(
+            "invalid text size: expected number or 'xs'|'sm'|'md'|'lg'|'xl', got {other}"
+        ))),
+    }
 }
 
 impl<'de> Deserialize<'de> for PluginUiNode {
@@ -2233,7 +2675,7 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 mono: bool,
                 #[serde(default)]
                 tone: PluginUiTone,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_optional_font_size")]
                 size: Option<f32>,
                 #[serde(default)]
                 bold: bool,
@@ -2246,7 +2688,7 @@ impl<'de> Deserialize<'de> for PluginUiNode {
             },
             Icon {
                 name: String,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_optional_font_size")]
                 size: Option<f32>,
                 #[serde(default)]
                 tone: PluginUiTone,
@@ -2306,7 +2748,7 @@ impl<'de> Deserialize<'de> for PluginUiNode {
             },
             Code {
                 code: String,
-                #[serde(default)]
+                #[serde(default, alias = "language")]
                 lang: Option<String>,
                 #[serde(default)]
                 title: Option<String>,
@@ -2432,8 +2874,10 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 value: Option<String>,
                 #[serde(default)]
                 placeholder: Option<String>,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_optional_multiline")]
                 multiline: Option<u32>,
+                #[serde(default)]
+                rows: Option<u32>,
                 #[serde(default)]
                 mono: bool,
                 #[serde(default, rename = "submitEvent", alias = "onSubmit")]
@@ -2615,6 +3059,302 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 max: Option<f64>,
                 #[serde(default = "default_true", rename = "showValues")]
                 show_values: bool,
+            },
+            #[serde(rename = "drawer", alias = "sheet")]
+            Drawer {
+                id: String,
+                title: String,
+                #[serde(default)]
+                subtitle: Option<String>,
+                #[serde(default)]
+                open: bool,
+                #[serde(default)]
+                side: PluginUiOverlaySide,
+                #[serde(default, alias = "width")]
+                size: Option<f32>,
+                #[serde(default, rename = "closeEvent", alias = "onClose")]
+                close_event: Option<String>,
+                #[serde(default)]
+                body: Vec<PluginUiNode>,
+                #[serde(default)]
+                footer: Vec<PluginUiNode>,
+            },
+            Dropdown {
+                id: String,
+                label: String,
+                #[serde(default)]
+                variant: PluginUiButtonVariant,
+                #[serde(default)]
+                icon: Option<String>,
+                #[serde(default, rename = "iconOnly")]
+                icon_only: bool,
+                #[serde(default)]
+                disabled: bool,
+                #[serde(default)]
+                tooltip: Option<String>,
+                #[serde(default)]
+                items: Vec<PluginUiMenuItem>,
+            },
+            Popover {
+                id: String,
+                label: String,
+                #[serde(default)]
+                variant: PluginUiButtonVariant,
+                #[serde(default)]
+                icon: Option<String>,
+                #[serde(default, rename = "iconOnly")]
+                icon_only: bool,
+                #[serde(default)]
+                tooltip: Option<String>,
+                #[serde(default)]
+                width: Option<f32>,
+                #[serde(default)]
+                side: Option<PluginUiOverlaySide>,
+                #[serde(default)]
+                children: Vec<PluginUiNode>,
+            },
+            #[serde(rename = "hoverCard")]
+            HoverCard {
+                #[serde(default)]
+                id: Option<String>,
+                #[serde(default)]
+                trigger: Vec<PluginUiNode>,
+                #[serde(default)]
+                width: Option<f32>,
+                #[serde(default)]
+                side: Option<PluginUiOverlaySide>,
+                #[serde(default)]
+                children: Vec<PluginUiNode>,
+            },
+            Accordion {
+                id: String,
+                #[serde(default)]
+                multiple: bool,
+                #[serde(default)]
+                active: Option<String>,
+                #[serde(default)]
+                items: Vec<PluginUiAccordionItem>,
+                #[serde(default, alias = "changeEvent", alias = "onChange")]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            Breadcrumb {
+                #[serde(default)]
+                id: Option<String>,
+                #[serde(default)]
+                items: Vec<PluginUiBreadcrumbItem>,
+                #[serde(default, alias = "onClick")]
+                event: Option<String>,
+            },
+            Pagination {
+                id: String,
+                page: usize,
+                pages: usize,
+                #[serde(default)]
+                siblings: Option<usize>,
+                #[serde(default)]
+                simple: bool,
+                #[serde(default, alias = "changeEvent", alias = "onChange")]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            Steps {
+                current: usize,
+                #[serde(default)]
+                vertical: bool,
+                #[serde(default)]
+                items: Vec<PluginUiStepItem>,
+            },
+            #[serde(rename = "numberInput")]
+            NumberInput {
+                id: String,
+                #[serde(default)]
+                label: Option<String>,
+                value: f64,
+                min: f64,
+                max: f64,
+                #[serde(default)]
+                step: Option<f64>,
+                #[serde(default)]
+                decimals: Option<usize>,
+                #[serde(default, rename = "noSteppers")]
+                no_steppers: bool,
+                #[serde(default)]
+                width: Option<f32>,
+                #[serde(default, alias = "changeEvent", alias = "onChange")]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            Combobox {
+                id: String,
+                #[serde(default)]
+                label: Option<String>,
+                #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+                value: Option<String>,
+                #[serde(default)]
+                values: Vec<String>,
+                #[serde(default)]
+                multiple: bool,
+                #[serde(default)]
+                options: Vec<PluginUiOption>,
+                #[serde(default)]
+                placeholder: Option<String>,
+                #[serde(default)]
+                width: Option<f32>,
+                #[serde(default, alias = "changeEvent", alias = "onChange")]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            #[serde(rename = "toggleGroup")]
+            ToggleGroup {
+                id: String,
+                #[serde(default)]
+                label: Option<String>,
+                #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+                value: Option<String>,
+                #[serde(default)]
+                values: Vec<String>,
+                #[serde(default)]
+                multiple: bool,
+                #[serde(default)]
+                outline: bool,
+                #[serde(default)]
+                options: Vec<PluginUiToggleOption>,
+                #[serde(default, alias = "changeEvent", alias = "onChange")]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            #[serde(rename = "rangeSlider")]
+            RangeSlider {
+                id: String,
+                #[serde(default)]
+                label: Option<String>,
+                low: f64,
+                high: f64,
+                min: f64,
+                max: f64,
+                #[serde(default)]
+                step: Option<f64>,
+                #[serde(default)]
+                suffix: Option<String>,
+                #[serde(default, alias = "changeEvent", alias = "onChange")]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            #[serde(rename = "datePicker")]
+            DatePicker {
+                id: String,
+                #[serde(default)]
+                label: Option<String>,
+                #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+                value: Option<String>,
+                #[serde(default)]
+                min: Option<String>,
+                #[serde(default)]
+                max: Option<String>,
+                #[serde(default)]
+                placeholder: Option<String>,
+                #[serde(default)]
+                width: Option<f32>,
+                #[serde(default, alias = "changeEvent", alias = "onChange")]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            #[serde(rename = "timeInput")]
+            TimeInput {
+                id: String,
+                #[serde(default)]
+                label: Option<String>,
+                #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+                value: Option<String>,
+                #[serde(default)]
+                min: Option<String>,
+                #[serde(default)]
+                max: Option<String>,
+                #[serde(default)]
+                step: Option<u8>,
+                #[serde(default)]
+                width: Option<f32>,
+                #[serde(default, alias = "changeEvent", alias = "onChange")]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            #[serde(rename = "colorPicker")]
+            ColorPicker {
+                id: String,
+                #[serde(default)]
+                label: Option<String>,
+                #[serde(default)]
+                value: String,
+                #[serde(default)]
+                alpha: bool,
+                #[serde(default)]
+                presets: Vec<String>,
+                #[serde(default, alias = "changeEvent", alias = "onChange")]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            Image {
+                src: String,
+                #[serde(default)]
+                alt: Option<String>,
+                #[serde(default)]
+                width: Option<f32>,
+                #[serde(default)]
+                height: Option<f32>,
+                #[serde(default)]
+                radius: Option<f32>,
+            },
+            Spinner {
+                #[serde(default)]
+                label: Option<String>,
+                #[serde(default, deserialize_with = "deserialize_optional_font_size")]
+                size: Option<f32>,
+            },
+            Skeleton {
+                #[serde(default)]
+                width: Option<f32>,
+                #[serde(default)]
+                height: Option<f32>,
+                #[serde(default)]
+                radius: Option<f32>,
+                #[serde(default)]
+                lines: Option<usize>,
+            },
+            Kbd {
+                #[serde(default)]
+                keys: Vec<String>,
+            },
+            Avatar {
+                name: String,
+                #[serde(default)]
+                src: Option<String>,
+                #[serde(default, deserialize_with = "deserialize_optional_font_size")]
+                size: Option<f32>,
+                #[serde(default)]
+                tone: PluginUiTone,
+            },
+            Reorderable {
+                id: String,
+                #[serde(default)]
+                direction: PluginUiBoxDirection,
+                #[serde(default)]
+                gap: Option<f32>,
+                #[serde(default)]
+                items: Vec<PluginUiReorderItem>,
+                #[serde(default, alias = "changeEvent", alias = "onChange", alias = "onReorder")]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
             },
         }
 
@@ -2992,6 +3732,7 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 value,
                 placeholder,
                 multiline,
+                rows,
                 mono,
                 submit_event,
                 change_event,
@@ -3001,7 +3742,12 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 label,
                 value,
                 placeholder,
-                multiline,
+                multiline: match (multiline, rows) {
+                    (Some(_), Some(r)) if r > 0 => Some(r.clamp(1, 40)),
+                    (Some(m), None) => Some(m),
+                    (None, Some(r)) if r > 1 => Some(r.clamp(1, 40)),
+                    _ => None,
+                },
                 mono,
                 submit_event,
                 change_event,
@@ -3188,6 +3934,325 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 max,
                 show_values,
             },
+            RawNode::Drawer {
+                id,
+                title,
+                subtitle,
+                open,
+                side,
+                size,
+                close_event,
+                body,
+                footer,
+            } => Self::Drawer {
+                id,
+                title,
+                subtitle,
+                open,
+                side,
+                size,
+                close_event,
+                body,
+                footer,
+            },
+            RawNode::Dropdown {
+                id,
+                label,
+                variant,
+                icon,
+                icon_only,
+                disabled,
+                tooltip,
+                items,
+            } => Self::Dropdown {
+                id,
+                label,
+                variant,
+                icon,
+                icon_only,
+                disabled,
+                tooltip,
+                items,
+            },
+            RawNode::Popover {
+                id,
+                label,
+                variant,
+                icon,
+                icon_only,
+                tooltip,
+                width,
+                side,
+                children,
+            } => Self::Popover {
+                id,
+                label,
+                variant,
+                icon,
+                icon_only,
+                tooltip,
+                width,
+                side,
+                children,
+            },
+            RawNode::HoverCard {
+                id,
+                trigger,
+                width,
+                side,
+                children,
+            } => Self::HoverCard {
+                id,
+                trigger,
+                width,
+                side,
+                children,
+            },
+            RawNode::Accordion {
+                id,
+                multiple,
+                active,
+                items,
+                event,
+                state_key,
+            } => Self::Accordion {
+                id,
+                multiple,
+                active,
+                items,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::Breadcrumb { id, items, event } => Self::Breadcrumb { id, items, event },
+            RawNode::Pagination {
+                id,
+                page,
+                pages,
+                siblings,
+                simple,
+                event,
+                state_key,
+            } => Self::Pagination {
+                id,
+                page: page.max(1),
+                pages: pages.max(1),
+                siblings,
+                simple,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::Steps {
+                current,
+                vertical,
+                items,
+            } => Self::Steps {
+                current,
+                vertical,
+                items,
+            },
+            RawNode::NumberInput {
+                id,
+                label,
+                value,
+                min,
+                max,
+                step,
+                decimals,
+                no_steppers,
+                width,
+                event,
+                state_key,
+            } => Self::NumberInput {
+                id,
+                label,
+                value,
+                min,
+                max,
+                step,
+                decimals,
+                no_steppers,
+                width,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::Combobox {
+                id,
+                label,
+                value,
+                values,
+                multiple,
+                options,
+                placeholder,
+                width,
+                event,
+                state_key,
+            } => Self::Combobox {
+                id,
+                label,
+                value,
+                values,
+                multiple,
+                options,
+                placeholder,
+                width,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::ToggleGroup {
+                id,
+                label,
+                value,
+                values,
+                multiple,
+                outline,
+                options,
+                event,
+                state_key,
+            } => Self::ToggleGroup {
+                id,
+                label,
+                value,
+                values,
+                multiple,
+                outline,
+                options,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::RangeSlider {
+                id,
+                label,
+                low,
+                high,
+                min,
+                max,
+                step,
+                suffix,
+                event,
+                state_key,
+            } => Self::RangeSlider {
+                id,
+                label,
+                low,
+                high,
+                min,
+                max,
+                step,
+                suffix,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::DatePicker {
+                id,
+                label,
+                value,
+                min,
+                max,
+                placeholder,
+                width,
+                event,
+                state_key,
+            } => Self::DatePicker {
+                id,
+                label,
+                value,
+                min,
+                max,
+                placeholder,
+                width,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::TimeInput {
+                id,
+                label,
+                value,
+                min,
+                max,
+                step,
+                width,
+                event,
+                state_key,
+            } => Self::TimeInput {
+                id,
+                label,
+                value,
+                min,
+                max,
+                step,
+                width,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::ColorPicker {
+                id,
+                label,
+                value,
+                alpha,
+                presets,
+                event,
+                state_key,
+            } => Self::ColorPicker {
+                id,
+                label,
+                value,
+                alpha,
+                presets,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::Image {
+                src,
+                alt,
+                width,
+                height,
+                radius,
+            } => Self::Image {
+                src,
+                alt,
+                width,
+                height,
+                radius,
+            },
+            RawNode::Spinner { label, size } => Self::Spinner { label, size },
+            RawNode::Skeleton {
+                width,
+                height,
+                radius,
+                lines,
+            } => Self::Skeleton {
+                width,
+                height,
+                radius,
+                lines,
+            },
+            RawNode::Kbd { keys } => Self::Kbd { keys },
+            RawNode::Avatar {
+                name,
+                src,
+                size,
+                tone,
+            } => Self::Avatar {
+                name,
+                src,
+                size,
+                tone,
+            },
+            RawNode::Reorderable {
+                id,
+                direction,
+                gap,
+                items,
+                event,
+                state_key,
+            } => Self::Reorderable {
+                id,
+                direction,
+                gap,
+                items,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
         })
     }
 }
@@ -3300,12 +4365,45 @@ fn validate_node(node: &PluginUiNode, depth: usize, count: &mut usize) -> Result
                 validate_node(child, depth + 1, count)?;
             }
         }
-        PluginUiNode::Dialog { body, footer, .. } => {
+        PluginUiNode::Dialog { body, footer, .. }
+        | PluginUiNode::Drawer { body, footer, .. } => {
             for child in body {
                 validate_node(child, depth + 1, count)?;
             }
             for child in footer {
                 validate_node(child, depth + 1, count)?;
+            }
+        }
+        PluginUiNode::Dropdown { items, .. } => {
+            validate_menu_items(items, 1)?;
+        }
+        PluginUiNode::Popover { children, .. } => {
+            for child in children {
+                validate_node(child, depth + 1, count)?;
+            }
+        }
+        PluginUiNode::HoverCard {
+            trigger, children, ..
+        } => {
+            for child in trigger {
+                validate_node(child, depth + 1, count)?;
+            }
+            for child in children {
+                validate_node(child, depth + 1, count)?;
+            }
+        }
+        PluginUiNode::Accordion { items, .. } => {
+            for item in items {
+                for child in &item.children {
+                    validate_node(child, depth + 1, count)?;
+                }
+            }
+        }
+        PluginUiNode::Reorderable { items, .. } => {
+            for item in items {
+                for child in &item.children {
+                    validate_node(child, depth + 1, count)?;
+                }
             }
         }
         PluginUiNode::Tabs { items, .. } => {
