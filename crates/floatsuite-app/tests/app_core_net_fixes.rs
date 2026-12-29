@@ -131,6 +131,7 @@ fn ai_tools_blocks_dangling_and_internal_symlink_escapes() {
         notice_sink: None,
         allow_workspace_writes: true,
         permission_mode: floatsuite_app::ai_tools::AiPermissionMode::WorkspaceWrite,
+        live_permission_mode: None,
     };
 
     // 1) Dangling file symlink outside workspace must be blocked for write/edit/read.

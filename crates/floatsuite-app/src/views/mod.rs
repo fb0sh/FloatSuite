@@ -2069,6 +2069,7 @@ fn show_window_controls(ui: &mut Ui<'_>) {
 }
 
 fn show_active_tab(app: &mut FloatSuiteApp, ui: &mut Ui<'_>) {
+    app.sync_active_plugin_page_lifecycle(ui);
     let active = app
         .active_tab_id
         .and_then(|id| app.tabs.iter().find(|t| t.id == id))

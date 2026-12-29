@@ -55,7 +55,7 @@ pub use types::{
     PluginSearchHit, PluginSearchQuery, PluginStatus, PluginTaskStatus, PluginTaskSummary,
     PluginUiAccordionItem, PluginUiAlign, PluginUiBarChartItem, PluginUiBoxDirection,
     PluginUiBreadcrumbItem, PluginUiButtonVariant,
-    PluginUiCellValue, PluginUiContext, PluginUiHttpMode, RawPluginSearchHit,
+    PluginUiCellValue, PluginUiContext, PluginUiHttpMode, PluginUiPageMeta, RawPluginSearchHit,
     PluginUiItemContext, PluginUiJustify, PluginUiKvItem, PluginUiMenuItem, PluginUiNode,
     PluginUiOption, PluginUiOverlaySide, PluginUiPage, PluginUiPageLayout, PluginUiReorderItem,
     PluginUiRequestRef, PluginUiResponseRef,

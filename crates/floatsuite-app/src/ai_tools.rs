@@ -92,6 +92,24 @@ impl AiPermissionMode {
             AiPermissionMode::FullAccess => "放开全部读写与路径限制，无需弹窗确认",
         }
     }
+
+    /// Encodes mode to `u8` with `WorkspaceWrite == 0` so `AtomicU8::default()` matches the
+    /// default balanced mode safely.
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            AiPermissionMode::WorkspaceWrite => 0,
+            AiPermissionMode::ReadOnly => 1,
+            AiPermissionMode::FullAccess => 2,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => AiPermissionMode::ReadOnly,
+            2 => AiPermissionMode::FullAccess,
+            _ => AiPermissionMode::WorkspaceWrite,
+        }
+    }
 }
 
 /// Structured notification emitted by the AI agent via the `notify_user` tool.
@@ -125,6 +143,19 @@ pub struct AiWorkspaceContext {
     pub allow_workspace_writes: bool,
     /// Active AI tool permission mode (`ReadOnly`, `WorkspaceWrite` [default], or `FullAccess`).
     pub permission_mode: AiPermissionMode,
+    /// Optional live atomic permission mode shared with the UI thread so switching to
+    /// `FullAccess` (or `ReadOnly`) mid-turn takes effect immediately on the next tool call.
+    pub live_permission_mode: Option<Arc<std::sync::atomic::AtomicU8>>,
+}
+
+impl AiWorkspaceContext {
+    /// Returns the live effective permission mode (reading `live_permission_mode` when wired).
+    pub fn effective_permission_mode(&self) -> AiPermissionMode {
+        self.live_permission_mode
+            .as_ref()
+            .map(|a| AiPermissionMode::from_u8(a.load(std::sync::atomic::Ordering::Acquire)))
+            .unwrap_or(self.permission_mode)
+    }
 }
 
 impl fmt::Debug for AiWorkspaceContext {
@@ -614,7 +645,7 @@ pub fn execute_tool(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
             ctx.global_write_approver.as_ref(),
-            ctx.permission_mode,
+            ctx.effective_permission_mode(),
             &args,
             summary,
         ),
@@ -622,7 +653,7 @@ pub fn execute_tool(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
             ctx.global_write_approver.as_ref(),
-            ctx.permission_mode,
+            ctx.effective_permission_mode(),
             &args,
             summary,
         ),
@@ -630,7 +661,7 @@ pub fn execute_tool(
             &ctx.workspace_root,
             ctx.global_root.as_deref(),
             ctx.global_write_approver.as_ref(),
-            ctx.permission_mode,
+            ctx.effective_permission_mode(),
             &args,
             summary,
         ),
@@ -639,7 +670,7 @@ pub fn execute_tool(
             ctx.global_root.as_deref(),
             ctx.global_write_approver.as_ref(),
             ctx.allow_workspace_writes,
-            ctx.permission_mode,
+            ctx.effective_permission_mode(),
             &args,
             summary,
         ),
@@ -648,7 +679,7 @@ pub fn execute_tool(
             ctx.global_root.as_deref(),
             ctx.global_write_approver.as_ref(),
             ctx.allow_workspace_writes,
-            ctx.permission_mode,
+            ctx.effective_permission_mode(),
             &args,
             summary,
         ),
@@ -3140,6 +3171,7 @@ mod tests {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: None,
             notice_sink: None,
         };
 
@@ -3254,6 +3286,7 @@ export function render() {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: None,
             notice_sink: None,
         };
 
@@ -3318,6 +3351,7 @@ export function render() {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: None,
             notice_sink: None,
         };
 
@@ -3365,6 +3399,7 @@ export function render() {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: None,
             notice_sink: None,
         };
 
@@ -3588,6 +3623,7 @@ export function render() {
             global_write_approver: Some(Arc::new(|_| AiWriteApprovalDecision::Deny)),
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: None,
             notice_sink: None,
         };
         let denied_mkdir = execute_tool(
@@ -3625,6 +3661,7 @@ export function render() {
             global_write_approver: Some(Arc::new(|_| AiWriteApprovalDecision::Deny)),
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: None,
             notice_sink: None,
         };
         assert!(
@@ -3687,6 +3724,7 @@ export function render() {
             })),
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: None,
             notice_sink: None,
         };
         let raced = execute_tool(
@@ -3715,6 +3753,7 @@ export function render() {
             global_write_approver: None,
             allow_workspace_writes: false,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: None,
             notice_sink: None,
         };
         assert!(execute_tool(&ctx_untrusted, "read_file", r#"{"path": "note.txt"}"#).ok);
@@ -3768,6 +3807,7 @@ export function render(ctx) {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: None,
             notice_sink: None,
         };
 
@@ -3836,6 +3876,7 @@ export function render(ctx) {
             global_write_approver: Some(Arc::new(|_| AiWriteApprovalDecision::AllowOnce)),
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: None,
             notice_sink: None,
         };
 
@@ -4039,6 +4080,7 @@ export function render(ctx) {
             })),
             allow_workspace_writes: true,
             permission_mode: AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: None,
             notice_sink: None,
         };
 
@@ -4154,6 +4196,49 @@ export function render(ctx) {
             r#"{"path": "~/.floatsuite/config/ai.toml"}"#,
         );
         assert!(read_cfg.ok && read_cfg.tool_result.contains("secret = true"));
+        // 3) Live mid-turn switch to FullAccess via `live_permission_mode` bypasses global plugin
+        //    approval immediately without needing to restart the agent turn!
+        let live_mode = Arc::new(std::sync::atomic::AtomicU8::new(
+            AiPermissionMode::WorkspaceWrite.as_u8(),
+        ));
+        let global_dir = tempfile::tempdir().expect("global");
+        let gplug = global_dir.path().join("plugins/fp.plugin");
+        fs::create_dir_all(&gplug).expect("mkdir gplug");
+        fs::write(gplug.join("index.js"), "const x = 1;\n").expect("write gplug");
+        let approvals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let approvals_c = Arc::clone(&approvals);
+        let live_ctx = AiWorkspaceContext {
+            workspace_root: ws.clone(),
+            global_root: Some(global_dir.path().to_path_buf()),
+            allow_workspace_writes: true,
+            permission_mode: AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: Some(Arc::clone(&live_mode)),
+            global_write_approver: Some(Arc::new(move |_| {
+                approvals_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                AiWriteApprovalDecision::Deny
+            })),
+            ..Default::default()
+        };
+        // Simulate user toggling "完全权限" mid-turn:
+        live_mode.store(
+            AiPermissionMode::FullAccess.as_u8(),
+            std::sync::atomic::Ordering::Release,
+        );
+        let edit_global = execute_tool(
+            &live_ctx,
+            "edit_file",
+            r#"{"path":"~/.floatsuite/plugins/fp.plugin/index.js","target":"const x = 1;","replacement":"const x = 2;"}"#,
+        );
+        assert!(
+            edit_global.ok,
+            "switching to FullAccess mid-turn must immediately allow global plugin edit without modal: {}",
+            edit_global.tool_result
+        );
+        assert_eq!(
+            approvals.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "FullAccess must never trigger global plugin approval modal"
+        );
     }
 
     #[test]

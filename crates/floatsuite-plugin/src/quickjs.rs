@@ -1006,6 +1006,17 @@ fn build_js_ui_context<'js>(
         None => root.set("workspace", Value::new_null(ctx.clone()))?,
     }
 
+    let page_obj = Object::new(ctx.clone())?;
+    let page_id = if ui_ctx.page.id.is_empty() {
+        info.manifest.id.as_str()
+    } else {
+        ui_ctx.page.id.as_str()
+    };
+    page_obj.set("id", page_id)?;
+    page_obj.set("mountId", ui_ctx.page.mount_id as f64)?;
+    page_obj.set("isFirstRender", ui_ctx.page.is_first_render)?;
+    root.set("page", page_obj)?;
+
     attach_global_prototype(ctx, &root, "__floatsuite_hook_ctx_proto");
     Ok(root.into_value())
 }

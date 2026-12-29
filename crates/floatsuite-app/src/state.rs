@@ -701,6 +701,25 @@ pub enum TomlEditMode {
     Source,
 }
 
+/// Per-overlay (`ui.drawer` / `ui.dialog`) lifecycle state tracked by the workbench host so
+/// dismiss gestures, repeated opens with the same `id`, and tab switches stay deterministic.
+#[derive(Debug, Clone, Default)]
+pub struct PluginOverlayTrack {
+    /// Whether the underlying `cpui` sheet/dialog is currently open.
+    pub host_open: bool,
+    /// `page_render_seq` at which the user or host dismissed this overlay. Prevents a stale
+    /// cached `open: true` snapshot from immediately re-opening/flashing during the async
+    /// `onEvent(closeEvent)` round-trip, while allowing any subsequent render with `open: true`
+    /// (even with the exact same `id`) to open cleanly.
+    pub dismissed_at_seq: Option<u64>,
+    /// `true` for `ui.drawer` (`pdrawer:{pid}:{id}`), `false` for `ui.dialog` (`plugin_dlg_{pid}_{id}`).
+    pub is_drawer: bool,
+    /// The overlay's declared `id`.
+    pub node_id: String,
+    /// The overlay's declared `closeEvent`, dispatched automatically on tab leave / unmount too.
+    pub close_event: Option<String>,
+}
+
 /// Cached asynchronous render snapshot & local interactive control values for one plugin page.
 #[derive(Debug, Clone, Default)]
 pub struct PluginPageState {
@@ -712,7 +731,12 @@ pub struct PluginPageState {
     pub selected_rows_multi: HashMap<String, BTreeSet<String>>,
     pub table_sorts: HashMap<String, (String, bool)>,
     pub tree_expanded: HashMap<String, bool>,
+    pub overlays: HashMap<String, PluginOverlayTrack>,
     pub page: Option<PluginUiPage>,
+    pub page_render_seq: u64,
+    pub mount_id: u64,
+    pub is_mounted: bool,
+    pub pending_first_render: bool,
     pub loading: bool,
     pub error: Option<String>,
     pub in_flight_render_id: u64,
@@ -3184,6 +3208,8 @@ pub struct AiState {
     pub loaded_skills: Vec<floatsuite_core::agent_resources::AgentSkill>,
     /// Active AI tool permission mode (`仅可查看` / `工作区内修改` [default] / `完全权限`).
     pub permission_mode: crate::ai_tools::AiPermissionMode,
+    /// Shared atomic mirror of `permission_mode` read live by in-flight AI tool executions.
+    pub live_permission_mode: Arc<std::sync::atomic::AtomicU8>,
     token_cache: RefCell<AiTokenCache>,
 }
 
@@ -3520,6 +3546,7 @@ pub struct FloatSuiteApp {
     pub plugin_pages: HashMap<String, PluginPageState>,
     pub plugin_badges: HashMap<String, SidebarBadge>,
     pub plugin_page_render_seq: u64,
+    pub active_rendered_plugin_id: Option<String>,
     pub ai: AiState,
     ai_request_seq: u64,
     ai_session_gen_seq: u64,
@@ -3798,6 +3825,7 @@ impl FloatSuiteApp {
             plugin_pages: HashMap::new(),
             plugin_badges: HashMap::new(),
             plugin_page_render_seq: 0,
+            active_rendered_plugin_id: None,
             ai: AiState::default(),
             ai_request_seq: 0,
             ai_session_gen_seq: 0,
@@ -4084,6 +4112,7 @@ impl FloatSuiteApp {
         };
         self.backend.load_ai_sessions(true);
         self.plugin_pages.clear();
+        self.active_rendered_plugin_id = None;
         self.plugin_badges.clear();
         // Purge plugin notices from the previous workspace so their actions cannot target
         // unloaded or wrong-workspace plugins.
@@ -5298,6 +5327,7 @@ impl FloatSuiteApp {
         self.plugins.selected_id = None;
         self.plugins.logs.clear();
         self.plugin_pages.clear();
+        self.active_rendered_plugin_id = None;
         self.plugin_badges.clear();
         self.notices.items.retain(|n| n.source_plugin_id.is_none());
         self.reload_plugins_with_workspace_config();
@@ -7668,17 +7698,109 @@ impl FloatSuiteApp {
         bundle_dir_for_entry(path).is_some()
     }
 
-    fn build_plugin_ui_context(&self, plugin_id: &str) -> PluginUiContext {
-        let values = self
-            .plugin_pages
-            .get(plugin_id)
-            .map(|st| st.values.clone())
-            .unwrap_or_default();
+    fn build_plugin_ui_context(&mut self, plugin_id: &str) -> PluginUiContext {
+        let workspace_name = self.workspace.as_ref().map(|ws| ws.name.clone());
+        let entry = self.plugin_pages.entry(plugin_id.to_owned()).or_default();
+        if entry.mount_id == 0 {
+            entry.mount_id = 1;
+            entry.is_mounted = true;
+            entry.pending_first_render = true;
+        }
+        let is_first_render = entry.pending_first_render;
+        entry.pending_first_render = false;
+        let mount_id = entry.mount_id;
+        let values = entry.values.clone();
         PluginUiContext {
-            workspace_name: self.workspace.as_ref().map(|ws| ws.name.clone()),
+            workspace_name,
             values,
             tasks: Vec::new(),
+            page: floatsuite_plugin::PluginUiPageMeta {
+                id: plugin_id.to_owned(),
+                mount_id,
+                is_first_render,
+            },
         }
+    }
+
+    /// Returns the plugin ID of the currently active `TabKind::Plugin` tab (including global
+    /// symlinked bundles), or `None` when another tab or welcome screen is active.
+    pub fn active_plugin_page_id(&self) -> Option<String> {
+        let tid = self.active_tab_id?;
+        let tab = self.tabs.iter().find(|t| t.id == tid)?;
+        let TabKind::Plugin(pt_id) = tab.kind else {
+            return None;
+        };
+        let bundle_dir = &self.plugin_tabs.get(&pt_id)?.bundle_dir;
+        self.plugin_info_for_path(bundle_dir)
+            .filter(|p| p.has_render_hook)
+            .map(|p| p.manifest.id.clone())
+    }
+
+    /// Synchronizes plugin page mount / unmount lifecycle transitions during UI rendering:
+    /// - Leaving a plugin tab closes any open `ui.drawer` / `ui.dialog` immediately, marks it
+    ///   dismissed at the current snapshot (preventing any flash if switching back before async
+    ///   re-render completes), and dispatches its `closeEvent` with `{ id, open: false, reason: "page_leave" }`.
+    /// - Entering / re-entering a plugin tab bumps `ctx.page.mountId`, sets `isFirstRender = true`,
+    ///   and schedules a fresh `render(ctx)`.
+    pub fn sync_active_plugin_page_lifecycle(&mut self, ui: &mut cpui::Ui<'_>) {
+        let next_pid = self.active_plugin_page_id();
+        if self.active_rendered_plugin_id == next_pid {
+            return;
+        }
+        if let Some(prev_pid) = self.active_rendered_plugin_id.take() {
+            let mut close_events: Vec<(String, String)> = Vec::new();
+            if let Some(entry) = self.plugin_pages.get_mut(&prev_pid) {
+                entry.is_mounted = false;
+                let seq = entry.page_render_seq;
+                for track in entry.overlays.values_mut() {
+                    if track.host_open {
+                        let cpui_key = if track.is_drawer {
+                            format!("pdrawer:{prev_pid}:{}", track.node_id)
+                        } else {
+                            format!("plugin_dlg_{prev_pid}_{}", track.node_id)
+                        };
+                        ui.close_dialog(cpui_key.as_str());
+                        track.host_open = false;
+                        track.dismissed_at_seq = Some(seq);
+                        if let Some(ev) = track
+                            .close_event
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            close_events.push((track.node_id.clone(), ev.to_owned()));
+                        }
+                    }
+                }
+            }
+            for (node_id, ev) in close_events {
+                self.dispatch_plugin_page_event(
+                    &prev_pid,
+                    &ev,
+                    serde_json::json!({
+                        "id": node_id,
+                        "open": false,
+                        "reason": "page_leave",
+                    }),
+                );
+            }
+        }
+        if let Some(ref pid) = next_pid {
+            let needs_immediate_render = {
+                let entry = self.plugin_pages.entry(pid.clone()).or_default();
+                if !entry.is_mounted {
+                    entry.is_mounted = true;
+                    entry.mount_id = entry.mount_id.saturating_add(1);
+                    entry.pending_first_render = true;
+                    !entry.loading
+                } else {
+                    false
+                }
+            };
+            if needs_immediate_render {
+                self.request_plugin_page_render(pid);
+            }
+        }
+        self.active_rendered_plugin_id = next_pid;
     }
 
     /// Schedules an asynchronous `render(ctx)` execution for `plugin_id` on the background pool.
@@ -7784,6 +7906,7 @@ impl FloatSuiteApp {
             Some(st) => {
                 !st.loading
                     && (st.page.is_none() && st.error.is_none()
+                        || st.pending_first_render
                         || st.rendered_reload_gen != reload_gen
                         || st.rendered_state_rev != live_rev
                         || st.rendered_state_rev != st.latest_state_rev)
@@ -9680,12 +9803,23 @@ impl FloatSuiteApp {
             notice_sink: None,
             allow_workspace_writes: self.workspace_trusted,
             permission_mode: self.ai.permission_mode,
+            live_permission_mode: Some(Arc::clone(&self.ai.live_permission_mode)),
         })
     }
 
     /// Switches the active AI tool permission mode (`仅可查看` / `工作区内修改` / `完全权限`).
+    /// Takes effect immediately even for an already-running AI turn, and auto-approves any
+    /// pending confirmation dialog when switching to `FullAccess`.
     pub fn set_ai_permission_mode(&mut self, mode: crate::ai_tools::AiPermissionMode) {
         self.ai.permission_mode = mode;
+        self.ai
+            .live_permission_mode
+            .store(mode.as_u8(), std::sync::atomic::Ordering::Release);
+        if mode == crate::ai_tools::AiPermissionMode::FullAccess
+            && self.ai.pending_write_approval.is_some()
+        {
+            self.resolve_ai_write_approval(crate::ai_tools::AiWriteApprovalDecision::AllowSession);
+        }
         self.status_message = Some(format!("AI 权限模式已切换为「{}」", mode.label()));
     }
 
@@ -18836,9 +18970,14 @@ impl FloatSuiteApp {
                                 b.global_write_approved_for_session
                             }
                         });
+                    let full_access =
+                        self.ai.permission_mode == crate::ai_tools::AiPermissionMode::FullAccess;
                     if !active_matches && bg_approved.is_none() {
                         let _ = reply_tx.send(crate::ai_tools::AiWriteApprovalDecision::Deny);
-                    } else if (active_matches && active_approved) || bg_approved == Some(true) {
+                    } else if full_access
+                        || (active_matches && active_approved)
+                        || bg_approved == Some(true)
+                    {
                         let _ =
                             reply_tx.send(crate::ai_tools::AiWriteApprovalDecision::AllowSession);
                     } else {
@@ -19731,6 +19870,7 @@ impl FloatSuiteApp {
                         match result {
                             Ok(page) => {
                                 entry.page = page;
+                                entry.page_render_seq = entry.page_render_seq.saturating_add(1);
                                 entry.error = None;
                             }
                             Err(err) => {
@@ -19779,6 +19919,8 @@ impl FloatSuiteApp {
                                 if is_latest {
                                     if outcome.page.is_some() {
                                         entry.page = outcome.page;
+                                        entry.page_render_seq =
+                                            entry.page_render_seq.saturating_add(1);
                                     }
                                     entry.error = None;
                                 }

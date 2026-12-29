@@ -6831,6 +6831,7 @@ mod tests {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: crate::ai_tools::AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: None,
             notice_sink: None,
         };
         let messages = vec![AiWireMessage {
@@ -7029,6 +7030,7 @@ mod tests {
             global_write_approver: None,
             allow_workspace_writes: true,
             permission_mode: crate::ai_tools::AiPermissionMode::WorkspaceWrite,
+            live_permission_mode: None,
             notice_sink: None,
         };
         let messages = vec![

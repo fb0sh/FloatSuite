@@ -56,8 +56,8 @@
 | 组件 | 精确签名 | 常用选项 |
 | --- | --- | --- |
 | `ui.tabs` | `ui.tabs(id, items, opts?)` | `items: [{ id, label, badge?, children }]`，`{ active?, event?, stateKey? }` |
-| `ui.drawer` / `ui.sheet` | `ui.drawer(id, opts)` | `{ title, subtitle?, open, side?: "right"\|"left"\|"top"\|"bottom", size?: 460, closeEvent?, body, footer }`（宽表侧滑详情首选！） |
-| `ui.dialog` | `ui.dialog(id, opts)` | `{ title, subtitle?, open, width?, closeEvent?, body, footer }` |
+| `ui.drawer` / `ui.sheet` | `ui.drawer(id, opts)` | `{ title, subtitle?, open, side?: "right"\|"left"\|"top"\|"bottom", size?: 460, closeEvent?, body, footer }`（内置右上角 `✕`，点 `✕`/遮罩/`Esc`/切页均自动派发 `closeEvent` `{ id, open: false, reason }`，同 `id` 可反复打开） |
+| `ui.dialog` | `ui.dialog(id, opts)` | `{ title, subtitle?, open, width?, closeEvent?, body, footer }`（关闭与切页同样自动派发 `closeEvent`） |
 | `ui.dropdown` | `ui.dropdown(id, label, items, opts?)` | `items: [{ id, label, icon?, danger?, separator?, children?, payload? }]`，`{ variant?, icon?, iconOnly?, tooltip? }` |
 | `ui.popover` | `ui.popover(id, label, children, opts?)` | `{ variant?, icon?, iconOnly?, width?, side?, tooltip? }`（筛选面板/快捷配置气泡） |
 | `ui.hoverCard` | `ui.hoverCard(trigger, children, opts?)` | `{ width?, side? }`（悬停预览卡片） |

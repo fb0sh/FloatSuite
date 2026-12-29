@@ -4506,6 +4506,15 @@ pub struct PluginTaskSummary {
     pub result: Option<serde_json::Value>,
 }
 
+/// Page mount metadata exposed to `render(ctx)` as `ctx.page = { id, mountId, isFirstRender }`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUiPageMeta {
+    pub id: String,
+    pub mount_id: u64,
+    pub is_first_render: bool,
+}
+
 /// Context passed into `render(ctx)` and `onEvent(eventId, payload, ctx)`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PluginUiContext {
@@ -4513,6 +4522,8 @@ pub struct PluginUiContext {
     pub values: std::collections::HashMap<String, serde_json::Value>,
     #[serde(default)]
     pub tasks: Vec<PluginTaskSummary>,
+    #[serde(default)]
+    pub page: PluginUiPageMeta,
 }
 
 /// Outcome returned from executing a plugin UI event (`onEvent`) plus the freshly rendered page.

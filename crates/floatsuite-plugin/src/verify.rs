@@ -19,7 +19,8 @@ use crate::scope::ScopeMatcher;
 use crate::tasks::PluginTaskManager;
 use crate::types::{
     HeaderEdit, PluginInfo, PluginLogEntry, PluginLogLevel, PluginOrigin, PluginStatus,
-    PluginTaskStatus, PluginUiContext, PluginUiNode, PluginUiPage, RequestHookInput,
+    PluginTaskStatus, PluginUiContext, PluginUiNode, PluginUiPage, PluginUiPageMeta,
+    RequestHookInput,
     RequestHookMeta, RequestPatch, ResponseHookInput, ResponseHookMeta,
 };
 
@@ -341,6 +342,11 @@ pub fn check_plugin_source(
         workspace_name: opts.workspace_name.or_else(|| Some("workspace".to_owned())),
         values: opts.initial_values,
         tasks: Vec::new(),
+        page: PluginUiPageMeta {
+            id: compiled.manifest.id.clone(),
+            mount_id: 1,
+            is_first_render: true,
+        },
     };
 
     // 2. Empty-state render(ctx) check (always runs when render() is exported).
@@ -2281,17 +2287,23 @@ export function onEvent() { return {}; }
             rep.warnings
         );
 
-        // `ui.text(..., { size: "sm" | "lg" | 14 })` must accept both string aliases and numeric px.
+        // `ui.text(..., { size: "sm" | "lg" | 14 })` AND raw JSON `{ type: "text", size: "sm" }`
+        // must both accept string aliases & numeric px, and `ctx.page` must be populated.
         let size_src = r#"
 export const manifest = { id: "text-size", name: "Text Size", version: "1.0.0", scopes: [] };
-export function render() {
+export function render(ctx) {
   const ui = floatsuite.ui;
+  if (!ctx.page || ctx.page.id !== "text-size" || ctx.page.mountId !== 1 || ctx.page.isFirstRender !== true) {
+    throw new Error("missing ctx.page metadata: " + JSON.stringify(ctx.page));
+  }
   return ui.page({
     layout: "full",
     body: [
       ui.text("small", { size: "sm" }),
       ui.text("large", { size: "lg" }),
-      ui.text("exact", { size: 14 })
+      ui.text("exact", { size: 14 }),
+      { type: "text", text: "raw-sm", size: "sm" },
+      { type: "icon", name: "info", size: "lg" }
     ]
   });
 }

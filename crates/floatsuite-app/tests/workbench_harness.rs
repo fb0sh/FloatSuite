@@ -12351,6 +12351,169 @@ export function onEvent(eventId, payload) {
     });
 }
 
+#[test]
+fn plugin_drawer_reopens_same_id_dispatches_close_on_tab_leave_and_exposes_ctx_page() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle = dir.path().join(".floatsuite/plugins/drawer-lifecycle.plugin");
+    fs::create_dir_all(&bundle).expect("mkdir plugin");
+    fs::write(
+        bundle.join("package.json"),
+        r#"{
+  "name": "drawer-lifecycle",
+  "version": "1.0.0",
+  "main": "index.js",
+  "floatsuite": { "id": "drawer-lifecycle", "name": "抽屉生命周期验证" }
+}"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        bundle.join("index.js"),
+        r#"
+export function render(ctx) {
+  const ui = floatsuite.ui;
+  const pageMeta = ctx.page || { id: "", mountId: 0, isFirstRender: false };
+  const sel = (ctx.values && ctx.values.sel) || null;
+  const closeReasons = (ctx.values && ctx.values.closeReasons) || [];
+  return ui.page({
+    layout: "full",
+    body: [
+      ui.row([
+        ui.button("pick_a", "选中 A", { variant: "outline" }),
+        ui.button("pick_b", "选中 B", { variant: "outline" }),
+        ui.text("mount=" + pageMeta.mountId + " first=" + pageMeta.isFirstRender),
+        ui.text("closes=" + closeReasons.join(",")),
+      ]),
+      ui.drawer("detail_drawer", {
+        title: "节点详情",
+        open: !!sel,
+        side: "right",
+        size: 400,
+        closeEvent: "clear_sel",
+        body: [ui.text(sel ? ("详情内容: " + sel) : "空")],
+      }),
+    ],
+  });
+}
+
+export function onEvent(eventId, payload, ctx) {
+  if (eventId === "pick_a") {
+    return { setValues: { sel: "APP_A" } };
+  } else if (eventId === "pick_b") {
+    return { setValues: { sel: "APP_B" } };
+  } else if (eventId === "clear_sel") {
+    const reasons = ((ctx && ctx.values && ctx.values.closeReasons) || []).slice();
+    reasons.push((payload && payload.reason) || "unknown");
+    return { setValues: { sel: null, closeReasons: reasons } };
+  }
+  return {};
+}
+"#,
+    )
+    .expect("write index.js");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "drawer-lifecycle")
+    });
+
+    h.app.open_plugin_bundle_tab(bundle.clone());
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Button, "选中 A").is_some()
+            && h.find(Role::Label, "mount=1 first=true").is_some()
+    });
+
+    // 1) Click "选中 A" -> drawer opens with APP_A!
+    h.click(Role::Button, "选中 A");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "详情内容: APP_A").is_some()
+    });
+
+    // 2) Close drawer via built-in header ✕ button -> dispatches `closeEvent` (`reason: "dismiss"`),
+    //    and subsequent render on the same mount reports `mount=1 first=false`.
+    h.click(Role::Button, "关闭抽屉 节点详情");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "closes=dismiss").is_some()
+            && h.find(Role::Label, "mount=1 first=false").is_some()
+            && h.find(Role::Label, "详情内容: APP_A").is_none()
+    });
+
+    // 3) Click "选中 B" -> REOPENS drawer cleanly with the EXACT SAME drawer id ("detail_drawer")!
+    h.click(Role::Button, "选中 B");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "详情内容: APP_B").is_some()
+    });
+
+    // 4) Close drawer via Escape key -> `ui.dialog_dismissed` checked AFTER `sh.children` catches it
+    //    and dispatches `closeEvent` (`reason: "dismiss"`), allowing subsequent reopens!
+    h.key(Key::Escape);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "closes=dismiss,dismiss").is_some()
+            && h.find(Role::Label, "详情内容: APP_B").is_none()
+    });
+
+    // 5) Open drawer again with APP_A, then switch away to History tab while drawer is open!
+    h.click(Role::Button, "选中 A");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "详情内容: APP_A").is_some()
+    });
+
+    let plugin_tab_id = h.app.active_tab_id.expect("plugin tab active");
+    h.app.open_history_tab();
+    h.frame();
+    // Wait briefly for async `page_leave` closeEvent to finish on plugin worker thread.
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugin_pages
+            .get("drawer-lifecycle")
+            .is_some_and(|st| !st.loading)
+    });
+
+    // 6) Switch BACK to plugin tab:
+    //    - `page_leave` closeEvent was dispatched when leaving -> drawer stays CLOSED (zero flash!)
+    //    - `ctx.page.mountId` incremented to 2 with `isFirstRender = true`!
+    h.app.active_tab_id = Some(plugin_tab_id);
+    h.frame();
+    assert!(
+        h.find(Role::Label, "详情内容: APP_A").is_none(),
+        "drawer must NOT flash open on the very first frame back to plugin tab"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        h.app.poll_backend();
+        h.frame();
+        if h.find(Role::Label, "mount=2 first=true").is_some()
+            && h.find(Role::Label, "closes=dismiss,dismiss,page_leave")
+                .is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let labels: Vec<String> = h
+        .all(Role::Label)
+        .into_iter()
+        .filter_map(|n| n.name().map(str::to_owned))
+        .collect();
+    assert!(
+        h.find(Role::Label, "mount=2 first=true").is_some()
+            && h.find(Role::Label, "closes=dismiss,dismiss,page_leave")
+                .is_some(),
+        "expected mount=2 first=true and page_leave close, got labels={labels:?}, page_state={:?}",
+        h.app.plugin_pages.get("drawer-lifecycle").map(|s| (s.mount_id, s.is_mounted, s.pending_first_render, s.loading, &s.error))
+    );
+    assert!(
+        h.find(Role::Label, "详情内容: APP_A").is_none(),
+        "drawer must remain closed after returning to plugin tab"
+    );
+}
+
 
 
 

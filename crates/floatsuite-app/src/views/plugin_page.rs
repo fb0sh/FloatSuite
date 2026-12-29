@@ -389,6 +389,7 @@ pub fn show_plugin_bundle_tab(
             Some(st) => {
                 !st.loading
                     && (st.page.is_none() && st.error.is_none()
+                        || st.pending_first_render
                         || st.rendered_reload_gen != reload_gen
                         || st.rendered_state_rev != live_rev
                         || st.rendered_state_rev != st.latest_state_rev)
@@ -785,6 +786,7 @@ pub fn show_plugin_bundle_tab(
                     entry.table_sorts.clear();
                     entry.tree_expanded.clear();
                     entry.collapse_open.clear();
+                    entry.overlays.clear();
                 }
                 app.clear_plugin_page_state(&pid);
             }
@@ -3876,26 +3878,33 @@ fn render_node_with_state_key(
             footer,
         } => {
             let dlg_key = format!("plugin_dlg_{plugin_id}_{id}");
-            let was_open = ui.local(("pdlg_prev", plugin_id, id.as_str()), || false);
-            if *open && !was_open {
-                ui.open_dialog(dlg_key.as_str());
-            } else if !*open && was_open {
-                ui.close_dialog(dlg_key.as_str());
-            }
-            ui.local_mut(
-                ("pdlg_prev", plugin_id, id.as_str()),
-                || false,
-                |v| *v = *open,
-            );
-            let is_open_now = ui.is_dialog_open(dlg_key.as_str());
-            if *open && !is_open_now && was_open
-                && let Some(ev) = close_event.as_deref().filter(|s| !s.trim().is_empty())
+            let track_key = format!("dialog:{id}");
+            let cur_seq = page_state.page_render_seq;
             {
-                *out_action = Some(PluginPageAction::DispatchEvent {
-                    plugin_id: plugin_id.to_owned(),
-                    event_id: ev.to_owned(),
-                    payload: serde_json::json!({ "id": id, "open": false }),
-                });
+                let track = page_state
+                    .overlays
+                    .entry(track_key.clone())
+                    .or_insert_with(|| crate::state::PluginOverlayTrack {
+                        is_drawer: false,
+                        node_id: id.clone(),
+                        ..Default::default()
+                    });
+                track.is_drawer = false;
+                track.node_id.clone_from(id);
+                track.close_event.clone_from(close_event);
+                if *open {
+                    if !track.host_open && track.dismissed_at_seq != Some(cur_seq) {
+                        ui.open_dialog(dlg_key.as_str());
+                        track.host_open = true;
+                        track.dismissed_at_seq = None;
+                    }
+                } else {
+                    if track.host_open || ui.is_dialog_open(dlg_key.as_str()) {
+                        ui.close_dialog(dlg_key.as_str());
+                    }
+                    track.host_open = false;
+                    track.dismissed_at_seq = None;
+                }
             }
             let dlg_w = width.unwrap_or(520.0).clamp(280.0, 960.0);
             let mut close_clicked = false;
@@ -3967,13 +3976,27 @@ fn render_node_with_state_key(
                         }
                     });
             });
-            if close_clicked {
-                ui.close_dialog(dlg_key.as_str());
-                if let Some(ev) = close_event.as_deref().filter(|s| !s.trim().is_empty()) {
+            // Check dismissal AFTER `ui.dialog(...).children(...)` per cpui contract.
+            let dismissed_now = close_clicked || ui.dialog_dismissed(dlg_key.as_str());
+            if dismissed_now {
+                if close_clicked {
+                    ui.close_dialog(dlg_key.as_str());
+                }
+                if let Some(track) = page_state.overlays.get_mut(&track_key) {
+                    track.host_open = false;
+                    track.dismissed_at_seq = Some(cur_seq);
+                }
+                if let Some(ev) = close_event.as_deref().filter(|s| !s.trim().is_empty())
+                    && out_action.is_none()
+                {
                     *out_action = Some(PluginPageAction::DispatchEvent {
                         plugin_id: plugin_id.to_owned(),
                         event_id: ev.to_owned(),
-                        payload: serde_json::json!({ "id": id, "open": false }),
+                        payload: serde_json::json!({
+                            "id": id,
+                            "open": false,
+                            "reason": "dismiss",
+                        }),
                     });
                 }
             }
@@ -4047,35 +4070,83 @@ fn render_node_with_state_key(
             footer,
         } => {
             let sheet_key = format!("pdrawer:{plugin_id}:{id}");
-            let mut prev_open = ui.local(("pdrawer_open", plugin_id, id.as_str()), || false);
-            if *open && !prev_open {
-                ui.open_dialog(sheet_key.as_str());
-                prev_open = true;
-            } else if !*open && prev_open {
-                ui.close_dialog(sheet_key.as_str());
-                prev_open = false;
+            let track_key = format!("drawer:{id}");
+            let cur_seq = page_state.page_render_seq;
+            {
+                let track = page_state
+                    .overlays
+                    .entry(track_key.clone())
+                    .or_insert_with(|| crate::state::PluginOverlayTrack {
+                        is_drawer: true,
+                        node_id: id.clone(),
+                        ..Default::default()
+                    });
+                track.is_drawer = true;
+                track.node_id.clone_from(id);
+                track.close_event.clone_from(close_event);
+                if *open {
+                    if !track.host_open && track.dismissed_at_seq != Some(cur_seq) {
+                        ui.open_dialog(sheet_key.as_str());
+                        track.host_open = true;
+                        track.dismissed_at_seq = None;
+                    }
+                } else {
+                    if track.host_open || ui.is_dialog_open(sheet_key.as_str()) {
+                        ui.close_dialog(sheet_key.as_str());
+                    }
+                    track.host_open = false;
+                    track.dismissed_at_seq = None;
+                }
             }
-            let mut dismissed_now = false;
-            if ui.dialog_dismissed(sheet_key.as_str()) {
-                prev_open = false;
-                dismissed_now = true;
-            }
-            ui.local_mut(("pdrawer_open", plugin_id, id.as_str()), || false, |s| {
-                *s = prev_open;
-            });
 
             let mut sh = ui.sheet(sheet_key.as_str()).side(to_cpui_side(*side));
-            if !title.trim().is_empty() {
-                sh = sh.title(title.as_str());
-            }
-            if let Some(sub) = subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
-                sh = sh.description(sub);
-            }
             if let Some(sz) = *size {
                 sh = sh.size(sz.clamp(220.0, 920.0));
             }
+            let mut close_clicked = false;
+            let has_header = !title.trim().is_empty()
+                || subtitle.as_deref().is_some_and(|s| !s.trim().is_empty());
             sh.children(|ui| {
                 ui.column().fill().min_w(0).min_h(0).gap(10).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(8)
+                        .children(|ui| {
+                            ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+                                if !title.trim().is_empty() {
+                                    ui.text(title.as_str()).text_size(14.5).font_semibold();
+                                }
+                                if let Some(sub) =
+                                    subtitle.as_deref().filter(|s| !s.trim().is_empty())
+                                {
+                                    ui.text(sub).text_size(11.5).muted();
+                                }
+                            });
+                            with_chrome_icons(ui, |ui| {
+                                let aria = if title.trim().is_empty() {
+                                    format!("关闭抽屉 {id}")
+                                } else {
+                                    format!("关闭抽屉 {title}")
+                                };
+                                if ui
+                                    .button("关闭")
+                                    .icon(IconName::Close)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .aria_label(aria.as_str())
+                                    .tooltip("关闭")
+                                    .clicked()
+                                {
+                                    close_clicked = true;
+                                }
+                            });
+                        });
+                    if has_header {
+                        ui.separator();
+                    }
                     ui.scroll()
                         .fill()
                         .min_w(0)
@@ -4113,15 +4184,30 @@ fn render_node_with_state_key(
                     }
                 });
             });
-            if dismissed_now
-                && let Some(ev) = close_event.as_deref().filter(|s| !s.trim().is_empty())
-                && out_action.is_none()
-            {
-                *out_action = Some(PluginPageAction::DispatchEvent {
-                    plugin_id: plugin_id.to_owned(),
-                    event_id: ev.to_owned(),
-                    payload: serde_json::json!({ "id": id, "open": false }),
-                });
+            // Check dismissal AFTER `sh.children(...)` per cpui contract (otherwise Escape &
+            // scrim clicks are missed and `prev_open` stays stuck `true` forever).
+            let dismissed_now = close_clicked || ui.dialog_dismissed(sheet_key.as_str());
+            if dismissed_now {
+                if close_clicked {
+                    ui.close_dialog(sheet_key.as_str());
+                }
+                if let Some(track) = page_state.overlays.get_mut(&track_key) {
+                    track.host_open = false;
+                    track.dismissed_at_seq = Some(cur_seq);
+                }
+                if let Some(ev) = close_event.as_deref().filter(|s| !s.trim().is_empty())
+                    && out_action.is_none()
+                {
+                    *out_action = Some(PluginPageAction::DispatchEvent {
+                        plugin_id: plugin_id.to_owned(),
+                        event_id: ev.to_owned(),
+                        payload: serde_json::json!({
+                            "id": id,
+                            "open": false,
+                            "reason": "dismiss",
+                        }),
+                    });
+                }
             }
         }
         PluginUiNode::Dropdown {
