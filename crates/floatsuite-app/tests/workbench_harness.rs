@@ -68,7 +68,9 @@ fn sidebar_opens_http_and_text_files_toggles_collapse_and_bottom_terminal() {
     let saved_notes = fs::read_to_string(&notes_path).expect("read saved notes.md");
     assert_eq!(saved_notes, "hello world");
 
-    // Clicking login.http in tree opens a Repeater tab
+    // Expand pinned `requests` folder and click `login.http` -> opens a Repeater tab
+    h.click(Role::TreeItem, "requests");
+    h.frame();
     assert!(h.find(Role::TreeItem, "login.http").is_some());
     h.click(Role::TreeItem, "login.http");
     assert!(h.find(Role::Button, "发送").is_some());
@@ -578,6 +580,8 @@ fn repeater_sends_request_to_local_mock_server_and_steps_session_history() {
         Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
+    h.click(Role::TreeItem, "requests");
+    h.frame();
     h.click(Role::TreeItem, "test.http");
     assert!(h.find(Role::Button, "发送").is_some());
 
@@ -699,6 +703,8 @@ fn unreadable_file_shows_banner_and_repeater_rejects_invalid_port_in_ui() {
     // 2) Repeater hides manual Save button & "未保存" badge (edits auto-save silently when valid),
     //    while still refusing to send or overwrite disk when port input is invalid ("+443" / "abc").
     let orig_http = fs::read_to_string(&http_path).expect("read original bad-port.http");
+    h.click(Role::TreeItem, "requests");
+    h.frame();
     h.click(Role::TreeItem, "bad-port.http");
     assert!(
         h.find(Role::Button, "保存").is_none(),
@@ -1115,11 +1121,13 @@ fn sidebar_shows_expanded_dot_floatsuite_above_project_files_and_opens_history_f
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // Virtual global `~/.floatsuite` is mounted above project `.floatsuite` (which has `plugins`,
-    // `repeater`, `history.flow`, and NO `config/` folder).
+    // `.floatsuite` is pinned at #1 by default (collapsed initially, zero duplicate below);
+    // expanding `.floatsuite` reveals `plugins`, `requests`, `history.flow`, and NO `config/` folder.
     assert!(h.find(Role::TreeItem, "~/.floatsuite").is_some());
     assert!(h.find(Role::TreeItem, ".floatsuite").is_some());
     assert!(h.find(Role::TreeItem, "config").is_none());
+    h.click(Role::TreeItem, ".floatsuite");
+    h.frame();
     assert!(h.find(Role::TreeItem, "plugins").is_some());
     assert!(h.find(Role::TreeItem, "proxy.toml").is_none());
     assert!(!tree_item_centers(&h, "requests").is_empty());
@@ -2121,17 +2129,17 @@ fn sidebar_single_click_expands_folder_shift_multi_select_and_config_hot_reload(
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
 
-    // 1) Clicking `.floatsuite` folder row body collapses it; clicking again expands it.
-    assert!(h.find(Role::TreeItem, "plugins").is_some());
-    h.click(Role::TreeItem, ".floatsuite");
-    assert!(
-        h.find(Role::TreeItem, "plugins").is_none(),
-        "single-clicking folder row body must collapse it"
-    );
+    // 1) `.floatsuite` starts pinned & collapsed at #1; clicking its row expands it, clicking again collapses it.
+    assert!(h.find(Role::TreeItem, "plugins").is_none());
     h.click(Role::TreeItem, ".floatsuite");
     assert!(
         h.find(Role::TreeItem, "plugins").is_some(),
         "single-clicking collapsed folder row body must expand it"
+    );
+    h.click(Role::TreeItem, ".floatsuite");
+    assert!(
+        h.find(Role::TreeItem, "plugins").is_none(),
+        "single-clicking expanded folder row body must collapse it"
     );
 
     // 2) Shift-clicking selects a range of multiple files in the sidebar tree without opening
@@ -3055,6 +3063,8 @@ fn workspace_file_watcher_live_syncs_open_file_stream_proxy_repeater_and_tree() 
 
     // Open the file tab, .http Repeater tab, and stream.proxy tab.
     h.click(Role::TreeItem, "notes.md");
+    h.click(Role::TreeItem, "requests");
+    h.frame();
     h.click(Role::TreeItem, "demo.http");
     click_first_tree_item(&mut h, "stream.proxy");
     h.frame();
@@ -4499,6 +4509,8 @@ export function onEvent(eventId, payload, ctx) {
     );
     assert!(!ws_a.path().join(".floatsuite/data.db").exists());
     assert!(ws_a.path().join(".floatsuite/data").is_dir());
+    h.click(Role::TreeItem, ".floatsuite");
+    h.frame();
     assert!(
         !tree_item_centers(&h, "data").is_empty(),
         "sidebar should list .floatsuite/data directory"
@@ -5797,8 +5809,15 @@ export function render() {
         "ordinary folder single-click should still expand as before"
     );
 
-    // 2) Designated package directory `shiro-pack.plugin`:
-    //    Clicking the row selects & opens the plugin Render page WITHOUT expanding the directory!
+    // 2) Expand pinned `.floatsuite` -> `plugins` and verify designated package directory
+    //    `shiro-pack.plugin` opens Render page on row click WITHOUT expanding!
+    h.app
+        .pinned_tree_expanded
+        .insert(dir.path().join(".floatsuite"));
+    h.app
+        .pinned_tree_expanded
+        .insert(dir.path().join(".floatsuite/plugins"));
+    h.frame();
     let pkg_node = h
         .find(Role::TreeItem, "shiro-pack.plugin")
         .expect("shiro-pack.plugin tree item");
@@ -5841,7 +5860,7 @@ export function render() {
     h.frame();
     h.frame();
     assert!(
-        h.app.tree_expanded.contains(&bundle_dir),
+        h.app.pinned_tree_expanded.contains(&bundle_dir),
         "clicking leading chevron arrow must expand .plugin/ bundle"
     );
     assert!(
@@ -6373,8 +6392,11 @@ export function render() {
     assert!(h.find(Role::Button, "设置页导出 CA 证书").is_some());
     assert!(h.find(Role::Button, "TOML 源码模式").is_some());
 
-    // Collapse `~/.floatsuite` so `plugins` uniquely resolves to `.floatsuite/plugins` below.
+    // Collapse `~/.floatsuite` and expand pinned `.floatsuite` so `plugins` uniquely resolves.
     h.app.tree_expanded.remove(&h.app.global_dir.root);
+    h.app
+        .pinned_tree_expanded
+        .insert(dir.path().join(".floatsuite"));
     h.frame();
 
     // 3) Clicking the row body of `.floatsuite/plugins` opens Plugins management WITHOUT expanding `plugins`.
@@ -6395,7 +6417,7 @@ export function render() {
         Some(TabKind::Plugins)
     );
     assert!(
-        !h.app.tree_expanded.contains(&plugins_dir),
+        !h.app.pinned_tree_expanded.contains(&plugins_dir),
         "clicking .floatsuite/plugins row must open Plugins tab without expanding"
     );
     assert!(h.find(Role::TreeItem, "demo-tool.plugin").is_none());
@@ -6413,7 +6435,7 @@ export function render() {
     h.frame();
     h.frame();
     assert!(
-        h.app.tree_expanded.contains(&plugins_dir),
+        h.app.pinned_tree_expanded.contains(&plugins_dir),
         "clicking leading chevron arrow must expand .floatsuite/plugins"
     );
     let demo_rect = h
@@ -6905,7 +6927,10 @@ fn sidebar_drag_and_drop_moves_directories_and_plugins_between_workspace_and_glo
     // 2) Drag a `.plugin/` bundle from `.floatsuite/plugins/` onto `~/.floatsuite/plugins/` in
     //    the expanded bottom global dock and verify plugins hot-reload with the new global path.
     h.app
-        .tree_expanded
+        .pinned_tree_expanded
+        .insert(dir.path().join(".floatsuite"));
+    h.app
+        .pinned_tree_expanded
         .insert(dir.path().join(".floatsuite/plugins"));
     h.app.tree_expanded.insert(h.app.global_dir.root.clone());
     h.frame();
@@ -7633,6 +7658,8 @@ fn repeater_render_mode_displays_html_and_opens_system_browser_preview() {
         Setup::new().size(1280, 800),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
+    h.click(Role::TreeItem, "requests");
+    h.frame();
     h.click(Role::TreeItem, "portal.http");
     h.click(Role::Button, "发送");
     pump_until(&mut h, Duration::from_secs(5), |h| {
@@ -7689,27 +7716,32 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
     );
     h.frame();
 
-    // 1) Default sidebar pins (`chat`, `stream.proxy`, `repeater`, `site`, `history.flow`)
-    //    render via `ui.tree` above `.floatsuite` in that exact order.
-    let fs_y = h.get(Role::TreeItem, ".floatsuite").center().1;
+    // 1) Default sidebar pins (`.floatsuite` first, then `chat`, `stream.proxy`, `requests`,
+    //    `site`, `history.flow`) render via `ui.tree` in that exact order, and `.floatsuite` is
+    //    NOT duplicated below the divider while pinned!
+    let fs_pts = tree_item_centers(&h, ".floatsuite");
+    assert_eq!(fs_pts.len(), 1, ".floatsuite must appear once (pinned at #1, hidden below)");
+    let fs_y = fs_pts[0].1;
+    let notes_below_y = h.get(Role::TreeItem, "notes.md").center().1;
     let chat_pts = tree_item_centers(&h, "chat");
     let stream_pts = tree_item_centers(&h, "stream.proxy");
     let repeater_pts = tree_item_centers(&h, "requests");
     let site_pts = tree_item_centers(&h, "site");
     let hist_pts = tree_item_centers(&h, "history.flow");
-    assert_eq!(chat_pts.len(), 2, "chat should appear in both pinned and .floatsuite trees");
-    assert_eq!(stream_pts.len(), 2, "stream.proxy should appear in both pinned and .floatsuite trees");
-    assert_eq!(repeater_pts.len(), 2, "repeater should appear in both pinned and .floatsuite trees");
-    assert_eq!(site_pts.len(), 2, "site should appear in both pinned and .floatsuite trees");
-    assert_eq!(hist_pts.len(), 2, "history.flow should appear in both pinned and .floatsuite trees");
+    assert_eq!(chat_pts.len(), 1, "chat appears once in pinned while .floatsuite is collapsed/pinned");
+    assert_eq!(stream_pts.len(), 1);
+    assert_eq!(repeater_pts.len(), 1);
+    assert_eq!(site_pts.len(), 1);
+    assert_eq!(hist_pts.len(), 1);
     assert!(tree_item_centers(&h, "data.db").is_empty(), "data.db must no longer exist");
     assert!(
-        chat_pts[0].1 < stream_pts[0].1
+        fs_y < chat_pts[0].1
+            && chat_pts[0].1 < stream_pts[0].1
             && stream_pts[0].1 < repeater_pts[0].1
             && repeater_pts[0].1 < site_pts[0].1
             && site_pts[0].1 < hist_pts[0].1
-            && hist_pts[0].1 < fs_y,
-        "default pinned order must be chat -> stream.proxy -> repeater -> site -> history.flow above .floatsuite"
+            && hist_pts[0].1 < notes_below_y,
+        "default pinned order must be .floatsuite -> chat -> stream.proxy -> requests -> site -> history.flow above project files"
     );
 
     // Clicking pinned stream.proxy opens the Proxy tab directly.
@@ -7722,7 +7754,7 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
             .is_some_and(|t| t.kind == TabKind::Proxy)
     );
 
-    // 2) Right-click project file `notes.md` -> "置顶" pins it above `.floatsuite`; right-click
+    // 2) Right-click project file `notes.md` -> "置顶" pins it above project files; right-click
     //    pinned row -> "取消置顶" removes it.
     h.secondary_click(Role::TreeItem, "notes.md");
     h.frame();
@@ -7730,7 +7762,7 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
     h.frame();
     let notes_pts = tree_item_centers(&h, "notes.md");
     assert_eq!(notes_pts.len(), 2);
-    assert!(notes_pts[0].1 < fs_y);
+    assert!(notes_pts[0].1 < notes_pts[1].1);
 
     h.secondary_click_at(notes_pts[0]);
     h.frame();
@@ -7746,14 +7778,14 @@ fn sidebar_pins_default_items_toggles_custom_pin_and_responsive_split_with_ai_pa
     h.frame();
     let api_pts = tree_item_centers(&h, "api-specs");
     assert_eq!(api_pts.len(), 2);
-    assert!(api_pts[0].1 < fs_y);
+    assert!(api_pts[0].1 < api_pts[1].1);
     assert!(tree_item_centers(&h, "auth.json").is_empty());
 
     h.click_at(api_pts[0]);
     h.frame();
     let auth_pts = tree_item_centers(&h, "auth.json");
     assert_eq!(auth_pts.len(), 1);
-    assert!(auth_pts[0].1 < h.get(Role::TreeItem, ".floatsuite").center().1);
+    assert!(auth_pts[0].1 < api_pts[1].1);
     h.click_at(auth_pts[0]);
     h.frame();
     assert!(
@@ -7941,11 +7973,18 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
             .rect()
     };
 
-    // Default order: [chat, stream.proxy, repeater, site, history.flow]; pin `notes.md` to test
-    // drag & context-menu reordering.
+    // Default order: [.floatsuite, chat, stream.proxy, requests, site, history.flow]; pin `notes.md`
+    // to test drag & context-menu reordering.
     assert_eq!(
         pinned_names(&h.app),
-        vec!["chat", "stream.proxy", "requests", "site", "history.flow"]
+        vec![
+            ".floatsuite",
+            "chat",
+            "stream.proxy",
+            "requests",
+            "site",
+            "history.flow"
+        ]
     );
     fs::write(dir.path().join("notes.md"), "# notes").expect("write notes.md");
     h.app.refresh_file_tree();
@@ -7957,6 +7996,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     assert_eq!(
         pinned_names(&h.app),
         vec![
+            ".floatsuite",
             "chat",
             "stream.proxy",
             "requests",
@@ -7966,21 +8006,22 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
         ]
     );
 
-    // 1) Drag `notes.md` onto the upper half of `chat` -> moves `notes.md` to index 0.
+    // 1) Drag `notes.md` onto the upper half of `.floatsuite` -> moves `notes.md` to index 0.
     let notes_rect = top_pinned_rect(&h, "notes.md");
-    let chat_rect = top_pinned_rect(&h, "chat");
+    let fs_rect = top_pinned_rect(&h, ".floatsuite");
     h.drag_at(
         (
             notes_rect.x + notes_rect.w * 0.5,
             notes_rect.y + notes_rect.h * 0.5,
         ),
-        (chat_rect.x + chat_rect.w * 0.5, chat_rect.y + chat_rect.h * 0.2),
+        (fs_rect.x + fs_rect.w * 0.5, fs_rect.y + fs_rect.h * 0.2),
     );
     h.frame();
     assert_eq!(
         pinned_names(&h.app),
         vec![
             "notes.md",
+            ".floatsuite",
             "chat",
             "stream.proxy",
             "requests",
@@ -8006,6 +8047,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     assert_eq!(
         pinned_names(&h.app),
         vec![
+            ".floatsuite",
             "chat",
             "stream.proxy",
             "requests",
@@ -8027,6 +8069,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     assert_eq!(
         pinned_names(&h.app),
         vec![
+            ".floatsuite",
             "stream.proxy",
             "chat",
             "requests",
@@ -8056,6 +8099,7 @@ fn sidebar_pinned_items_support_drag_and_context_menu_reordering() {
     assert_eq!(
         pinned_names(&h.app),
         vec![
+            ".floatsuite",
             "stream.proxy",
             "chat",
             "requests",
@@ -8287,6 +8331,9 @@ export function render() {
         status_code: None,
         body_decompressed: false,
     });
+    // Unpin `.floatsuite` so `置顶` holds the upper badges and the lower `.floatsuite` tree holds
+    // the lower badges covered by the context menu.
+    h.app.toggle_sidebar_pin(dir.path().join(".floatsuite"));
     h.frame();
     h.frame();
 
@@ -8588,6 +8635,8 @@ fn sidebar_trailing_badge_stays_left_of_scrollbar_gutter() {
         Setup::new().size(1280, 620),
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
+    // Unpin `.floatsuite` so the main `.floatsuite` tree renders in the lower scrollable pane!
+    h.app.toggle_sidebar_pin(dir.path().join(".floatsuite"));
     h.app.history.total_count = 7;
     h.frame();
     h.frame();
@@ -8655,7 +8704,10 @@ fn sidebar_pinned_and_global_sections_push_dividers_past_legacy_fixed_caps() {
         FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
     );
     // 1) Pin & expand `big-pinned` (14 children -> ~450pt total). The pinned section must grow
-    //    well past the old 260pt ceiling so `p-13.js` is rendered directly without cramped clipping.
+    //    well past the old 260pt ceiling so `p-13.js` is rendered directly without cramped clipping,
+    //    pushing the lower project file tree cleanly beneath it.
+    fs::write(dir.path().join("README.md"), "# demo").expect("write readme");
+    h.app.refresh_file_tree();
     h.app.toggle_sidebar_pin(pinned_folder.clone());
     h.app.pinned_tree_expanded.insert(pinned_folder.clone());
     h.frame();
@@ -8678,15 +8730,15 @@ fn sidebar_pinned_and_global_sections_push_dividers_past_legacy_fixed_caps() {
         pinned_span > 300.0,
         "expanded pinned folder should push divider past legacy 260pt cap (span={pinned_span})"
     );
-    let main_floatsuite_row = h
+    let main_readme_row = h
         .all(Role::TreeItem)
         .into_iter()
-        .find(|el| el.name() == Some(".floatsuite"))
-        .expect(".floatsuite visible")
+        .find(|el| el.name() == Some("README.md"))
+        .expect("README.md visible in lower project tree")
         .rect();
     assert!(
-        main_floatsuite_row.y >= last_pinned.y + last_pinned.h - 2.0,
-        "divider and .floatsuite ({main_floatsuite_row:?}) must be pushed cleanly below expanded pinned items ({last_pinned:?})"
+        main_readme_row.y >= last_pinned.y + last_pinned.h - 2.0,
+        "divider and lower project tree ({main_readme_row:?}) must be pushed cleanly below expanded pinned items ({last_pinned:?})"
     );
 
     // 2) Collapse pinned folder, populate global `~/.floatsuite/plugins` with 12 entries, and
@@ -8943,8 +8995,8 @@ fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
         h.frame();
     }
     assert!(
-        h.app.tree_expanded.contains(&repeater_dir),
-        "creating inside collapsed repeater dir must auto-expand repeater"
+        h.app.pinned_tree_expanded.contains(&repeater_dir),
+        "creating inside collapsed pinned repeater dir must auto-expand repeater"
     );
     let fs_rect = h.get(Role::TreeItem, ".floatsuite").rect();
     let rep_rect = h
@@ -8974,8 +9026,19 @@ fn sidebar_inline_new_and_rename_render_in_place_at_target_row() {
     }
     assert!(repeater_dir.join("auth.http").is_file());
 
-    // 2) Double-click `auth.http` inside `repeater/` -> inline Rename input must render directly
-    //    over `auth.http`'s own row, NEVER jumping to the top above `.floatsuite`.
+    // 2) Collapse `.floatsuite` so `auth.http` is unique under pinned `requests/`, then
+    //    double-click `auth.http` -> inline Rename input must render directly over `auth.http`'s
+    //    own row, NEVER jumping to the top above `.floatsuite`.
+    h.app
+        .pinned_tree_expanded
+        .remove(&dir.path().join(".floatsuite"));
+    h.frame();
+    let rep_rect = h
+        .all(Role::TreeItem)
+        .into_iter()
+        .find(|el| el.name() == Some("requests"))
+        .expect("pinned requests row")
+        .rect();
     let auth_rect = h.get(Role::TreeItem, "auth.http").rect();
     h.double_click(Role::TreeItem, "auth.http");
     h.frame();

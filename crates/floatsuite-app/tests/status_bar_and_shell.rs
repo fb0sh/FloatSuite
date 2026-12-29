@@ -379,6 +379,8 @@ fn mod_enter_in_focused_ai_input_never_triggers_send_repeater() {
     );
 
     // Open the Repeater tab and make it active.
+    h.click(Role::TreeItem, "requests");
+    h.frame();
     h.click(Role::TreeItem, "danger.http");
     let rep_id = h
         .app

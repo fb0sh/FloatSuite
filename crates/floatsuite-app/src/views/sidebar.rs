@@ -850,56 +850,75 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     .children(|ui| {
                                         ui.text("置顶").text_size(10.5).muted();
                                     });
+                                let render_pinned_slots =
+                                    |ui: &mut Ui<'_>,
+                                     tree_selected: &mut Option<PathBuf>,
+                                     tree_selection: &mut BTreeSet<PathBuf>,
+                                     pinned_expanded: &mut BTreeSet<PathBuf>,
+                                     action: &mut Option<SidebarAction>,
+                                     pending_badges: &mut Vec<PendingBadge>,
+                                     menu_open: &mut bool,
+                                     inline_slot: &mut Option<InlineEditSlot>| {
+                                        ui.column().w_fill().children(|ui| {
+                                            for pinned in &pinned_nodes {
+                                                let node = pinned.as_node();
+                                                // Isolate each top-level pinned root in its own
+                                                // `ui.tree` scope so expanding a pinned parent
+                                                // folder (e.g. `.floatsuite`) whose child (e.g.
+                                                // `requests` / `stream.proxy`) is also pinned
+                                                // never triggers duplicate tree keys in `cpui`.
+                                                ui.key(("sidebar_pinned_slot", &node.path), |ui| {
+                                                    ui.tree(tree_selected)
+                                                        .selection(tree_selection)
+                                                        .expanded(pinned_expanded)
+                                                        .children(|tree| {
+                                                            render_tree_node(
+                                                                tree,
+                                                                node,
+                                                                &pinned_ctx,
+                                                                0,
+                                                                action,
+                                                                pending_badges,
+                                                                menu_open,
+                                                                inline_slot,
+                                                            );
+                                                        });
+                                                });
+                                            }
+                                        });
+                                    };
                                 if needs_scroll {
                                     let (_, sp_resp) = ui
                                         .scroll()
                                         .w_fill()
                                         .max_h(pinned_max_h)
                                         .children_with_response(|ui| {
-                                            ui.key("sidebar_pinned_tree", |ui| {
-                                                ui.tree(&mut app.tree_selected)
-                                                    .selection(&mut app.tree_selection)
-                                                    .expanded(&mut app.pinned_tree_expanded)
-                                                    .children(|tree| {
-                                                        for pinned in &pinned_nodes {
-                                                            render_tree_node(
-                                                                tree,
-                                                                pinned.as_node(),
-                                                                &pinned_ctx,
-                                                                0,
-                                                                &mut action,
-                                                                &mut pending_badges,
-                                                                &mut menu_open,
-                                                                &mut inline_slot,
-                                                            );
-                                                        }
-                                                    });
-                                            });
+                                            render_pinned_slots(
+                                                ui,
+                                                &mut app.tree_selected,
+                                                &mut app.tree_selection,
+                                                &mut app.pinned_tree_expanded,
+                                                &mut action,
+                                                &mut pending_badges,
+                                                &mut menu_open,
+                                                &mut inline_slot,
+                                            );
                                         });
                                     let r = sp_resp.rect();
                                     if r.h > 0.0 {
                                         pinned_clip = Some(r);
                                     }
                                 } else {
-                                    ui.key("sidebar_pinned_tree", |ui| {
-                                        ui.tree(&mut app.tree_selected)
-                                            .selection(&mut app.tree_selection)
-                                            .expanded(&mut app.pinned_tree_expanded)
-                                            .children(|tree| {
-                                                for pinned in &pinned_nodes {
-                                                    render_tree_node(
-                                                        tree,
-                                                        pinned.as_node(),
-                                                        &pinned_ctx,
-                                                        0,
-                                                        &mut action,
-                                                        &mut pending_badges,
-                                                        &mut menu_open,
-                                                        &mut inline_slot,
-                                                    );
-                                                }
-                                            });
-                                    });
+                                    render_pinned_slots(
+                                        ui,
+                                        &mut app.tree_selected,
+                                        &mut app.tree_selection,
+                                        &mut app.pinned_tree_expanded,
+                                        &mut action,
+                                        &mut pending_badges,
+                                        &mut menu_open,
+                                        &mut inline_slot,
+                                    );
                                 }
                             });
                         ui.separator();
@@ -953,7 +972,13 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                 return;
                             }
 
-                            if !app.floatsuite_tree.is_empty() {
+                            let floatsuite_is_pinned = ws_floatsuite_dir.is_some_and(|dir| {
+                                app.tree_pinned.iter().any(|p| p.path == dir)
+                            });
+                            let show_floatsuite_below =
+                                !app.floatsuite_tree.is_empty() && !floatsuite_is_pinned;
+
+                            if show_floatsuite_below {
                                 let fs_nodes = &app.floatsuite_tree;
                                 ui.key("floatsuite_meta_tree", |ui| {
                                     ui.tree(&mut app.tree_selected)
@@ -979,7 +1004,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                                     && ws_root.is_some_and(|r| slot.matches_new_in(r, false))
                             });
                             if (!app.file_tree.is_empty() || new_in_ws_root)
-                                && !app.floatsuite_tree.is_empty()
+                                && show_floatsuite_below
                             {
                                 ui.separator();
                             }
@@ -1015,10 +1040,13 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             // or double-clicking anywhere in the blank sidebar area works just
                             // like Winc (`tree_menu(None)`).
                             if let Some(root) = ws_root {
-                                let main_tree_rows = count_visible_nodes(
-                                    &app.floatsuite_tree,
-                                    &app.tree_expanded,
-                                ) + count_visible_nodes(&app.file_tree, &app.tree_expanded);
+                                let fs_below_rows = if show_floatsuite_below {
+                                    count_visible_nodes(&app.floatsuite_tree, &app.tree_expanded)
+                                } else {
+                                    0
+                                };
+                                let main_tree_rows = fs_below_rows
+                                    + count_visible_nodes(&app.file_tree, &app.tree_expanded);
                                 let pinned_est = if pinned_nodes.is_empty() {
                                     0.0
                                 } else {
@@ -1223,7 +1251,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                     let card_origin = top_bar_resp.rect();
                     let scale = ui.subtree_scale().max(0.01);
                     if card_origin.w > 0.0 && !pending_badges.is_empty() {
-                        for badge in pending_badges {
+                        for (badge_idx, badge) in pending_badges.into_iter().enumerate() {
                             let clip_rect = match badge.section {
                                 BadgeSection::Pinned => pinned_clip,
                                 BadgeSection::Main => main_clip,
@@ -1231,6 +1259,7 @@ pub fn show_sidebar(app: &mut FloatSuiteApp, chrome: TopBarChrome, ui: &mut Ui<'
                             };
                             render_trailing_badge_in_card(
                                 ui,
+                                badge_idx,
                                 card_origin,
                                 scale,
                                 clip_rect,
@@ -2097,8 +2126,10 @@ fn collect_pending_badge(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_trailing_badge_in_card(
     ui: &mut Ui<'_>,
+    badge_idx: usize,
     card_origin: Rect,
     scale: f32,
     clip_rect: Option<Rect>,
@@ -2176,7 +2207,7 @@ fn render_trailing_badge_in_card(
         text,
         ..
     } = badge;
-    ui.key(("sb_badge", section, &path), |ui| {
+    ui.key(("sb_badge", badge_idx, section, &path), |ui| {
         ui.row()
             .absolute()
             .left(local_x)
@@ -2346,7 +2377,8 @@ fn expand_parent_for_inline_new(
         && let Some(pinned_root) = app
             .tree_pinned
             .iter()
-            .find(|p| p.is_dir && parent_dir.starts_with(&p.path))
+            .filter(|p| p.is_dir && parent_dir.starts_with(&p.path))
+            .max_by_key(|p| p.path.components().count())
             .map(|p| p.path.clone())
     {
         expand_dir_and_ancestors(
@@ -2374,7 +2406,8 @@ fn expand_ancestors_for_inline_rename(app: &mut FloatSuiteApp, target: &Path, in
         if let Some(pinned_root) = app
             .tree_pinned
             .iter()
-            .find(|p| p.is_dir && target != p.path && target.starts_with(&p.path))
+            .filter(|p| p.is_dir && target != p.path && target.starts_with(&p.path))
+            .max_by_key(|p| p.path.components().count())
             .map(|p| p.path.clone())
             && let Some(parent) = target.parent()
         {

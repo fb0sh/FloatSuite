@@ -3420,9 +3420,10 @@ impl TrustedWorkspaces {
 
 impl SidebarPins {
     /// Returns the default pinned entries for a workspace in order:
-    /// `chat`, `stream.proxy`, `repeater`, `site`, `history.flow`.
+    /// `.floatsuite` (first!), `chat`, `stream.proxy`, `requests`, `site`, `history.flow`.
     pub fn default_paths_for(ws: &Workspace) -> Vec<PathBuf> {
         vec![
+            ws.floatsuite_dir(),
             ws.chat_dir(),
             ws.stream_proxy_path(),
             ws.repeater_dir(),
@@ -3451,15 +3452,30 @@ impl SidebarPins {
     /// global `<config_dir>/sidebar-pins.json`), falling back to [`Self::default_paths_for`]
     /// when this workspace has never customized its pins.
     pub fn load_for_workspace(config_dir: &Path, ws: &Workspace) -> Vec<PathBuf> {
+        #[derive(Serialize, Deserialize)]
+        struct VersionedPins {
+            version: u32,
+            pins: Vec<PathBuf>,
+        }
+
         let local_path = ws.sidebar_pins_path();
+        let mut needs_v2_migration = false;
         let stored: Option<Vec<PathBuf>> = if let Ok(content) = fs::read_to_string(&local_path) {
-            serde_json::from_str::<Vec<PathBuf>>(&content).ok()
+            if let Ok(v2) = serde_json::from_str::<VersionedPins>(&content) {
+                Some(v2.pins)
+            } else if let Ok(legacy_arr) = serde_json::from_str::<Vec<PathBuf>>(&content) {
+                needs_v2_migration = true;
+                Some(legacy_arr)
+            } else {
+                None
+            }
         } else {
             // Auto-migrate legacy global `<config_dir>/sidebar-pins.json` entry into
             // `<workspace>/.floatsuite/conf/sidebar-pins.json` and prune it from global state.
             let mut global_pins = Self::load(config_dir);
             let key = Self::workspace_key(&ws.root);
             if let Some(legacy_list) = global_pins.workspaces.remove(&key) {
+                needs_v2_migration = true;
                 let encoded: Vec<PathBuf> = legacy_list
                     .iter()
                     .map(|p| {
@@ -3468,10 +3484,6 @@ impl SidebarPins {
                             .unwrap_or_else(|_| p.clone())
                     })
                     .collect();
-                let _ = fs::create_dir_all(ws.conf_dir());
-                if let Ok(json) = serde_json::to_string_pretty(&encoded) {
-                    let _ = atomic_write(&local_path, json.as_bytes());
-                }
                 let global_path = config_dir.join(SIDEBAR_PINS_FILENAME);
                 if global_pins.workspaces.is_empty() {
                     let _ = fs::remove_file(&global_path);
@@ -3488,7 +3500,7 @@ impl SidebarPins {
             return Self::default_paths_for(ws);
         };
         let builtins = Self::default_paths_for(ws);
-        let mut resolved = Vec::with_capacity(stored.len());
+        let mut resolved = Vec::with_capacity(stored.len() + 1);
         let legacy_rep_dir = ws.floatsuite_dir().join(LEGACY_REPEATER_DIR);
         for entry in stored {
             let mut full = if entry.is_absolute() {
@@ -3506,6 +3518,15 @@ impl SidebarPins {
                 resolved.push(full);
             }
         }
+        // One-time migration from v1 array format: prepend `.floatsuite` at index 0 and persist v2
+        // so future explicit user unpins or reorders are always respected.
+        if needs_v2_migration {
+            let fs_dir = ws.floatsuite_dir();
+            if !resolved.contains(&fs_dir) {
+                resolved.insert(0, fs_dir);
+            }
+            let _ = Self::save_for_workspace(config_dir, ws, &resolved);
+        }
         resolved
     }
 
@@ -3516,6 +3537,12 @@ impl SidebarPins {
         ws: &Workspace,
         paths: &[PathBuf],
     ) -> Result<(), WorkspaceError> {
+        #[derive(Serialize)]
+        struct VersionedPins<'a> {
+            version: u32,
+            pins: &'a [PathBuf],
+        }
+
         fs::create_dir_all(ws.conf_dir())?;
         let encoded: Vec<PathBuf> = paths
             .iter()
@@ -3525,7 +3552,11 @@ impl SidebarPins {
                     .unwrap_or_else(|_| p.clone())
             })
             .collect();
-        let serialized = serde_json::to_string_pretty(&encoded)?;
+        let payload = VersionedPins {
+            version: 2,
+            pins: &encoded,
+        };
+        let serialized = serde_json::to_string_pretty(&payload)?;
         atomic_write(&ws.sidebar_pins_path(), serialized.as_bytes())?;
         Ok(())
     }
@@ -4739,6 +4770,7 @@ default = 40
         assert_eq!(
             defaults,
             vec![
+                ws.floatsuite_dir(),
                 ws.chat_dir(),
                 ws.stream_proxy_path(),
                 ws.repeater_dir(),
@@ -4751,6 +4783,16 @@ default = 40
         SidebarPins::save_for_workspace(cfg.path(), &ws, &updated).expect("save pins");
         let reloaded = SidebarPins::load_for_workspace(cfg.path(), &ws);
         assert_eq!(reloaded, updated);
+
+        // Legacy v1 array without `.floatsuite` auto-migrates once by prepending `.floatsuite`.
+        let legacy_v1 = serde_json::to_string(&vec![".floatsuite/chat", ".floatsuite/history.flow"])
+            .expect("serialize v1");
+        fs::write(ws.sidebar_pins_path(), legacy_v1).expect("write v1");
+        let migrated = SidebarPins::load_for_workspace(cfg.path(), &ws);
+        assert_eq!(
+            migrated,
+            vec![ws.floatsuite_dir(), ws.chat_dir(), ws.history_db_path()]
+        );
     }
 
     #[test]
