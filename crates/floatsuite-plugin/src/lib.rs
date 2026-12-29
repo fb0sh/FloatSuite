@@ -35,10 +35,11 @@ pub use templates::{
     builtin_templates, extract_builtin_plugin,
 };
 pub use verify::{
-    EventCheckSummary, HookCheckSummary, PageMountCheckSummary, PluginCheckEvent,
-    PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckLogEntry, PluginCheckOptions,
-    PluginCheckReport, PluginCheckTask, PluginHooksSummary, PluginManifestSummary,
-    RenderCheckSummary, SearchCheckSummary, TaskCheckSummary, check_plugin_source,
+    ActionCheckSummary, EventCheckSummary, HookCheckSummary, PageMountCheckSummary,
+    PluginCheckAction, PluginCheckEvent, PluginCheckHttpMock, PluginCheckHttpRequest,
+    PluginCheckHttpResponse, PluginCheckLogEntry, PluginCheckOptions, PluginCheckReport,
+    PluginCheckTask, PluginHooksSummary, PluginManifestSummary, RenderCheckSummary,
+    SearchCheckSummary, TaskCheckSummary, check_plugin_source,
 };
 pub use types::{
     ActionContext, ActionEffects, ActionFileData, ActionFolderData, ActionHistoryData,
@@ -55,7 +56,8 @@ pub use types::{
     PluginSearchHit, PluginSearchQuery, PluginStatus, PluginTaskStatus, PluginTaskSummary,
     PluginUiAccordionItem, PluginUiAlign, PluginUiBarChartItem, PluginUiBoxDirection,
     PluginUiBreadcrumbItem, PluginUiButtonVariant,
-    PluginUiCellValue, PluginUiContext, PluginUiHttpMode, PluginUiPageMeta, RawPluginSearchHit,
+    PluginUiCellValue, PluginUiContext, PluginUiDrawerAttach, PluginUiHttpMode, PluginUiInset,
+    PluginUiPageMeta, RawPluginSearchHit,
     PluginUiItemContext, PluginUiJustify, PluginUiKvItem, PluginUiMenuItem, PluginUiNode,
     PluginUiOption, PluginUiOverlaySide, PluginUiPage, PluginUiPageLayout, PluginUiReorderItem,
     PluginUiRequestRef, PluginUiResponseRef,

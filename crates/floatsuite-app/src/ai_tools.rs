@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 use floatsuite_plugin::{
-    PluginCheckEvent, PluginCheckHttpRequest, PluginCheckHttpResponse, PluginCheckOptions,
-    PluginCheckTask, PluginLogLevel, PluginManager, PluginStatus, bundle_dir_for_entry,
-    bundle_dir_for_path, check_plugin_source, is_plugin_bundle_dir, resolve_plugin_bundle_entry,
+    PluginCheckAction, PluginCheckEvent, PluginCheckHttpMock, PluginCheckHttpRequest,
+    PluginCheckHttpResponse, PluginCheckOptions, PluginCheckTask, PluginLogLevel, PluginManager,
+    PluginStatus, bundle_dir_for_entry, bundle_dir_for_path, check_plugin_source,
+    is_plugin_bundle_dir, resolve_plugin_bundle_entry,
 };
 
 /// User decision returned by the global-plugin write confirmation dialog.
@@ -386,7 +387,7 @@ pub fn tool_definitions_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "check_plugin",
-                "description": "在独立隔离的 QuickJS + 临时 .floatsuite/data/ 沙箱中全面校验指定的 .plugin/ 目录包（支持工作区 `.floatsuite/plugins/<name>.plugin` 或全局 `~/.floatsuite/plugins/<name>.plugin` 目录、入口脚本或包内任意子模块路径，自动解析 package.json 入口、相对子模块与 node_modules 依赖，拒绝旧单文件格式）：编译语法、manifest 与 actions 契约、floatsuite.bundle 资源读取、render(ctx) 页面结构 Schema（含出错位置 JSON 片段、递归统计含 drawer/dialog 在内的 node_count/table_count/open_overlays），并支持传入模拟 test_request / test_response / test_event / test_events（多步事件序列，自动跨步透传 setValues）/ test_page_mount（模拟离开页面派发打开浮层的 page_leave closeEvent 并以 mountId+1 / isFirstRender:true 重挂复测）/ test_task 进行无副作用 dry-run。每次新建或修改插件后必须调用此工具确认通过。",
+                "description": "在独立隔离的 QuickJS + 临时 .floatsuite/data/ 沙箱中全面校验指定的 .plugin/ 目录包（支持工作区 `.floatsuite/plugins/<name>.plugin` 或全局 `~/.floatsuite/plugins/<name>.plugin` 目录、入口脚本或包内任意子模块路径，自动解析 package.json 入口、相对子模块与 node_modules 依赖，拒绝旧单文件格式）：编译语法、manifest 与 actions 契约、floatsuite.bundle 资源读取、render(ctx) 页面结构 Schema（含出错位置 JSON 片段、递归统计含 drawer/dialog 在内的 node_count/table_count/open_overlays），并支持传入模拟 test_request / test_response / test_action（覆盖右键 onAction）/ test_http（为 floatsuite.http.* 与 onTask 主动探测注入模拟响应）/ test_event / test_events（多步事件序列，自动跨步透传 setValues）/ test_page_mount（模拟离开页面派发打开浮层的 page_leave closeEvent 并以 mountId+1 / isFirstRender:true 重挂复测）/ test_task 进行无副作用 dry-run。每次新建或修改插件后必须调用此工具确认通过。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -416,6 +417,32 @@ pub fn tool_definitions_json() -> serde_json::Value {
                                 "reason": { "type": "string" },
                                 "headers": { "type": "object" },
                                 "body": { "type": "string" }
+                            }
+                        },
+                        "test_action": {
+                            "type": "object",
+                            "description": "可选，模拟一次右键菜单动作以测试 onAction(actionId, ctx)（若触发 task.spawn 会自动衔接执行 onTask 与重渲染）",
+                            "properties": {
+                                "action_id": { "type": "string" },
+                                "target": { "type": "string", "description": "history | proxy | repeater | editor | file | folder" },
+                                "selection": { "type": "string" },
+                                "request": { "type": "object" },
+                                "response": { "type": "object" }
+                            },
+                            "required": ["action_id"]
+                        },
+                        "test_http": {
+                            "type": "array",
+                            "description": "可选，为沙箱内 floatsuite.http.* / fetch() / onTask 主动发包注入按顺序匹配的模拟 HTTP 响应（method/url 省略或 '*' 匹配全部，url 为不区分大小写的子串匹配）",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "method": { "type": "string" },
+                                    "url": { "type": "string" },
+                                    "status": { "type": "integer" },
+                                    "headers": { "type": "object" },
+                                    "body": { "type": "string" }
+                                }
                             }
                         },
                         "test_event": {
@@ -2909,6 +2936,38 @@ fn tool_check_plugin(
         },
         _ => None,
     };
+    let test_action: Option<PluginCheckAction> = match args.get("test_action") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => {
+                let err = format!("invalid test_action parameter: {e}");
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        },
+        _ => None,
+    };
+    let test_http: Vec<PluginCheckHttpMock> = match args.get("test_http") {
+        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let err = format!("invalid test_http parameter: {e}");
+                return AiToolOutcome {
+                    ok: false,
+                    summary,
+                    output_preview: err.clone(),
+                    tool_result: format!("Error: {err}"),
+                    mutated_path: None,
+                };
+            }
+        },
+        _ => Vec::new(),
+    };
     let test_event: Option<PluginCheckEvent> = match args.get("test_event") {
         Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
             Ok(parsed) => Some(parsed),
@@ -2974,6 +3033,8 @@ fn tool_check_plugin(
             workspace_name,
             test_request,
             test_response,
+            test_action,
+            test_http,
             test_event,
             test_events,
             test_page_mount,

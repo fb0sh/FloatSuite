@@ -268,6 +268,7 @@ export function render() {
                             mono: false,
                             align: Default::default(),
                             sortable: false,
+                            no_wrap: false,
                         }],
                         rows: vec![PluginUiTableRow {
                             id: Some("r1".to_owned()),
@@ -315,6 +316,7 @@ export function render() {
                     mono: false,
                     align: Default::default(),
                     sortable: false,
+                    no_wrap: false,
                 }],
                 rows: vec![PluginUiTableRow {
                     id: Some("r2".to_owned()),

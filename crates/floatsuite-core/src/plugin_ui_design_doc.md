@@ -56,13 +56,13 @@
 | 组件 | 精确签名 | 常用选项 |
 | --- | --- | --- |
 | `ui.tabs` | `ui.tabs(id, items, opts?)` | `items: [{ id, label, badge?, children }]`，`{ active?, event?, stateKey? }` |
-| `ui.drawer` / `ui.sheet` | `ui.drawer(id, opts)` | `{ title, subtitle?, open, side?: "right"\|"left"\|"top"\|"bottom", size?: 460, mask?: true, topOffset?: 44, belowTabs?: false, closeOnOutsideClick?: false, closeEvent?, body, footer }`（`mask: false` 为非模态悬浮抽屉，不遮黑且允许直接点击主表换选或切换顶部 Tab；`topOffset` / `belowTabs: true` / `inset: { top }` 让出顶部标签页；点 `✕`/`Esc`/外部关闭/切页自动派发 `closeEvent` `{ id, open: false, reason: "dismiss"\|"escape"\|"outside"\|"page_leave" }`） |
+| `ui.drawer` / `ui.sheet` | `ui.drawer(id, opts)` | `{ title, subtitle?, open, side?: "right"\|"left"\|"top"\|"bottom", size?: 420, mask?: true, attach?: "edge"\|"floating", belowTabs?: false, topOffset?, inset?: { top?, right?, bottom?, left? }, closeOnOutsideClick?: false, closeEvent?, body, footer }`（`mask: false` 默认 `attach: "edge"` 贴边无外缝、不遮黑、背景表与顶部 Tab 可直接点击；`belowTabs: true` 动态按页面顶部 `ui.tabs` 下边界测量避让，有 `subtitle` 也无需手试像素；`topOffset` 基准为插件页视口顶边；`inset.bottom` 可控制抽屉底边高度；`closeEvent` 载荷 `{ id, open: false, reason: "dismiss"\|"escape"\|"outside"\|"page_leave" }`） |
 | `ui.dialog` | `ui.dialog(id, opts)` | `{ title, subtitle?, open, width?, closeEvent?, body, footer }`（关闭与切页同样自动派发 `closeEvent`） |
 | `ui.dropdown` | `ui.dropdown(id, label, items, opts?)` | `items: [{ id, label, icon?, danger?, separator?, children?, payload? }]`，`{ variant?, icon?, iconOnly?, tooltip? }` |
 | `ui.popover` | `ui.popover(id, label, children, opts?)` | `{ variant?, icon?, iconOnly?, width?, side?, tooltip? }`（筛选面板/快捷配置气泡） |
 | `ui.hoverCard` | `ui.hoverCard(trigger, children, opts?)` | `{ width?, side? }`（悬停预览卡片） |
 | `ui.breadcrumb` | `ui.breadcrumb(items, opts?)` | `items: [{ label, icon?, event?, payload? }]`（或字符串数组），`{ id?, event? }` |
-| `ui.pagination` | `ui.pagination(id, page, pages, opts?)` | `page`/`pages` 从 1 开始，`{ siblings?, simple?, event?, stateKey? }` |
+| `ui.pagination` | `ui.pagination(id, page, pages, opts?)` | `page`/`pages` 从 1 开始，`{ siblings?, simple?, event?, stateKey? }`；事件载荷 `{ id, value, page, stateKey? }`（`page` 与 `value` 均为 1-based 页码数值） |
 | `ui.steps` | `ui.steps(current, items, opts?)` | `current` 从 0 开始，`items: [{ title, description?, icon?, failed? }]`，`{ vertical? }` |
 
 ### 3.3 表单与输入控件
@@ -87,7 +87,7 @@
 ### 3.4 数据展示、反馈与安全专属视图
 | 组件 | 精确签名 | 常用选项 |
 | --- | --- | --- |
-| `ui.table` | `ui.table(columns, rows, opts?)` | `columns: [{ key, title, width?, mono?, align?, sortable? }]`，`rows: [{ id, cells, tone?, actions?, context?, contextMenu? }]`（`cells[col]` 支持字符串或 `Node`/`Node[]`），`{ id, selectedId, selectEvent, doubleClickEvent, compact, maxHeight, emptyText }` |
+| `ui.table` | `ui.table(columns, rows, opts?)` | `columns: [{ key, title, width?, mono?, align?, sortable?, noWrap? }]`（`noWrap: true` 单行裁剪不折行），`rows: [{ id, cells, tone?, actions?, context?, contextMenu? }]`（`cells[col]` 支持字符串或 `Node`/`Node[]`；行背景优先级 **`selected`（含左侧 3px accent 竖条）> `hover` > `rows[].tone`**），`{ id, selectedId, selectEvent, doubleClickEvent, compact, maxHeight, emptyText }` |
 | `ui.reorderable` | `ui.reorderable(id, items, opts?)` | 拖拽排序列表：`items: [{ id, label?, children? }]`，`{ direction?, gap?, event?, stateKey? }`（回调附 `{ value, order, from, to }`） |
 | `ui.httpView` | `ui.httpView(reqOrRes, opts?)` | `{ title?, mode?: "raw"\|"pretty", maxHeight?, context? }`（自带右键发送到 Request/AI/下游/插件） |
 | `ui.diff` | `ui.diff(left, right, opts?)` | `{ title?, leftTitle?, rightTitle?, maxHeight? }` |
@@ -97,7 +97,7 @@
 | `ui.heading` / `ui.text` | `ui.heading(text, levelOrOpts?)` / `ui.text(text, opts?)` | `text` 支持 `{ muted, mono, bold, tone, size: number \| "xs"\|"sm"\|"md"\|"lg"\|"xl", truncate, copyable, tooltip }` |
 | `ui.icon` / `ui.link` | `ui.icon(name, opts?)` / `ui.link(label, opts?)` | `icon`: `{ size, tone, tooltip }`；`link`: `{ href?, event?, payload?, icon?, muted? }` |
 | `ui.badge` / `ui.tags` | `ui.badge(text, toneOrOpts?)` / `ui.tags(items)` | `tone: "default"\|"neutral"\|"accent"\|"info"\|"success"\|"warning"\|"danger"` |
-| `ui.kv` / `ui.code` / `ui.markdown` | `ui.kv(items)` / `ui.code(code, opts?)` / `ui.markdown(md)` | `kv` 支持 `Node`/`Node[]` 值；`code`: `{ lang?, title?, copyable? }` |
+| `ui.kv` / `ui.code` / `ui.markdown` | `ui.kv(items)` / `ui.code(code, opts?)` / `ui.markdown(md)` | `kv` 支持 `Node`/`Node[]` 值；`code`: `{ lang?, language?, title?, copyable?, maxHeight? }`（`language` 为 `lang` 别名，`maxHeight` 控制最大高度并自动滚动） |
 | `ui.image` / `ui.avatar` | `ui.image(src, opts?)` / `ui.avatar(name, opts?)` | `image` 支持 `data:image/{png,jpeg,webp};base64,...` + `{ alt?, width?, height? }`；`avatar`: `{ src?, size?, tone? }` |
 | `ui.progress` / `ui.spinner` / `ui.skeleton` | `ui.progress(0..100, opts?)` / `ui.spinner(label?)` / `ui.skeleton(opts?)` | `skeleton`: `{ width?, height?, radius?, lines? }` |
 | `ui.alert` / `ui.stat` / `ui.kbd` / `ui.empty` | `ui.alert(text, opts?)` / `ui.stat(label, val, opts?)` / `ui.kbd(keys)` / `ui.empty(title, sub?)` | `kbd`: `"⌘K"` 或 `["⌘", "K"]` |
@@ -152,15 +152,16 @@ export function render(ctx) {
       ),
 
       // 仅点击某行时从右侧滑出，平时表格 100% 占满宽度无浪费！
-      // 推荐加 `mask: false`（不遮黑，点击其他行可直接切换详情）+ `topOffset: 44`（让出顶部 ui.tabs）
+      // 推荐加 `mask: false`（贴边非模态，不遮黑、点击其他行直接切换详情）+ `belowTabs: true`（动态避让顶部 ui.tabs）
       ui.drawer("app_drawer", {
         title: detail ? detail.hostPort : "",
         subtitle: detail ? detail.summary : "",
         open: Boolean(detail),
         side: "right",
-        size: 420,
+        size: 400,
         mask: false,
-        topOffset: 44,
+        attach: "edge",
+        belowTabs: true,
         closeEvent: "close_drawer",
         body: detail ? [
           ui.kv([{ key: "结论", value: ui.flow(detail.badges.map((b) => ui.badge(b.text, b.tone))) }]),

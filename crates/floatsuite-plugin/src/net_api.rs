@@ -609,6 +609,72 @@ impl CompletedHttpResponse {
         }
     }
 
+    fn dry_run_for_spec(spec: &HttpRequestSpec, state: &PluginStateStore) -> Self {
+        let display_url = spec_display_url(spec);
+        let method = match &spec.kind {
+            HttpRequestKind::Structured { method, .. } | HttpRequestKind::Raw { method, .. } => {
+                method.as_str()
+            }
+        };
+        if let Some(mock) = state.match_dry_run_http_mock(method, &display_url) {
+            let status_text = match mock.status {
+                200 => "OK",
+                201 => "Created",
+                204 => "No Content",
+                301 => "Moved Permanently",
+                302 => "Found",
+                400 => "Bad Request",
+                401 => "Unauthorized",
+                403 => "Forbidden",
+                404 => "Not Found",
+                500 => "Internal Server Error",
+                502 => "Bad Gateway",
+                503 => "Service Unavailable",
+                _ => "OK",
+            }
+            .to_owned();
+            let body_bytes = mock.body.into_bytes();
+            let mut headers_list = mock.headers;
+            let has_cl = headers_list
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+            if !has_cl {
+                headers_list.push(("Content-Length".to_owned(), body_bytes.len().to_string()));
+            }
+            headers_list.push(("X-FloatSuite-Dry-Run-Mock".to_owned(), "1".to_owned()));
+            let mut raw_head = format!("HTTP/1.1 {} {status_text}", mock.status);
+            for (k, v) in &headers_list {
+                raw_head.push_str("\r\n");
+                raw_head.push_str(k);
+                raw_head.push_str(": ");
+                raw_head.push_str(v);
+            }
+            let mut raw_bytes = Vec::with_capacity(raw_head.len() + 4 + body_bytes.len());
+            raw_bytes.extend_from_slice(raw_head.as_bytes());
+            raw_bytes.extend_from_slice(b"\r\n\r\n");
+            raw_bytes.extend_from_slice(&body_bytes);
+            return Self {
+                ok: (200..300).contains(&mock.status),
+                reached: true,
+                status: mock.status,
+                status_text,
+                http_version: "HTTP/1.1".to_owned(),
+                url: display_url,
+                headers_list,
+                body_bytes,
+                raw_head,
+                raw_bytes,
+                duration_ms: 0,
+                redirects: Vec::new(),
+                truncated: false,
+                error: None,
+                error_detail: None,
+                attempts: Vec::new(),
+            };
+        }
+        Self::dry_run(display_url)
+    }
+
     fn dry_run(url: String) -> Self {
         let raw_head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-FloatSuite-Dry-Run: 1\r\nContent-Length: 0".to_owned();
         let raw_bytes = format!("{raw_head}\r\n\r\n").into_bytes();
@@ -2865,7 +2931,7 @@ fn run_single_http<'js>(
             }
         };
     if state.is_dry_run() {
-        let resp = CompletedHttpResponse::dry_run(display_url);
+        let resp = CompletedHttpResponse::dry_run_for_spec(&spec, state);
         return completed_response_to_js(ctx, &resp);
     }
     let cancel = inv.cancel_flag();
@@ -3297,7 +3363,7 @@ fn build_http_obj<'js>(
                                     0,
                                 )
                             } else {
-                                CompletedHttpResponse::dry_run(spec_display_url(&spec))
+                                CompletedHttpResponse::dry_run_for_spec(&spec, &state)
                             };
                             let js_resp = completed_response_to_js(&ctx, &resp)?;
                             let done_n = idx + 1;

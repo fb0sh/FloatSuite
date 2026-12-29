@@ -372,7 +372,7 @@ export function onSearch(query, ctx) {
 `render(ctx)` 返回 `{ title?, subtitle?, layout?: "centered"|"full", padding?, body: [Node...] }`（上限 `4000` 节点 / `16` 层深度 / 单表 `500` 行）。
 `ctx` 暴露 `{ plugin, values, logs, tasks, workspace, page }`：
 - **`ctx.page`（v2.8）**：`{ id, mountId, isFirstRender }` — 每次打开或切回插件标签页时 `mountId` 自增，该次挂载的首帧渲染 `isFirstRender` 为 `true`，后续普通重渲染为 `false`。
-- **`ui.drawer` / `ui.dialog` 生命周期约定（v2.8）**：节点需常驻在 `ui.page.body` 顶层且 `id` 固定；内置右上角 `✕` 关闭按钮；支持 **`mask?: boolean`**（默认 `true`；设为 `false` 为非模态悬浮抽屉，不遮黑、不拦截背景表格或顶部标签页点击）、**`topOffset?: number`**（别名 `belowTabs: true` 等价 `44`，或 `inset: { top }`，让抽屉顶边从顶部标签栏下方开始定位）与 **`closeOnOutsideClick?: boolean`**（非模态下默认 `false`，避免点另一行时误关）。关闭与切页均自动派发 `closeEvent`（`payload` 为 `{ id, open: false, reason: "dismiss" | "escape" | "outside" | "page_leave" }`），同一 `id` 再次以 `open: true` 渲染时可稳定重开，切页回来不会闪烁。
+- **`ui.drawer` / `ui.dialog` 生命周期约定（v2.8）**：节点需常驻在 `ui.page.body` 顶层且 `id` 固定；内置右上角 `✕` 关闭按钮；支持 **`mask?: boolean`**（默认 `true`；设为 `false` 为非模态抽屉，不遮黑、不拦截背景表格或顶部标签页点击）、**`attach?: "edge" | "floating"`**（非模态默认 `"edge"` 紧贴边缘无外缝；`"floating"` 为带留白圆角浮卡）、**`belowTabs?: boolean`**（动态按页面首个 `ui.tabs` 下边界定位，有 `subtitle` 也无需手试像素）、**`topOffset?: number`**（相对插件页视口顶边 px）、**`inset?: { top?, right?, bottom?, left? }`**（支持四边精确偏移，调 `bottom` 可控短抽屉高度）与 **`closeOnOutsideClick?: boolean`**（非模态默认 `false`）。关闭与切页均自动派发 `closeEvent`（`payload` 为 `{ id, open: false, reason: "dismiss" | "escape" | "outside" | "page_leave" }`），同 `id` 再次 `open: true` 可稳定重开，切页回来零闪烁。
 
 - **富节点单元格 & KV（v2.7+）**：
   - `table.rows[].cells[col]` 与 `kv.items[].value` 不仅宽容转换标量（`string | number | boolean | null`），更**原生支持任意 UI 节点或节点数组**（`Node | Node[]`）！例如：
@@ -385,8 +385,8 @@ export function onSearch(query, ctx) {
     ```
   - 传入对象/数组时严格按 `PluginUiNode` schema 校验，`check_plugin` 会准确拦截任何非法节点类型或字段。
 - **高级表格能力（v2.7+）**：
-  - 列定义支持 `width`、`mono`、`align: "start" | "center" | "end"`、`sortable?: true`（点击表头自动升/降序排序，或触发 `sortEvent`）。
-  - 表格支持 `compact?: true`、`selectable: "single" | "multi"` + `selectedIds`、`selectEvent`、`doubleClickEvent`、`maxHeight`。
+  - 列定义支持 `width`、`mono`、`align: "start" | "center" | "end"`、`sortable?: true`（点击表头自动升/降序排序，或触发 `sortEvent`）、`noWrap?: true`（单元格多节点保持单行裁剪不折行）。
+  - 表格支持 `compact?: true`、`selectable: "single" | "multi"` + `selectedIds`、`selectEvent`、`doubleClickEvent`、`maxHeight`；行样式优先级为 **`selected`（含左侧 3px accent 竖条）> `hover` > `rows[].tone`**。
   - 表格操作列自动表头：行声明 `action` 或 `table.rows[].actions?: RowAction[]`（每项支持 `{ id, label, variant?, icon?, tooltip?, confirm?, payload? }`）且未手写 `key: "actions"` 列时自动在右侧追加 `"操作"` 表头。
 - **自由布局与可交互容器（v2.7+）**：
   - `ui.row` / `ui.col` / `ui.flow`（自动换行流式布局） / `ui.spacer` / `ui.grid` / `ui.split` / `ui.scroll` / `ui.box` / `ui.card` / `ui.tabs` / `ui.collapse`：

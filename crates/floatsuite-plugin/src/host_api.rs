@@ -221,6 +221,17 @@ pub enum HookKind {
 type SandboxBundleOverlay = HashMap<(String, PathBuf), Vec<u8>>;
 type DryRunFileOverlay = HashMap<PathBuf, Option<Vec<u8>>>;
 
+/// Synthetic HTTP response stub injected during `check_plugin` dry-runs (`test_http`) so active
+/// probes, detectors, and `onTask` workflows can be verified deterministically without network IO.
+#[derive(Debug, Clone)]
+pub struct DryRunHttpMock {
+    pub method: Option<String>,
+    pub url_pattern: Option<String>,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
 /// Thread-safe per-plugin data storage (`.floatsuite/data/<plugin-id>/`) and live host services
 /// handle shared across all QuickJS workers, proxy hooks, and background task workers.
 #[derive(Clone)]
@@ -251,6 +262,7 @@ pub struct PluginStateStore {
     host_event_sink: Arc<RwLock<Option<HostEventSink>>>,
     clipboard: Arc<RwLock<Arc<dyn ClipboardProvider>>>,
     dry_run_file_overlay: Arc<RwLock<DryRunFileOverlay>>,
+    dry_run_http_mocks: Arc<RwLock<Vec<DryRunHttpMock>>>,
     task_manager: Arc<RwLock<Weak<crate::tasks::PluginTaskManager>>>,
 }
 
@@ -278,6 +290,7 @@ impl Default for PluginStateStore {
             host_event_sink: Arc::new(RwLock::new(None)),
             clipboard: Arc::new(RwLock::new(Arc::new(MemoryClipboardProvider::default()))),
             dry_run_file_overlay: Arc::new(RwLock::new(HashMap::new())),
+            dry_run_http_mocks: Arc::new(RwLock::new(Vec::new())),
             task_manager: Arc::new(RwLock::new(Weak::new())),
         }
     }
@@ -298,6 +311,43 @@ impl PluginStateStore {
 
     pub fn is_dry_run(&self) -> bool {
         self.mode() == PluginHostMode::DryRun
+    }
+
+    /// Registers synthetic HTTP mock responses used exclusively when `mode == DryRun`.
+    pub fn set_dry_run_http_mocks(&self, mocks: Vec<DryRunHttpMock>) {
+        *self
+            .dry_run_http_mocks
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = mocks;
+    }
+
+    /// Finds the first matching [`DryRunHttpMock`] for `(method, url)` (empty/wildcard pattern
+    /// matches any URL; substring match is case-insensitive).
+    pub fn match_dry_run_http_mock(&self, method: &str, url: &str) -> Option<DryRunHttpMock> {
+        let guard = self
+            .dry_run_http_mocks
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let url_low = url.to_ascii_lowercase();
+        for mock in guard.iter() {
+            if let Some(m) = mock.method.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && m != "*"
+                && !m.eq_ignore_ascii_case(method)
+            {
+                continue;
+            }
+            if let Some(pat) = mock
+                .url_pattern
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "*")
+                && !url_low.contains(&pat.to_ascii_lowercase())
+            {
+                continue;
+            }
+            return Some(mock.clone());
+        }
+        None
     }
 
     pub fn attach_history_store(&self, store: Option<Arc<HistoryStore>>) {

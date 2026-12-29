@@ -1454,6 +1454,32 @@ pub struct PluginUiTableColumn {
     pub align: PluginUiAlign,
     #[serde(default)]
     pub sortable: bool,
+    #[serde(default, rename = "noWrap", alias = "no_wrap")]
+    pub no_wrap: bool,
+}
+
+/// Optional edge offsets (`{ top?, right?, bottom?, left? }`) for non-modal / scoped `ui.drawer`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiInset {
+    #[serde(default)]
+    pub top: Option<f32>,
+    #[serde(default)]
+    pub right: Option<f32>,
+    #[serde(default)]
+    pub bottom: Option<f32>,
+    #[serde(default)]
+    pub left: Option<f32>,
+}
+
+/// Visual attachment style for non-modal (`mask: false`) `ui.drawer`:
+/// - `Edge` (default): flush-docked to its edge with crisp 1px inner border.
+/// - `Floating`: floating card with rounded corners and outer breathing margin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginUiDrawerAttach {
+    #[default]
+    Edge,
+    Floating,
 }
 
 /// Inline action button placed at the trailing edge of a declarative `table` row.
@@ -1834,6 +1860,8 @@ pub enum PluginUiNode {
         title: Option<String>,
         #[serde(default = "default_true")]
         copyable: bool,
+        #[serde(default, rename = "maxHeight")]
+        max_height: Option<f32>,
         #[serde(default, rename = "contextMenu")]
         context_menu: Vec<PluginUiMenuItem>,
         #[serde(default)]
@@ -2109,6 +2137,12 @@ pub enum PluginUiNode {
         mask: bool,
         #[serde(default, rename = "topOffset")]
         top_offset: Option<f32>,
+        #[serde(default, rename = "belowTabs")]
+        below_tabs: bool,
+        #[serde(default)]
+        inset: Option<PluginUiInset>,
+        #[serde(default)]
+        attach: PluginUiDrawerAttach,
         #[serde(default, rename = "closeOnOutsideClick")]
         close_on_outside_click: bool,
         #[serde(default, rename = "closeEvent")]
@@ -2760,6 +2794,8 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 title: Option<String>,
                 #[serde(default = "default_true")]
                 copyable: bool,
+                #[serde(default, rename = "maxHeight", alias = "max_height")]
+                max_height: Option<f32>,
                 #[serde(default, rename = "contextMenu")]
                 context_menu: Vec<PluginUiMenuItem>,
                 #[serde(default)]
@@ -3082,6 +3118,12 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 mask: bool,
                 #[serde(default, rename = "topOffset", alias = "top_offset")]
                 top_offset: Option<f32>,
+                #[serde(default, rename = "belowTabs", alias = "below_tabs")]
+                below_tabs: bool,
+                #[serde(default)]
+                inset: Option<PluginUiInset>,
+                #[serde(default)]
+                attach: PluginUiDrawerAttach,
                 #[serde(
                     default,
                     rename = "closeOnOutsideClick",
@@ -3638,6 +3680,7 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 lang,
                 title,
                 copyable,
+                max_height,
                 context_menu,
                 context,
             } => Self::Code {
@@ -3645,6 +3688,7 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 lang,
                 title,
                 copyable,
+                max_height,
                 context_menu,
                 context,
             },
@@ -3959,6 +4003,9 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 size,
                 mask,
                 top_offset,
+                below_tabs,
+                inset,
+                attach,
                 close_on_outside_click,
                 close_event,
                 body,
@@ -3972,6 +4019,9 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 size,
                 mask,
                 top_offset,
+                below_tabs,
+                inset,
+                attach,
                 close_on_outside_click,
                 close_event,
                 body,

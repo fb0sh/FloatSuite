@@ -12,16 +12,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::host_api::{MemoryClipboardProvider, PluginHostMode, PluginStateStore};
+use crate::host_api::{DryRunHttpMock, MemoryClipboardProvider, PluginHostMode, PluginStateStore};
 use crate::quickjs::{WorkerVm, inspect_esm_plugin};
 use crate::runtime::{LogSink, PluginError};
 use crate::scope::ScopeMatcher;
 use crate::tasks::PluginTaskManager;
 use crate::types::{
-    HeaderEdit, PluginInfo, PluginLogEntry, PluginLogLevel, PluginOrigin, PluginStatus,
-    PluginTaskStatus, PluginUiContext, PluginUiNode, PluginUiPage, PluginUiPageMeta,
-    RequestHookInput,
-    RequestHookMeta, RequestPatch, ResponseHookInput, ResponseHookMeta,
+    ActionContext, ActionRequestData, ActionResponseData, ActionTarget, HeaderEdit, PluginInfo,
+    PluginLogEntry, PluginLogLevel, PluginOrigin, PluginStatus, PluginTaskStatus, PluginUiContext,
+    PluginUiNode, PluginUiPage, PluginUiPageMeta, RequestHookInput, RequestHookMeta, RequestPatch,
+    ResponseHookInput, ResponseHookMeta,
 };
 
 /// Optional synthetic HTTP request used to dry-run `onRequest(req)` (and as request context for
@@ -81,12 +81,44 @@ pub struct PluginCheckTask {
     pub task_ref: Option<String>,
 }
 
+/// Optional synthetic context-menu action invocation used to dry-run `onAction(actionId, ctx)`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCheckAction {
+    pub action_id: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub selection: Option<String>,
+    #[serde(default)]
+    pub request: Option<PluginCheckHttpRequest>,
+    #[serde(default)]
+    pub response: Option<PluginCheckHttpResponse>,
+}
+
+/// Optional synthetic HTTP response stub matched by `floatsuite.http.*` / `fetch()` during
+/// `check_plugin` dry-runs (`test_http`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginCheckHttpMock {
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub headers: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
 /// Options controlling one isolated [`check_plugin_source`] verification run.
 #[derive(Debug, Clone, Default)]
 pub struct PluginCheckOptions {
     pub workspace_name: Option<String>,
     pub test_request: Option<PluginCheckHttpRequest>,
     pub test_response: Option<PluginCheckHttpResponse>,
+    pub test_action: Option<PluginCheckAction>,
+    pub test_http: Vec<PluginCheckHttpMock>,
     pub test_event: Option<PluginCheckEvent>,
     pub test_events: Vec<PluginCheckEvent>,
     pub test_page_mount: bool,
@@ -192,6 +224,24 @@ pub struct PageMountCheckSummary {
     pub error: Option<String>,
 }
 
+/// Summary of dry-running `onAction(actionId, ctx)` during verification.
+#[derive(Debug, Clone, Serialize)]
+pub struct ActionCheckSummary {
+    pub ok: bool,
+    pub action_id: String,
+    pub notify: Option<String>,
+    pub has_open_repeater: bool,
+    pub has_replace_repeater: bool,
+    pub has_replace_proxy: bool,
+    pub has_replace_selection: bool,
+    pub has_save_file: bool,
+    pub has_send_to_ai: bool,
+    pub has_send_to_terminal: bool,
+    pub has_open_history: bool,
+    pub has_open_plugin: bool,
+    pub error: Option<String>,
+}
+
 /// Backwards-compatible alias for captured verification log entries.
 pub type PluginCheckLogEntry = PluginLogEntry;
 
@@ -209,6 +259,7 @@ pub struct PluginCheckReport {
     pub post_hook_render_check: Option<RenderCheckSummary>,
     pub request_check: Option<HookCheckSummary>,
     pub response_check: Option<HookCheckSummary>,
+    pub action_check: Option<ActionCheckSummary>,
     pub event_check: Option<EventCheckSummary>,
     pub event_sequence_checks: Vec<EventCheckSummary>,
     pub page_mount_check: Option<PageMountCheckSummary>,
@@ -244,6 +295,30 @@ pub fn check_plugin_source(
 
     let state_store = PluginStateStore::new();
     state_store.set_mode(PluginHostMode::DryRun);
+    if !opts.test_http.is_empty() {
+        let mocks = opts
+            .test_http
+            .iter()
+            .map(|m| {
+                let mut headers = Vec::new();
+                for (k, v) in &m.headers {
+                    let s = match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    headers.push((k.clone(), s));
+                }
+                DryRunHttpMock {
+                    method: m.method.clone(),
+                    url_pattern: m.url.clone(),
+                    status: m.status.unwrap_or(200),
+                    headers,
+                    body: m.body.clone().unwrap_or_default(),
+                }
+            })
+            .collect();
+        state_store.set_dry_run_http_mocks(mocks);
+    }
     state_store.set_clipboard_provider(Arc::new(MemoryClipboardProvider::default()));
     state_store.enable_sandbox_bundle_overlay();
     let dry_tasks = PluginTaskManager::new_dry_run(state_store.clone());
@@ -265,6 +340,7 @@ pub fn check_plugin_source(
         post_hook_render_check: None,
         request_check: None,
         response_check: None,
+        action_check: None,
         event_check: None,
         event_sequence_checks: Vec::new(),
         page_mount_check: None,
@@ -547,10 +623,204 @@ pub fn check_plugin_source(
         }
     }
 
-    // 5. Re-run render(ctx) AFTER onRequest/onResponse populated fs.state / fs.records / fs.db!
+    // 4.5 Optional onAction(actionId, ctx) dry-run (may mutate storage or spawn background tasks).
+    let mut ran_action_hook = false;
+    if let Some(act) = opts.test_action {
+        if !compiled.has_action_hook {
+            report.warnings.push(
+                "提供了 test_action，但插件未导出 onAction(actionId, ctx)".to_owned(),
+            );
+        } else {
+            ran_action_hook = true;
+            let target = act
+                .target
+                .as_deref()
+                .and_then(ActionTarget::parse_js)
+                .unwrap_or(ActionTarget::History);
+            let req_spec = act.request.as_ref().or(opts.test_request.as_ref());
+            let req_data = req_spec.map(|r| {
+                let built = build_request_input(r);
+                ActionRequestData {
+                    scheme: built.meta.scheme,
+                    host: built.meta.host,
+                    port: built.meta.port,
+                    method: built.meta.method,
+                    path: built.meta.path,
+                    query: built.meta.query,
+                    headers: built.headers,
+                    body: built.body,
+                }
+            });
+            let res_spec = act.response.as_ref().or(opts.test_response.as_ref());
+            let res_data = res_spec.map(|r| {
+                let mut headers = Vec::new();
+                for (k, v) in &r.headers {
+                    let s = match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    headers.push((k.clone(), s));
+                }
+                ActionResponseData {
+                    status: r.status.unwrap_or(200),
+                    reason: r.reason.clone().unwrap_or_else(|| "OK".to_owned()),
+                    headers,
+                    body: Arc::from(r.body.as_deref().unwrap_or("").as_bytes()),
+                    content_encoding: None,
+                }
+            });
+            let action_ctx = ActionContext {
+                target,
+                history: None,
+                request: req_data,
+                response: res_data,
+                file: None,
+                folder: None,
+                selection: act.selection.clone(),
+            };
+            match vm.invoke_action(
+                1,
+                &compiled,
+                &act.action_id,
+                &action_ctx,
+                &log_sink,
+                &state_store,
+            ) {
+                Ok(effects) => {
+                    report.action_check = Some(ActionCheckSummary {
+                        ok: true,
+                        action_id: act.action_id,
+                        notify: effects.notify,
+                        has_open_repeater: effects.open_repeater.is_some(),
+                        has_replace_repeater: effects.replace_repeater.is_some(),
+                        has_replace_proxy: effects.replace_proxy.is_some(),
+                        has_replace_selection: effects.replace_selection.is_some(),
+                        has_save_file: effects.save_file.is_some(),
+                        has_send_to_ai: effects.send_to_ai.is_some(),
+                        has_send_to_terminal: effects.send_to_terminal.is_some(),
+                        has_open_history: effects.open_history.is_some(),
+                        has_open_plugin: effects.open_plugin.is_some(),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    report.ok = false;
+                    report
+                        .stage_failed
+                        .get_or_insert_with(|| "onAction".to_owned());
+                    report
+                        .errors
+                        .push(format!("onAction('{}') 执行失败: {msg}", act.action_id));
+                    report.action_check = Some(ActionCheckSummary {
+                        ok: false,
+                        action_id: act.action_id,
+                        notify: None,
+                        has_open_repeater: false,
+                        has_replace_repeater: false,
+                        has_replace_proxy: false,
+                        has_replace_selection: false,
+                        has_save_file: false,
+                        has_send_to_ai: false,
+                        has_send_to_terminal: false,
+                        has_open_history: false,
+                        has_open_plugin: false,
+                        error: Some(msg),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4.6 Drain any tasks spawned by onRequest/onResponse/onAction BEFORE running test_events
+    //     so UI event sequences can immediately inspect findings written by background tasks!
+    let mut task_runs = 0usize;
+    let mut ran_pre_event_task = false;
+    while task_runs < 8
+        && let Some(req) = dry_tasks.pop_dry_run_task()
+    {
+        task_runs += 1;
+        ran_pre_event_task = true;
+        if !compiled.has_task_hook {
+            let msg = format!(
+                "fs.task.spawn('{}') 被调用，但插件未导出 onTask(name, payload, task)",
+                req.name
+            );
+            report.ok = false;
+            report
+                .stage_failed
+                .get_or_insert_with(|| "onTask".to_owned());
+            report.errors.push(msg.clone());
+            report.task_checks.push(TaskCheckSummary {
+                ok: false,
+                task_id: req.id,
+                name: req.name,
+                error: Some(msg),
+            });
+            continue;
+        }
+        if !dry_tasks.mark_running(&req.id) {
+            continue;
+        }
+        let dt_prog = Arc::clone(&dry_tasks);
+        let tid_prog = req.id.clone();
+        let prog_cb = Arc::new(move |done: u64, total: u64, msg: String, force: bool| {
+            dt_prog.update_progress(&tid_prog, done, total, msg, force);
+        });
+        let dt_log = Arc::clone(&dry_tasks);
+        let tid_log = req.id.clone();
+        let task_log_cb = Arc::new(move |msg: String| {
+            dt_log.append_log(&tid_log, msg);
+        });
+        match vm.invoke_task(
+            1,
+            &compiled,
+            &req.id,
+            &req.name,
+            &req.title,
+            req.task_ref.as_deref(),
+            &req.payload,
+            500,
+            Arc::clone(&req.cancel),
+            prog_cb,
+            task_log_cb,
+            &log_sink,
+            &state_store,
+        ) {
+            Ok(val) => {
+                dry_tasks.mark_finished(&req.id, PluginTaskStatus::Done, val, None);
+                report.task_checks.push(TaskCheckSummary {
+                    ok: true,
+                    task_id: req.id,
+                    name: req.name,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                dry_tasks.mark_finished(&req.id, PluginTaskStatus::Error, None, Some(msg.clone()));
+                report.ok = false;
+                report
+                    .stage_failed
+                    .get_or_insert_with(|| "onTask".to_owned());
+                report
+                    .errors
+                    .push(format!("onTask('{}') 执行失败: {msg}", req.name));
+                report.task_checks.push(TaskCheckSummary {
+                    ok: false,
+                    task_id: req.id,
+                    name: req.name,
+                    error: Some(msg),
+                });
+            }
+        }
+    }
+
+    // 5. Re-run render(ctx) AFTER onRequest/onResponse/onAction/spawned tasks populated state/db!
     // This catches schema bugs that only happen when tables/cards have real rows (e.g. non-string
     // row.id or sequence-typed cells).
-    if ran_traffic_hook && compiled.has_render_hook {
+    if (ran_traffic_hook || ran_action_hook || ran_pre_event_task) && compiled.has_render_hook {
+        ui_ctx.tasks = dry_tasks.list_for_plugin(&compiled.manifest.id);
         let snap_logs = snapshot_logs(&captured_logs);
         match vm.invoke_render(1, &compiled, &info, &snap_logs, &ui_ctx, &log_sink, &state_store) {
             Ok(page) => {
@@ -804,7 +1074,6 @@ pub fn check_plugin_source(
     }
 
     let mut ran_any_task = false;
-    let mut task_runs = 0usize;
     while task_runs < 8
         && let Some(req) = dry_tasks.pop_dry_run_task()
     {
@@ -958,7 +1227,7 @@ pub fn check_plugin_source(
     if compiled.has_response_hook && report.response_check.is_none() {
         report.unreached_hooks.push("onResponse".to_owned());
     }
-    if compiled.has_action_hook {
+    if compiled.has_action_hook && report.action_check.is_none() {
         report.unreached_hooks.push("onAction".to_owned());
     }
     if compiled.has_event_hook
@@ -2898,5 +3167,137 @@ export function onEvent() { return {}; }
             "expected nested drawer warning: {:?}",
             nested_rep.warnings
         );
+    }
+
+    #[test]
+    fn check_plugin_supports_test_action_and_test_http_mocks_end_to_end() {
+        let src = r#"
+export const manifest = {
+  id: "shiro-scan-test",
+  name: "Shiro 探测",
+  version: "1.0.0",
+  scopes: [],
+  actions: [{ id: "scan_shiro", title: "Shiro 探测", targets: ["history"] }],
+};
+
+export function onAction(actionId, ctx) {
+  if (actionId === "scan_shiro" && ctx.request) {
+    const target = `${ctx.request.scheme}://${ctx.request.host}:${ctx.request.port}${ctx.request.path}`;
+    floatsuite.task.spawn("probe_shiro", { url: target }, { title: "探测 " + target });
+    return { notify: "已启动探测任务" };
+  }
+  return {};
+}
+
+export async function onTask(name, payload) {
+  if (name === "probe_shiro") {
+    const res = await floatsuite.http.get(payload.url, { headers: { Cookie: "rememberMe=1" } });
+    const sc = String((res.headers && (res.headers["set-cookie"] || res.headers["Set-Cookie"])) || "");
+    if (res.status === 200 && sc.indexOf("deleteMe") >= 0) {
+      const db = floatsuite.data.sqlite("hits.db");
+      db.exec("CREATE TABLE IF NOT EXISTS hits (id TEXT PRIMARY KEY, url TEXT, evidence TEXT, body TEXT)");
+      db.exec("INSERT OR REPLACE INTO hits(id, url, evidence, body) VALUES (?, ?, ?, ?)", ["hit-1", payload.url, sc, res.body]);
+      return { found: true };
+    }
+  }
+  return { found: false };
+}
+
+export function render(ctx) {
+  const ui = floatsuite.ui;
+  const db = floatsuite.data.sqlite("hits.db");
+  const rows = db.tables().includes("hits") ? db.query("SELECT id, url, evidence, body FROM hits") : [];
+  const sel = (ctx.values && ctx.values.sel) || "";
+  const hit = rows.find((r) => r.id === sel) || null;
+  return ui.page({
+    layout: "full",
+    body: [
+      ui.table(
+        [
+          { key: "url", title: "目标", width: 220, mono: true },
+          { key: "evidence", title: "证据", noWrap: true },
+        ],
+        rows.map((r) => ({
+          id: r.id,
+          tone: "danger",
+          cells: { url: r.url, evidence: [ui.badge("Shiro", "danger"), ui.text(r.evidence)] },
+        })),
+        { id: "hits", selectedId: sel, selectEvent: "pick_hit" }
+      ),
+      ui.drawer("hit_drawer", {
+        title: hit ? hit.url : "",
+        open: Boolean(hit),
+        mask: false,
+        attach: "edge",
+        belowTabs: true,
+        inset: { bottom: 40 },
+        closeEvent: "clear_hit",
+        body: hit ? [ui.code(hit.body, { language: "text", maxHeight: 220 })] : [],
+      }),
+    ],
+  });
+}
+
+export function onEvent(eventId, payload) {
+  if (eventId === "pick_hit") return { setValues: { sel: (payload && payload.id) || "hit-1" } };
+  if (eventId === "clear_hit") return { setValues: { sel: "" } };
+  return {};
+}
+"#;
+        let mut mock_headers = HashMap::new();
+        mock_headers.insert(
+            "Set-Cookie".to_owned(),
+            serde_json::Value::String("rememberMe=deleteMe; Path=/".to_owned()),
+        );
+        let rep = check_plugin_source(
+            PathBuf::from("shiro-scan-test.plugin/index.js"),
+            src.to_owned(),
+            PluginCheckOptions {
+                test_http: vec![PluginCheckHttpMock {
+                    method: Some("GET".to_owned()),
+                    url: Some("10.66.66.2".to_owned()),
+                    status: Some(200),
+                    headers: mock_headers,
+                    body: Some("<html>Shiro Login</html>".to_owned()),
+                }],
+                test_action: Some(PluginCheckAction {
+                    action_id: "scan_shiro".to_owned(),
+                    target: Some("history".to_owned()),
+                    request: Some(PluginCheckHttpRequest {
+                        scheme: Some("http".to_owned()),
+                        host: Some("10.66.66.2".to_owned()),
+                        port: Some(8080),
+                        method: Some("GET".to_owned()),
+                        path: Some("/login".to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                test_events: vec![PluginCheckEvent {
+                    event_id: "pick_hit".to_owned(),
+                    payload: serde_json::json!({ "id": "hit-1" }),
+                    values: HashMap::new(),
+                }],
+                test_page_mount: true,
+                ..Default::default()
+            },
+        );
+        assert!(rep.ok, "test_action + test_http + test_events + test_page_mount must pass: {rep:?}");
+        assert!(
+            !rep.unreached_hooks.iter().any(|h| h == "onAction" || h == "onTask" || h == "onEvent"),
+            "all hooks must be reached: {:?}",
+            rep.unreached_hooks
+        );
+        let act = rep.action_check.as_ref().expect("action_check");
+        assert!(act.ok);
+        assert_eq!(act.notify.as_deref(), Some("已启动探测任务"));
+        assert_eq!(rep.task_checks.len(), 1);
+        assert!(rep.task_checks[0].ok);
+        let post = rep.post_hook_render_check.as_ref().expect("post_hook_render_check");
+        assert_eq!(post.table_row_counts, vec![1], "mocked HTTP hit must populate 1 table row");
+        let step1 = rep.event_sequence_checks[0].render_summary.as_ref().expect("step 1");
+        assert_eq!(step1.open_overlays, vec!["drawer:hit_drawer".to_owned()]);
+        let pm = rep.page_mount_check.as_ref().expect("page_mount_check");
+        assert!(pm.open_overlays_after_remount.is_empty());
     }
 }

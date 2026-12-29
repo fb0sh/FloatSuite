@@ -12682,6 +12682,135 @@ export function onEvent(eventId, payload, ctx) {
     });
 }
 
+#[test]
+fn plugin_drawer_dynamic_below_tabs_with_subtitle_and_pagination_payload_and_code_max_height() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle = dir.path().join(".floatsuite/plugins/below-tabs-demo.plugin");
+    fs::create_dir_all(&bundle).expect("mkdir plugin");
+    fs::write(
+        bundle.join("package.json"),
+        r#"{
+  "name": "below-tabs-demo",
+  "version": "1.0.0",
+  "main": "index.js",
+  "floatsuite": { "id": "below-tabs-demo", "name": "动态避让验证" }
+}"#,
+    )
+    .expect("write package.json");
+    fs::write(
+        bundle.join("index.js"),
+        r#"
+export function render(ctx) {
+  const ui = floatsuite.ui;
+  const v = ctx.values || {};
+  const open = Boolean(v.open);
+  const pageNum = Number(v.pageNum || 1);
+  const payloadShape = String(v.payloadShape || "");
+  return ui.page({
+    layout: "full",
+    subtitle: "这是一个占行高的页面副标题，验证 belowTabs 动态测量而不是写死 44px",
+    body: [
+      ui.tabs("t", [
+        {
+          id: "list",
+          label: "发现",
+          children: [
+            ui.row([
+              ui.button("open_btn", "打开详情", { variant: "primary" }),
+              ui.text("pg=" + pageNum + " shape=" + payloadShape),
+            ]),
+            ui.table(
+              [
+                { key: "host", title: "目标", width: 180, mono: true },
+                { key: "tags", title: "标签", noWrap: true },
+              ],
+              [
+                {
+                  id: "r1",
+                  tone: "danger",
+                  cells: { host: "10.66.66.2:8080", tags: [ui.badge("Shiro", "danger"), ui.badge("RCE", "warning")] },
+                },
+              ],
+              { id: "tbl", selectedId: "r1", selectEvent: "pick_row" }
+            ),
+            ui.pagination("pager", pageNum, 4, { event: "page_changed" }),
+          ],
+        },
+        { id: "cfg", label: "配置", children: [ui.text("配置")] },
+      ]),
+      ui.drawer("dyn_drawer", {
+        title: "动态避让抽屉",
+        open,
+        mask: false,
+        attach: "edge",
+        belowTabs: true,
+        inset: { bottom: 60 },
+        size: 380,
+        closeEvent: "close_drw",
+        body: [
+          ui.code("line1\nline2\nline3\nline4\nline5", { language: "text", maxHeight: 140 }),
+        ],
+      }),
+    ],
+  });
+}
+
+export function onEvent(eventId, payload) {
+  if (eventId === "open_btn") return { setValues: { open: true } };
+  if (eventId === "close_drw") return { setValues: { open: false } };
+  if (eventId === "page_changed") {
+    return {
+      setValues: {
+        pageNum: payload.page,
+        payloadShape: "p=" + payload.page + ",v=" + payload.value,
+      },
+    };
+  }
+  return {};
+}
+"#,
+    )
+    .expect("write index.js");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 820),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugins
+            .list
+            .iter()
+            .any(|p| p.manifest.id == "below-tabs-demo")
+    });
+
+    h.app.open_plugin_bundle_tab(bundle);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Button, "打开详情").is_some()
+    });
+
+    // 1) Open drawer with `belowTabs: true` on a page that ALSO has `subtitle` ->
+    //    drawer top edge MUST dynamically clear the `发现` tab bar!
+    h.click(Role::Button, "打开详情");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Button, "关闭抽屉 动态避让抽屉").is_some()
+    });
+    let tab_rect = h.get(Role::Button, "发现");
+    let drawer_close = h.get(Role::Button, "关闭抽屉 动态避让抽屉");
+    assert!(
+        drawer_close.center().1 > tab_rect.center().1 + 16.0,
+        "belowTabs: true with subtitle must dynamically place drawer below tabs (drawer y={}, tab y={})",
+        drawer_close.center().1,
+        tab_rect.center().1
+    );
+
+    // 2) Click Page 2 on `ui.pagination` -> payload contains BOTH `page: 2` and `value: 2`!
+    h.click(Role::Button, "Page 2");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "pg=2 shape=p=2,v=2").is_some()
+    });
+}
+
 
 
 

@@ -1069,13 +1069,20 @@ fn show_stat_card(
 fn is_scoped_drawer(node: &PluginUiNode) -> bool {
     matches!(
         node,
-        PluginUiNode::Drawer {
-            mask: false,
-            ..
-        } | PluginUiNode::Drawer {
-            top_offset: Some(_),
-            ..
-        }
+        PluginUiNode::Drawer { mask: false, .. }
+            | PluginUiNode::Drawer {
+                top_offset: Some(_),
+                ..
+            }
+            | PluginUiNode::Drawer {
+                below_tabs: true,
+                ..
+            }
+            | PluginUiNode::Drawer { inset: Some(_), .. }
+            | PluginUiNode::Drawer {
+                attach: floatsuite_plugin::PluginUiDrawerAttach::Floating,
+                ..
+            }
     )
 }
 
@@ -1087,6 +1094,11 @@ fn show_declarative_page(
     ui: &mut Ui<'_>,
     out_action: &mut Option<PluginPageAction>,
 ) {
+    ui.local_mut(
+        ("ppage_tabs_bottom", rctx.plugin_id),
+        || Option::<f32>::None,
+        |slot| *slot = None,
+    );
     let mut top_scoped_drawers: Vec<(u64, &PluginUiNode)> = Vec::new();
     let (_, page_resp) = ui
         .column()
@@ -1215,6 +1227,9 @@ fn render_scoped_drawer(
         size,
         mask,
         top_offset,
+        below_tabs,
+        inset,
+        attach,
         close_on_outside_click,
         close_event,
         body,
@@ -1260,33 +1275,79 @@ fn render_scoped_drawer(
         return;
     }
 
-    let top_inset = top_offset
-        .unwrap_or(0.0)
+    let tabs_bottom = ui.local(("ppage_tabs_bottom", plugin_id), || Option::<f32>::None);
+    let is_floating = *attach == floatsuite_plugin::PluginUiDrawerAttach::Floating;
+    let default_edge_gap = if is_floating { 12.0 } else { 0.0 };
+
+    let raw_top = inset
+        .and_then(|i| i.top)
+        .or(*top_offset)
+        .unwrap_or_else(|| {
+            if *below_tabs {
+                tabs_bottom
+                    .map(|bottom_y| (bottom_y - page_rect.y + 9.0).max(0.0))
+                    .unwrap_or(44.0)
+            } else {
+                default_edge_gap
+            }
+        });
+    let top_inset = raw_top.max(0.0).min((page_rect.h - 140.0).max(0.0));
+    let bottom_inset = inset
+        .and_then(|i| i.bottom)
+        .unwrap_or(default_edge_gap)
         .max(0.0)
-        .min((page_rect.h - 140.0).max(0.0));
-    let usable_h = (page_rect.h - top_inset).max(120.0);
-    let usable_w = page_rect.w.max(220.0);
+        .min((page_rect.h - top_inset - 120.0).max(0.0));
+    let right_inset = inset
+        .and_then(|i| i.right)
+        .unwrap_or(default_edge_gap)
+        .max(0.0)
+        .min((page_rect.w - 220.0).max(0.0));
+    let left_inset = inset
+        .and_then(|i| i.left)
+        .unwrap_or(default_edge_gap)
+        .max(0.0)
+        .min((page_rect.w - 220.0).max(0.0));
+
+    let usable_h = (page_rect.h - top_inset - bottom_inset).max(120.0);
+    let usable_w = (page_rect.w - left_inset - right_inset).max(220.0);
     let (dx, dy, dw, dh) = match side {
         PluginUiOverlaySide::Right => {
-            let w = size.unwrap_or(420.0).clamp(220.0, (usable_w - 24.0).max(220.0));
-            (page_rect.x + page_rect.w - w, page_rect.y + top_inset, w, usable_h)
+            let max_w = (page_rect.w - right_inset - left_inset.max(24.0)).max(220.0);
+            let w = size.unwrap_or(420.0).clamp(220.0, max_w);
+            (
+                page_rect.x + page_rect.w - right_inset - w,
+                page_rect.y + top_inset,
+                w,
+                usable_h,
+            )
         }
         PluginUiOverlaySide::Left => {
-            let w = size.unwrap_or(420.0).clamp(220.0, (usable_w - 24.0).max(220.0));
-            (page_rect.x, page_rect.y + top_inset, w, usable_h)
+            let max_w = (page_rect.w - left_inset - right_inset.max(24.0)).max(220.0);
+            let w = size.unwrap_or(420.0).clamp(220.0, max_w);
+            (page_rect.x + left_inset, page_rect.y + top_inset, w, usable_h)
         }
         PluginUiOverlaySide::Bottom => {
-            let h = size.unwrap_or(320.0).clamp(160.0, (usable_h - 24.0).max(160.0));
-            (page_rect.x, page_rect.y + page_rect.h - h, usable_w, h)
+            let h = size
+                .unwrap_or(320.0)
+                .clamp(160.0, (usable_h - 24.0).max(160.0));
+            (
+                page_rect.x + left_inset,
+                page_rect.y + page_rect.h - bottom_inset - h,
+                usable_w,
+                h,
+            )
         }
         PluginUiOverlaySide::Top => {
-            let h = size.unwrap_or(280.0).clamp(160.0, (usable_h - 24.0).max(160.0));
-            (page_rect.x, page_rect.y + top_inset, usable_w, h)
+            let h = size
+                .unwrap_or(280.0)
+                .clamp(160.0, (usable_h - 24.0).max(160.0));
+            (page_rect.x + left_inset, page_rect.y + top_inset, usable_w, h)
         }
     };
 
     let mut scrim_clicked = false;
     if *mask {
+        let scrim_h = (page_rect.h - top_inset).max(120.0);
         let scrim_place = cpui::Place::At(page_rect.x, page_rect.y + top_inset);
         let scrim_box = if let Some(anchor) = page_anchor {
             ui.overlay_for(anchor, scrim_place)
@@ -1295,7 +1356,7 @@ fn render_scoped_drawer(
         };
         scrim_box
             .w(page_rect.w)
-            .h(usable_h)
+            .h(scrim_h)
             .bg(t.scrim)
             .children(|ui| {
                 let hit = ui
@@ -1312,6 +1373,13 @@ fn render_scoped_drawer(
     let mut close_clicked = false;
     let has_header = !title.trim().is_empty()
         || subtitle.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let detached_card = is_floating
+        || match side {
+            PluginUiOverlaySide::Right => right_inset > 0.0 || bottom_inset > 0.0,
+            PluginUiOverlaySide::Left => left_inset > 0.0 || bottom_inset > 0.0,
+            PluginUiOverlaySide::Bottom => bottom_inset > 0.0 || left_inset > 0.0 || right_inset > 0.0,
+            PluginUiOverlaySide::Top => left_inset > 0.0 || right_inset > 0.0,
+        };
     let panel_place = cpui::Place::At(dx, dy);
     let panel_box = if let Some(anchor) = page_anchor {
         ui.overlay_for(anchor, panel_place)
@@ -1325,8 +1393,13 @@ fn render_scoped_drawer(
         .gap(10)
         .bg(t.background)
         .border(1.0, crate::views::card_border(is_dark))
-        .when(top_inset > 0.0, |c| c.rounded(8))
-        .shadow(14.0, 3.0, crate::views::card_shadow(is_dark))
+        .when(detached_card, |c| {
+            c.rounded(10)
+                .shadow(14.0, 3.0, crate::views::card_shadow(is_dark))
+        })
+        .when(!detached_card, |c| {
+            c.shadow(10.0, 0.0, crate::views::card_shadow(is_dark))
+        })
         .children_with_response(|ui| {
             ui.row()
                 .w_fill()
@@ -2140,13 +2213,14 @@ fn render_node_with_state_key(
                 outer = outer.fill().min_h(0);
             }
             outer.children(|ui| {
-                ui.scroll()
+                let (_, tab_bar_resp) = ui
+                    .scroll()
                     .w_fill()
                     .min_w(0)
                     .h(30)
                     .flex_row()
                     .scrollbar(Scrollbar::Never)
-                    .children(|ui| {
+                    .children_with_response(|ui| {
                         ui.row()
                             .h_fill()
                             .gap(4)
@@ -2188,6 +2262,19 @@ fn render_node_with_state_key(
                                 }
                             });
                     });
+                let tb_rect = tab_bar_resp.rect();
+                if tb_rect.h > 1.0 {
+                    let bottom_y = tb_rect.y + tb_rect.h;
+                    ui.local_mut(
+                        ("ppage_tabs_bottom", plugin_id),
+                        || Option::<f32>::None,
+                        |slot| {
+                            if slot.is_none() {
+                                *slot = Some(bottom_y);
+                            }
+                        },
+                    );
+                }
                 ui.separator();
                 if let Some(active_tab) = items.get(active_tab_idx) {
                     let mut body_col = ui.column().w_fill().min_w(0).gap(8);
@@ -2864,6 +2951,7 @@ fn render_node_with_state_key(
             lang,
             title,
             copyable,
+            max_height,
             context_menu,
             context,
         } => {
@@ -2917,7 +3005,18 @@ fn render_node_with_state_key(
                                 });
                             }
                         });
-                    render_highlighted_code_block(ui, path_hash, code, syn_lang, is_dark);
+                    if let Some(mh) = *max_height {
+                        ui.scroll()
+                            .w_fill()
+                            .min_w(0)
+                            .max_h(mh.clamp(60.0, 1200.0))
+                            .scrollbar_gutter()
+                            .children(|ui| {
+                                render_highlighted_code_block(ui, path_hash, code, syn_lang, is_dark);
+                            });
+                    } else {
+                        render_highlighted_code_block(ui, path_hash, code, syn_lang, is_dark);
+                    }
                 });
             render_plugin_page_context_menu(
                 rctx,
@@ -3299,7 +3398,7 @@ fn render_node_with_state_key(
                                                 || false,
                                             );
                                         let row_tint = if is_selected {
-                                            Some(t.accent.alpha(if is_dark { 0.18 } else { 0.10 }))
+                                            Some(t.accent.alpha(if is_dark { 0.24 } else { 0.14 }))
                                         } else if row_hovered {
                                             Some(t.muted)
                                         } else {
@@ -3324,15 +3423,25 @@ fn render_node_with_state_key(
                                             }
                                         };
                                         let (_, resp) = ui
-                                            .row()
+                                            .stack()
                                             .w_fill()
                                             .min_w(0)
-                                            .px(10)
-                                            .py(row_py)
-                                            .gap(8)
-                                            .items_center()
                                             .when_some(row_tint, |r, c| r.bg(c))
                                             .children_with_response(|ui| {
+                                                if is_selected {
+                                                    ui.row()
+                                                        .w(3)
+                                                        .h_fill()
+                                                        .bg(t.accent);
+                                                }
+                                                ui.row()
+                                                    .w_fill()
+                                                    .min_w(0)
+                                                    .px(10)
+                                                    .py(row_py)
+                                                    .gap(8)
+                                                    .items_center()
+                                                    .children(|ui| {
                                                 if is_multi {
                                                     let mut checked = active_multi.contains(row_id);
                                                     ui.row().w(22).items_center().children(|ui| {
@@ -3456,12 +3565,12 @@ fn render_node_with_state_key(
                                                     };
                                                     cell.children(|ui| match row.cells.get(&col.key) {
                                                         Some(PluginUiCellValue::Nodes(nodes)) => {
-                                                            ui.flow()
-                                                                .w_fill()
-                                                                .min_w(0)
-                                                                .gap(4)
-                                                                .items_center()
-                                                                .children(|ui| {
+                                                            let render_nodes =
+                                                                |ui: &mut Ui<'_>,
+                                                                 page_state: &mut PluginPageState,
+                                                                 out_action: &mut Option<
+                                                                    PluginPageAction,
+                                                                >| {
                                                                     for (ni, child) in
                                                                         nodes.iter().enumerate()
                                                                     {
@@ -3493,7 +3602,35 @@ fn render_node_with_state_key(
                                                                             },
                                                                         );
                                                                     }
-                                                                });
+                                                                };
+                                                            if col.no_wrap {
+                                                                ui.row()
+                                                                    .w_fill()
+                                                                    .min_w(0)
+                                                                    .overflow_hidden()
+                                                                    .gap(4)
+                                                                    .items_center()
+                                                                    .children(|ui| {
+                                                                        render_nodes(
+                                                                            ui,
+                                                                            page_state,
+                                                                            out_action,
+                                                                        );
+                                                                    });
+                                                            } else {
+                                                                ui.flow()
+                                                                    .w_fill()
+                                                                    .min_w(0)
+                                                                    .gap(4)
+                                                                    .items_center()
+                                                                    .children(|ui| {
+                                                                        render_nodes(
+                                                                            ui,
+                                                                            page_state,
+                                                                            out_action,
+                                                                        );
+                                                                    });
+                                                            }
                                                         }
                                                         other => {
                                                             let val = other
@@ -3549,6 +3686,7 @@ fn render_node_with_state_key(
                                                             }
                                                         });
                                                 }
+                                                    });
                                             });
 
                                         if row_interactive {
@@ -4356,12 +4494,20 @@ fn render_node_with_state_key(
             size,
             mask,
             top_offset,
+            below_tabs,
+            inset,
+            attach,
             close_on_outside_click: _,
             close_event,
             body,
             footer,
         } => {
-            if !*mask || top_offset.is_some() {
+            if !*mask
+                || top_offset.is_some()
+                || *below_tabs
+                || inset.is_some()
+                || *attach == floatsuite_plugin::PluginUiDrawerAttach::Floating
+            {
                 let fallback_rect = ui.local(("ppage_rect", plugin_id), cpui::Rect::default);
                 render_scoped_drawer(
                     rctx,
@@ -4828,10 +4974,14 @@ fn render_node_with_state_key(
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(id.as_str())
                     .to_owned();
+                let mut payload = build_control_event_payload(id, val, eff_state_key);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("page".to_owned(), serde_json::json!(next_one));
+                }
                 *out_action = Some(PluginPageAction::DispatchEvent {
                     plugin_id: plugin_id.to_owned(),
                     event_id: ev,
-                    payload: build_control_event_payload(id, val, eff_state_key),
+                    payload,
                 });
             }
         }
