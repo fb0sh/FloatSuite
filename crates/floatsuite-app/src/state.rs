@@ -707,6 +707,9 @@ pub struct PluginPageState {
     pub collapse_open: HashMap<String, bool>,
     pub http_modes: HashMap<String, PluginUiHttpMode>,
     pub selected_rows: HashMap<String, String>,
+    pub selected_rows_multi: HashMap<String, BTreeSet<String>>,
+    pub table_sorts: HashMap<String, (String, bool)>,
+    pub tree_expanded: HashMap<String, bool>,
     pub page: Option<PluginUiPage>,
     pub loading: bool,
     pub error: Option<String>,
@@ -12617,6 +12620,81 @@ impl FloatSuiteApp {
         self.apply_plugin_action_effects("插件页", "保存为 Request", None, None, effects);
     }
 
+    /// Forwards a plugin page row/node [`PluginUiItemContext`]'s request to a downstream proxy.
+    pub fn forward_plugin_context_to_downstream(
+        &mut self,
+        ctx: PluginUiItemContext,
+        downstream_name: Option<&str>,
+    ) {
+        let Some(req) = ctx.request else {
+            return;
+        };
+        let spec = request_ref_to_repeater_spec(&req);
+        let scheme = if spec.scheme.trim().is_empty() {
+            "http".to_owned()
+        } else {
+            spec.scheme.trim().to_ascii_lowercase()
+        };
+        let host = spec.host;
+        if host.trim().is_empty() {
+            self.status_message = Some("插件报文缺少目标 Host，无法发送到下游".to_owned());
+            return;
+        }
+        let port = if spec.port > 0 {
+            spec.port
+        } else if scheme == "https" {
+            443
+        } else {
+            80
+        };
+        let target = TargetEndpoint { scheme, host, port };
+        let method = if spec.method.trim().is_empty() {
+            "GET".to_owned()
+        } else {
+            spec.method.trim().to_ascii_uppercase()
+        };
+        let path = if spec.path.is_empty() {
+            "/".to_owned()
+        } else {
+            spec.path
+        };
+        let target_path = if spec.query.is_empty() {
+            path
+        } else {
+            format!("{path}?{}", spec.query)
+        };
+        let mut head = format!("{method} {target_path} HTTP/1.1\n");
+        let mut has_host = false;
+        for (k, v) in &spec.headers {
+            if k.eq_ignore_ascii_case("host") {
+                has_host = true;
+            }
+            head.push_str(&format!("{k}: {v}\n"));
+        }
+        if !has_host {
+            let host_hdr = if (target.scheme == "https" && target.port == 443)
+                || (target.scheme == "http" && target.port == 80)
+            {
+                target.host.clone()
+            } else {
+                format!("{}:{}", target.host, target.port)
+            };
+            head.push_str(&format!("Host: {host_hdr}\n"));
+        }
+        let body = match std::str::from_utf8(&spec.body) {
+            Ok(s) if !spec.body.contains(&0) => RequestBody::Utf8(s.to_owned()),
+            _ => RequestBody::RawBytes(spec.body),
+        };
+        let doc = HttpFileDoc {
+            target: target.clone(),
+            auto_content_length: true,
+            head_text: head,
+            body,
+        };
+        let raw_wire = doc.to_wire_bytes();
+        self.forward_request_to_downstream(target, raw_wire, method, downstream_name);
+    }
+
     /// Sends a plugin page row/node [`PluginUiItemContext`] to the AI assistant sidebar.
     pub fn send_plugin_context_to_ai(&mut self, ctx: PluginUiItemContext) {
         let (label, payload) = format_plugin_item_context_for_ai(&ctx);
@@ -20945,6 +21023,11 @@ mod tests {
             "actions?:",
             "confirm?",
             "changeEvent",
+            "floatsuite.downstream",
+            "ui.dialog",
+            "ui.diff",
+            "ui.tree",
+            "ui.barChart",
             // Visual TOML metadata spec
             "[layout.groups.",
             "[layout.fields.",

@@ -1000,6 +1000,7 @@ fn walk_page_node(
     match node {
         PluginUiNode::Column { children, .. }
         | PluginUiNode::Row { children, .. }
+        | PluginUiNode::Flow { children, .. }
         | PluginUiNode::Grid { children, .. }
         | PluginUiNode::Card { children, .. }
         | PluginUiNode::Scroll { children, .. }
@@ -1017,6 +1018,14 @@ fn walk_page_node(
                 walk_page_node(child, node_count, table_row_counts);
             }
         }
+        PluginUiNode::Dialog { body, footer, .. } => {
+            for child in body {
+                walk_page_node(child, node_count, table_row_counts);
+            }
+            for child in footer {
+                walk_page_node(child, node_count, table_row_counts);
+            }
+        }
         PluginUiNode::Tabs { items, .. } => {
             for tab in items {
                 for child in &tab.children {
@@ -1024,8 +1033,26 @@ fn walk_page_node(
                 }
             }
         }
+        PluginUiNode::Kv { items } => {
+            for item in items {
+                if let crate::types::PluginUiCellValue::Nodes(nodes) = &item.value {
+                    for child in nodes {
+                        walk_page_node(child, node_count, table_row_counts);
+                    }
+                }
+            }
+        }
         PluginUiNode::Table { rows, .. } => {
             table_row_counts.push(rows.len());
+            for row in rows {
+                for cell in row.cells.values() {
+                    if let crate::types::PluginUiCellValue::Nodes(nodes) = cell {
+                        for child in nodes {
+                            walk_page_node(child, node_count, table_row_counts);
+                        }
+                    }
+                }
+            }
         }
         PluginUiNode::StateBound { node, .. } => {
             *node_count -= 1;
@@ -1040,6 +1067,9 @@ fn has_interactive_controls(page: &PluginUiPage) -> bool {
         match node {
             PluginUiNode::StateBound { node, .. } => check(node),
             PluginUiNode::Button { .. } => true,
+            PluginUiNode::Link { event, .. } | PluginUiNode::Stat { event, .. } => {
+                event.is_some()
+            }
             PluginUiNode::Input {
                 state_key,
                 submit_event,
@@ -1048,30 +1078,69 @@ fn has_interactive_controls(page: &PluginUiPage) -> bool {
             } => state_key.is_none() || submit_event.is_some() || change_event.is_some(),
             PluginUiNode::Switch {
                 state_key, event, ..
+            }
+            | PluginUiNode::Checkbox {
+                state_key, event, ..
+            }
+            | PluginUiNode::Slider {
+                state_key, event, ..
+            }
+            | PluginUiNode::RadioGroup {
+                state_key, event, ..
             } => state_key.is_none() || event.is_some(),
             PluginUiNode::Select { .. } | PluginUiNode::Segmented { .. } => true,
+            PluginUiNode::Tree { select_event, .. } => select_event.is_some(),
+            PluginUiNode::BarChart { items, .. } => items.iter().any(|i| i.event.is_some()),
+            PluginUiNode::Dialog {
+                close_event,
+                body,
+                footer,
+                ..
+            } => {
+                close_event.is_some() || body.iter().any(check) || footer.iter().any(check)
+            }
             PluginUiNode::Table {
-                rows, select_event, ..
+                rows,
+                select_event,
+                double_click_event,
+                sort_event,
+                ..
             } => {
                 select_event.is_some()
-                    || rows
-                        .iter()
-                        .any(|r| r.action.is_some() || !r.context_menu.is_empty())
+                    || double_click_event.is_some()
+                    || sort_event.is_some()
+                    || rows.iter().any(|r| {
+                        r.action.is_some()
+                            || !r.context_menu.is_empty()
+                            || r.cells.values().any(|c| match c {
+                                crate::types::PluginUiCellValue::Nodes(nodes) => {
+                                    nodes.iter().any(check)
+                                }
+                                crate::types::PluginUiCellValue::Text(_) => false,
+                            })
+                    })
             }
+            PluginUiNode::Kv { items } => items.iter().any(|it| match &it.value {
+                crate::types::PluginUiCellValue::Nodes(nodes) => nodes.iter().any(check),
+                crate::types::PluginUiCellValue::Text(_) => false,
+            }),
             PluginUiNode::Card {
                 children,
                 context_menu,
+                event,
                 ..
             }
             | PluginUiNode::Container {
                 children,
                 context_menu,
+                event,
                 ..
-            } => !context_menu.is_empty() || children.iter().any(check),
+            } => event.is_some() || !context_menu.is_empty() || children.iter().any(check),
             PluginUiNode::Code { context_menu, .. }
             | PluginUiNode::HttpView { context_menu, .. } => !context_menu.is_empty(),
             PluginUiNode::Column { children, .. }
             | PluginUiNode::Row { children, .. }
+            | PluginUiNode::Flow { children, .. }
             | PluginUiNode::Grid { children, .. }
             | PluginUiNode::Scroll { children, .. }
             | PluginUiNode::Collapse { children, .. } => children.iter().any(check),
@@ -1673,6 +1742,97 @@ export function render(ctx) {
                 .any(|w| w.contains("floatsuite.log.error")),
             "expected warning for captured error logs: {:?}",
             full.warnings
+        );
+    }
+
+    #[test]
+    fn ui_sdk_v27_rich_cells_and_new_components_validate_strictly() {
+        let valid_src = r#"
+export const manifest = { id: "ui-v27-rich", name: "UI v2.7 Rich", scopes: [] };
+const ui = floatsuite.ui;
+export function render() {
+  return ui.page({
+    title: "Rich UI v2.7",
+    body: [
+      ui.flow([
+        ui.icon("shield", { tone: "accent" }),
+        ui.badge("Shiro: 85", { tone: "success", icon: "check", tooltip: "confirmed" }),
+        ui.spacer(),
+        ui.link("Open Docs", { event: "open_docs", icon: "external" }),
+      ]),
+      ui.kv({
+        status: ui.badge("Active", "success"),
+        tags: [ui.badge("Java", "info"), ui.badge("Shiro", "warning")],
+        count: 42,
+      }),
+      ui.table(
+        [
+          { key: "app", title: "应用", sortable: true },
+          { key: "verdict", title: "结论" },
+          { key: "score", title: "分数", align: "end", sortable: true },
+        ],
+        [
+          {
+            id: "r1",
+            cells: {
+              app: ui.row([ui.icon("globe", { tone: "accent" }), ui.text("10.66.66.2:32778", { mono: true })]),
+              verdict: [ui.badge("Shiro: 85", "success"), ui.badge("Apache: 72", "info")],
+              score: 85,
+            },
+            actions: [{ id: "reprobe", label: "重测", icon: "refresh" }],
+          },
+        ],
+        { id: "apps", compact: true, selectable: "multi", selectEvent: "on_sel" }
+      ),
+      ui.checkbox("chk_only", "仅看高危", { checked: false, stateKey: "only_high" }),
+      ui.slider("min_score", { label: "最低置信度", min: 0, max: 100, step: 5, value: 60, suffix: "%" }),
+      ui.radioGroup("mode", ["passive", "active"], { label: "模式", value: "passive", direction: "row" }),
+      ui.diff("line1\nold\n", "line1\nnew\n", { title: "响应对比", leftTitle: "Before", rightTitle: "After" }),
+      ui.tree("site_tree", [{ id: "root", label: "10.66.66.2:32778", expanded: true, children: [{ id: "login", label: "/login", badge: "200" }] }], { selectEvent: "tree_sel" }),
+      ui.barChart([{ label: "2xx", value: 12, tone: "success", event: "filter_status" }, { label: "4xx", value: 3, tone: "warning" }], { title: "状态分布" }),
+      ui.dialog("detail_dlg", { title: "详情弹窗", open: false, closeEvent: "close_dlg", body: [ui.text("hello")], footer: [ui.button("ok", "确定", { variant: "primary" })] }),
+    ],
+  });
+}
+export function onEvent() {}
+"#;
+        let ok_rep = check_plugin_source(
+            PathBuf::from("ui-v27-rich.plugin/index.js"),
+            valid_src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(ok_rep.ok, "expected valid v2.7 UI page to pass: {ok_rep:?}");
+
+        // Invalid node inside table cell MUST be strictly rejected (never coerced to JSON string)!
+        let bad_cell_src = r#"
+export const manifest = { id: "ui-v27-bad", name: "UI v2.7 Bad", scopes: [] };
+export function render() {
+  return {
+    title: "Bad Cell",
+    body: [{
+      type: "table",
+      columns: [{ key: "verdict", title: "结论" }],
+      rows: [{ id: "1", cells: { verdict: { type: "definitely-not-a-node", foo: 1 } } }]
+    }]
+  };
+}
+"#;
+        let bad_rep = check_plugin_source(
+            PathBuf::from("ui-v27-bad.plugin/index.js"),
+            bad_cell_src.to_owned(),
+            PluginCheckOptions::default(),
+        );
+        assert!(
+            !bad_rep.ok,
+            "invalid node inside table cell MUST fail check_plugin validation: {bad_rep:?}"
+        );
+        assert!(
+            bad_rep
+                .errors
+                .iter()
+                .any(|e| e.contains("verdict") || e.contains("definitely-not-a-node")),
+            "expected clear cell error message, got: {:?}",
+            bad_rep.errors
         );
     }
 }

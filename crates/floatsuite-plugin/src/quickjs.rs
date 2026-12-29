@@ -1111,6 +1111,7 @@ fn hydrate_node_state_keys(
         }
         PluginUiNode::Column { children, .. }
         | PluginUiNode::Row { children, .. }
+        | PluginUiNode::Flow { children, .. }
         | PluginUiNode::Grid { children, .. }
         | PluginUiNode::Card { children, .. }
         | PluginUiNode::Scroll { children, .. }
@@ -1126,6 +1127,34 @@ fn hydrate_node_state_keys(
             }
             for child in second {
                 hydrate_node_state_keys(child, plugin_id, state_store, None);
+            }
+        }
+        PluginUiNode::Dialog { body, footer, .. } => {
+            for child in body {
+                hydrate_node_state_keys(child, plugin_id, state_store, None);
+            }
+            for child in footer {
+                hydrate_node_state_keys(child, plugin_id, state_store, None);
+            }
+        }
+        PluginUiNode::Table { rows, .. } => {
+            for row in rows {
+                for cell in row.cells.values_mut() {
+                    if let crate::types::PluginUiCellValue::Nodes(nodes) = cell {
+                        for child in nodes {
+                            hydrate_node_state_keys(child, plugin_id, state_store, None);
+                        }
+                    }
+                }
+            }
+        }
+        PluginUiNode::Kv { items } => {
+            for item in items {
+                if let crate::types::PluginUiCellValue::Nodes(nodes) = &mut item.value {
+                    for child in nodes {
+                        hydrate_node_state_keys(child, plugin_id, state_store, None);
+                    }
+                }
             }
         }
         PluginUiNode::Tabs {
@@ -1158,12 +1187,39 @@ fn hydrate_node_state_keys(
         }
         PluginUiNode::Switch {
             checked, state_key, ..
+        }
+        | PluginUiNode::Checkbox {
+            checked, state_key, ..
         } => {
             if let Some(sk) = bound_key.or(state_key.as_deref())
                 && let Some(val) = state_store.get_ui_state(plugin_id, sk)
                 && let Some(b) = val.as_bool()
             {
                 *checked = b;
+            }
+        }
+        PluginUiNode::Slider {
+            value,
+            min,
+            max,
+            state_key,
+            ..
+        } => {
+            if let Some(sk) = bound_key.or(state_key.as_deref())
+                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && let Some(n) = val.as_f64()
+            {
+                *value = n.clamp(*min, *max);
+            }
+        }
+        PluginUiNode::RadioGroup {
+            value, state_key, ..
+        } => {
+            if let Some(sk) = bound_key.or(state_key.as_deref())
+                && let Some(val) = state_store.get_ui_state(plugin_id, sk)
+                && !val.is_null()
+            {
+                *value = Some(json_value_to_lenient_string(val));
             }
         }
         PluginUiNode::Select { value, .. } | PluginUiNode::Segmented { value, .. } => {

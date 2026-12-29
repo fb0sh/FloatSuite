@@ -10935,6 +10935,193 @@ fn downstream_proxy_settings_ui_context_menu_and_live_forward() {
     );
 }
 
+#[test]
+fn plugin_ui_sdk_v27_rich_cells_sortable_table_controls_and_dialog_work_end_to_end() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bundle_dir = dir.path().join(".floatsuite/plugins/ui-v27.plugin");
+    fs::create_dir_all(&bundle_dir).expect("create plugin dir");
+    fs::write(
+        bundle_dir.join("index.js"),
+        r#"
+export const manifest = {
+  id: "ui-v27",
+  name: "UI SDK v2.7 演示",
+  version: "0.1.0",
+  scopes: [],
+};
+const ui = floatsuite.ui;
+
+function loadState() {
+  return floatsuite.data.readJson("ui.json", {
+    onlyHigh: false,
+    mode: "passive",
+    dlgOpen: false,
+    lastEvent: "none",
+    selectedTree: "",
+  });
+}
+
+export function render() {
+  const st = loadState();
+  return ui.page({
+    title: "组件库实测",
+    subtitle: `last=${st.lastEvent} mode=${st.mode} high=${st.onlyHigh} tree=${st.selectedTree}`,
+    body: [
+      ui.flow([
+        ui.checkbox("chk_high", "仅看高危", { checked: st.onlyHigh, event: "toggle_high" }),
+        ui.radioGroup("rg_mode", [
+          { value: "passive", label: "被动识别" },
+          { value: "active", label: "主动探测" },
+        ], { value: st.mode, direction: "row", event: "set_mode" }),
+        ui.button("open_dlg", "打开详情弹窗", { icon: "eye", variant: "outline" }),
+      ]),
+      ui.grid(2, [
+        ui.stat("命中数", 2, { icon: "shield", tone: "success", event: "stat_click", payload: { tag: "hits" } }),
+        ui.card("可点卡片", [ui.text("点击触发卡片事件", { muted: true })], { event: "card_click", payload: { from: "card" }, hoverable: true }),
+      ]),
+      ui.table(
+        [
+          { key: "app", title: "应用", sortable: true },
+          { key: "verdict", title: "结论" },
+          { key: "score", title: "分数", align: "end", sortable: true },
+        ],
+        [
+          {
+            id: "a1",
+            cells: {
+              app: "10.66.66.2:32774",
+              verdict: [ui.badge("Shiro: 85", "success"), ui.badge("Apache: 72", "info")],
+              score: 85,
+            },
+          },
+          {
+            id: "a2",
+            cells: {
+              app: "10.66.66.2:32778",
+              verdict: [ui.badge("Struts2: 90", "danger")],
+              score: 90,
+            },
+          },
+        ],
+        { id: "apps_tbl", compact: true, selectable: "multi", selectEvent: "row_sel" }
+      ),
+      ui.tree("asset_tree", [
+        {
+          id: "host1",
+          label: "tree:10.66.66.2:32778",
+          expanded: true,
+          children: [{ id: "ep_login", label: "/login", badge: "200" }],
+        },
+      ], { selectEvent: "tree_pick", maxHeight: 160 }),
+      ui.diff("X-Powered-By: Old\nstatus=200\n", "X-Powered-By: New\nstatus=200\n", {
+        title: "响应 Diff",
+        leftTitle: "旧",
+        rightTitle: "新",
+        maxHeight: 140,
+      }),
+      ui.barChart([
+        { label: "Shiro", value: 85, tone: "success" },
+        { label: "Struts2", value: 90, tone: "danger" },
+      ], { title: "置信度分布" }),
+      ui.dialog("info_dlg", {
+        title: "插件详情弹窗",
+        open: st.dlgOpen,
+        closeEvent: "close_dlg",
+        body: [ui.text("弹窗正文内容")],
+        footer: [ui.button("close_dlg", "我知道了", { variant: "primary" })],
+      }),
+    ],
+  });
+}
+
+export function onEvent(eventId, payload) {
+  const st = loadState();
+  st.lastEvent = eventId;
+  if (eventId === "toggle_high") st.onlyHigh = Boolean(payload && payload.value);
+  if (eventId === "set_mode") st.mode = String((payload && payload.value) || "passive");
+  if (eventId === "open_dlg") st.dlgOpen = true;
+  if (eventId === "close_dlg") st.dlgOpen = false;
+  if (eventId === "tree_pick" && payload) st.selectedTree = String(payload.id || "");
+  floatsuite.data.writeJson("ui.json", st);
+}
+"#,
+    )
+    .expect("write ui-v27 plugin");
+
+    let mut h = Harness::with(
+        Setup::new().size(1280, 1280),
+        FloatSuiteApp::new_headless_for_test(Some(dir.path().to_path_buf())),
+    );
+    h.app.trust_current_workspace();
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app.plugins.list.iter().any(|p| p.manifest.id == "ui-v27")
+    });
+    h.app.open_plugin_bundle_tab(bundle_dir);
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugin_pages
+            .get("ui-v27")
+            .is_some_and(|st| st.page.is_some() && !st.loading)
+    });
+    h.frame();
+
+    // 1) Rich badge nodes inside Table cells render as real native labels/badges!
+    assert!(h.find(Role::Label, "Shiro: 85").is_some());
+    assert!(h.find(Role::Label, "Apache: 72").is_some());
+    assert!(h.find(Role::Label, "Struts2: 90").is_some());
+    // Diff & BarChart & Tree nodes render cleanly
+    assert!(h.find(Role::Label, "响应 Diff").is_some());
+    assert!(h.find(Role::Label, "置信度分布").is_some());
+    assert!(h.find(Role::Label, "/login").is_some());
+
+    // 2) Sortable column header click toggles ascending/descending sort cleanly.
+    let y_a1_before = h.get(Role::Label, "10.66.66.2:32774").center().1;
+    let y_a2_before = h.get(Role::Label, "10.66.66.2:32778").center().1;
+    assert!(y_a1_before < y_a2_before);
+    h.click(Role::Button, "按 分数 排序");
+    h.frame();
+    h.click(Role::Button, "按 分数 排序"); // descending: 90 above 85
+    h.frame();
+    let y_a1_desc = h.get(Role::Label, "10.66.66.2:32774").center().1;
+    let y_a2_desc = h.get(Role::Label, "10.66.66.2:32778").center().1;
+    assert!(
+        y_a2_desc < y_a1_desc,
+        "descending sort by score must place 90 (32778) above 85 (32774)"
+    );
+
+    // 3) Checkbox & RadioGroup dispatch onEvent and persist state cleanly.
+    h.click(Role::CheckBox, "仅看高危");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugin_pages
+            .get("ui-v27")
+            .and_then(|st| st.page.as_ref())
+            .and_then(|p| p.subtitle.as_deref())
+            .is_some_and(|s| s.contains("high=true"))
+    });
+
+    h.click(Role::RadioButton, "主动探测");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.app
+            .plugin_pages
+            .get("ui-v27")
+            .and_then(|st| st.page.as_ref())
+            .and_then(|p| p.subtitle.as_deref())
+            .is_some_and(|s| s.contains("mode=active"))
+    });
+
+    // 4) Dialog opens via button event, displays body & footer, and closes via footer button!
+    h.click(Role::Button, "打开详情弹窗");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "弹窗正文内容").is_some()
+    });
+    h.click(Role::Button, "我知道了");
+    pump_until(&mut h, Duration::from_secs(3), |h| {
+        h.find(Role::Label, "弹窗正文内容").is_none()
+    });
+}
+
+
 
 
 

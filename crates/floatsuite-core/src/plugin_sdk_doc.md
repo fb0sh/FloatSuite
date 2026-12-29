@@ -1,6 +1,6 @@
 <!-- FloatSuite 内置维护文档：每次启动时自动与当前版本同步至 ~/.floatsuite/docs/PLUGIN_SDK.md -->
 
-# FloatSuite 插件开发手册（Plugin SDK v2.6）
+# FloatSuite 插件开发手册（Plugin SDK v2.7）
 
 > 适用对象：人类开发者与 AI 编程助手（内置 AI / Claude Code / Cursor / Codex / Antigravity 等）。  
 > 命名空间：`globalThis.floatsuite`（以及全局 `fetch()` 与完整 `async`/`await` 支持；兼容别名 `globalThis.fs` 指向同一对象，新插件请统一使用 `floatsuite.*`）。
@@ -367,22 +367,43 @@ export function onSearch(query, ctx) {
   - `render(ctx)` 表格行及 `card`/`box`/`code`/`httpView` 支持 `contextMenu`（多级子菜单）与 `context`（自动注入发送到 Repeater/AI/终端/History/cURL 及其他插件右键动作；其中 `httpView` 即使省略 `context` 也会自动从 `raw` / `method` / `path` / `status` / `headers` / `body` 合成报文上下文，右键即可发送到 Repeater 或交给其他插件处理）。
 - **`async` 钩子支持**：`onAction` / `onEvent` / `onTask`（及短耗时 `onRequest` / `onResponse`）均支持 `export async function ...` 与 `await fetch(...)`；QuickJS 会自动排空微任务队列并解包最终返回值。
 
-### 5.3 声明式页面与 `floatsuite.ui.*` DSL
+### 5.3 声明式组件库与 `floatsuite.ui.*` DSL（SDK v2.7）
 
-`render(ctx)` 返回 `{ title?, subtitle?, layout?: "centered"|"full", padding?, body: [Node...] }`（上限 `1000` 节点 / `12` 层深度 / 单表 `200` 行）。
+`render(ctx)` 返回 `{ title?, subtitle?, layout?: "centered"|"full", padding?, body: [Node...] }`（上限 `4000` 节点 / `16` 层深度 / 单表 `500` 行）。
 
-- **宽容类型解析**：`table.rows[].id`、`table.rows[].cells[col]`、`stat.value`、`kv[].value` 均自动将数字/布尔/`null` 转为字符串，传 `{ id: 1, cells: { status: 200, tls: true, note: null } }` 不再崩溃！
-- **SDK v2.5 声明式控件人体工学**：
-  - **统一事件别名与默认回落**：`button` / `input` / `select` / `segmented` / `switch` / `tabs` 均统一兼容 `event` / `changeEvent` / `submitEvent` / `onChange` / `onClick` / `onSubmit`（缺省自动回落到控件 `id`）。
-  - **自动 `stateKey` 双向持久化**：`input` / `select` / `segmented` / `switch` / `tabs` 支持可选 `stateKey: "my_key"`——渲染时自动从 `<workspace>/.floatsuite/data/<plugin-id>/.ui-state.json` 读取初值，用户交互变更时自动写回，无需手写样板 `onEvent`！
-  - **表格操作列自动表头**：只要任意行声明了 `action` / `actions` 且未手动在 `columns` 中声明 `key: "actions"` 列，框架自动在右侧追加 `"操作"` 表头；若手动声明了 `key: "actions"` 列则直接在该列内渲染操作按钮，不再重复表头。
-- **v2 新增交互节点与属性**：
-  - `type: "taskList"`：`{ type: "taskList", title?, emptyText?, showFinished?: true, maxItems?: 20 }`——零样板代码自动渲染当前插件的后台任务进度条、状态角标、取消按钮与「清理已完成」按钮。
-  - `table.rows[].actions?: RowAction[]`：单行支持多个紧凑内联操作按钮，每项支持 `{ id, label, variant?, payload?, confirm? }`（向后兼容旧的单个 `action` 字段）。
-  - `button.confirm?: string`：点击按钮时弹出内联确认浮层，用户点击「确认」后才触发 `onEvent`。
-  - `input.changeEvent?: string`：输入框内容变化时实时派发 `onEvent(changeEvent, { id, value }, ctx)`（适用于即时搜索过滤）。
-- **`floatsuite.ui.*` 构建器**：
-  `ui.page(opts)` · `ui.row(children, opts?)` · `ui.col(children, opts?)` · `ui.grid(cols, children, opts?)` · `ui.split(first, second, opts?)` · `ui.card(title, children, opts?)` · `ui.stat(label, value, opts?)` · `ui.table(columns, rows, opts?)` · `ui.httpView(reqOrRes, opts?)` · `ui.button(id, label, opts?)` · `ui.input(id, opts?)` · `ui.select(id, options, opts?)` · `ui.segmented(id, options, opts?)` · `ui.switch(id, label, opts?)` · `ui.taskList(opts?)` · `ui.requestContext(req, res?, extra?)` · `ui.text` · `ui.heading` · `ui.badge` · `ui.alert` · `ui.code` · `ui.kv` · `ui.progress` · `ui.tags` · `ui.empty` · `ui.divider` · `ui.tabs` · `ui.scroll` · `ui.box` · `ui.collapse` · `ui.markdown` · `ui.refresh()`（主动触发当前插件页面刷新）。
+- **富节点单元格 & KV（SDK v2.7）**：
+  - `table.rows[].cells[col]` 与 `kv.items[].value` 不仅宽容转换标量（`string | number | boolean | null`），更**原生支持任意 UI 节点或节点数组**（`Node | Node[]`）！例如：
+    ```js
+    cells: {
+      app: ui.row([ui.icon("globe", { tone: "accent" }), ui.text("10.66.66.2:32778", { mono: true })]),
+      verdict: [ui.badge("Shiro: 85", "success"), ui.badge("Apache: 72", "info")],
+      score: ui.progress(85, { tone: "success" }),
+    }
+    ```
+  - 传入对象/数组时严格按 `PluginUiNode` schema 校验，`check_plugin` 会准确拦截任何非法节点类型或字段。
+- **高级表格能力（SDK v2.7）**：
+  - 列定义支持 `width`、`mono`、`align: "start" | "center" | "end"`、`sortable?: true`（点击表头自动升/降序排序，或触发 `sortEvent`）。
+  - 表格支持 `compact?: true`、`selectable: "single" | "multi"` + `selectedIds`、`selectEvent`、`doubleClickEvent`、`maxHeight`。
+  - 表格操作列自动表头：行声明 `action` 或 `table.rows[].actions?: RowAction[]`（每项支持 `{ id, label, variant?, icon?, tooltip?, confirm?, payload? }`）且未手写 `key: "actions"` 列时自动在右侧追加 `"操作"` 表头。
+- **自由布局与可交互容器（SDK v2.7）**：
+  - `ui.row` / `ui.col` / `ui.flow`（自动换行流式布局） / `ui.spacer` / `ui.grid` / `ui.split` / `ui.scroll` / `ui.box` / `ui.card` / `ui.tabs` / `ui.collapse`：
+    - `box` / `card` / `stat` 支持 `event`/`onClick`、`payload`、`selected?: true`、`hoverable?: true`、`tone`、`tooltip`（可直接构造可点击卡片列表、KPI 筛选卡与主从视图）。
+    - `box` 支持 `direction`、`gap`、`padding`、`align`、`justify`、`wrap`、`bordered`、`surface`、`fill`、`width`/`minWidth`/`maxWidth`/`height`/`minHeight`/`maxHeight`、`radius`。
+    - `text` 支持 `muted`、`mono`、`tone`、`size`、`bold`、`truncate`、`copyable`、`tooltip`。
+- **交互控件与 `stateKey` 自动持久化**：
+  - 统一事件别名：`event` / `changeEvent` / `submitEvent` / `onChange` / `onClick` / `onSubmit`（缺省自动回落到控件 `id`）。
+  - `input`、`switch`、`checkbox`、`slider`、`radioGroup`、`select`、`segmented`、`tabs` 均支持可选 `stateKey`，自动持久化到 `.floatsuite/data/<plugin-id>/.ui-state.json`。
+  - `button` 支持 `variant`（`primary | outline | ghost | danger`）、`icon`、`iconOnly`、`tooltip`、`loading`、`disabled`、`confirm`。
+- **内置图标体系与专业视图（SDK v2.7）**：
+  - `ui.icon(name, { size?, tone?, tooltip? })` 及 `button`/`badge`/`heading`/`stat`/`link`/`tree` 的 `icon` 字段支持精选语义图标：`search`、`refresh`、`play`、`pause`、`stop`、`trash`、`copy`、`send`、`shield`、`globe`、`terminal`、`plus`、`minus`、`filter`、`code`、`eye`、`eye-off`、`external`、`link`、`check`、`close`、`warning`、`info`、`alert`、`sparkle`、`plug`、`database`、`folder`、`file`、`history`、`settings`、`edit`、`save`、`pin`、`zap`、`table`、`compare`、`upload`、`more`、`bell`。
+  - **`ui.dialog(id, { title, subtitle?, open, width?, closeEvent?, body, footer })`**：原生模态弹窗（支持表单、详情预览、自定义底部按钮）。
+  - **`ui.diff(left, right, { title?, leftTitle?, rightTitle?, maxHeight? })`**：行级差异对比（高亮新增/删除/未变行，带统计徽标）。
+  - **`ui.tree(id, items, { selectedId?, selectEvent?, maxHeight? })`**：可展开/折叠的层级树（站点路径、资产树、配置树）。
+  - **`ui.barChart(items, { title?, max?, showValues? })`**：轻量交互式分布条/柱状图（每项支持 `label`, `value`, `display?`, `tone?`, `event?`, `payload?`）。
+  - **`ui.taskList(opts?)`**：零样板渲染当前插件后台任务进度、取消与清理按钮。
+  - **`ui.httpView(reqOrRes, opts?)`**：HTTP 报文高亮预览，自带右键「保存为 Request / 发送到下游 / AI / cURL / 其他插件」。
+- **`floatsuite.ui.*` 全量构建器**：
+  `ui.page` · `ui.row` · `ui.col` · `ui.flow` · `ui.spacer` · `ui.grid` · `ui.split` · `ui.card` · `ui.box` · `ui.scroll` · `ui.tabs` · `ui.collapse` · `ui.divider` · `ui.stat` · `ui.table` · `ui.httpView` · `ui.diff` · `ui.tree` · `ui.barChart` · `ui.dialog` · `ui.taskList` · `ui.button` · `ui.input` · `ui.checkbox` · `ui.switch` · `ui.slider` · `ui.radioGroup` · `ui.select` · `ui.segmented` · `ui.link` · `ui.icon` · `ui.text` · `ui.heading` · `ui.badge` · `ui.alert` · `ui.code` · `ui.kv` · `ui.progress` · `ui.tags` · `ui.empty` · `ui.markdown` · `ui.requestContext` · `ui.refresh()`。
 
 ---
 

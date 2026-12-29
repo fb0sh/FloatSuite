@@ -226,9 +226,9 @@ export function render() {
     // - Markdown with JS plugin code fence (must NOT render dead "保存插件" button)
     // - Card with disabled Submenu in context_menu
     let mut row1_cells = HashMap::new();
-    row1_cells.insert("name".to_owned(), "TableOneRow".to_owned());
+    row1_cells.insert("name".to_owned(), "TableOneRow".into());
     let mut row2_cells = HashMap::new();
-    row2_cells.insert("name".to_owned(), "TableTwoRow".to_owned());
+    row2_cells.insert("name".to_owned(), "TableTwoRow".into());
 
     let synthetic_page = PluginUiPage {
         title: Some("Synthetic Page".to_owned()),
@@ -238,6 +238,9 @@ export function render() {
         body: vec![
             PluginUiNode::Column {
                 gap: Some(8.0),
+                align: Default::default(),
+                padding: None,
+                fill: false,
                 children: vec![
                     PluginUiNode::HttpView {
                         id: None,
@@ -263,6 +266,8 @@ export function render() {
                             title: "名称".to_owned(),
                             width: None,
                             mono: false,
+                            align: Default::default(),
+                            sortable: false,
                         }],
                         rows: vec![PluginUiTableRow {
                             id: Some("r1".to_owned()),
@@ -277,6 +282,11 @@ export function render() {
                         selected_id: None,
                         select_event: Some("sel_t1".to_owned()),
                         max_height: Some(120.0),
+                        compact: false,
+                        selectable: Default::default(),
+                        selected_ids: Vec::new(),
+                        double_click_event: None,
+                        sort_event: None,
                     },
                 ],
             },
@@ -303,6 +313,8 @@ export function render() {
                     title: "名称".to_owned(),
                     width: None,
                     mono: false,
+                    align: Default::default(),
+                    sortable: false,
                 }],
                 rows: vec![PluginUiTableRow {
                     id: Some("r2".to_owned()),
@@ -317,6 +329,11 @@ export function render() {
                 selected_id: None,
                 select_event: Some("sel_t2".to_owned()),
                 max_height: Some(120.0),
+                compact: false,
+                selectable: Default::default(),
+                selected_ids: Vec::new(),
+                double_click_event: None,
+                sort_event: None,
             },
             PluginUiNode::Select {
                 id: "dyn_sel".to_owned(),
@@ -356,11 +373,22 @@ export function render() {
             PluginUiNode::Card {
                 title: Some("右键测试卡片".to_owned()),
                 subtitle: None,
+                tone: PluginUiTone::Default,
+                selected: false,
+                hoverable: false,
+                event: None,
+                payload: serde_json::Value::Null,
+                tooltip: None,
                 children: vec![PluginUiNode::Text {
                     text: "右键打开菜单".to_owned(),
                     muted: false,
                     mono: false,
                     tone: PluginUiTone::Default,
+                    size: None,
+                    bold: false,
+                    truncate: false,
+                    copyable: false,
+                    tooltip: None,
                 }],
                 context_menu: vec![PluginUiMenuItem {
                     id: "grp".to_owned(),

@@ -814,11 +814,11 @@ pub struct ActionEffects {
 }
 
 /// Hard node-count ceiling for a single declarative plugin UI page.
-pub const MAX_PLUGIN_UI_NODES: usize = 1000;
+pub const MAX_PLUGIN_UI_NODES: usize = 4000;
 /// Hard nesting depth ceiling for declarative plugin UI trees.
-pub const MAX_PLUGIN_UI_DEPTH: usize = 12;
+pub const MAX_PLUGIN_UI_DEPTH: usize = 16;
 /// Maximum number of table rows rendered per declarative table node.
-pub const MAX_PLUGIN_TABLE_ROWS: usize = 200;
+pub const MAX_PLUGIN_TABLE_ROWS: usize = 500;
 /// Maximum nesting depth for declarative plugin page right-click context submenus.
 pub const MAX_PLUGIN_UI_MENU_DEPTH: usize = 4;
 
@@ -988,7 +988,7 @@ pub enum PluginUiButtonVariant {
     Danger,
 }
 
-/// Horizontal distribution mode for declarative `row` nodes.
+/// Horizontal distribution mode for declarative `row` / `box` nodes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginUiJustify {
@@ -996,6 +996,239 @@ pub enum PluginUiJustify {
     Start,
     Between,
     End,
+}
+
+/// Cross-axis or column alignment for declarative containers and table columns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginUiAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+/// Row selection mode for declarative `table` nodes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginUiTableSelectionMode {
+    #[default]
+    Single,
+    Multi,
+}
+
+/// Tree item rendered by a declarative `tree` node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiTreeItem {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub tone: PluginUiTone,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub expanded: bool,
+    #[serde(default)]
+    pub children: Vec<PluginUiTreeItem>,
+}
+
+/// Data point rendered by a declarative `barChart` node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginUiBarChartItem {
+    pub label: String,
+    pub value: f64,
+    #[serde(default)]
+    pub display: Option<String>,
+    #[serde(default)]
+    pub tone: PluginUiTone,
+    #[serde(default, alias = "onClick")]
+    pub event: Option<String>,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+}
+
+/// Cell or KV value that accepts either a scalar (`string | number | boolean | null`)
+/// or rich declarative UI node(s) (`Node | Node[]`) strictly validated against [`PluginUiNode`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum PluginUiCellValue {
+    Text(String),
+    Nodes(Vec<PluginUiNode>),
+}
+
+impl Default for PluginUiCellValue {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
+}
+
+impl From<String> for PluginUiCellValue {
+    fn from(s: String) -> Self {
+        Self::Text(s)
+    }
+}
+
+impl From<&str> for PluginUiCellValue {
+    fn from(s: &str) -> Self {
+        Self::Text(s.to_owned())
+    }
+}
+
+impl PluginUiCellValue {
+    /// Extracts a concise plain-text representation for sorting, search, and event payloads.
+    pub fn plain_text(&self) -> String {
+        match self {
+            Self::Text(s) => s.clone(),
+            Self::Nodes(nodes) => {
+                let mut parts = Vec::new();
+                for n in nodes {
+                    collect_node_plain_text(n, &mut parts);
+                }
+                parts.join(" ")
+            }
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s.as_str()),
+            Self::Nodes(_) => None,
+        }
+    }
+}
+
+fn collect_node_plain_text(node: &PluginUiNode, out: &mut Vec<String>) {
+    match node {
+        PluginUiNode::Text { text, .. }
+        | PluginUiNode::Badge { text, .. }
+        | PluginUiNode::Heading { text, .. }
+        | PluginUiNode::Alert { text, .. } => {
+            if !text.is_empty() {
+                out.push(text.clone());
+            }
+        }
+        PluginUiNode::Link { label, .. } | PluginUiNode::Button { label, .. } => {
+            if !label.is_empty() {
+                out.push(label.clone());
+            }
+        }
+        PluginUiNode::Stat { label, value, .. } => {
+            out.push(format!("{label}: {value}"));
+        }
+        PluginUiNode::Tags { items } => {
+            for it in items {
+                if !it.text.is_empty() {
+                    out.push(it.text.clone());
+                }
+            }
+        }
+        PluginUiNode::Progress { value, label, .. } => {
+            if let Some(l) = label {
+                out.push(format!("{l} {value:.0}%"));
+            } else {
+                out.push(format!("{value:.0}%"));
+            }
+        }
+        PluginUiNode::Row { children, .. }
+        | PluginUiNode::Column { children, .. }
+        | PluginUiNode::Flow { children, .. }
+        | PluginUiNode::Grid { children, .. }
+        | PluginUiNode::Card { children, .. }
+        | PluginUiNode::Container { children, .. } => {
+            for c in children {
+                collect_node_plain_text(c, out);
+            }
+        }
+        PluginUiNode::StateBound { node, .. } => collect_node_plain_text(node, out),
+        _ => {}
+    }
+}
+
+impl<'de> Deserialize<'de> for PluginUiCellValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        parse_cell_value_from_json(val).map_err(serde::de::Error::custom)
+    }
+}
+
+fn parse_cell_value_from_json(val: serde_json::Value) -> Result<PluginUiCellValue, String> {
+    match val {
+        serde_json::Value::Null => Ok(PluginUiCellValue::Text(String::new())),
+        serde_json::Value::String(s) => Ok(PluginUiCellValue::Text(s)),
+        serde_json::Value::Bool(b) => Ok(PluginUiCellValue::Text(b.to_string())),
+        serde_json::Value::Number(n) => Ok(PluginUiCellValue::Text(n.to_string())),
+        serde_json::Value::Object(map) => {
+            let node: PluginUiNode = serde_json::from_value(serde_json::Value::Object(map))
+                .map_err(|e| format!("invalid UI node in cell/kv value: {e}"))?;
+            Ok(PluginUiCellValue::Nodes(vec![node]))
+        }
+        serde_json::Value::Array(items) => {
+            let mut nodes = Vec::with_capacity(items.len());
+            flatten_cell_array(items, &mut nodes)?;
+            Ok(PluginUiCellValue::Nodes(nodes))
+        }
+    }
+}
+
+fn flatten_cell_array(
+    items: Vec<serde_json::Value>,
+    out: &mut Vec<PluginUiNode>,
+) -> Result<(), String> {
+    for item in items {
+        match item {
+            serde_json::Value::Null | serde_json::Value::Bool(false) => {}
+            serde_json::Value::String(s) => out.push(PluginUiNode::Text {
+                text: s,
+                muted: false,
+                mono: false,
+                tone: PluginUiTone::Default,
+                size: None,
+                bold: false,
+                truncate: false,
+                copyable: false,
+                tooltip: None,
+            }),
+            serde_json::Value::Number(n) => out.push(PluginUiNode::Text {
+                text: n.to_string(),
+                muted: false,
+                mono: false,
+                tone: PluginUiTone::Default,
+                size: None,
+                bold: false,
+                truncate: false,
+                copyable: false,
+                tooltip: None,
+            }),
+            serde_json::Value::Bool(true) => out.push(PluginUiNode::Text {
+                text: "true".to_owned(),
+                muted: false,
+                mono: false,
+                tone: PluginUiTone::Default,
+                size: None,
+                bold: false,
+                truncate: false,
+                copyable: false,
+                tooltip: None,
+            }),
+            serde_json::Value::Object(map) => {
+                let node: PluginUiNode = serde_json::from_value(serde_json::Value::Object(map))
+                    .map_err(|e| format!("invalid UI node inside cell/kv array: {e}"))?;
+                out.push(node);
+            }
+            serde_json::Value::Array(nested) => {
+                flatten_cell_array(nested, out)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Option item shared by `select` and `segmented` plugin UI controls.
@@ -1034,25 +1267,27 @@ where
     })
 }
 
-fn deserialize_string_map_lenient<'de, D>(
+fn deserialize_cell_map<'de, D>(
     deserializer: D,
-) -> Result<std::collections::HashMap<String, String>, D::Error>
+) -> Result<std::collections::HashMap<String, PluginUiCellValue>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let raw = std::collections::HashMap::<String, serde_json::Value>::deserialize(deserializer)?;
-    Ok(raw
-        .into_iter()
-        .map(|(k, v)| (k, json_value_to_lenient_string(v)))
-        .collect())
+    let mut out = std::collections::HashMap::with_capacity(raw.len());
+    for (k, v) in raw {
+        let cell = parse_cell_value_from_json(v)
+            .map_err(|e| serde::de::Error::custom(format!("table cell '{k}': {e}")))?;
+        out.insert(k, cell);
+    }
+    Ok(out)
 }
 
-/// Key-value row rendered by a declarative `kv` node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Key-value row rendered by a declarative `kv` node (supports scalar text or rich UI nodes).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginUiKvItem {
     pub key: String,
-    #[serde(deserialize_with = "deserialize_string_lenient")]
-    pub value: String,
+    pub value: PluginUiCellValue,
     #[serde(default)]
     pub mono: bool,
     #[serde(default)]
@@ -1068,6 +1303,10 @@ pub struct PluginUiTableColumn {
     pub width: Option<f32>,
     #[serde(default)]
     pub mono: bool,
+    #[serde(default)]
+    pub align: PluginUiAlign,
+    #[serde(default)]
+    pub sortable: bool,
 }
 
 /// Inline action button placed at the trailing edge of a declarative `table` row.
@@ -1081,6 +1320,10 @@ pub struct PluginUiRowAction {
     pub variant: PluginUiButtonVariant,
     #[serde(default)]
     pub confirm: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub tooltip: Option<String>,
     /// Additional inline row actions deserialized from `table.rows[].actions` while keeping
     /// `PluginUiTableRow`'s public struct field set 100% backwards-compatible.
     #[serde(default, skip_serializing)]
@@ -1089,14 +1332,14 @@ pub struct PluginUiRowAction {
 
 /// Single row in a declarative `table` node.
 ///
-/// Accepts lenient `id` and `cells` values (numbers/bools/null auto-stringified) and supports both
-/// single `action` and multi-button `actions: RowAction[]`.
+/// Accepts lenient scalar values (string/number/bool/null) OR rich declarative UI nodes
+/// (`Node` or `Node[]`, strictly validated) inside `cells`, plus single `action` or `actions[]`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PluginUiTableRow {
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
-    pub cells: std::collections::HashMap<String, String>,
+    pub cells: std::collections::HashMap<String, PluginUiCellValue>,
     #[serde(default)]
     pub tone: PluginUiTone,
     #[serde(default)]
@@ -1133,8 +1376,8 @@ impl<'de> Deserialize<'de> for PluginUiTableRow {
         struct RawRow {
             #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
             id: Option<String>,
-            #[serde(default, deserialize_with = "deserialize_string_map_lenient")]
-            cells: std::collections::HashMap<String, String>,
+            #[serde(default, deserialize_with = "deserialize_cell_map")]
+            cells: std::collections::HashMap<String, PluginUiCellValue>,
             #[serde(default)]
             tone: PluginUiTone,
             #[serde(default)]
@@ -1190,6 +1433,12 @@ pub enum PluginUiNode {
         #[serde(default)]
         gap: Option<f32>,
         #[serde(default)]
+        align: PluginUiAlign,
+        #[serde(default)]
+        padding: Option<f32>,
+        #[serde(default)]
+        fill: bool,
+        #[serde(default)]
         children: Vec<PluginUiNode>,
     },
     Row {
@@ -1198,8 +1447,21 @@ pub enum PluginUiNode {
         #[serde(default)]
         justify: PluginUiJustify,
         #[serde(default)]
+        align: PluginUiAlign,
+        #[serde(default)]
+        wrap: bool,
+        #[serde(default)]
+        fill: bool,
+        #[serde(default)]
         children: Vec<PluginUiNode>,
     },
+    Flow {
+        #[serde(default)]
+        gap: Option<f32>,
+        #[serde(default)]
+        children: Vec<PluginUiNode>,
+    },
+    Spacer,
     Grid {
         #[serde(default = "default_grid_cols")]
         cols: usize,
@@ -1213,6 +1475,18 @@ pub enum PluginUiNode {
         title: Option<String>,
         #[serde(default)]
         subtitle: Option<String>,
+        #[serde(default)]
+        tone: PluginUiTone,
+        #[serde(default)]
+        selected: bool,
+        #[serde(default)]
+        hoverable: bool,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default)]
+        payload: serde_json::Value,
+        #[serde(default)]
+        tooltip: Option<String>,
         #[serde(default)]
         children: Vec<PluginUiNode>,
         #[serde(default, rename = "contextMenu")]
@@ -1264,15 +1538,43 @@ pub enum PluginUiNode {
         #[serde(default)]
         padding: Option<f32>,
         #[serde(default)]
+        align: PluginUiAlign,
+        #[serde(default)]
+        justify: PluginUiJustify,
+        #[serde(default)]
+        wrap: bool,
+        #[serde(default)]
         bordered: bool,
         #[serde(default)]
         surface: bool,
         #[serde(default)]
         fill: bool,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default, rename = "minWidth")]
+        min_width: Option<f32>,
+        #[serde(default, rename = "maxWidth")]
+        max_width: Option<f32>,
+        #[serde(default)]
+        height: Option<f32>,
         #[serde(default, rename = "minHeight")]
         min_height: Option<f32>,
         #[serde(default, rename = "maxHeight")]
         max_height: Option<f32>,
+        #[serde(default)]
+        radius: Option<f32>,
+        #[serde(default)]
+        tone: PluginUiTone,
+        #[serde(default)]
+        selected: bool,
+        #[serde(default)]
+        hoverable: bool,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default)]
+        payload: serde_json::Value,
+        #[serde(default)]
+        tooltip: Option<String>,
         #[serde(default)]
         children: Vec<PluginUiNode>,
         #[serde(default, rename = "contextMenu")]
@@ -1295,6 +1597,10 @@ pub enum PluginUiNode {
         text: String,
         #[serde(default = "default_heading_level")]
         level: u8,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default)]
+        tone: PluginUiTone,
     },
     Text {
         text: String,
@@ -1304,11 +1610,49 @@ pub enum PluginUiNode {
         mono: bool,
         #[serde(default)]
         tone: PluginUiTone,
+        #[serde(default)]
+        size: Option<f32>,
+        #[serde(default)]
+        bold: bool,
+        #[serde(default)]
+        truncate: bool,
+        #[serde(default)]
+        copyable: bool,
+        #[serde(default)]
+        tooltip: Option<String>,
+    },
+    Icon {
+        name: String,
+        #[serde(default)]
+        size: Option<f32>,
+        #[serde(default)]
+        tone: PluginUiTone,
+        #[serde(default)]
+        tooltip: Option<String>,
+    },
+    Link {
+        label: String,
+        #[serde(default)]
+        href: Option<String>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default)]
+        payload: serde_json::Value,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default)]
+        tooltip: Option<String>,
+        #[serde(default)]
+        muted: bool,
     },
     Badge {
         text: String,
         #[serde(default)]
         tone: PluginUiTone,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default)]
+        tooltip: Option<String>,
     },
     Stat {
         label: String,
@@ -1317,6 +1661,16 @@ pub enum PluginUiNode {
         hint: Option<String>,
         #[serde(default)]
         tone: PluginUiTone,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default)]
+        selected: bool,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default)]
+        payload: serde_json::Value,
+        #[serde(default)]
+        tooltip: Option<String>,
     },
     Alert {
         #[serde(default)]
@@ -1400,6 +1754,16 @@ pub enum PluginUiNode {
         select_event: Option<String>,
         #[serde(default, rename = "maxHeight")]
         max_height: Option<f32>,
+        #[serde(default)]
+        compact: bool,
+        #[serde(default)]
+        selectable: PluginUiTableSelectionMode,
+        #[serde(default, rename = "selectedIds")]
+        selected_ids: Vec<String>,
+        #[serde(default, rename = "doubleClickEvent")]
+        double_click_event: Option<String>,
+        #[serde(default, rename = "sortEvent")]
+        sort_event: Option<String>,
     },
     Empty {
         title: String,
@@ -1419,6 +1783,14 @@ pub enum PluginUiNode {
         confirm: Option<String>,
         #[serde(default)]
         event: Option<String>,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default, rename = "iconOnly")]
+        icon_only: bool,
+        #[serde(default)]
+        tooltip: Option<String>,
+        #[serde(default)]
+        loading: bool,
     },
     Input {
         id: String,
@@ -1460,6 +1832,50 @@ pub enum PluginUiNode {
         #[serde(default, rename = "stateKey")]
         state_key: Option<String>,
     },
+    Checkbox {
+        id: String,
+        label: String,
+        #[serde(default)]
+        checked: bool,
+        #[serde(default)]
+        disabled: bool,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
+    },
+    Slider {
+        id: String,
+        #[serde(default)]
+        label: Option<String>,
+        value: f64,
+        min: f64,
+        max: f64,
+        #[serde(default)]
+        step: Option<f64>,
+        #[serde(default)]
+        suffix: Option<String>,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
+    },
+    #[serde(rename = "radioGroup")]
+    RadioGroup {
+        id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        options: Vec<PluginUiOption>,
+        #[serde(default)]
+        direction: PluginUiBoxDirection,
+        #[serde(default)]
+        event: Option<String>,
+        #[serde(default, rename = "stateKey")]
+        state_key: Option<String>,
+    },
     Select {
         id: String,
         #[serde(default)]
@@ -1479,6 +1895,56 @@ pub enum PluginUiNode {
         options: Vec<PluginUiOption>,
         #[serde(default)]
         event: Option<String>,
+    },
+    Dialog {
+        id: String,
+        title: String,
+        #[serde(default)]
+        subtitle: Option<String>,
+        #[serde(default)]
+        open: bool,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default, rename = "closeEvent")]
+        close_event: Option<String>,
+        #[serde(default)]
+        body: Vec<PluginUiNode>,
+        #[serde(default)]
+        footer: Vec<PluginUiNode>,
+    },
+    Diff {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default, rename = "leftTitle")]
+        left_title: Option<String>,
+        #[serde(default, rename = "rightTitle")]
+        right_title: Option<String>,
+        left: String,
+        right: String,
+        #[serde(default, rename = "maxHeight")]
+        max_height: Option<f32>,
+    },
+    Tree {
+        id: String,
+        #[serde(default)]
+        items: Vec<PluginUiTreeItem>,
+        #[serde(default, rename = "selectedId")]
+        selected_id: Option<String>,
+        #[serde(default, rename = "selectEvent")]
+        select_event: Option<String>,
+        #[serde(default, rename = "maxHeight")]
+        max_height: Option<f32>,
+    },
+    #[serde(rename = "barChart")]
+    BarChart {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        items: Vec<PluginUiBarChartItem>,
+        #[serde(default)]
+        max: Option<f64>,
+        #[serde(default = "default_true", rename = "showValues")]
+        show_values: bool,
     },
     /// Internal wrapper binding `stateKey` to `Select`/`Segmented` without breaking external
     /// struct-literal compatibility on those variants.
@@ -1502,6 +1968,12 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 #[serde(default)]
                 gap: Option<f32>,
                 #[serde(default)]
+                align: PluginUiAlign,
+                #[serde(default)]
+                padding: Option<f32>,
+                #[serde(default)]
+                fill: bool,
+                #[serde(default)]
                 children: Vec<PluginUiNode>,
             },
             Row {
@@ -1510,8 +1982,21 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 #[serde(default)]
                 justify: PluginUiJustify,
                 #[serde(default)]
+                align: PluginUiAlign,
+                #[serde(default)]
+                wrap: bool,
+                #[serde(default)]
+                fill: bool,
+                #[serde(default)]
                 children: Vec<PluginUiNode>,
             },
+            Flow {
+                #[serde(default)]
+                gap: Option<f32>,
+                #[serde(default)]
+                children: Vec<PluginUiNode>,
+            },
+            Spacer,
             Grid {
                 #[serde(default = "default_grid_cols")]
                 cols: usize,
@@ -1525,6 +2010,18 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 title: Option<String>,
                 #[serde(default)]
                 subtitle: Option<String>,
+                #[serde(default)]
+                tone: PluginUiTone,
+                #[serde(default)]
+                selected: bool,
+                #[serde(default)]
+                hoverable: bool,
+                #[serde(default, alias = "onClick")]
+                event: Option<String>,
+                #[serde(default)]
+                payload: serde_json::Value,
+                #[serde(default)]
+                tooltip: Option<String>,
                 #[serde(default)]
                 children: Vec<PluginUiNode>,
                 #[serde(default, rename = "contextMenu")]
@@ -1583,15 +2080,43 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 #[serde(default)]
                 padding: Option<f32>,
                 #[serde(default)]
+                align: PluginUiAlign,
+                #[serde(default)]
+                justify: PluginUiJustify,
+                #[serde(default)]
+                wrap: bool,
+                #[serde(default)]
                 bordered: bool,
                 #[serde(default)]
                 surface: bool,
                 #[serde(default)]
                 fill: bool,
+                #[serde(default)]
+                width: Option<f32>,
+                #[serde(default, rename = "minWidth")]
+                min_width: Option<f32>,
+                #[serde(default, rename = "maxWidth")]
+                max_width: Option<f32>,
+                #[serde(default)]
+                height: Option<f32>,
                 #[serde(default, rename = "minHeight")]
                 min_height: Option<f32>,
                 #[serde(default, rename = "maxHeight")]
                 max_height: Option<f32>,
+                #[serde(default)]
+                radius: Option<f32>,
+                #[serde(default)]
+                tone: PluginUiTone,
+                #[serde(default)]
+                selected: bool,
+                #[serde(default)]
+                hoverable: bool,
+                #[serde(default, alias = "onClick")]
+                event: Option<String>,
+                #[serde(default)]
+                payload: serde_json::Value,
+                #[serde(default)]
+                tooltip: Option<String>,
                 #[serde(default)]
                 children: Vec<PluginUiNode>,
                 #[serde(default, rename = "contextMenu")]
@@ -1614,8 +2139,13 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 text: String,
                 #[serde(default = "default_heading_level")]
                 level: u8,
+                #[serde(default)]
+                icon: Option<String>,
+                #[serde(default)]
+                tone: PluginUiTone,
             },
             Text {
+                #[serde(deserialize_with = "deserialize_string_lenient")]
                 text: String,
                 #[serde(default)]
                 muted: bool,
@@ -1623,11 +2153,50 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 mono: bool,
                 #[serde(default)]
                 tone: PluginUiTone,
+                #[serde(default)]
+                size: Option<f32>,
+                #[serde(default)]
+                bold: bool,
+                #[serde(default)]
+                truncate: bool,
+                #[serde(default)]
+                copyable: bool,
+                #[serde(default)]
+                tooltip: Option<String>,
+            },
+            Icon {
+                name: String,
+                #[serde(default)]
+                size: Option<f32>,
+                #[serde(default)]
+                tone: PluginUiTone,
+                #[serde(default)]
+                tooltip: Option<String>,
+            },
+            Link {
+                label: String,
+                #[serde(default)]
+                href: Option<String>,
+                #[serde(default, alias = "onClick")]
+                event: Option<String>,
+                #[serde(default)]
+                payload: serde_json::Value,
+                #[serde(default)]
+                icon: Option<String>,
+                #[serde(default)]
+                tooltip: Option<String>,
+                #[serde(default)]
+                muted: bool,
             },
             Badge {
+                #[serde(deserialize_with = "deserialize_string_lenient")]
                 text: String,
                 #[serde(default)]
                 tone: PluginUiTone,
+                #[serde(default)]
+                icon: Option<String>,
+                #[serde(default)]
+                tooltip: Option<String>,
             },
             Stat {
                 label: String,
@@ -1637,6 +2206,16 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 hint: Option<String>,
                 #[serde(default)]
                 tone: PluginUiTone,
+                #[serde(default)]
+                icon: Option<String>,
+                #[serde(default)]
+                selected: bool,
+                #[serde(default, alias = "onClick")]
+                event: Option<String>,
+                #[serde(default)]
+                payload: serde_json::Value,
+                #[serde(default)]
+                tooltip: Option<String>,
             },
             Alert {
                 #[serde(default)]
@@ -1720,6 +2299,16 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 select_event: Option<String>,
                 #[serde(default, rename = "maxHeight")]
                 max_height: Option<f32>,
+                #[serde(default)]
+                compact: bool,
+                #[serde(default)]
+                selectable: PluginUiTableSelectionMode,
+                #[serde(default, rename = "selectedIds")]
+                selected_ids: Vec<String>,
+                #[serde(default, rename = "doubleClickEvent", alias = "onDoubleClick")]
+                double_click_event: Option<String>,
+                #[serde(default, rename = "sortEvent", alias = "onSort")]
+                sort_event: Option<String>,
             },
             Empty {
                 title: String,
@@ -1746,6 +2335,14 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                     alias = "onChange"
                 )]
                 event: Option<String>,
+                #[serde(default)]
+                icon: Option<String>,
+                #[serde(default, rename = "iconOnly")]
+                icon_only: bool,
+                #[serde(default)]
+                tooltip: Option<String>,
+                #[serde(default)]
+                loading: bool,
             },
             Input {
                 id: String,
@@ -1800,6 +2397,55 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 #[serde(default, rename = "stateKey")]
                 state_key: Option<String>,
             },
+            Checkbox {
+                id: String,
+                label: String,
+                #[serde(default)]
+                checked: bool,
+                #[serde(default)]
+                disabled: bool,
+                #[serde(
+                    default,
+                    alias = "changeEvent",
+                    alias = "onChange",
+                    alias = "onClick"
+                )]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            Slider {
+                id: String,
+                #[serde(default)]
+                label: Option<String>,
+                value: f64,
+                min: f64,
+                max: f64,
+                #[serde(default)]
+                step: Option<f64>,
+                #[serde(default)]
+                suffix: Option<String>,
+                #[serde(default, alias = "changeEvent", alias = "onChange")]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
+            #[serde(rename = "radioGroup")]
+            RadioGroup {
+                id: String,
+                #[serde(default)]
+                label: Option<String>,
+                #[serde(default, deserialize_with = "deserialize_opt_string_lenient")]
+                value: Option<String>,
+                #[serde(default)]
+                options: Vec<PluginUiOption>,
+                #[serde(default)]
+                direction: PluginUiBoxDirection,
+                #[serde(default, alias = "changeEvent", alias = "onChange")]
+                event: Option<String>,
+                #[serde(default, rename = "stateKey")]
+                state_key: Option<String>,
+            },
             Select {
                 id: String,
                 #[serde(default)]
@@ -1838,20 +2484,92 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 #[serde(default, rename = "stateKey")]
                 state_key: Option<String>,
             },
+            Dialog {
+                id: String,
+                title: String,
+                #[serde(default)]
+                subtitle: Option<String>,
+                #[serde(default)]
+                open: bool,
+                #[serde(default)]
+                width: Option<f32>,
+                #[serde(default, rename = "closeEvent", alias = "onClose")]
+                close_event: Option<String>,
+                #[serde(default)]
+                body: Vec<PluginUiNode>,
+                #[serde(default)]
+                footer: Vec<PluginUiNode>,
+            },
+            Diff {
+                #[serde(default)]
+                title: Option<String>,
+                #[serde(default, rename = "leftTitle")]
+                left_title: Option<String>,
+                #[serde(default, rename = "rightTitle")]
+                right_title: Option<String>,
+                #[serde(default)]
+                left: String,
+                #[serde(default)]
+                right: String,
+                #[serde(default, rename = "maxHeight")]
+                max_height: Option<f32>,
+            },
+            Tree {
+                id: String,
+                #[serde(default)]
+                items: Vec<PluginUiTreeItem>,
+                #[serde(default, rename = "selectedId")]
+                selected_id: Option<String>,
+                #[serde(default, rename = "selectEvent", alias = "onSelect", alias = "onClick")]
+                select_event: Option<String>,
+                #[serde(default, rename = "maxHeight")]
+                max_height: Option<f32>,
+            },
+            #[serde(rename = "barChart")]
+            BarChart {
+                #[serde(default)]
+                title: Option<String>,
+                #[serde(default)]
+                items: Vec<PluginUiBarChartItem>,
+                #[serde(default)]
+                max: Option<f64>,
+                #[serde(default = "default_true", rename = "showValues")]
+                show_values: bool,
+            },
         }
 
         let raw = RawNode::deserialize(deserializer)?;
         Ok(match raw {
-            RawNode::Column { gap, children } => Self::Column { gap, children },
+            RawNode::Column {
+                gap,
+                align,
+                padding,
+                fill,
+                children,
+            } => Self::Column {
+                gap,
+                align,
+                padding,
+                fill,
+                children,
+            },
             RawNode::Row {
                 gap,
                 justify,
+                align,
+                wrap,
+                fill,
                 children,
             } => Self::Row {
                 gap,
                 justify,
+                align,
+                wrap,
+                fill,
                 children,
             },
+            RawNode::Flow { gap, children } => Self::Flow { gap, children },
+            RawNode::Spacer => Self::Spacer,
             RawNode::Grid {
                 cols,
                 gap,
@@ -1864,12 +2582,24 @@ impl<'de> Deserialize<'de> for PluginUiNode {
             RawNode::Card {
                 title,
                 subtitle,
+                tone,
+                selected,
+                hoverable,
+                event,
+                payload,
+                tooltip,
                 children,
                 context_menu,
                 context,
             } => Self::Card {
                 title,
                 subtitle,
+                tone,
+                selected,
+                hoverable,
+                event,
+                payload,
+                tooltip,
                 children,
                 context_menu,
                 context,
@@ -1910,11 +2640,25 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 direction,
                 gap,
                 padding,
+                align,
+                justify,
+                wrap,
                 bordered,
                 surface,
                 fill,
+                width,
+                min_width,
+                max_width,
+                height,
                 min_height,
                 max_height,
+                radius,
+                tone,
+                selected,
+                hoverable,
+                event,
+                payload,
+                tooltip,
                 children,
                 context_menu,
                 context,
@@ -1923,11 +2667,25 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 direction,
                 gap,
                 padding,
+                align,
+                justify,
+                wrap,
                 bordered,
                 surface,
                 fill,
+                width,
+                min_width,
+                max_width,
+                height,
                 min_height,
                 max_height,
+                radius,
+                tone,
+                selected,
+                hoverable,
+                event,
+                payload,
+                tooltip,
                 children,
                 context_menu,
                 context,
@@ -1946,29 +2704,97 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 children,
             },
             RawNode::Divider => Self::Divider,
-            RawNode::Heading { text, level } => Self::Heading { text, level },
+            RawNode::Heading {
+                text,
+                level,
+                icon,
+                tone,
+            } => Self::Heading {
+                text,
+                level,
+                icon,
+                tone,
+            },
             RawNode::Text {
                 text,
                 muted,
                 mono,
                 tone,
+                size,
+                bold,
+                truncate,
+                copyable,
+                tooltip,
             } => Self::Text {
                 text,
                 muted,
                 mono,
                 tone,
+                size,
+                bold,
+                truncate,
+                copyable,
+                tooltip,
             },
-            RawNode::Badge { text, tone } => Self::Badge { text, tone },
+            RawNode::Icon {
+                name,
+                size,
+                tone,
+                tooltip,
+            } => Self::Icon {
+                name,
+                size,
+                tone,
+                tooltip,
+            },
+            RawNode::Link {
+                label,
+                href,
+                event,
+                payload,
+                icon,
+                tooltip,
+                muted,
+            } => Self::Link {
+                label,
+                href,
+                event,
+                payload,
+                icon,
+                tooltip,
+                muted,
+            },
+            RawNode::Badge {
+                text,
+                tone,
+                icon,
+                tooltip,
+            } => Self::Badge {
+                text,
+                tone,
+                icon,
+                tooltip,
+            },
             RawNode::Stat {
                 label,
                 value,
                 hint,
                 tone,
+                icon,
+                selected,
+                event,
+                payload,
+                tooltip,
             } => Self::Stat {
                 label,
                 value,
                 hint,
                 tone,
+                icon,
+                selected,
+                event,
+                payload,
+                tooltip,
             },
             RawNode::Alert { title, text, tone } => Self::Alert { title, text, tone },
             RawNode::Code {
@@ -2035,6 +2861,11 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 selected_id,
                 select_event,
                 max_height,
+                compact,
+                selectable,
+                selected_ids,
+                double_click_event,
+                sort_event,
             } => Self::Table {
                 id,
                 columns,
@@ -2043,6 +2874,11 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 selected_id,
                 select_event,
                 max_height,
+                compact,
+                selectable,
+                selected_ids,
+                double_click_event,
+                sort_event,
             },
             RawNode::Empty { title, subtitle } => Self::Empty { title, subtitle },
             RawNode::Button {
@@ -2053,6 +2889,10 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 disabled,
                 confirm,
                 event,
+                icon,
+                icon_only,
+                tooltip,
+                loading,
             } => Self::Button {
                 id,
                 label,
@@ -2061,6 +2901,10 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 disabled,
                 confirm,
                 event,
+                icon,
+                icon_only,
+                tooltip,
+                loading,
             },
             RawNode::Input {
                 id,
@@ -2104,6 +2948,59 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                 id,
                 label,
                 checked,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::Checkbox {
+                id,
+                label,
+                checked,
+                disabled,
+                event,
+                state_key,
+            } => Self::Checkbox {
+                id,
+                label,
+                checked,
+                disabled,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::Slider {
+                id,
+                label,
+                value,
+                min,
+                max,
+                step,
+                suffix,
+                event,
+                state_key,
+            } => Self::Slider {
+                id,
+                label,
+                value,
+                min,
+                max,
+                step,
+                suffix,
+                event,
+                state_key: state_key.filter(|s| !s.trim().is_empty()),
+            },
+            RawNode::RadioGroup {
+                id,
+                label,
+                value,
+                options,
+                direction,
+                event,
+                state_key,
+            } => Self::RadioGroup {
+                id,
+                label,
+                value,
+                options,
+                direction,
                 event,
                 state_key: state_key.filter(|s| !s.trim().is_empty()),
             },
@@ -2153,6 +3050,64 @@ impl<'de> Deserialize<'de> for PluginUiNode {
                     inner
                 }
             }
+            RawNode::Dialog {
+                id,
+                title,
+                subtitle,
+                open,
+                width,
+                close_event,
+                body,
+                footer,
+            } => Self::Dialog {
+                id,
+                title,
+                subtitle,
+                open,
+                width,
+                close_event,
+                body,
+                footer,
+            },
+            RawNode::Diff {
+                title,
+                left_title,
+                right_title,
+                left,
+                right,
+                max_height,
+            } => Self::Diff {
+                title,
+                left_title,
+                right_title,
+                left,
+                right,
+                max_height,
+            },
+            RawNode::Tree {
+                id,
+                items,
+                selected_id,
+                select_event,
+                max_height,
+            } => Self::Tree {
+                id,
+                items,
+                selected_id,
+                select_event,
+                max_height,
+            },
+            RawNode::BarChart {
+                title,
+                items,
+                max,
+                show_values,
+            } => Self::BarChart {
+                title,
+                items,
+                max,
+                show_values,
+            },
         })
     }
 }
@@ -2234,6 +3189,7 @@ fn validate_node(node: &PluginUiNode, depth: usize, count: &mut usize) -> Result
     match node {
         PluginUiNode::Column { children, .. }
         | PluginUiNode::Row { children, .. }
+        | PluginUiNode::Flow { children, .. }
         | PluginUiNode::Grid { children, .. }
         | PluginUiNode::Scroll { children, .. }
         | PluginUiNode::Collapse { children, .. } => {
@@ -2264,6 +3220,14 @@ fn validate_node(node: &PluginUiNode, depth: usize, count: &mut usize) -> Result
                 validate_node(child, depth + 1, count)?;
             }
         }
+        PluginUiNode::Dialog { body, footer, .. } => {
+            for child in body {
+                validate_node(child, depth + 1, count)?;
+            }
+            for child in footer {
+                validate_node(child, depth + 1, count)?;
+            }
+        }
         PluginUiNode::Tabs { items, .. } => {
             for tab in items {
                 for child in &tab.children {
@@ -2271,10 +3235,50 @@ fn validate_node(node: &PluginUiNode, depth: usize, count: &mut usize) -> Result
                 }
             }
         }
+        PluginUiNode::Kv { items } => {
+            for item in items {
+                if let PluginUiCellValue::Nodes(nodes) = &item.value {
+                    for child in nodes {
+                        validate_node(child, depth + 1, count)?;
+                    }
+                }
+            }
+        }
         PluginUiNode::Table { rows, .. } => {
             for row in rows.iter().take(MAX_PLUGIN_TABLE_ROWS) {
                 validate_menu_items(&row.context_menu, 1)?;
+                for cell in row.cells.values() {
+                    if let PluginUiCellValue::Nodes(nodes) = cell {
+                        for child in nodes {
+                            validate_node(child, depth + 1, count)?;
+                        }
+                    }
+                }
             }
+        }
+        PluginUiNode::Tree { items, .. } => {
+            fn validate_tree_items(
+                items: &[PluginUiTreeItem],
+                depth: usize,
+                count: &mut usize,
+            ) -> Result<(), String> {
+                if depth > MAX_PLUGIN_UI_DEPTH {
+                    return Err(format!(
+                        "插件树节点嵌套深度超过上限 ({MAX_PLUGIN_UI_DEPTH})"
+                    ));
+                }
+                for item in items {
+                    *count += 1;
+                    if *count > MAX_PLUGIN_UI_NODES {
+                        return Err(format!(
+                            "插件页面组件节点数超过上限 ({MAX_PLUGIN_UI_NODES})"
+                        ));
+                    }
+                    validate_tree_items(&item.children, depth + 1, count)?;
+                }
+                Ok(())
+            }
+            validate_tree_items(items, depth + 1, count)?;
         }
         PluginUiNode::Code { context_menu, .. } | PluginUiNode::HttpView { context_menu, .. } => {
             validate_menu_items(context_menu, 1)?;

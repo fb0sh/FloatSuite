@@ -1102,6 +1102,16 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
     });
   };
 
+  ui.flow = function flow(children, opts) {
+    return Object.assign({ type: "flow" }, opts || {}, {
+      children: compactNodes(children),
+    });
+  };
+
+  ui.spacer = function spacer() {
+    return { type: "spacer" };
+  };
+
   ui.grid = function grid(cols, children, opts) {
     return Object.assign({ type: "grid", cols: cols || 2 }, opts || {}, {
       children: compactNodes(children),
@@ -1192,6 +1202,25 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
     return Object.assign({ type: "switch", id: String(id), label: String(label) }, opts || {});
   };
 
+  ui.checkbox = function checkbox(id, label, opts) {
+    return Object.assign({ type: "checkbox", id: String(id), label: String(label) }, opts || {});
+  };
+
+  ui.slider = function slider(id, opts) {
+    const o = Object.assign({ min: 0, max: 100, value: 0 }, opts || {});
+    return Object.assign({ type: "slider", id: String(id) }, o);
+  };
+
+  ui.radioGroup = function radioGroup(id, options, opts) {
+    const normalized = (options || []).map((opt) =>
+      typeof opt === "string" ? { value: opt, label: opt } : opt
+    );
+    return Object.assign(
+      { type: "radioGroup", id: String(id), options: normalized },
+      opts || {}
+    );
+  };
+
   ui.taskList = function taskList(opts) {
     return Object.assign({ type: "taskList" }, opts || {});
   };
@@ -1200,12 +1229,35 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
     return Object.assign({ type: "text", text: String(value ?? "") }, opts || {});
   };
 
-  ui.heading = function heading(value, level) {
-    return { type: "heading", text: String(value ?? ""), level: level || 2 };
+  ui.icon = function icon(name, opts) {
+    return Object.assign({ type: "icon", name: String(name || "") }, opts || {});
   };
 
-  ui.badge = function badge(text, tone) {
-    return { type: "badge", text: String(text ?? ""), tone: tone || "default" };
+  ui.link = function link(label, opts) {
+    if (typeof opts === "string") {
+      return { type: "link", label: String(label ?? ""), href: opts };
+    }
+    return Object.assign({ type: "link", label: String(label ?? "") }, opts || {});
+  };
+
+  ui.heading = function heading(value, levelOrOpts) {
+    if (levelOrOpts && typeof levelOrOpts === "object") {
+      return Object.assign(
+        { type: "heading", text: String(value ?? ""), level: 2 },
+        levelOrOpts
+      );
+    }
+    return { type: "heading", text: String(value ?? ""), level: levelOrOpts || 2 };
+  };
+
+  ui.badge = function badge(text, toneOrOpts) {
+    if (toneOrOpts && typeof toneOrOpts === "object") {
+      return Object.assign(
+        { type: "badge", text: String(text ?? ""), tone: "default" },
+        toneOrOpts
+      );
+    }
+    return { type: "badge", text: String(text ?? ""), tone: toneOrOpts || "default" };
   };
 
   ui.alert = function alert(text, opts) {
@@ -1221,10 +1273,40 @@ const SDK_V2_BOOTSTRAP_JS: &str = r#"
     const out = [];
     if (items && typeof items === "object") {
       for (const k of Object.keys(items)) {
-        out.push({ key: k, value: String(items[k] ?? "") });
+        const v = items[k];
+        const value =
+          v && typeof v === "object"
+            ? v
+            : v === null || v === undefined
+              ? ""
+              : String(v);
+        out.push({ key: k, value });
       }
     }
     return { type: "kv", items: out };
+  };
+
+  ui.dialog = function dialog(id, opts) {
+    const o = opts || {};
+    return Object.assign({ type: "dialog", id: String(id), title: String(o.title || "") }, o, {
+      body: compactNodes(o.body || []),
+      footer: compactNodes(o.footer || []),
+    });
+  };
+
+  ui.diff = function diff(left, right, opts) {
+    return Object.assign(
+      { type: "diff", left: String(left ?? ""), right: String(right ?? "") },
+      opts || {}
+    );
+  };
+
+  ui.tree = function tree(id, items, opts) {
+    return Object.assign({ type: "tree", id: String(id), items: items || [] }, opts || {});
+  };
+
+  ui.barChart = function barChart(items, opts) {
+    return Object.assign({ type: "barChart", items: items || [] }, opts || {});
   };
 
   ui.progress = function progress(value, opts) {
